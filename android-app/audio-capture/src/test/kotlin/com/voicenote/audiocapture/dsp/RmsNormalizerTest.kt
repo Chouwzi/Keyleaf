@@ -81,4 +81,21 @@ class RmsNormalizerTest {
         val pauseRmsDb = rmsDbfs(pauseOut, 0, pauseOut.size)
         assertTrue(pauseRmsDb < -50.0, "Expected pause floor not pumped above -50 dBFS, got $pauseRmsDb dBFS")
     }
+
+    @Test
+    fun `sanitizes non-finite NaN and Infinity samples without throwing or poisoning gain`() {
+        val normalizer = RmsNormalizer(sampleRateHz = 16000)
+        val input = FloatArray(1600) { i ->
+            when (i) {
+                0 -> Float.NaN
+                1 -> Float.POSITIVE_INFINITY
+                2 -> Float.NEGATIVE_INFINITY
+                else -> (0.1 * sin(2.0 * PI * 400.0 * i / 16000.0)).toFloat()
+            }
+        }
+        val out = normalizer.processToPcm16(input)
+        assertTrue(normalizer.currentGainLinear.isFinite(), "Expected finite gain after non-finite input")
+        val tailMax = (800 until 1600).maxOf { abs(out[it].toInt()) }
+        assertTrue(tailMax > 1000, "Expected normal PCM output after non-finite input, got $tailMax")
+    }
 }

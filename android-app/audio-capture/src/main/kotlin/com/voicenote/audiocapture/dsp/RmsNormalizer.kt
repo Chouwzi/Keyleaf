@@ -49,7 +49,8 @@ class RmsNormalizer(
         require(output.size >= count) { "output(${output.size}) smaller than count ($count)" }
 
         for (i in 0 until count) {
-            val x = input[i].toDouble()
+            val raw = input[i]
+            val x = if (raw.isFinite()) raw.toDouble() else 0.0
             val sq = x * x
             envSq += alphaRms * (sq - envSq)
             val rms = sqrt(envSq)
@@ -90,7 +91,8 @@ class RmsNormalizer(
             if (count <= 0) return -120f
             var sumSq = 0.0
             for (i in 0 until count) {
-                val v = samples[i].toDouble()
+                val raw = samples[i]
+                val v = if (raw.isFinite()) raw.toDouble() else 0.0
                 sumSq += v * v
             }
             val rms = sqrt(sumSq / count)
@@ -101,7 +103,8 @@ class RmsNormalizer(
             if (count <= 0) return 0f
             var sumSq = 0.0
             for (i in 0 until count) {
-                val v = samples[i].toDouble()
+                val raw = samples[i]
+                val v = if (raw.isFinite()) raw.toDouble() else 0.0
                 sumSq += v * v
             }
             return sqrt(sumSq / count).toFloat()

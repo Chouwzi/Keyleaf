@@ -32,10 +32,16 @@ class AndroidMicSource(
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     @Volatile
     private var lastSilencedState: Boolean = false
+    @Volatile
+    private var isPaused: Boolean = false
+    @Volatile
+    private var isStopped: Boolean = false
 
     @SuppressLint("MissingPermission")
     override fun start(onSilencedChanged: (Boolean) -> Unit) {
         stop()
+        isStopped = false
+        isPaused = false
 
         val minBufBytes = AudioRecord.getMinBufferSize(
             sampleRateHz,
@@ -55,19 +61,23 @@ class AndroidMicSource(
     }
 
     override fun read(buffer: ShortArray, offset: Int, size: Int): Int {
+        if (isStopped) return -1
         val record = audioRecord ?: return -1
-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+        if (isPaused || record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             return 0
         }
         val readSamples = record.read(buffer, offset, size, AudioRecord.READ_BLOCKING)
         return when {
             readSamples > 0 -> readSamples
             readSamples == 0 -> 0
+            // AudioRecord.stop() during pause() can unblock READ_BLOCKING with ERROR_INVALID_OPERATION/0
+            isPaused && !isStopped -> 0
             else -> -1
         }
     }
 
     override fun pause() {
+        isPaused = true
         runCatching {
             val record = audioRecord
             if (record != null && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -77,15 +87,18 @@ class AndroidMicSource(
     }
 
     override fun resume() {
+        isPaused = false
         runCatching {
             val record = audioRecord
-            if (record != null && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            if (record != null && !isStopped && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 record.startRecording()
             }
         }
     }
 
     override fun stop() {
+        isStopped = true
+        isPaused = false
         recordingCallback?.let { cb ->
             runCatching { audioManager?.unregisterAudioRecordingCallback(cb) }
         }

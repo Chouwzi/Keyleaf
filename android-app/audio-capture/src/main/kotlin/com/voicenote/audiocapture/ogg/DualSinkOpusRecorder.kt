@@ -27,6 +27,9 @@ internal class DualSinkOpusRecorder(
     private var framesSinceSync: Int = 0
     private var closed: Boolean = false
 
+    val encodedSamples: Long
+        get() = nextFrameIndex * encoder.frameSizeSamples.toLong()
+
     init {
         outputDir.mkdirs()
         masterStream = FileOutputStream(masterFile)

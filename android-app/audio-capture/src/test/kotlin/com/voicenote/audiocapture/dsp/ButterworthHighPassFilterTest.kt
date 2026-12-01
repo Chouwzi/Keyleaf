@@ -71,4 +71,21 @@ class ButterworthHighPassFilterTest {
             assertTrue(abs(firstRun[i] - secondRun[i]) < 1e-6f, "Mismatch at sample $i after reset")
         }
     }
+
+    @Test
+    fun `sanitizes non-finite NaN and Infinity samples without poisoning filter state`() {
+        val hpf = ButterworthHighPassFilter(cutoffHz = 80.0, sampleRateHz = 16000.0)
+        val input = FloatArray(1600) { i ->
+            when (i) {
+                0 -> Float.NaN
+                1 -> Float.POSITIVE_INFINITY
+                2 -> Float.NEGATIVE_INFINITY
+                else -> (0.4 * sin(2.0 * PI * 400.0 * i / 16000.0)).toFloat()
+            }
+        }
+        val out = hpf.process(input)
+        assertTrue(out.all { it.isFinite() }, "Expected all output samples to remain finite after NaN/Infinity input")
+        val tailMax = (1000 until 1600).maxOf { abs(out[it]) }
+        assertTrue(tailMax in 0.25f..0.45f, "Expected clean 400 Hz steady-state signal after sanitization, got $tailMax")
+    }
 }

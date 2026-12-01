@@ -45,7 +45,8 @@ class ButterworthHighPassFilter(
         var state1 = z1
         var state2 = z2
         for (i in 0 until count) {
-            val x = input[i].toDouble()
+            val raw = input[i]
+            val x = if (raw.isFinite()) raw.toDouble() else 0.0
             val y = b0 * x + state1
             state1 = b1 * x - a1 * y + state2
             state2 = b2 * x - a2 * y

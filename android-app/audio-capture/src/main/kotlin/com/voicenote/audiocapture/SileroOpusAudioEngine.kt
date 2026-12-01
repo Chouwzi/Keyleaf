@@ -58,20 +58,20 @@ class SileroOpusAudioEngine(
 
     private inner class CaptureSession(
         val lectureId: String,
-        val outputDir: File,
+        val inputSource: AudioInputSource,
+        val vadEngine: VadProbabilityEngine,
+        val opusEncoder: OpusFrameEncoder,
+        val recorder: DualSinkOpusRecorder,
         val onSegmentReady: (SegmentReadyEvent) -> Unit,
         val onTelemetry: (AudioTelemetry) -> Unit,
         val onSilencedChanged: (Boolean) -> Unit,
     ) {
-        val inputSource: AudioInputSource = inputSourceFactory()
-        val vadEngine: VadProbabilityEngine = vadEngineFactory()
-        val opusEncoder: OpusFrameEncoder = opusEncoderFactory()
-        val recorder: DualSinkOpusRecorder = DualSinkOpusRecorder(outputDir, opusEncoder)
         val hpf = ButterworthHighPassFilter()
         val normalizer = RmsNormalizer(sampleRateHz = inputSource.sampleRateHz)
         val segmenter = VadSegmenter()
+        val pendingSegments = ArrayDeque<VadSegment>()
 
-        @Volatile var pendingPauseAck: CompletableDeferred<Unit>? = null
+        val pendingPauseAck = AtomicReference<CompletableDeferred<Unit>?>(null)
         val stopSummary = CompletableDeferred<MasterAudioSummary>()
         var workerThread: Thread? = null
 
@@ -80,12 +80,6 @@ class SileroOpusAudioEngine(
         var lastTelemetryAtMs: Long = 0L
 
         fun start() {
-            nextSegmentSeq.set(0L)
-            isSilenced.set(false)
-            paused.set(false)
-            running.set(true)
-            captureState.set(CaptureState.RECORDING)
-
             inputSource.start { silenced ->
                 isSilenced.set(silenced)
                 onSilencedChanged(silenced)
@@ -115,21 +109,18 @@ class SileroOpusAudioEngine(
             try {
                 while (running.get()) {
                     if (paused.get()) {
-                        pendingPauseAck?.let { ack ->
-                            if (vadFill > 0) {
-                                vadFrame.fill(0f, vadFill, VAD_FRAME_SAMPLES)
-                                val prob = vadEngine.probability(vadFrame)
-                                val rmsLinear = RmsNormalizer.computeRmsLinear(vadFrame, VAD_FRAME_SAMPLES)
-                                flushVadSegment(segmenter.processFrame(prob, rmsLinear))
-                                vadFill = 0
+                        pendingPauseAck.getAndSet(null)?.let { ack ->
+                            try {
+                                // Keep vadFill & opusFill intact across pause/resume so both sample clocks stay 1:1 aligned
+                                drainReadySegments(maxEndSample = recorder.encodedSamples)
+                                enqueueOrFlushSegment(segmenter.flush(), maxEndSample = recorder.encodedSamples)
+                                recorder.syncNow()
+                                hpf.reset()
+                                vadEngine.reset()
+                                emitTelemetry(force = true)
+                            } finally {
+                                ack.complete(Unit)
                             }
-                            flushVadSegment(segmenter.flush())
-                            recorder.syncNow()
-                            hpf.reset()
-                            vadEngine.reset()
-                            pendingPauseAck = null
-                            emitTelemetry(force = true)
-                            ack.complete(Unit)
                         }
                         Thread.sleep(10L)
                         continue
@@ -171,6 +162,7 @@ class SileroOpusAudioEngine(
                             if (opusFill == opusFrameSize) {
                                 recorder.writePcmFrame(opusFrame, 0)
                                 opusFill = 0
+                                drainReadySegments()
                             }
                         }
 
@@ -178,7 +170,7 @@ class SileroOpusAudioEngine(
                             val prob = vadEngine.probability(vadFrame)
                             val rmsLinear = RmsNormalizer.computeRmsLinear(vadFrame, VAD_FRAME_SAMPLES)
                             val segment = segmenter.processFrame(prob, rmsLinear)
-                            flushVadSegment(segment)
+                            enqueueOrFlushSegment(segment)
                             vadFill = 0
                         }
 
@@ -189,13 +181,30 @@ class SileroOpusAudioEngine(
                     emitTelemetry(force = false)
                 }
 
-                // Flush remaining partial Opus frame (zero-padded) so trailing speech is never truncated
+                // Flush remaining partial Opus frame (zero-padded) first so ringBuffer covers trailing samples
                 if (opusFill > 0) {
                     opusFrame.fill(0, opusFill, opusFrameSize)
                     recorder.writePcmFrame(opusFrame, 0)
                     opusFill = 0
                 }
-                flushVadSegment(segmenter.flush())
+                val masterEncodedSamples = recorder.encodedSamples
+                drainReadySegments(maxEndSample = masterEncodedSamples)
+
+                // Flush remaining partial VAD frame so trailing speech energy is evaluated before final segment flush
+                if (vadFill > 0) {
+                    vadFrame.fill(0f, vadFill, VAD_FRAME_SAMPLES)
+                    val prob = vadEngine.probability(vadFrame)
+                    val rmsLinear = RmsNormalizer.computeRmsLinear(vadFrame, VAD_FRAME_SAMPLES)
+                    enqueueOrFlushSegment(
+                        segmenter.processFrame(prob, rmsLinear),
+                        maxEndSample = masterEncodedSamples,
+                    )
+                    vadFill = 0
+                }
+                enqueueOrFlushSegment(
+                    segmenter.flush(),
+                    maxEndSample = masterEncodedSamples,
+                )
 
                 val summary = recorder.close(
                     lectureId = lectureId,
@@ -209,13 +218,45 @@ class SileroOpusAudioEngine(
                 captureState.set(CaptureState.IDLE)
                 stopSummary.completeExceptionally(t)
             } finally {
+                running.set(false)
+                captureState.set(CaptureState.IDLE)
+                pendingPauseAck.getAndSet(null)?.complete(Unit)
                 runCatching { vadEngine.close() }
                 runCatching { inputSource.close() }
             }
         }
 
-        private fun flushVadSegment(segment: VadSegment?) {
+        private fun enqueueOrFlushSegment(segment: VadSegment?, maxEndSample: Long? = null) {
             if (segment == null) return
+            if (maxEndSample != null) {
+                val clampedEnd = minOf(segment.endSample, maxEndSample)
+                if (clampedEnd > segment.startSample) {
+                    emitChunk(segment.copy(endSample = clampedEnd))
+                }
+                return
+            }
+            if (segment.endSample <= recorder.encodedSamples) {
+                emitChunk(segment)
+            } else {
+                pendingSegments.addLast(segment)
+            }
+        }
+
+        private fun drainReadySegments(maxEndSample: Long? = null) {
+            while (pendingSegments.isNotEmpty()) {
+                val head = pendingSegments.first()
+                if (maxEndSample == null && head.endSample > recorder.encodedSamples) {
+                    break
+                }
+                pendingSegments.removeFirst()
+                val clampedEnd = if (maxEndSample != null) minOf(head.endSample, maxEndSample) else head.endSample
+                if (clampedEnd > head.startSample) {
+                    emitChunk(head.copy(endSample = clampedEnd))
+                }
+            }
+        }
+
+        private fun emitChunk(segment: VadSegment) {
             val seq = nextSegmentSeq.getAndIncrement()
             val chunkFile = recorder.writeChunk(
                 seq = seq,
@@ -265,27 +306,66 @@ class SileroOpusAudioEngine(
         onSilencedChanged: (Boolean) -> Unit,
     ) {
         require(lectureId.isNotBlank()) { "lectureId must not be blank" }
-        check(captureState.get() == CaptureState.IDLE && activeSession == null) {
-            "Capture already active (${captureState.get()})"
+        check(lifecycleMutex.tryLock()) { "Capture lifecycle transition in progress" }
+        try {
+            check(captureState.get() == CaptureState.IDLE && activeSession == null) {
+                "Capture already active (${captureState.get()})"
+            }
+            var inputSource: AudioInputSource? = null
+            var vadEngine: VadProbabilityEngine? = null
+            var opusEncoder: OpusFrameEncoder? = null
+            var recorder: DualSinkOpusRecorder? = null
+            try {
+                inputSource = inputSourceFactory()
+                vadEngine = vadEngineFactory()
+                opusEncoder = opusEncoderFactory()
+                recorder = DualSinkOpusRecorder(outputDir, opusEncoder)
+
+                val session = CaptureSession(
+                    lectureId = lectureId,
+                    inputSource = inputSource,
+                    vadEngine = vadEngine,
+                    opusEncoder = opusEncoder,
+                    recorder = recorder,
+                    onSegmentReady = onSegmentReady,
+                    onTelemetry = onTelemetry,
+                    onSilencedChanged = onSilencedChanged,
+                )
+                nextSegmentSeq.set(0L)
+                isSilenced.set(false)
+                paused.set(false)
+                running.set(true)
+                activeSession = session
+                captureState.set(CaptureState.RECORDING)
+                session.start()
+            } catch (t: Throwable) {
+                running.set(false)
+                paused.set(false)
+                activeSession = null
+                captureState.set(CaptureState.IDLE)
+                if (recorder != null) {
+                    runCatching { recorder.close(lectureId, 0L) }
+                } else {
+                    runCatching { opusEncoder?.close() }
+                }
+                runCatching { vadEngine?.close() }
+                runCatching { inputSource?.close() }
+                throw t
+            }
+        } finally {
+            lifecycleMutex.unlock()
         }
-        val session = CaptureSession(
-            lectureId = lectureId,
-            outputDir = outputDir,
-            onSegmentReady = onSegmentReady,
-            onTelemetry = onTelemetry,
-            onSilencedChanged = onSilencedChanged,
-        )
-        activeSession = session
-        session.start()
     }
 
     override suspend fun pauseCapture() {
         lifecycleMutex.withLock {
             val session = activeSession ?: return
-            if (captureState.get() != CaptureState.RECORDING) return
             val ack = CompletableDeferred<Unit>()
-            session.pendingPauseAck = ack
-            captureState.set(CaptureState.PAUSED)
+            session.pendingPauseAck.set(ack)
+            if (!captureState.compareAndSet(CaptureState.RECORDING, CaptureState.PAUSED)) {
+                session.pendingPauseAck.compareAndSet(ack, null)
+                return
+            }
             paused.set(true)
             session.inputSource.pause()
             ack.await()
@@ -295,8 +375,7 @@ class SileroOpusAudioEngine(
     override suspend fun resumeCapture() {
         lifecycleMutex.withLock {
             val session = activeSession ?: return
-            if (captureState.get() != CaptureState.PAUSED) return
-            captureState.set(CaptureState.RECORDING)
+            if (!captureState.compareAndSet(CaptureState.PAUSED, CaptureState.RECORDING)) return
             session.inputSource.resume()
             paused.set(false)
         }
@@ -308,8 +387,7 @@ class SileroOpusAudioEngine(
                 ?: error("stopCapture() called while no capture session is active")
             try {
                 paused.set(false)
-                session.pendingPauseAck?.complete(Unit)
-                session.pendingPauseAck = null
+                session.pendingPauseAck.getAndSet(null)?.complete(Unit)
                 running.set(false)
                 session.inputSource.stop()
                 val summary = session.stopSummary.await()
