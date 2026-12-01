@@ -19,7 +19,13 @@ $env:GRADLE_USER_HOME        = "D:\Caches\gradle"
 $env:ANDROID_USER_HOME       = "D:\Caches\android"
 $env:ANDROID_HOME            = "D:\Dev\Android\Sdk"
 $env:ANDROID_SDK_ROOT        = "D:\Dev\Android\Sdk"
-$env:JAVA_HOME               = "C:\Program Files\BellSoft\LibericaNIK-Full-23-OpenJDK-21"
+# LibericaNIK-Full-23-OpenJDK-21 is GraalVM-based and fails AGP JdkImageTransform (jlink jdk.internal.vm.ci).
+# Prefer standard HotSpot Temurin JDK 23 when available on this workstation.
+if (Test-Path "C:\Users\Chouwzi\.jdks\temurin-23.0.2\bin\java.exe") {
+    $env:JAVA_HOME = "C:\Users\Chouwzi\.jdks\temurin-23.0.2"
+} else {
+    $env:JAVA_HOME = "C:\Program Files\BellSoft\LibericaNIK-Full-23-OpenJDK-21"
+}
 $env:BUN_INSTALL_CACHE_DIR   = "D:\Caches\bun"
 $env:NPM_CONFIG_CACHE        = "D:\Caches\npm-cache"
 $env:PLAYWRIGHT_BROWSERS_PATH = "D:\Caches\ms-playwright"

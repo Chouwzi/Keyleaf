@@ -1,5 +1,7 @@
 # Gradle & Android
 .gradle/
+.kotlin/
+**/.kotlin/
 build/
 */build/
 **/build/
