@@ -828,4 +828,259 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     });
     expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ top: 1200, behavior: 'auto' }));
   });
+
+  it('keeps pinned=true on cross-lecture HydrateState in edit mode despite async scrollTop=0 event, and auto-scrolls on edit->live', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const lec1Block = makeBlock({ id: 'e1_b1', lectureId: 'lec_e1', contentMd: 'Edit Lecture 1' });
+    const lec2Block = makeBlock({ id: 'e2_b1', lectureId: 'lec_e2', contentMd: 'Edit Lecture 2' });
+    const lec2Insert = makeBlock({
+      id: 'e2_b2',
+      lectureId: 'lec_e2',
+      sortKey: 'a1',
+      contentMd: 'Edit Lecture 2 live insert',
+      revision: 2,
+    });
+
+    let setHarnessState:
+      | ((
+          lecId: string,
+          gen: number,
+          blocks: NoteBlock[],
+          mode: 'live' | 'edit',
+          patch: ApplyPatchOpsPayload | null,
+        ) => void)
+      | null = null;
+
+    function EditSwitchHarness() {
+      const [lecId, setLecId] = useState('lec_e1');
+      const [gen, setGen] = useState(1);
+      const [blocks, setBlocks] = useState<NoteBlock[]>([lec1Block]);
+      const [mode, setMode] = useState<'live' | 'edit'>('edit');
+      const [patch, setPatch] = useState<ApplyPatchOpsPayload | null>(null);
+      setHarnessState = (nextLecId, nextGen, nextBlocks, nextMode, nextPatch) => {
+        setLecId(nextLecId);
+        setGen(nextGen);
+        setBlocks(nextBlocks);
+        setMode(nextMode);
+        setPatch(nextPatch);
+      };
+      return (
+        <LivingEditor
+          lectureId={lecId}
+          revision={patch?.revision ?? 1}
+          hydrateGeneration={gen}
+          blocks={blocks}
+          pendingPatch={patch}
+          mode={mode}
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onPatchConsumed={() => setPatch(null)}
+        />
+      );
+    }
+
+    await act(async () => {
+      root!.render(<EditSwitchHarness />);
+      await Promise.resolve();
+    });
+
+    const scroller = container.querySelector('.vn-canvas-scroll') as HTMLElement;
+    expect(scroller).not.toBeNull();
+    let fakeScrollTop = 0;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1084, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 664, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => fakeScrollTop,
+      set: (v: number) => {
+        fakeScrollTop = v;
+      },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        fakeScrollTop = opts.top;
+      }
+    });
+    scroller.scrollTo = scrollToSpy as unknown as typeof scroller.scrollTo;
+
+    // 1. Scroll to scrollTop = 80 while in edit mode on Lecture A
+    await act(async () => {
+      fakeScrollTop = 80;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    // 2. Switch via HydrateState to overflowing Lecture B in edit mode; browser fires async scroll event at scrollTop=0
+    await act(async () => {
+      setHarnessState!('lec_e2', 2, [lec2Block], 'edit', null);
+      await Promise.resolve();
+    });
+    expect(fakeScrollTop).toBe(0);
+
+    // Simulate Chromium dispatching async scroll event on next frame at scrollTop=0
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(100);
+    });
+
+    // 3. Switch edit -> live: Jump to live MUST NOT be visible and subsequent live insert MUST auto-scroll
+    scrollToSpy.mockClear();
+    await act(async () => {
+      setHarnessState!('lec_e2', 2, [lec2Block], 'live', null);
+      await Promise.resolve();
+    });
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Jump to live'),
+      ),
+    ).toBeUndefined();
+
+    scrollToSpy.mockClear();
+    await act(async () => {
+      setHarnessState!('lec_e2', 2, [lec2Block, lec2Insert], 'live', {
+        lectureId: 'lec_e2',
+        revision: 2,
+        mutations: [{ type: 'insert', afterBlockId: 'e2_b1', block: lec2Insert }],
+      });
+      await Promise.resolve();
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ top: 1084, behavior: 'auto' }));
+  });
+
+  it('re-pins to post-portal bottom on live cross-lecture switch when prose ResizeObserver expands and ignores resize when scrolled up', async () => {
+    let resizeCallback: ResizeObserverCallback | null = null;
+    const observeSpy = vi.fn();
+    const disconnectSpy = vi.fn();
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = cb;
+      }
+      observe = observeSpy;
+      unobserve = vi.fn();
+      disconnect = disconnectSpy;
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const lec1Block = makeBlock({ id: 'r1_b1', lectureId: 'lec_r1', contentMd: 'Lecture R1' });
+    const lec2Code = makeBlock({
+      id: 'r2_code',
+      lectureId: 'lec_r2',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int main() { return 0; }',
+    });
+
+    let setHarnessState:
+      | ((lecId: string, gen: number, blocks: NoteBlock[]) => void)
+      | null = null;
+
+    function ResizeHarness() {
+      const [lecId, setLecId] = useState('lec_r1');
+      const [gen, setGen] = useState(1);
+      const [blocks, setBlocks] = useState<NoteBlock[]>([lec1Block]);
+      setHarnessState = (nextLecId, nextGen, nextBlocks) => {
+        setLecId(nextLecId);
+        setGen(nextGen);
+        setBlocks(nextBlocks);
+      };
+      return (
+        <LivingEditor
+          lectureId={lecId}
+          revision={1}
+          hydrateGeneration={gen}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />
+      );
+    }
+
+    await act(async () => {
+      root!.render(<ResizeHarness />);
+      await Promise.resolve();
+    });
+
+    expect(observeSpy).toHaveBeenCalled();
+
+    const scroller = container.querySelector('.vn-canvas-scroll') as HTMLElement;
+    let fakeScrollHeight = 1200;
+    let fakeScrollTop = 0;
+    Object.defineProperty(scroller, 'scrollHeight', {
+      get: () => fakeScrollHeight,
+      configurable: true,
+    });
+    Object.defineProperty(scroller, 'clientHeight', { value: 687, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => fakeScrollTop,
+      set: (v: number) => {
+        fakeScrollTop = v;
+      },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        fakeScrollTop = Math.max(0, Math.min(opts.top, fakeScrollHeight - 687));
+      }
+    });
+    scroller.scrollTo = scrollToSpy as unknown as typeof scroller.scrollTo;
+
+    // 1. Scroll up in Lecture 1
+    await act(async () => {
+      fakeScrollTop = 40;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    // 2. Switch to Lecture 2 before ReactNodeViewRenderer portals expand scrollHeight:
+    //    Initially scrollHeight <= clientHeight (600 <= 687), so scrollTo clamps scrollTop to 0.
+    //    Then portals mount -> scrollHeight grows to 2021 -> async pre-portal scroll event fires at scrollTop=0 -> ResizeObserver fires.
+    fakeScrollHeight = 600;
+    scrollToSpy.mockClear();
+    await act(async () => {
+      setHarnessState!('lec_r2', 2, [lec2Code]);
+      await Promise.resolve();
+    });
+    expect(fakeScrollTop).toBe(0);
+
+    await act(async () => {
+      fakeScrollHeight = 2021;
+      // Async browser scroll event from 40 -> 0 arrives after portals grew scrollHeight
+      scroller.dispatchEvent(new Event('scroll'));
+      // ResizeObserver notifies that prose host grew after portals mounted
+      resizeCallback?.([], {} as ResizeObserver);
+      vi.advanceTimersByTime(50);
+      await Promise.resolve();
+    });
+
+    expect(fakeScrollTop).toBe(2021 - 687);
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Jump to live'),
+      ),
+    ).toBeUndefined();
+
+    // 3. When user IS scrolled up (!pinned), ResizeObserver MUST do nothing (0.0px jump)
+    await act(async () => {
+      fakeScrollTop = 100;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    scrollToSpy.mockClear();
+    await act(async () => {
+      fakeScrollHeight = 2300;
+      resizeCallback?.([], {} as ResizeObserver);
+    });
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    expect(fakeScrollTop).toBe(100);
+  });
 });

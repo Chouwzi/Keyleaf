@@ -442,6 +442,305 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     expect(distFromBottom).toBeLessThanOrEqual(32);
   });
 
+  test('UX-7 regression: edit-mode cross-lecture switch preserves pinned on Edit->Read and auto-scrolls on live insert', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makeEditLectureState = (lectureId: string, title: string, prefix: string) => {
+      const blocks = Array.from({ length: 18 }, (_, i) => ({
+        id: `${prefix}_${i}`,
+        lectureId,
+        sortKey: `a${String(i).padStart(2, '0')}`,
+        type: 'paragraph',
+        contentMd: `${title} paragraph ${i + 1}: Explaining red-black tree rotations and invariants.`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: i * 4000,
+        audioEndMs: (i + 1) * 4000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      }));
+      return {
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_edit_cross',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_edit_cross',
+          lectures: [
+            {
+              id: 'lec_edit_a',
+              courseId: 'c_edit_cross',
+              title: 'Edit Lecture A',
+              startedAt: 1,
+              endedAt: 2,
+              durationMs: 72_000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+            {
+              id: 'lec_edit_b',
+              courseId: 'c_edit_cross',
+              title: 'Edit Lecture B',
+              startedAt: 3,
+              endedAt: null,
+              durationMs: 72_000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+          ],
+          activeLectureId: lectureId,
+          blocks,
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: null,
+            captureState: 'IDLE',
+            elapsedMs: 0,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      };
+    };
+
+    await page.evaluate((msg) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+    }, makeEditLectureState('lec_edit_a', 'Edit Lecture A', 'ea'));
+    await expect(page.getByText('Edit Lecture A paragraph 18:')).toBeVisible();
+
+    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 80;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    await page.evaluate((msg) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+    }, makeEditLectureState('lec_edit_b', 'Edit Lecture B', 'eb'));
+    await expect(page.getByText('Edit Lecture B paragraph 18:')).toBeVisible();
+
+    await page.waitForTimeout(100);
+    await page.getByRole('radio', { name: 'Read' }).click();
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_edit_b',
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'eb_17',
+              block: {
+                id: 'eb_live_19',
+                lectureId: 'lec_edit_b',
+                sortKey: 'z9',
+                type: 'paragraph',
+                contentMd: 'Post edit-switch live insert line 19.',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 75_000,
+                audioEndMs: 77_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    await expect(page.locator('[data-block-id="eb_live_19"]')).toBeVisible();
+    const distFromBottom = await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    });
+    expect(distFromBottom).toBeLessThanOrEqual(32);
+  });
+
+  test('UX-7 regression: live cross-lecture switch to tall CodeBlockNode lecture lands pinned at bottom without Jump to live', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const plainBlocksA = Array.from({ length: 24 }, (_, i) => ({
+      id: `pa_${i}`,
+      lectureId: 'lec_plain_a',
+      sortKey: `a${String(i).padStart(2, '0')}`,
+      type: 'paragraph',
+      contentMd: `Plain Lecture A paragraph ${i + 1}: Reviewing binary tree traversal and balanced search invariants.`,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: i * 3000,
+      audioEndMs: (i + 1) * 3000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: Date.now(),
+    }));
+
+    const tallBlocksB = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `tb_p_${i}`,
+        lectureId: 'lec_tall_b',
+        sortKey: `a${String(i).padStart(2, '0')}`,
+        type: 'paragraph',
+        contentMd: `Tall Lecture B short line ${i + 1}.`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: i * 2000,
+        audioEndMs: (i + 1) * 2000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `tb_code_${i}`,
+        lectureId: 'lec_tall_b',
+        sortKey: `b${String(i).padStart(2, '0')}`,
+        type: 'code',
+        contentMd: Array.from({ length: 12 }, (__, ln) => `int step_${i}_${ln}(int x) { return x + ${ln}; }`).join('\n'),
+        codeLang: 'cpp',
+        calloutKind: null,
+        audioStartMs: 25_000 + i * 5000,
+        audioEndMs: 30_000 + i * 5000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      })),
+    ];
+
+    const makePayload = (lectureId: string, blocks: unknown[]) => ({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [
+          {
+            id: 'c_tall',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_tall',
+        lectures: [
+          {
+            id: 'lec_plain_a',
+            courseId: 'c_tall',
+            title: 'Plain Lecture A',
+            startedAt: 1,
+            endedAt: null,
+            durationMs: 60_000,
+            audioPath: '',
+            status: 'RECORDING',
+          },
+          {
+            id: 'lec_tall_b',
+            courseId: 'c_tall',
+            title: 'Tall Code Lecture B',
+            startedAt: 2,
+            endedAt: null,
+            durationMs: 60_000,
+            audioPath: '',
+            status: 'RECORDING',
+          },
+        ],
+        activeLectureId: lectureId,
+        blocks,
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId,
+          captureState: 'RECORDING',
+          elapsedMs: 60_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    await page.evaluate((msg) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+    }, makePayload('lec_plain_a', plainBlocksA));
+    await expect(page.getByText('Plain Lecture A paragraph 24:')).toBeVisible();
+
+    // Scroll up in Lecture A -> Jump to live visible
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 40;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toBeVisible();
+
+    // Switch to tall CodeBlockNode Lecture B -> wait 200ms -> must be pinned at bottom without Jump to live
+    await page.evaluate((msg) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+    }, makePayload('lec_tall_b', tallBlocksB));
+    await expect(page.locator('[data-block-id="tb_code_3"]')).toBeVisible();
+    await page.waitForTimeout(200);
+
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
+    const distFromBottom = await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    });
+    expect(distFromBottom).toBeLessThanOrEqual(32);
+  });
+
   test('Flow E & F (UX-9): Audio replay bar, Read/Edit Math & Code popovers, Export, and Search', async ({
     page,
   }) => {

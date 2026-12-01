@@ -125,6 +125,7 @@ export function LivingEditor({
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const prevModeRef = useRef(mode);
 
   const editDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedLectureRef = useRef<string | null | undefined>(undefined);
@@ -209,6 +210,8 @@ export function LivingEditor({
 
     const anchorCtrl = new ScrollAnchorController({
       scrollElement: scrollEl,
+      contentElement: proseHostRef.current,
+      liveMode: modeRef.current === 'live',
       onPinnedChange: setIsPinned,
       onSaveAnchor: (blockId) => {
         if (lectureIdRef.current) {
@@ -225,6 +228,16 @@ export function LivingEditor({
       scrollAnchorRef.current = null;
     };
   }, [onSaveAnchor]);
+
+  // Keep ScrollAnchorController liveMode in sync and snap to bottom on edit -> live when pinned
+  useEffect(() => {
+    const prevMode = prevModeRef.current;
+    prevModeRef.current = mode;
+    scrollAnchorRef.current?.setLiveMode(mode === 'live');
+    if (prevMode === 'edit' && mode === 'live' && scrollAnchorRef.current?.isPinned()) {
+      scrollAnchorRef.current.notifyContentMutated(true);
+    }
+  }, [mode]);
 
   // Hydrate full document ONLY on lectureId or hydrateGeneration changes (never during/after ApplyPatchOps)
   useEffect(() => {
@@ -251,11 +264,26 @@ export function LivingEditor({
       scrollAnchorRef.current?.resetPinned(true);
       if (modeRef.current === 'live') {
         scrollAnchorRef.current?.notifyContentMutated(true);
+        const targetLectureId = lectureId;
+        queueMicrotask(() => {
+          const syncAfterPortals = () => {
+            if (
+              hydratedLectureRef.current === targetLectureId &&
+              modeRef.current === 'live' &&
+              scrollAnchorRef.current?.isPinned()
+            ) {
+              scrollAnchorRef.current.notifyContentMutated(true);
+            }
+          };
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(syncAfterPortals);
+          } else {
+            syncAfterPortals();
+          }
+        });
       } else {
         scrollAnchorRef.current?.refreshObservedBlocks();
-        if (scrollContainerRef.current) {
-          scrollContainerRef.current.scrollTop = 0;
-        }
+        scrollAnchorRef.current?.resetToTop();
       }
       return;
     }
