@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { Editor } from '@tiptap/core';
-import { act, useState } from 'react';
+import { act, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
@@ -651,5 +651,181 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     await renderTheme('light');
     const backToLightPre = container.querySelector('[data-block-id="b_code"] pre.shiki');
     expect(backToLightPre?.className).toContain('github-light');
+  });
+
+  it('syncs CodeBlockView theme in the same React commit (before passive effects) and skips redundant setContent on theme-only HydrateState', { timeout: 15_000 }, async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const codeBlock = makeBlock({
+      id: 'b_code',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int height(Node* n) {\n  return n ? n->height : 0;\n}',
+    });
+
+    const layoutObserved: Array<{ theme: 'light' | 'dark'; preClass: string }> = [];
+    let setThemeState: ((next: 'light' | 'dark', nextGen: number) => void) | null = null;
+
+    function ThemeSyncHarness() {
+      const [theme, setTheme] = useState<'light' | 'dark'>('light');
+      const [gen, setGen] = useState(1);
+      setThemeState = (next, nextGen) => {
+        setTheme(next);
+        setGen(nextGen);
+      };
+
+      useLayoutEffect(() => {
+        const pre = container?.querySelector('[data-block-id="b_code"] pre.shiki');
+        if (pre) {
+          layoutObserved.push({ theme, preClass: pre.className });
+        }
+      }, [theme]);
+
+      return (
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={gen}
+          blocks={[codeBlock]}
+          pendingPatch={null}
+          mode="live"
+          theme={theme}
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />
+      );
+    }
+
+    await act(async () => {
+      root!.render(<ThemeSyncHarness />);
+      await Promise.resolve();
+    });
+
+    const codeBlockElBefore = container.querySelector('[data-block-id="b_code"]');
+    expect(codeBlockElBefore).not.toBeNull();
+    layoutObserved.length = 0;
+
+    // Trigger theme-only HydrateState (gen=2, identical blocks, theme='dark')
+    await act(async () => {
+      setThemeState!('dark', 2);
+      await Promise.resolve();
+    });
+
+    // Must already be github-dark during Commit 1 useLayoutEffect (before passive useEffect)
+    expect(layoutObserved.some((e) => e.theme === 'dark' && e.preClass.includes('github-dark'))).toBe(true);
+    // Must NOT tear down & remount CodeBlockNode via redundant setContent
+    expect(container.querySelector('[data-block-id="b_code"]')).toBe(codeBlockElBefore);
+  });
+
+  it('resets ScrollAnchorController.pinned when switching lectureId so Jump to live and auto-scroll work in the new lecture', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const lec1Block = makeBlock({ id: 'l1_b1', lectureId: 'lec_1', contentMd: 'Lecture 1 block' });
+    const lec2Block = makeBlock({ id: 'l2_b1', lectureId: 'lec_2', contentMd: 'Lecture 2 block' });
+    const lec2Insert = makeBlock({ id: 'l2_b2', lectureId: 'lec_2', sortKey: 'a1', contentMd: 'Lecture 2 appended', revision: 2 });
+
+    let setHarnessState:
+      | ((lecId: string, gen: number, blocks: NoteBlock[], patch: ApplyPatchOpsPayload | null) => void)
+      | null = null;
+
+    function CrossLectureScrollHarness() {
+      const [lecId, setLecId] = useState('lec_1');
+      const [gen, setGen] = useState(1);
+      const [blocks, setBlocks] = useState<NoteBlock[]>([lec1Block]);
+      const [patch, setPatch] = useState<ApplyPatchOpsPayload | null>(null);
+      setHarnessState = (nextLecId, nextGen, nextBlocks, nextPatch) => {
+        setLecId(nextLecId);
+        setGen(nextGen);
+        setBlocks(nextBlocks);
+        setPatch(nextPatch);
+      };
+      return (
+        <LivingEditor
+          lectureId={lecId}
+          revision={patch?.revision ?? 1}
+          hydrateGeneration={gen}
+          blocks={blocks}
+          pendingPatch={patch}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onPatchConsumed={() => setPatch(null)}
+        />
+      );
+    }
+
+    await act(async () => {
+      root!.render(<CrossLectureScrollHarness />);
+      await Promise.resolve();
+    });
+
+    const scroller = container.querySelector('.vn-canvas-scroll') as HTMLElement;
+    expect(scroller).not.toBeNull();
+    let fakeScrollTop = 0;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 400, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => fakeScrollTop,
+      set: (v: number) => {
+        fakeScrollTop = v;
+      },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        fakeScrollTop = opts.top;
+      }
+    });
+    scroller.scrollTo = scrollToSpy as unknown as typeof scroller.scrollTo;
+
+    // 1. Scroll up in Lecture 1 -> Jump to live becomes visible
+    await act(async () => {
+      fakeScrollTop = 60;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Jump to live'),
+      ),
+    ).toBeDefined();
+
+    // 2. Switch to Lecture 2 -> Jump to live resets to pinned (hidden), then scrolling up in Lecture 2 MUST show Jump to live
+    await act(async () => {
+      setHarnessState!('lec_2', 2, [lec2Block], null);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fakeScrollTop = 60;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    const jumpBtnInLec2 = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Jump to live'),
+    );
+    expect(jumpBtnInLec2).toBeDefined();
+
+    // 3. Click Jump to live -> pins again -> subsequent live insert auto-scrolls to bottom
+    scrollToSpy.mockClear();
+    await act(async () => {
+      jumpBtnInLec2!.click();
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ top: 1200 }));
+
+    scrollToSpy.mockClear();
+    await act(async () => {
+      setHarnessState!('lec_2', 2, [lec2Block, lec2Insert], {
+        lectureId: 'lec_2',
+        revision: 2,
+        mutations: [{ type: 'insert', afterBlockId: 'l2_b1', block: lec2Insert }],
+      });
+      await Promise.resolve();
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ top: 1200, behavior: 'auto' }));
   });
 });

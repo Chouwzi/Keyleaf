@@ -338,6 +338,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     // 2. Toggle Light -> Dark
     await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-dark/);
 
     const dark = await measureCodeTokens();
     expect(dark.preClass).toContain('github-dark');
@@ -351,6 +352,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     // 3. Toggle Dark -> Light
     await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-light/);
 
     const backLight = await measureCodeTokens();
     expect(backLight.preClass).toContain('github-light');

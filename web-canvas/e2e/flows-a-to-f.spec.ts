@@ -283,6 +283,165 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="scroll_b_15"]')).toHaveCount(0, { timeout: 1000 });
   });
 
+  test('UX-7 regression: switching from scrolled-up lecture to live lecture resets ScrollAnchorController and preserves Jump to live + auto-scroll', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makeLectureState = (lectureId: string, title: string, prefix: string) => {
+      const blocks = Array.from({ length: 18 }, (_, i) => ({
+        id: `${prefix}_${i}`,
+        lectureId,
+        sortKey: `a${String(i).padStart(2, '0')}`,
+        type: 'paragraph',
+        contentMd: `${title} paragraph ${i + 1}: Analyzing graph traversal invariants and runtime complexity.`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: i * 4000,
+        audioEndMs: (i + 1) * 4000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      }));
+      return {
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_cross',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_cross',
+          lectures: [
+            {
+              id: 'lec_cross_a',
+              courseId: 'c_cross',
+              title: 'Lecture Alpha',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 72_000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+            {
+              id: 'lec_cross_b',
+              courseId: 'c_cross',
+              title: 'Lecture Beta',
+              startedAt: 2,
+              endedAt: null,
+              durationMs: 72_000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: lectureId,
+          blocks,
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId,
+            captureState: 'RECORDING',
+            elapsedMs: 72_000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      };
+    };
+
+    // 1. Hydrate Lecture Alpha and scroll up -> Jump to live visible
+    await page.evaluate((msg) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+    }, makeLectureState('lec_cross_a', 'Lecture Alpha', 'ca'));
+    await expect(page.getByText('Lecture Alpha paragraph 18:')).toBeVisible();
+
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 60;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toBeVisible();
+
+    // 2. Switch via HydrateState to Lecture Beta -> scroll up -> Jump to live MUST appear
+    await page.evaluate((msg) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+    }, makeLectureState('lec_cross_b', 'Lecture Beta', 'cb'));
+    await expect(page.getByText('Lecture Beta paragraph 18:')).toBeVisible();
+
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 60;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toBeVisible();
+
+    // 3. Click Jump to live -> inject live insert -> auto-scrolls to bottom
+    await page.getByRole('button', { name: 'Jump to live' }).click();
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_cross_b',
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'cb_17',
+              block: {
+                id: 'cb_live_19',
+                lectureId: 'lec_cross_b',
+                sortKey: 'z9',
+                type: 'paragraph',
+                contentMd: 'Lecture Beta live auto-scroll check line 19.',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 75_000,
+                audioEndMs: 77_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    await expect(page.locator('[data-block-id="cb_live_19"]')).toBeVisible();
+    const distFromBottom = await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    });
+    expect(distFromBottom).toBeLessThanOrEqual(32);
+  });
+
   test('Flow E & F (UX-9): Audio replay bar, Read/Edit Math & Code popovers, Export, and Search', async ({
     page,
   }) => {

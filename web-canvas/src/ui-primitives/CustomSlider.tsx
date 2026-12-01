@@ -99,7 +99,6 @@ export function CustomSlider({
 
   return (
     <div
-      ref={trackRef}
       role="slider"
       tabIndex={disabled ? -1 : 0}
       aria-label={ariaLabel}
@@ -116,41 +115,43 @@ export function CustomSlider({
       }}
       onKeyDown={handleKeyDown}
       className={cn(
-        'relative flex min-h-[44px] w-full cursor-pointer items-center select-none',
+        'relative flex min-h-[44px] w-full cursor-pointer items-center overflow-x-clip px-2 select-none',
         disabled && 'opacity-45 cursor-not-allowed',
         className,
       )}
       style={{ touchAction: 'none' }}
     >
-      <div
-        className="relative h-1 w-full overflow-hidden rounded-full"
-        style={{
-          backgroundColor: 'var(--bg-subtle)',
-          border: '1px solid var(--border-hairline)',
-        }}
-      >
+      <div ref={trackRef} className="relative flex w-full items-center">
         <div
-          className="h-full w-full origin-left"
+          className="relative h-1 w-full overflow-hidden rounded-full"
           style={{
-            backgroundColor: 'var(--accent)',
-            transform: `scaleX(${ratio})`,
+            backgroundColor: 'var(--bg-subtle)',
+            border: '1px solid var(--border-hairline)',
           }}
-        />
-      </div>
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0"
-        style={{
-          transform: `translateX(${ratio * 100}%)`,
-        }}
-      >
+        >
+          <div
+            className="h-full w-full origin-left"
+            style={{
+              backgroundColor: 'var(--accent)',
+              transform: `scaleX(${ratio})`,
+            }}
+          />
+        </div>
         <div
-          className="absolute top-1/2 -left-[7px] size-3.5 -translate-y-1/2 rounded-full"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
           style={{
-            backgroundColor: 'var(--accent)',
-            border: '2px solid var(--bg-elevated)',
+            transform: `translateX(${ratio * 100}%)`,
           }}
-        />
+        >
+          <div
+            className="absolute top-1/2 -left-[7px] size-3.5 -translate-y-1/2 rounded-full"
+            style={{
+              backgroundColor: 'var(--accent)',
+              border: '2px solid var(--bg-elevated)',
+            }}
+          />
+        </div>
       </div>
     </div>
   );

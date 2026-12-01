@@ -219,6 +219,46 @@ describe('ui-primitives', () => {
     expect(thumbWrapper?.style.left).toBe('');
   });
 
+  it('CustomSlider clips horizontal overflow at ratio=1 and maps pointer clicks along inner trackRef', () => {
+    const onChange = vi.fn();
+    const el = mount(
+      <CustomSlider
+        value={60_000}
+        max={60_000}
+        ariaLabel="Audio position"
+        ariaValueText="01:00 of 01:00"
+        onChange={onChange}
+      />,
+    );
+
+    const slider = el.querySelector('[role="slider"]') as HTMLElement;
+    expect(slider.className).toContain('overflow-x-clip');
+    expect(slider.className).toContain('px-2');
+
+    const thumbWrapper = slider.querySelector('[aria-hidden="true"]') as HTMLElement;
+    expect(thumbWrapper.style.transform).toBe('translateX(100%)');
+
+    const trackParent = thumbWrapper.parentElement as HTMLElement;
+    vi.spyOn(trackParent, 'getBoundingClientRect').mockReturnValue({
+      left: 100,
+      width: 200,
+      top: 0,
+      right: 300,
+      bottom: 44,
+      height: 44,
+      x: 100,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    act(() => {
+      slider.dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, clientX: 200, pointerId: 1 }),
+      );
+    });
+    expect(onChange).toHaveBeenCalledWith(30_000);
+  });
+
   it('SegmentedControl switches active radio with ArrowRight', () => {
     function SegHarness() {
       const [mode, setMode] = useState<'read' | 'edit'>('read');

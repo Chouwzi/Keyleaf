@@ -1,14 +1,18 @@
 import type { Editor } from '@tiptap/core';
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 import type { AppTheme } from '../../bridge-client/types';
 
+export const EditorThemeContext = createContext<AppTheme | null>(null);
+
 export function useEditorTheme(editor: Editor, getTheme: () => AppTheme): AppTheme {
-  const [theme, setTheme] = useState<AppTheme>(() => getTheme());
+  const ctxTheme = useContext(EditorThemeContext);
+  const [txTheme, setTxTheme] = useState<AppTheme>(() => getTheme());
 
   useEffect(() => {
-    setTheme(getTheme());
+    if (ctxTheme !== null) return;
+    setTxTheme(getTheme());
     const sync = () => {
-      setTheme(getTheme());
+      setTxTheme(getTheme());
     };
     editor.on('transaction', sync);
     editor.on('update', sync);
@@ -16,7 +20,7 @@ export function useEditorTheme(editor: Editor, getTheme: () => AppTheme): AppThe
       editor.off('transaction', sync);
       editor.off('update', sync);
     };
-  }, [editor, getTheme]);
+  }, [editor, getTheme, ctxTheme]);
 
-  return theme;
+  return ctxTheme ?? txTheme;
 }

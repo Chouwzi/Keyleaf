@@ -11,6 +11,7 @@ import { InlineMathNode } from './extensions/InlineMathNode';
 import { MathBlockNode } from './extensions/MathBlockNode';
 import { createStarterExtension } from './extensions/starterConfig';
 import { TelexGuardExtension } from './extensions/telexGuard';
+import { EditorThemeContext } from './extensions/useEditorTheme';
 import { DiffEngine } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -25,7 +26,12 @@ import {
 import type { LivingEditorProps } from './types';
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
-  return `${lectureId ?? ''}:${blocks.map((b) => `${b.id}:${b.revision}:${b.contentMd}`).join('|')}`;
+  return `${lectureId ?? ''}:${blocks
+    .map(
+      (b) =>
+        `${b.id}:${b.revision}:${b.type}:${b.codeLang ?? ''}:${b.calloutKind ?? ''}:${b.status}:${b.contentMd}`,
+    )
+    .join('|')}`;
 }
 
 export interface CreateLivingEditorOptions {
@@ -242,8 +248,15 @@ export function LivingEditor({
       blocksSignatureRef.current = sig;
       appliedPatchRevisionRef.current = -1;
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-      setIsPinned(true);
-      scrollAnchorRef.current?.refreshObservedBlocks();
+      scrollAnchorRef.current?.resetPinned(true);
+      if (modeRef.current === 'live') {
+        scrollAnchorRef.current?.notifyContentMutated(true);
+      } else {
+        scrollAnchorRef.current?.refreshObservedBlocks();
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = 0;
+        }
+      }
       return;
     }
 
@@ -251,8 +264,11 @@ export function LivingEditor({
       if (hydrateGeneration === hydratedGenRef.current) return;
       if (pendingPatch) return;
       hydratedGenRef.current = hydrateGeneration;
-      blocksSignatureRef.current = sig;
       appliedPatchRevisionRef.current = -1;
+      if (sig === blocksSignatureRef.current) {
+        return;
+      }
+      blocksSignatureRef.current = sig;
       if (modeRef.current === 'live') {
         diffEngineRef.current?.dispose();
         pendingReplacementsRef.current.clear();
@@ -437,7 +453,9 @@ export function LivingEditor({
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
-          <EditorContent editor={editor} />
+          <EditorThemeContext.Provider value={theme}>
+            <EditorContent editor={editor} />
+          </EditorThemeContext.Provider>
         </div>
       </div>
 

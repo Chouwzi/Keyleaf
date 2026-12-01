@@ -25,6 +25,11 @@ export class ScrollAnchorController {
     return this.pinned;
   }
 
+  resetPinned(pinned = true): void {
+    this.pinned = pinned;
+    this.onPinnedChange(pinned);
+  }
+
   scrollToBottom(behavior: ScrollBehavior = 'smooth'): void {
     this.pinned = true;
     this.onPinnedChange(true);
