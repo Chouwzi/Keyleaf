@@ -280,4 +280,82 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
 
     expect(externalRequests).toEqual([]);
   });
+
+  test('UX-4 regression: CodeBlockNode live Light <-> Dark <-> Light toggle updates Shiki colors with >= 4.5:1 contrast', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const measureCodeTokens = async () =>
+      page.evaluate(() => {
+        const parseRgba = (css: string): [number, number, number, number] => {
+          const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+          if (!m) return [0, 0, 0, 1];
+          return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? Number(m[4]) : 1];
+        };
+        const luminance = (rgb: [number, number, number]) => {
+          const c = rgb.map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+        };
+        const contrastRatio = (fg: [number, number, number], bg: [number, number, number]) => {
+          const l1 = luminance(fg);
+          const l2 = luminance(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+
+        const card = document.querySelector('[data-block-id="blk_8"] .vn-code-card') as HTMLElement;
+        const pre = document.querySelector('[data-block-id="blk_8"] pre.shiki') as HTMLElement;
+        const cardBg = parseRgba(getComputedStyle(card).backgroundColor);
+        const spans = Array.from(pre.querySelectorAll<HTMLElement>('span[style*="color"]'));
+        const tokens = spans.map((span) => {
+          const colorStr = getComputedStyle(span).color;
+          const fg = parseRgba(colorStr);
+          return {
+            text: span.textContent ?? '',
+            color: colorStr,
+            ratio: contrastRatio([fg[0], fg[1], fg[2]], [cardBg[0], cardBg[1], cardBg[2]]),
+          };
+        });
+        return {
+          preClass: pre.className,
+          cardBg: getComputedStyle(card).backgroundColor,
+          tokens,
+        };
+      });
+
+    // 1. Light mode initial state
+    const light = await measureCodeTokens();
+    expect(light.preClass).toContain('github-light');
+    expect(light.tokens.length).toBeGreaterThan(0);
+    for (const tok of light.tokens) {
+      expect(tok.ratio, `Light token "${tok.text}" (${tok.color}) on ${light.cardBg}`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // 2. Toggle Light -> Dark
+    await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+    const dark = await measureCodeTokens();
+    expect(dark.preClass).toContain('github-dark');
+    expect(dark.cardBg).toBe('rgb(22, 25, 32)');
+    expect(dark.tokens.length).toBeGreaterThan(0);
+    for (const tok of dark.tokens) {
+      expect(tok.color).not.toBe('rgb(36, 41, 46)');
+      expect(tok.ratio, `Dark token "${tok.text}" (${tok.color}) on ${dark.cardBg}`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // 3. Toggle Dark -> Light
+    await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+    const backLight = await measureCodeTokens();
+    expect(backLight.preClass).toContain('github-light');
+    for (const tok of backLight.tokens) {
+      expect(tok.ratio, `Restored light token "${tok.text}" (${tok.color}) on ${backLight.cardBg}`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
 });

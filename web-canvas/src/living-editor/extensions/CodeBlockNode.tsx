@@ -18,6 +18,7 @@ import {
 import { formatTimestampMs } from '../types';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
+import { useEditorTheme } from './useEditorTheme';
 
 export interface CodeBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
@@ -37,7 +38,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as CodeBlockNodeOptions;
-  const theme = opts.getTheme();
+  const theme = useEditorTheme(editor, opts.getTheme);
 
   const [copied, setCopied] = useState(false);
   const [popoverOpen, setPopoverOpen] = useState(false);

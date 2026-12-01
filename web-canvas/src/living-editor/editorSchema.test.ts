@@ -399,4 +399,46 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
       { type: 'text', text: ' end' },
     ]);
   });
+
+  it('parseInlineMarkdown runs in strict O(n) (<20ms) on repeated [ and unclosed ]( inputs', () => {
+    vi.useRealTimers();
+
+    const t0 = performance.now();
+    const bracketsOnly = parseInlineMarkdown('['.repeat(20_000));
+    const elapsedBrackets = performance.now() - t0;
+    expect(elapsedBrackets).toBeLessThan(20);
+    expect(bracketsOnly).toEqual([{ type: 'text', text: '['.repeat(20_000) }]);
+
+    const input2 = '['.repeat(5000) + '](' + 'a'.repeat(5000);
+    const t1 = performance.now();
+    const bracketsUnclosedHref = parseInlineMarkdown(input2);
+    const elapsed2 = performance.now() - t1;
+    expect(elapsed2).toBeLessThan(20);
+    expect(bracketsUnclosedHref).toEqual([{ type: 'text', text: input2 }]);
+
+    const input3 = '[x]('.repeat(5000);
+    const t2 = performance.now();
+    const repeatedOpenLinks = parseInlineMarkdown(input3);
+    const elapsed3 = performance.now() - t2;
+    expect(elapsed3).toBeLessThan(20);
+    expect(repeatedOpenLinks).toEqual([{ type: 'text', text: input3 }]);
+
+    const input4 = '[[[a] [b](https://example.com/ok) and [broken](http://x.com [c](https://y.com/3)';
+    expect(parseInlineMarkdown(input4)).toEqual([
+      { type: 'text', text: '[[[a] ' },
+      { type: 'text', text: 'b', marks: [{ type: 'link', attrs: { href: 'https://example.com/ok' } }] },
+      { type: 'text', text: ' and [broken](http://x.com ' },
+      { type: 'text', text: 'c', marks: [{ type: 'link', attrs: { href: 'https://y.com/3' } }] },
+    ]);
+  });
+
+  it('highlightCodeSync replaces low-contrast Shiki tokens with WCAG AA >= 4.5:1 alternatives', { timeout: 15_000 }, () => {
+    // Prime highlighter grammar then check both calls
+    highlightCodeSync('int x = 0;', 'cpp', 'light');
+    const lightHtml = highlightCodeSync('int height(Node* n) {\n  return n ? n->height : 0;\n}', 'cpp', 'light');
+    expect(lightHtml.toLowerCase()).not.toContain('#e36209');
+
+    const darkHtml = highlightCodeSync('int x = 0; // comment', 'cpp', 'dark');
+    expect(darkHtml.toLowerCase()).not.toContain('#6a737d');
+  });
 });

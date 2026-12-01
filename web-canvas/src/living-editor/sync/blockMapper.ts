@@ -5,36 +5,115 @@ import type { BlockType, NoteBlock } from '../../bridge-client/types';
 const INLINE_SIMPLE_TOKEN_RE =
   /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$))/g;
 
+interface LineParenCache {
+  start: number;
+  end: number;
+  matches: Map<number, number>;
+}
+
+function buildLineParenCache(raw: string, start: number, lineEnd: number): LineParenCache {
+  const matches = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = start; i < lineEnd; i += 1) {
+    const ch = raw[i];
+    if (ch === '(') {
+      stack.push(i);
+    } else if (ch === ')') {
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        matches.set(openIdx, i);
+      }
+    }
+  }
+  return { start, end: lineEnd, matches };
+}
+
+type MarkdownLinkAttempt =
+  | { ok: true; label: string; href: string; endIdx: number }
+  | { ok: false; skipBracketsBefore: number; lineParenCache?: LineParenCache };
+
 function tryParseMarkdownLink(
   raw: string,
   startIdx: number,
-): { label: string; href: string; endIdx: number } | null {
-  if (raw[startIdx] !== '[') return null;
+  lineParenCache?: LineParenCache,
+): MarkdownLinkAttempt {
+  if (raw[startIdx] !== '[') {
+    return { ok: false, skipBracketsBefore: startIdx + 1, lineParenCache };
+  }
   let closeBracket = -1;
+  let lineEnd = raw.length;
   for (let i = startIdx + 1; i < raw.length; i += 1) {
     const ch = raw[i];
-    if (ch === '\n') return null;
+    if (ch === '\n') {
+      lineEnd = i;
+      break;
+    }
     if (ch === ']') {
       closeBracket = i;
       break;
     }
   }
+  if (closeBracket === -1) {
+    return {
+      ok: false,
+      skipBracketsBefore: lineEnd < raw.length ? lineEnd + 1 : raw.length,
+      lineParenCache,
+    };
+  }
   if (closeBracket <= startIdx + 1 || raw[closeBracket + 1] !== '(') {
-    return null;
+    return {
+      ok: false,
+      skipBracketsBefore: closeBracket + 1,
+      lineParenCache,
+    };
+  }
+
+  const openParenIdx = closeBracket + 1;
+  const hrefStart = closeBracket + 2;
+
+  if (
+    lineParenCache &&
+    openParenIdx >= lineParenCache.start &&
+    openParenIdx < lineParenCache.end
+  ) {
+    const closeParenIdx = lineParenCache.matches.get(openParenIdx);
+    if (closeParenIdx !== undefined && closeParenIdx > hrefStart) {
+      return {
+        ok: true,
+        label: raw.slice(startIdx + 1, closeBracket),
+        href: raw.slice(hrefStart, closeParenIdx),
+        endIdx: closeParenIdx + 1,
+      };
+    }
+    return {
+      ok: false,
+      skipBracketsBefore: closeBracket + 1,
+      lineParenCache,
+    };
   }
 
   let depth = 1;
-  const hrefStart = closeBracket + 2;
+  let hrefLineEnd = raw.length;
   for (let j = hrefStart; j < raw.length; j += 1) {
     const ch = raw[j];
-    if (ch === '\n') return null;
+    if (ch === '\n') {
+      hrefLineEnd = j;
+      break;
+    }
     if (ch === '(') {
       depth += 1;
     } else if (ch === ')') {
       depth -= 1;
       if (depth === 0) {
-        if (j === hrefStart) return null;
+        if (j === hrefStart) {
+          return {
+            ok: false,
+            skipBracketsBefore: closeBracket + 1,
+            lineParenCache,
+          };
+        }
         return {
+          ok: true,
           label: raw.slice(startIdx + 1, closeBracket),
           href: raw.slice(hrefStart, j),
           endIdx: j + 1,
@@ -42,7 +121,12 @@ function tryParseMarkdownLink(
       }
     }
   }
-  return null;
+
+  return {
+    ok: false,
+    skipBracketsBefore: closeBracket + 1,
+    lineParenCache: buildLineParenCache(raw, openParenIdx, hrefLineEnd),
+  };
 }
 
 function pushSimpleToken(nodes: JSONContent[], token: string): void {
@@ -84,27 +168,42 @@ export function parseInlineMarkdown(raw: string): JSONContent[] {
   const nodes: JSONContent[] = [];
   let textStart = 0;
   let scanPos = 0;
+  let skipBracketsBefore = 0;
+  let cachedSimpleMatch: RegExpExecArray | null = null;
+  let simpleDone = false;
+  let lineParenCache: LineParenCache | undefined;
 
   while (scanPos < raw.length) {
-    INLINE_SIMPLE_TOKEN_RE.lastIndex = scanPos;
-    const match = INLINE_SIMPLE_TOKEN_RE.exec(raw);
-    const linkBracketIdx = raw.indexOf('[', scanPos);
+    if (!simpleDone && (cachedSimpleMatch === null || cachedSimpleMatch.index < scanPos)) {
+      INLINE_SIMPLE_TOKEN_RE.lastIndex = scanPos;
+      cachedSimpleMatch = INLINE_SIMPLE_TOKEN_RE.exec(raw);
+      if (cachedSimpleMatch === null) {
+        simpleDone = true;
+      }
+    }
+
+    const match = cachedSimpleMatch;
+    const linkSearchStart = scanPos > skipBracketsBefore ? scanPos : skipBracketsBefore;
+    const linkBracketIdx = linkSearchStart < raw.length ? raw.indexOf('[', linkSearchStart) : -1;
 
     if (linkBracketIdx !== -1 && (match === null || linkBracketIdx < match.index)) {
-      const link = tryParseMarkdownLink(raw, linkBracketIdx);
-      if (link) {
+      const attempt = tryParseMarkdownLink(raw, linkBracketIdx, lineParenCache);
+      if (attempt.ok) {
         if (linkBracketIdx > textStart) {
           nodes.push({ type: 'text', text: raw.slice(textStart, linkBracketIdx) });
         }
         nodes.push({
           type: 'text',
-          text: link.label || link.href,
-          marks: [{ type: 'link', attrs: { href: link.href } }],
+          text: attempt.label || attempt.href,
+          marks: [{ type: 'link', attrs: { href: attempt.href } }],
         });
-        textStart = link.endIdx;
-        scanPos = link.endIdx;
+        textStart = attempt.endIdx;
+        scanPos = attempt.endIdx;
       } else {
-        scanPos = linkBracketIdx + 1;
+        lineParenCache = attempt.lineParenCache;
+        if (attempt.skipBracketsBefore > skipBracketsBefore) {
+          skipBracketsBefore = attempt.skipBracketsBefore;
+        }
       }
       continue;
     }

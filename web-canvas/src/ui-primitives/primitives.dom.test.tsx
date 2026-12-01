@@ -211,6 +211,12 @@ describe('ui-primitives', () => {
       slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
     });
     expect(onChange).toHaveBeenCalledWith(25_000);
+
+    // Verify GPU-only thumb positioning via transform: translateX(...) without dynamic left
+    const thumbWrapper = slider.querySelector('[aria-hidden="true"]') as HTMLElement | null;
+    expect(thumbWrapper).not.toBeNull();
+    expect(thumbWrapper?.style.transform).toContain('translateX(');
+    expect(thumbWrapper?.style.left).toBe('');
   });
 
   it('SegmentedControl switches active radio with ArrowRight', () => {

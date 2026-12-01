@@ -252,6 +252,7 @@ export function LivingEditor({
       if (pendingPatch) return;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
+      appliedPatchRevisionRef.current = -1;
       if (modeRef.current === 'live') {
         diffEngineRef.current?.dispose();
         pendingReplacementsRef.current.clear();
@@ -264,6 +265,7 @@ export function LivingEditor({
 
     if (pendingPatch || sig === blocksSignatureRef.current) return;
     blocksSignatureRef.current = sig;
+    appliedPatchRevisionRef.current = -1;
     if (modeRef.current === 'live') {
       diffEngineRef.current?.dispose();
       pendingReplacementsRef.current.clear();

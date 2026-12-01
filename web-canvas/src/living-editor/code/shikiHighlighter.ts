@@ -67,6 +67,14 @@ function escapeHtml(raw: string): string {
     .replaceAll('>', '&gt;');
 }
 
+const LIGHT_COLOR_REPLACEMENTS: Record<string, string> = {
+  '#e36209': '#b45309',
+};
+
+const DARK_COLOR_REPLACEMENTS: Record<string, string> = {
+  '#6a737d': '#8b949e',
+};
+
 export function highlightCodeSync(
   code: string,
   lang: string | null | undefined,
@@ -74,6 +82,7 @@ export function highlightCodeSync(
 ): string {
   const normalized = normalizeCodeLang(lang);
   const shikiTheme = theme === 'dark' ? 'github-dark' : 'github-light';
+  const colorReplacements = theme === 'dark' ? DARK_COLOR_REPLACEMENTS : LIGHT_COLOR_REPLACEMENTS;
   if (normalized === 'plaintext') {
     return `<pre class="shiki"><code>${escapeHtml(code)}</code></pre>`;
   }
@@ -81,6 +90,7 @@ export function highlightCodeSync(
     return highlighter.codeToHtml(code, {
       lang: normalized,
       theme: shikiTheme,
+      colorReplacements,
     });
   } catch {
     return `<pre class="shiki"><code>${escapeHtml(code)}</code></pre>`;

@@ -540,4 +540,116 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id')),
     ).toEqual(['b1_new', 'b_after']);
   });
+
+  it('applies ApplyPatchOps after same-lecture HydrateState resets revision', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Hydrated block 1', revision: 1 });
+    const bOld = makeBlock({ id: 'b_old', sortKey: 'a1', contentMd: 'Pre-hydrate block', revision: 2 });
+    const b2New = makeBlock({ id: 'b2_new', sortKey: 'a1', contentMd: 'Post-hydrate block', revision: 2 });
+
+    const renderWith = (gen: number, blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={gen}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              renderWith(gen, blocks, null);
+            }}
+          />,
+        );
+      });
+    };
+
+    // HydrateState(lec_1, rev=1, gen=1)
+    renderWith(1, [b1], null);
+    // ApplyPatchOps(rev=2)
+    renderWith(1, [b1, bOld], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'insert', afterBlockId: 'b1', block: bOld }],
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id')),
+    ).toEqual(['b1', 'bOld'.replace('bOld', 'b_old')]);
+
+    // Same-lecture HydrateState(lec_1, rev=1, gen=2) resets document and revision
+    renderWith(2, [b1], null);
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id')),
+    ).toEqual(['b1']);
+
+    // Subsequent ApplyPatchOps(rev=2, insert b2_new) must NOT be dropped!
+    renderWith(2, [b1, b2New], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'insert', afterBlockId: 'b1', block: b2New }],
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id')),
+    ).toEqual(['b1', 'b2_new']);
+  });
+
+  it('CodeBlockView updates Shiki theme live when LivingEditor theme toggles light -> dark -> light', { timeout: 15_000 }, async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const codeBlock = makeBlock({
+      id: 'b_code',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int height(Node* n) {\n  return n ? n->height : 0;\n}',
+    });
+
+    const renderTheme = async (theme: 'light' | 'dark') => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={1}
+            hydrateGeneration={1}
+            blocks={[codeBlock]}
+            pendingPatch={null}
+            mode="live"
+            theme={theme}
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderTheme('light');
+    const lightPre = container.querySelector('[data-block-id="b_code"] pre.shiki');
+    expect(lightPre?.className).toContain('github-light');
+
+    await renderTheme('dark');
+    const darkPre = container.querySelector('[data-block-id="b_code"] pre.shiki');
+    expect(darkPre?.className).toContain('github-dark');
+    const darkSpans = Array.from(container.querySelectorAll('[data-block-id="b_code"] pre.shiki span[style*="color"]'));
+    expect(darkSpans.length).toBeGreaterThan(0);
+    for (const span of darkSpans) {
+      const style = span.getAttribute('style') ?? '';
+      expect(style.toLowerCase()).not.toContain('#24292e');
+      expect(style).not.toContain('rgb(36, 41, 46)');
+    }
+
+    await renderTheme('light');
+    const backToLightPre = container.querySelector('[data-block-id="b_code"] pre.shiki');
+    expect(backToLightPre?.className).toContain('github-light');
+  });
 });

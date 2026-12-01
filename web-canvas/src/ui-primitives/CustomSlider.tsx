@@ -139,13 +139,19 @@ export function CustomSlider({
       </div>
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute top-1/2 size-3.5 -translate-y-1/2 rounded-full"
+        className="pointer-events-none absolute inset-0"
         style={{
-          left: `calc(${ratio * 100}% - 7px)`,
-          backgroundColor: 'var(--accent)',
-          border: '2px solid var(--bg-elevated)',
+          transform: `translateX(${ratio * 100}%)`,
         }}
-      />
+      >
+        <div
+          className="absolute top-1/2 -left-[7px] size-3.5 -translate-y-1/2 rounded-full"
+          style={{
+            backgroundColor: 'var(--accent)',
+            border: '2px solid var(--bg-elevated)',
+          }}
+        />
+      </div>
     </div>
   );
 }
