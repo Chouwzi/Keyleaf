@@ -1181,4 +1181,373 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     expect(alignment.svgTop).toBeGreaterThanOrEqual(alignment.hdrTop - 1);
     expect(alignment.svgBottom).toBeLessThanOrEqual(alignment.hdrBottom + 1);
   });
+
+  test('UX-8 regression: duplicate, staggered, and same-batch retracts above CodeBlockNode never overlap or jump backward', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const mkBlock = (
+      id: string,
+      lectureId: string,
+      sortKey: string,
+      type: string,
+      contentMd: string,
+    ) => ({
+      id,
+      lectureId,
+      sortKey,
+      type,
+      contentMd,
+      codeLang: type === 'code' ? 'cpp' : null,
+      calloutKind: null,
+      audioStartMs: 1000,
+      audioEndMs: 2000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: Date.now(),
+    });
+
+    // 1. Duplicate retract(dup_r1) at 0ms & 200ms above CodeBlockNode dup_c1
+    await page.evaluate(
+      ({ b }) => {
+        const push = (m: unknown) =>
+          (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (msg: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(m);
+        push({
+          type: 'HydrateState',
+          requestId: null,
+          payload: {
+            courses: [
+              {
+                id: 'c_ret_multi',
+                title: 'Algorithms',
+                colorHex: '#2563EB',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ],
+            activeCourseId: 'c_ret_multi',
+            lectures: [
+              {
+                id: 'lec_dup',
+                courseId: 'c_ret_multi',
+                title: 'Duplicate Retract',
+                startedAt: 1,
+                endedAt: null,
+                durationMs: 40_000,
+                audioPath: '',
+                status: 'RECORDING',
+              },
+            ],
+            activeLectureId: 'lec_dup',
+            blocks: b,
+            revision: 1,
+            theme: 'light',
+            settings: {
+              baseUrl: 'http://127.0.0.1:8045/v1',
+              apiKey: 'sk-test',
+              liveModel: 'gemini-4-hydrogen-low',
+              consolidatorModel: 'gemini-4-hydrogen-medium',
+              cfAccessClientId: '',
+              cfAccessClientSecret: '',
+              theme: 'light',
+            },
+            audioStatus: {
+              lectureId: 'lec_dup',
+              captureState: 'RECORDING',
+              elapsedMs: 40_000,
+              rmsDb: -20,
+              pendingChunks: 0,
+              isSilenced: false,
+            },
+            permissions: {
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            },
+          },
+        });
+      },
+      {
+        b: [
+          mkBlock('dup_p0', 'lec_dup', 'a0', 'paragraph', 'Top anchor paragraph.'),
+          mkBlock('dup_r1', 'lec_dup', 'a1', 'paragraph', 'Duplicate retracted line.'),
+          mkBlock('dup_c1', 'lec_dup', 'a2', 'code', 'int dup_test() {\n  return 1;\n}'),
+        ],
+      },
+    );
+    await expect(page.locator('[data-block-id="dup_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_dup',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'dup_r1', reason: 'First' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_dup',
+            revision: 3,
+            mutations: [{ type: 'retract', blockId: 'dup_r1', reason: 'Duplicate' }],
+          },
+        });
+      }, 200);
+    });
+
+    const dupSamples: Array<{ t: number; p0Bottom: number; c1Top: number }> = [];
+    for (let t = 0; t <= 1600; t += 50) {
+      const sample = await page.evaluate(() => {
+        const p0 = document.querySelector('[data-block-id="dup_p0"]')?.getBoundingClientRect();
+        const c1 = document.querySelector('[data-block-id="dup_c1"]')?.getBoundingClientRect();
+        return { p0Bottom: p0?.bottom ?? 0, c1Top: c1?.top ?? 0 };
+      });
+      dupSamples.push({ t, ...sample });
+      expect(sample.c1Top).toBeGreaterThanOrEqual(sample.p0Bottom - 1);
+      await page.waitForTimeout(50);
+    }
+    for (let i = 1; i < dupSamples.length; i++) {
+      // Never jump backward (> 2px downward) during collapse
+      expect(dupSamples[i]!.c1Top).toBeLessThanOrEqual(dupSamples[i - 1]!.c1Top + 2);
+    }
+    await expect(page.locator('[data-block-id="dup_r1"]')).toHaveCount(0);
+
+    // 2. Staggered retract(stg_r1) at 0ms + retract(stg_r2) at 200ms above CodeBlockNode stg_c1
+    await page.evaluate(
+      ({ b }) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+          type: 'HydrateState',
+          requestId: null,
+          payload: {
+            courses: [
+              {
+                id: 'c_ret_multi',
+                title: 'Algorithms',
+                colorHex: '#2563EB',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ],
+            activeCourseId: 'c_ret_multi',
+            lectures: [
+              {
+                id: 'lec_stg',
+                courseId: 'c_ret_multi',
+                title: 'Staggered Retract',
+                startedAt: 1,
+                endedAt: null,
+                durationMs: 40_000,
+                audioPath: '',
+                status: 'RECORDING',
+              },
+            ],
+            activeLectureId: 'lec_stg',
+            blocks: b,
+            revision: 1,
+            theme: 'light',
+            settings: {
+              baseUrl: 'http://127.0.0.1:8045/v1',
+              apiKey: 'sk-test',
+              liveModel: 'gemini-4-hydrogen-low',
+              consolidatorModel: 'gemini-4-hydrogen-medium',
+              cfAccessClientId: '',
+              cfAccessClientSecret: '',
+              theme: 'light',
+            },
+            audioStatus: {
+              lectureId: 'lec_stg',
+              captureState: 'RECORDING',
+              elapsedMs: 40_000,
+              rmsDb: -20,
+              pendingChunks: 0,
+              isSilenced: false,
+            },
+            permissions: {
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            },
+          },
+        });
+      },
+      {
+        b: [
+          mkBlock('stg_p0', 'lec_stg', 'a0', 'paragraph', 'Staggered anchor paragraph.'),
+          mkBlock('stg_r1', 'lec_stg', 'a1', 'paragraph', 'First staggered retract.'),
+          mkBlock('stg_r2', 'lec_stg', 'a2', 'paragraph', 'Second staggered retract.'),
+          mkBlock('stg_c1', 'lec_stg', 'a3', 'code', 'int stg_test() {\n  return 2;\n}'),
+        ],
+      },
+    );
+    await expect(page.locator('[data-block-id="stg_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_stg',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'stg_r1', reason: 'First' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_stg',
+            revision: 3,
+            mutations: [{ type: 'retract', blockId: 'stg_r2', reason: 'Second' }],
+          },
+        });
+      }, 200);
+    });
+
+    const stgSamples: Array<{ t: number; p0Bottom: number; c1Top: number }> = [];
+    for (let t = 0; t <= 2500; t += 50) {
+      const sample = await page.evaluate(() => {
+        const p0 = document.querySelector('[data-block-id="stg_p0"]')?.getBoundingClientRect();
+        const c1 = document.querySelector('[data-block-id="stg_c1"]')?.getBoundingClientRect();
+        return { p0Bottom: p0?.bottom ?? 0, c1Top: c1?.top ?? 0 };
+      });
+      stgSamples.push({ t, ...sample });
+      expect(sample.c1Top).toBeGreaterThanOrEqual(sample.p0Bottom - 1);
+      await page.waitForTimeout(50);
+    }
+    for (let i = 1; i < stgSamples.length; i++) {
+      expect(stgSamples[i]!.c1Top).toBeLessThanOrEqual(stgSamples[i - 1]!.c1Top + 2);
+    }
+    await expect(page.locator('[data-block-id="stg_r1"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="stg_r2"]')).toHaveCount(0);
+    const finalStg = await page.evaluate(() => {
+      const p0 = document.querySelector('[data-block-id="stg_p0"]')!.getBoundingClientRect();
+      const c1 = document.querySelector('[data-block-id="stg_c1"]')!.getBoundingClientRect();
+      return {
+        p0Bottom: p0.bottom,
+        c1Top: c1.top,
+        transform: getComputedStyle(document.querySelector('[data-block-id="stg_c1"]')!).transform,
+      };
+    });
+    expect(Math.abs(finalStg.c1Top - finalStg.p0Bottom)).toBeLessThanOrEqual(4);
+    expect(finalStg.transform).toBe('none');
+
+    // 3. Same-batch multi-retract [retract(sb_r1), retract(sb_r2)] above sb_c1
+    await page.evaluate(
+      ({ b }) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+          type: 'HydrateState',
+          requestId: null,
+          payload: {
+            courses: [
+              {
+                id: 'c_ret_multi',
+                title: 'Algorithms',
+                colorHex: '#2563EB',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ],
+            activeCourseId: 'c_ret_multi',
+            lectures: [
+              {
+                id: 'lec_sb',
+                courseId: 'c_ret_multi',
+                title: 'Same-Batch Retract',
+                startedAt: 1,
+                endedAt: null,
+                durationMs: 40_000,
+                audioPath: '',
+                status: 'RECORDING',
+              },
+            ],
+            activeLectureId: 'lec_sb',
+            blocks: b,
+            revision: 1,
+            theme: 'light',
+            settings: {
+              baseUrl: 'http://127.0.0.1:8045/v1',
+              apiKey: 'sk-test',
+              liveModel: 'gemini-4-hydrogen-low',
+              consolidatorModel: 'gemini-4-hydrogen-medium',
+              cfAccessClientId: '',
+              cfAccessClientSecret: '',
+              theme: 'light',
+            },
+            audioStatus: {
+              lectureId: 'lec_sb',
+              captureState: 'RECORDING',
+              elapsedMs: 40_000,
+              rmsDb: -20,
+              pendingChunks: 0,
+              isSilenced: false,
+            },
+            permissions: {
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            },
+          },
+        });
+      },
+      {
+        b: [
+          mkBlock('sb_p0', 'lec_sb', 'a0', 'paragraph', 'Same-batch anchor.'),
+          mkBlock('sb_r1', 'lec_sb', 'a1', 'paragraph', 'Batch retract one.'),
+          mkBlock('sb_r2', 'lec_sb', 'a2', 'paragraph', 'Batch retract two.'),
+          mkBlock('sb_c1', 'lec_sb', 'a3', 'code', 'int sb_test() {\n  return 3;\n}'),
+        ],
+      },
+    );
+    await expect(page.locator('[data-block-id="sb_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_sb',
+          revision: 2,
+          mutations: [
+            { type: 'retract', blockId: 'sb_r1', reason: 'Batch 1' },
+            { type: 'retract', blockId: 'sb_r2', reason: 'Batch 2' },
+          ],
+        },
+      });
+    });
+
+    const sbSamples: Array<{ t: number; p0Bottom: number; c1Top: number }> = [];
+    for (let t = 0; t <= 1500; t += 50) {
+      const sample = await page.evaluate(() => {
+        const p0 = document.querySelector('[data-block-id="sb_p0"]')?.getBoundingClientRect();
+        const c1 = document.querySelector('[data-block-id="sb_c1"]')?.getBoundingClientRect();
+        return { p0Bottom: p0?.bottom ?? 0, c1Top: c1?.top ?? 0 };
+      });
+      sbSamples.push({ t, ...sample });
+      expect(sample.c1Top).toBeGreaterThanOrEqual(sample.p0Bottom - 1);
+      await page.waitForTimeout(50);
+    }
+    for (let i = 1; i < sbSamples.length; i++) {
+      expect(sbSamples[i]!.c1Top).toBeLessThanOrEqual(sbSamples[i - 1]!.c1Top + 2);
+    }
+    await expect(page.locator('[data-block-id="sb_r1"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="sb_r2"]')).toHaveCount(0);
+  });
 });

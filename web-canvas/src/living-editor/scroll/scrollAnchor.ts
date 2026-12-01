@@ -35,6 +35,7 @@ export class ScrollAnchorController {
     this.scrollEl.addEventListener('scroll', this.handleScroll, { passive: true });
     this.scrollEl.addEventListener('scrollend', this.handleScrollEnd, { passive: true });
     this.scrollEl.addEventListener('wheel', this.handleWheel, { passive: true });
+    this.scrollEl.addEventListener('touchstart', this.handleTouchStart, { passive: true });
     this.setupObserver();
     this.setupResizeObserver();
   }
@@ -126,6 +127,7 @@ export class ScrollAnchorController {
     this.scrollEl.removeEventListener('scroll', this.handleScroll);
     this.scrollEl.removeEventListener('scrollend', this.handleScrollEnd);
     this.scrollEl.removeEventListener('wheel', this.handleWheel);
+    this.scrollEl.removeEventListener('touchstart', this.handleTouchStart);
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
     this.programmaticScrollTarget = null;
@@ -188,6 +190,22 @@ export class ScrollAnchorController {
 
   private readonly handleWheel = (event: WheelEvent): void => {
     if (!this.liveMode || !this.smoothScrollingToBottom || event.deltaY >= 0) {
+      return;
+    }
+    const distFromBottom =
+      this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+    if (distFromBottom > 32) {
+      this.clearSmoothScroll();
+      this.followingBottom = false;
+      if (this.pinned) {
+        this.pinned = false;
+        this.onPinnedChange(false);
+      }
+    }
+  };
+
+  private readonly handleTouchStart = (): void => {
+    if (!this.liveMode || !this.smoothScrollingToBottom) {
       return;
     }
     const distFromBottom =

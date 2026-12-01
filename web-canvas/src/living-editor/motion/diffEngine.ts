@@ -3,6 +3,23 @@ export interface DiffEngineOptions {
   reducedMotion?: () => boolean;
 }
 
+export interface RetractRequest {
+  blockId: string;
+  onCommitDelete: () => void;
+}
+
+interface PreparedRetractEntry {
+  req: RetractRequest;
+  target: HTMLElement;
+  strikeLayer: HTMLElement;
+}
+
+interface PendingCollapseBatch {
+  entries: PreparedRetractEntry[];
+  strikeAnims: Set<Animation>;
+  signal: AbortSignal;
+}
+
 const FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const INSERT_DURATION_MS = 260;
 const INSERT_BAR_FADE_MS = 900;
@@ -79,6 +96,9 @@ export class DiffEngine {
   private activeTimers = new Set<ReturnType<typeof setTimeout>>();
   private activeOverlays = new Set<HTMLElement>();
   private animatingCounts = new Map<HTMLElement, number>();
+  private retractingBlockIds = new Set<string>();
+  private collapseQueue: PendingCollapseBatch[] = [];
+  private activeCollapse = false;
   private abortController = new AbortController();
 
   constructor(options: DiffEngineOptions) {
@@ -190,136 +210,285 @@ export class DiffEngine {
   }
 
   animateRetract(blockId: string, onCommitDelete: () => void): void {
-    const container = this.getContainer();
-    const target = container?.querySelector<HTMLElement>(
-      `[data-block-id="${CSS.escape(blockId)}"]`,
-    );
+    this.animateRetractBatch([{ blockId, onCommitDelete }]);
+  }
 
-    if (!container || !target) {
-      onCommitDelete();
+  animateRetractBatch(requests: RetractRequest[]): void {
+    if (requests.length === 0) return;
+
+    const deduped: RetractRequest[] = [];
+    const seenInBatch = new Set<string>();
+    for (const req of requests) {
+      if (seenInBatch.has(req.blockId) || this.retractingBlockIds.has(req.blockId)) {
+        continue;
+      }
+      seenInBatch.add(req.blockId);
+      deduped.push(req);
+    }
+    if (deduped.length === 0) return;
+
+    const container = this.getContainer();
+    if (!container) {
+      for (const req of deduped) {
+        req.onCommitDelete();
+      }
       return;
     }
 
+    const validTargets: Array<{ req: RetractRequest; target: HTMLElement }> = [];
+    const missingTargets: RetractRequest[] = [];
+    for (const req of deduped) {
+      const target = container.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(req.blockId)}"]`,
+      );
+      if (target) {
+        validTargets.push({ req, target });
+      } else {
+        missingTargets.push(req);
+      }
+    }
+
+    for (const req of missingTargets) {
+      req.onCommitDelete();
+    }
+    if (validTargets.length === 0) return;
+
+    for (const { req } of validTargets) {
+      this.retractingBlockIds.add(req.blockId);
+    }
+
     const signal = this.abortController.signal;
-    const opAnimations = new Set<Animation>();
 
     if (this.reducedMotion()) {
-      this.markAnimating(target);
-      this.trackAnim(
-        safeAnimate(target, [{ opacity: 1 }, { opacity: 0 }], {
-          duration: REDUCED_FADE_MS,
-          easing: 'ease-out',
-          fill: 'forwards',
-        }),
-        opAnimations,
-      );
+      const opAnimations = new Set<Animation>();
+      for (const { target } of validTargets) {
+        this.markAnimating(target);
+        this.trackAnim(
+          safeAnimate(target, [{ opacity: 1 }, { opacity: 0 }], {
+            duration: REDUCED_FADE_MS,
+            easing: 'ease-out',
+            fill: 'forwards',
+          }),
+          opAnimations,
+        );
+      }
       this.schedule(REDUCED_FADE_MS, () => {
         if (signal.aborted) return;
         this.cancelOpAnimations(opAnimations);
-        this.unmarkAnimating(target);
-        onCommitDelete();
+        for (const { req, target } of validTargets) {
+          this.unmarkAnimating(target);
+          this.retractingBlockIds.delete(req.blockId);
+          req.onCommitDelete();
+        }
       });
       return;
     }
 
     // Batch READ before ANY DOM writes
-    const targetRect = target.getBoundingClientRect();
-    const contentEl = target.querySelector<HTMLElement>('.vn-block-content') ?? target;
-    const lineSegments = collectLineSegments(contentEl, targetRect);
-    const allBlocks = Array.from(container.querySelectorAll<HTMLElement>('[data-block-id]'));
-    const targetIdx = allBlocks.indexOf(target);
-    const followingSiblings = targetIdx >= 0 ? allBlocks.slice(targetIdx + 1) : [];
-    const shiftHeight = Math.max(24, targetRect.height);
-
-    // Batch WRITE: create strikethrough overlay
-    this.markAnimating(target);
-    const strikeLayer = document.createElement('div');
-    strikeLayer.className = 'vn-strike-layer';
-    strikeLayer.setAttribute('aria-hidden', 'true');
-    this.activeOverlays.add(strikeLayer);
-
-    const bars: HTMLElement[] = lineSegments.map((seg) => {
-      const bar = document.createElement('span');
-      bar.className = 'vn-strike-bar';
-      bar.style.top = `${seg.top}px`;
-      bar.style.left = `${seg.left}px`;
-      bar.style.width = `${seg.width}px`;
-      bar.style.transform = 'scaleX(0)';
-      strikeLayer.appendChild(bar);
-      return bar;
+    const measured = validTargets.map(({ req, target }) => {
+      const targetRect = target.getBoundingClientRect();
+      const contentEl = target.querySelector<HTMLElement>('.vn-block-content') ?? target;
+      const lineSegments = collectLineSegments(contentEl, targetRect);
+      return { req, target, lineSegments };
     });
-    target.appendChild(strikeLayer);
 
-    // Phase 1 (350ms): sequential line sweep via scaleX
-    const perBarDuration = Math.max(120, Math.round(RETRACT_STRIKE_MS / Math.max(1, bars.length)));
-    const staggerStep = bars.length > 1 ? Math.round((RETRACT_STRIKE_MS - perBarDuration) / (bars.length - 1)) : 0;
+    // Batch WRITE: create strikethrough overlays & Phase 1 (350ms) scaleX sweep
+    const strikeAnims = new Set<Animation>();
+    const prepared: PreparedRetractEntry[] = [];
 
-    bars.forEach((bar, idx) => {
-      this.trackAnim(
-        safeAnimate(bar, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], {
-          duration: perBarDuration,
-          delay: idx * staggerStep,
-          easing: 'ease-out',
-          fill: 'forwards',
-        }),
-        opAnimations,
+    for (const item of measured) {
+      this.markAnimating(item.target);
+      const strikeLayer = document.createElement('div');
+      strikeLayer.className = 'vn-strike-layer';
+      strikeLayer.setAttribute('aria-hidden', 'true');
+      this.activeOverlays.add(strikeLayer);
+
+      const bars: HTMLElement[] = item.lineSegments.map((seg) => {
+        const bar = document.createElement('span');
+        bar.className = 'vn-strike-bar';
+        bar.style.top = `${seg.top}px`;
+        bar.style.left = `${seg.left}px`;
+        bar.style.width = `${seg.width}px`;
+        bar.style.transform = 'scaleX(0)';
+        strikeLayer.appendChild(bar);
+        return bar;
+      });
+      item.target.appendChild(strikeLayer);
+      prepared.push({ req: item.req, target: item.target, strikeLayer });
+
+      const perBarDuration = Math.max(
+        120,
+        Math.round(RETRACT_STRIKE_MS / Math.max(1, bars.length)),
       );
-    });
+      const staggerStep =
+        bars.length > 1
+          ? Math.round((RETRACT_STRIKE_MS - perBarDuration) / (bars.length - 1))
+          : 0;
+
+      bars.forEach((bar, idx) => {
+        this.trackAnim(
+          safeAnimate(bar, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], {
+            duration: perBarDuration,
+            delay: idx * staggerStep,
+            easing: 'ease-out',
+            fill: 'forwards',
+          }),
+          strikeAnims,
+        );
+      });
+    }
 
     // Phase 2 (+350ms -> 400ms calm cognitive hold at opacity 0.55)
     this.schedule(RETRACT_STRIKE_MS, () => {
       if (signal.aborted) return;
-      this.trackAnim(
-        safeAnimate(target, [{ opacity: 1 }, { opacity: 0.55 }], {
-          duration: 140,
-          easing: 'ease-out',
-          fill: 'forwards',
-        }),
-        opAnimations,
-      );
-    });
-
-    // Phase 3 (+750ms -> 250ms collapse + sibling FLIP slide up)
-    this.schedule(RETRACT_STRIKE_MS + RETRACT_HOLD_MS, () => {
-      if (signal.aborted) return;
-      this.trackAnim(
-        safeAnimate(target, [{ opacity: 0.55 }, { opacity: 0 }], {
-          duration: RETRACT_COLLAPSE_MS,
-          easing: FLIP_EASING,
-          fill: 'forwards',
-        }),
-        opAnimations,
-      );
-      for (const sibling of followingSiblings) {
-        this.markAnimating(sibling);
+      for (const entry of prepared) {
+        if (!entry.target.isConnected) continue;
         this.trackAnim(
-          safeAnimate(
-            sibling,
-            [{ transform: 'translateY(0)' }, { transform: `translateY(-${shiftHeight}px)` }],
-            { duration: RETRACT_COLLAPSE_MS, easing: FLIP_EASING, fill: 'forwards' },
-          ),
-          opAnimations,
+          safeAnimate(entry.target, [{ opacity: 1 }, { opacity: 0.55 }], {
+            duration: 140,
+            easing: 'ease-out',
+            fill: 'forwards',
+          }),
+          strikeAnims,
         );
       }
     });
 
-    // Finalize (+1000ms): cancel ONLY this operation's temporary animations and commit single ProseMirror delete tx
-    this.schedule(RETRACT_STRIKE_MS + RETRACT_HOLD_MS + RETRACT_COLLAPSE_MS, () => {
+    // Phase 3 (+750ms -> serialize collapse + sibling FLIP slide up so transforms never overlap)
+    this.schedule(RETRACT_STRIKE_MS + RETRACT_HOLD_MS, () => {
       if (signal.aborted) return;
-      this.cancelOpAnimations(opAnimations);
-      this.activeOverlays.delete(strikeLayer);
-      strikeLayer.remove();
-      this.unmarkAnimating(target);
-      for (const sibling of followingSiblings) {
-        this.unmarkAnimating(sibling);
-      }
-      onCommitDelete();
+      this.collapseQueue.push({ entries: prepared, strikeAnims, signal });
+      this.processNextCollapse();
     });
+  }
+
+  private processNextCollapse(): void {
+    if (this.activeCollapse) return;
+
+    while (this.collapseQueue.length > 0) {
+      const batch = this.collapseQueue.shift()!;
+      if (batch.signal.aborted) return;
+
+      const container = this.getContainer();
+      const connected: PreparedRetractEntry[] = [];
+      const disconnected: PreparedRetractEntry[] = [];
+      for (const entry of batch.entries) {
+        if (container && entry.target.isConnected) {
+          connected.push(entry);
+        } else {
+          disconnected.push(entry);
+        }
+      }
+
+      for (const entry of disconnected) {
+        this.activeOverlays.delete(entry.strikeLayer);
+        entry.strikeLayer.remove();
+        this.unmarkAnimating(entry.target);
+        this.retractingBlockIds.delete(entry.req.blockId);
+        entry.req.onCommitDelete();
+      }
+
+      if (connected.length === 0 || !container) {
+        this.cancelOpAnimations(batch.strikeAnims);
+        continue;
+      }
+
+      this.activeCollapse = true;
+
+      // Batch READ fresh post-prior-commit DOM geometry
+      const allBlocks = Array.from(container.querySelectorAll<HTMLElement>('[data-block-id]'));
+      const indexByEl = new Map<HTMLElement, number>();
+      allBlocks.forEach((el, idx) => indexByEl.set(el, idx));
+
+      connected.sort(
+        (a, b) => (indexByEl.get(a.target) ?? 0) - (indexByEl.get(b.target) ?? 0),
+      );
+
+      const shiftByTarget = new Map<HTMLElement, number>();
+      for (const entry of connected) {
+        const rect = entry.target.getBoundingClientRect();
+        shiftByTarget.set(entry.target, Math.max(24, rect.height));
+      }
+
+      let runningShift = 0;
+      const retractedShiftMap = new Map<HTMLElement, number>();
+      const siblingShifts: Array<{ el: HTMLElement; shift: number }> = [];
+      for (const el of allBlocks) {
+        const ownShift = shiftByTarget.get(el);
+        if (ownShift !== undefined) {
+          if (runningShift > 0) {
+            retractedShiftMap.set(el, runningShift);
+          }
+          runningShift += ownShift;
+        } else if (runningShift > 0) {
+          siblingShifts.push({ el, shift: runningShift });
+        }
+      }
+
+      // Batch WRITE Phase 3 (250ms collapse + cumulative sibling FLIP slide up)
+      const collapseAnims = new Set<Animation>();
+      for (const entry of connected) {
+        const ownOffset = retractedShiftMap.get(entry.target) ?? 0;
+        const keyframes: Keyframe[] =
+          ownOffset > 0
+            ? [
+                { opacity: 0.55, transform: 'translateY(0)' },
+                { opacity: 0, transform: `translateY(-${ownOffset}px)` },
+              ]
+            : [{ opacity: 0.55 }, { opacity: 0 }];
+        this.trackAnim(
+          safeAnimate(entry.target, keyframes, {
+            duration: RETRACT_COLLAPSE_MS,
+            easing: FLIP_EASING,
+            fill: 'forwards',
+          }),
+          collapseAnims,
+        );
+      }
+
+      for (const { el, shift } of siblingShifts) {
+        this.markAnimating(el);
+        this.trackAnim(
+          safeAnimate(
+            el,
+            [{ transform: 'translateY(0)' }, { transform: `translateY(-${shift}px)` }],
+            { duration: RETRACT_COLLAPSE_MS, easing: FLIP_EASING, fill: 'forwards' },
+          ),
+          collapseAnims,
+        );
+      }
+
+      // Finalize (+250ms): cancel only this batch's animations and commit ProseMirror deletions
+      this.schedule(RETRACT_COLLAPSE_MS, () => {
+        if (batch.signal.aborted) return;
+        this.cancelOpAnimations(batch.strikeAnims);
+        this.cancelOpAnimations(collapseAnims);
+        for (const entry of connected) {
+          this.activeOverlays.delete(entry.strikeLayer);
+          entry.strikeLayer.remove();
+          this.unmarkAnimating(entry.target);
+          this.retractingBlockIds.delete(entry.req.blockId);
+        }
+        for (const { el } of siblingShifts) {
+          this.unmarkAnimating(el);
+        }
+        for (const entry of connected) {
+          entry.req.onCommitDelete();
+        }
+        this.activeCollapse = false;
+        this.processNextCollapse();
+      });
+
+      return;
+    }
   }
 
   dispose(): void {
     this.abortController.abort();
     this.abortController = new AbortController();
+    this.collapseQueue.length = 0;
+    this.retractingBlockIds.clear();
+    this.activeCollapse = false;
     for (const timer of this.activeTimers) {
       clearTimeout(timer);
     }

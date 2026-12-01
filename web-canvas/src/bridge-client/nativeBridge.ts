@@ -170,6 +170,7 @@ export class NativeBridge {
   start(anchorBlockId: string | null = null): void {
     if (this.started) return;
     this.started = true;
+    this.transport.start?.();
     this.unsubTransport = this.transport.subscribe(this.handleKotlinMessage);
     this.transport.send({ type: 'Ready', payload: { anchorBlockId } });
   }

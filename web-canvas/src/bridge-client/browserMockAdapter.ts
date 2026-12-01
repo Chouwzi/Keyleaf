@@ -258,16 +258,18 @@ export class BrowserMockAdapter implements TransportPort {
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
   private liveStep = 0;
   private disposed = false;
+  private readonly autoInstallHook: boolean;
 
   constructor(options: BrowserMockAdapterOptions = {}) {
     this.win = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
+    this.autoInstallHook = options.autoInstallHook !== false;
     const shouldSeed =
       options.seedDemo ??
       Boolean(this.win?.location?.search && this.win.location.search.includes('demo=1'));
     if (shouldSeed) {
       this.applyDemoDataset();
     }
-    if (options.autoInstallHook !== false && this.win) {
+    if (this.autoInstallHook && this.win) {
       this.installWindowHook(this.win);
     }
   }
@@ -722,6 +724,14 @@ export class BrowserMockAdapter implements TransportPort {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  start(): void {
+    if (!this.disposed) return;
+    this.disposed = false;
+    if (this.autoInstallHook && this.win) {
+      this.installWindowHook(this.win);
+    }
   }
 
   dispose(): void {

@@ -1162,4 +1162,105 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       expect(rec.cancel).toHaveBeenCalledTimes(1);
     }
   });
+
+  it('batches same-patch multi-retract in LivingEditor so CodeBlockNode animates once with cumulative shift', async () => {
+    const animRecords: Array<{ el: Element; keyframes: Keyframe[] | PropertyIndexedKeyframes | null }> = [];
+    Element.prototype.animate = vi.fn(function (
+      this: Element,
+      keyframes: Keyframe[] | PropertyIndexedKeyframes | null,
+    ) {
+      animRecords.push({ el: this, keyframes });
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished: Promise.resolve() as unknown as Promise<Animation>,
+      } as unknown as Animation;
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'mb1', contentMd: 'Retract 1' });
+    const b2 = makeBlock({ id: 'mb2', sortKey: 'a1', contentMd: 'Retract 2' });
+    const b3 = makeBlock({
+      id: 'mb3_code',
+      sortKey: 'a2',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int x = 1;',
+    });
+
+    const patch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [
+        { type: 'retract', blockId: 'mb1', reason: 'Corrected' },
+        { type: 'retract', blockId: 'mb2', reason: 'Corrected' },
+      ],
+    };
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch ? 2 : 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1, b2, b3], null);
+    for (const [idx, id] of ['mb1', 'mb2', 'mb3_code'].entries()) {
+      const el = container.querySelector(`[data-block-id="${id}"]`) as HTMLElement;
+      el.getBoundingClientRect = () =>
+        ({
+          top: idx * 52,
+          left: 0,
+          right: 400,
+          bottom: (idx + 1) * 52,
+          width: 400,
+          height: 52,
+          x: 0,
+          y: idx * 52,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    }
+
+    animRecords.length = 0;
+    await renderWith([b3], patch);
+
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+
+    const codeAnims = animRecords.filter(
+      (r) => (r.el as HTMLElement).getAttribute?.('data-block-id') === 'mb3_code',
+    );
+    expect(codeAnims).toHaveLength(1);
+    expect(codeAnims[0]!.keyframes).toEqual([
+      { transform: 'translateY(0)' },
+      { transform: 'translateY(-104px)' },
+    ]);
+
+    await act(async () => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(container.querySelector('[data-block-id="mb1"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="mb2"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="mb3_code"]')).not.toBeNull();
+  });
 });

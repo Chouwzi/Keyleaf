@@ -12,7 +12,7 @@ import { MathBlockNode } from './extensions/MathBlockNode';
 import { createStarterExtension } from './extensions/starterConfig';
 import { TelexGuardExtension } from './extensions/telexGuard';
 import { EditorThemeContext } from './extensions/useEditorTheme';
-import { DiffEngine } from './motion/diffEngine';
+import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
   deleteBlockFromEditor,
@@ -336,6 +336,19 @@ export function LivingEditor({
     }
 
     const engine = diffEngineRef.current;
+    const retractBatch: RetractRequest[] = [];
+    const flushRetractBatch = () => {
+      if (retractBatch.length === 0) return;
+      const items = retractBatch.splice(0, retractBatch.length);
+      if (engine) {
+        engine.animateRetractBatch(items);
+      } else {
+        for (const item of items) {
+          item.onCommitDelete();
+        }
+      }
+    };
+
     for (const delta of pendingPatch.mutations) {
       switch (delta.type) {
         case 'insert': {
@@ -372,17 +385,18 @@ export function LivingEditor({
             }
             break;
           }
-          if (engine) {
-            engine.animateRetract(delta.blockId, () => {
+          retractBatch.push({
+            blockId: delta.blockId,
+            onCommitDelete: () => {
+              if (editor.isDestroyed) return;
               deleteBlockFromEditor(editor, delta.blockId);
               scrollAnchorRef.current?.refreshObservedBlocks();
-            });
-          } else {
-            deleteBlockFromEditor(editor, delta.blockId);
-          }
+            },
+          });
           break;
         }
         case 'replace': {
+          flushRetractBatch();
           const chainedPending = pendingReplacementsRef.current.get(delta.retractedBlockId);
           if (chainedPending) {
             pendingReplacementsRef.current.delete(delta.retractedBlockId);
@@ -404,6 +418,7 @@ export function LivingEditor({
             retractedSlotRef.current.set(delta.retractedBlockId, delta.replacement.id);
 
             engine.animateRetract(delta.retractedBlockId, () => {
+              if (editor.isDestroyed) return;
               const currentPreceding = findPrecedingBlockId(
                 editor.state.doc,
                 delta.retractedBlockId,
@@ -441,6 +456,7 @@ export function LivingEditor({
         }
       }
     }
+    flushRetractBatch();
 
     onPatchConsumed?.(pendingPatch.revision);
   }, [editor, lectureId, hydrateGeneration, blocks, pendingPatch, onPatchConsumed]);

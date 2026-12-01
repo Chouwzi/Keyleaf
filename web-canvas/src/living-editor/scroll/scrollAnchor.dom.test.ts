@@ -271,4 +271,60 @@ describe('ScrollAnchorController smooth scroll & followingBottom', () => {
 
     ctrl.dispose();
   });
+
+  it('aborts smooth scroll and unpins on touchstart mid-scroll when distFromBottom > 32', () => {
+    const fixture = createScrollFixture(2400, 500);
+    const onPinnedChange = vi.fn();
+    const ctrl = new ScrollAnchorController({
+      scrollElement: fixture.scrollEl,
+      contentElement: fixture.contentEl,
+      liveMode: true,
+      onPinnedChange,
+    });
+
+    fixture.setScrollTop(40);
+    fixture.scrollEl.dispatchEvent(new Event('scroll'));
+    ctrl.scrollToBottom('smooth');
+    onPinnedChange.mockClear();
+
+    fixture.setScrollTop(300);
+    fixture.scrollEl.dispatchEvent(new Event('scroll'));
+    expect(ctrl.isPinned()).toBe(true);
+
+    fixture.scrollEl.dispatchEvent(new Event('touchstart'));
+    expect(ctrl.isPinned()).toBe(false);
+    expect(onPinnedChange).toHaveBeenCalledWith(false);
+
+    // Subsequent live mutation does not hijack scroll once touch-aborted
+    fixture.scrollToSpy.mockClear();
+    fixture.setScrollHeight(2600);
+    ctrl.notifyContentMutated(true);
+    expect(fixture.scrollToSpy).not.toHaveBeenCalled();
+
+    ctrl.dispose();
+  });
+
+  it('does not unpin on touchstart mid-scroll when already within 32px of bottom', () => {
+    const fixture = createScrollFixture(2400, 500);
+    const onPinnedChange = vi.fn();
+    const ctrl = new ScrollAnchorController({
+      scrollElement: fixture.scrollEl,
+      contentElement: fixture.contentEl,
+      liveMode: true,
+      onPinnedChange,
+    });
+
+    fixture.setScrollTop(40);
+    fixture.scrollEl.dispatchEvent(new Event('scroll'));
+    ctrl.scrollToBottom('smooth');
+    onPinnedChange.mockClear();
+
+    // Still at y=1880 -> distFromBottom = 2400 - 1880 - 500 = 20 <= 32
+    fixture.setScrollTop(1880);
+    fixture.scrollEl.dispatchEvent(new Event('touchstart'));
+    expect(ctrl.isPinned()).toBe(true);
+    expect(onPinnedChange).not.toHaveBeenCalledWith(false);
+
+    ctrl.dispose();
+  });
 });

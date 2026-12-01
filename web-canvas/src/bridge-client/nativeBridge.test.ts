@@ -109,6 +109,50 @@ describe('WebMessagePortAdapter', () => {
     unsubscribe();
     adapter.dispose();
   });
+
+  it('recovers cleanly across dispose() -> start() without losing an attached MessagePort', () => {
+    const adapter = new WebMessagePortAdapter({ targetWindow: window });
+    const received: KotlinToWebMessage[] = [];
+    adapter.subscribe((msg) => received.push(msg));
+
+    const posted: string[] = [];
+    const fakePort = {
+      onmessage: null as ((ev: MessageEvent) => void) | null,
+      postMessage: (data: string) => {
+        posted.push(data);
+      },
+      start: vi.fn(),
+      close: vi.fn(),
+    } as unknown as MessagePort;
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { handshake: true },
+        ports: [fakePort],
+      }),
+    );
+
+    adapter.dispose();
+    adapter.start();
+    adapter.subscribe((msg) => received.push(msg));
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+
+    expect(posted.length).toBeGreaterThanOrEqual(1);
+    fakePort.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'LiveTranscript',
+          requestId: null,
+          payload: { lectureId: 'l_1', text: 'After remount', timestampMs: 2000 },
+        }),
+      }),
+    );
+    expect(received.some((m) => m.type === 'LiveTranscript' && m.payload.text === 'After remount')).toBe(
+      true,
+    );
+
+    adapter.dispose();
+  });
 });
 
 describe('BrowserMockAdapter', () => {

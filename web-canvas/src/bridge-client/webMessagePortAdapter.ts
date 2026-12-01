@@ -47,14 +47,25 @@ export class WebMessagePortAdapter implements TransportPort {
     };
   }
 
+  start(): void {
+    if (!this.disposed) return;
+    this.disposed = false;
+    this.win.addEventListener('message', this.handleWindowMessage);
+    if (this.port) {
+      this.port.onmessage = (portEvent: MessageEvent) => {
+        this.dispatchRaw(portEvent.data);
+      };
+      this.port.start?.();
+      this.flushPendingOutbound();
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.win.removeEventListener('message', this.handleWindowMessage);
     if (this.port) {
       this.port.onmessage = null;
-      this.port.close();
-      this.port = null;
     }
     this.pendingOutbound.length = 0;
     this.listeners.clear();
