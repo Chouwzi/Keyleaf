@@ -448,6 +448,20 @@ export function insertBlockIntoEditor(
   const jsonNode = blockToTipTapNode(block);
   const pmNode = editor.state.schema.nodeFromJSON(jsonNode);
 
+  const doc = editor.state.doc;
+  if (
+    doc.childCount === 1 &&
+    !doc.child(0).attrs.blockId &&
+    doc.child(0).type.name === 'paragraph' &&
+    doc.child(0).content.size === 0
+  ) {
+    const tr = editor.state.tr
+      .replaceWith(0, doc.content.size, pmNode)
+      .setMeta('addToHistory', false);
+    editor.view.dispatch(tr);
+    return true;
+  }
+
   let insertPos =
     afterBlockId == null && options?.prependIfNull ? 0 : editor.state.doc.content.size;
   if (afterBlockId) {

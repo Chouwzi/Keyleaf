@@ -3161,4 +3161,332 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     );
     expect(e1lIds).toEqual(['e1l_a0', 'e1l_x', 'e1l_y', 'e1l_c1']);
   });
+
+  test('cancelled deferred insert sibling-order regression: null-tail, same-anchor, mid-chain, and prepend modes', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makeHydrate = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; type: string; contentMd: string }>,
+    ) => ({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [
+          {
+            id: 'c_cancel_order',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_cancel_order',
+        lectures: [
+          {
+            id: lectureId,
+            courseId: 'c_cancel_order',
+            title: 'Cancelled Deferred Order Check',
+            startedAt: 1,
+            endedAt: null,
+            durationMs: 40_000,
+            audioPath: '',
+            status: 'RECORDING',
+          },
+        ],
+        activeLectureId: lectureId,
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          lectureId,
+          sortKey: b.sortKey,
+          type: b.type,
+          contentMd: b.contentMd,
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: Date.now(),
+        })),
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId,
+          captureState: 'RECORDING',
+          elapsedMs: 40_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
+      id,
+      lectureId,
+      sortKey,
+      type: 'paragraph',
+      contentMd,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 2000,
+      audioEndMs: 3000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 3,
+      updatedAt: Date.now(),
+    });
+
+    // 1. Adv_NEW_null_tail_cancel_r1_with_z -> ['nt_c1', 'nt_y', 'nt_z']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_nt', [
+        { id: 'nt_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Retracting p0.' },
+        { id: 'nt_c1', sortKey: 'a1', type: 'paragraph', contentMd: 'Live c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="nt_c1"]')).toBeVisible();
+    await page.evaluate((blocks) => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_nt',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'nt_p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_nt',
+            revision: 3,
+            mutations: [
+              { type: 'insert', afterBlockId: null, block: blocks[0] },
+              { type: 'insert', afterBlockId: null, block: blocks[1] },
+              { type: 'insert', afterBlockId: 'nt_r1', block: blocks[2] },
+              { type: 'retract', blockId: 'nt_r1', reason: 'Cancelled r1' },
+            ],
+          },
+        });
+      }, 800);
+    }, [
+      mkBlock('lec_nt', 'nt_r1', 'a2', 'Cancelled r1'),
+      mkBlock('lec_nt', 'nt_z', 'a4', 'Null-tail z'),
+      mkBlock('lec_nt', 'nt_y', 'a3', 'Dependent y'),
+    ]);
+    await expect(page.locator('[data-block-id="nt_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="nt_z"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="nt_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    expect(
+      await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        ),
+      ),
+    ).toEqual(['nt_c1', 'nt_y', 'nt_z']);
+
+    // 2. Adv_NEW_same_anchor_cancel_r1_with_z -> ['sa_a0', 'sa_z', 'sa_y', 'sa_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_sa', [
+        { id: 'sa_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
+        { id: 'sa_p0', sortKey: 'a1', type: 'paragraph', contentMd: 'Retracting p0.' },
+        { id: 'sa_c1', sortKey: 'a5', type: 'paragraph', contentMd: 'Tail c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="sa_c1"]')).toBeVisible();
+    await page.evaluate((blocks) => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_sa',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'sa_p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_sa',
+            revision: 3,
+            mutations: [
+              { type: 'insert', afterBlockId: 'sa_a0', block: blocks[0] },
+              { type: 'insert', afterBlockId: 'sa_a0', block: blocks[1] },
+              { type: 'insert', afterBlockId: 'sa_r1', block: blocks[2] },
+              { type: 'retract', blockId: 'sa_r1', reason: 'Cancelled r1' },
+            ],
+          },
+        });
+      }, 800);
+    }, [
+      mkBlock('lec_sa', 'sa_r1', 'a3', 'Cancelled r1'),
+      mkBlock('lec_sa', 'sa_z', 'a2', 'Sibling z'),
+      mkBlock('lec_sa', 'sa_y', 'a4', 'Dependent y'),
+    ]);
+    await expect(page.locator('[data-block-id="sa_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="sa_z"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="sa_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    expect(
+      await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        ),
+      ),
+    ).toEqual(['sa_a0', 'sa_z', 'sa_y', 'sa_c1']);
+
+    // 3. Adv_NEW_mid_chain_cancel_r1_with_z -> ['mc_a0', 'mc_x1', 'mc_z', 'mc_y', 'mc_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_mc', [
+        { id: 'mc_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
+        { id: 'mc_p0', sortKey: 'a1', type: 'paragraph', contentMd: 'Retracting p0.' },
+        { id: 'mc_c1', sortKey: 'a6', type: 'paragraph', contentMd: 'Tail c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="mc_c1"]')).toBeVisible();
+    await page.evaluate((blocks) => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_mc',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'mc_p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_mc',
+            revision: 3,
+            mutations: [
+              { type: 'insert', afterBlockId: 'mc_a0', block: blocks[0] },
+              { type: 'insert', afterBlockId: 'mc_x1', block: blocks[1] },
+              { type: 'insert', afterBlockId: 'mc_x1', block: blocks[2] },
+              { type: 'insert', afterBlockId: 'mc_r1', block: blocks[3] },
+              { type: 'retract', blockId: 'mc_r1', reason: 'Cancelled r1' },
+            ],
+          },
+        });
+      }, 800);
+    }, [
+      mkBlock('lec_mc', 'mc_x1', 'a2', 'Chain x1'),
+      mkBlock('lec_mc', 'mc_r1', 'a4', 'Cancelled r1'),
+      mkBlock('lec_mc', 'mc_z', 'a3', 'Sibling z'),
+      mkBlock('lec_mc', 'mc_y', 'a5', 'Dependent y'),
+    ]);
+    await expect(page.locator('[data-block-id="mc_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="mc_z"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="mc_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    expect(
+      await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        ),
+      ),
+    ).toEqual(['mc_a0', 'mc_x1', 'mc_z', 'mc_y', 'mc_c1']);
+
+    // 4. Adv_NEW_prepend_cancel_r1_with_z -> ['pp_z', 'pp_y', 'pp_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_pp', [
+        { id: 'pp_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Retracting p0.' },
+        { id: 'pp_c1', sortKey: 'a4', type: 'paragraph', contentMd: 'Tail c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="pp_c1"]')).toBeVisible();
+    await page.evaluate((blocks) => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_pp',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'pp_p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_pp',
+            revision: 3,
+            mutations: [
+              { type: 'insert', afterBlockId: 'pp_p0', block: blocks[0] },
+              { type: 'insert', afterBlockId: 'pp_p0', block: blocks[1] },
+              { type: 'insert', afterBlockId: 'pp_r1', block: blocks[2] },
+              { type: 'retract', blockId: 'pp_r1', reason: 'Cancelled r1' },
+            ],
+          },
+        });
+      }, 800);
+    }, [
+      mkBlock('lec_pp', 'pp_r1', 'a2', 'Cancelled r1'),
+      mkBlock('lec_pp', 'pp_z', 'a1', 'Sibling z'),
+      mkBlock('lec_pp', 'pp_y', 'a3', 'Dependent y'),
+    ]);
+    await expect(page.locator('[data-block-id="pp_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="pp_z"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="pp_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    expect(
+      await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        ),
+      ),
+    ).toEqual(['pp_z', 'pp_y', 'pp_c1']);
+  });
 });
