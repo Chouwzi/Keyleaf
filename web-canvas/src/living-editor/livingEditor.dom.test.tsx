@@ -3486,4 +3486,293 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       ).toEqual(['a0', 'z', 'z2', 'y', 'c1']);
     }
   });
+
+  it('Adv_BUG_y1_before_z_and_y2_after_z_same_anchor + chained cancel + null-tail + live-doc + prepend interleaved sibling ordering', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWith = async (
+      lectureId: string,
+      blocks: NoteBlock[],
+      pendingPatch: ApplyPatchOpsPayload | null,
+    ) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId={lectureId}
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(lectureId, blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    const getDomIds = () =>
+      Array.from(container!.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      );
+
+    // 1. Adv_BUG_y1_before_z_and_y2_after_z_same_anchor -> ['a0', 'z', 'y2', 'y1', 'c1']
+    {
+      const a0 = makeBlock({ id: 'a0', lectureId: 'lec_bug1', sortKey: 'a0', contentMd: 'a0' });
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug1', sortKey: 'a1', contentMd: 'p0' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug1', sortKey: 'a9', contentMd: 'c1' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug1', sortKey: 'a3', contentMd: 'r1', revision: 3 });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug1', sortKey: 'a5', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug1', sortKey: 'a2', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug1', sortKey: 'a4', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug1', [a0, p0, c1], null);
+      await renderWith('lec_bug1', [a0, c1], {
+        lectureId: 'lec_bug1',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug1', [a0, z, y2, y1, c1], {
+        lectureId: 'lec_bug1',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: 'a0', block: r1 },
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'insert', afterBlockId: 'a0', block: z },
+          { type: 'insert', afterBlockId: 'r1', block: y2 },
+          { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(getDomIds()).toEqual(['a0', 'z', 'y2', 'y1', 'c1']);
+    }
+
+    // 2. Adv_BUG_chained_cancel_r1_then_z_then_y2_cancel_r2 -> ['a0', 'z', 'y2', 'y1', 'c1']
+    {
+      const a0 = makeBlock({ id: 'a0', lectureId: 'lec_bug2', sortKey: 'a0', contentMd: 'a0' });
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug2', sortKey: 'a1', contentMd: 'p0' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug2', sortKey: 'a9', contentMd: 'c1' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug2', sortKey: 'a4', contentMd: 'r1', revision: 3 });
+      const r2 = makeBlock({ id: 'r2', lectureId: 'lec_bug2', sortKey: 'a3', contentMd: 'r2', revision: 3 });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug2', sortKey: 'a6', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug2', sortKey: 'a2', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug2', sortKey: 'a5', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug2', [a0, p0, c1], null);
+      await renderWith('lec_bug2', [a0, c1], {
+        lectureId: 'lec_bug2',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug2', [a0, z, y2, y1, c1], {
+        lectureId: 'lec_bug2',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: 'a0', block: r1 },
+          { type: 'insert', afterBlockId: 'a0', block: r2 },
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+          { type: 'insert', afterBlockId: 'a0', block: z },
+          { type: 'insert', afterBlockId: 'r2', block: y2 },
+          { type: 'retract', blockId: 'r2', reason: 'Cancelled r2' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(getDomIds()).toEqual(['a0', 'z', 'y2', 'y1', 'c1']);
+    }
+
+    // 3. Adv_BUG_null_tail_y1_before_z_on_c1_and_y2 -> ['c1', 'z', 'y2', 'y1']
+    {
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug3', sortKey: 'a0', contentMd: 'p0' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug3', sortKey: 'a1', contentMd: 'c1' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug3', sortKey: 'a3', contentMd: 'r1', revision: 3 });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug3', sortKey: 'a5', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug3', sortKey: 'a2', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug3', sortKey: 'a4', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug3', [p0, c1], null);
+      await renderWith('lec_bug3', [c1], {
+        lectureId: 'lec_bug3',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug3', [c1, z, y2, y1], {
+        lectureId: 'lec_bug3',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: null, block: r1 },
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'insert', afterBlockId: 'c1', block: z },
+          { type: 'insert', afterBlockId: 'r1', block: y2 },
+          { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(getDomIds()).toEqual(['c1', 'z', 'y2', 'y1']);
+    }
+
+    // 4. Live-doc retract(r1) interleaved: ['a0', 'p0', 'r1', 'c1'] -> retract(p0) -> [y1(r1), z(a0), y2(r1), retract(r1)] -> ['a0', 'z', 'y2', 'y1', 'c1']
+    {
+      const a0 = makeBlock({ id: 'a0', lectureId: 'lec_bug4', sortKey: 'a0', contentMd: 'a0' });
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug4', sortKey: 'a1', contentMd: 'p0' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug4', sortKey: 'a3', contentMd: 'r1' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug4', sortKey: 'a9', contentMd: 'c1' });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug4', sortKey: 'a5', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug4', sortKey: 'a2', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug4', sortKey: 'a4', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug4', [a0, p0, r1, c1], null);
+      await renderWith('lec_bug4', [a0, r1, c1], {
+        lectureId: 'lec_bug4',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug4', [a0, z, y2, y1, c1], {
+        lectureId: 'lec_bug4',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'insert', afterBlockId: 'a0', block: z },
+          { type: 'insert', afterBlockId: 'r1', block: y2 },
+          { type: 'retract', blockId: 'r1', reason: 'Removed live r1' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(getDomIds()).toEqual(['a0', 'z', 'y2', 'y1', 'c1']);
+    }
+
+    // 5. Prepend-at-head interleaved (cancelled deferred r1): ['p0', 'c1'] -> retract(p0) -> [r1(p0), y1(r1), z(p0), y2(r1), retract(r1)] -> ['z', 'y2', 'y1', 'c1']
+    {
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug5', sortKey: 'a0', contentMd: 'p0' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug5', sortKey: 'a9', contentMd: 'c1' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug5', sortKey: 'a2', contentMd: 'r1', revision: 3 });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug5', sortKey: 'a4', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug5', sortKey: 'a1', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug5', sortKey: 'a3', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug5', [p0, c1], null);
+      await renderWith('lec_bug5', [c1], {
+        lectureId: 'lec_bug5',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug5', [z, y2, y1, c1], {
+        lectureId: 'lec_bug5',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: 'p0', block: r1 },
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'insert', afterBlockId: 'p0', block: z },
+          { type: 'insert', afterBlockId: 'r1', block: y2 },
+          { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(getDomIds()).toEqual(['z', 'y2', 'y1', 'c1']);
+    }
+
+    // 6. Live-doc head retract(r1) interleaved: ['p0', 'r1', 'c1'] -> retract(p0) -> [y1(r1), z(p0), y2(r1), retract(r1)] -> ['z', 'y2', 'y1', 'c1']
+    {
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug6', sortKey: 'a0', contentMd: 'p0' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug6', sortKey: 'a2', contentMd: 'r1' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug6', sortKey: 'a9', contentMd: 'c1' });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug6', sortKey: 'a4', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug6', sortKey: 'a1', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug6', sortKey: 'a3', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug6', [p0, r1, c1], null);
+      await renderWith('lec_bug6', [r1, c1], {
+        lectureId: 'lec_bug6',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug6', [z, y2, y1, c1], {
+        lectureId: 'lec_bug6',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'insert', afterBlockId: 'p0', block: z },
+          { type: 'insert', afterBlockId: 'r1', block: y2 },
+          { type: 'retract', blockId: 'r1', reason: 'Removed live head r1' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(getDomIds()).toEqual(['z', 'y2', 'y1', 'c1']);
+    }
+
+    // 7. Rewritten anchor a0 later retracted in same batch -> ['z', 'y2', 'y1', 'c1']
+    {
+      const a0 = makeBlock({ id: 'a0', lectureId: 'lec_bug7', sortKey: 'a0', contentMd: 'a0' });
+      const p0 = makeBlock({ id: 'p0', lectureId: 'lec_bug7', sortKey: 'a1', contentMd: 'p0' });
+      const c1 = makeBlock({ id: 'c1', lectureId: 'lec_bug7', sortKey: 'a9', contentMd: 'c1' });
+      const r1 = makeBlock({ id: 'r1', lectureId: 'lec_bug7', sortKey: 'a3', contentMd: 'r1', revision: 3 });
+      const y1 = makeBlock({ id: 'y1', lectureId: 'lec_bug7', sortKey: 'a5', contentMd: 'y1', revision: 3 });
+      const z = makeBlock({ id: 'z', lectureId: 'lec_bug7', sortKey: 'a2', contentMd: 'z', revision: 3 });
+      const y2 = makeBlock({ id: 'y2', lectureId: 'lec_bug7', sortKey: 'a4', contentMd: 'y2', revision: 3 });
+
+      await renderWith('lec_bug7', [a0, p0, c1], null);
+      await renderWith('lec_bug7', [a0, c1], {
+        lectureId: 'lec_bug7',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+      });
+      await renderWith('lec_bug7', [z, y2, y1, c1], {
+        lectureId: 'lec_bug7',
+        revision: 3,
+        mutations: [
+          { type: 'insert', afterBlockId: 'a0', block: r1 },
+          { type: 'insert', afterBlockId: 'r1', block: y1 },
+          { type: 'insert', afterBlockId: 'a0', block: z },
+          { type: 'insert', afterBlockId: 'r1', block: y2 },
+          { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+          { type: 'retract', blockId: 'a0', reason: 'Also removed a0' },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2600);
+      });
+      expect(getDomIds()).toEqual(['z', 'y2', 'y1', 'c1']);
+    }
+  });
 });

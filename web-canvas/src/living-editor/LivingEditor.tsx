@@ -24,11 +24,10 @@ import {
   updateBlockInEditor,
 } from './sync/blockMapper';
 import {
-  resolveCancelledDeferredPredecessor,
   resolveEffectiveAfterTarget as resolveEffectiveTarget,
-  resolvePrecedingLiveAnchor as resolveLivePreceding,
-  resolveTrailingDeferredAnchor as resolveTrailingAnchor,
+  resolveRetractedPredecessor,
   type DeferredAnchorState,
+  type DeferredInsertEntry,
 } from './sync/deferredAnchorResolver';
 import type { LivingEditorProps } from './types';
 
@@ -143,9 +142,7 @@ export function LivingEditor({
     Map<string, { block: NoteBlock; retractedBlockId: string }>
   >(new Map());
   const retractedSlotRef = useRef<Map<string, string>>(new Map());
-  const pendingDeferredInsertsRef = useRef<
-    Map<string, { block: NoteBlock; blockId: string; afterBlockId?: string | null }>
-  >(new Map());
+  const pendingDeferredInsertsRef = useRef<Map<string, DeferredInsertEntry>>(new Map());
   const replacedDeferredRef = useRef<Map<string, string | null>>(new Map());
 
   const editor = useEditor({
@@ -382,23 +379,20 @@ export function LivingEditor({
       isRetractingWithoutReplacement,
     };
 
-    const resolvePrecedingLiveAnchor = (doc: typeof editor.state.doc, targetId: string) =>
-      resolveLivePreceding(anchorState, doc, targetId);
-
-    const resolveEffectiveAfterTarget = (rawAfterId: string | null | undefined) =>
-      resolveEffectiveTarget(anchorState, rawAfterId);
-
-    const resolveTrailingDeferredAnchor = (prevBlockId: string | null, targetId: string) =>
-      resolveTrailingAnchor(anchorState, prevBlockId, targetId);
+    const resolveEffectiveAfterTarget = (
+      rawAfterId: string | null | undefined,
+      prependIfNull = false,
+    ) => resolveEffectiveTarget(anchorState, rawAfterId, prependIfNull);
 
     for (const delta of pendingPatch.mutations) {
       switch (delta.type) {
         case 'insert': {
           if (engine) {
-            const deferredEntry = {
+            const deferredEntry: DeferredInsertEntry = {
               block: delta.block,
               blockId: delta.block.id,
               afterBlockId: delta.afterBlockId,
+              prependIfNull: false,
             };
             pendingDeferredInsertsRef.current.set(delta.block.id, deferredEntry);
             engine.animateInsert(delta.block.id, () => {
@@ -406,10 +400,12 @@ export function LivingEditor({
               const latest = pendingDeferredInsertsRef.current.get(currentId);
               pendingDeferredInsertsRef.current.delete(currentId);
               if (editor.isDestroyed) return;
+              const targetEntry = latest ?? deferredEntry;
               const resolved = resolveEffectiveAfterTarget(
-                latest?.afterBlockId ?? delta.afterBlockId,
+                targetEntry.afterBlockId,
+                targetEntry.prependIfNull,
               );
-              insertBlockIntoEditor(editor, latest?.block ?? delta.block, resolved.afterBlockId, {
+              insertBlockIntoEditor(editor, targetEntry.block, resolved.afterBlockId, {
                 prependIfNull: resolved.prependIfNull,
               });
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
@@ -439,15 +435,13 @@ export function LivingEditor({
         case 'retract': {
           const pendingRep = pendingReplacementsRef.current.get(delta.blockId);
           if (pendingRep) {
-            const { found, prevBlockId } = resolvePrecedingLiveAnchor(
+            const resolved = resolveRetractedPredecessor(
+              anchorState,
               editor.state.doc,
-              pendingRep.retractedBlockId,
+              delta.blockId,
             );
-            if (found) {
-              const resolvedPrev = resolveTrailingDeferredAnchor(prevBlockId, delta.blockId);
-              if (resolvedPrev !== delta.blockId) {
-                replacedDeferredRef.current.set(delta.blockId, resolvedPrev);
-              }
+            if (resolved.found && resolved.prevBlockId !== delta.blockId) {
+              replacedDeferredRef.current.set(delta.blockId, resolved.prevBlockId);
             }
             if (pendingRep.retractedBlockId !== delta.blockId) {
               replacedDeferredRef.current.set(pendingRep.retractedBlockId, delta.blockId);
@@ -460,11 +454,14 @@ export function LivingEditor({
           }
           const cancelledDeferred = pendingDeferredInsertsRef.current.get(delta.blockId);
           if (cancelledDeferred && engine?.cancelPendingInsert(delta.blockId)) {
-            const resolved = resolveCancelledDeferredPredecessor(
+            const resolved = resolveRetractedPredecessor(
               anchorState,
               editor.state.doc,
               delta.blockId,
-              cancelledDeferred.afterBlockId,
+              {
+                rawAfterId: cancelledDeferred.afterBlockId,
+                prependIfNull: cancelledDeferred.prependIfNull,
+              },
             );
             if (resolved.found && resolved.prevBlockId !== delta.blockId) {
               replacedDeferredRef.current.set(delta.blockId, resolved.prevBlockId);
@@ -473,15 +470,13 @@ export function LivingEditor({
             break;
           }
           if (!queuedRetractIds.has(delta.blockId)) {
-            const { found, prevBlockId } = resolvePrecedingLiveAnchor(
+            const resolved = resolveRetractedPredecessor(
+              anchorState,
               editor.state.doc,
               delta.blockId,
             );
-            if (found) {
-              const resolvedPrev = resolveTrailingDeferredAnchor(prevBlockId, delta.blockId);
-              if (resolvedPrev !== delta.blockId) {
-                replacedDeferredRef.current.set(delta.blockId, resolvedPrev);
-              }
+            if (resolved.found && resolved.prevBlockId !== delta.blockId) {
+              replacedDeferredRef.current.set(delta.blockId, resolved.prevBlockId);
             }
             queuedRetractIds.add(delta.blockId);
             retractBatch.push({
@@ -514,10 +509,7 @@ export function LivingEditor({
             pendingDeferred &&
             engine?.replacePendingInsert(delta.retractedBlockId, delta.replacement.id)
           ) {
-            const rebuilt = new Map<
-              string,
-              { block: NoteBlock; blockId: string; afterBlockId?: string | null }
-            >();
+            const rebuilt = new Map<string, DeferredInsertEntry>();
             for (const [k, v] of pendingDeferredInsertsRef.current) {
               if (k === delta.retractedBlockId) {
                 v.blockId = delta.replacement.id;
