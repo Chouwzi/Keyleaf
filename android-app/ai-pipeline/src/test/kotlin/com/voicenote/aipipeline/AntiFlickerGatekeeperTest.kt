@@ -1,0 +1,746 @@
+package com.voicenote.aipipeline
+
+import com.voicenote.core.model.BlockStatus
+import com.voicenote.core.model.BlockType
+import com.voicenote.core.model.NoteBlock
+import com.voicenote.core.model.ReplacementSpec
+import com.voicenote.core.model.SanitizedBlockMutation
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class AntiFlickerGatekeeperTest {
+    private val gatekeeper = AntiFlickerGatekeeper()
+
+    @Test
+    fun protectsUserLockedAndRetractedTargetsWhileAllowingInsertAfterLocked() {
+        val locked = block("b-locked", BlockType.PARAGRAPH, "User wrote this", status = BlockStatus.USER_LOCKED)
+        val retracted = block("b-retracted", BlockType.PARAGRAPH, "Old", status = BlockStatus.RETRACTED)
+
+        val ops = listOf(
+            SanitizedBlockMutation.UpdateBlock("b-locked", contentMd = "Overwrite attempt"),
+            SanitizedBlockMutation.AppendLines("b-locked", "More", audioEndMs = 2000L),
+            SanitizedBlockMutation.RetractBlock(
+                "b-locked",
+                replacement = ReplacementSpec(type = BlockType.PARAGRAPH, contentMd = "Replace", audioStartMs = 0L, audioEndMs = 1000L),
+            ),
+            SanitizedBlockMutation.UpdateBlock("b-retracted", contentMd = "Revive attempt"),
+            SanitizedBlockMutation.UpdateBlock("missing-id", contentMd = "Unknown target"),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "b-locked",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Follow-up after locked block",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "unknown-anchor",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Fallback append",
+                audioStartMs = 3000L,
+                audioEndMs = 4000L,
+            ),
+        )
+
+        val sanitized = gatekeeper.sanitize(ops, listOf(locked, retracted))
+        assertEquals(2, sanitized.size)
+
+        val insert = assertIs<SanitizedBlockMutation.InsertAfter>(sanitized[0])
+        assertEquals("b-locked", insert.afterBlockId)
+
+        val fallbackAppend = assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[1])
+        assertEquals("Fallback append", fallbackAppend.contentMd)
+    }
+
+    @Test
+    fun downgradesProsePolishWithHighJaccardToSilentUpdateBlock() {
+        val existing = block(
+            "b1",
+            BlockType.PARAGRAPH,
+            "Binary search algorithm checks middle element repeatedly and keeps complexity at O(log n).",
+        )
+        val retract = SanitizedBlockMutation.RetractBlock(
+            targetBlockId = "b1",
+            reason = "cleaner phrasing",
+            replacement = ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "The binary search algorithm checks middle element repeatedly and keeps complexity at O(log n).",
+                audioStartMs = 1000L,
+                audioEndMs = 3000L,
+            ),
+        )
+
+        val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+        val update = assertIs<SanitizedBlockMutation.UpdateBlock>(sanitized.single())
+        assertEquals("b1", update.targetBlockId)
+        assertTrue(update.contentMd.startsWith("The binary search"))
+    }
+
+    @Test
+    fun preservesRetractBlockWhenNumbersOrMathOperatorsOrBigOChange() {
+        val cases = listOf(
+            "Time complexity of the algorithm in the lecture is O(n) for every input" to
+                "Time complexity of the algorithm in the lecture is O(n log n) for every input",
+            "Time complexity of the algorithm in the lecture is O(n) for every input" to
+                "Time complexity of the algorithm in the lecture is O(log n) for every input",
+            "The teacher said the loop variable starts at x = 5 inside the array scan" to
+                "The teacher said the loop variable starts at x = 6 inside the array scan",
+            "The formula computes the final total value using a + b across the loop" to
+                "The formula computes the final total value using a - b across the loop",
+            // Exact 0.65 boundary (13/20 words shared = 0.65, NOT > 0.65)
+            "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 a1 a2 a3" to
+                "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 b1 b2 b3 b4",
+        )
+
+        cases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("b-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "b-$idx",
+                reason = "correction",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 2000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.RetractBlock>(
+                sanitized.single(),
+                "Case $idx ('$oldText' -> '$newText') must NOT downgrade to UpdateBlock!",
+            )
+        }
+    }
+
+    @Test
+    fun mergesAdjacentSameLanguageCodeBlocksWithin15SecondsOnly() {
+        val existingCode = block(
+            id = "code-1",
+            type = BlockType.CODE,
+            contentMd = "int dfs(int u) {",
+            codeLang = "C++",
+            startMs = 0L,
+            endMs = 5000L,
+        )
+
+        // 14,999 ms gap -> merges into AppendLines
+        val withinGap = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.CODE,
+            contentMd = "  return u;\n}",
+            codeLang = "cpp",
+            audioStartMs = 19_999L,
+            audioEndMs = 22_000L,
+        )
+        val merged = gatekeeper.sanitize(listOf(withinGap), listOf(existingCode))
+        val appendLines = assertIs<SanitizedBlockMutation.AppendLines>(merged.single())
+        assertEquals("code-1", appendLines.targetBlockId)
+        assertEquals(22_000L, appendLines.audioEndMs)
+
+        // Negative overlap (-300ms) -> merges
+        val overlap = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.CODE,
+            contentMd = "  return u;\n}",
+            codeLang = "cpp",
+            audioStartMs = 4700L,
+            audioEndMs = 8000L,
+        )
+        assertIs<SanitizedBlockMutation.AppendLines>(
+            gatekeeper.sanitize(listOf(overlap), listOf(existingCode)).single()
+        )
+
+        // Exact 15,000 ms gap -> does NOT merge
+        val exact15s = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.CODE,
+            contentMd = "int main() {}",
+            codeLang = "cpp",
+            audioStartMs = 20_000L,
+            audioEndMs = 23_000L,
+        )
+        assertIs<SanitizedBlockMutation.AppendBlock>(
+            gatekeeper.sanitize(listOf(exact15s), listOf(existingCode)).single()
+        )
+
+        // Different language -> does NOT merge
+        val diffLang = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.CODE,
+            contentMd = "def f(): pass",
+            codeLang = "python",
+            audioStartMs = 6000L,
+            audioEndMs = 9000L,
+        )
+        assertIs<SanitizedBlockMutation.AppendBlock>(
+            gatekeeper.sanitize(listOf(diffLang), listOf(existingCode)).single()
+        )
+
+        // Consecutive CODE ops inside the same batch merge into one AppendBlock
+        val batchOp1 = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.CODE,
+            contentMd = "def f():",
+            codeLang = "py",
+            audioStartMs = 30_000L,
+            audioEndMs = 32_000L,
+        )
+        val batchOp2 = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.CODE,
+            contentMd = "    return 42",
+            codeLang = "python",
+            audioStartMs = 35_000L,
+            audioEndMs = 38_000L,
+        )
+        val batchMerged = gatekeeper.sanitize(listOf(batchOp1, batchOp2), listOf(existingCode))
+        val singleBatchCode = assertIs<SanitizedBlockMutation.AppendBlock>(batchMerged.single())
+        assertEquals("def f():\n    return 42", singleBatchCode.contentMd)
+        assertEquals(38_000L, singleBatchCode.audioEndMs)
+    }
+
+    @Test
+    fun coalescesMatchingAppendBlockIntoAppendLinesWhenOpenConstructIsActive() {
+        val openMath = block(
+            id = "m-open",
+            type = BlockType.MATH,
+            contentMd = """$$\begin{cases} x + 1 & x > 0""",
+            startMs = 1000L,
+            endMs = 4000L,
+        )
+        val continuation = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.MATH,
+            contentMd = """\\ 0 & x \le 0 \end{cases}$$""",
+            audioStartMs = 4000L,
+            audioEndMs = 7000L,
+        )
+
+        val result = gatekeeper.sanitize(
+            ops = listOf(continuation),
+            existingBlocks = listOf(openMath),
+            openConstructTargetId = "m-open",
+        )
+        val appendLines = assertIs<SanitizedBlockMutation.AppendLines>(result.single())
+        assertEquals("m-open", appendLines.targetBlockId)
+        assertEquals(7000L, appendLines.audioEndMs)
+    }
+
+    @Test
+    fun preservesRetractBlockOnOrderSwappedMathAndInequalitiesWhileAllowingProsePolish() {
+        val nonDowngradeCases = listOf(
+            "Probability equals \\frac{1}{2} in this case" to
+                "Probability equals \\frac{2}{1} in this case",
+            "The result equals x - y = 5 overall" to
+                "The result equals y - x = 5 overall",
+            "Condition requires a < b to hold" to
+                "Condition requires b < a to hold",
+            "The ratio equals a / b in this formula" to
+                "The ratio equals b / a in this formula",
+        )
+
+        nonDowngradeCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("swap-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "swap-$idx",
+                reason = "fix order",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 2000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.RetractBlock>(
+                sanitized.single(),
+                "Order-swapped case $idx ('$oldText' -> '$newText') must NOT downgrade to UpdateBlock!",
+            )
+        }
+
+        // Pure prose polish around matching complexity/math/operators must still downgrade silently
+        val proseExisting = block(
+            "prose-1",
+            BlockType.PARAGRAPH,
+            "Binary search tree has O(n) worst-case time complexity for search operations on skewed trees.",
+        )
+        val proseRetract = SanitizedBlockMutation.RetractBlock(
+            targetBlockId = "prose-1",
+            reason = "polish phrasing",
+            replacement = ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "In the worst case, a binary search tree has O(n) time complexity for search operations on skewed trees.",
+                audioStartMs = 0L,
+                audioEndMs = 2000L,
+            ),
+        )
+        val proseSanitized = gatekeeper.sanitize(listOf(proseRetract), listOf(proseExisting))
+        assertIs<SanitizedBlockMutation.UpdateBlock>(proseSanitized.single())
+
+        val opProseExisting = block(
+            "prose-2",
+            BlockType.PARAGRAPH,
+            "We proved that x - y = 5 holds for every positive integer input in this proof.",
+        )
+        val opProseRetract = SanitizedBlockMutation.RetractBlock(
+            targetBlockId = "prose-2",
+            reason = "polish phrasing",
+            replacement = ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "Note that x - y = 5 holds for every positive integer input in this proof.",
+                audioStartMs = 0L,
+                audioEndMs = 2000L,
+            ),
+        )
+        val opProseSanitized = gatekeeper.sanitize(listOf(opProseRetract), listOf(opProseExisting))
+        assertIs<SanitizedBlockMutation.UpdateBlock>(opProseSanitized.single())
+    }
+
+    @Test
+    fun clearsTailExistingCodeWhenCodeBlockIsDowngradedOrUpdatedToNonCode() {
+        val existingCode = block(
+            id = "c1",
+            type = BlockType.CODE,
+            contentMd = "int x = 1; // initial variable value in loop",
+            codeLang = "cpp",
+            startMs = 0L,
+            endMs = 1500L,
+        )
+
+        val opsAfterDowngrade = listOf(
+            SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "c1",
+                reason = "actually prose",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = "int x = 1; // initial variable value in the loop",
+                    audioStartMs = 0L,
+                    audioEndMs = 1500L,
+                ),
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.CODE,
+                contentMd = "int y = 2;",
+                codeLang = "cpp",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+        )
+
+        val sanitizedDowngraded = gatekeeper.sanitize(opsAfterDowngrade, listOf(existingCode))
+        assertEquals(2, sanitizedDowngraded.size)
+        val downgradedUpdate = assertIs<SanitizedBlockMutation.UpdateBlock>(sanitizedDowngraded[0])
+        assertEquals(BlockType.PARAGRAPH, downgradedUpdate.type)
+        val nextCode = assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedDowngraded[1])
+        assertEquals("int y = 2;", nextCode.contentMd)
+
+        val opsAfterUpdate = listOf(
+            SanitizedBlockMutation.UpdateBlock(
+                targetBlockId = "c1",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Converted to paragraph",
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.CODE,
+                contentMd = "int z = 3;",
+                codeLang = "cpp",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+        )
+
+        val sanitizedUpdated = gatekeeper.sanitize(opsAfterUpdate, listOf(existingCode))
+        assertEquals(2, sanitizedUpdated.size)
+        assertIs<SanitizedBlockMutation.UpdateBlock>(sanitizedUpdated[0])
+        val nextCodeAfterUpdate = assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedUpdated[1])
+        assertEquals("int z = 3;", nextCodeAfterUpdate.contentMd)
+    }
+
+    @Test
+    fun insertAfterPreservesSameBatchTempIdAndFallsBackForRetractedAnchor() {
+        val retractedAnchor = block(
+            id = "b_ret",
+            type = BlockType.PARAGRAPH,
+            contentMd = "Retracted block",
+            status = BlockStatus.RETRACTED,
+        )
+
+        val ops = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "t1",
+                type = BlockType.PARAGRAPH,
+                contentMd = "First",
+                audioStartMs = 0L,
+                audioEndMs = 500L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "t2",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Third",
+                audioStartMs = 500L,
+                audioEndMs = 1000L,
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "t1",
+                tempId = "t3",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Second",
+                audioStartMs = 1000L,
+                audioEndMs = 1500L,
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "t3",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Second-and-half",
+                audioStartMs = 1500L,
+                audioEndMs = 1800L,
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "b_ret",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Should fallback to append",
+                audioStartMs = 1800L,
+                audioEndMs = 2200L,
+            ),
+        )
+
+        val sanitized = gatekeeper.sanitize(ops, listOf(retractedAnchor))
+        assertEquals(5, sanitized.size)
+
+        assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[0])
+        assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[1])
+
+        val insertAfterT1 = assertIs<SanitizedBlockMutation.InsertAfter>(sanitized[2])
+        assertEquals("t1", insertAfterT1.afterBlockId)
+        assertEquals("Second", insertAfterT1.contentMd)
+
+        val insertAfterT3 = assertIs<SanitizedBlockMutation.InsertAfter>(sanitized[3])
+        assertEquals("t3", insertAfterT3.afterBlockId)
+        assertEquals("Second-and-half", insertAfterT3.contentMd)
+
+        val fallbackFromRetracted = assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[4])
+        assertEquals("Should fallback to append", fallbackFromRetracted.contentMd)
+
+        // Same-batch RetractBlock followed by InsertAfter targeting that retracted block also falls back
+        val activeBlock = block("b_active", BlockType.PARAGRAPH, "Will be retracted")
+        val sameBatchRetractOps = listOf(
+            SanitizedBlockMutation.RetractBlock(targetBlockId = "b_active", reason = "mistake"),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "b_active",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Fallback after same-batch retract",
+                audioStartMs = 0L,
+                audioEndMs = 500L,
+            ),
+        )
+        val sameBatchSanitized = gatekeeper.sanitize(sameBatchRetractOps, listOf(activeBlock))
+        assertEquals(2, sameBatchSanitized.size)
+        assertIs<SanitizedBlockMutation.RetractBlock>(sameBatchSanitized[0])
+        assertIs<SanitizedBlockMutation.AppendBlock>(sameBatchSanitized[1])
+    }
+
+    @Test
+    fun preservesRetractBlockForSymbolicLatexBraceArgsAndBracketedSubscripts() {
+        val nonDowngradeCases = listOf(
+            "The slope equals \\frac{x}{y} along the curve" to
+                "The slope equals \\frac{y}{x} along the curve",
+            "Expression is \\frac{a + b}{c} in step one" to
+                "Expression is \\frac{c}{a + b} in step one",
+            "We index matrix[i][j] inside the inner loop" to
+                "We index matrix[j][i] inside the inner loop",
+            "We choose \\binom{n}{k} subsets in the loop" to
+                "We choose \\binom{k}{n} subsets in the loop",
+            "We read arr[0] inside the inner loop" to
+                "We read arr[1] inside the inner loop",
+        )
+
+        nonDowngradeCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("sym-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "sym-$idx",
+                reason = "symbolic correction",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 2000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.RetractBlock>(
+                sanitized.single(),
+                "Symbolic case $idx ('$oldText' -> '$newText') must NOT downgrade to UpdateBlock!",
+            )
+        }
+
+        // Pure prose polish with identical symbolic LaTeX and bracketed subscripts still downgrades
+        val proseExisting = block(
+            "sym-prose",
+            BlockType.PARAGRAPH,
+            "The slope equals \\frac{x}{y} when we index matrix[i][j] inside the inner loop today.",
+        )
+        val proseRetract = SanitizedBlockMutation.RetractBlock(
+            targetBlockId = "sym-prose",
+            reason = "polish wording",
+            replacement = ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "Note that the slope equals \\frac{x}{y} when we index matrix[i][j] inside the inner loop today.",
+                audioStartMs = 0L,
+                audioEndMs = 2000L,
+            ),
+        )
+        val proseSanitized = gatekeeper.sanitize(listOf(proseRetract), listOf(proseExisting))
+        assertIs<SanitizedBlockMutation.UpdateBlock>(proseSanitized.single())
+    }
+
+    @Test
+    fun clearsPendingOpenTargetIdWhenUpdateBlockOrDowngradedRetractClosesConstruct() {
+        val openParagraph = block(
+            id = "c1",
+            type = BlockType.PARAGRAPH,
+            contentMd = "$$\n\\begin{cases} x + 1",
+            startMs = 0L,
+            endMs = 1500L,
+        )
+
+        val opsAfterUpdate = listOf(
+            SanitizedBlockMutation.UpdateBlock(
+                targetBlockId = "c1",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Complete paragraph now.",
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "Brand new unrelated paragraph.",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+        )
+
+        val sanitizedAfterUpdate = gatekeeper.sanitize(
+            ops = opsAfterUpdate,
+            existingBlocks = listOf(openParagraph),
+            openConstructTargetId = "c1",
+        )
+        assertEquals(2, sanitizedAfterUpdate.size)
+        assertIs<SanitizedBlockMutation.UpdateBlock>(sanitizedAfterUpdate[0])
+        val appendedAfterUpdate = assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedAfterUpdate[1])
+        assertEquals("Brand new unrelated paragraph.", appendedAfterUpdate.contentMd)
+
+        // Downgraded RetractBlock closing an open construct also clears pendingOpenTargetId
+        val openProseLong = block(
+            id = "c2",
+            type = BlockType.PARAGRAPH,
+            contentMd = "We analyze sorting complexity and binary search bounds in detail today $$",
+            startMs = 0L,
+            endMs = 1500L,
+        )
+        val opsAfterHighJaccardDowngrade = listOf(
+            SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "c2",
+                reason = "complete prose",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = "We analyze sorting complexity and binary search bounds in detail today.",
+                    audioStartMs = 0L,
+                    audioEndMs = 1500L,
+                ),
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "Next unrelated paragraph.",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+        )
+        val sanitizedAfterDowngrade = gatekeeper.sanitize(
+            ops = opsAfterHighJaccardDowngrade,
+            existingBlocks = listOf(openProseLong),
+            openConstructTargetId = "c2",
+        )
+        assertEquals(2, sanitizedAfterDowngrade.size)
+        assertIs<SanitizedBlockMutation.UpdateBlock>(sanitizedAfterDowngrade[0])
+        assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedAfterDowngrade[1])
+
+        // If UpdateBlock keeps the target as an open construct, pendingOpenTargetId remains active
+        val stillOpenCode = block(
+            id = "c3-open",
+            type = BlockType.CODE,
+            contentMd = "int f() {",
+            codeLang = "cpp",
+            startMs = 0L,
+            endMs = 1000L,
+        )
+        val opsStillOpen = listOf(
+            SanitizedBlockMutation.UpdateBlock(
+                targetBlockId = "c3-open",
+                type = BlockType.CODE,
+                contentMd = "int f() {\n  if (n > 0) {",
+                codeLang = "cpp",
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.CODE,
+                contentMd = "    return n;\n  }\n}",
+                codeLang = "cpp",
+                audioStartMs = 20_000L, // >= 15s gap so only openConstructTargetId can coalesce it
+                audioEndMs = 22_000L,
+            ),
+        )
+        val sanitizedStillOpen = gatekeeper.sanitize(
+            ops = opsStillOpen,
+            existingBlocks = listOf(stillOpenCode),
+            openConstructTargetId = "c3-open",
+        )
+        assertEquals(2, sanitizedStillOpen.size)
+        assertIs<SanitizedBlockMutation.UpdateBlock>(sanitizedStillOpen[0])
+        val coalesced = assertIs<SanitizedBlockMutation.AppendLines>(sanitizedStillOpen[1])
+        assertEquals("c3-open", coalesced.targetBlockId)
+    }
+
+    @Test
+    fun preservesRetractBlockOnLatexOptionalBracketArguments() {
+        val nonDowngradeCases = listOf(
+            "The nth root is written as \\sqrt[n]{x} in this theorem" to
+                "The nth root is written as \\sqrt[m]{x} in this theorem",
+            "The cube root is written as \\sqrt[3]{x} in this theorem" to
+                "The cube root is written as \\sqrt[4]{x} in this theorem",
+        )
+        nonDowngradeCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("it4-opt-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "it4-opt-$idx",
+                reason = "correction",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.RetractBlock>(
+                sanitized.single(),
+                "Optional bracket case $idx ('$oldText' -> '$newText') must remain RetractBlock",
+            )
+        }
+
+        // Markdown link after a LaTeX command must still downgrade when prose is polished
+        val linkAfterCmdExisting = block(
+            "it4-opt-link",
+            BlockType.PARAGRAPH,
+            "Use \\alpha [text](https://example.com/guide) carefully before attempting the homework assignment today",
+        )
+        val linkAfterCmdRetract = SanitizedBlockMutation.RetractBlock(
+            targetBlockId = "it4-opt-link",
+            reason = "polish",
+            replacement = ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "Use \\alpha [docs](https://example.com/guide) carefully before attempting the homework assignment today",
+                audioStartMs = 0L,
+                audioEndMs = 1000L,
+            ),
+        )
+        assertIs<SanitizedBlockMutation.UpdateBlock>(
+            gatekeeper.sanitize(listOf(linkAfterCmdRetract), listOf(linkAfterCmdExisting)).single()
+        )
+    }
+
+    @Test
+    fun downgradesRetractBlockOnLatexInnerWhitespacePolish() {
+        val downgradeCases = listOf(
+            "The slope equals \\frac{a+b}{c} along the entire curve in this diagram" to
+                "The slope equals \\frac{a + b}{c} along the entire curve in this diagram",
+            "The root equals \\sqrt[n]{x + 1} along the entire curve in this diagram" to
+                "The root equals \\sqrt[n]{x+1} along the entire curve in this diagram",
+        )
+        downgradeCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("it4-ws-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "it4-ws-$idx",
+                reason = "polish",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.UpdateBlock>(
+                sanitized.single(),
+                "Whitespace polish case $idx ('$oldText' -> '$newText') must downgrade to UpdateBlock",
+            )
+        }
+    }
+
+    @Test
+    fun downgradesRetractBlockOnLeadingMarkdownBulletPolishWhilePreservingMinusOperators() {
+        val downgradeCases = listOf(
+            "- Read [text](https://example.com/guide) carefully before attempting the homework assignment today" to
+                "- Check [docs](https://example.com/guide) carefully before attempting the homework assignment today",
+            "  - Read [text](https://example.com/guide) carefully before attempting the homework assignment today" to
+                "  - Check [docs](https://example.com/guide) carefully before attempting the homework assignment today",
+            "- First item line\n- Read [text](https://example.com/guide) carefully before attempting the homework assignment today" to
+                "- First item line\n- Check [docs](https://example.com/guide) carefully before attempting the homework assignment today",
+        )
+        downgradeCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("it4-bullet-down-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "it4-bullet-down-$idx",
+                reason = "polish",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.UpdateBlock>(
+                sanitized.single(),
+                "Bullet polish case $idx ('$oldText' -> '$newText') must downgrade to UpdateBlock",
+            )
+        }
+
+        val nonDowngradeCases = listOf(
+            "- The value equals x - y = 5 in this step of the proof" to
+                "- The value equals y - x = 5 in this step of the proof",
+            "- The base offset starts at -5 inside this coordinate frame" to
+                "- The base offset starts at -6 inside this coordinate frame",
+        )
+        nonDowngradeCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("it4-bullet-keep-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "it4-bullet-keep-$idx",
+                reason = "correction",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.RetractBlock>(
+                sanitized.single(),
+                "Bullet minus-operator case $idx ('$oldText' -> '$newText') must remain RetractBlock",
+            )
+        }
+    }
+
+    private fun block(
+        id: String,
+        type: BlockType,
+        contentMd: String,
+        codeLang: String? = null,
+        status: BlockStatus = BlockStatus.DRAFT,
+        startMs: Long = 0L,
+        endMs: Long = 1000L,
+    ): NoteBlock = NoteBlock(
+        id = id,
+        lectureId = "lec-1",
+        sortKey = id,
+        type = type,
+        contentMd = contentMd,
+        codeLang = codeLang,
+        audioStartMs = startMs,
+        audioEndMs = endMs,
+        status = status,
+        revision = 1L,
+        updatedAt = endMs,
+    )
+}
