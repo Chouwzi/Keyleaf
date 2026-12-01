@@ -1,0 +1,415 @@
+import { BrowserMockAdapter } from './browserMockAdapter';
+import type { TransportPort } from './transport';
+import {
+  type AppSettings,
+  type AppTheme,
+  type ApplyPatchOpsPayload,
+  type AudioStatusPayload,
+  type BlockDelta,
+  type BlockType,
+  type CalloutKind,
+  type Course,
+  type ExportMode,
+  type ExportResultPayload,
+  type KotlinToWebMessage,
+  type Lecture,
+  type NoteBlock,
+  type PermissionKind,
+  type PermissionStatus,
+  type PlaybackProgress,
+  type SearchHit,
+  type TestConnectionResultPayload,
+} from './types';
+import { WebMessagePortAdapter } from './webMessagePortAdapter';
+
+export interface BridgeState {
+  hydrated: boolean;
+  hydrateGeneration: number;
+  courses: Course[];
+  activeCourseId: string | null;
+  lectures: Lecture[];
+  activeLectureId: string | null;
+  blocks: NoteBlock[];
+  revision: number;
+  theme: AppTheme;
+  settings: AppSettings;
+  audioStatus: AudioStatusPayload;
+  permissions: PermissionStatus;
+  playback: PlaybackProgress;
+  liveTranscript: string;
+  liveTranscriptLectureId: string | null;
+  searchQuery: string;
+  searchHits: SearchHit[];
+  testConnectionResult: TestConnectionResultPayload | null;
+  exportResult: ExportResultPayload | null;
+}
+
+const INITIAL_SETTINGS: AppSettings = {
+  baseUrl: 'http://127.0.0.1:8045/v1',
+  apiKey: 'sk-test',
+  liveModel: 'gemini-4-hydrogen-low',
+  consolidatorModel: 'gemini-4-hydrogen-medium',
+  cfAccessClientId: '',
+  cfAccessClientSecret: '',
+  theme: 'light',
+};
+
+const INITIAL_STATE: BridgeState = {
+  hydrated: false,
+  hydrateGeneration: 0,
+  courses: [],
+  activeCourseId: null,
+  lectures: [],
+  activeLectureId: null,
+  blocks: [],
+  revision: 0,
+  theme: 'light',
+  settings: INITIAL_SETTINGS,
+  audioStatus: {
+    lectureId: null,
+    captureState: 'IDLE',
+    elapsedMs: 0,
+    rmsDb: -60,
+    pendingChunks: 0,
+    isSilenced: false,
+  },
+  permissions: {
+    microphoneGranted: true,
+    notificationsGranted: true,
+    batteryUnrestricted: true,
+  },
+  playback: {
+    lectureId: null,
+    positionMs: 0,
+    durationMs: 0,
+    isPlaying: false,
+    speed: 1.0,
+  },
+  liveTranscript: '',
+  liveTranscriptLectureId: null,
+  searchQuery: '',
+  searchHits: [],
+  testConnectionResult: null,
+  exportResult: null,
+};
+
+export function createDefaultTransport(): TransportPort {
+  if (typeof window === 'undefined') {
+    return new BrowserMockAdapter({ autoInstallHook: false });
+  }
+  const hasNativeBridge =
+    typeof (window as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative !== 'undefined';
+  const hasAndroidQuery = window.location?.search?.includes('bridge=android') ?? false;
+  if (hasNativeBridge || hasAndroidQuery) {
+    return new WebMessagePortAdapter({ targetWindow: window });
+  }
+  return new BrowserMockAdapter({ targetWindow: window });
+}
+
+function applyBlockDeltas(current: NoteBlock[], deltas: BlockDelta[]): NoteBlock[] {
+  const next = [...current];
+  for (const delta of deltas) {
+    switch (delta.type) {
+      case 'insert': {
+        if (next.some((b) => b.id === delta.block.id)) break;
+        if (delta.afterBlockId) {
+          const idx = next.findIndex((b) => b.id === delta.afterBlockId);
+          if (idx >= 0) {
+            next.splice(idx + 1, 0, delta.block);
+            break;
+          }
+        }
+        next.push(delta.block);
+        break;
+      }
+      case 'update': {
+        const idx = next.findIndex((b) => b.id === delta.block.id);
+        if (idx >= 0) {
+          next[idx] = delta.block;
+        } else {
+          next.push(delta.block);
+        }
+        break;
+      }
+      case 'retract': {
+        const idx = next.findIndex((b) => b.id === delta.blockId);
+        if (idx >= 0) {
+          next.splice(idx, 1);
+        }
+        break;
+      }
+      case 'replace': {
+        const idx = next.findIndex((b) => b.id === delta.retractedBlockId);
+        if (idx >= 0) {
+          next.splice(idx, 1, delta.replacement);
+        } else {
+          next.push(delta.replacement);
+        }
+        break;
+      }
+    }
+  }
+  return next.filter((b) => b.status !== 'retracted');
+}
+
+export type PatchListener = (patch: ApplyPatchOpsPayload) => void;
+
+export class NativeBridge {
+  private readonly transport: TransportPort;
+  private state: BridgeState = INITIAL_STATE;
+  private readonly stateListeners = new Set<() => void>();
+  private readonly patchListeners = new Set<PatchListener>();
+  private unsubTransport: (() => void) | null = null;
+  private anchorTimer: ReturnType<typeof setTimeout> | null = null;
+  private started = false;
+
+  constructor(transport: TransportPort = createDefaultTransport()) {
+    this.transport = transport;
+  }
+
+  start(anchorBlockId: string | null = null): void {
+    if (this.started) return;
+    this.started = true;
+    this.transport.start?.();
+    this.unsubTransport = this.transport.subscribe(this.handleKotlinMessage);
+    this.transport.send({ type: 'Ready', payload: { anchorBlockId } });
+  }
+
+  dispose(): void {
+    if (this.anchorTimer) {
+      clearTimeout(this.anchorTimer);
+      this.anchorTimer = null;
+    }
+    this.unsubTransport?.();
+    this.unsubTransport = null;
+    this.transport.dispose?.();
+    this.stateListeners.clear();
+    this.patchListeners.clear();
+    this.started = false;
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): BridgeState => {
+    return this.state;
+  };
+
+  subscribePatches(listener: PatchListener): () => void {
+    this.patchListeners.add(listener);
+    return () => {
+      this.patchListeners.delete(listener);
+    };
+  }
+
+  selectCourse(courseId: string): void {
+    this.transport.send({ type: 'SelectCourse', payload: { courseId } });
+  }
+
+  saveCourse(input: {
+    id?: string | null;
+    title: string;
+    colorHex: string;
+    glossaryHint?: string;
+  }): void {
+    this.transport.send({ type: 'SaveCourse', payload: input });
+  }
+
+  deleteCourse(courseId: string): void {
+    this.transport.send({ type: 'DeleteCourse', payload: { courseId } });
+  }
+
+  selectLecture(lectureId: string): void {
+    this.transport.send({ type: 'SelectLecture', payload: { lectureId } });
+  }
+
+  deleteLecture(lectureId: string): void {
+    this.transport.send({ type: 'DeleteLecture', payload: { lectureId } });
+  }
+
+  startLecture(courseId: string, title?: string | null): void {
+    this.transport.send({ type: 'StartLecture', payload: { courseId, title: title ?? null } });
+  }
+
+  pauseLecture(lectureId: string): void {
+    this.transport.send({ type: 'PauseLecture', payload: { lectureId } });
+  }
+
+  resumeLecture(lectureId: string): void {
+    this.transport.send({ type: 'ResumeLecture', payload: { lectureId } });
+  }
+
+  stopLecture(lectureId: string): void {
+    this.transport.send({ type: 'StopLecture', payload: { lectureId } });
+  }
+
+  editBlock(input: {
+    lectureId: string;
+    blockId: string;
+    type?: BlockType | null;
+    contentMd: string;
+    codeLang?: string | null;
+  }): void {
+    this.transport.send({ type: 'UserEditBlock', payload: input });
+  }
+
+  createBlock(input: {
+    lectureId: string;
+    afterBlockId?: string | null;
+    type: BlockType;
+    contentMd: string;
+    codeLang?: string | null;
+    calloutKind?: CalloutKind | null;
+  }): void {
+    this.transport.send({ type: 'UserCreateBlock', payload: input });
+  }
+
+  deleteBlock(lectureId: string, blockId: string): void {
+    this.transport.send({ type: 'UserDeleteBlock', payload: { lectureId, blockId } });
+  }
+
+  seekAudio(lectureId: string, positionMs: number): void {
+    this.transport.send({ type: 'SeekAudio', payload: { lectureId, positionMs } });
+  }
+
+  togglePlayPause(lectureId?: string | null): void {
+    this.transport.send({ type: 'TogglePlayPause', payload: { lectureId } });
+  }
+
+  setPlaybackSpeed(speed: number): void {
+    this.transport.send({ type: 'SetPlaybackSpeed', payload: { speed } });
+  }
+
+  search(query: string): void {
+    this.setState({ searchQuery: query });
+    this.transport.send({ type: 'SearchQuery', payload: { query } });
+  }
+
+  saveSettings(settings: AppSettings): void {
+    this.transport.send({ type: 'SaveSettings', payload: { settings } });
+  }
+
+  testConnection(settings?: AppSettings): void {
+    this.setState({ testConnectionResult: null });
+    this.transport.send({ type: 'TestConnection', payload: settings ? { settings } : {} });
+  }
+
+  setTheme(theme: AppTheme): void {
+    this.setState({ theme, settings: { ...this.state.settings, theme } });
+    this.transport.send({ type: 'SetTheme', payload: { theme } });
+  }
+
+  exportMarkdown(lectureId: string, mode: ExportMode): void {
+    this.transport.send({ type: 'ExportMarkdown', payload: { lectureId, mode } });
+  }
+
+  clearExportResult(): void {
+    if (this.state.exportResult !== null) {
+      this.setState({ exportResult: null });
+    }
+  }
+
+  saveAnchor(lectureId: string, blockId: string | null): void {
+    if (this.anchorTimer) {
+      clearTimeout(this.anchorTimer);
+    }
+    this.anchorTimer = setTimeout(() => {
+      this.anchorTimer = null;
+      this.transport.send({ type: 'SaveAnchor', payload: { lectureId, blockId } });
+    }, 300);
+  }
+
+  requestPermissions(kind: PermissionKind): void {
+    this.transport.send({ type: 'RequestPermissions', payload: { kind } });
+  }
+
+  private setState(partial: Partial<BridgeState>): void {
+    this.state = { ...this.state, ...partial };
+    for (const listener of this.stateListeners) {
+      listener();
+    }
+  }
+
+  private readonly handleKotlinMessage = (message: KotlinToWebMessage): void => {
+    switch (message.type) {
+      case 'HydrateState': {
+        const p = message.payload;
+        const activeBlocks = p.blocks.filter((b) => b.status !== 'retracted');
+        this.setState({
+          hydrated: true,
+          hydrateGeneration: this.state.hydrateGeneration + 1,
+          courses: p.courses,
+          activeCourseId: p.activeCourseId,
+          lectures: p.lectures,
+          activeLectureId: p.activeLectureId,
+          blocks: activeBlocks,
+          revision: p.revision,
+          theme: p.theme,
+          settings: p.settings,
+          audioStatus: p.audioStatus,
+          permissions: p.permissions,
+          liveTranscript:
+            p.activeLectureId === this.state.liveTranscriptLectureId
+              ? this.state.liveTranscript
+              : '',
+          liveTranscriptLectureId: p.activeLectureId,
+        });
+        break;
+      }
+      case 'ApplyPatchOps': {
+        const p = message.payload;
+        if (p.lectureId !== this.state.activeLectureId) return;
+        if (p.revision <= this.state.revision) return;
+        const nextBlocks = applyBlockDeltas(this.state.blocks, p.mutations);
+        this.setState({
+          blocks: nextBlocks,
+          revision: p.revision,
+        });
+        for (const listener of this.patchListeners) {
+          listener(p);
+        }
+        break;
+      }
+      case 'LiveTranscript': {
+        if (
+          this.state.activeLectureId &&
+          message.payload.lectureId !== this.state.activeLectureId
+        ) {
+          return;
+        }
+        this.setState({
+          liveTranscript: message.payload.text,
+          liveTranscriptLectureId: message.payload.lectureId,
+        });
+        break;
+      }
+      case 'AudioStatus': {
+        this.setState({ audioStatus: message.payload });
+        break;
+      }
+      case 'PlaybackProgress': {
+        this.setState({ playback: message.payload });
+        break;
+      }
+      case 'SearchResults': {
+        this.setState({
+          searchQuery: message.payload.query,
+          searchHits: message.payload.hits,
+        });
+        break;
+      }
+      case 'TestConnectionResult': {
+        this.setState({ testConnectionResult: message.payload });
+        break;
+      }
+      case 'ExportResult': {
+        this.setState({ exportResult: message.payload });
+        break;
+      }
+    }
+  };
+}

@@ -11,7 +11,7 @@
   --text-secondary: #4b5563;
   --text-muted: #6b7280;
   --border-hairline: #e5e7eb;
-  --border-strong: #cbd5e1;
+  --border-strong: #858f9f;
   --accent: #2563eb;
   --accent-text: #2563eb;
   --on-accent: #ffffff;
@@ -21,11 +21,26 @@
   --danger-text: #b91c1c;
   --warning-bg: #fef3c7;
   --warning-border: #d97706;
+  --warning-text: #92400e;
+  --success-text: #047857;
   --callout-def-bg: #eff6ff;
+  --callout-def-border: #2563eb;
   --callout-tip-bg: #ecfdf5;
   --callout-tip-border: #059669;
+  --callout-note-bg: #f1f3f7;
+  --callout-note-border: #4b5563;
+  --highlight-bg: #dbeafe;
+  --scrim: rgba(0, 0, 0, 0.45);
+  --shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.08);
   --font-sans: "IBM Plex Sans", "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --z-canvas: 0;
+  --z-sticky: 10;
+  --z-chrome: 20;
+  --z-drawer: 30;
+  --z-popover: 40;
+  --z-modal: 50;
 }
 
 [data-theme="dark"] {
@@ -38,7 +53,7 @@
   --text-secondary: #a1a9b8;
   --text-muted: #848d9e;
   --border-hairline: #242934;
-  --border-strong: #363d4d;
+  --border-strong: #646e82;
   --accent: #2563eb;
   --accent-text: #60a5fa;
   --on-accent: #ffffff;
@@ -48,9 +63,17 @@
   --danger-text: #fca5a5;
   --warning-bg: #2a2110;
   --warning-border: #f59e0b;
+  --warning-text: #fde68a;
+  --success-text: #34d399;
   --callout-def-bg: #121e36;
+  --callout-def-border: #60a5fa;
   --callout-tip-bg: #0f261d;
   --callout-tip-border: #34d399;
+  --callout-note-bg: #1d212a;
+  --callout-note-border: #a1a9b8;
+  --highlight-bg: #1e3a8a;
+  --scrim: rgba(0, 0, 0, 0.7);
+  --shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.36);
 }
 
 html,
@@ -58,14 +81,51 @@ body,
 #root {
   height: 100dvh;
   margin: 0;
+  overflow: hidden;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
 }
 
+*:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+button,
+[role="button"],
+[role="switch"],
+[role="slider"],
+[role="radio"],
+[role="tab"],
+[role="option"],
+[role="combobox"] {
+  touch-action: manipulation;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes vn-voice-wave {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.vn-wave-bar {
+  transform-origin: center bottom;
+  animation: vn-voice-wave 780ms ease-in-out infinite;
+}
+
+.vn-wave-bar[data-paused="true"] {
+  animation-play-state: paused;
+  transform: scaleY(0.32);
 }
 
 @media (prefers-reduced-motion: reduce) {

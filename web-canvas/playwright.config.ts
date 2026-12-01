@@ -11,6 +11,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.platform === 'win32') {
 export default defineConfig({
   testDir: './e2e',
   fullyParallel: true,
+  workers: 4,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   reporter: [['list']],
@@ -24,6 +25,20 @@ export default defineConfig({
       use: {
         browserName: 'chromium',
         viewport: { width: 1244, height: 780 },
+      },
+    },
+    {
+      name: 'tablet-split',
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 600, height: 780 },
+      },
+    },
+    {
+      name: 'tablet-portrait',
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 780, height: 1244 },
       },
     },
   ],

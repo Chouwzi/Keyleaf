@@ -1,0 +1,51 @@
+import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
+
+export type EditorMode = 'live' | 'edit';
+
+export interface LivingEditorProps {
+  lectureId: string | null;
+  revision: number;
+  hydrateGeneration?: number;
+  blocks: NoteBlock[];
+  pendingPatch: ApplyPatchOpsPayload | null;
+  mode: EditorMode;
+  theme: AppTheme;
+  activePlaybackMs: number | null;
+  highlightedBlockId: string | null;
+  onSeekAudio: (lectureId: string, positionMs: number) => void;
+  onEditBlock?: (input: {
+    lectureId: string;
+    blockId: string;
+    type?: BlockType | null;
+    contentMd: string;
+    codeLang?: string | null;
+  }) => void;
+  onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
+  onPatchConsumed?: (revision: number) => void;
+  onVisualBlocksChange?: (lectureId: string | null, hasBlocks: boolean) => void;
+}
+
+export interface EditorCallbacks {
+  onSeekAudio: (audioStartMs: number) => void;
+  onEditBlock?: (input: {
+    blockId: string;
+    type?: BlockType | null;
+    contentMd: string;
+    codeLang?: string | null;
+  }) => void;
+  isEditable: () => boolean;
+  getTheme: () => AppTheme;
+}
+
+export function formatTimestampMs(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
