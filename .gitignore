@@ -1,0 +1,42 @@
+# Gradle & Android
+.gradle/
+build/
+*/build/
+**/build/
+.cxx/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+captures/
+.navigation/
+output.json
+# Keep Gradle wrapper jar committed
+!android-app/gradle/wrapper/gradle-wrapper.jar
+
+# Generated WebView bundle (built from web-canvas/)
+android-app/app/src/main/assets/web/
+
+# Node / Bun / Vite / Playwright
+node_modules/
+**/node_modules/
+web-canvas/dist/
+web-canvas/playwright-report/
+web-canvas/test-results/
+tests/e2e/playwright-report/
+tests/e2e/test-results/
+*.tsbuildinfo
+
+# IDE / OS / Secrets
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
