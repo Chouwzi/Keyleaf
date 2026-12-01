@@ -8,6 +8,7 @@ import {
 import type { CalloutKind } from '../../bridge-client/types';
 import { Icon, type IconName } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
+import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 
 export interface CalloutNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
@@ -112,6 +113,8 @@ export const CalloutNode = Node.create<CalloutNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(CalloutView);
+    return ReactNodeViewRenderer(CalloutView, {
+      stopEvent: stopInteractiveNodeViewEvent,
+    });
   },
 });

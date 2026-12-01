@@ -104,6 +104,15 @@ export function CustomSelect({
     if (!open) return;
     listboxRef.current?.focus();
 
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closeMenu(true);
+      }
+    };
+
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (
@@ -114,8 +123,10 @@ export function CustomSelect({
         closeMenu(false);
       }
     };
+    window.addEventListener('keydown', handleWindowKeyDown, true);
     window.addEventListener('pointerdown', handlePointerDown);
     return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown, true);
       window.removeEventListener('pointerdown', handlePointerDown);
     };
   }, [open]);

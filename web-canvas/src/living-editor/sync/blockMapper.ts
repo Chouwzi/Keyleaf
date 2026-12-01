@@ -2,65 +2,128 @@ import type { Editor, JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
 
-const INLINE_TOKEN_RE =
-  /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\((?:[^()\n]+|\([^()\n]*\))+\)|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$))/g;
+const INLINE_SIMPLE_TOKEN_RE =
+  /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$))/g;
+
+function tryParseMarkdownLink(
+  raw: string,
+  startIdx: number,
+): { label: string; href: string; endIdx: number } | null {
+  if (raw[startIdx] !== '[') return null;
+  let closeBracket = -1;
+  for (let i = startIdx + 1; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '\n') return null;
+    if (ch === ']') {
+      closeBracket = i;
+      break;
+    }
+  }
+  if (closeBracket <= startIdx + 1 || raw[closeBracket + 1] !== '(') {
+    return null;
+  }
+
+  let depth = 1;
+  const hrefStart = closeBracket + 2;
+  for (let j = hrefStart; j < raw.length; j += 1) {
+    const ch = raw[j];
+    if (ch === '\n') return null;
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        if (j === hrefStart) return null;
+        return {
+          label: raw.slice(startIdx + 1, closeBracket),
+          href: raw.slice(hrefStart, j),
+          endIdx: j + 1,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function pushSimpleToken(nodes: JSONContent[], token: string): void {
+  if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+    nodes.push({
+      type: 'text',
+      text: token.slice(2, -2),
+      marks: [{ type: 'bold' }],
+    });
+  } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
+    nodes.push({
+      type: 'text',
+      text: token.slice(1, -1),
+      marks: [{ type: 'italic' }],
+    });
+  } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+    nodes.push({
+      type: 'text',
+      text: token.slice(1, -1),
+      marks: [{ type: 'code' }],
+    });
+  } else if (token.startsWith('$$') && token.endsWith('$$') && token.length > 4) {
+    nodes.push({
+      type: 'inlineMath',
+      attrs: { latex: token.slice(2, -2).trim() },
+    });
+  } else if (token.startsWith('$') && token.endsWith('$') && token.length > 2) {
+    nodes.push({
+      type: 'inlineMath',
+      attrs: { latex: token.slice(1, -1) },
+    });
+  } else {
+    nodes.push({ type: 'text', text: token });
+  }
+}
 
 export function parseInlineMarkdown(raw: string): JSONContent[] {
   if (!raw) return [];
   const nodes: JSONContent[] = [];
-  let cursor = 0;
+  let textStart = 0;
+  let scanPos = 0;
 
-  for (const match of raw.matchAll(INLINE_TOKEN_RE)) {
-    const idx = match.index ?? 0;
-    if (idx > cursor) {
-      nodes.push({ type: 'text', text: raw.slice(cursor, idx) });
+  while (scanPos < raw.length) {
+    INLINE_SIMPLE_TOKEN_RE.lastIndex = scanPos;
+    const match = INLINE_SIMPLE_TOKEN_RE.exec(raw);
+    const linkBracketIdx = raw.indexOf('[', scanPos);
+
+    if (linkBracketIdx !== -1 && (match === null || linkBracketIdx < match.index)) {
+      const link = tryParseMarkdownLink(raw, linkBracketIdx);
+      if (link) {
+        if (linkBracketIdx > textStart) {
+          nodes.push({ type: 'text', text: raw.slice(textStart, linkBracketIdx) });
+        }
+        nodes.push({
+          type: 'text',
+          text: link.label || link.href,
+          marks: [{ type: 'link', attrs: { href: link.href } }],
+        });
+        textStart = link.endIdx;
+        scanPos = link.endIdx;
+      } else {
+        scanPos = linkBracketIdx + 1;
+      }
+      continue;
     }
-    const token = match[0];
-    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-      nodes.push({
-        type: 'text',
-        text: token.slice(2, -2),
-        marks: [{ type: 'bold' }],
-      });
-    } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
-      nodes.push({
-        type: 'text',
-        text: token.slice(1, -1),
-        marks: [{ type: 'italic' }],
-      });
-    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
-      nodes.push({
-        type: 'text',
-        text: token.slice(1, -1),
-        marks: [{ type: 'code' }],
-      });
-    } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
-      const splitIdx = token.indexOf('](');
-      const label = token.slice(1, splitIdx);
-      const href = token.slice(splitIdx + 2, -1);
-      nodes.push({
-        type: 'text',
-        text: label || href,
-        marks: [{ type: 'link', attrs: { href } }],
-      });
-    } else if (token.startsWith('$$') && token.endsWith('$$') && token.length > 4) {
-      nodes.push({
-        type: 'inlineMath',
-        attrs: { latex: token.slice(2, -2).trim() },
-      });
-    } else if (token.startsWith('$') && token.endsWith('$') && token.length > 2) {
-      nodes.push({
-        type: 'inlineMath',
-        attrs: { latex: token.slice(1, -1) },
-      });
-    } else {
-      nodes.push({ type: 'text', text: token });
+
+    if (match !== null) {
+      if (match.index > textStart) {
+        nodes.push({ type: 'text', text: raw.slice(textStart, match.index) });
+      }
+      pushSimpleToken(nodes, match[0]);
+      textStart = match.index + match[0].length;
+      scanPos = textStart;
+      continue;
     }
-    cursor = idx + token.length;
+
+    break;
   }
 
-  if (cursor < raw.length) {
-    nodes.push({ type: 'text', text: raw.slice(cursor) });
+  if (textStart < raw.length) {
+    nodes.push({ type: 'text', text: raw.slice(textStart) });
   }
   return nodes;
 }

@@ -39,21 +39,38 @@ export function CustomDialog({
       target.focus();
     }
 
-    const handleKeyDown = (event: KeyboardEvent) => {
+    const isTopmostModal = () => {
+      if (!panelRef.current) return false;
+      const modals = document.querySelectorAll('[role="alertdialog"], [role="dialog"][aria-modal="true"]');
+      return modals.length === 0 || modals[modals.length - 1] === panelRef.current;
+    };
+
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostModal()) return;
       if (event.key === 'Escape') {
+        if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         onClose();
-        return;
-      }
-      if (event.key === 'Tab' && panelRef.current) {
-        trapTabKey(event, panelRef.current);
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown, true);
+    const handleBubbleKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostModal()) return;
+      if (event.key === 'Tab' && panelRef.current) {
+        trapTabKey(event, panelRef.current);
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+    };
+
+    window.addEventListener('keydown', handleCaptureKeyDown, true);
+    window.addEventListener('keydown', handleBubbleKeyDown);
     return () => {
-      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      window.removeEventListener('keydown', handleBubbleKeyDown);
     };
   }, [open, onClose, initialFocusRef]);
 

@@ -125,6 +125,10 @@ export function LivingEditor({
   const hydratedGenRef = useRef<number | undefined>(undefined);
   const blocksSignatureRef = useRef<string>('');
   const appliedPatchRevisionRef = useRef<number>(-1);
+  const pendingReplacementsRef = useRef<
+    Map<string, { block: NoteBlock; retractedBlockId: string }>
+  >(new Map());
+  const retractedSlotRef = useRef<Map<string, string>>(new Map());
 
   const editor = useEditor({
     editable: mode === 'edit',
@@ -231,6 +235,8 @@ export function LivingEditor({
 
     if (hydratedLectureRef.current !== lectureId) {
       diffEngineRef.current?.dispose();
+      pendingReplacementsRef.current.clear();
+      retractedSlotRef.current.clear();
       hydratedLectureRef.current = lectureId;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
@@ -243,10 +249,13 @@ export function LivingEditor({
 
     if (hydrateGeneration !== undefined) {
       if (hydrateGeneration === hydratedGenRef.current) return;
+      if (pendingPatch) return;
       hydratedGenRef.current = hydrateGeneration;
-      if (pendingPatch || sig === blocksSignatureRef.current) return;
       blocksSignatureRef.current = sig;
       if (modeRef.current === 'live') {
+        diffEngineRef.current?.dispose();
+        pendingReplacementsRef.current.clear();
+        retractedSlotRef.current.clear();
         editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
         scrollAnchorRef.current?.notifyContentMutated(true);
       }
@@ -256,6 +265,9 @@ export function LivingEditor({
     if (pendingPatch || sig === blocksSignatureRef.current) return;
     blocksSignatureRef.current = sig;
     if (modeRef.current === 'live') {
+      diffEngineRef.current?.dispose();
+      pendingReplacementsRef.current.clear();
+      retractedSlotRef.current.clear();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.notifyContentMutated(true);
     }
@@ -273,28 +285,47 @@ export function LivingEditor({
       return;
     }
     appliedPatchRevisionRef.current = pendingPatch.revision;
-    blocksSignatureRef.current = computeBlocksSignature(lectureId, blocks);
+    if (hydrateGeneration === undefined || hydrateGeneration === hydratedGenRef.current) {
+      blocksSignatureRef.current = computeBlocksSignature(lectureId, blocks);
+    }
 
     const engine = diffEngineRef.current;
     for (const delta of pendingPatch.mutations) {
       switch (delta.type) {
         case 'insert': {
+          const effectiveAfterId = delta.afterBlockId
+            ? (pendingReplacementsRef.current.get(delta.afterBlockId)?.retractedBlockId ??
+              delta.afterBlockId)
+            : delta.afterBlockId;
           if (engine) {
             engine.animateInsert(delta.block.id, () => {
-              insertBlockIntoEditor(editor, delta.block, delta.afterBlockId);
+              insertBlockIntoEditor(editor, delta.block, effectiveAfterId);
             });
           } else {
-            insertBlockIntoEditor(editor, delta.block, delta.afterBlockId);
+            insertBlockIntoEditor(editor, delta.block, effectiveAfterId);
           }
           scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
           break;
         }
         case 'update': {
-          updateBlockInEditor(editor, delta.block);
-          scrollAnchorRef.current?.refreshObservedBlocks();
+          const pendingRep = pendingReplacementsRef.current.get(delta.block.id);
+          if (pendingRep) {
+            pendingRep.block = delta.block;
+          } else {
+            updateBlockInEditor(editor, delta.block);
+            scrollAnchorRef.current?.refreshObservedBlocks();
+          }
           break;
         }
         case 'retract': {
+          const pendingRep = pendingReplacementsRef.current.get(delta.blockId);
+          if (pendingRep) {
+            pendingReplacementsRef.current.delete(delta.blockId);
+            if (retractedSlotRef.current.get(pendingRep.retractedBlockId) === delta.blockId) {
+              retractedSlotRef.current.delete(pendingRep.retractedBlockId);
+            }
+            break;
+          }
           if (engine) {
             engine.animateRetract(delta.blockId, () => {
               deleteBlockFromEditor(editor, delta.blockId);
@@ -306,9 +337,26 @@ export function LivingEditor({
           break;
         }
         case 'replace': {
+          const chainedPending = pendingReplacementsRef.current.get(delta.retractedBlockId);
+          if (chainedPending) {
+            pendingReplacementsRef.current.delete(delta.retractedBlockId);
+            pendingReplacementsRef.current.set(delta.replacement.id, {
+              block: delta.replacement,
+              retractedBlockId: chainedPending.retractedBlockId,
+            });
+            retractedSlotRef.current.set(chainedPending.retractedBlockId, delta.replacement.id);
+            break;
+          }
+
           const existing = findBlockRange(editor.state.doc, delta.retractedBlockId);
           const initialPreceding = findPrecedingBlockId(editor.state.doc, delta.retractedBlockId);
           if (engine && existing) {
+            pendingReplacementsRef.current.set(delta.replacement.id, {
+              block: delta.replacement,
+              retractedBlockId: delta.retractedBlockId,
+            });
+            retractedSlotRef.current.set(delta.retractedBlockId, delta.replacement.id);
+
             engine.animateRetract(delta.retractedBlockId, () => {
               const currentPreceding = findPrecedingBlockId(
                 editor.state.doc,
@@ -318,11 +366,23 @@ export function LivingEditor({
                 ? currentPreceding
                 : initialPreceding;
               deleteBlockFromEditor(editor, delta.retractedBlockId);
-              engine.animateInsert(delta.replacement.id, () => {
-                insertBlockIntoEditor(editor, delta.replacement, prevBlockId, {
-                  prependIfNull: found && prevBlockId === null,
+
+              const activeRepId = retractedSlotRef.current.get(delta.retractedBlockId);
+              retractedSlotRef.current.delete(delta.retractedBlockId);
+              const pendingEntry = activeRepId
+                ? pendingReplacementsRef.current.get(activeRepId)
+                : undefined;
+              if (activeRepId) {
+                pendingReplacementsRef.current.delete(activeRepId);
+              }
+
+              if (pendingEntry) {
+                engine.animateInsert(pendingEntry.block.id, () => {
+                  insertBlockIntoEditor(editor, pendingEntry.block, prevBlockId, {
+                    prependIfNull: found && prevBlockId === null,
+                  });
                 });
-              });
+              }
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
@@ -337,7 +397,7 @@ export function LivingEditor({
     }
 
     onPatchConsumed?.(pendingPatch.revision);
-  }, [editor, lectureId, blocks, pendingPatch, onPatchConsumed]);
+  }, [editor, lectureId, hydrateGeneration, blocks, pendingPatch, onPatchConsumed]);
 
   // Highlight active playback block & search target block
   useEffect(() => {

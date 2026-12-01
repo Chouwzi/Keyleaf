@@ -3,6 +3,7 @@ import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tip
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CustomButton, CustomTextarea, Popover } from '../../ui-primitives';
 import { renderKatexSafe } from '../math/katexGate';
+import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
 
 function InlineMathView({ node, editor, updateAttributes }: NodeViewProps) {
@@ -123,6 +124,8 @@ export const InlineMathNode = Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(InlineMathView);
+    return ReactNodeViewRenderer(InlineMathView, {
+      stopEvent: stopInteractiveNodeViewEvent,
+    });
   },
 });

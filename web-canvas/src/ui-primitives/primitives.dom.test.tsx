@@ -384,4 +384,41 @@ describe('ui-primitives', () => {
     expect(listbox).not.toBeNull();
     expect(listbox.style.zIndex).toBe('calc(var(--z-modal) + 1)');
   });
+
+  it('Escape with CustomSelect open inside CustomDialog closes only CustomSelect and keeps CustomDialog open', () => {
+    function ModalSelectHarness() {
+      const [dialogOpen, setDialogOpen] = useState(true);
+      const [lang, setLang] = useState('cpp');
+      return (
+        <CustomDialog open={dialogOpen} onClose={() => setDialogOpen(false)} title="Modal Select">
+          <CustomSelect
+            id="modal-esc-lang"
+            label="Language"
+            value={lang}
+            onChange={setLang}
+            options={[
+              { value: 'cpp', label: 'C++' },
+              { value: 'python', label: 'Python' },
+            ]}
+          />
+        </CustomDialog>
+      );
+    }
+
+    mount(<ModalSelectHarness />);
+    const combo = document.body.querySelector('[role="combobox"]') as HTMLButtonElement;
+    act(() => {
+      combo.click();
+    });
+    const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+
+    act(() => {
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+
+    expect(document.body.querySelector('[role="listbox"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.activeElement).toBe(combo);
+  });
 });

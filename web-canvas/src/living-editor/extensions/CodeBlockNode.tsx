@@ -16,6 +16,7 @@ import {
   SUPPORTED_CODE_LANGUAGES,
 } from '../code/shikiHighlighter';
 import { formatTimestampMs } from '../types';
+import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
 
 export interface CodeBlockNodeOptions {
@@ -218,6 +219,8 @@ export const CodeBlockNode = Node.create<CodeBlockNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(CodeBlockView);
+    return ReactNodeViewRenderer(CodeBlockView, {
+      stopEvent: stopInteractiveNodeViewEvent,
+    });
   },
 });

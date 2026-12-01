@@ -473,4 +473,57 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(el.querySelector(`[data-block-id="${targetId}"]`)).toBeNull();
   });
+
+  it('Tab while ConfirmDialogs alertdialog is open over compact CourseSidebar keeps focus inside alertdialog', () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const { el } = mountShell(true);
+    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    act(() => {
+      showBtn.click();
+    });
+
+    const courseOptsBtn = el.querySelector('button[aria-label^="Course options for "]') as HTMLButtonElement;
+    expect(courseOptsBtn).not.toBeNull();
+    act(() => {
+      courseOptsBtn.click();
+    });
+
+    const deleteCourseBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Delete',
+    ) as HTMLButtonElement;
+    expect(deleteCourseBtn).not.toBeUndefined();
+    act(() => {
+      deleteCourseBtn.click();
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+
+    const alertButtons = Array.from(alertDialog.querySelectorAll<HTMLButtonElement>('button'));
+    expect(alertButtons.length).toBeGreaterThanOrEqual(2);
+    act(() => {
+      alertButtons[0]!.focus();
+      alertButtons[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+
+    act(() => {
+      alertButtons[1]!.focus();
+      alertButtons[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+  });
 });

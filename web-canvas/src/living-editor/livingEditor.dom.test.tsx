@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { Editor } from '@tiptap/core';
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
@@ -284,5 +284,260 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       vi.advanceTimersByTime(350);
     });
     expect(onEditBlock).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Original v1' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Second block' });
+    const b1NewV1 = makeBlock({ id: 'b1_new', contentMd: 'Refined v1', revision: 2 });
+    const b1NewV2 = makeBlock({ id: 'b1_new', contentMd: 'Refined v2', revision: 3 });
+
+    const replacePatch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'b1', replacement: b1NewV1 }],
+    };
+    const updatePatch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'update', block: b1NewV2 }],
+    };
+
+    const renderWith = (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              renderWith(blocks, null);
+            }}
+          />,
+        );
+      });
+    };
+
+    renderWith([b1, b2], null);
+    renderWith([b1NewV1, b2], replacePatch);
+
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    renderWith([b1NewV2, b2], updatePatch);
+
+    act(() => {
+      vi.advanceTimersByTime(1050);
+    });
+
+    const blockEls = Array.from(container.querySelectorAll('[data-block-id]'));
+    expect(blockEls.map((el) => el.getAttribute('data-block-id'))).toEqual(['b1_new', 'b2']);
+    expect(blockEls[0]?.textContent).toContain('Refined v2');
+  });
+
+  it('hydrates blocks from HydrateState even if HydrateState arrived while pendingPatch was non-null', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Old block 1' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Old block 2' });
+    const b3 = makeBlock({ id: 'b3', sortKey: 'a2', contentMd: 'Appended block 3', revision: 2 });
+    const b9 = makeBlock({ id: 'b9', contentMd: 'Hydrated block 9', revision: 10 });
+
+    const pendingInsert: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'insert', afterBlockId: 'b2', block: b3 }],
+    };
+
+    let pushState: ((gen: number, nextBlocks: NoteBlock[], patch: ApplyPatchOpsPayload | null) => void) | null = null;
+
+    function HydrateHarness() {
+      const [gen, setGen] = useState(1);
+      const [currBlocks, setCurrBlocks] = useState<NoteBlock[]>([b1, b2]);
+      const [patch, setPatch] = useState<ApplyPatchOpsPayload | null>(null);
+      pushState = (nextGen, nextBlocks, nextPatch) => {
+        setGen(nextGen);
+        setCurrBlocks(nextBlocks);
+        setPatch(nextPatch);
+      };
+      return (
+        <LivingEditor
+          lectureId="lec_1"
+          revision={patch?.revision ?? 1}
+          hydrateGeneration={gen}
+          blocks={currBlocks}
+          pendingPatch={patch}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onPatchConsumed={() => setPatch(null)}
+        />
+      );
+    }
+
+    await act(async () => {
+      root!.render(<HydrateHarness />);
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      pushState!(2, [b9], pendingInsert);
+      await Promise.resolve();
+    });
+
+    const ids = Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+      el.getAttribute('data-block-id'),
+    );
+    expect(ids).toEqual(['b9']);
+  });
+
+  it('React NodeViews stop ProseMirror mousedown on interactive buttons so NodeSelection does not steal clicks', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'b_p', type: 'paragraph', contentMd: 'Intro with $x^2$' }),
+      makeBlock({ id: 'b_code', sortKey: 'a1', type: 'code', codeLang: 'cpp', contentMd: 'int a = 1;' }),
+      makeBlock({ id: 'b_math', sortKey: 'a2', type: 'math', contentMd: 'a^2 + b^2 = c^2' }),
+      makeBlock({ id: 'b_call', sortKey: 'a3', type: 'callout', calloutKind: 'note', contentMd: 'Note text' }),
+      makeBlock({ id: 'b_bm', sortKey: 'a4', type: 'audio_bookmark', contentMd: 'Missed' }),
+    ];
+
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor;
+    expect(capturedEditor).toBeDefined();
+
+    const interactiveBtns = [
+      container.querySelector('[data-block-id="b_code"] button[aria-label="Edit code block"]'),
+      container.querySelector('[data-block-id="b_math"] button[aria-label="Edit math formula"]'),
+      container.querySelector('[data-block-id="b_p"] button[aria-label="Edit math formula"]'),
+      container.querySelector('[data-block-id="b_call"] button.vn-ts-chip'),
+      container.querySelector('[data-block-id="b_bm"] button'),
+    ];
+    for (const btn of interactiveBtns) {
+      expect(btn).not.toBeNull();
+      const mousedownEvent = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      Object.defineProperty(mousedownEvent, 'target', { value: btn });
+      let stopped = false;
+      let cur: Element | null = btn;
+      while (cur && cur !== capturedEditor.view.dom) {
+        const desc = (cur as unknown as { pmViewDesc?: { stopEvent?: (e: Event) => boolean } }).pmViewDesc;
+        if (desc?.stopEvent?.(mousedownEvent)) {
+          stopped = true;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      expect(stopped).toBe(true);
+    }
+  });
+
+  it('handles retract(replacement.id) and insert(afterBlockId: replacement.id) during replace retract window', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Block 1' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a2', contentMd: 'Block 2' });
+    const b1New = makeBlock({ id: 'b1_new', contentMd: 'Block 1 new', revision: 2 });
+    const bAfter = makeBlock({ id: 'b_after', sortKey: 'a1', contentMd: 'After replacement', revision: 3 });
+
+    const renderWith = (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => renderWith(blocks, null)}
+          />,
+        );
+      });
+    };
+
+    // Case 1: insert after pending replacement preserves exact order [b1_new, b_after, b2]
+    renderWith([b1, b2], null);
+    renderWith([b1New, b2], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'b1', replacement: b1New }],
+    });
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    renderWith([b1New, bAfter, b2], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'b1_new', block: bAfter }],
+    });
+    act(() => {
+      vi.advanceTimersByTime(1050);
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id')),
+    ).toEqual(['b1_new', 'b_after', 'b2']);
+
+    // Case 2: retract(replacement.id) during retract window prevents inserting retracted replacement
+    const b2New = makeBlock({ id: 'b2_new', sortKey: 'a2', contentMd: 'Block 2 temp', revision: 4 });
+    renderWith([b1New, bAfter, b2New], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [{ type: 'replace', retractedBlockId: 'b2', replacement: b2New }],
+    });
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    renderWith([b1New, bAfter], {
+      lectureId: 'lec_1',
+      revision: 5,
+      mutations: [{ type: 'retract', blockId: 'b2_new' }],
+    });
+    act(() => {
+      vi.advanceTimersByTime(1050);
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id')),
+    ).toEqual(['b1_new', 'b_after']);
   });
 });

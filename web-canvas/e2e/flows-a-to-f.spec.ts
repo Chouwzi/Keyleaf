@@ -342,4 +342,54 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     ).toBeVisible();
     await page.getByRole('button', { name: 'Clear search' }).click();
   });
+
+  test('UX-9 regression: real pointer click on CodeBlock Edit/Copy and Math Edit near viewport bottom opens on first click', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+    await page.getByRole('radio', { name: 'Edit' }).click();
+
+    // Position blk_8 near the bottom edge of the scroll viewport so ProseMirror scroll-into-view would fire if stopEvent were missing
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      const codeCard = document.querySelector('[data-block-id="blk_8"]') as HTMLElement;
+      if (scroller && codeCard) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const cardRect = codeCard.getBoundingClientRect();
+        scroller.scrollTop += cardRect.top - (scrollerRect.bottom - 95);
+      }
+    });
+
+    const editCodeBtn = page.locator('[data-block-id="blk_8"]').getByRole('button', {
+      name: 'Edit code block',
+    });
+    await editCodeBtn.click();
+    await expect(page.getByRole('dialog', { name: 'Edit Code' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Edit Code' })).toHaveCount(0);
+
+    const copyBtn = page.locator('[data-block-id="blk_8"]').getByRole('button', {
+      name: 'Copy code',
+    });
+    await copyBtn.click();
+    await expect(page.locator('[data-block-id="blk_8"]').getByText('Copied')).toBeVisible();
+
+    // Also verify MathBlockNode Edit near bottom edge
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      const mathCard = document.querySelector('[data-block-id="blk_7"]') as HTMLElement;
+      if (scroller && mathCard) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const cardRect = mathCard.getBoundingClientRect();
+        scroller.scrollTop += cardRect.top - (scrollerRect.bottom - 70);
+      }
+    });
+    await page
+      .locator('[data-block-id="blk_7"]')
+      .getByRole('button', { name: 'Edit math formula' })
+      .click();
+    await expect(page.getByRole('dialog', { name: 'Edit Math Formula' })).toBeVisible();
+    await page.keyboard.press('Escape');
+  });
 });

@@ -55,6 +55,9 @@ export function Popover({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) {
+          return;
+        }
         event.preventDefault();
         onClose();
         anchorRef.current?.focus();

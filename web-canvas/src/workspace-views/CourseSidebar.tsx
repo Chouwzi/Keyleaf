@@ -126,6 +126,10 @@ export function CourseSidebar({
     if (!open || !isCompact) return;
     const handleKey = (event: KeyboardEvent) => {
       if (menuTarget !== null) return;
+      const modals = document.querySelectorAll('[role="alertdialog"], [role="dialog"][aria-modal="true"]');
+      if (modals.length > 0 && modals[modals.length - 1] !== drawerDialogRef.current) {
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();

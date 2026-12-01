@@ -2,6 +2,7 @@ import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
 import { Icon } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
+import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 
 export interface AudioBookmarkNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
@@ -94,6 +95,8 @@ export const AudioBookmarkNode = Node.create<AudioBookmarkNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(AudioBookmarkView);
+    return ReactNodeViewRenderer(AudioBookmarkView, {
+      stopEvent: stopInteractiveNodeViewEvent,
+    });
   },
 });

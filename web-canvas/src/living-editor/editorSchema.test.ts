@@ -368,4 +368,35 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
 
     engine.dispose();
   });
+
+  it('parseInlineMarkdown avoids ReDoS on unclosed link parens and parses 2-level nested parens', () => {
+    vi.useRealTimers();
+    const t0 = performance.now();
+    const unclosed28 = parseInlineMarkdown(`[label](${'a'.repeat(28)}`);
+    const elapsed28 = performance.now() - t0;
+    expect(elapsed28).toBeLessThan(10);
+    expect(unclosed28).toEqual([{ type: 'text', text: `[label](${'a'.repeat(28)}` }]);
+
+    const t1 = performance.now();
+    const unclosed40 = parseInlineMarkdown(`[label](${'a'.repeat(40)}`);
+    const elapsed40 = performance.now() - t1;
+    expect(elapsed40).toBeLessThan(10);
+    expect(unclosed40).toEqual([{ type: 'text', text: `[label](${'a'.repeat(40)}` }]);
+
+    const nested = parseInlineMarkdown('See [F](https://example.com/a(b(c))) end');
+    expect(nested).toEqual([
+      { type: 'text', text: 'See ' },
+      {
+        type: 'text',
+        text: 'F',
+        marks: [
+          {
+            type: 'link',
+            attrs: { href: 'https://example.com/a(b(c))' },
+          },
+        ],
+      },
+      { type: 'text', text: ' end' },
+    ]);
+  });
 });

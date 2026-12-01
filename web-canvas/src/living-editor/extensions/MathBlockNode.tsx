@@ -5,6 +5,7 @@ import type { BlockType } from '../../bridge-client/types';
 import { CustomButton, CustomTextarea, Icon, Popover } from '../../ui-primitives';
 import { renderKatexSafe } from '../math/katexGate';
 import { formatTimestampMs } from '../types';
+import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
 
 export interface MathBlockNodeOptions {
@@ -172,6 +173,8 @@ export const MathBlockNode = Node.create<MathBlockNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(MathBlockView);
+    return ReactNodeViewRenderer(MathBlockView, {
+      stopEvent: stopInteractiveNodeViewEvent,
+    });
   },
 });
