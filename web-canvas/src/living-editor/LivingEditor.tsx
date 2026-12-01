@@ -394,23 +394,6 @@ export function LivingEditor({
       return { found: true, prevBlockId: null };
     };
 
-    const resolveAnchorThroughLiveState = (
-      doc: typeof editor.state.doc,
-      anchorId: string,
-    ): string | null => {
-      const replacingId = retractedSlotRef.current.get(anchorId);
-      if (replacingId) {
-        return replacingId;
-      }
-      if (isRetractingWithoutReplacement(anchorId)) {
-        const resolved = resolvePrecedingLiveAnchor(doc, anchorId);
-        if (resolved.found) {
-          return resolved.prevBlockId;
-        }
-      }
-      return anchorId;
-    };
-
     const resolveEffectiveAfterTarget = (
       rawAfterId: string | null | undefined,
     ): { afterBlockId: string | null | undefined; prependIfNull: boolean } => {
@@ -432,6 +415,96 @@ export function LivingEditor({
         afterBlockId: pendingRep?.retractedBlockId ?? candidate,
         prependIfNull: false,
       };
+    };
+
+    const normalizeSlotAnchor = (
+      rawAfterId: string | null | undefined,
+    ): { anchorId: string | null; prependIfNull: boolean } => {
+      const eff = resolveEffectiveAfterTarget(rawAfterId);
+      if (eff.prependIfNull) {
+        return { anchorId: null, prependIfNull: true };
+      }
+      if (!eff.afterBlockId) {
+        return { anchorId: null, prependIfNull: false };
+      }
+      return {
+        anchorId: retractedSlotRef.current.get(eff.afterBlockId) ?? eff.afterBlockId,
+        prependIfNull: false,
+      };
+    };
+
+    const resolveTrailingDeferredAnchor = (
+      prevBlockId: string | null,
+      targetId: string,
+    ): string | null => {
+      const virtualSlotOrder: string[] = [];
+      for (const entry of pendingDeferredInsertsRef.current.values()) {
+        const resolved = normalizeSlotAnchor(entry.afterBlockId);
+        // Stop chaining past the earliest queued insert targeting `targetId` so FIFO
+        // drainQueues() never looks up an anchor that drains later in the queue.
+        if (!resolved.prependIfNull && resolved.anchorId === targetId) {
+          break;
+        }
+        let insertIdx = -1;
+        if (prevBlockId === null) {
+          if (resolved.prependIfNull) {
+            insertIdx = 0;
+          } else if (resolved.anchorId !== null) {
+            const idx = virtualSlotOrder.indexOf(resolved.anchorId);
+            if (idx !== -1) {
+              insertIdx = idx + 1;
+            }
+          }
+        } else if (!resolved.prependIfNull && resolved.anchorId !== null) {
+          if (resolved.anchorId === prevBlockId) {
+            insertIdx = 0;
+          } else {
+            const idx = virtualSlotOrder.indexOf(resolved.anchorId);
+            if (idx !== -1) {
+              insertIdx = idx + 1;
+            }
+          }
+        }
+        if (insertIdx !== -1) {
+          virtualSlotOrder.splice(insertIdx, 0, entry.blockId);
+        }
+      }
+      return virtualSlotOrder.length > 0
+        ? virtualSlotOrder[virtualSlotOrder.length - 1]!
+        : prevBlockId;
+    };
+
+    const resolveAnchorThroughLiveState = (
+      doc: typeof editor.state.doc,
+      anchorId: string,
+    ): string | null => {
+      if (replacedDeferredRef.current.has(anchorId)) {
+        let candidate: string | null = anchorId;
+        const visited = new Set<string>();
+        while (candidate && replacedDeferredRef.current.has(candidate) && !visited.has(candidate)) {
+          visited.add(candidate);
+          const mapped = replacedDeferredRef.current.get(candidate);
+          if (mapped === null) {
+            return null;
+          }
+          candidate = mapped ?? null;
+        }
+        if (candidate) {
+          return retractedSlotRef.current.get(candidate) ?? candidate;
+        }
+        return null;
+      }
+      const replacingId = retractedSlotRef.current.get(anchorId);
+      if (replacingId) {
+        return replacingId;
+      }
+      if (isRetractingWithoutReplacement(anchorId)) {
+        const resolved = resolvePrecedingLiveAnchor(doc, anchorId);
+        if (resolved.found) {
+          return resolveTrailingDeferredAnchor(resolved.prevBlockId, anchorId);
+        }
+      }
+      return anchorId;
     };
 
     for (const delta of pendingPatch.mutations) {
@@ -486,8 +559,14 @@ export function LivingEditor({
               editor.state.doc,
               pendingRep.retractedBlockId,
             );
-            if (found && prevBlockId !== delta.blockId) {
-              replacedDeferredRef.current.set(delta.blockId, prevBlockId);
+            if (found) {
+              const resolvedPrev = resolveTrailingDeferredAnchor(prevBlockId, delta.blockId);
+              if (resolvedPrev !== delta.blockId) {
+                replacedDeferredRef.current.set(delta.blockId, resolvedPrev);
+              }
+            }
+            if (pendingRep.retractedBlockId !== delta.blockId) {
+              replacedDeferredRef.current.set(pendingRep.retractedBlockId, delta.blockId);
             }
             pendingReplacementsRef.current.delete(delta.blockId);
             if (retractedSlotRef.current.get(pendingRep.retractedBlockId) === delta.blockId) {
@@ -517,8 +596,11 @@ export function LivingEditor({
               editor.state.doc,
               delta.blockId,
             );
-            if (found && prevBlockId !== delta.blockId) {
-              replacedDeferredRef.current.set(delta.blockId, prevBlockId);
+            if (found) {
+              const resolvedPrev = resolveTrailingDeferredAnchor(prevBlockId, delta.blockId);
+              if (resolvedPrev !== delta.blockId) {
+                replacedDeferredRef.current.set(delta.blockId, resolvedPrev);
+              }
             }
             queuedRetractIds.add(delta.blockId);
             retractBatch.push({
@@ -551,10 +633,20 @@ export function LivingEditor({
             pendingDeferred &&
             engine?.replacePendingInsert(delta.retractedBlockId, delta.replacement.id)
           ) {
-            pendingDeferredInsertsRef.current.delete(delta.retractedBlockId);
-            pendingDeferred.blockId = delta.replacement.id;
-            pendingDeferred.block = delta.replacement;
-            pendingDeferredInsertsRef.current.set(delta.replacement.id, pendingDeferred);
+            const rebuilt = new Map<
+              string,
+              { block: NoteBlock; blockId: string; afterBlockId?: string | null }
+            >();
+            for (const [k, v] of pendingDeferredInsertsRef.current) {
+              if (k === delta.retractedBlockId) {
+                v.blockId = delta.replacement.id;
+                v.block = delta.replacement;
+                rebuilt.set(delta.replacement.id, v);
+              } else {
+                rebuilt.set(k, v);
+              }
+            }
+            pendingDeferredInsertsRef.current = rebuilt;
             replacedDeferredRef.current.set(delta.retractedBlockId, delta.replacement.id);
             break;
           }

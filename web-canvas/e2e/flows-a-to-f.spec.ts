@@ -2773,4 +2773,392 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     );
     expect(e1hIds).toEqual(['e1h_p0_new', 'e1h_y', 'e1h_c1']);
   });
+
+  test('E1j, E1k, E1l regression: deferred insert sibling order across retracted siblings preserves canonical order', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makeHydrate = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; type: string; contentMd: string }>,
+    ) => ({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [
+          {
+            id: 'c_e1_order',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_e1_order',
+        lectures: [
+          {
+            id: lectureId,
+            courseId: 'c_e1_order',
+            title: 'Deferred Sibling Order Check',
+            startedAt: 1,
+            endedAt: null,
+            durationMs: 40_000,
+            audioPath: '',
+            status: 'RECORDING',
+          },
+        ],
+        activeLectureId: lectureId,
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          lectureId,
+          sortKey: b.sortKey,
+          type: b.type,
+          contentMd: b.contentMd,
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: Date.now(),
+        })),
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId,
+          captureState: 'RECORDING',
+          elapsedMs: 40_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    // E1j: ['p0', 'r1', 'c1'] -> 0ms: replace(p0->p0_new) -> 800ms: [insert(x, p0_new), insert(y, r1), retract(r1)] -> ['e1j_p0_new', 'e1j_x', 'e1j_y', 'e1j_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_e1j', [
+        { id: 'e1j_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1j preceding p0.' },
+        { id: 'e1j_r1', sortKey: 'a2', type: 'paragraph', contentMd: 'E1j target r1.' },
+        { id: 'e1j_c1', sortKey: 'a4', type: 'paragraph', contentMd: 'E1j tail c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="e1j_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_e1j',
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 'e1j_p0',
+              reason: 'Refined p0',
+              replacement: {
+                id: 'e1j_p0_new',
+                lectureId: 'lec_e1j',
+                sortKey: 'a0',
+                type: 'paragraph',
+                contentMd: 'E1j replacement p0_new.',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 1000,
+                audioEndMs: 2000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_e1j',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 'e1j_p0_new',
+                block: {
+                  id: 'e1j_x',
+                  lectureId: 'lec_e1j',
+                  sortKey: 'a1',
+                  type: 'paragraph',
+                  contentMd: 'E1j sibling x after p0_new.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'insert',
+                afterBlockId: 'e1j_r1',
+                block: {
+                  id: 'e1j_y',
+                  lectureId: 'lec_e1j',
+                  sortKey: 'a3',
+                  type: 'paragraph',
+                  contentMd: 'E1j sibling y after r1.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 3000,
+                  audioEndMs: 4000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'retract',
+                blockId: 'e1j_r1',
+                reason: 'Removed r1',
+              },
+            ],
+          },
+        });
+      }, 800);
+    });
+    await expect(page.locator('[data-block-id="e1j_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1j_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1j_r1"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    const e1jIds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(e1jIds).toEqual(['e1j_p0_new', 'e1j_x', 'e1j_y', 'e1j_c1']);
+
+    // E1k: ['p0', 'r1', 'r2', 'c1'] -> 0ms: retract(p0) -> 800ms: [insert(x, r1), retract(r1), insert(y, r2), retract(r2)] -> ['e1k_x', 'e1k_y', 'e1k_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_e1k', [
+        { id: 'e1k_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1k preceding p0.' },
+        { id: 'e1k_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'E1k target r1.' },
+        { id: 'e1k_r2', sortKey: 'a3', type: 'paragraph', contentMd: 'E1k target r2.' },
+        { id: 'e1k_c1', sortKey: 'a5', type: 'paragraph', contentMd: 'E1k tail c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="e1k_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_e1k',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'e1k_p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_e1k',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 'e1k_r1',
+                block: {
+                  id: 'e1k_x',
+                  lectureId: 'lec_e1k',
+                  sortKey: 'a2',
+                  type: 'paragraph',
+                  contentMd: 'E1k prepended x.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'retract',
+                blockId: 'e1k_r1',
+                reason: 'Removed r1',
+              },
+              {
+                type: 'insert',
+                afterBlockId: 'e1k_r2',
+                block: {
+                  id: 'e1k_y',
+                  lectureId: 'lec_e1k',
+                  sortKey: 'a4',
+                  type: 'paragraph',
+                  contentMd: 'E1k following y.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 3000,
+                  audioEndMs: 4000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'retract',
+                blockId: 'e1k_r2',
+                reason: 'Removed r2',
+              },
+            ],
+          },
+        });
+      }, 800);
+    });
+    await expect(page.locator('[data-block-id="e1k_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1k_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1k_r1"]')).toHaveCount(0, { timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1k_r2"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    const e1kIds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(e1kIds).toEqual(['e1k_x', 'e1k_y', 'e1k_c1']);
+
+    // E1l: ['a0', 'p0', 'r1', 'c1'] -> 0ms: retract(p0) -> 800ms: [insert(x, a0), insert(y, r1), retract(r1)] -> ['e1l_a0', 'e1l_x', 'e1l_y', 'e1l_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_e1l', [
+        { id: 'e1l_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1l ancestor a0.' },
+        { id: 'e1l_p0', sortKey: 'a1', type: 'paragraph', contentMd: 'E1l retracting p0.' },
+        { id: 'e1l_r1', sortKey: 'a3', type: 'paragraph', contentMd: 'E1l target r1.' },
+        { id: 'e1l_c1', sortKey: 'a5', type: 'paragraph', contentMd: 'E1l tail c1.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="e1l_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_e1l',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'e1l_p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_e1l',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 'e1l_a0',
+                block: {
+                  id: 'e1l_x',
+                  lectureId: 'lec_e1l',
+                  sortKey: 'a2',
+                  type: 'paragraph',
+                  contentMd: 'E1l sibling x after a0.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'insert',
+                afterBlockId: 'e1l_r1',
+                block: {
+                  id: 'e1l_y',
+                  lectureId: 'lec_e1l',
+                  sortKey: 'a4',
+                  type: 'paragraph',
+                  contentMd: 'E1l sibling y after r1.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 3000,
+                  audioEndMs: 4000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'retract',
+                blockId: 'e1l_r1',
+                reason: 'Removed r1',
+              },
+            ],
+          },
+        });
+      }, 800);
+    });
+    await expect(page.locator('[data-block-id="e1l_y"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1l_p0"]')).toHaveCount(0, { timeout: 4000 });
+    await expect(page.locator('[data-block-id="e1l_r1"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(350);
+    const e1lIds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(e1lIds).toEqual(['e1l_a0', 'e1l_x', 'e1l_y', 'e1l_c1']);
+  });
 });

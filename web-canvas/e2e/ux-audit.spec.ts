@@ -69,11 +69,15 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   if (checkContentForJargon) {
     chromeStrings.push(bodyText);
   }
+  const jargonViolations: string[] = [];
   for (const text of chromeStrings) {
     for (const pat of BANNED_UI_TERMS) {
-      expect(pat.test(text), `Banned jargon ${pat} in "${text.slice(0, 120)}"`).toBe(false);
+      if (pat.test(text)) {
+        jargonViolations.push(`Banned jargon ${pat} in "${text.slice(0, 120)}"`);
+      }
     }
   }
+  expect(jargonViolations).toEqual([]);
 
   // UX-3: Zero native select / checkbox / range
   const nativeCount = await page
