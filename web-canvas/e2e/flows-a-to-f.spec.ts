@@ -435,11 +435,17 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     });
 
     await expect(page.locator('[data-block-id="cb_live_19"]')).toBeVisible();
-    const distFromBottom = await page.evaluate(() => {
-      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
-      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    });
-    expect(distFromBottom).toBeLessThanOrEqual(32);
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+            return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+          }),
+        { timeout: 3000 },
+      )
+      .toBeLessThanOrEqual(32);
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
   });
 
   test('UX-7 regression: edit-mode cross-lecture switch preserves pinned on Edit->Read and auto-scrolls on live insert', async ({
@@ -849,5 +855,330 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
       .click();
     await expect(page.getByRole('dialog', { name: 'Edit Math Formula' })).toBeVisible();
     await page.keyboard.press('Escape');
+  });
+
+  test('UX-7 regression: Jump to live smooth scroll has zero pill flicker and follows mid-scroll CodeBlockNode insert to bottom', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const tallBlocks = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `jt_p_${i}`,
+        lectureId: 'lec_jump_tall',
+        sortKey: `a${String(i).padStart(2, '0')}`,
+        type: 'paragraph',
+        contentMd: `Jump Smooth Line ${i + 1}: Analyzing balanced tree rotations and amortization.`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: i * 2000,
+        audioEndMs: (i + 1) * 2000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `jt_code_${i}`,
+        lectureId: 'lec_jump_tall',
+        sortKey: `b${String(i).padStart(2, '0')}`,
+        type: 'code',
+        contentMd: Array.from({ length: 12 }, (__, ln) => `int fn_${i}_${ln}(int v) { return v + ${ln}; }`).join('\n'),
+        codeLang: 'cpp',
+        calloutKind: null,
+        audioStartMs: 25_000 + i * 5000,
+        audioEndMs: 30_000 + i * 5000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      })),
+    ];
+
+    await page.evaluate((blocks) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_jt',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_jt',
+          lectures: [
+            {
+              id: 'lec_jump_tall',
+              courseId: 'c_jt',
+              title: 'Smooth Jump Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 60_000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: 'lec_jump_tall',
+          blocks,
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_jump_tall',
+            captureState: 'RECORDING',
+            elapsedMs: 60_000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+    }, tallBlocks);
+
+    await expect(page.locator('[data-block-id="jt_code_3"]')).toBeVisible();
+
+    // 1. Scroll up -> Jump to live visible
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 40;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    const jumpBtn = page.getByRole('button', { name: 'Jump to live' });
+    await expect(jumpBtn).toBeVisible();
+
+    // 2. Click Jump to live and sample every 50ms -> Jump to live MUST remain hidden (0 flicker)
+    await jumpBtn.click();
+    const flickerSamples: boolean[] = [];
+    for (let i = 0; i < 20; i++) {
+      await page.waitForTimeout(50);
+      flickerSamples.push(await jumpBtn.isVisible());
+    }
+    expect(flickerSamples).not.toContain(true);
+    const afterSmoothDist = await page.evaluate(() => {
+      const s = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      return s.scrollHeight - s.scrollTop - s.clientHeight;
+    });
+    expect(afterSmoothDist).toBeLessThanOrEqual(32);
+
+    // 3. Scroll up again, click Jump to live, and inject a 14-line CodeBlockNode 150ms later mid-scroll
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 40;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    await expect(jumpBtn).toBeVisible();
+    await jumpBtn.click();
+    await page.waitForTimeout(150);
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_jump_tall',
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'jt_code_3',
+              block: {
+                id: 'jt_code_4',
+                lectureId: 'lec_jump_tall',
+                sortKey: 'b99',
+                type: 'code',
+                contentMd: Array.from({ length: 14 }, (_, ln) => `int mid_insert_${ln}(int a) { return a * ${ln + 1}; }`).join('\n'),
+                codeLang: 'cpp',
+                calloutKind: null,
+                audioStartMs: 65_000,
+                audioEndMs: 70_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    await page.waitForTimeout(1200);
+    await expect(jumpBtn).toHaveCount(0);
+    const raceDist = await page.evaluate(() => {
+      const s = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      return s.scrollHeight - s.scrollTop - s.clientHeight;
+    });
+    expect(raceDist).toBeLessThanOrEqual(32);
+  });
+
+  test('UX-8 regression: retracting a paragraph above CodeBlockNode keeps .vn-code-header aligned without content-visibility paint desync', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const blocks = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `cv_p_${i}`,
+        lectureId: 'lec_cv_retract',
+        sortKey: `a${String(i).padStart(2, '0')}`,
+        type: 'paragraph',
+        contentMd: `Retract Paint Check line ${i + 1}.`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: i * 2000,
+        audioEndMs: (i + 1) * 2000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      })),
+      {
+        id: 'cv_code_0',
+        lectureId: 'lec_cv_retract',
+        sortKey: 'b00',
+        type: 'code',
+        contentMd: Array.from({ length: 8 }, (_, ln) => `int code_line_${ln}(int x) { return x + ${ln}; }`).join('\n'),
+        codeLang: 'cpp',
+        calloutKind: null,
+        audioStartMs: 22_000,
+        audioEndMs: 28_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      },
+    ];
+
+    await page.evaluate((b) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_cv',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_cv',
+          lectures: [
+            {
+              id: 'lec_cv_retract',
+              courseId: 'c_cv',
+              title: 'Code Retract Alignment',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 40_000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: 'lec_cv_retract',
+          blocks: b,
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_cv_retract',
+            captureState: 'RECORDING',
+            elapsedMs: 40_000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+    }, blocks);
+
+    await expect(page.locator('[data-block-id="cv_code_0"] .vn-code-header')).toBeVisible();
+
+    // Verify .vn-block does NOT use content-visibility: auto (which causes Blink paint detachment on ReactNodeViewRenderer)
+    const contentVis = await page.evaluate(() => {
+      const el = document.querySelector('[data-block-id="cv_code_0"]') as HTMLElement;
+      return getComputedStyle(el).contentVisibility;
+    });
+    expect(contentVis).not.toBe('auto');
+
+    // Scroll so cv_p_8, cv_p_9, and cv_code_0 are clearly in view
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 60;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    // Retract cv_p_9 immediately above cv_code_0
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_cv_retract',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'cv_p_9', reason: 'Corrected' }],
+        },
+      });
+    });
+
+    await expect(page.locator('[data-block-id="cv_p_9"]')).toHaveCount(0, { timeout: 3000 });
+    await page.waitForTimeout(550);
+
+    const alignment = await page.evaluate(() => {
+      const prev = document.querySelector('[data-block-id="cv_p_8"]') as HTMLElement;
+      const codeBlock = document.querySelector('[data-block-id="cv_code_0"]') as HTMLElement;
+      const hdr = codeBlock.querySelector('.vn-code-header') as HTMLElement;
+      const copyBtn = hdr.querySelector('button[aria-label="Copy code"]') as HTMLElement;
+      const copySvg = copyBtn.querySelector('svg') as SVGElement;
+      const prevRect = prev.getBoundingClientRect();
+      const hdrRect = hdr.getBoundingClientRect();
+      const svgRect = copySvg.getBoundingClientRect();
+      return {
+        prevBottom: prevRect.bottom,
+        hdrTop: hdrRect.top,
+        hdrBottom: hdrRect.bottom,
+        svgTop: svgRect.top,
+        svgBottom: svgRect.bottom,
+      };
+    });
+
+    expect(alignment.hdrTop).toBeGreaterThanOrEqual(alignment.prevBottom - 1);
+    expect(alignment.svgTop).toBeGreaterThanOrEqual(alignment.hdrTop - 1);
+    expect(alignment.svgBottom).toBeLessThanOrEqual(alignment.hdrBottom + 1);
   });
 });

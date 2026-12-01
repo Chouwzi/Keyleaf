@@ -378,16 +378,17 @@ export class DiffEngine {
       return;
     }
     this.activeAnimations.add(anim);
-    opSet?.add(anim);
+    if (opSet) {
+      opSet.add(anim);
+      return;
+    }
     void anim.finished
       ?.then(() => {
         this.activeAnimations.delete(anim);
-        opSet?.delete(anim);
         onDone?.();
       })
       .catch(() => {
         this.activeAnimations.delete(anim);
-        opSet?.delete(anim);
       });
   }
 

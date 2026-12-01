@@ -1083,4 +1083,83 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(scrollToSpy).not.toHaveBeenCalled();
     expect(fakeScrollTop).toBe(100);
   });
+
+  it('cancels fill:forwards sibling FLIP animations on retract finalize even when anim.finished resolves before 1000ms', async () => {
+    const animRecords: Array<{ el: Element; cancel: ReturnType<typeof vi.fn> }> = [];
+    Element.prototype.animate = vi.fn(function (this: Element) {
+      const cancel = vi.fn();
+      animRecords.push({ el: this, cancel });
+      return {
+        cancel,
+        finish: vi.fn(),
+        finished: Promise.resolve() as unknown as Promise<Animation>,
+      } as unknown as Animation;
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Retract above code' });
+    const b2 = makeBlock({
+      id: 'b2_code',
+      sortKey: 'a1',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int main() { return 0; }',
+    });
+
+    const patch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b1', reason: 'Corrected' }],
+    };
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch ? 2 : 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1, b2], null);
+    animRecords.length = 0;
+    await renderWith([b2], patch);
+
+    // Advance to Phase 3 (750ms) and flush microtasks so anim.finished resolves BEFORE 1000ms finalize
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const siblingAnims = animRecords.filter(
+      (r) => (r.el as HTMLElement).getAttribute?.('data-block-id') === 'b2_code',
+    );
+    expect(siblingAnims.length).toBeGreaterThanOrEqual(1);
+
+    // Finalize at >= 1000ms MUST cancel the sibling FLIP animation so fill:forwards does not stick
+    await act(async () => {
+      vi.advanceTimersByTime(250);
+    });
+    for (const rec of siblingAnims) {
+      expect(rec.cancel).toHaveBeenCalledTimes(1);
+    }
+  });
 });

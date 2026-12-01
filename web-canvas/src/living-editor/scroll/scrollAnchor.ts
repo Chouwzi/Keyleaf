@@ -14,6 +14,10 @@ export class ScrollAnchorController {
   private liveMode: boolean;
   private pinned = true;
   private followingBottom = false;
+  private smoothScrollingToBottom = false;
+  private lastSmoothScrollTop = 0;
+  private lastSmoothRetargetAt = 0;
+  private smoothScrollTimerId: ReturnType<typeof setTimeout> | null = null;
   private programmaticScrollTarget: number | null = null;
   private programmaticRafId: number | null = null;
   private programmaticTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -29,6 +33,8 @@ export class ScrollAnchorController {
     this.onPinnedChange = options.onPinnedChange;
     this.onSaveAnchor = options.onSaveAnchor;
     this.scrollEl.addEventListener('scroll', this.handleScroll, { passive: true });
+    this.scrollEl.addEventListener('scrollend', this.handleScrollEnd, { passive: true });
+    this.scrollEl.addEventListener('wheel', this.handleWheel, { passive: true });
     this.setupObserver();
     this.setupResizeObserver();
   }
@@ -39,9 +45,13 @@ export class ScrollAnchorController {
 
   setLiveMode(live: boolean): void {
     this.liveMode = live;
+    if (!live) {
+      this.clearSmoothScroll();
+    }
   }
 
   resetPinned(pinned = true): void {
+    this.clearSmoothScroll();
     this.pinned = pinned;
     if (!pinned) {
       this.followingBottom = false;
@@ -50,6 +60,7 @@ export class ScrollAnchorController {
   }
 
   resetToTop(): void {
+    this.clearSmoothScroll();
     this.followingBottom = false;
     this.setProgrammaticScrollTarget(0);
     this.scrollEl.scrollTop = 0;
@@ -59,6 +70,24 @@ export class ScrollAnchorController {
     this.pinned = true;
     this.followingBottom = true;
     this.onPinnedChange(true);
+
+    if (behavior === 'smooth') {
+      this.clearProgrammaticScrollTimers();
+      this.programmaticScrollTarget = null;
+      this.startSmoothScrollToBottom();
+      this.scrollEl.scrollTo({
+        top: this.scrollEl.scrollHeight,
+        behavior: 'smooth',
+      });
+      const distFromBottom =
+        this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+      if (distFromBottom <= 2) {
+        this.clearSmoothScroll();
+      }
+      return;
+    }
+
+    this.clearSmoothScroll();
     const maxScrollTop = Math.max(0, this.scrollEl.scrollHeight - this.scrollEl.clientHeight);
     this.setProgrammaticScrollTarget(maxScrollTop);
     this.scrollEl.scrollTo({
@@ -79,7 +108,7 @@ export class ScrollAnchorController {
     this.liveMode = isLiveMode;
     this.refreshObservedBlocks();
     if (isLiveMode && this.pinned) {
-      this.scrollToBottom('auto');
+      this.scrollToBottom(this.smoothScrollingToBottom ? 'smooth' : 'auto');
     }
   }
 
@@ -95,6 +124,9 @@ export class ScrollAnchorController {
 
   dispose(): void {
     this.scrollEl.removeEventListener('scroll', this.handleScroll);
+    this.scrollEl.removeEventListener('scrollend', this.handleScrollEnd);
+    this.scrollEl.removeEventListener('wheel', this.handleWheel);
+    this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
     this.programmaticScrollTarget = null;
     if (this.anchorTimer) {
@@ -112,6 +144,31 @@ export class ScrollAnchorController {
     if (!this.liveMode) {
       return;
     }
+    if (this.smoothScrollingToBottom) {
+      const currentTop = this.scrollEl.scrollTop;
+      const distFromBottom =
+        this.scrollEl.scrollHeight - currentTop - this.scrollEl.clientHeight;
+      if (distFromBottom <= 32) {
+        this.clearSmoothScroll();
+        this.followingBottom = true;
+        if (!this.pinned) {
+          this.pinned = true;
+          this.onPinnedChange(true);
+        }
+        return;
+      }
+      if (currentTop < this.lastSmoothScrollTop - 2) {
+        this.clearSmoothScroll();
+        this.followingBottom = false;
+        if (this.pinned) {
+          this.pinned = false;
+          this.onPinnedChange(false);
+        }
+        return;
+      }
+      this.lastSmoothScrollTop = Math.max(this.lastSmoothScrollTop, currentTop);
+      return;
+    }
     if (this.programmaticScrollTarget !== null) {
       if (Math.abs(this.scrollEl.scrollTop - this.programmaticScrollTarget) <= 2) {
         return;
@@ -122,14 +179,86 @@ export class ScrollAnchorController {
     const distFromBottom =
       this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
     const nextPinned = distFromBottom <= 32;
-    if (!nextPinned) {
-      this.followingBottom = false;
-    }
+    this.followingBottom = nextPinned;
     if (nextPinned !== this.pinned) {
       this.pinned = nextPinned;
       this.onPinnedChange(nextPinned);
     }
   };
+
+  private readonly handleWheel = (event: WheelEvent): void => {
+    if (!this.liveMode || !this.smoothScrollingToBottom || event.deltaY >= 0) {
+      return;
+    }
+    const distFromBottom =
+      this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+    if (distFromBottom > 32) {
+      this.clearSmoothScroll();
+      this.followingBottom = false;
+      if (this.pinned) {
+        this.pinned = false;
+        this.onPinnedChange(false);
+      }
+    }
+  };
+
+  private readonly handleScrollEnd = (): void => {
+    if (!this.liveMode || !this.smoothScrollingToBottom) {
+      return;
+    }
+    const distFromBottom =
+      this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+    if (distFromBottom <= 32) {
+      this.clearSmoothScroll();
+      this.followingBottom = true;
+      if (!this.pinned) {
+        this.pinned = true;
+        this.onPinnedChange(true);
+      }
+      return;
+    }
+    if (Date.now() - this.lastSmoothRetargetAt > 80) {
+      this.clearSmoothScroll();
+      this.followingBottom = false;
+      if (this.pinned) {
+        this.pinned = false;
+        this.onPinnedChange(false);
+      }
+    }
+  };
+
+  private startSmoothScrollToBottom(): void {
+    this.clearSmoothScrollTimer();
+    this.smoothScrollingToBottom = true;
+    this.lastSmoothScrollTop = this.scrollEl.scrollTop;
+    this.lastSmoothRetargetAt = Date.now();
+    this.smoothScrollTimerId = setTimeout(() => {
+      this.smoothScrollTimerId = null;
+      if (!this.smoothScrollingToBottom) return;
+      this.smoothScrollingToBottom = false;
+      if (!this.liveMode) return;
+      const distFromBottom =
+        this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+      const nextPinned = distFromBottom <= 32;
+      this.followingBottom = nextPinned;
+      if (nextPinned !== this.pinned) {
+        this.pinned = nextPinned;
+        this.onPinnedChange(nextPinned);
+      }
+    }, 1500);
+  }
+
+  private clearSmoothScroll(): void {
+    this.smoothScrollingToBottom = false;
+    this.clearSmoothScrollTimer();
+  }
+
+  private clearSmoothScrollTimer(): void {
+    if (this.smoothScrollTimerId !== null) {
+      clearTimeout(this.smoothScrollTimerId);
+      this.smoothScrollTimerId = null;
+    }
+  }
 
   private setProgrammaticScrollTarget(target: number): void {
     this.clearProgrammaticScrollTimers();
@@ -165,7 +294,7 @@ export class ScrollAnchorController {
     if (typeof ResizeObserver === 'undefined' || !this.contentEl) return;
     this.resizeObserver = new ResizeObserver(() => {
       if (!this.pinned || !this.liveMode || !this.followingBottom) return;
-      this.scrollToBottom('auto');
+      this.scrollToBottom(this.smoothScrollingToBottom ? 'smooth' : 'auto');
     });
     this.resizeObserver.observe(this.contentEl);
   }
