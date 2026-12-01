@@ -16,6 +16,32 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
+        externalNativeBuild {
+            cmake {
+                val opusSourceDir = (System.getenv("OPUS_SOURCE_DIR") ?: "D:/Caches/refs/opus")
+                    .replace('\\', '/')
+                arguments += listOf(
+                    "-DOPUS_SOURCE_DIR=$opusSourceDir",
+                    "-DANDROID_STL=c++_static",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                )
+                cFlags += listOf("-O2")
+                cppFlags += listOf(
+                    "-std=c++17",
+                    "-O2",
+                    "-fno-exceptions",
+                    "-fno-rtti",
+                    "-fvisibility=hidden",
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     compileOptions {
@@ -36,4 +62,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    testImplementation(libs.kotlin.test.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.20.0")
 }

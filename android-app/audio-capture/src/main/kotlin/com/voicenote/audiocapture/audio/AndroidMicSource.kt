@@ -1,0 +1,186 @@
+package com.voicenote.audiocapture.audio
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
+import android.os.Handler
+import android.os.HandlerThread
+
+/**
+ * Far-field classroom microphone capture adapter (F1):
+ * - 16 kHz Mono PCM_16BIT using VOICE_RECOGNITION (fallback UNPROCESSED).
+ * - 4 * getMinBufferSize internal ring buffer to absorb GC/scheduler jitter.
+ * - Explicitly disables hardware AutomaticGainControl and NoiseSuppressor.
+ * - Monitors AudioManager.AudioRecordingCallback for OS-level `isClientSilenced`.
+ */
+class AndroidMicSource(
+    context: Context,
+    override val sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
+) : AudioInputSource {
+
+    private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
+    private var audioRecord: AudioRecord? = null
+    private var agc: AutomaticGainControl? = null
+    private var ns: NoiseSuppressor? = null
+    private var callbackThread: HandlerThread? = null
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
+    @Volatile
+    private var lastSilencedState: Boolean = false
+
+    @SuppressLint("MissingPermission")
+    override fun start(onSilencedChanged: (Boolean) -> Unit) {
+        stop()
+
+        val minBufBytes = AudioRecord.getMinBufferSize(
+            sampleRateHz,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(3200)
+        val bufferBytes = minBufBytes * 4
+
+        val record = createAudioRecord(bufferBytes)
+        audioRecord = record
+
+        val sessionId = record.audioSessionId
+        disableHardwareEffects(sessionId)
+        registerSilencedCallback(sessionId, onSilencedChanged)
+
+        record.startRecording()
+    }
+
+    override fun read(buffer: ShortArray, offset: Int, size: Int): Int {
+        val record = audioRecord ?: return -1
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            return 0
+        }
+        val readSamples = record.read(buffer, offset, size, AudioRecord.READ_BLOCKING)
+        return when {
+            readSamples > 0 -> readSamples
+            readSamples == 0 -> 0
+            else -> -1
+        }
+    }
+
+    override fun pause() {
+        runCatching {
+            val record = audioRecord
+            if (record != null && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop()
+            }
+        }
+    }
+
+    override fun resume() {
+        runCatching {
+            val record = audioRecord
+            if (record != null && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                record.startRecording()
+            }
+        }
+    }
+
+    override fun stop() {
+        recordingCallback?.let { cb ->
+            runCatching { audioManager?.unregisterAudioRecordingCallback(cb) }
+        }
+        recordingCallback = null
+
+        callbackThread?.quitSafely()
+        callbackThread = null
+
+        runCatching { agc?.release() }
+        agc = null
+        runCatching { ns?.release() }
+        ns = null
+
+        audioRecord?.let { record ->
+            runCatching {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    record.stop()
+                }
+            }
+            runCatching { record.release() }
+        }
+        audioRecord = null
+    }
+
+    override fun close() {
+        stop()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(bufferBytes: Int): AudioRecord {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.UNPROCESSED,
+        )
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRateHz)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+
+        for (source in sources) {
+            val candidate = runCatching {
+                AudioRecord.Builder()
+                    .setAudioSource(source)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build()
+            }.getOrNull()
+
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate
+            }
+            candidate?.release()
+        }
+        error("Unable to initialize AudioRecord with VOICE_RECOGNITION or UNPROCESSED at $sampleRateHz Hz")
+    }
+
+    private fun disableHardwareEffects(sessionId: Int) {
+        if (AutomaticGainControl.isAvailable()) {
+            agc = runCatching {
+                AutomaticGainControl.create(sessionId)?.apply { enabled = false }
+            }.getOrNull()
+        }
+        if (NoiseSuppressor.isAvailable()) {
+            ns = runCatching {
+                NoiseSuppressor.create(sessionId)?.apply { enabled = false }
+            }.getOrNull()
+        }
+    }
+
+    private fun registerSilencedCallback(
+        sessionId: Int,
+        onSilencedChanged: (Boolean) -> Unit,
+    ) {
+        val manager = audioManager ?: return
+        val thread = HandlerThread("VoiceNote-MicCallback").apply { start() }
+        callbackThread = thread
+        val handler = Handler(thread.looper)
+
+        lastSilencedState = false
+        val cb = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                val mine = configs.firstOrNull { it.clientAudioSessionId == sessionId } ?: return
+                val silenced = mine.isClientSilenced
+                if (silenced != lastSilencedState) {
+                    lastSilencedState = silenced
+                    onSilencedChanged(silenced)
+                }
+            }
+        }
+        recordingCallback = cb
+        manager.registerAudioRecordingCallback(cb, handler)
+    }
+
+    companion object {
+        const val DEFAULT_SAMPLE_RATE_HZ: Int = 16000
+    }
+}
