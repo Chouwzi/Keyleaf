@@ -136,6 +136,7 @@ export function LivingEditor({
     Map<string, { block: NoteBlock; retractedBlockId: string }>
   >(new Map());
   const retractedSlotRef = useRef<Map<string, string>>(new Map());
+  const pendingDeferredInsertsRef = useRef<Map<string, { block: NoteBlock }>>(new Map());
 
   const editor = useEditor({
     editable: mode === 'edit',
@@ -256,6 +257,7 @@ export function LivingEditor({
       diffEngineRef.current?.dispose();
       pendingReplacementsRef.current.clear();
       retractedSlotRef.current.clear();
+      pendingDeferredInsertsRef.current.clear();
       hydratedLectureRef.current = lectureId;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
@@ -301,6 +303,7 @@ export function LivingEditor({
         diffEngineRef.current?.dispose();
         pendingReplacementsRef.current.clear();
         retractedSlotRef.current.clear();
+        pendingDeferredInsertsRef.current.clear();
         editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
         scrollAnchorRef.current?.notifyContentMutated(true);
       }
@@ -314,6 +317,7 @@ export function LivingEditor({
       diffEngineRef.current?.dispose();
       pendingReplacementsRef.current.clear();
       retractedSlotRef.current.clear();
+      pendingDeferredInsertsRef.current.clear();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.notifyContentMutated(true);
     }
@@ -357,19 +361,28 @@ export function LivingEditor({
               delta.afterBlockId)
             : delta.afterBlockId;
           if (engine) {
+            const deferredEntry = { block: delta.block };
+            pendingDeferredInsertsRef.current.set(delta.block.id, deferredEntry);
             engine.animateInsert(delta.block.id, () => {
-              insertBlockIntoEditor(editor, delta.block, effectiveAfterId);
+              const latest = pendingDeferredInsertsRef.current.get(delta.block.id);
+              pendingDeferredInsertsRef.current.delete(delta.block.id);
+              if (editor.isDestroyed) return;
+              insertBlockIntoEditor(editor, latest?.block ?? delta.block, effectiveAfterId);
+              scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
             insertBlockIntoEditor(editor, delta.block, effectiveAfterId);
+            scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
           }
-          scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
           break;
         }
         case 'update': {
           const pendingRep = pendingReplacementsRef.current.get(delta.block.id);
+          const pendingIns = pendingDeferredInsertsRef.current.get(delta.block.id);
           if (pendingRep) {
             pendingRep.block = delta.block;
+          } else if (pendingIns && engine?.hasPendingInsert(delta.block.id)) {
+            pendingIns.block = delta.block;
           } else {
             updateBlockInEditor(editor, delta.block);
             scrollAnchorRef.current?.refreshObservedBlocks();
@@ -383,6 +396,13 @@ export function LivingEditor({
             if (retractedSlotRef.current.get(pendingRep.retractedBlockId) === delta.blockId) {
               retractedSlotRef.current.delete(pendingRep.retractedBlockId);
             }
+            break;
+          }
+          if (
+            pendingDeferredInsertsRef.current.has(delta.blockId) &&
+            engine?.cancelPendingInsert(delta.blockId)
+          ) {
+            pendingDeferredInsertsRef.current.delete(delta.blockId);
             break;
           }
           retractBatch.push({

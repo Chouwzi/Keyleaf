@@ -20,6 +20,17 @@ interface PendingCollapseBatch {
   signal: AbortSignal;
 }
 
+interface PendingInsertRequest {
+  blockId: string;
+  applyInsert: () => void;
+  signal: AbortSignal;
+}
+
+interface ActiveInsertFlip {
+  anim: Animation;
+  settle: () => void;
+}
+
 const FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const INSERT_DURATION_MS = 260;
 const INSERT_BAR_FADE_MS = 900;
@@ -94,16 +105,33 @@ export class DiffEngine {
   private readonly reducedMotion: () => boolean;
   private activeAnimations = new Set<Animation>();
   private activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private activeObservers = new Set<MutationObserver>();
   private activeOverlays = new Set<HTMLElement>();
   private animatingCounts = new Map<HTMLElement, number>();
+  private activeInsertFlipByEl = new Map<HTMLElement, ActiveInsertFlip>();
   private retractingBlockIds = new Set<string>();
   private collapseQueue: PendingCollapseBatch[] = [];
+  private pendingInserts: PendingInsertRequest[] = [];
+  private pendingPortalIds = new Set<string>();
   private activeCollapse = false;
+  private activeInsertCount = 0;
+  private pendingPortalCount = 0;
   private abortController = new AbortController();
 
   constructor(options: DiffEngineOptions) {
     this.getContainer = options.getContainer;
     this.reducedMotion = options.reducedMotion ?? defaultReducedMotion;
+  }
+
+  hasPendingInsert(blockId: string): boolean {
+    return this.pendingInserts.some((item) => item.blockId === blockId);
+  }
+
+  cancelPendingInsert(blockId: string): boolean {
+    const idx = this.pendingInserts.findIndex((item) => item.blockId === blockId);
+    if (idx === -1) return false;
+    this.pendingInserts.splice(idx, 1);
+    return true;
   }
 
   animateInsert(newBlockId: string, applyInsert: () => void): void {
@@ -129,7 +157,34 @@ export class DiffEngine {
       return;
     }
 
-    // Batch READ 1: existing sibling positions before DOM mutation
+    if (this.activeCollapse || this.pendingPortalCount > 0) {
+      this.pendingInserts.push({
+        blockId: newBlockId,
+        applyInsert,
+        signal: this.abortController.signal,
+      });
+      return;
+    }
+
+    this.runInsert(container, newBlockId, applyInsert);
+  }
+
+  private runInsert(
+    container: HTMLElement,
+    newBlockId: string,
+    applyInsert: () => void,
+  ): void {
+    const signal = this.abortController.signal;
+    this.activeInsertCount += 1;
+    let insertDone = false;
+    const finishInsert = () => {
+      if (insertDone) return;
+      insertDone = true;
+      this.activeInsertCount = Math.max(0, this.activeInsertCount - 1);
+      this.drainQueues();
+    };
+
+    // Batch READ 1: existing sibling visual positions before DOM mutation
     const firstTops = new Map<string, number>();
     const existingBlocks = container.querySelectorAll<HTMLElement>('[data-block-id]');
     for (const el of existingBlocks) {
@@ -142,71 +197,185 @@ export class DiffEngine {
     // MUTATE DOM once
     applyInsert();
 
-    // Batch READ 2: post-insert sibling positions
-    const updatedBlocks = Array.from(container.querySelectorAll<HTMLElement>('[data-block-id]'));
-    const deltas: Array<{ el: HTMLElement; dy: number }> = [];
-    let insertedEl: HTMLElement | null = null;
+    const selector = `[data-block-id="${CSS.escape(newBlockId)}"]`;
+    const applyFlipAndEnter = () => {
+      if (signal.aborted) return;
+      const updatedBlocks = Array.from(container.querySelectorAll<HTMLElement>('[data-block-id]'));
 
-    for (const el of updatedBlocks) {
-      const id = el.getAttribute('data-block-id');
-      if (!id) continue;
-      if (id === newBlockId) {
-        insertedEl = el;
-        continue;
-      }
-      const firstTop = firstTops.get(id);
-      if (firstTop !== undefined) {
-        const lastTop = el.getBoundingClientRect().top;
-        const dy = firstTop - lastTop;
-        if (Math.abs(dy) >= 0.5) {
-          deltas.push({ el, dy });
+      // Cancel any in-flight insert FLIP on siblings BEFORE measuring post-insert layout tops
+      for (const el of updatedBlocks) {
+        const id = el.getAttribute('data-block-id');
+        if (!id || id === newBlockId) continue;
+        const prevFlip = this.activeInsertFlipByEl.get(el);
+        if (prevFlip) {
+          this.activeAnimations.delete(prevFlip.anim);
+          try {
+            prevFlip.anim.cancel();
+          } catch {
+            // ignore
+          }
+          prevFlip.settle();
         }
       }
+
+      // Batch READ 2: post-insert sibling positions
+      const deltas: Array<{ el: HTMLElement; dy: number }> = [];
+      let insertedEl: HTMLElement | null = null;
+
+      for (const el of updatedBlocks) {
+        const id = el.getAttribute('data-block-id');
+        if (!id) continue;
+        if (id === newBlockId) {
+          insertedEl = el;
+          continue;
+        }
+        const firstTop = firstTops.get(id);
+        if (firstTop !== undefined) {
+          const lastTop = el.getBoundingClientRect().top;
+          const dy = firstTop - lastTop;
+          if (Math.abs(dy) >= 0.5) {
+            deltas.push({ el, dy });
+          }
+        }
+      }
+
+      // Batch WRITE: compositor-only transforms & opacity
+      const insertWaitAnims: Animation[] = [];
+      for (const { el, dy } of deltas) {
+        this.markAnimating(el);
+        const anim = safeAnimate(
+          el,
+          [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }],
+          { duration: INSERT_DURATION_MS, easing: FLIP_EASING },
+        );
+        let settled = false;
+        const settle = () => {
+          if (settled) return;
+          settled = true;
+          if (anim && this.activeInsertFlipByEl.get(el)?.anim === anim) {
+            this.activeInsertFlipByEl.delete(el);
+          }
+          this.unmarkAnimating(el);
+        };
+        if (anim) {
+          this.activeInsertFlipByEl.set(el, { anim, settle });
+          insertWaitAnims.push(anim);
+        }
+        this.trackAnim(anim, undefined, settle, settle);
+      }
+
+      if (insertedEl) {
+        const targetEl = insertedEl;
+        this.markAnimating(targetEl);
+        const enterAnim = safeAnimate(
+          targetEl,
+          [
+            { opacity: 0, transform: 'translateY(8px)' },
+            { opacity: 1, transform: 'translateY(0)' },
+          ],
+          { duration: INSERT_DURATION_MS, easing: FLIP_EASING },
+        );
+        if (enterAnim) {
+          insertWaitAnims.push(enterAnim);
+        }
+        this.trackAnim(
+          enterAnim,
+          undefined,
+          () => {
+            this.unmarkAnimating(targetEl);
+          },
+          () => {
+            this.unmarkAnimating(targetEl);
+          },
+        );
+
+        const bar = document.createElement('span');
+        bar.className = 'vn-insert-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        this.activeOverlays.add(bar);
+        targetEl.appendChild(bar);
+        const barAnim = safeAnimate(bar, [{ opacity: 1 }, { opacity: 0 }], {
+          duration: INSERT_BAR_FADE_MS,
+          easing: 'ease-out',
+          fill: 'forwards',
+        });
+        const cleanBar = () => {
+          this.activeOverlays.delete(bar);
+          bar.remove();
+        };
+        this.trackAnim(barAnim, undefined, cleanBar, cleanBar);
+      }
+
+      let timerDone = false;
+      let animsDone = insertWaitAnims.length === 0;
+      const tryFinishInsert = () => {
+        if (signal.aborted) return;
+        if (timerDone && animsDone) {
+          finishInsert();
+        }
+      };
+
+      if (insertWaitAnims.length > 0) {
+        void Promise.allSettled(
+          insertWaitAnims.map((a) => a.finished ?? Promise.resolve()),
+        ).then(() => {
+          animsDone = true;
+          tryFinishInsert();
+        });
+        this.schedule(INSERT_DURATION_MS + 80, () => {
+          if (signal.aborted) return;
+          timerDone = true;
+          animsDone = true;
+          finishInsert();
+        });
+      }
+
+      this.schedule(INSERT_DURATION_MS, () => {
+        if (signal.aborted) return;
+        timerDone = true;
+        tryFinishInsert();
+      });
+    };
+
+    if (container.querySelector<HTMLElement>(selector)) {
+      applyFlipAndEnter();
+      return;
     }
 
-    // Batch WRITE: compositor-only transforms & opacity
-    for (const { el, dy } of deltas) {
-      this.markAnimating(el);
-      const anim = safeAnimate(
-        el,
-        [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }],
-        { duration: INSERT_DURATION_MS, easing: FLIP_EASING },
-      );
-      this.trackAnim(anim, undefined, () => {
-        this.unmarkAnimating(el);
-      });
-    }
+    // Async ReactNodeViewRenderer portal: wait for portal commit (microtask before paint)
+    this.pendingPortalCount += 1;
+    this.pendingPortalIds.add(newBlockId);
+    let portalHandled = false;
+    let observer: MutationObserver | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    if (insertedEl) {
-      const targetEl = insertedEl;
-      this.markAnimating(targetEl);
-      const enterAnim = safeAnimate(
-        targetEl,
-        [
-          { opacity: 0, transform: 'translateY(8px)' },
-          { opacity: 1, transform: 'translateY(0)' },
-        ],
-        { duration: INSERT_DURATION_MS, easing: FLIP_EASING },
-      );
-      this.trackAnim(enterAnim, undefined, () => {
-        this.unmarkAnimating(targetEl);
-      });
+    const onPortalReady = () => {
+      if (portalHandled || signal.aborted) return;
+      portalHandled = true;
+      if (observer) {
+        observer.disconnect();
+        this.activeObservers.delete(observer);
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        this.activeTimers.delete(fallbackTimer);
+      }
+      this.pendingPortalCount = Math.max(0, this.pendingPortalCount - 1);
+      this.pendingPortalIds.delete(newBlockId);
+      applyFlipAndEnter();
+      this.drainQueues();
+    };
 
-      const bar = document.createElement('span');
-      bar.className = 'vn-insert-bar';
-      bar.setAttribute('aria-hidden', 'true');
-      this.activeOverlays.add(bar);
-      targetEl.appendChild(bar);
-      const barAnim = safeAnimate(bar, [{ opacity: 1 }, { opacity: 0 }], {
-        duration: INSERT_BAR_FADE_MS,
-        easing: 'ease-out',
-        fill: 'forwards',
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(() => {
+        if (container.querySelector<HTMLElement>(selector)) {
+          onPortalReady();
+        }
       });
-      this.trackAnim(barAnim, undefined, () => {
-        this.activeOverlays.delete(bar);
-        bar.remove();
-      });
+      this.activeObservers.add(observer);
+      observer.observe(container, { childList: true, subtree: true });
     }
+    fallbackTimer = this.schedule(50, onPortalReady);
   }
 
   animateRetract(blockId: string, onCommitDelete: () => void): void {
@@ -237,12 +406,19 @@ export class DiffEngine {
 
     const validTargets: Array<{ req: RetractRequest; target: HTMLElement }> = [];
     const missingTargets: RetractRequest[] = [];
+    const portalPendingTargets: RetractRequest[] = [];
     for (const req of deduped) {
+      if (this.cancelPendingInsert(req.blockId)) {
+        req.onCommitDelete();
+        continue;
+      }
       const target = container.querySelector<HTMLElement>(
         `[data-block-id="${CSS.escape(req.blockId)}"]`,
       );
       if (target) {
         validTargets.push({ req, target });
+      } else if (this.pendingPortalIds.has(req.blockId)) {
+        portalPendingTargets.push(req);
       } else {
         missingTargets.push(req);
       }
@@ -250,6 +426,13 @@ export class DiffEngine {
 
     for (const req of missingTargets) {
       req.onCommitDelete();
+    }
+    if (portalPendingTargets.length > 0) {
+      const retrySignal = this.abortController.signal;
+      this.schedule(16, () => {
+        if (retrySignal.aborted) return;
+        this.animateRetractBatch(portalPendingTargets);
+      });
     }
     if (validTargets.length === 0) return;
 
@@ -362,8 +545,31 @@ export class DiffEngine {
     });
   }
 
+  private drainQueues(): void {
+    if (this.activeCollapse || this.pendingPortalCount > 0) return;
+
+    while (
+      this.pendingInserts.length > 0 &&
+      !this.activeCollapse &&
+      this.pendingPortalCount === 0
+    ) {
+      const next = this.pendingInserts.shift()!;
+      if (next.signal.aborted) return;
+      const container = this.getContainer();
+      if (!container) {
+        next.applyInsert();
+        continue;
+      }
+      this.runInsert(container, next.blockId, next.applyInsert);
+    }
+
+    if (!this.activeCollapse && this.pendingPortalCount === 0 && this.activeInsertCount === 0) {
+      this.processNextCollapse();
+    }
+  }
+
   private processNextCollapse(): void {
-    if (this.activeCollapse) return;
+    if (this.activeCollapse || this.activeInsertCount > 0 || this.pendingPortalCount > 0) return;
 
     while (this.collapseQueue.length > 0) {
       const batch = this.collapseQueue.shift()!;
@@ -472,11 +678,11 @@ export class DiffEngine {
         for (const { el } of siblingShifts) {
           this.unmarkAnimating(el);
         }
+        this.activeCollapse = false;
         for (const entry of connected) {
           entry.req.onCommitDelete();
         }
-        this.activeCollapse = false;
-        this.processNextCollapse();
+        this.drainQueues();
       });
 
       return;
@@ -487,8 +693,17 @@ export class DiffEngine {
     this.abortController.abort();
     this.abortController = new AbortController();
     this.collapseQueue.length = 0;
+    this.pendingInserts.length = 0;
     this.retractingBlockIds.clear();
+    this.pendingPortalIds.clear();
     this.activeCollapse = false;
+    this.activeInsertCount = 0;
+    this.pendingPortalCount = 0;
+    this.activeInsertFlipByEl.clear();
+    for (const observer of this.activeObservers) {
+      observer.disconnect();
+    }
+    this.activeObservers.clear();
     for (const timer of this.activeTimers) {
       clearTimeout(timer);
     }
@@ -529,18 +744,20 @@ export class DiffEngine {
     }
   }
 
-  private schedule(delayMs: number, fn: () => void): void {
+  private schedule(delayMs: number, fn: () => void): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
       this.activeTimers.delete(timer);
       fn();
     }, delayMs);
     this.activeTimers.add(timer);
+    return timer;
   }
 
   private trackAnim(
     anim: Animation | null,
     opSet?: Set<Animation>,
     onDone?: () => void,
+    onReject?: () => void,
   ): void {
     if (!anim) {
       onDone?.();
@@ -558,6 +775,7 @@ export class DiffEngine {
       })
       .catch(() => {
         this.activeAnimations.delete(anim);
+        onReject?.();
       });
   }
 

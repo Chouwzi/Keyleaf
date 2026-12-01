@@ -1263,4 +1263,207 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(container.querySelector('[data-block-id="mb2"]')).toBeNull();
     expect(container.querySelector('[data-block-id="mb3_code"]')).not.toBeNull();
   });
+
+  it('serializes same-batch replace(r1->r1_new) + retract(r2) in LivingEditor without clobbering c1 FLIP', async () => {
+    const animRecords: Array<{
+      el: Element;
+      keyframes: Keyframe[] | PropertyIndexedKeyframes | null;
+      cancelled: boolean;
+    }> = [];
+    Element.prototype.animate = vi.fn(function (
+      this: Element,
+      keyframes: Keyframe[] | PropertyIndexedKeyframes | null,
+    ) {
+      const rec = { el: this, keyframes, cancelled: false };
+      animRecords.push(rec);
+      return {
+        cancel: () => {
+          rec.cancelled = true;
+        },
+        finish: vi.fn(),
+        finished: Promise.resolve() as unknown as Promise<Animation>,
+      } as unknown as Animation;
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Replace me' });
+    const r2 = makeBlock({ id: 'r2', sortKey: 'a2', contentMd: 'Retract me too' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Bottom paragraph' });
+    const r1New = makeBlock({
+      id: 'r1_new',
+      sortKey: 'a1',
+      contentMd: 'Tall replacement line 1\nLine 2\nLine 3\nLine 4',
+      revision: 2,
+    });
+
+    const patch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [
+        { type: 'replace', retractedBlockId: 'r1', replacement: r1New },
+        { type: 'retract', blockId: 'r2', reason: 'Consolidated' },
+      ],
+    };
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch ? 2 : 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, r2, c1], null);
+
+    // Mock dynamic heights so FLIP measures non-zero deltas
+    const heights: Record<string, number> = { p0: 52, r1: 52, r1_new: 174, r2: 52, c1: 52 };
+    const origQuery = container.querySelectorAll.bind(container);
+    const applyRects = () => {
+      let y = 0;
+      for (const el of Array.from(origQuery('[data-block-id]'))) {
+        const id = el.getAttribute('data-block-id') ?? '';
+        const h = heights[id] ?? 52;
+        const top = y;
+        (el as HTMLElement).getBoundingClientRect = () =>
+          ({ top, left: 0, right: 400, bottom: top + h, width: 400, height: h, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+        y += h;
+      }
+    };
+    applyRects();
+
+    // Re-apply rects whenever DOM mutates so animateInsert batch READ 2 sees post-insert positions
+    const mo = new MutationObserver(() => applyRects());
+    mo.observe(container, { childList: true, subtree: true });
+
+    animRecords.length = 0;
+    await renderWith([p0, r1New, c1], patch);
+
+    // At t=1050ms: r1 committed, r1_new inserted, r2 STILL in DOM waiting for 260ms insert FLIP
+    await act(async () => {
+      vi.advanceTimersByTime(1050);
+    });
+    expect(container.querySelector('[data-block-id="r1"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="r1_new"]')).not.toBeNull();
+    expect(container.querySelector('[data-block-id="r2"]')).not.toBeNull();
+    // c1 must currently have ONLY the insert FLIP (-122px -> 0), NOT r2's -52px collapse FLIP yet
+    const c1AnimsAt1050 = animRecords.filter(
+      (r) => (r.el as HTMLElement).getAttribute?.('data-block-id') === 'c1',
+    );
+    const c1CollapseAt1050 = c1AnimsAt1050.find(
+      (r) =>
+        !r.cancelled &&
+        Array.isArray(r.keyframes) &&
+        r.keyframes.some((k) => k.transform === 'translateY(-52px)'),
+    );
+    expect(c1CollapseAt1050).toBeUndefined();
+
+    // At t=1550ms: r2 Phase 3 completed cleanly, final order [p0, r1_new, c1]
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    mo.disconnect();
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0', 'r1_new', 'c1']);
+    expect(container.querySelector('[data-block-id="c1"]')?.getAttribute('data-animating')).toBeNull();
+  });
+
+  it('defers insert during retract Phase 3 in LivingEditor and handles update/retract of deferred insert', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Retracting' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a2', contentMd: 'Tail' });
+    const n2 = makeBlock({ id: 'n2', sortKey: 'a1', contentMd: 'Inserted v1', revision: 3 });
+    const n2Updated = makeBlock({ id: 'n2', sortKey: 'a1', contentMd: 'Inserted v2', revision: 4 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, c1], null);
+    await renderWith([p0, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'r1', reason: 'Corrected' }],
+    });
+
+    // Advance into Phase 3 (t=800ms)
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+
+    // Insert n2 mid-Phase-3 -> deferred until 1000ms
+    await renderWith([p0, n2, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'p0', block: n2 }],
+    });
+    expect(container.querySelector('[data-block-id="n2"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="r1"]')).not.toBeNull();
+
+    // Update n2 while still deferred (t=850ms)
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    await renderWith([p0, n2Updated, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [{ type: 'update', block: n2Updated }],
+    });
+    expect(container.querySelector('[data-block-id="n2"]')).toBeNull();
+
+    // At t=1050ms: r1 is gone, n2 is inserted with updated text in exact position [p0, n2, c1]
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0', 'n2', 'c1']);
+    expect(container.querySelector('[data-block-id="n2"]')?.textContent).toContain('Inserted v2');
+  });
 });

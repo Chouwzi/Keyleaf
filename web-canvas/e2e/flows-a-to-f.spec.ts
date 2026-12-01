@@ -1550,4 +1550,496 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="sb_r1"]')).toHaveCount(0);
     await expect(page.locator('[data-block-id="sb_r2"]')).toHaveCount(0);
   });
+
+  test('UX-8 regression: replace + retract (same-batch & staggered, paragraph & CodeBlockNode) and Phase-3 retract + insert never teleport or cross siblings', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makeHydrate = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; type: string; contentMd: string; codeLang?: string | null }>,
+    ) => ({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [
+          {
+            id: 'c_mix',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_mix',
+        lectures: [
+          {
+            id: lectureId,
+            courseId: 'c_mix',
+            title: 'Mixed Choreography Check',
+            startedAt: 1,
+            endedAt: null,
+            durationMs: 40_000,
+            audioPath: '',
+            status: 'RECORDING',
+          },
+        ],
+        activeLectureId: lectureId,
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          lectureId,
+          sortKey: b.sortKey,
+          type: b.type,
+          contentMd: b.contentMd,
+          codeLang: b.codeLang ?? null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: Date.now(),
+        })),
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId,
+          captureState: 'RECORDING',
+          elapsedMs: 40_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    const sixLineText = Array.from({ length: 6 }, (_, i) => `Replacement line ${i + 1} expanding height cleanly.`).join(' ');
+    const codeText = Array.from({ length: 6 }, (_, i) => `int step_${i}(int v) { return v + ${i}; }`).join('\n');
+
+    // Helper: sample every animation frame in-page for durationMs so single-frame teleports cannot hide between IPC polls
+    const sampleFrames = async (
+      durationMs: number,
+      ids: { p0: string; r2?: string; r1?: string; r1New?: string; n2?: string; c1: string },
+    ) =>
+      page.evaluate(
+        ({ duration, targetIds }) =>
+          new Promise<
+            Array<{
+              t: number;
+              p0Bottom: number;
+              r1NewPresent: boolean;
+              r1NewBottom: number;
+              r2Present: boolean;
+              r2Top: number;
+              r2Bottom: number;
+              r2Opacity: number;
+              r1Present: boolean;
+              r1Top: number;
+              n2Present: boolean;
+              n2Bottom: number;
+              c1Top: number;
+            }>
+          >((resolve) => {
+            const out: Array<{
+              t: number;
+              p0Bottom: number;
+              r1NewPresent: boolean;
+              r1NewBottom: number;
+              r2Present: boolean;
+              r2Top: number;
+              r2Bottom: number;
+              r2Opacity: number;
+              r1Present: boolean;
+              r1Top: number;
+              n2Present: boolean;
+              n2Bottom: number;
+              c1Top: number;
+            }> = [];
+            const t0 = performance.now();
+            const tick = () => {
+              const t = performance.now() - t0;
+              const p0 = document.querySelector(`[data-block-id="${targetIds.p0}"]`)?.getBoundingClientRect();
+              const r1New = targetIds.r1New
+                ? document.querySelector(`[data-block-id="${targetIds.r1New}"]`)?.getBoundingClientRect()
+                : undefined;
+              const r2El = targetIds.r2
+                ? (document.querySelector(`[data-block-id="${targetIds.r2}"]`) as HTMLElement | null)
+                : null;
+              const r2 = r2El?.getBoundingClientRect();
+              const r2Opacity = r2El ? Number.parseFloat(getComputedStyle(r2El).opacity || '1') : 0;
+              const r1 = targetIds.r1
+                ? document.querySelector(`[data-block-id="${targetIds.r1}"]`)?.getBoundingClientRect()
+                : undefined;
+              const n2 = targetIds.n2
+                ? document.querySelector(`[data-block-id="${targetIds.n2}"]`)?.getBoundingClientRect()
+                : undefined;
+              const c1 = document.querySelector(`[data-block-id="${targetIds.c1}"]`)?.getBoundingClientRect();
+              out.push({
+                t,
+                p0Bottom: p0?.bottom ?? 0,
+                r1NewPresent: Boolean(r1New),
+                r1NewBottom: r1New?.bottom ?? 0,
+                r2Present: Boolean(r2),
+                r2Top: r2?.top ?? 0,
+                r2Bottom: r2?.bottom ?? 0,
+                r2Opacity,
+                r1Present: Boolean(r1),
+                r1Top: r1?.top ?? 0,
+                n2Present: Boolean(n2),
+                n2Bottom: n2?.bottom ?? 0,
+                c1Top: c1?.top ?? 0,
+              });
+              if (t < duration) {
+                requestAnimationFrame(tick);
+              } else {
+                resolve(out);
+              }
+            };
+            requestAnimationFrame(tick);
+          }),
+        { duration: durationMs, targetIds: ids },
+      );
+
+    // 1. Same-batch [replace(r1 -> r1_new[6-line paragraph]), retract(r2)] above c1
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_mix_1', [
+        { id: 'm1_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block.' },
+        { id: 'm1_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'Draft to replace.' },
+        { id: 'm1_r2', sortKey: 'a2', type: 'paragraph', contentMd: 'Draft to retract.' },
+        { id: 'm1_c1', sortKey: 'a3', type: 'code', contentMd: 'int tail() { return 1; }', codeLang: 'cpp' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="m1_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate((replacementMd) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_mix_1',
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 'm1_r1',
+              reason: 'Consolidated',
+              replacement: {
+                id: 'm1_r1_new',
+                lectureId: 'lec_mix_1',
+                sortKey: 'a1',
+                type: 'paragraph',
+                contentMd: replacementMd,
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 1000,
+                audioEndMs: 2000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+            { type: 'retract', blockId: 'm1_r2', reason: 'Merged' },
+          ],
+        },
+      });
+    }, sixLineText);
+
+    const frames1 = await sampleFrames(1800, { p0: 'm1_p0', r1New: 'm1_r1_new', r2: 'm1_r2', c1: 'm1_c1' });
+    let seenR2Phase3_1 = false;
+    for (let i = 0; i < frames1.length; i++) {
+      const f = frames1[i]!;
+      expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      if (f.r2Present) {
+        if (f.r2Opacity < 0.54) {
+          seenR2Phase3_1 = true;
+        }
+        if (!seenR2Phase3_1) {
+          expect(f.c1Top).toBeGreaterThanOrEqual(f.r2Bottom - 1.5);
+          // c1 must stay locked to r2's bottom (never detach +160px below r2!)
+          expect(f.c1Top - f.r2Bottom).toBeLessThanOrEqual(8);
+          if (i > 0 && frames1[i - 1]!.r2Present) {
+            const prev = frames1[i - 1]!;
+            expect(Math.abs((f.c1Top - f.r2Bottom) - (prev.c1Top - prev.r2Bottom))).toBeLessThanOrEqual(6);
+          }
+        } else {
+          if (f.r1NewPresent) {
+            expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+          }
+          if (i > 0 && frames1[i - 1]!.r2Present && frames1[i - 1]!.r2Opacity < 0.54) {
+            // During r2 Phase 3, c1 glides monotonically upward without jumping backward
+            expect(f.c1Top).toBeLessThanOrEqual(frames1[i - 1]!.c1Top + 2);
+          }
+        }
+      } else if (f.r1NewPresent) {
+        expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+      }
+    }
+    await expect(page.locator('[data-block-id="m1_r1"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="m1_r2"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="m1_r1_new"]')).toBeVisible();
+
+    // 2. Same-batch [replace(r1 -> r1_new[CodeBlockNode]), retract(r2)] above c1
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_mix_2', [
+        { id: 'm2_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block 2.' },
+        { id: 'm2_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'Draft before code.' },
+        { id: 'm2_r2', sortKey: 'a2', type: 'paragraph', contentMd: 'Draft below code.' },
+        { id: 'm2_c1', sortKey: 'a3', type: 'code', contentMd: 'int tail2() { return 2; }', codeLang: 'cpp' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="m2_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate((codeContent) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_mix_2',
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 'm2_r1',
+              reason: 'Structured as code',
+              replacement: {
+                id: 'm2_r1_new',
+                lectureId: 'lec_mix_2',
+                sortKey: 'a1',
+                type: 'code',
+                contentMd: codeContent,
+                codeLang: 'cpp',
+                calloutKind: null,
+                audioStartMs: 1000,
+                audioEndMs: 2000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+            { type: 'retract', blockId: 'm2_r2', reason: 'Merged' },
+          ],
+        },
+      });
+    }, codeText);
+
+    const frames2 = await sampleFrames(1800, { p0: 'm2_p0', r1New: 'm2_r1_new', r2: 'm2_r2', c1: 'm2_c1' });
+    let seenR2Phase3_2 = false;
+    for (let i = 0; i < frames2.length; i++) {
+      const f = frames2[i]!;
+      expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      if (f.r2Present) {
+        if (f.r2Opacity < 0.54) {
+          seenR2Phase3_2 = true;
+        }
+        if (!seenR2Phase3_2) {
+          expect(f.c1Top).toBeGreaterThanOrEqual(f.r2Bottom - 1.5);
+          expect(f.c1Top - f.r2Bottom).toBeLessThanOrEqual(8);
+          if (i > 0 && frames2[i - 1]!.r2Present) {
+            const prev = frames2[i - 1]!;
+            // Verify r2 did not teleport instantaneously (no missing FLIP on ReactNodeViewRenderer mount)
+            expect(Math.abs(f.r2Top - prev.r2Top)).toBeLessThan(90);
+            expect(Math.abs((f.c1Top - f.r2Bottom) - (prev.c1Top - prev.r2Bottom))).toBeLessThanOrEqual(6);
+          }
+        } else {
+          if (f.r1NewPresent) {
+            expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+          }
+          if (i > 0 && frames2[i - 1]!.r2Present && frames2[i - 1]!.r2Opacity < 0.54) {
+            expect(f.c1Top).toBeLessThanOrEqual(frames2[i - 1]!.c1Top + 2);
+          }
+        }
+      } else if (f.r1NewPresent) {
+        expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+      }
+    }
+    await expect(page.locator('[data-block-id="m2_r1"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="m2_r2"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="m2_r1_new"] .vn-code-header')).toBeVisible();
+
+    // 3. Staggered replace(r1 -> CodeBlockNode) at 0ms + retract(r2) at 200ms
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_mix_3', [
+        { id: 'm3_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block 3.' },
+        { id: 'm3_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'Staggered replace source.' },
+        { id: 'm3_r2', sortKey: 'a2', type: 'paragraph', contentMd: 'Staggered retract target.' },
+        { id: 'm3_c1', sortKey: 'a3', type: 'code', contentMd: 'int tail3() { return 3; }', codeLang: 'cpp' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="m3_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate((codeContent) => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_mix_3',
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 'm3_r1',
+              reason: 'Code replace',
+              replacement: {
+                id: 'm3_r1_new',
+                lectureId: 'lec_mix_3',
+                sortKey: 'a1',
+                type: 'code',
+                contentMd: codeContent,
+                codeLang: 'cpp',
+                calloutKind: null,
+                audioStartMs: 1000,
+                audioEndMs: 2000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_mix_3',
+            revision: 3,
+            mutations: [{ type: 'retract', blockId: 'm3_r2', reason: 'Staggered retract' }],
+          },
+        });
+      }, 200);
+    }, codeText);
+
+    const frames3 = await sampleFrames(1900, { p0: 'm3_p0', r1New: 'm3_r1_new', r2: 'm3_r2', c1: 'm3_c1' });
+    let seenR2Phase3_3 = false;
+    for (let i = 0; i < frames3.length; i++) {
+      const f = frames3[i]!;
+      expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      if (f.r2Present) {
+        if (f.r2Opacity < 0.54) {
+          seenR2Phase3_3 = true;
+        }
+        if (!seenR2Phase3_3) {
+          expect(f.c1Top).toBeGreaterThanOrEqual(f.r2Bottom - 1.5);
+          expect(f.c1Top - f.r2Bottom).toBeLessThanOrEqual(8);
+        } else {
+          if (f.r1NewPresent) {
+            expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+          }
+          if (i > 0 && frames3[i - 1]!.r2Present && frames3[i - 1]!.r2Opacity < 0.54) {
+            expect(f.c1Top).toBeLessThanOrEqual(frames3[i - 1]!.c1Top + 2);
+          }
+        }
+      } else if (f.r1NewPresent) {
+        expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+      }
+    }
+    await expect(page.locator('[data-block-id="m3_r1"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="m3_r2"]')).toHaveCount(0);
+
+    // 4. Mid-Phase-3 retract(r1) at 0ms + insert(n2, afterBlockId: 'm4_p0') at 800ms
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_mix_4', [
+        { id: 'm4_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block 4.' },
+        { id: 'm4_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'Retracting block 4.' },
+        { id: 'm4_c1', sortKey: 'a2', type: 'code', contentMd: 'int tail4() { return 4; }', codeLang: 'cpp' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="m4_c1"] .vn-code-header')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_mix_4',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'm4_r1', reason: 'Retracted' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_mix_4',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 'm4_p0',
+                block: {
+                  id: 'm4_n2',
+                  lectureId: 'lec_mix_4',
+                  sortKey: 'a1',
+                  type: 'paragraph',
+                  contentMd: 'Inserted after Phase 3 completes.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 3000,
+                  audioEndMs: 4000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+            ],
+          },
+        });
+      }, 800);
+    });
+
+    const frames4 = await sampleFrames(1500, { p0: 'm4_p0', r1: 'm4_r1', n2: 'm4_n2', c1: 'm4_c1' });
+    for (let i = 0; i < frames4.length; i++) {
+      const f = frames4[i]!;
+      expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      // n2 and r1 must NEVER coexist/overlap
+      expect(f.r1Present && f.n2Present).toBe(false);
+      if (i > 0) {
+        const prev = frames4[i - 1]!;
+        expect(Math.abs(f.c1Top - prev.c1Top)).toBeLessThanOrEqual(30);
+      }
+    }
+    await expect(page.locator('[data-block-id="m4_r1"]')).toHaveCount(0);
+    await expect(page.locator('[data-block-id="m4_n2"]')).toBeVisible();
+  });
 });

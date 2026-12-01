@@ -207,4 +207,217 @@ describe('DiffEngine retract deduplication, serialization, and batching', () => 
 
     engine.dispose();
   });
+
+  it('delays queued retract Phase 3 until active insert FLIP completes (replace + retract)', async () => {
+    let p0Top = 0;
+    let r1Top: number | null = 52;
+    let r1NewTop: number | null = null;
+    let r2Top: number | null = 104;
+    let c1Top = 156;
+
+    const makeDynamicBlock = (id: string, getTop: () => number, height: number) => {
+      const el = makeBlockEl(id, 0, height);
+      el.getBoundingClientRect = () => {
+        const top = getTop();
+        return {
+          top,
+          left: 0,
+          right: 400,
+          bottom: top + height,
+          width: 400,
+          height,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+      return el;
+    };
+
+    const p0 = makeDynamicBlock('p0', () => p0Top, 52);
+    const r1 = makeDynamicBlock('r1', () => r1Top ?? 0, 52);
+    const r1New = makeDynamicBlock('r1_new', () => r1NewTop ?? 0, 174);
+    const r2 = makeDynamicBlock('r2', () => r2Top ?? 0, 52);
+    const c1 = makeDynamicBlock('c1', () => c1Top, 120);
+    container.append(p0, r1, r2, c1);
+
+    const engine = new DiffEngine({ getContainer: () => container });
+    const events: string[] = [];
+
+    engine.animateRetract('r1', () => {
+      events.push('commit:r1');
+      r1.remove();
+      r1Top = null;
+      r2Top = 52;
+      c1Top = 104;
+
+      engine.animateInsert('r1_new', () => {
+        events.push('insert:r1_new');
+        container.insertBefore(r1New, r2);
+        r1NewTop = 52;
+        r2Top = 226;
+        c1Top = 278;
+      });
+    });
+
+    engine.animateRetractBatch([
+      {
+        blockId: 'r2',
+        onCommitDelete: () => {
+          events.push('commit:r2');
+          r2.remove();
+          r2Top = null;
+          c1Top = 226;
+        },
+      },
+    ]);
+
+    // At t=1000ms r1 commits, inserts r1_new (260ms FLIP on r2 & c1).
+    // At t=1050ms r2 Phase 3 MUST still wait for r1_new's 260ms insert FLIP so c1's insert FLIP is not overwritten!
+    await vi.advanceTimersByTimeAsync(1050);
+    expect(events).toEqual(['commit:r1', 'insert:r1_new']);
+    expect(r2.isConnected).toBe(true);
+
+    const c1AnimsAt1050 = animRecords.filter((r) => r.el === c1);
+    const c1ActiveInsert = c1AnimsAt1050.find(
+      (a) =>
+        !a.cancelled &&
+        a.keyframes.some((k) => k.transform === 'translateY(-174px)'),
+    );
+    expect(c1ActiveInsert).toBeDefined();
+    const c1SecondCollapseAt1050 = c1AnimsAt1050.find((a) =>
+      a.keyframes.some((k) => k.transform === 'translateY(-52px)' && !a.cancelled),
+    );
+    expect(c1SecondCollapseAt1050).toBeUndefined();
+
+    // After 260ms insert FLIP completes (t=1280ms), r2 Phase 3 starts cleanly
+    await vi.advanceTimersByTimeAsync(230);
+    const c1ActiveCollapse = animRecords
+      .filter((r) => r.el === c1)
+      .find((a) => !a.cancelled && a.keyframes.some((k) => k.transform === 'translateY(-52px)'));
+    expect(c1ActiveCollapse).toBeDefined();
+
+    // At t=1550ms r2 finishes and commits
+    await vi.advanceTimersByTimeAsync(270);
+    expect(events).toEqual(['commit:r1', 'insert:r1_new', 'commit:r2']);
+    expect(r2.isConnected).toBe(false);
+    expect(c1.getAttribute('data-animating')).toBeNull();
+
+    // After insert-bar 900ms fade settles (t=1950ms), zero animations remain tracked
+    await vi.advanceTimersByTimeAsync(400);
+    const cancelledBeforeDispose = animRecords.filter((r) => r.cancelled).length;
+    engine.dispose();
+    expect(animRecords.filter((r) => r.cancelled).length).toBe(cancelledBeforeDispose);
+  });
+
+  it('defers animateInsert while Phase 3 collapse is active so active retract FLIP is not clobbered', () => {
+    let r1Removed = false;
+    let n2Inserted = false;
+
+    const p0 = makeBlockEl('p0', 0, 52);
+    const r1 = makeBlockEl('r1', 52, 52);
+    const n2 = makeBlockEl('n2', 52, 52);
+    const c1 = makeBlockEl('c1', 104, 120);
+    c1.getBoundingClientRect = () => {
+      const top = 52 + (r1Removed ? 0 : 52) + (n2Inserted ? 52 : 0);
+      return {
+        top,
+        left: 0,
+        right: 400,
+        bottom: top + 120,
+        width: 400,
+        height: 120,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    container.append(p0, r1, c1);
+
+    const engine = new DiffEngine({ getContainer: () => container });
+    const events: string[] = [];
+
+    engine.animateRetract('r1', () => {
+      events.push('commit:r1');
+      r1.remove();
+      r1Removed = true;
+    });
+
+    // Advance into Phase 3 (t=800ms)
+    vi.advanceTimersByTime(800);
+    const c1AnimsAt800 = animRecords.filter((r) => r.el === c1);
+    expect(c1AnimsAt800).toHaveLength(1);
+    expect(c1AnimsAt800[0]!.cancelled).toBe(false);
+
+    // Insert arrives mid-Phase-3 -> must defer until r1 commits at 1000ms
+    engine.animateInsert('n2', () => {
+      events.push('insert:n2');
+      p0.after(n2);
+      n2Inserted = true;
+    });
+
+    expect(events).toEqual([]);
+    expect(n2.isConnected).toBe(false);
+    expect(animRecords.filter((r) => r.el === c1)).toHaveLength(1);
+    expect(c1AnimsAt800[0]!.cancelled).toBe(false);
+
+    // At t=1020ms r1 has committed and n2 has inserted with clean -52px -> 0 FLIP
+    vi.advanceTimersByTime(220);
+    expect(events).toEqual(['commit:r1', 'insert:n2']);
+    expect(r1.isConnected).toBe(false);
+    expect(n2.isConnected).toBe(true);
+    const c1InsertFlip = animRecords
+      .filter((r) => r.el === c1)
+      .find((a) => a.keyframes.some((k) => k.transform === 'translateY(-52px)'));
+    expect(c1InsertFlip).toBeDefined();
+
+    engine.dispose();
+  });
+
+  it('waits for async React portal block mount before measuring FLIP deltas in animateInsert', async () => {
+    let codeMounted = false;
+    const p0 = makeBlockEl('p0', 0, 52);
+    const r2 = makeBlockEl('r2', 52, 52);
+    const c1 = makeBlockEl('c1', 104, 120);
+    r2.getBoundingClientRect = () => {
+      const top = codeMounted ? 230 : 52;
+      return { top, left: 0, right: 400, bottom: top + 52, width: 400, height: 52, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    };
+    c1.getBoundingClientRect = () => {
+      const top = codeMounted ? 282 : 104;
+      return { top, left: 0, right: 400, bottom: top + 120, width: 400, height: 120, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    };
+    container.append(p0, r2, c1);
+
+    const engine = new DiffEngine({ getContainer: () => container });
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'node-codeBlock';
+
+    engine.animateInsert('code_1', () => {
+      // TipTap ReactNodeViewRenderer inserts outer wrapper synchronously without [data-block-id]
+      container.insertBefore(wrapper, r2);
+    });
+
+    // Portal mounts asynchronously on microtask with actual height
+    await Promise.resolve();
+    codeMounted = true;
+    const inner = makeBlockEl('code_1', 52, 178);
+    wrapper.appendChild(inner);
+
+    // Flush MutationObserver microtask
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const r2Flip = animRecords.find(
+      (r) => r.el === r2 && r.keyframes.some((k) => k.transform === 'translateY(-178px)'),
+    );
+    const c1Flip = animRecords.find(
+      (r) => r.el === c1 && r.keyframes.some((k) => k.transform === 'translateY(-178px)'),
+    );
+    expect(r2Flip).toBeDefined();
+    expect(c1Flip).toBeDefined();
+
+    engine.dispose();
+  });
 });
