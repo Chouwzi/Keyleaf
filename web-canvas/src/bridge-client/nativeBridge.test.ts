@@ -340,4 +340,124 @@ describe('NativeBridge', () => {
     unsub();
     bridge.dispose();
   });
+
+  it('rejects ApplyPatchOps with revision <= currentRevision and increments hydrateGeneration only on HydrateState', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    const patchEvents: number[] = [];
+    bridge.subscribePatches((p) => patchEvents.push(p.revision));
+    bridge.start();
+
+    expect(bridge.getSnapshot().hydrateGeneration).toBe(0);
+
+    transport.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: 'l_1',
+        blocks: [makeBlock({ id: 'b_1', contentMd: 'Rev 5', revision: 5 })],
+        revision: 5,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: 'l_1',
+          captureState: 'RECORDING',
+          elapsedMs: 1000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+    expect(bridge.getSnapshot().hydrateGeneration).toBe(1);
+
+    // ApplyPatchOps with newer revision does NOT increment hydrateGeneration
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [{ type: 'update', block: makeBlock({ id: 'b_1', contentMd: 'Rev 6', revision: 6 }) }],
+      },
+    });
+    expect(bridge.getSnapshot().hydrateGeneration).toBe(1);
+    expect(bridge.getSnapshot().revision).toBe(6);
+    expect(patchEvents).toEqual([6]);
+
+    // Stale ApplyPatchOps (revision < current and revision === current) are rejected
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 4,
+        mutations: [{ type: 'update', block: makeBlock({ id: 'b_1', contentMd: 'STALE v4', revision: 4 }) }],
+      },
+    });
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [{ type: 'update', block: makeBlock({ id: 'b_1', contentMd: 'DUP v6', revision: 6 }) }],
+      },
+    });
+
+    expect(bridge.getSnapshot().blocks[0]?.contentMd).toBe('Rev 6');
+    expect(bridge.getSnapshot().revision).toBe(6);
+    expect(patchEvents).toEqual([6]);
+
+    // Second HydrateState increments hydrateGeneration to 2
+    transport.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: 'l_1',
+        blocks: [makeBlock({ id: 'b_1', contentMd: 'Rev 6', revision: 6 })],
+        revision: 6,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: 'l_1',
+          captureState: 'PAUSED',
+          elapsedMs: 2000,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+    expect(bridge.getSnapshot().hydrateGeneration).toBe(2);
+
+    bridge.dispose();
+  });
 });

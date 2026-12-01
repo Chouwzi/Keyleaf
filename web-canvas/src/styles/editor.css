@@ -65,19 +65,18 @@
   border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
-  opacity: 0.72;
   font-family: var(--font-mono);
   font-size: 0.75rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   user-select: none;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+  transition: color 120ms ease-out, background-color 120ms ease-out;
 }
 
 .vn-ts-chip:hover,
 .vn-ts-chip:focus-visible {
-  opacity: 1;
+  color: var(--text-primary);
   background-color: var(--bg-subtle);
 }
 

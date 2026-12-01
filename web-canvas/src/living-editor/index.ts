@@ -17,6 +17,7 @@ export {
   parseInlineMarkdown,
   extractBlockContentMd,
   findBlockRange,
+  findPrecedingBlockId,
   insertBlockIntoEditor,
   updateBlockInEditor,
   deleteBlockFromEditor,

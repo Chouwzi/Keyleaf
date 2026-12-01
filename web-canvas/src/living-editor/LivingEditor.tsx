@@ -17,11 +17,16 @@ import {
   deleteBlockFromEditor,
   extractBlockContentMd,
   findBlockRange,
+  findPrecedingBlockId,
   insertBlockIntoEditor,
   noteBlocksToDoc,
   updateBlockInEditor,
 } from './sync/blockMapper';
 import type { LivingEditorProps } from './types';
+
+function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
+  return `${lectureId ?? ''}:${blocks.map((b) => `${b.id}:${b.revision}:${b.contentMd}`).join('|')}`;
+}
 
 export interface CreateLivingEditorOptions {
   element?: HTMLElement;
@@ -82,6 +87,7 @@ export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
 
 export function LivingEditor({
   lectureId,
+  hydrateGeneration,
   blocks,
   pendingPatch,
   mode,
@@ -115,7 +121,10 @@ export function LivingEditor({
   modeRef.current = mode;
 
   const editDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hydratedLectureRef = useRef<string | null>(null);
+  const hydratedLectureRef = useRef<string | null | undefined>(undefined);
+  const hydratedGenRef = useRef<number | undefined>(undefined);
+  const blocksSignatureRef = useRef<string>('');
+  const appliedPatchRevisionRef = useRef<number>(-1);
 
   const editor = useEditor({
     editable: mode === 'edit',
@@ -137,6 +146,7 @@ export function LivingEditor({
       },
     }),
     onUpdate: ({ editor: ed, transaction }) => {
+      if (ed.view.composing) return;
       if (modeRef.current !== 'edit' || !lectureIdRef.current) return;
       if (transaction.getMeta('addToHistory') === false) return;
       const { from } = ed.state.selection;
@@ -206,37 +216,64 @@ export function LivingEditor({
     };
   }, [onSaveAnchor]);
 
-  // Hydrate full document when lecture changes or when blocks reset without a pendingPatch
+  // Hydrate full document ONLY on lectureId or hydrateGeneration changes (never during/after ApplyPatchOps)
   useEffect(() => {
     if (!editor) return;
+    const sig = computeBlocksSignature(lectureId, blocks);
+
+    if (hydratedLectureRef.current === undefined) {
+      hydratedLectureRef.current = lectureId;
+      hydratedGenRef.current = hydrateGeneration;
+      blocksSignatureRef.current = sig;
+      scrollAnchorRef.current?.refreshObservedBlocks();
+      return;
+    }
+
     if (hydratedLectureRef.current !== lectureId) {
       diffEngineRef.current?.dispose();
       hydratedLectureRef.current = lectureId;
+      hydratedGenRef.current = hydrateGeneration;
+      blocksSignatureRef.current = sig;
+      appliedPatchRevisionRef.current = -1;
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       setIsPinned(true);
       scrollAnchorRef.current?.refreshObservedBlocks();
+      return;
     }
-  }, [editor, lectureId, blocks]);
 
-  // Re-sync on HydrateState updates when no incremental patch was queued
-  const blocksSignatureRef = useRef<string>('');
-  useEffect(() => {
-    if (!editor || pendingPatch) return;
-    const sig = `${lectureId}:${blocks.map((b) => `${b.id}:${b.revision}:${b.contentMd}`).join('|')}`;
-    if (sig === blocksSignatureRef.current) return;
+    if (hydrateGeneration !== undefined) {
+      if (hydrateGeneration === hydratedGenRef.current) return;
+      hydratedGenRef.current = hydrateGeneration;
+      if (pendingPatch || sig === blocksSignatureRef.current) return;
+      blocksSignatureRef.current = sig;
+      if (modeRef.current === 'live') {
+        editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
+        scrollAnchorRef.current?.notifyContentMutated(true);
+      }
+      return;
+    }
+
+    if (pendingPatch || sig === blocksSignatureRef.current) return;
     blocksSignatureRef.current = sig;
     if (modeRef.current === 'live') {
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.notifyContentMutated(true);
     }
-  }, [editor, lectureId, blocks, pendingPatch]);
+  }, [editor, lectureId, hydrateGeneration, blocks, pendingPatch]);
 
   // Apply incremental 120Hz DiffEngine patches
-  const appliedPatchRevisionRef = useRef<number>(-1);
   useEffect(() => {
-    if (!editor || !pendingPatch || pendingPatch.lectureId !== lectureId) return;
-    if (appliedPatchRevisionRef.current === pendingPatch.revision) return;
+    if (!editor || !pendingPatch) return;
+    if (pendingPatch.lectureId !== lectureId) {
+      onPatchConsumed?.(pendingPatch.revision);
+      return;
+    }
+    if (appliedPatchRevisionRef.current === pendingPatch.revision) {
+      onPatchConsumed?.(pendingPatch.revision);
+      return;
+    }
     appliedPatchRevisionRef.current = pendingPatch.revision;
+    blocksSignatureRef.current = computeBlocksSignature(lectureId, blocks);
 
     const engine = diffEngineRef.current;
     for (const delta of pendingPatch.mutations) {
@@ -270,18 +307,29 @@ export function LivingEditor({
         }
         case 'replace': {
           const existing = findBlockRange(editor.state.doc, delta.retractedBlockId);
-          const afterId = existing ? null : undefined;
+          const initialPreceding = findPrecedingBlockId(editor.state.doc, delta.retractedBlockId);
           if (engine && existing) {
             engine.animateRetract(delta.retractedBlockId, () => {
+              const currentPreceding = findPrecedingBlockId(
+                editor.state.doc,
+                delta.retractedBlockId,
+              );
+              const { found, prevBlockId } = currentPreceding.found
+                ? currentPreceding
+                : initialPreceding;
               deleteBlockFromEditor(editor, delta.retractedBlockId);
               engine.animateInsert(delta.replacement.id, () => {
-                insertBlockIntoEditor(editor, delta.replacement, afterId ?? null);
+                insertBlockIntoEditor(editor, delta.replacement, prevBlockId, {
+                  prependIfNull: found && prevBlockId === null,
+                });
               });
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
             deleteBlockFromEditor(editor, delta.retractedBlockId);
-            insertBlockIntoEditor(editor, delta.replacement, null);
+            insertBlockIntoEditor(editor, delta.replacement, initialPreceding.prevBlockId, {
+              prependIfNull: initialPreceding.found && initialPreceding.prevBlockId === null,
+            });
           }
           break;
         }
@@ -289,7 +337,7 @@ export function LivingEditor({
     }
 
     onPatchConsumed?.(pendingPatch.revision);
-  }, [editor, lectureId, pendingPatch, onPatchConsumed]);
+  }, [editor, lectureId, blocks, pendingPatch, onPatchConsumed]);
 
   // Highlight active playback block & search target block
   useEffect(() => {

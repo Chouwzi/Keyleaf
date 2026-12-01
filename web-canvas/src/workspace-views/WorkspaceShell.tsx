@@ -60,7 +60,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
-  const [pendingPatch, setPendingPatch] = useState<ApplyPatchOpsPayload | null>(null);
+  const [patchQueue, setPatchQueue] = useState<ApplyPatchOpsPayload[]>([]);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -68,7 +68,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   useEffect(() => {
     bridge.start();
     const unsubPatch = bridge.subscribePatches((patch) => {
-      setPendingPatch(patch);
+      setPatchQueue((prev) => [...prev, patch]);
     });
     return () => {
       unsubPatch();
@@ -158,8 +158,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     [bridge],
   );
 
-  const handlePatchConsumed = useCallback(() => {
-    setPendingPatch(null);
+  const handlePatchConsumed = useCallback((revision: number) => {
+    setPatchQueue((prev) => prev.filter((p) => p.revision !== revision));
   }, []);
 
   const handleCloseCourseDialog = useCallback(() => {
@@ -292,8 +292,9 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             <LivingEditor
               lectureId={state.activeLectureId}
               revision={state.revision}
+              hydrateGeneration={state.hydrateGeneration}
               blocks={state.blocks}
-              pendingPatch={pendingPatch}
+              pendingPatch={patchQueue[0] ?? null}
               mode={editorMode}
               theme={state.theme}
               activePlaybackMs={activePlaybackMs}

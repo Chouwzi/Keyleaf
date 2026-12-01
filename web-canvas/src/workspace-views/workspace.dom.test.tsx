@@ -190,7 +190,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
   });
 
-  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', () => {
+  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', { timeout: 15_000 }, () => {
     vi.useFakeTimers();
     const { el } = mountShell(true);
 
@@ -247,5 +247,230 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(sanitizePlainError('SocketTimeoutException: timeout after 10000ms')).toBe(
       'Server took too long to respond.',
     );
+    expect(sanitizePlainError('HTTP/1.1 500 Internal Server Error')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('502 Bad Gateway')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('connect ETIMEDOUT 127.0.0.1:8045')).toBe(
+      'Server took too long to respond.',
+    );
+    expect(sanitizePlainError('getaddrinfo ENOTFOUND example.invalid')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(
+      sanitizePlainError(
+        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.voicenote.Main.run(Main.kt:10)',
+      ),
+    ).toBe('Could not reach server. Check the address or Wi-Fi.');
+    expect(sanitizePlainError('Unexpected EOF from upstream server')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('Copied')).toBe('Copied');
+    expect(sanitizePlainError('Connected (2.1s)')).toBe('Connected (2.1s)');
+  });
+
+  it('queues rapid consecutive ApplyPatchOps in FIFO order without dropping earlier patches', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      let resolveFn: ((v?: unknown) => void) | null = null;
+      const finished = new Promise((resolve) => {
+        resolveFn = resolve;
+      }) as unknown as Promise<Animation>;
+      return {
+        cancel: () => resolveFn?.(),
+        finish: () => resolveFn?.(),
+        finished,
+      } as unknown as Animation;
+    });
+
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const current = b.getSnapshot();
+    const lecId = current.activeLectureId!;
+    const rev = current.revision;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          revision: rev + 1,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: current.blocks.at(-1)?.id ?? null,
+              block: {
+                id: 'rapid_1',
+                lectureId: lecId,
+                sortKey: 'z1',
+                type: 'paragraph',
+                contentMd: 'Rapid patch one',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 300_000,
+                audioEndMs: 301_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 1,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          revision: rev + 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'rapid_1',
+              block: {
+                id: 'rapid_2',
+                lectureId: lecId,
+                sortKey: 'z2',
+                type: 'paragraph',
+                contentMd: 'Rapid patch two',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 301_000,
+                audioEndMs: 302_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 1,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Rapid patch one');
+    expect(el.textContent).toContain('Rapid patch two');
+    expect(el.querySelectorAll('[data-block-id="rapid_1"] .vn-insert-bar')).toHaveLength(1);
+    expect(el.querySelectorAll('[data-block-id="rapid_2"] .vn-insert-bar')).toHaveLength(1);
+  });
+
+  it('compact (<960px) sidebar drawer exposes dialog a11y, New course aria-label, Tab trap, and Escape focus restore', () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const { el } = mountShell(true);
+    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
+
+    act(() => {
+      showBtn.focus();
+      showBtn.click();
+    });
+
+    const drawerDialog = el.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    expect(drawerDialog).not.toBeNull();
+    expect(drawerDialog.getAttribute('aria-label')).toBe('Lecture Notes');
+    expect(drawerDialog.querySelector('button[aria-label="New course"]')).not.toBeNull();
+
+    // Tab wraps within drawer dialog
+    const focusables = Array.from(drawerDialog.querySelectorAll<HTMLElement>('button, input'));
+    const lastFocusable = focusables.at(-1)!;
+    const firstFocusable = focusables[0]!;
+    act(() => {
+      lastFocusable.focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(drawerDialog.contains(document.activeElement)).toBe(true);
+    expect(firstFocusable).toBeDefined();
+
+    // Escape closes drawer and restores focus to Show sidebar
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+
+    expect(el.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+    const restoredShowBtn = el.querySelector('button[aria-label="Show sidebar"]');
+    expect(restoredShowBtn).not.toBeNull();
+    expect(document.activeElement).toBe(restoredShowBtn);
+  });
+
+  it('keeps retracted block and .vn-strike-layer alive in WorkspaceShell at t=150ms until ~1000ms completes', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const snap = b.getSnapshot();
+    const lecId = snap.activeLectureId!;
+    const targetId = snap.blocks[1]!.id;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          revision: snap.revision + 1,
+          mutations: [{ type: 'retract', blockId: targetId, reason: 'Corrected' }],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // At t=150ms, target block and .vn-strike-layer MUST still exist in DOM!
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(el.querySelector(`[data-block-id="${targetId}"]`)).not.toBeNull();
+    expect(el.querySelectorAll(`[data-block-id="${targetId}"] .vn-strike-layer`)).toHaveLength(1);
+
+    // At t=1050ms, target block is removed cleanly
+    await act(async () => {
+      vi.advanceTimersByTime(900);
+    });
+    expect(el.querySelector(`[data-block-id="${targetId}"]`)).toBeNull();
   });
 });

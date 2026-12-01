@@ -6,7 +6,7 @@ test('renders minimalist flat baseline with theme toggle and zero native control
   await expect(page).toHaveTitle('Lecture Notes');
   await expect(page.getByRole('heading', { name: 'Ready for your first lecture' })).toBeVisible();
   await expect(page.getByText('Your notes and audio stay saved on this tablet.')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'New Course' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('button', { name: 'New Course' })).toBeVisible();
 
   const hasOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth > window.innerWidth,

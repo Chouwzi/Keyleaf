@@ -27,7 +27,7 @@ const CALLOUT_META: Record<CalloutKind, { label: string; icon: IconName; colorVa
   exam_tip: {
     label: 'Exam Tip',
     icon: 'sparkles',
-    colorVar: 'var(--callout-tip-border)',
+    colorVar: 'var(--success-text)',
   },
   note: {
     label: 'Note',

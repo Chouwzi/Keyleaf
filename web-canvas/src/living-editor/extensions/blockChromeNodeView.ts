@@ -26,7 +26,28 @@ function createContentElement(node: ProseMirrorNode): HTMLElement {
 export function createBlockChromeNodeView(
   onSeekAudio: (audioStartMs: number) => void,
 ) {
-  return (initialNode: ProseMirrorNode, _view: EditorView): NodeView => {
+  return (
+    initialNode: ProseMirrorNode,
+    view: EditorView,
+    getPos: (() => number | undefined) | boolean,
+  ): NodeView => {
+    const pos = typeof getPos === 'function' ? getPos() : undefined;
+    const isTopLevel =
+      typeof pos === 'number' && pos >= 0 && pos <= view.state.doc.content.size
+        ? view.state.doc.resolve(pos).depth === 0
+        : Boolean(initialNode.attrs.blockId);
+
+    if (!isTopLevel) {
+      const plainElement = createContentElement(initialNode);
+      return {
+        dom: plainElement,
+        contentDOM: initialNode.type.name === 'horizontalRule' ? undefined : plainElement,
+        update(updatedNode: ProseMirrorNode) {
+          return updatedNode.type === initialNode.type;
+        },
+      };
+    }
+
     let currentNode = initialNode;
 
     const dom = document.createElement('div');

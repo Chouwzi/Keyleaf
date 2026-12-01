@@ -360,4 +360,28 @@ describe('ui-primitives', () => {
     expect(document.body.querySelector('[role="dialog"][aria-label="Edit Code"]')).not.toBeNull();
     expect(combo.textContent).toContain('Python');
   });
+
+  it('CustomSelect inside CustomDialog elevates listbox z-index above --z-modal', () => {
+    mount(
+      <CustomDialog open={true} onClose={() => {}} title="Modal Select">
+        <CustomSelect
+          id="modal-lang"
+          label="Language"
+          value="cpp"
+          onChange={() => {}}
+          options={[
+            { value: 'cpp', label: 'C++' },
+            { value: 'python', label: 'Python' },
+          ]}
+        />
+      </CustomDialog>,
+    );
+    const combo = document.body.querySelector('[role="combobox"]') as HTMLButtonElement;
+    act(() => {
+      combo.click();
+    });
+    const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+    expect(listbox.style.zIndex).toBe('calc(var(--z-modal) + 1)');
+  });
 });

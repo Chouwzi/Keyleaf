@@ -20,7 +20,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     }
 
     // Create Course -> Start Lecture
-    await page.getByRole('button', { name: 'New Course' }).click();
+    await page.getByRole('main').getByRole('button', { name: 'New Course' }).click();
     await page.getByLabel('Course Name').fill('Algorithms');
     await page.getByLabel('Topic Keywords').fill('AVL tree, Big-O');
     await page.getByRole('button', { name: 'Create Course' }).click();
@@ -175,12 +175,97 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     });
     expect(afterTop).toBe(40);
 
+    // At t~150ms, retracted block MUST survive in DOM with >= 1 .vn-strike-bar before vanishing at ~1000ms
+    await page.waitForTimeout(150);
+    await expect(page.locator('[data-block-id="scroll_b_16"]')).toHaveCount(1);
+    const strikeBarCount = await page
+      .locator('[data-block-id="scroll_b_16"] .vn-strike-bar')
+      .count();
+    expect(strikeBarCount).toBeGreaterThanOrEqual(1);
+
     // Wait for retract animation (~1000ms) -> retracted block removed from DOM
     await expect(page.locator('[data-block-id="scroll_b_16"]')).toHaveCount(0, { timeout: 3000 });
 
+    // Replace first block (scroll_b_0) and send two rapid consecutive ApplyPatchOps in one frame
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_scroll',
+          revision: 3,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 'scroll_b_0',
+              reason: 'Refined opening',
+              replacement: {
+                id: 'scroll_b_0_new',
+                lectureId: 'lec_scroll',
+                sortKey: 'a00',
+                type: 'paragraph',
+                contentMd: 'Replaced first paragraph in place.',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 0,
+                audioEndMs: 5000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 3,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_scroll',
+          revision: 4,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'scroll_ins_4',
+              block: {
+                id: 'scroll_rapid_1',
+                lectureId: 'lec_scroll',
+                sortKey: 'z8',
+                type: 'paragraph',
+                contentMd: 'Rapid patch line A',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 110_000,
+                audioEndMs: 112_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 4,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    // Wait for replace retract+insert choreography (~1100ms) and assert in-place index 0 + rapid insert
+    await expect(page.locator('[data-block-id="scroll_b_0_new"]')).toBeVisible({ timeout: 3000 });
+    await expect(page.locator('[data-block-id="scroll_rapid_1"]')).toBeVisible({ timeout: 3000 });
+    const orderedIds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(orderedIds[0]).toBe('scroll_b_0_new');
+    expect(orderedIds[1]).toBe('scroll_b_1');
+
     // Click Jump to live -> returns to bottom
     await page.getByRole('button', { name: 'Jump to live' }).click();
-    await expect(page.getByText('Live appended line 5')).toBeVisible();
+    await expect(page.getByText('Rapid patch line A')).toBeVisible();
 
     // Verify reduced motion preference works cleanly
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -190,7 +275,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
         requestId: null,
         payload: {
           lectureId: 'lec_scroll',
-          revision: 3,
+          revision: 5,
           mutations: [{ type: 'retract', blockId: 'scroll_b_15', reason: 'Reduced motion check' }],
         },
       });

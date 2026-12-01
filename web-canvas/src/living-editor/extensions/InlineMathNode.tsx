@@ -42,7 +42,7 @@ function InlineMathView({ node, editor, updateAttributes }: NodeViewProps) {
           setDraft(latex);
           setPopoverOpen(true);
         }}
-        className="inline-flex min-h-[28px] items-center rounded px-1 hover:bg-[var(--bg-subtle)]"
+        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded px-1.5 -my-2 hover:bg-[var(--bg-subtle)]"
       >
         <span dangerouslySetInnerHTML={{ __html: rendered.html }} />
       </button>

@@ -41,10 +41,16 @@ export function CustomSelect({
   const [activeIndex, setActiveIndex] = useState<number>(() =>
     Math.max(0, options.findIndex((o) => o.value === value)),
   );
-  const [position, setPosition] = useState<{ top: number; left: number; width: number }>({
+  const [position, setPosition] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    inDialog: boolean;
+  }>({
     top: 0,
     left: 0,
     width: 160,
+    inDialog: false,
   });
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -90,7 +96,8 @@ export function CustomSelect({
       top = Math.max(margin, rect.top - 4 - Math.min(maxHeight, options.length * 44 + 8));
     }
     const left = Math.min(Math.max(margin, rect.left), Math.max(margin, vw - minWidth - margin));
-    setPosition({ top, left, width: minWidth });
+    const inDialog = Boolean(triggerRef.current.closest('[role="dialog"], [role="alertdialog"]'));
+    setPosition({ top, left, width: minWidth, inDialog });
   }, [open, options.length]);
 
   useEffect(() => {
@@ -225,7 +232,7 @@ export function CustomSelect({
                 top: `${position.top}px`,
                 left: `${position.left}px`,
                 minWidth: `${position.width}px`,
-                zIndex: 'var(--z-popover)',
+                zIndex: position.inDialog ? 'calc(var(--z-modal) + 1)' : 'var(--z-popover)',
                 backgroundColor: 'var(--bg-elevated)',
                 border: '1px solid var(--border-hairline)',
                 boxShadow: 'var(--shadow-popover)',

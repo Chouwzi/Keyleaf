@@ -24,6 +24,7 @@ import { WebMessagePortAdapter } from './webMessagePortAdapter';
 
 export interface BridgeState {
   hydrated: boolean;
+  hydrateGeneration: number;
   courses: Course[];
   activeCourseId: string | null;
   lectures: Lecture[];
@@ -55,6 +56,7 @@ const INITIAL_SETTINGS: AppSettings = {
 
 const INITIAL_STATE: BridgeState = {
   hydrated: false,
+  hydrateGeneration: 0,
   courses: [],
   activeCourseId: null,
   lectures: [],
@@ -338,6 +340,7 @@ export class NativeBridge {
         const activeBlocks = p.blocks.filter((b) => b.status !== 'retracted');
         this.setState({
           hydrated: true,
+          hydrateGeneration: this.state.hydrateGeneration + 1,
           courses: p.courses,
           activeCourseId: p.activeCourseId,
           lectures: p.lectures,
@@ -359,10 +362,11 @@ export class NativeBridge {
       case 'ApplyPatchOps': {
         const p = message.payload;
         if (p.lectureId !== this.state.activeLectureId) return;
+        if (p.revision <= this.state.revision) return;
         const nextBlocks = applyBlockDeltas(this.state.blocks, p.mutations);
         this.setState({
           blocks: nextBlocks,
-          revision: Math.max(this.state.revision, p.revision),
+          revision: p.revision,
         });
         for (const listener of this.patchListeners) {
           listener(p);

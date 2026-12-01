@@ -106,7 +106,6 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
     );
     const bad: Array<{ label: string; width: number; height: number }> = [];
     for (const el of controls) {
-      if (el.classList.contains('vn-inline-math') || el.closest('.vn-inline-math')) continue;
       const style = getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden') continue;
       const rect = el.getBoundingClientRect();
@@ -154,6 +153,81 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     });
     await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
     await auditCurrentSurface(page, false);
+
+    // Verify zero duplicate 00:00 timestamp chips inside list items
+    expect(await page.locator('li .vn-ts-chip').count()).toBe(0);
+
+    // Verify Light Mode WCAG AA contrast >= 4.5:1 on .vn-ts-chip and Exam Tip header
+    const lightContrasts = await page.evaluate(() => {
+      const parseRgba = (css: string): [number, number, number, number] => {
+        const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        if (!m) return [0, 0, 0, 1];
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? Number(m[4]) : 1];
+      };
+      const luminance = (rgb: [number, number, number]) => {
+        const c = rgb.map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+      };
+      const contrastRatio = (fg: [number, number, number, number], opacity: number, bg: [number, number, number]) => {
+        const a = fg[3] * opacity;
+        const comp: [number, number, number] = [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+        ];
+        const l1 = luminance(comp);
+        const l2 = luminance(bg);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+
+      const ts = document.querySelector('.vn-ts-chip') as HTMLElement;
+      const tsStyle = getComputedStyle(ts);
+      const tsFg = parseRgba(tsStyle.color);
+      const tsOp = Number(tsStyle.opacity || '1');
+      const tsContrast = contrastRatio(tsFg, tsOp, [255, 255, 255]);
+      const tsActiveContrast = contrastRatio(tsFg, tsOp, [239, 246, 255]);
+
+      const tipCard = document.querySelector('.vn-callout[data-kind="exam_tip"]') as HTMLElement;
+      const tipHeader = tipCard.querySelector('div') as HTMLElement;
+      const tipFg = parseRgba(getComputedStyle(tipHeader).color);
+      const tipBgRaw = parseRgba(getComputedStyle(tipCard).backgroundColor);
+      const tipContrast = contrastRatio(tipFg, Number(getComputedStyle(tipHeader).opacity || '1'), [
+        tipBgRaw[0],
+        tipBgRaw[1],
+        tipBgRaw[2],
+      ]);
+
+      return { tsContrast, tsActiveContrast, tipContrast };
+    });
+    expect(lightContrasts.tsContrast).toBeGreaterThanOrEqual(4.5);
+    expect(lightContrasts.tsActiveContrast).toBeGreaterThanOrEqual(4.5);
+    expect(lightContrasts.tipContrast).toBeGreaterThanOrEqual(4.5);
+
+    // Switch to Edit mode and verify InlineMathView buttons >= 44x44px
+    await page.getByRole('radio', { name: 'Edit' }).click();
+    await expect(page.getByRole('button', { name: 'Edit math formula' }).first()).toBeVisible();
+    await auditCurrentSurface(page, false);
+    await page.getByRole('radio', { name: 'Read' }).click();
+
+    // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
+    if (width < 960) {
+      const showBtn = page.getByRole('button', { name: 'Show sidebar' });
+      await showBtn.click();
+      const drawerDialog = page.getByRole('dialog', { name: 'Lecture Notes' });
+      await expect(drawerDialog).toBeVisible();
+      await expect(drawerDialog).toHaveAttribute('aria-modal', 'true');
+      await page.keyboard.press('Tab');
+      const focusInside = await page.evaluate(() =>
+        Boolean(document.activeElement?.closest('[role="dialog"][aria-label="Lecture Notes"]')),
+      );
+      expect(focusInside).toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(drawerDialog).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
+    }
 
     // Toggle Dark mode and verify colors change cleanly
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);

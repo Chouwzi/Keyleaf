@@ -3,7 +3,7 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
 
 const INLINE_TOKEN_RE =
-  /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|\$[^$\n]+\$)/g;
+  /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\((?:[^()\n]+|\([^()\n]*\))+\)|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$))/g;
 
 export function parseInlineMarkdown(raw: string): JSONContent[] {
   if (!raw) return [];
@@ -42,6 +42,11 @@ export function parseInlineMarkdown(raw: string): JSONContent[] {
         type: 'text',
         text: label || href,
         marks: [{ type: 'link', attrs: { href } }],
+      });
+    } else if (token.startsWith('$$') && token.endsWith('$$') && token.length > 4) {
+      nodes.push({
+        type: 'inlineMath',
+        attrs: { latex: token.slice(2, -2).trim() },
       });
     } else if (token.startsWith('$') && token.endsWith('$') && token.length > 2) {
       nodes.push({
@@ -253,10 +258,26 @@ export function findBlockRange(
   return null;
 }
 
+export function findPrecedingBlockId(
+  doc: ProseMirrorNode,
+  blockId: string,
+): { found: boolean; prevBlockId: string | null } {
+  let prevId: string | null = null;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    if (child.attrs.blockId === blockId) {
+      return { found: true, prevBlockId: prevId };
+    }
+    prevId = child.attrs.blockId ? String(child.attrs.blockId) : null;
+  }
+  return { found: false, prevBlockId: null };
+}
+
 export function insertBlockIntoEditor(
   editor: Editor,
   block: NoteBlock,
   afterBlockId?: string | null,
+  options?: { prependIfNull?: boolean },
 ): boolean {
   if (block.status === 'retracted') return false;
   const existing = findBlockRange(editor.state.doc, block.id);
@@ -265,7 +286,8 @@ export function insertBlockIntoEditor(
   const jsonNode = blockToTipTapNode(block);
   const pmNode = editor.state.schema.nodeFromJSON(jsonNode);
 
-  let insertPos = editor.state.doc.content.size;
+  let insertPos =
+    afterBlockId == null && options?.prependIfNull ? 0 : editor.state.doc.content.size;
   if (afterBlockId) {
     const anchor = findBlockRange(editor.state.doc, afterBlockId);
     if (anchor) {
@@ -282,6 +304,20 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
   const existing = findBlockRange(editor.state.doc, block.id);
   if (!existing) {
     return insertBlockIntoEditor(editor, block, null);
+  }
+  if (editor.isEditable) {
+    const { from, to } = editor.state.selection;
+    const selectionInside = from >= existing.pos && to <= existing.end;
+    if (selectionInside) {
+      const extracted = extractBlockContentMd(existing.node);
+      if (
+        extracted.type === block.type &&
+        extracted.contentMd === block.contentMd &&
+        (extracted.codeLang ?? null) === (block.codeLang ?? null)
+      ) {
+        return true;
+      }
+    }
   }
   const pmNode = editor.state.schema.nodeFromJSON(blockToTipTapNode(block));
   const tr = editor.state.tr

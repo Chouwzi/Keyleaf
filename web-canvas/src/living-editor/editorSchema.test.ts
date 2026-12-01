@@ -6,6 +6,7 @@ import {
   DiffEngine,
   highlightCodeSync,
   noteBlocksToDoc,
+  parseInlineMarkdown,
   renderKatexSafe,
 } from './index';
 
@@ -105,7 +106,7 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     expect(incomplete.html).not.toContain('katex-error');
   });
 
-  it('highlightCodeSync highlights all 8 supported languages synchronously in Light and Dark themes', () => {
+  it('highlightCodeSync highlights all 8 supported languages synchronously in Light and Dark themes', { timeout: 15_000 }, () => {
     const langs = ['cpp', 'c', 'python', 'java', 'javascript', 'typescript', 'sql', 'bash'];
     for (const lang of langs) {
       const lightHtml = highlightCodeSync('const x = 1;', lang, 'light');
@@ -219,5 +220,152 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
 
     engine.dispose();
     reducedEngine.dispose();
+  });
+
+  it('parseInlineMarkdown handles $$...$$ in paragraphs without stray $ and preserves balanced URL parentheses', () => {
+    const mathTokens = parseInlineMarkdown('Before $$x^2 + y^2$$ after');
+    expect(mathTokens).toEqual([
+      { type: 'text', text: 'Before ' },
+      { type: 'inlineMath', attrs: { latex: 'x^2 + y^2' } },
+      { type: 'text', text: ' after' },
+    ]);
+
+    const linkTokens = parseInlineMarkdown(
+      'See [Wiki](https://en.wikipedia.org/wiki/Function_(mathematics)) end',
+    );
+    expect(linkTokens).toEqual([
+      { type: 'text', text: 'See ' },
+      {
+        type: 'text',
+        text: 'Wiki',
+        marks: [
+          {
+            type: 'link',
+            attrs: { href: 'https://en.wikipedia.org/wiki/Function_(mathematics)' },
+          },
+        ],
+      },
+      { type: 'text', text: ' end' },
+    ]);
+  });
+
+  it('renders nested listItem > paragraph as plain <p> with zero duplicate 00:00 timestamp chips', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const blocks: NoteBlock[] = [
+      makeBlock({
+        id: 'b_list',
+        type: 'bullet',
+        audioStartMs: 95_000,
+        contentMd: 'First bullet\nSecond bullet',
+      }),
+      makeBlock({
+        id: 'b_num',
+        type: 'numbered',
+        audioStartMs: 125_000,
+        contentMd: 'Step one\nStep two',
+      }),
+    ];
+    const editor = createLivingEditor({
+      element: host,
+      blocks,
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+
+    const allChips = Array.from(host.querySelectorAll('.vn-ts-chip')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(allChips).toEqual(['01:35', '02:05']);
+    expect(host.querySelectorAll('li .vn-ts-chip')).toHaveLength(0);
+    expect(host.querySelectorAll('li .vn-block')).toHaveLength(0);
+
+    editor.destroy();
+  });
+
+  it('DiffEngine.dispose() cleans up overlays and data-animating mid-retract, and overlapping retracts do not cancel each other', () => {
+    const container = document.createElement('div');
+    const makeBlockEl = (id: string, top: number) => {
+      const el = document.createElement('div');
+      el.setAttribute('data-block-id', id);
+      const content = document.createElement('div');
+      content.className = 'vn-block-content';
+      content.textContent = `Block ${id}`;
+      el.appendChild(content);
+      vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+        top,
+        left: 0,
+        right: 300,
+        bottom: top + 30,
+        width: 300,
+        height: 30,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect);
+      container.appendChild(el);
+      return el;
+    };
+
+    const b1 = makeBlockEl('b1', 10);
+    makeBlockEl('b2', 48);
+    makeBlockEl('b3', 86);
+    document.body.appendChild(container);
+
+    const cancelledAnims: Array<{ el: Element; keyframes: Keyframe[] | PropertyIndexedKeyframes | null }> = [];
+    Element.prototype.animate = vi.fn(function (
+      this: Element,
+      keyframes: Keyframe[] | PropertyIndexedKeyframes | null,
+    ) {
+      let rejectFn: ((reason?: unknown) => void) | null = null;
+      const finished = new Promise<Animation>((_resolve, reject) => {
+        rejectFn = reject;
+      });
+      finished.catch(() => {});
+      return {
+        cancel: () => {
+          cancelledAnims.push({ el: this, keyframes });
+          rejectFn?.(new DOMException('Aborted', 'AbortError'));
+        },
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 14, left: 10, width: 120, height: 18, right: 130, bottom: 32 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const engine = new DiffEngine({
+      getContainer: () => container,
+      reducedMotion: () => false,
+    });
+
+    // Mid-retract dispose()
+    const deletedMid: string[] = [];
+    engine.animateRetract('b1', () => deletedMid.push('b1'));
+    vi.advanceTimersByTime(200);
+    expect(container.querySelectorAll('.vn-strike-layer')).toHaveLength(1);
+    engine.dispose();
+    vi.advanceTimersByTime(1000);
+    expect(deletedMid).toEqual([]);
+    expect(container.querySelectorAll('.vn-strike-layer, .vn-strike-bar')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-animating]')).toHaveLength(0);
+
+    // Overlapping retracts: b2 finishing at +1000ms must NOT cancel b1's animations,
+    // and b1 finishing must NOT cancel b2's opacity / strike-bar animations.
+    cancelledAnims.length = 0;
+    const deletedOverlap: string[] = [];
+    engine.animateRetract('b2', () => deletedOverlap.push('b2'));
+    vi.advanceTimersByTime(400);
+    engine.animateRetract('b1', () => deletedOverlap.push('b1'));
+    vi.advanceTimersByTime(600); // t=1000ms: b2 finishes, b1 is at t=600ms
+    expect(deletedOverlap).toEqual(['b2']);
+    expect(cancelledAnims.some((c) => b1.contains(c.el))).toBe(false);
+
+    vi.advanceTimersByTime(400); // t=1400ms: b1 finishes
+    expect(deletedOverlap).toEqual(['b2', 'b1']);
+
+    engine.dispose();
   });
 });

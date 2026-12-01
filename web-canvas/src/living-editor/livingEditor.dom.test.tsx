@@ -1,0 +1,288 @@
+// @vitest-environment happy-dom
+import { Editor } from '@tiptap/core';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
+import { LivingEditor } from './LivingEditor';
+import { createLivingEditor, updateBlockInEditor } from './index';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+
+function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
+  return {
+    id: 'b1',
+    lectureId: 'lec_1',
+    sortKey: 'a0',
+    type: 'paragraph',
+    contentMd: 'First block',
+    codeLang: null,
+    calloutKind: null,
+    audioStartMs: 1000,
+    audioEndMs: 2000,
+    status: 'stable',
+    supersededBy: null,
+    revision: 1,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  if (container) {
+    container.remove();
+    container = null;
+  }
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('LivingEditor diff preservation, replace positioning, composing guard, and NodeView a11y', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+  });
+
+  it('keeps retracted block with .vn-strike-layer in DOM across onPatchConsumed until 1000ms completes', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Keep me' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Retract me slowly' });
+    const b3 = makeBlock({ id: 'b3', sortKey: 'a2', contentMd: 'Stay below' });
+
+    const patch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b2', reason: 'Corrected' }],
+    };
+
+    const renderWith = (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch ? 2 : 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              // Simulate WorkspaceShell immediately clearing pendingPatch from queue
+              renderWith(blocks, null);
+            }}
+          />,
+        );
+      });
+    };
+
+    renderWith([b1, b2, b3], null);
+    expect(container.querySelectorAll('[data-block-id]')).toHaveLength(3);
+
+    // Bridge delivers ApplyPatchOps and updates state.blocks immediately without b2
+    renderWith([b1, b3], patch);
+
+    // At t=150ms (well after onPatchConsumed cleared pendingPatch), b2 + .vn-strike-layer MUST still be in DOM!
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(container.querySelector('[data-block-id="b2"]')).not.toBeNull();
+    expect(container.querySelectorAll('[data-block-id="b2"] .vn-strike-layer')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-block-id="b2"] .vn-strike-bar').length).toBeGreaterThanOrEqual(1);
+
+    // After full 1000ms retract animation, b2 is cleanly removed
+    act(() => {
+      vi.advanceTimersByTime(900);
+    });
+    expect(container.querySelector('[data-block-id="b2"]')).toBeNull();
+    expect(Array.from(container.querySelectorAll('[data-block-id]')).map((e) => e.getAttribute('data-block-id'))).toEqual([
+      'b1',
+      'b3',
+    ]);
+  });
+
+  it('replace mutation preserves original block position for both first and middle blocks', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Block 1' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Block 2' });
+    const b3 = makeBlock({ id: 'b3', sortKey: 'a2', contentMd: 'Block 3' });
+    const b1New = makeBlock({ id: 'b1_new', contentMd: 'Block 1 replaced', revision: 2 });
+
+    const patch: ApplyPatchOpsPayload = {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'b1', replacement: b1New }],
+    };
+
+    const renderWith = (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch ? 2 : 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              renderWith(blocks, null);
+            }}
+          />,
+        );
+      });
+    };
+
+    renderWith([b1, b2, b3], null);
+    renderWith([b1New, b2, b3], patch);
+
+    act(() => {
+      vi.advanceTimersByTime(1050);
+    });
+
+    const ids = Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+      el.getAttribute('data-block-id'),
+    );
+    expect(ids).toEqual(['b1_new', 'b2', 'b3']);
+  });
+
+  it('updateBlockInEditor skips replaceWith in edit mode when content matches and selection is inside the block', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Hello world', revision: 1 });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [b1],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    // Place selection inside b1 at pos 6
+    editor.commands.setTextSelection(6);
+    const dispatchSpy = vi.spyOn(editor.view, 'dispatch');
+
+    updateBlockInEditor(editor, { ...b1, status: 'user_locked', revision: 2 });
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(editor.state.selection.from).toBe(6);
+
+    editor.destroy();
+  });
+
+  it('InlineMathNode renders >= 44x44 touch target in edit mode and Exam Tip uses --success-text', async () => {
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'b_math', type: 'paragraph', contentMd: 'Complexity is $O(\\log n)$.' }),
+      makeBlock({ id: 'b_tip', type: 'callout', calloutKind: 'exam_tip', contentMd: 'Always check base cases.' }),
+    ];
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      vi.advanceTimersByTime(50);
+    });
+
+    const inlineMathBtn = container.querySelector('button[aria-label="Edit math formula"]');
+    expect(inlineMathBtn).not.toBeNull();
+    expect(inlineMathBtn?.className).toContain('min-h-[44px]');
+    expect(inlineMathBtn?.className).toContain('min-w-[44px]');
+
+    const calloutEl = container.querySelector('.vn-callout[data-kind="exam_tip"]');
+    expect(calloutEl).not.toBeNull();
+    const headerDiv = calloutEl?.querySelector('div') as HTMLElement | null;
+    expect(headerDiv?.style.color).toBe('var(--success-text)');
+  });
+
+  it('skips scheduling UserEditBlock in onUpdate while editor.view.composing is true', async () => {
+    const onEditBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', contentMd: 'Xin chao' });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      view.dispatch(capturedEditor!.state.tr.insertText('a', 2));
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dispatch(capturedEditor!.state.tr.insertText('b', 3));
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+  });
+});

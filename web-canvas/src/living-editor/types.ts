@@ -5,6 +5,7 @@ export type EditorMode = 'live' | 'edit';
 export interface LivingEditorProps {
   lectureId: string | null;
   revision: number;
+  hydrateGeneration?: number;
   blocks: NoteBlock[];
   pendingPatch: ApplyPatchOpsPayload | null;
   mode: EditorMode;

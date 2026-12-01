@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AppTheme, Course, Lecture, SearchHit } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { CustomButton, getFocusableElements, Icon, Popover, trapTabKey } from '../ui-primitives';
 
 export interface CourseSidebarProps {
   open: boolean;
@@ -88,6 +88,8 @@ export function CourseSidebar({
   >(null);
   const menuAnchorRef = useRef<HTMLButtonElement | null>(null);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drawerDialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setLocalSearch(searchQuery);
@@ -95,15 +97,48 @@ export function CourseSidebar({
 
   useEffect(() => {
     if (!open || !isCompact) return;
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    previousFocusRef.current = activeEl && activeEl !== document.body ? activeEl : null;
+
+    const container = drawerDialogRef.current;
+    if (container) {
+      const firstFocusable = getFocusableElements(container)[0] ?? container;
+      firstFocusable.focus();
+    }
+
+    return () => {
+      const restoreTarget = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+        return;
+      }
+      const target =
+        restoreTarget && restoreTarget.isConnected
+          ? restoreTarget
+          : document.querySelector<HTMLElement>('button[aria-label="Show sidebar"]');
+      if (target && target.isConnected) {
+        target.focus();
+      }
+    };
+  }, [open, isCompact]);
+
+  useEffect(() => {
+    if (!open || !isCompact) return;
     const handleKey = (event: KeyboardEvent) => {
+      if (menuTarget !== null) return;
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab' && drawerDialogRef.current) {
+        trapTabKey(event, drawerDialogRef.current);
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [open, isCompact, onClose]);
+  }, [open, isCompact, menuTarget, onClose]);
 
   const handleSearchInput = (nextValue: string) => {
     setLocalSearch(nextValue);
@@ -278,7 +313,7 @@ export function CourseSidebar({
               >
                 Courses
               </span>
-              <CustomButton variant="icon" aria-label="Add course" onClick={onNewCourse}>
+              <CustomButton variant="icon" aria-label="New course" onClick={onNewCourse}>
                 <Icon name="plus" size={18} />
               </CustomButton>
             </div>
@@ -498,7 +533,12 @@ export function CourseSidebar({
   if (isCompact) {
     return (
       <div
-        className="fixed inset-0"
+        ref={drawerDialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Lecture Notes"
+        tabIndex={-1}
+        className="fixed inset-0 outline-none"
         style={{ zIndex: 'var(--z-drawer)', backgroundColor: 'var(--scrim)' }}
         onMouseDown={(event) => {
           if (event.target === event.currentTarget) {
