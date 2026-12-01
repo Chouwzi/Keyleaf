@@ -441,4 +441,34 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     const darkHtml = highlightCodeSync('int x = 0; // comment', 'cpp', 'dark');
     expect(darkHtml.toLowerCase()).not.toContain('#6a737d');
   });
+
+  it('blockChromeNodeView.update returns false when blockId changes so retracting NodeView DOM is never recycled', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const b1 = makeBlock({ id: 'r1_new', contentMd: 'Inserted paragraph' });
+    const b2 = makeBlock({ id: 'r2', sortKey: 'a1', contentMd: 'Retracting paragraph' });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [b1, b2],
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+
+    const r2El = host.querySelector('[data-block-id="r2"]') as HTMLElement & {
+      pmViewDesc?: { spec?: { update?: (node: unknown, outerDeco: unknown, innerDeco: unknown) => boolean } };
+    };
+    expect(r2El).not.toBeNull();
+    const r1NewNode = editor.state.doc.child(0);
+    const r2Node = editor.state.doc.child(1);
+    const specUpdate = r2El.pmViewDesc?.spec?.update;
+    expect(specUpdate).toBeDefined();
+
+    // Same blockId -> true (allows in-place content/attr update)
+    expect(specUpdate!(r2Node, [], [])).toBe(true);
+    // Different blockId -> MUST return false so .vn-strike-layer is never transferred
+    expect(specUpdate!(r1NewNode, [], [])).toBe(false);
+    expect(r2El.getAttribute('data-block-id')).toBe('r2');
+
+    editor.destroy();
+  });
 });

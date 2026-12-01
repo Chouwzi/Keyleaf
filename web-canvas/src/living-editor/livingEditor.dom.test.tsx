@@ -1466,4 +1466,455 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     ).toEqual(['p0', 'n2', 'c1']);
     expect(container.querySelector('[data-block-id="n2"]')?.textContent).toContain('Inserted v2');
   });
+
+  it('S3: deferred insert(n2, afterBlockId: r1_new) mid-Phase-3 of replace(r1->r1_new) places n2 right after r1_new', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Replacing me' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Tail block' });
+    const r1New = makeBlock({ id: 'r1_new', sortKey: 'a1', contentMd: 'Replacement r1_new', revision: 2 });
+    const n2 = makeBlock({ id: 'n2', sortKey: 'a2', contentMd: 'Inserted after r1_new', revision: 3 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, c1], null);
+    await renderWith([p0, r1New, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'r1', replacement: r1New }],
+    });
+
+    // Advance into Phase 3 (800ms)
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+
+    // Deferred insert referencing r1_new
+    await renderWith([p0, r1New, n2, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'r1_new', block: n2 }],
+    });
+
+    // Complete Phase 3 + drain queues
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0', 'r1_new', 'n2', 'c1']);
+  });
+
+  it('S9: replace(x -> x_new) targeting deferred insert(x) mid-Phase-3 replaces x in place without duplicating x', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Retracting r1' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a2', contentMd: 'Tail block' });
+    const x = makeBlock({ id: 'x', sortKey: 'a1', contentMd: 'Draft x', revision: 3 });
+    const xNew = makeBlock({ id: 'x_new', sortKey: 'a1', contentMd: 'Consolidated x_new', revision: 4 });
+    const y = makeBlock({ id: 'y', sortKey: 'a1b', contentMd: 'Follows x', revision: 5 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, c1], null);
+    await renderWith([p0, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'r1', reason: 'Corrected' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+
+    await renderWith([p0, x, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'p0', block: x }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+
+    await renderWith([p0, xNew, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [{ type: 'replace', retractedBlockId: 'x', replacement: xNew }],
+    });
+
+    await renderWith([p0, xNew, y, c1], {
+      lectureId: 'lec_1',
+      revision: 5,
+      mutations: [{ type: 'insert', afterBlockId: 'x', block: y }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0', 'x_new', 'y', 'c1']);
+    expect(container.querySelector('[data-block-id="x"]')).toBeNull();
+  });
+
+  it('handles update(x_new) and retract(x_new) targeting a replaced deferred insert(x)', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Retracting r1' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a2', contentMd: 'Tail block' });
+    const x1 = makeBlock({ id: 'x1', sortKey: 'a1', contentMd: 'Draft x1', revision: 3 });
+    const x1New = makeBlock({ id: 'x1_new', sortKey: 'a1', contentMd: 'Replaced x1_new v1', revision: 4 });
+    const x1NewV2 = makeBlock({ id: 'x1_new', sortKey: 'a1', contentMd: 'Replaced x1_new v2', revision: 5 });
+    const x2 = makeBlock({ id: 'x2', sortKey: 'a1', contentMd: 'Draft x2', revision: 6 });
+    const x2New = makeBlock({ id: 'x2_new', sortKey: 'a1', contentMd: 'Replaced x2_new', revision: 7 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, c1], null);
+    await renderWith([p0, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'r1', reason: 'Corrected' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+
+    // Queue x1, replace x1 -> x1_new, update x1_new -> v2, AND queue x2 -> replace x2 -> x2_new -> retract x2_new
+    await renderWith([p0, x1, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'p0', block: x1 }],
+    });
+    await renderWith([p0, x1New, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [{ type: 'replace', retractedBlockId: 'x1', replacement: x1New }],
+    });
+    await renderWith([p0, x1NewV2, c1], {
+      lectureId: 'lec_1',
+      revision: 5,
+      mutations: [{ type: 'update', block: x1NewV2 }],
+    });
+    await renderWith([p0, x1NewV2, x2, c1], {
+      lectureId: 'lec_1',
+      revision: 6,
+      mutations: [{ type: 'insert', afterBlockId: 'x1_new', block: x2 }],
+    });
+    await renderWith([p0, x1NewV2, x2New, c1], {
+      lectureId: 'lec_1',
+      revision: 7,
+      mutations: [{ type: 'replace', retractedBlockId: 'x2', replacement: x2New }],
+    });
+    await renderWith([p0, x1NewV2, c1], {
+      lectureId: 'lec_1',
+      revision: 8,
+      mutations: [{ type: 'retract', blockId: 'x2_new', reason: 'Cancelled' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0', 'x1_new', 'c1']);
+    expect(container.querySelector('[data-block-id="x1_new"]')?.textContent).toContain('Replaced x1_new v2');
+  });
+
+  it('S10: same-batch replace(x -> x_new) after CodeBlockNode portal insert replaces deferred x in place', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Tail block' });
+    const cb1 = makeBlock({ id: 'cb1', sortKey: 'a1', type: 'code', codeLang: 'cpp', contentMd: 'int a = 1;', revision: 2 });
+    const x = makeBlock({ id: 'x', sortKey: 'a2', contentMd: 'Draft x behind cb1', revision: 2 });
+    const xNew = makeBlock({ id: 'x_new', sortKey: 'a2', contentMd: 'Replaced x_new', revision: 2 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, c1], null);
+    await renderWith([p0, cb1, xNew, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [
+        { type: 'insert', afterBlockId: 'p0', block: cb1 },
+        { type: 'insert', afterBlockId: 'cb1', block: x },
+        { type: 'replace', retractedBlockId: 'x', replacement: xNew },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+      await Promise.resolve();
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0', 'cb1', 'x_new', 'c1']);
+    expect(container.querySelector('[data-block-id="x"]')).toBeNull();
+  });
+
+  it('preserves .vn-strike-layer on retracting r2 when same-type paragraph r1_new is inserted above r2', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Draft 1' });
+    const r2 = makeBlock({ id: 'r2', sortKey: 'a2', contentMd: 'Draft 2 to retract' });
+    const r1New = makeBlock({ id: 'r1_new', sortKey: 'a1', contentMd: 'Replacement paragraph line 1', revision: 2 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, r2], null);
+    await renderWith([p0, r1New], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [
+        { type: 'replace', retractedBlockId: 'r1', replacement: r1New },
+        { type: 'retract', blockId: 'r2', reason: 'Merged' },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1050);
+    });
+    expect(container.querySelectorAll('[data-block-id="r1_new"] .vn-strike-bar')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-block-id="r2"] .vn-strike-layer')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-block-id="r2"] .vn-strike-bar').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('preserves .vn-strike-layer on retracting CodeBlockNode c2 when CodeBlockNode c1_new is inserted above c2', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Anchor' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a1', type: 'code', codeLang: 'cpp', contentMd: 'int a = 1;' });
+    const c2 = makeBlock({ id: 'c2', sortKey: 'a2', type: 'code', codeLang: 'cpp', contentMd: 'int b = 2;' });
+    const c1New = makeBlock({ id: 'c1_new', sortKey: 'a1', type: 'code', codeLang: 'cpp', contentMd: 'int a = 42;', revision: 2 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, c1, c2], null);
+    await renderWith([p0, c1New], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [
+        { type: 'replace', retractedBlockId: 'c1', replacement: c1New },
+        { type: 'retract', blockId: 'c2', reason: 'Merged' },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1050);
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll('[data-block-id="c1_new"] .vn-strike-bar')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-block-id="c2"] .vn-strike-layer')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-block-id="c2"] .vn-strike-bar').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('React NodeViews (CodeBlock, MathBlock, Callout, AudioBookmark) return false from update() when blockId changes', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'cb_1', sortKey: 'a0', type: 'code', codeLang: 'cpp', contentMd: 'int a = 1;' }),
+      makeBlock({ id: 'cb_2', sortKey: 'a1', type: 'code', codeLang: 'cpp', contentMd: 'int b = 2;' }),
+      makeBlock({ id: 'mb_1', sortKey: 'a2', type: 'math', contentMd: 'x^2' }),
+      makeBlock({ id: 'mb_2', sortKey: 'a3', type: 'math', contentMd: 'y^2' }),
+      makeBlock({ id: 'co_1', sortKey: 'a4', type: 'callout', calloutKind: 'note', contentMd: 'Note 1' }),
+      makeBlock({ id: 'co_2', sortKey: 'a5', type: 'callout', calloutKind: 'note', contentMd: 'Note 2' }),
+      makeBlock({ id: 'ab_1', sortKey: 'a6', type: 'audio_bookmark', contentMd: 'Mark 1' }),
+      makeBlock({ id: 'ab_2', sortKey: 'a7', type: 'audio_bookmark', contentMd: 'Mark 2' }),
+    ];
+
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor;
+    expect(capturedEditor).toBeDefined();
+
+    for (let idx = 0; idx < blocks.length; idx += 2) {
+      const node1 = capturedEditor.state.doc.child(idx);
+      const node2 = capturedEditor.state.doc.child(idx + 1);
+      let pos = 0;
+      for (let i = 0; i < idx + 1; i++) pos += capturedEditor.state.doc.child(i).nodeSize;
+      const dom2 = capturedEditor.view.nodeDOM(pos) as HTMLElement & {
+        pmViewDesc?: { spec?: { update?: (node: unknown, outerDeco: unknown, innerDeco: unknown) => boolean } };
+      };
+      const specUpdate = dom2?.pmViewDesc?.spec?.update;
+      expect(specUpdate, `idx=${idx}`).toBeDefined();
+      expect(specUpdate!(node2, [], []), `idx=${idx} same blockId`).toBe(true);
+      expect(specUpdate!(node1, [], []), `idx=${idx} different blockId`).toBe(false);
+    }
+  });
 });

@@ -94,6 +94,12 @@ export function createBlockChromeNodeView(
       update(updatedNode: ProseMirrorNode) {
         if (updatedNode.type !== currentNode.type) return false;
         if (
+          String(updatedNode.attrs.blockId ?? '') !==
+          String(currentNode.attrs.blockId ?? '')
+        ) {
+          return false;
+        }
+        if (
           updatedNode.type.name === 'heading' &&
           updatedNode.attrs.level !== currentNode.attrs.level
         ) {

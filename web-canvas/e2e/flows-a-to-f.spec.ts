@@ -1646,14 +1646,18 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
               p0Bottom: number;
               r1NewPresent: boolean;
               r1NewBottom: number;
+              r1NewOpacity: number;
+              r1NewStrikeBarCount: number;
               r2Present: boolean;
               r2Top: number;
               r2Bottom: number;
               r2Opacity: number;
+              r2StrikeBarCount: number;
               r1Present: boolean;
               r1Top: number;
               n2Present: boolean;
               n2Bottom: number;
+              n2Opacity: number;
               c1Top: number;
             }>
           >((resolve) => {
@@ -1662,48 +1666,62 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
               p0Bottom: number;
               r1NewPresent: boolean;
               r1NewBottom: number;
+              r1NewOpacity: number;
+              r1NewStrikeBarCount: number;
               r2Present: boolean;
               r2Top: number;
               r2Bottom: number;
               r2Opacity: number;
+              r2StrikeBarCount: number;
               r1Present: boolean;
               r1Top: number;
               n2Present: boolean;
               n2Bottom: number;
+              n2Opacity: number;
               c1Top: number;
             }> = [];
             const t0 = performance.now();
             const tick = () => {
               const t = performance.now() - t0;
               const p0 = document.querySelector(`[data-block-id="${targetIds.p0}"]`)?.getBoundingClientRect();
-              const r1New = targetIds.r1New
-                ? document.querySelector(`[data-block-id="${targetIds.r1New}"]`)?.getBoundingClientRect()
-                : undefined;
+              const r1NewEl = targetIds.r1New
+                ? (document.querySelector(`[data-block-id="${targetIds.r1New}"]`) as HTMLElement | null)
+                : null;
+              const r1New = r1NewEl?.getBoundingClientRect();
+              const r1NewOpacity = r1NewEl ? Number.parseFloat(getComputedStyle(r1NewEl).opacity || '1') : 0;
+              const r1NewStrikeBarCount = r1NewEl ? r1NewEl.querySelectorAll('.vn-strike-bar').length : 0;
               const r2El = targetIds.r2
                 ? (document.querySelector(`[data-block-id="${targetIds.r2}"]`) as HTMLElement | null)
                 : null;
               const r2 = r2El?.getBoundingClientRect();
               const r2Opacity = r2El ? Number.parseFloat(getComputedStyle(r2El).opacity || '1') : 0;
+              const r2StrikeBarCount = r2El ? r2El.querySelectorAll('.vn-strike-bar').length : 0;
               const r1 = targetIds.r1
                 ? document.querySelector(`[data-block-id="${targetIds.r1}"]`)?.getBoundingClientRect()
                 : undefined;
-              const n2 = targetIds.n2
-                ? document.querySelector(`[data-block-id="${targetIds.n2}"]`)?.getBoundingClientRect()
-                : undefined;
+              const n2El = targetIds.n2
+                ? (document.querySelector(`[data-block-id="${targetIds.n2}"]`) as HTMLElement | null)
+                : null;
+              const n2 = n2El?.getBoundingClientRect();
+              const n2Opacity = n2El ? Number.parseFloat(getComputedStyle(n2El).opacity || '1') : 0;
               const c1 = document.querySelector(`[data-block-id="${targetIds.c1}"]`)?.getBoundingClientRect();
               out.push({
                 t,
                 p0Bottom: p0?.bottom ?? 0,
                 r1NewPresent: Boolean(r1New),
                 r1NewBottom: r1New?.bottom ?? 0,
+                r1NewOpacity,
+                r1NewStrikeBarCount,
                 r2Present: Boolean(r2),
                 r2Top: r2?.top ?? 0,
                 r2Bottom: r2?.bottom ?? 0,
                 r2Opacity,
+                r2StrikeBarCount,
                 r1Present: Boolean(r1),
                 r1Top: r1?.top ?? 0,
                 n2Present: Boolean(n2),
                 n2Bottom: n2?.bottom ?? 0,
+                n2Opacity,
                 c1Top: c1?.top ?? 0,
               });
               if (t < duration) {
@@ -1770,11 +1788,22 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     for (let i = 0; i < frames1.length; i++) {
       const f = frames1[i]!;
       expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      expect(f.r1NewStrikeBarCount).toBe(0);
+      if (f.r1NewPresent && f.r1NewOpacity > 0.05) {
+        if (f.r2Present) {
+          expect(f.r2Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+        } else {
+          expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+        }
+      }
       if (f.r2Present) {
         if (f.r2Opacity < 0.54) {
           seenR2Phase3_1 = true;
         }
         if (!seenR2Phase3_1) {
+          if (f.t > 100) {
+            expect(f.r2StrikeBarCount).toBeGreaterThanOrEqual(1);
+          }
           expect(f.c1Top).toBeGreaterThanOrEqual(f.r2Bottom - 1.5);
           // c1 must stay locked to r2's bottom (never detach +160px below r2!)
           expect(f.c1Top - f.r2Bottom).toBeLessThanOrEqual(8);
@@ -1852,6 +1881,14 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     for (let i = 0; i < frames2.length; i++) {
       const f = frames2[i]!;
       expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      expect(f.r1NewStrikeBarCount).toBe(0);
+      if (f.r1NewPresent && f.r1NewOpacity > 0.05) {
+        if (f.r2Present) {
+          expect(f.r2Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+        } else {
+          expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+        }
+      }
       if (f.r2Present) {
         if (f.r2Opacity < 0.54) {
           seenR2Phase3_2 = true;
@@ -1947,6 +1984,14 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     for (let i = 0; i < frames3.length; i++) {
       const f = frames3[i]!;
       expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      expect(f.r1NewStrikeBarCount).toBe(0);
+      if (f.r1NewPresent && f.r1NewOpacity > 0.05) {
+        if (f.r2Present) {
+          expect(f.r2Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+        } else {
+          expect(f.c1Top).toBeGreaterThanOrEqual(f.r1NewBottom - 1.5);
+        }
+      }
       if (f.r2Present) {
         if (f.r2Opacity < 0.54) {
           seenR2Phase3_3 = true;
@@ -2032,6 +2077,9 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     for (let i = 0; i < frames4.length; i++) {
       const f = frames4[i]!;
       expect(f.c1Top).toBeGreaterThanOrEqual(f.p0Bottom - 1.5);
+      if (f.n2Present && f.n2Opacity > 0.05) {
+        expect(f.c1Top).toBeGreaterThanOrEqual(f.n2Bottom - 1.5);
+      }
       // n2 and r1 must NEVER coexist/overlap
       expect(f.r1Present && f.n2Present).toBe(false);
       if (i > 0) {
@@ -2041,5 +2089,363 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     }
     await expect(page.locator('[data-block-id="m4_r1"]')).toHaveCount(0);
     await expect(page.locator('[data-block-id="m4_n2"]')).toBeVisible();
+  });
+
+  test('S3, S9, S10 regression: deferred insert after replacement and replace targeting deferred insert preserve exact DOM order', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makeHydrate = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; type: string; contentMd: string; codeLang?: string | null }>,
+    ) => ({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [
+          {
+            id: 'c_def',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_def',
+        lectures: [
+          {
+            id: lectureId,
+            courseId: 'c_def',
+            title: 'Deferred Order Check',
+            startedAt: 1,
+            endedAt: null,
+            durationMs: 40_000,
+            audioPath: '',
+            status: 'RECORDING',
+          },
+        ],
+        activeLectureId: lectureId,
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          lectureId,
+          sortKey: b.sortKey,
+          type: b.type,
+          contentMd: b.contentMd,
+          codeLang: b.codeLang ?? null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: Date.now(),
+        })),
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId,
+          captureState: 'RECORDING',
+          elapsedMs: 40_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    // S3: replace(r1 -> r1_new) at 0ms + insert(n2, afterBlockId: 'r1_new') at 800ms
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_s3', [
+        { id: 's3_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'S3 anchor.' },
+        { id: 's3_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'S3 replacing.' },
+        { id: 's3_c1', sortKey: 'a3', type: 'paragraph', contentMd: 'S3 tail.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="s3_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_s3',
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 's3_r1',
+              reason: 'Refined',
+              replacement: {
+                id: 's3_r1_new',
+                lectureId: 'lec_s3',
+                sortKey: 'a1',
+                type: 'paragraph',
+                contentMd: 'S3 r1_new replacement.',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 1000,
+                audioEndMs: 2000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_s3',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 's3_r1_new',
+                block: {
+                  id: 's3_n2',
+                  lectureId: 'lec_s3',
+                  sortKey: 'a2',
+                  type: 'paragraph',
+                  contentMd: 'S3 deferred insert after r1_new.',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+            ],
+          },
+        });
+      }, 800);
+    });
+    await expect(page.locator('[data-block-id="s3_n2"]')).toBeVisible({ timeout: 3000 });
+    await page.waitForTimeout(350);
+    const s3Ids = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(s3Ids).toEqual(['s3_p0', 's3_r1_new', 's3_n2', 's3_c1']);
+
+    // S9: retract(r1) at 0ms -> insert(x) at 800ms -> replace(x -> x_new) at 850ms
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_s9', [
+        { id: 's9_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'S9 anchor.' },
+        { id: 's9_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'S9 retracting.' },
+        { id: 's9_c1', sortKey: 'a2', type: 'paragraph', contentMd: 'S9 tail.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="s9_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_s9',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 's9_r1', reason: 'Corrected' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_s9',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 's9_p0',
+                block: {
+                  id: 's9_x',
+                  lectureId: 'lec_s9',
+                  sortKey: 'a1',
+                  type: 'paragraph',
+                  contentMd: 'Draft x that should be replaced',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'draft',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+            ],
+          },
+        });
+      }, 800);
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_s9',
+            revision: 4,
+            mutations: [
+              {
+                type: 'replace',
+                retractedBlockId: 's9_x',
+                reason: 'Consolidated',
+                replacement: {
+                  id: 's9_x_new',
+                  lectureId: 'lec_s9',
+                  sortKey: 'a1',
+                  type: 'paragraph',
+                  contentMd: 'Final consolidated x_new',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 4,
+                  updatedAt: Date.now(),
+                },
+              },
+            ],
+          },
+        });
+      }, 850);
+    });
+    await expect(page.locator('[data-block-id="s9_x_new"]')).toBeVisible({ timeout: 3000 });
+    await page.waitForTimeout(350);
+    const s9Ids = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(s9Ids).toEqual(['s9_p0', 's9_x_new', 's9_c1']);
+
+    // S10: same-batch [insert(cb1[code], afterBlockId: 's10_p0'), insert(x, afterBlockId: 's10_cb1'), replace(x -> x_new)]
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_s10', [
+        { id: 's10_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'S10 anchor.' },
+        { id: 's10_c1', sortKey: 'a3', type: 'paragraph', contentMd: 'S10 tail.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="s10_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_s10',
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 's10_p0',
+              block: {
+                id: 's10_cb1',
+                lectureId: 'lec_s10',
+                sortKey: 'a1',
+                type: 'code',
+                contentMd: 'int fn() { return 1; }',
+                codeLang: 'cpp',
+                calloutKind: null,
+                audioStartMs: 2000,
+                audioEndMs: 3000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+            {
+              type: 'insert',
+              afterBlockId: 's10_cb1',
+              block: {
+                id: 's10_x',
+                lectureId: 'lec_s10',
+                sortKey: 'a2',
+                type: 'paragraph',
+                contentMd: 'Draft x queued behind cb1 portal',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 3000,
+                audioEndMs: 4000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+            {
+              type: 'replace',
+              retractedBlockId: 's10_x',
+              reason: 'Refined behind portal',
+              replacement: {
+                id: 's10_x_new',
+                lectureId: 'lec_s10',
+                sortKey: 'a2',
+                type: 'paragraph',
+                contentMd: 'Replaced x_new',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 3000,
+                audioEndMs: 4000,
+                status: 'stable',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+    });
+    await expect(page.locator('[data-block-id="s10_x_new"]')).toBeVisible({ timeout: 3000 });
+    await page.waitForTimeout(350);
+    const s10Ids = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(s10Ids).toEqual(['s10_p0', 's10_cb1', 's10_x_new', 's10_c1']);
   });
 });

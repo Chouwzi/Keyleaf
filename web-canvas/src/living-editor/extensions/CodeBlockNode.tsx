@@ -1,5 +1,5 @@
 import { mergeAttributes, Node } from '@tiptap/core';
-import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
+import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppTheme, BlockType } from '../../bridge-client/types';
 import {
@@ -16,6 +16,7 @@ import {
   SUPPORTED_CODE_LANGUAGES,
 } from '../code/shikiHighlighter';
 import { formatTimestampMs } from '../types';
+import { createBlockIdGuardedNodeView } from './blockIdGuardedNodeView';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
 import { useEditorTheme } from './useEditorTheme';
@@ -220,7 +221,7 @@ export const CodeBlockNode = Node.create<CodeBlockNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(CodeBlockView, {
+    return createBlockIdGuardedNodeView(CodeBlockView, {
       stopEvent: stopInteractiveNodeViewEvent,
     });
   },

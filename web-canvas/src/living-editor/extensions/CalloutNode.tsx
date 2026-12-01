@@ -2,12 +2,12 @@ import { mergeAttributes, Node } from '@tiptap/core';
 import {
   NodeViewContent,
   NodeViewWrapper,
-  ReactNodeViewRenderer,
   type NodeViewProps,
 } from '@tiptap/react';
 import type { CalloutKind } from '../../bridge-client/types';
 import { Icon, type IconName } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
+import { createBlockIdGuardedNodeView } from './blockIdGuardedNodeView';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 
 export interface CalloutNodeOptions {
@@ -113,7 +113,7 @@ export const CalloutNode = Node.create<CalloutNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(CalloutView, {
+    return createBlockIdGuardedNodeView(CalloutView, {
       stopEvent: stopInteractiveNodeViewEvent,
     });
   },

@@ -1,10 +1,11 @@
 import { mergeAttributes, Node } from '@tiptap/core';
-import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
+import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { BlockType } from '../../bridge-client/types';
 import { CustomButton, CustomTextarea, Icon, Popover } from '../../ui-primitives';
 import { renderKatexSafe } from '../math/katexGate';
 import { formatTimestampMs } from '../types';
+import { createBlockIdGuardedNodeView } from './blockIdGuardedNodeView';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
 
@@ -173,7 +174,7 @@ export const MathBlockNode = Node.create<MathBlockNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(MathBlockView, {
+    return createBlockIdGuardedNodeView(MathBlockView, {
       stopEvent: stopInteractiveNodeViewEvent,
     });
   },

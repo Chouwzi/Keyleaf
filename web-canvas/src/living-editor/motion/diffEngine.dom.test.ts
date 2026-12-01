@@ -420,4 +420,89 @@ describe('DiffEngine retract deduplication, serialization, and batching', () => 
 
     engine.dispose();
   });
+
+  it('replacePendingInsert updates queued insert blockId in place while preserving queue order', () => {
+    const p0 = makeBlockEl('p0', 0, 52);
+    const r1 = makeBlockEl('r1', 52, 52);
+    const c1 = makeBlockEl('c1', 104, 120);
+    container.append(p0, r1, c1);
+
+    const engine = new DiffEngine({ getContainer: () => container });
+    const order: string[] = [];
+
+    expect((engine as unknown as { replacePendingInsert?: (a: string, b: string) => boolean }).replacePendingInsert?.('missing', 'x')).toBeFalsy();
+
+    engine.animateRetract('r1', () => {
+      r1.remove();
+    });
+    vi.advanceTimersByTime(800);
+
+    let currentId = 'x';
+    engine.animateInsert('x', () => {
+      order.push(currentId);
+    });
+    engine.animateInsert('y', () => {
+      order.push('y');
+    });
+
+    expect(engine.hasPendingInsert('x')).toBe(true);
+    const replaced = (engine as unknown as { replacePendingInsert: (a: string, b: string) => boolean }).replacePendingInsert('x', 'x_new');
+    expect(replaced).toBe(true);
+    currentId = 'x_new';
+
+    expect(engine.hasPendingInsert('x')).toBe(false);
+    expect(engine.hasPendingInsert('x_new')).toBe(true);
+
+    vi.advanceTimersByTime(250);
+    expect(order).toEqual(['x_new', 'y']);
+
+    engine.dispose();
+  });
+
+  it('stages insertedEl opacity reveal after downward sibling FLIP clearance while keeping reducedMotion immediate', () => {
+    let insertedMounted = false;
+    const p0 = makeBlockEl('p0', 0, 52);
+    const c1 = makeBlockEl('c1', 52, 120);
+    c1.getBoundingClientRect = () => {
+      const top = insertedMounted ? 230 : 52;
+      return { top, left: 0, right: 400, bottom: top + 120, width: 400, height: 120, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    };
+    container.append(p0, c1);
+
+    const engine = new DiffEngine({
+      getContainer: () => container,
+      reducedMotion: () => false,
+    });
+
+    const nNew = makeBlockEl('n_new', 52, 178);
+    engine.animateInsert('n_new', () => {
+      insertedMounted = true;
+      container.insertBefore(nNew, c1);
+    });
+
+    const enterAnim = animRecords.find((r) => r.el === nNew);
+    expect(enterAnim).toBeDefined();
+    expect(enterAnim!.keyframes.length).toBeGreaterThanOrEqual(3);
+    expect(enterAnim!.keyframes[0]).toMatchObject({ opacity: 0 });
+    expect(enterAnim!.keyframes[1]).toMatchObject({ opacity: 0 });
+    expect(Number(enterAnim!.keyframes[1]!.offset)).toBeGreaterThanOrEqual(0.55);
+    expect(enterAnim!.keyframes[enterAnim!.keyframes.length - 1]).toMatchObject({ opacity: 1 });
+
+    // Reduced motion remains immediate 90ms fade without staging delay
+    animRecords.length = 0;
+    const reducedEngine = new DiffEngine({
+      getContainer: () => container,
+      reducedMotion: () => true,
+    });
+    const nRed = makeBlockEl('n_red', 230, 52);
+    reducedEngine.animateInsert('n_red', () => {
+      container.appendChild(nRed);
+    });
+    const redAnim = animRecords.find((r) => r.el === nRed);
+    expect(redAnim).toBeDefined();
+    expect(redAnim!.keyframes).toEqual([{ opacity: 0 }, { opacity: 1 }]);
+
+    engine.dispose();
+    reducedEngine.dispose();
+  });
 });

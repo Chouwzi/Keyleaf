@@ -33,6 +33,7 @@ interface ActiveInsertFlip {
 
 const FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const INSERT_DURATION_MS = 260;
+const INSERT_SIBLING_CLEAR_MS = 180;
 const INSERT_BAR_FADE_MS = 900;
 const RETRACT_STRIKE_MS = 350;
 const RETRACT_HOLD_MS = 400;
@@ -125,6 +126,13 @@ export class DiffEngine {
 
   hasPendingInsert(blockId: string): boolean {
     return this.pendingInserts.some((item) => item.blockId === blockId);
+  }
+
+  replacePendingInsert(oldBlockId: string, newBlockId: string): boolean {
+    const item = this.pendingInserts.find((entry) => entry.blockId === oldBlockId);
+    if (!item) return false;
+    item.blockId = newBlockId;
+    return true;
   }
 
   cancelPendingInsert(blockId: string): boolean {
@@ -241,12 +249,16 @@ export class DiffEngine {
 
       // Batch WRITE: compositor-only transforms & opacity
       const insertWaitAnims: Animation[] = [];
+      const hasDownwardSiblingFlip = deltas.some((d) => d.dy < -0.5);
+      const siblingFlipDuration = hasDownwardSiblingFlip
+        ? INSERT_SIBLING_CLEAR_MS
+        : INSERT_DURATION_MS;
       for (const { el, dy } of deltas) {
         this.markAnimating(el);
         const anim = safeAnimate(
           el,
           [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }],
-          { duration: INSERT_DURATION_MS, easing: FLIP_EASING },
+          { duration: siblingFlipDuration, easing: FLIP_EASING },
         );
         let settled = false;
         const settle = () => {
@@ -267,14 +279,20 @@ export class DiffEngine {
       if (insertedEl) {
         const targetEl = insertedEl;
         this.markAnimating(targetEl);
-        const enterAnim = safeAnimate(
-          targetEl,
-          [
-            { opacity: 0, transform: 'translateY(8px)' },
-            { opacity: 1, transform: 'translateY(0)' },
-          ],
-          { duration: INSERT_DURATION_MS, easing: FLIP_EASING },
-        );
+        const enterKeyframes: Keyframe[] = hasDownwardSiblingFlip
+          ? [
+              { opacity: 0, transform: 'translateY(-4px)', offset: 0 },
+              { opacity: 0, transform: 'translateY(-4px)', offset: 0.72 },
+              { opacity: 1, transform: 'translateY(0)', offset: 1 },
+            ]
+          : [
+              { opacity: 0, transform: 'translateY(8px)' },
+              { opacity: 1, transform: 'translateY(0)' },
+            ];
+        const enterAnim = safeAnimate(targetEl, enterKeyframes, {
+          duration: INSERT_DURATION_MS,
+          easing: hasDownwardSiblingFlip ? 'ease-out' : FLIP_EASING,
+        });
         if (enterAnim) {
           insertWaitAnims.push(enterAnim);
         }
@@ -294,7 +312,15 @@ export class DiffEngine {
         bar.setAttribute('aria-hidden', 'true');
         this.activeOverlays.add(bar);
         targetEl.appendChild(bar);
-        const barAnim = safeAnimate(bar, [{ opacity: 1 }, { opacity: 0 }], {
+        const barKeyframes: Keyframe[] = hasDownwardSiblingFlip
+          ? [
+              { opacity: 0, offset: 0 },
+              { opacity: 0, offset: 0.2 },
+              { opacity: 1, offset: 0.28 },
+              { opacity: 0, offset: 1 },
+            ]
+          : [{ opacity: 1 }, { opacity: 0 }];
+        const barAnim = safeAnimate(bar, barKeyframes, {
           duration: INSERT_BAR_FADE_MS,
           easing: 'ease-out',
           fill: 'forwards',

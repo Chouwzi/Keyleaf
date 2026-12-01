@@ -1,7 +1,8 @@
 import { mergeAttributes, Node } from '@tiptap/core';
-import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
+import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import { Icon } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
+import { createBlockIdGuardedNodeView } from './blockIdGuardedNodeView';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 
 export interface AudioBookmarkNodeOptions {
@@ -95,7 +96,7 @@ export const AudioBookmarkNode = Node.create<AudioBookmarkNodeOptions>({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(AudioBookmarkView, {
+    return createBlockIdGuardedNodeView(AudioBookmarkView, {
       stopEvent: stopInteractiveNodeViewEvent,
     });
   },
