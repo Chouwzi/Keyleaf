@@ -1,4 +1,5 @@
 import { Editor } from '@tiptap/core';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useEffect, useRef, useState } from 'react';
 import type { AppTheme, BlockType, NoteBlock } from '../bridge-client/types';
@@ -38,6 +39,15 @@ function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): 
         `${b.id}:${b.revision}:${b.type}:${b.codeLang ?? ''}:${b.calloutKind ?? ''}:${b.status}:${b.contentMd}`,
     )
     .join('|')}`;
+}
+
+function docHasBlocks(doc: ProseMirrorNode): boolean {
+  for (let i = 0; i < doc.childCount; i += 1) {
+    if (doc.child(i).attrs.blockId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface CreateLivingEditorOptions {
@@ -110,6 +120,7 @@ export function LivingEditor({
   onEditBlock,
   onSaveAnchor,
   onPatchConsumed,
+  onVisualBlocksChange,
 }: LivingEditorProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const proseHostRef = useRef<HTMLDivElement | null>(null);
@@ -129,6 +140,9 @@ export function LivingEditor({
   const onEditRef = useRef(onEditBlock);
   onEditRef.current = onEditBlock;
 
+  const onVisualBlocksChangeRef = useRef(onVisualBlocksChange);
+  onVisualBlocksChangeRef.current = onVisualBlocksChange;
+
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const prevModeRef = useRef(mode);
@@ -138,12 +152,28 @@ export function LivingEditor({
   const hydratedGenRef = useRef<number | undefined>(undefined);
   const blocksSignatureRef = useRef<string>('');
   const appliedPatchRevisionRef = useRef<number>(-1);
+  const lastVisualBlocksRef = useRef<{ lectureId: string | null; hasBlocks: boolean } | null>(null);
   const pendingReplacementsRef = useRef<
     Map<string, { block: NoteBlock; retractedBlockId: string }>
   >(new Map());
   const retractedSlotRef = useRef<Map<string, string>>(new Map());
   const pendingDeferredInsertsRef = useRef<Map<string, DeferredInsertEntry>>(new Map());
   const replacedDeferredRef = useRef<Map<string, string | null>>(new Map());
+
+  const syncVisualBlocks = (ed: Editor | null) => {
+    const currentLectureId = lectureIdRef.current;
+    const hasBlocks =
+      Boolean(ed && !ed.isDestroyed && docHasBlocks(ed.state.doc)) ||
+      pendingReplacementsRef.current.size > 0 ||
+      pendingDeferredInsertsRef.current.size > 0 ||
+      Boolean(diffEngineRef.current?.hasPendingWork());
+    const prev = lastVisualBlocksRef.current;
+    if (prev && prev.lectureId === currentLectureId && prev.hasBlocks === hasBlocks) {
+      return;
+    }
+    lastVisualBlocksRef.current = { lectureId: currentLectureId, hasBlocks };
+    onVisualBlocksChangeRef.current?.(currentLectureId, hasBlocks);
+  };
 
   const editor = useEditor({
     editable: mode === 'edit',
@@ -164,6 +194,9 @@ export function LivingEditor({
         }
       },
     }),
+    onTransaction: ({ editor: ed }) => {
+      syncVisualBlocks(ed);
+    },
     onUpdate: ({ editor: ed, transaction }) => {
       if (ed.view.composing) return;
       if (modeRef.current !== 'edit' || !lectureIdRef.current) return;
@@ -257,6 +290,7 @@ export function LivingEditor({
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
       scrollAnchorRef.current?.refreshObservedBlocks();
+      syncVisualBlocks(editor);
       return;
     }
 
@@ -295,6 +329,7 @@ export function LivingEditor({
         scrollAnchorRef.current?.refreshObservedBlocks();
         scrollAnchorRef.current?.resetToTop();
       }
+      syncVisualBlocks(editor);
       return;
     }
 
@@ -304,6 +339,7 @@ export function LivingEditor({
       hydratedGenRef.current = hydrateGeneration;
       appliedPatchRevisionRef.current = -1;
       if (sig === blocksSignatureRef.current) {
+        syncVisualBlocks(editor);
         return;
       }
       blocksSignatureRef.current = sig;
@@ -316,6 +352,7 @@ export function LivingEditor({
         editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
         scrollAnchorRef.current?.notifyContentMutated(true);
       }
+      syncVisualBlocks(editor);
       return;
     }
 
@@ -331,6 +368,7 @@ export function LivingEditor({
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.notifyContentMutated(true);
     }
+    syncVisualBlocks(editor);
   }, [editor, lectureId, hydrateGeneration, blocks, pendingPatch]);
 
   // Apply incremental 120Hz DiffEngine patches
@@ -549,12 +587,6 @@ export function LivingEditor({
               const pendingEntry = activeRepId
                 ? pendingReplacementsRef.current.get(activeRepId)
                 : undefined;
-              if (activeRepId) {
-                pendingReplacementsRef.current.delete(activeRepId);
-                if (activeRepId !== delta.retractedBlockId) {
-                  replacedDeferredRef.current.set(delta.retractedBlockId, activeRepId);
-                }
-              }
 
               if (pendingEntry) {
                 engine.animateInsert(pendingEntry.block.id, () => {
@@ -564,6 +596,13 @@ export function LivingEditor({
                   });
                 });
               }
+              if (activeRepId) {
+                pendingReplacementsRef.current.delete(activeRepId);
+                if (activeRepId !== delta.retractedBlockId) {
+                  replacedDeferredRef.current.set(delta.retractedBlockId, activeRepId);
+                }
+              }
+              syncVisualBlocks(editor);
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
@@ -577,6 +616,7 @@ export function LivingEditor({
       }
     }
     flushRetractBatch();
+    syncVisualBlocks(editor);
 
     onPatchConsumed?.(pendingPatch.revision);
   }, [editor, lectureId, hydrateGeneration, blocks, pendingPatch, onPatchConsumed]);

@@ -3775,4 +3775,60 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       expect(getDomIds()).toEqual(['z', 'y2', 'y1', 'c1']);
     }
   });
+
+  it('reports onVisualBlocksChange(true) while sole block is retracting and transitions to false only after collapse commits', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const events: Array<{ lectureId: string | null; hasBlocks: boolean }> = [];
+    const p0 = makeBlock({ id: 'p0', lectureId: 'lec_v', contentMd: 'Sole block' });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_v"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+            onVisualBlocksChange={(lecId, hasBlocks) => {
+              events.push({ lectureId: lecId, hasBlocks });
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0], null);
+    expect(events.at(-1)).toEqual({ lectureId: 'lec_v', hasBlocks: true });
+
+    await renderWith([], {
+      lectureId: 'lec_v',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(events.at(-1)).toEqual({ lectureId: 'lec_v', hasBlocks: true });
+    expect(container.querySelectorAll('[data-block-id="p0"] .vn-strike-layer')).toHaveLength(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(950);
+    });
+    expect(events.at(-1)).toEqual({ lectureId: 'lec_v', hasBlocks: false });
+    expect(container.querySelectorAll('[data-block-id]')).toHaveLength(0);
+  });
 });

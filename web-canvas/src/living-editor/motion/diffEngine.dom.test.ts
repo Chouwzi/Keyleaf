@@ -533,4 +533,37 @@ describe('DiffEngine retract deduplication, serialization, and batching', () => 
     engine.dispose();
     expect(engine.isRetracting('p0')).toBe(false);
   });
+
+  it('hasPendingWork reflects retracting, queued collapse, and deferred insert work until settled or disposed', () => {
+    const p0 = makeBlockEl('p0', 0, 52);
+    const r1 = makeBlockEl('r1', 52, 52);
+    container.append(p0, r1);
+
+    const engine = new DiffEngine({ getContainer: () => container });
+    expect(engine.hasPendingWork()).toBe(false);
+
+    engine.animateRetract('r1', () => {
+      r1.remove();
+    });
+    expect(engine.hasPendingWork()).toBe(true);
+
+    vi.advanceTimersByTime(800);
+    expect(engine.hasPendingWork()).toBe(true);
+
+    engine.animateInsert('n1', () => {
+      const n1 = makeBlockEl('n1', 52, 52);
+      container.appendChild(n1);
+    });
+    expect(engine.hasPendingWork()).toBe(true);
+
+    vi.advanceTimersByTime(250);
+    expect(engine.hasPendingWork()).toBe(false);
+
+    engine.animateRetract('p0', () => {
+      p0.remove();
+    });
+    expect(engine.hasPendingWork()).toBe(true);
+    engine.dispose();
+    expect(engine.hasPendingWork()).toBe(false);
+  });
 });

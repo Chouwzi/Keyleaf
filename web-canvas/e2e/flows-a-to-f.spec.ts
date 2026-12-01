@@ -3730,4 +3730,312 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
       ),
     ).toEqual(['b4_a0', 'b4_z', 'b4_y2', 'b4_y1', 'b4_c1']);
   });
+
+  test('sole-block retract during RECORDING plays strikethrough, drains patches, preserves head-prepend at 800ms & 1200ms, and handles empty state transitions', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const makePayload = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; contentMd: string }>,
+      captureState: 'RECORDING' | 'PAUSED' | 'IDLE',
+      lectureStatus: 'RECORDING' | 'PAUSED' | 'COMPLETED',
+    ) => ({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [
+          {
+            id: 'c_sole_e2e',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_sole_e2e',
+        lectures: [
+          {
+            id: lectureId,
+            courseId: 'c_sole_e2e',
+            title: `Lecture ${lectureId}`,
+            startedAt: 1,
+            endedAt: lectureStatus === 'COMPLETED' ? 2 : null,
+            durationMs: 5000,
+            audioPath: '',
+            status: lectureStatus,
+          },
+        ],
+        activeLectureId: lectureId,
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          lectureId,
+          sortKey: b.sortKey,
+          type: 'paragraph',
+          contentMd: b.contentMd,
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 0,
+          audioEndMs: 1000,
+          status: 'draft',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        })),
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: captureState === 'IDLE' ? null : lectureId,
+          captureState,
+          elapsedMs: 5000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
+      id,
+      lectureId,
+      sortKey,
+      type: 'paragraph',
+      contentMd,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'draft',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    });
+
+    const readDomState = () =>
+      page.evaluate(() => {
+        const ids = Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        );
+        const emptyPs = Array.from(document.querySelectorAll('.ProseMirror p')).filter(
+          (p) => !p.closest('[data-block-id]') && (p.textContent ?? '').trim() === '',
+        ).length;
+        const strikeCount = document.querySelectorAll('.vn-strike-layer').length;
+        const insertBarCount = document.querySelectorAll('.vn-insert-bar').length;
+        const animatingCount = document.querySelectorAll('[data-animating="true"]').length;
+        return { ids, emptyPs, strikeCount, insertBarCount, animatingCount };
+      });
+
+    // 1. Brand new RECORDING lecture with blocks: [] -> Listening for speech... -> first insert b1 -> 0 empty <p>
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_empty_start', [], 'RECORDING', 'RECORDING'),
+    );
+    await expect(page.getByText('Listening for speech...')).toBeVisible();
+
+    await page.evaluate((b1) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_empty_start',
+          revision: 2,
+          mutations: [{ type: 'insert', afterBlockId: null, block: b1 }],
+        },
+      });
+    }, mkBlock('lec_empty_start', 'b1', 'a0', 'First spoken block'));
+    await expect(page.locator('[data-block-id="b1"]')).toBeVisible();
+    await expect(page.getByText('Listening for speech...')).toHaveCount(0);
+    expect((await readDomState()).emptyPs).toBe(0);
+
+    // 2. Sole-block ['p0'] retract -> at 200ms strikeCount===1 & Listening hidden -> after 1200ms settles to Listening visible
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_sole_only', [{ id: 'p0', sortKey: 'a0', contentMd: 'Sole block p0' }], 'RECORDING', 'RECORDING'),
+    );
+    await expect(page.locator('[data-block-id="p0"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_sole_only',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Corrected' }],
+        },
+      });
+    });
+
+    await page.waitForTimeout(200);
+    await expect(page.locator('[data-block-id="p0"]')).toBeVisible();
+    await expect(page.locator('[data-block-id="p0"] .vn-strike-layer')).toHaveCount(1);
+    await expect(page.getByText('Listening for speech...')).toHaveCount(0);
+
+    await expect(page.locator('[data-block-id="p0"]')).toHaveCount(0, { timeout: 3000 });
+    await expect(page.getByText('Listening for speech...')).toBeVisible();
+
+    // 3. Sole-block ['p0'] retract at 0ms + 800ms head-prepend -> settles to ['z', 'y2', 'y1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_hp_800', [{ id: 'p0', sortKey: 'a0', contentMd: 'Sole block p0' }], 'RECORDING', 'RECORDING'),
+    );
+    await expect(page.locator('[data-block-id="p0"]')).toBeVisible();
+
+    await page.evaluate((blocks) => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_800',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_hp_800',
+            revision: 3,
+            mutations: [
+              { type: 'insert', afterBlockId: 'p0', block: blocks[0] },
+              { type: 'insert', afterBlockId: 'r1', block: blocks[1] },
+              { type: 'insert', afterBlockId: 'p0', block: blocks[2] },
+              { type: 'insert', afterBlockId: 'r1', block: blocks[3] },
+              { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+            ],
+          },
+        });
+      }, 800);
+    }, [
+      mkBlock('lec_hp_800', 'r1', 'a1', 'Temp r1'),
+      mkBlock('lec_hp_800', 'y1', 'a2', 'Child y1'),
+      mkBlock('lec_hp_800', 'z', 'a0', 'Sibling z'),
+      mkBlock('lec_hp_800', 'y2', 'a3', 'Child y2'),
+    ]);
+
+    await expect(page.locator('[data-block-id="z"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="y2"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="y1"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="p0"]')).toHaveCount(0, { timeout: 4000 });
+    await page.waitForTimeout(1100);
+    const state800 = await readDomState();
+    expect(state800.ids).toEqual(['z', 'y2', 'y1']);
+    expect(state800.emptyPs).toBe(0);
+    expect(state800.strikeCount).toBe(0);
+    expect(state800.insertBarCount).toBe(0);
+    expect(state800.animatingCount).toBe(0);
+
+    // 4. Sole-block ['p0'] retract at 0ms + 1200ms head-prepend (after collapse finished) -> settles to ['z', 'y2', 'y1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_hp_1200', [{ id: 'p0', sortKey: 'a0', contentMd: 'Sole block p0' }], 'RECORDING', 'RECORDING'),
+    );
+    await expect(page.locator('[data-block-id="p0"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_1200',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+        },
+      });
+    });
+    await expect(page.getByText('Listening for speech...')).toBeVisible({ timeout: 3000 });
+
+    await page.evaluate((blocks) => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_1200',
+          revision: 3,
+          mutations: [
+            { type: 'insert', afterBlockId: 'p0', block: blocks[0] },
+            { type: 'insert', afterBlockId: 'r1', block: blocks[1] },
+            { type: 'insert', afterBlockId: 'p0', block: blocks[2] },
+            { type: 'insert', afterBlockId: 'r1', block: blocks[3] },
+            { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+          ],
+        },
+      });
+    }, [
+      mkBlock('lec_hp_1200', 'r1', 'a1', 'Temp r1'),
+      mkBlock('lec_hp_1200', 'y1', 'a2', 'Child y1'),
+      mkBlock('lec_hp_1200', 'z', 'a0', 'Sibling z'),
+      mkBlock('lec_hp_1200', 'y2', 'a3', 'Child y2'),
+    ]);
+
+    await expect(page.locator('[data-block-id="z"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="y2"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('[data-block-id="y1"]')).toBeVisible({ timeout: 4000 });
+    await expect(page.getByText('Listening for speech...')).toHaveCount(0);
+    await page.waitForTimeout(1300);
+    const state1200 = await readDomState();
+    expect(state1200.ids).toEqual(['z', 'y2', 'y1']);
+    expect(state1200.emptyPs).toBe(0);
+    expect(state1200.strikeCount).toBe(0);
+    expect(state1200.insertBarCount).toBe(0);
+    expect(state1200.animatingCount).toBe(0);
+
+    // 5. Switch to another empty recording lecture + PAUSED -> IDLE (COMPLETED) transitions
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_empty_other', [], 'RECORDING', 'RECORDING'),
+    );
+    await expect(page.getByText('Listening for speech...')).toBeVisible();
+    expect((await readDomState()).ids).toEqual([]);
+
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_empty_other', [], 'PAUSED', 'PAUSED'),
+    );
+    await expect(page.getByText('Listening for speech...')).toBeVisible();
+
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makePayload('lec_empty_other', [], 'IDLE', 'COMPLETED'),
+    );
+    await expect(page.getByText('Listening for speech...')).toHaveCount(0);
+    await expect(page.getByRole('radio', { name: 'Read' })).toBeVisible();
+    await expect(page.getByRole('radio', { name: 'Edit' })).toBeVisible();
+  });
 });

@@ -62,6 +62,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   );
   const [patchQueue, setPatchQueue] = useState<ApplyPatchOpsPayload[]>([]);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
+  const [editorBlocksState, setEditorBlocksState] = useState<{
+    lectureId: string | null;
+    hasBlocks: boolean;
+  }>({ lectureId: null, hasBlocks: false });
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -162,6 +166,15 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     setPatchQueue((prev) => prev.filter((p) => p.revision !== revision));
   }, []);
 
+  const handleVisualBlocksChange = useCallback((lectureId: string | null, hasBlocks: boolean) => {
+    setEditorBlocksState((prev) => {
+      if (prev.lectureId === lectureId && prev.hasBlocks === hasBlocks) {
+        return prev;
+      }
+      return { lectureId, hasBlocks };
+    });
+  }, []);
+
   const handleCloseCourseDialog = useCallback(() => {
     setCourseDialogOpen(false);
     setEditingCourse(null);
@@ -176,6 +189,17 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }, []);
 
   const isCapturing = state.audioStatus.captureState !== 'IDLE';
+  const activePatchQueue = useMemo(
+    () => patchQueue.filter((p) => p.lectureId === state.activeLectureId),
+    [patchQueue, state.activeLectureId],
+  );
+  const editorHasVisualBlocks =
+    editorBlocksState.lectureId === state.activeLectureId && editorBlocksState.hasBlocks;
+  const showListeningEmpty =
+    isCapturing &&
+    state.blocks.length === 0 &&
+    activePatchQueue.length === 0 &&
+    !editorHasVisualBlocks;
   const showPlayer = !isCapturing && state.playback.lectureId !== null;
   const activePlaybackMs =
     showPlayer && state.playback.lectureId === state.activeLectureId
@@ -286,24 +310,31 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
               variant="no-lecture"
               onStartLecture={activeCourse ? () => handleStartLecture(activeCourse.id) : undefined}
             />
-          ) : state.blocks.length === 0 && isCapturing ? (
-            <EmptyWorkspaceState variant="listening-empty" />
           ) : (
-            <LivingEditor
-              lectureId={state.activeLectureId}
-              revision={state.revision}
-              hydrateGeneration={state.hydrateGeneration}
-              blocks={state.blocks}
-              pendingPatch={patchQueue[0] ?? null}
-              mode={editorMode}
-              theme={state.theme}
-              activePlaybackMs={activePlaybackMs}
-              highlightedBlockId={highlightedBlockId}
-              onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
-              onEditBlock={(input) => bridge.editBlock(input)}
-              onSaveAnchor={handleSaveAnchor}
-              onPatchConsumed={handlePatchConsumed}
-            />
+            <>
+              {showListeningEmpty ? <EmptyWorkspaceState variant="listening-empty" /> : null}
+              <div
+                className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
+                aria-hidden={showListeningEmpty ? 'true' : undefined}
+              >
+                <LivingEditor
+                  lectureId={state.activeLectureId}
+                  revision={state.revision}
+                  hydrateGeneration={state.hydrateGeneration}
+                  blocks={state.blocks}
+                  pendingPatch={patchQueue[0] ?? null}
+                  mode={editorMode}
+                  theme={state.theme}
+                  activePlaybackMs={activePlaybackMs}
+                  highlightedBlockId={highlightedBlockId}
+                  onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
+                  onEditBlock={(input) => bridge.editBlock(input)}
+                  onSaveAnchor={handleSaveAnchor}
+                  onPatchConsumed={handlePatchConsumed}
+                  onVisualBlocksChange={handleVisualBlocksChange}
+                />
+              </div>
+            </>
           )}
         </main>
 

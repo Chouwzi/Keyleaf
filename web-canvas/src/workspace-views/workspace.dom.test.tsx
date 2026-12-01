@@ -526,4 +526,488 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(alertDialog.contains(document.activeElement)).toBe(true);
   });
+
+  it('keeps LivingEditor mounted during sole-block retract in RECORDING so strikethrough plays at 200ms and Listening for speech... appears after 1000ms', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_sole',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_sole',
+          lectures: [
+            {
+              id: 'lec_sole',
+              courseId: 'c_sole',
+              title: 'Sole Block Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 5000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: 'lec_sole',
+          blocks: [
+            {
+              id: 'p0',
+              lectureId: 'lec_sole',
+              sortKey: 'a0',
+              type: 'paragraph',
+              contentMd: 'Only block p0',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 0,
+              audioEndMs: 2000,
+              status: 'draft',
+              supersededBy: null,
+              revision: 1,
+              updatedAt: 1,
+            },
+          ],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_sole',
+            captureState: 'RECORDING',
+            elapsedMs: 5000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('[data-block-id="p0"]')).not.toBeNull();
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_sole',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Corrected' }],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // At 200ms: p0 MUST still be rendered with .vn-strike-layer and Listening for speech... MUST NOT appear yet
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(el.querySelector('[data-block-id="p0"]')).not.toBeNull();
+    expect(el.querySelectorAll('[data-block-id="p0"] .vn-strike-layer')).toHaveLength(1);
+    expect(el.textContent).not.toContain('Listening for speech...');
+
+    // After 1000ms collapse finishes: p0 removed and Listening for speech... appears
+    await act(async () => {
+      vi.advanceTimersByTime(950);
+    });
+    expect(el.querySelector('[data-block-id="p0"]')).toBeNull();
+    expect(el.textContent).toContain('Listening for speech...');
+  });
+
+  it('preserves replacedDeferredRef across sole-block retract during RECORDING for both 800ms and 1200ms head-prepend follow-ups', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
+      id,
+      lectureId,
+      sortKey,
+      type: 'paragraph' as const,
+      contentMd,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'draft' as const,
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    });
+
+    const hydrateSole = (lectureId: string) =>
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_hp',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_hp',
+          lectures: [
+            {
+              id: lectureId,
+              courseId: 'c_hp',
+              title: 'Head Prepend Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 5000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: lectureId,
+          blocks: [mkBlock(lectureId, 'p0', 'a0', 'Retracted sole block')],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId,
+            captureState: 'RECORDING',
+            elapsedMs: 5000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+
+    const sendFollowUp = (lectureId: string) =>
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId,
+          revision: 3,
+          mutations: [
+            { type: 'insert', afterBlockId: 'p0', block: mkBlock(lectureId, 'r1', 'a1', 'Temp r1') },
+            { type: 'insert', afterBlockId: 'r1', block: mkBlock(lectureId, 'y1', 'a2', 'Child y1') },
+            { type: 'insert', afterBlockId: 'p0', block: mkBlock(lectureId, 'z', 'a0', 'Sibling z') },
+            { type: 'insert', afterBlockId: 'r1', block: mkBlock(lectureId, 'y2', 'a3', 'Child y2') },
+            { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+          ],
+        },
+      });
+
+    // Case A: Follow-up arrives at 800ms (mid-collapse)
+    await act(async () => {
+      hydrateSole('lec_hp_800');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_800',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+        },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    await act(async () => {
+      sendFollowUp('lec_hp_800');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2200);
+    });
+
+    const ids800 = Array.from(el.querySelectorAll('[data-block-id]')).map((n) =>
+      n.getAttribute('data-block-id'),
+    );
+    expect(ids800).toEqual(['z', 'y2', 'y1']);
+
+    // Case B: Follow-up arrives at 1200ms (after p0 finished collapsing and Listening for speech... appeared)
+    await act(async () => {
+      hydrateSole('lec_hp_1200');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_1200',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+        },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+
+    await act(async () => {
+      sendFollowUp('lec_hp_1200');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2200);
+    });
+
+    const ids1200 = Array.from(el.querySelectorAll('[data-block-id]')).map((n) =>
+      n.getAttribute('data-block-id'),
+    );
+    expect(ids1200).toEqual(['z', 'y2', 'y1']);
+    expect(el.textContent).not.toContain('Listening for speech...');
+  });
+
+  it('handles brand-new empty RECORDING lecture, cross-lecture empty switch, and RECORDING -> PAUSED -> IDLE transitions cleanly', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const pushState = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; contentMd: string }>,
+      captureState: 'RECORDING' | 'PAUSED' | 'IDLE',
+      status: 'RECORDING' | 'PAUSED' | 'COMPLETED',
+    ) =>
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_trans',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_trans',
+          lectures: [
+            {
+              id: lectureId,
+              courseId: 'c_trans',
+              title: `Lecture ${lectureId}`,
+              startedAt: 1,
+              endedAt: status === 'COMPLETED' ? 2 : null,
+              durationMs: 2000,
+              audioPath: '',
+              status,
+            },
+          ],
+          activeLectureId: lectureId,
+          blocks: blocks.map((b) => ({
+            id: b.id,
+            lectureId,
+            sortKey: b.sortKey,
+            type: 'paragraph',
+            contentMd: b.contentMd,
+            codeLang: null,
+            calloutKind: null,
+            audioStartMs: 0,
+            audioEndMs: 1000,
+            status: 'draft',
+            supersededBy: null,
+            revision: 1,
+            updatedAt: 1,
+          })),
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: captureState === 'IDLE' ? null : lectureId,
+            captureState,
+            elapsedMs: 2000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+
+    // 1. Brand-new RECORDING lecture with blocks: []
+    await act(async () => {
+      pushState('lec_new', [], 'RECORDING', 'RECORDING');
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+
+    // First insert b1 hides Listening for speech... and leaves 0 empty <p>
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_new',
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: null,
+              block: {
+                id: 'b1',
+                lectureId: 'lec_new',
+                sortKey: 'a0',
+                type: 'paragraph',
+                contentMd: 'First block',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 0,
+                audioEndMs: 1000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: 1,
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(el.textContent).not.toContain('Listening for speech...');
+    expect(Array.from(el.querySelectorAll('[data-block-id]')).map((n) => n.getAttribute('data-block-id'))).toEqual(['b1']);
+    const emptyPs = Array.from(el.querySelectorAll('.ProseMirror p')).filter(
+      (p) => !p.closest('[data-block-id]') && (p.textContent ?? '').trim() === '',
+    );
+    expect(emptyPs).toHaveLength(0);
+
+    // 2. Switch to another empty RECORDING lecture -> resets cleanly
+    await act(async () => {
+      pushState('lec_empty_2', [], 'RECORDING', 'RECORDING');
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+    expect(el.querySelectorAll('[data-block-id]')).toHaveLength(0);
+
+    // 3. PAUSED -> IDLE (COMPLETED) when empty
+    await act(async () => {
+      pushState('lec_empty_2', [], 'PAUSED', 'PAUSED');
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+
+    await act(async () => {
+      pushState('lec_empty_2', [], 'IDLE', 'COMPLETED');
+      await Promise.resolve();
+    });
+    expect(el.textContent).not.toContain('Listening for speech...');
+    expect(el.querySelector('[role="radio"]')).not.toBeNull();
+  });
 });

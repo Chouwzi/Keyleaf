@@ -37,13 +37,16 @@ export function createBlockChromeNodeView(
         ? view.state.doc.resolve(pos).depth === 0
         : Boolean(initialNode.attrs.blockId);
 
-    if (!isTopLevel) {
+    if (!isTopLevel || !initialNode.attrs.blockId) {
       const plainElement = createContentElement(initialNode);
       return {
         dom: plainElement,
         contentDOM: initialNode.type.name === 'horizontalRule' ? undefined : plainElement,
         update(updatedNode: ProseMirrorNode) {
-          return updatedNode.type === initialNode.type;
+          return (
+            updatedNode.type === initialNode.type &&
+            Boolean(updatedNode.attrs.blockId) === Boolean(initialNode.attrs.blockId)
+          );
         },
       };
     }

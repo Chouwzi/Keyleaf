@@ -132,6 +132,16 @@ export class DiffEngine {
     return this.retractingBlockIds.has(blockId);
   }
 
+  hasPendingWork(): boolean {
+    return (
+      this.retractingBlockIds.size > 0 ||
+      this.pendingInserts.length > 0 ||
+      this.collapseQueue.length > 0 ||
+      this.activeCollapse ||
+      this.pendingPortalCount > 0
+    );
+  }
+
   replacePendingInsert(oldBlockId: string, newBlockId: string): boolean {
     const item = this.pendingInserts.find((entry) => entry.blockId === oldBlockId);
     if (!item) return false;

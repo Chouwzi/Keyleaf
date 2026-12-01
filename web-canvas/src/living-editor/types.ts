@@ -22,6 +22,7 @@ export interface LivingEditorProps {
   }) => void;
   onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
   onPatchConsumed?: (revision: number) => void;
+  onVisualBlocksChange?: (lectureId: string | null, hasBlocks: boolean) => void;
 }
 
 export interface EditorCallbacks {

@@ -471,4 +471,21 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
 
     editor.destroy();
   });
+
+  it('blockChromeNodeView renders empty placeholder paragraph without data-block-id or timestamp chip', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [],
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+
+    expect(host.querySelectorAll('[data-block-id]')).toHaveLength(0);
+    expect(host.querySelectorAll('.vn-ts-chip')).toHaveLength(0);
+    expect(host.querySelectorAll('.vn-block')).toHaveLength(0);
+
+    editor.destroy();
+  });
 });
