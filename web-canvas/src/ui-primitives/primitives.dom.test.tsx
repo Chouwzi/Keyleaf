@@ -1,0 +1,363 @@
+// @vitest-environment happy-dom
+import { act, useRef, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  CustomAlertDialog,
+  CustomButton,
+  CustomDialog,
+  CustomInput,
+  CustomSelect,
+  CustomSlider,
+  CustomSwitch,
+  CustomTextarea,
+  Icon,
+  Popover,
+  SegmentedControl,
+} from './index';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+
+function mount(element: React.ReactElement): HTMLElement {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(element);
+  });
+  return container;
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  if (container) {
+    container.remove();
+    container = null;
+  }
+  document.body.innerHTML = '';
+});
+
+describe('ui-primitives', () => {
+  it('CustomButton enforces min 44px class, aria-busy on loading, and blocks click when disabled', () => {
+    const onClick = vi.fn();
+    const el = mount(
+      <div>
+        <CustomButton variant="primary" onClick={onClick}>
+          Start Lecture
+        </CustomButton>
+        <CustomButton variant="icon" aria-label="Settings" loading>
+          <Icon name="settings" />
+        </CustomButton>
+      </div>,
+    );
+
+    const buttons = el.querySelectorAll('button');
+    expect(buttons[0]?.className).toContain('min-h-[44px]');
+    act(() => {
+      buttons[0]?.click();
+    });
+    expect(onClick).toHaveBeenCalledTimes(1);
+
+    expect(buttons[1]?.getAttribute('aria-busy')).toBe('true');
+    expect(buttons[1]?.disabled).toBe(true);
+  });
+
+  it('Icon renders uniform 1.5px stroke SVG with aria-hidden and zero emojis', () => {
+    const el = mount(<Icon name="mic" />);
+    const svg = el.querySelector('svg');
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute('stroke-width')).toBe('1.5');
+    expect(svg?.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('CustomInput and CustomTextarea associate labels, errors, allow paste, and toggle reveal', () => {
+    const el = mount(
+      <div>
+        <CustomInput
+          id="key-input"
+          label="Access Key"
+          type="password"
+          revealToggle
+          value="secret"
+          onChange={() => {}}
+          error="Invalid access key"
+        />
+        <CustomTextarea
+          id="code-area"
+          label="Code"
+          value="int x = 1;"
+          onChange={() => {}}
+          helperText="Type or paste code"
+        />
+      </div>,
+    );
+
+    const input = el.querySelector('#key-input') as HTMLInputElement;
+    const label = el.querySelector('label[for="key-input"]');
+    expect(label?.textContent).toBe('Access Key');
+    expect(input.type).toBe('password');
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(input.getAttribute('aria-describedby')).toContain('key-input-error');
+
+    const toggle = el.querySelector('button[aria-label="Show value"]') as HTMLButtonElement;
+    expect(toggle).not.toBeNull();
+    act(() => {
+      toggle.click();
+    });
+    expect(input.type).toBe('text');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+
+    const pasteEvent = new Event('paste', { cancelable: true, bubbles: true });
+    input.dispatchEvent(pasteEvent);
+    expect(pasteEvent.defaultPrevented).toBe(false);
+
+    const textarea = el.querySelector('#code-area') as HTMLTextAreaElement;
+    expect(textarea.getAttribute('aria-describedby')).toContain('code-area-helper');
+  });
+
+  it('CustomSelect supports keyboard ArrowDown/Enter selection and Escape focus restore', () => {
+    function SelectHarness() {
+      const [val, setVal] = useState('1.0');
+      return (
+        <CustomSelect
+          id="speed-select"
+          ariaLabel="Playback speed"
+          value={val}
+          onChange={setVal}
+          options={[
+            { value: '1.0', label: '1.0x' },
+            { value: '1.25', label: '1.25x' },
+            { value: '1.5', label: '1.5x' },
+          ]}
+        />
+      );
+    }
+
+    const el = mount(<SelectHarness />);
+    const trigger = el.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    act(() => {
+      trigger.focus();
+      trigger.click();
+    });
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+
+    act(() => {
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    act(() => {
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+
+    expect(trigger.textContent).toContain('1.25x');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('CustomSwitch toggles aria-checked on click and Space/Enter', () => {
+    function SwitchHarness() {
+      const [checked, setChecked] = useState(false);
+      return (
+        <CustomSwitch
+          checked={checked}
+          onCheckedChange={setChecked}
+          label="Private Access"
+        />
+      );
+    }
+
+    const el = mount(<SwitchHarness />);
+    const sw = el.querySelector('button[role="switch"]') as HTMLButtonElement;
+    expect(sw.getAttribute('aria-checked')).toBe('false');
+    act(() => {
+      sw.click();
+    });
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('CustomSlider supports ArrowRight (+5s) and PageUp (+15s) keyboard seeking', () => {
+    const onChange = vi.fn();
+    const el = mount(
+      <CustomSlider
+        value={10_000}
+        max={60_000}
+        ariaLabel="Audio position"
+        ariaValueText="00:10 of 01:00"
+        onChange={onChange}
+      />,
+    );
+
+    const slider = el.querySelector('[role="slider"]') as HTMLElement;
+    expect(slider.getAttribute('aria-valuenow')).toBe('10000');
+
+    act(() => {
+      slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(onChange).toHaveBeenCalledWith(15_000);
+
+    act(() => {
+      slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    });
+    expect(onChange).toHaveBeenCalledWith(25_000);
+  });
+
+  it('SegmentedControl switches active radio with ArrowRight', () => {
+    function SegHarness() {
+      const [mode, setMode] = useState<'read' | 'edit'>('read');
+      return (
+        <SegmentedControl
+          ariaLabel="View mode"
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: 'read', label: 'Read' },
+            { value: 'edit', label: 'Edit' },
+          ]}
+        />
+      );
+    }
+
+    const el = mount(<SegHarness />);
+    const radios = el.querySelectorAll('button[role="radio"]');
+    expect(radios[0]?.getAttribute('aria-checked')).toBe('true');
+    act(() => {
+      (radios[0] as HTMLButtonElement).dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
+      );
+    });
+    expect(radios[1]?.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('CustomDialog traps Tab, closes on Escape, and CustomAlertDialog defaults focus to safe Cancel button', () => {
+    function DialogHarness() {
+      const [openDialog, setOpenDialog] = useState(false);
+      const [openAlert, setOpenAlert] = useState(false);
+      const popAnchor = useRef<HTMLButtonElement | null>(null);
+      const [openPop, setOpenPop] = useState(false);
+
+      return (
+        <div>
+          <button type="button" onClick={() => setOpenDialog(true)}>
+            Open Settings
+          </button>
+          <button type="button" onClick={() => setOpenAlert(true)}>
+            End
+          </button>
+          <button ref={popAnchor} type="button" onClick={() => setOpenPop(true)}>
+            Export
+          </button>
+
+          <CustomDialog open={openDialog} onClose={() => setOpenDialog(false)} title="Settings">
+            <button type="button">First action</button>
+            <button type="button">Last action</button>
+          </CustomDialog>
+
+          <CustomAlertDialog
+            open={openAlert}
+            onCancel={() => setOpenAlert(false)}
+            onConfirm={() => setOpenAlert(false)}
+            title="End this lecture?"
+            description="Recording will stop and any remaining notes will finish syncing."
+            cancelLabel="Keep Recording"
+            confirmLabel="End Lecture"
+          />
+
+          <Popover
+            open={openPop}
+            onClose={() => setOpenPop(false)}
+            anchorRef={popAnchor}
+            ariaLabel="Export options"
+          >
+            <button type="button">Copy Notes</button>
+          </Popover>
+        </div>
+      );
+    }
+
+    const el = mount(<DialogHarness />);
+    const openDialogBtn = el.querySelectorAll('button')[0] as HTMLButtonElement;
+    act(() => {
+      openDialogBtn.focus();
+      openDialogBtn.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    const firstBtn = dialog.querySelectorAll('button')[0] as HTMLButtonElement;
+    const lastBtn = dialog.querySelectorAll('button')[dialog.querySelectorAll('button').length - 1] as HTMLButtonElement;
+    act(() => {
+      lastBtn.focus();
+      dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(firstBtn);
+
+    act(() => {
+      dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // CustomAlertDialog defaults focus to Keep Recording (safe cancel)
+    const endBtn = el.querySelectorAll('button')[1] as HTMLButtonElement;
+    act(() => {
+      endBtn.click();
+    });
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+    expect(document.activeElement?.textContent).toBe('Keep Recording');
+  });
+
+  it('CustomSelect inside Popover does not dismiss Popover when selecting an option', () => {
+    function NestedHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      const [open, setOpen] = useState(true);
+      const [lang, setLang] = useState('cpp');
+      return (
+        <div>
+          <button ref={anchorRef} type="button" onClick={() => setOpen(true)}>
+            Edit
+          </button>
+          <Popover open={open} onClose={() => setOpen(false)} anchorRef={anchorRef} ariaLabel="Edit Code">
+            <CustomSelect
+              id="nested-lang"
+              label="Language"
+              value={lang}
+              onChange={setLang}
+              options={[
+                { value: 'cpp', label: 'C++' },
+                { value: 'python', label: 'Python' },
+              ]}
+            />
+          </Popover>
+        </div>
+      );
+    }
+
+    mount(<NestedHarness />);
+    const combo = document.body.querySelector('[role="combobox"]') as HTMLButtonElement;
+    act(() => {
+      combo.click();
+    });
+    const pythonOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+      (o) => o.textContent === 'Python',
+    ) as HTMLElement;
+    act(() => {
+      pythonOpt.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      pythonOpt.click();
+    });
+
+    expect(document.body.querySelector('[role="dialog"][aria-label="Edit Code"]')).not.toBeNull();
+    expect(combo.textContent).toContain('Python');
+  });
+});

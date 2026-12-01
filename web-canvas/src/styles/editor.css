@@ -1,0 +1,277 @@
+/* Living Editor Canvas & Diff Choreography Styles */
+
+.vn-canvas-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.vn-editor-prose {
+  max-width: 70ch;
+  width: 100%;
+  margin-inline: auto;
+  padding: 24px 20px 72px;
+  font-size: 1rem;
+  line-height: 1.65;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.vn-editor-prose .ProseMirror {
+  outline: none;
+  min-height: 240px;
+}
+
+/* Block Chrome Wrapper */
+.vn-block {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0 4px 10px;
+  border-left: 2px solid transparent;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 64px;
+}
+
+.vn-block[data-animating="true"] {
+  content-visibility: visible;
+}
+
+.vn-block[data-active-playback="true"],
+.vn-block[data-search-highlight="true"] {
+  border-left-color: var(--accent-text);
+  background-color: var(--accent-soft);
+  border-radius: 0 6px 6px 0;
+}
+
+.vn-block-content {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Always-visible margin timestamp (>= 44x44px hit target, zero hover-only dependency) */
+.vn-ts-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  opacity: 0.72;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+}
+
+.vn-ts-chip:hover,
+.vn-ts-chip:focus-visible {
+  opacity: 1;
+  background-color: var(--bg-subtle);
+}
+
+/* Typography Hierarchy */
+.vn-block-content h1 {
+  margin: 4px 0 8px;
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.25;
+  text-wrap: balance;
+  color: var(--text-primary);
+}
+
+.vn-block-content h2 {
+  margin: 24px 0 6px;
+  font-size: 1.3125rem;
+  font-weight: 600;
+  line-height: 1.3;
+  text-wrap: balance;
+  color: var(--text-primary);
+}
+
+.vn-block-content h3 {
+  margin: 16px 0 4px;
+  font-size: 1.09375rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-wrap: balance;
+  color: var(--text-primary);
+}
+
+.vn-block-content p {
+  margin: 4px 0;
+  font-size: 1rem;
+  font-weight: 400;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.vn-block-content ul {
+  margin: 4px 0;
+  padding-left: 22px;
+  list-style-type: disc;
+}
+
+.vn-block-content ol {
+  margin: 4px 0;
+  padding-left: 22px;
+  list-style-type: decimal;
+}
+
+.vn-block-content li {
+  margin: 3px 0;
+  line-height: 1.6;
+}
+
+.vn-block-content li p {
+  margin: 0;
+}
+
+.vn-block-content code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+}
+
+.vn-link {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.vn-divider-line {
+  width: 100%;
+  height: 1px;
+  margin: 18px 0;
+  border: 0;
+  background-color: var(--border-hairline);
+}
+
+/* Callout Node */
+.vn-callout {
+  border-left-width: 3px;
+  border-left-style: solid;
+  border-radius: 0 8px 8px 0;
+  padding: 10px 14px;
+  margin: 6px 0;
+}
+
+.vn-callout[data-kind="definition"] {
+  background-color: var(--callout-def-bg);
+  border-left-color: var(--callout-def-border);
+}
+
+.vn-callout[data-kind="warning"] {
+  background-color: var(--warning-bg);
+  border-left-color: var(--warning-border);
+}
+
+.vn-callout[data-kind="exam_tip"] {
+  background-color: var(--callout-tip-bg);
+  border-left-color: var(--callout-tip-border);
+}
+
+.vn-callout[data-kind="note"] {
+  background-color: var(--callout-note-bg);
+  border-left-color: var(--callout-note-border);
+}
+
+/* Code Block Node */
+.vn-code-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  overflow: hidden;
+  margin: 6px 0;
+}
+
+.vn-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 0 8px 0 12px;
+  background-color: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.vn-code-pre-wrap pre {
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  overflow-x: auto;
+  background-color: transparent !important;
+  font-family: var(--font-mono) !important;
+  font-size: 0.875rem !important;
+  line-height: 1.55 !important;
+}
+
+.vn-code-pre-wrap code {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  font-family: var(--font-mono) !important;
+}
+
+/* Math Block & Inline Math */
+.vn-math-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background-color: var(--bg-sidebar);
+  padding: 12px 14px;
+  margin: 6px 0;
+  overflow-x: auto;
+}
+
+.vn-math-fallback {
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+
+.vn-inline-math {
+  display: inline-block;
+  padding: 0 3px;
+  vertical-align: baseline;
+}
+
+/* 120Hz DiffEngine Overlays (GPU transform & opacity ONLY) */
+.vn-insert-bar {
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background-color: var(--accent-text);
+  pointer-events: none;
+}
+
+.vn-strike-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.vn-strike-bar {
+  position: absolute;
+  height: 1.5px;
+  background-color: var(--text-primary);
+  transform-origin: left center;
+  will-change: transform;
+}

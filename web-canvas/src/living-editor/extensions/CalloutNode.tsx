@@ -1,0 +1,117 @@
+import { mergeAttributes, Node } from '@tiptap/core';
+import {
+  NodeViewContent,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
+  type NodeViewProps,
+} from '@tiptap/react';
+import type { CalloutKind } from '../../bridge-client/types';
+import { Icon, type IconName } from '../../ui-primitives';
+import { formatTimestampMs } from '../types';
+
+export interface CalloutNodeOptions {
+  onSeekAudio: (audioStartMs: number) => void;
+}
+
+const CALLOUT_META: Record<CalloutKind, { label: string; icon: IconName; colorVar: string }> = {
+  definition: {
+    label: 'Definition',
+    icon: 'info',
+    colorVar: 'var(--callout-def-border)',
+  },
+  warning: {
+    label: 'Important',
+    icon: 'alert-triangle',
+    colorVar: 'var(--warning-text)',
+  },
+  exam_tip: {
+    label: 'Exam Tip',
+    icon: 'sparkles',
+    colorVar: 'var(--callout-tip-border)',
+  },
+  note: {
+    label: 'Note',
+    icon: 'file-text',
+    colorVar: 'var(--text-secondary)',
+  },
+};
+
+function CalloutView({ node, extension }: NodeViewProps) {
+  const kind = (node.attrs.calloutKind as CalloutKind) || 'note';
+  const meta = CALLOUT_META[kind] ?? CALLOUT_META.note;
+  const blockId = String(node.attrs.blockId ?? '');
+  const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
+  const status = String(node.attrs.status ?? 'stable');
+  const opts = extension.options as CalloutNodeOptions;
+  const formattedTs = formatTimestampMs(audioStartMs);
+
+  return (
+    <NodeViewWrapper
+      as="div"
+      className="vn-block"
+      data-block-id={blockId}
+      data-block-status={status}
+      data-audio-start-ms={String(audioStartMs)}
+    >
+      <div className="vn-block-content">
+        <div className="vn-callout" data-kind={kind}>
+          <div
+            contentEditable={false}
+            className="mb-1 flex items-center gap-1.5 text-[13px] font-semibold"
+            style={{ color: meta.colorVar }}
+          >
+            <Icon name={meta.icon} size={15} />
+            <span>{meta.label}</span>
+          </div>
+          <NodeViewContent className="text-[15px] leading-[1.6]" />
+        </div>
+      </div>
+
+      <button
+        type="button"
+        contentEditable={false}
+        className="vn-ts-chip"
+        aria-label={`Play audio from ${formattedTs}`}
+        onClick={() => opts.onSeekAudio(audioStartMs)}
+      >
+        {formattedTs}
+      </button>
+    </NodeViewWrapper>
+  );
+}
+
+export const CalloutNode = Node.create<CalloutNodeOptions>({
+  name: 'callout',
+  group: 'block',
+  content: 'inline*',
+
+  addOptions() {
+    return {
+      onSeekAudio: () => {},
+    };
+  },
+
+  addAttributes() {
+    return {
+      calloutKind: {
+        default: 'note',
+        parseHTML: (el) => el.getAttribute('data-callout-kind') ?? 'note',
+        renderHTML: (attrs) => ({
+          'data-callout-kind': String(attrs.calloutKind ?? 'note'),
+        }),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-callout]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['div', mergeAttributes(HTMLAttributes, { 'data-callout': 'true' }), 0];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(CalloutView);
+  },
+});

@@ -1,0 +1,260 @@
+import { expect, test } from '@playwright/test';
+
+test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
+  test('Flow A & B: Settings test connection + New Course + Start Lecture in <= 2 taps', async ({
+    page,
+  }) => {
+    await page.goto('/');
+
+    const width = page.viewportSize()?.width ?? 1244;
+    if (width < 960) {
+      await page.getByRole('button', { name: 'Show sidebar' }).click();
+    }
+    await page.getByRole('button', { name: 'Settings' }).first().click();
+    await page.getByRole('button', { name: 'Test Connection' }).click();
+    await expect(page.getByText('Connected (2.1s)')).toBeVisible();
+    await page.getByRole('button', { name: 'Save' }).click();
+
+    if (width < 960 && (await page.getByRole('button', { name: 'Hide sidebar' }).isVisible())) {
+      await page.getByRole('button', { name: 'Hide sidebar' }).click();
+    }
+
+    // Create Course -> Start Lecture
+    await page.getByRole('button', { name: 'New Course' }).click();
+    await page.getByLabel('Course Name').fill('Algorithms');
+    await page.getByLabel('Topic Keywords').fill('AVL tree, Big-O');
+    await page.getByRole('button', { name: 'Create Course' }).click();
+
+    await expect(page.getByRole('heading', { name: 'No lectures yet' })).toBeVisible();
+    await page.getByRole('button', { name: 'Start Lecture' }).click();
+    await expect(page.getByText('Listening quietly...')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Binary Search & Complexity' })).toBeVisible({
+      timeout: 5000,
+    });
+  });
+
+  test('UX-7 & UX-8: 0.0px scroll jump when scrolled up during live inserts + retract + reduced motion', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    // Inject 18 blocks into a live lecture so the scroll container overflows cleanly
+    await page.evaluate(() => {
+      const blocks = Array.from({ length: 18 }, (_, i) => ({
+        id: `scroll_b_${i}`,
+        lectureId: 'lec_scroll',
+        sortKey: `a${String(i).padStart(2, '0')}`,
+        type: 'paragraph',
+        contentMd: `Paragraph ${i + 1}: Explaining balanced search trees and asymptotic bounds in detail.`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: i * 5000,
+        audioEndMs: (i + 1) * 5000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: Date.now(),
+      }));
+
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_scroll',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_scroll',
+          lectures: [
+            {
+              id: 'lec_scroll',
+              courseId: 'c_scroll',
+              title: 'Scroll Anchor Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 90_000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: 'lec_scroll',
+          blocks,
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_scroll',
+            captureState: 'RECORDING',
+            elapsedMs: 90_000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+    });
+
+    await expect(page.getByText('Paragraph 18:')).toBeVisible();
+
+    // Scroll to top (away from live edge)
+    const initialTop = await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      scroller.scrollTop = 40;
+      scroller.dispatchEvent(new Event('scroll'));
+      return scroller.scrollTop;
+    });
+    expect(initialTop).toBe(40);
+    await expect(page.getByRole('button', { name: 'Jump to live' })).toBeVisible();
+
+    // Inject 5 inserts + 1 retract at bottom
+    await page.evaluate(() => {
+      const mutations: unknown[] = [];
+      for (let i = 0; i < 5; i++) {
+        mutations.push({
+          type: 'insert',
+          afterBlockId: i === 0 ? 'scroll_b_17' : `scroll_ins_${i - 1}`,
+          block: {
+            id: `scroll_ins_${i}`,
+            lectureId: 'lec_scroll',
+            sortKey: `z${i}`,
+            type: 'paragraph',
+            contentMd: `Live appended line ${i + 1}`,
+            codeLang: null,
+            calloutKind: null,
+            audioStartMs: 95_000 + i * 2000,
+            audioEndMs: 97_000 + i * 2000,
+            status: 'draft',
+            supersededBy: null,
+            revision: 2,
+            updatedAt: Date.now(),
+          },
+        });
+      }
+      mutations.push({
+        type: 'retract',
+        blockId: 'scroll_b_16',
+        reason: 'Corrected',
+        supersededBy: null,
+      });
+
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_scroll',
+          revision: 2,
+          mutations,
+        },
+      });
+    });
+
+    // Scroll position must remain locked at 40 with 0.0px unexpected jump
+    const afterTop = await page.evaluate(() => {
+      const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
+      return scroller.scrollTop;
+    });
+    expect(afterTop).toBe(40);
+
+    // Wait for retract animation (~1000ms) -> retracted block removed from DOM
+    await expect(page.locator('[data-block-id="scroll_b_16"]')).toHaveCount(0, { timeout: 3000 });
+
+    // Click Jump to live -> returns to bottom
+    await page.getByRole('button', { name: 'Jump to live' }).click();
+    await expect(page.getByText('Live appended line 5')).toBeVisible();
+
+    // Verify reduced motion preference works cleanly
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_scroll',
+          revision: 3,
+          mutations: [{ type: 'retract', blockId: 'scroll_b_15', reason: 'Reduced motion check' }],
+        },
+      });
+    });
+    await expect(page.locator('[data-block-id="scroll_b_15"]')).toHaveCount(0, { timeout: 1000 });
+  });
+
+  test('Flow E & F (UX-9): Audio replay bar, Read/Edit Math & Code popovers, Export, and Search', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    // Tap block timestamp [02:35] -> AudioPlayerBar opens & plays
+    await page.getByRole('button', { name: 'Play audio from 02:35' }).click();
+    const player = page.getByRole('region', { name: 'Audio player' });
+    await expect(player).toBeVisible();
+
+    const slider = player.getByRole('slider', { name: 'Audio position' });
+    await slider.focus();
+    await page.keyboard.press('ArrowRight');
+
+    await player.getByRole('combobox', { name: 'Playback speed' }).click();
+    await page.getByRole('option', { name: '1.5x' }).click();
+    await expect(player.getByRole('combobox', { name: 'Playback speed' })).toContainText('1.5x');
+
+    // Switch Read -> Edit and edit Math formula via Popover
+    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page
+      .locator('[data-block-id="blk_7"]')
+      .getByRole('button', { name: 'Edit math formula' })
+      .click();
+    await expect(page.getByText('Edit Math Formula')).toBeVisible();
+    await page.getByRole('textbox', { name: 'Formula' }).fill('T(n) = O(n \\log n)');
+    await page.getByRole('button', { name: 'Done' }).click();
+
+    // Edit Code block via Popover
+    await page
+      .locator('[data-block-id="blk_8"]')
+      .getByRole('button', { name: 'Edit code block' })
+      .click();
+    await expect(page.getByText('Edit Code')).toBeVisible();
+    await page.getByRole('combobox', { name: 'Language' }).click();
+    await page.getByRole('option', { name: 'Python' }).click();
+    await page.getByRole('textbox', { name: 'Code' }).fill('def height(node):\n    return 0');
+    await page.getByRole('button', { name: 'Done' }).click();
+    await expect(page.locator('[data-block-id="blk_8"]')).toContainText('Python');
+
+    // Export Popover
+    await page.getByRole('button', { name: 'Export' }).click();
+    await page.getByRole('button', { name: 'Copy Notes' }).click();
+    await expect(page.getByRole('button', { name: 'Copied' })).toBeVisible();
+
+    // Flow F Search (Vietnamese unaccented query)
+    const width = page.viewportSize()?.width ?? 1244;
+    if (width < 960) {
+      await page.getByRole('button', { name: 'Show sidebar' }).click();
+    }
+    await page.getByPlaceholder('Search notes...').fill('duong di');
+    await expect(
+      page
+        .getByRole('complementary', { name: 'Course navigation' })
+        .getByText('Balanced Search Trees & Graph Paths'),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Clear search' }).click();
+  });
+});
