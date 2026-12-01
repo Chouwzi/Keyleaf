@@ -124,4 +124,9 @@ data class SearchHit(
     val snippet: String,
     val audioStartMs: Long,
     val rank: Double,
-)
+) {
+    init {
+        require(audioStartMs >= 0L) { "audioStartMs must be non-negative" }
+        require(rank.isFinite()) { "rank must be finite" }
+    }
+}

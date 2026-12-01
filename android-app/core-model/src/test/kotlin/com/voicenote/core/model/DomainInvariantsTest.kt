@@ -214,6 +214,228 @@ class DomainInvariantsTest {
         assertFailsWith<IllegalArgumentException> {
             PlaybackProgress(positionMs = 0L, durationMs = 1000L, speed = 0f)
         }
+        assertFailsWith<IllegalArgumentException> {
+            PlaybackProgress(positionMs = 0L, durationMs = 1000L, speed = Float.POSITIVE_INFINITY)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            PlaybackProgress(positionMs = 0L, durationMs = 1000L, speed = Float.NaN)
+        }
+    }
+
+    @Test
+    fun audioTelemetryAndStatusRejectNonFiniteRmsDbAndNegativeCounters() {
+        assertFailsWith<IllegalArgumentException> {
+            AudioStatusPayload(
+                lectureId = "l_1",
+                captureState = CaptureState.RECORDING,
+                elapsedMs = 1000L,
+                rmsDb = Float.NEGATIVE_INFINITY,
+                pendingChunks = 0,
+                isSilenced = false,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AudioStatusPayload(
+                lectureId = "l_1",
+                captureState = CaptureState.RECORDING,
+                elapsedMs = 1000L,
+                rmsDb = Float.NaN,
+                pendingChunks = 0,
+                isSilenced = false,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AudioStatusPayload(
+                lectureId = "l_1",
+                captureState = CaptureState.RECORDING,
+                elapsedMs = -1L,
+                rmsDb = -20f,
+                pendingChunks = 0,
+                isSilenced = false,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AudioStatusPayload(
+                lectureId = "l_1",
+                captureState = CaptureState.RECORDING,
+                elapsedMs = 0L,
+                rmsDb = -20f,
+                pendingChunks = -1,
+                isSilenced = false,
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            AudioTelemetry(
+                lectureId = "l_1",
+                captureState = CaptureState.RECORDING,
+                elapsedMs = 0L,
+                rmsDb = Float.NEGATIVE_INFINITY,
+                isSpeechActive = false,
+                isSilenced = false,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AudioTelemetry(
+                lectureId = "l_1",
+                captureState = CaptureState.RECORDING,
+                elapsedMs = -5L,
+                rmsDb = -18f,
+                isSpeechActive = true,
+                isSilenced = false,
+            )
+        }
+    }
+
+    @Test
+    fun masterAudioSummaryAndSearchHitRejectInvalidBoundaries() {
+        assertFailsWith<IllegalArgumentException> {
+            MasterAudioSummary(
+                lectureId = "   ",
+                masterFilePath = "/data/master.ogg",
+                totalDurationMs = 1000L,
+                totalBytes = 2048L,
+                segmentsEmitted = 1L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            MasterAudioSummary(
+                lectureId = "l_1",
+                masterFilePath = "/data/master.ogg",
+                totalDurationMs = -1L,
+                totalBytes = 2048L,
+                segmentsEmitted = 1L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            MasterAudioSummary(
+                lectureId = "l_1",
+                masterFilePath = "/data/master.ogg",
+                totalDurationMs = 1000L,
+                totalBytes = -1L,
+                segmentsEmitted = 1L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            MasterAudioSummary(
+                lectureId = "l_1",
+                masterFilePath = "/data/master.ogg",
+                totalDurationMs = 1000L,
+                totalBytes = 2048L,
+                segmentsEmitted = -1L,
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            SearchHit(
+                blockId = "b_1",
+                lectureId = "l_1",
+                courseId = "c_1",
+                lectureTitle = "L1",
+                courseTitle = "C1",
+                blockType = BlockType.PARAGRAPH,
+                snippet = "snippet",
+                audioStartMs = 0L,
+                rank = Double.NaN,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SearchHit(
+                blockId = "b_1",
+                lectureId = "l_1",
+                courseId = "c_1",
+                lectureTitle = "L1",
+                courseTitle = "C1",
+                blockType = BlockType.PARAGRAPH,
+                snippet = "snippet",
+                audioStartMs = -1L,
+                rank = -1.0,
+            )
+        }
+    }
+
+    @Test
+    fun sanitizedBlockMutationsAndReplacementSpecRejectInvalidBoundsAndBlankIds() {
+        assertFailsWith<IllegalArgumentException> {
+            ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "text",
+                audioStartMs = -1L,
+                audioEndMs = 1000L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ReplacementSpec(
+                type = BlockType.PARAGRAPH,
+                contentMd = "text",
+                audioStartMs = 2000L,
+                audioEndMs = 1000L,
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "text",
+                audioStartMs = 2000L,
+                audioEndMs = 1000L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "text",
+                audioStartMs = -10L,
+                audioEndMs = 1000L,
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "  ",
+                type = BlockType.PARAGRAPH,
+                contentMd = "text",
+                audioStartMs = 0L,
+                audioEndMs = 1000L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "b_1",
+                type = BlockType.PARAGRAPH,
+                contentMd = "text",
+                audioStartMs = 500L,
+                audioEndMs = 400L,
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.AppendLines(
+                targetBlockId = "",
+                appendedMd = "more",
+                audioEndMs = 1000L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.AppendLines(
+                targetBlockId = "b_1",
+                appendedMd = "more",
+                audioEndMs = -1L,
+            )
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.UpdateBlock(
+                targetBlockId = " ",
+                contentMd = "updated",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "",
+                reason = "duplicate",
+            )
+        }
     }
 
     @Test

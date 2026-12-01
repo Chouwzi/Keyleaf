@@ -17,7 +17,12 @@ data class AudioTelemetry(
     val rmsDb: Float,
     val isSpeechActive: Boolean,
     val isSilenced: Boolean,
-)
+) {
+    init {
+        require(elapsedMs >= 0L) { "elapsedMs must be non-negative" }
+        require(rmsDb.isFinite()) { "rmsDb must be finite" }
+    }
+}
 
 @Serializable
 data class SegmentReadyEvent(
@@ -46,7 +51,14 @@ data class MasterAudioSummary(
     val totalDurationMs: Long,
     val totalBytes: Long,
     val segmentsEmitted: Long,
-)
+) {
+    init {
+        require(lectureId.isNotBlank()) { "MasterAudioSummary lectureId must not be blank" }
+        require(totalDurationMs >= 0L) { "totalDurationMs must be non-negative" }
+        require(totalBytes >= 0L) { "totalBytes must be non-negative" }
+        require(segmentsEmitted >= 0L) { "segmentsEmitted must be non-negative" }
+    }
+}
 
 @Serializable
 data class PlaybackProgress(
@@ -59,6 +71,6 @@ data class PlaybackProgress(
     init {
         require(positionMs >= 0L) { "positionMs must be non-negative" }
         require(durationMs >= 0L) { "durationMs must be non-negative" }
-        require(speed > 0f) { "speed must be positive" }
+        require(speed.isFinite() && speed > 0f) { "speed must be finite and positive" }
     }
 }

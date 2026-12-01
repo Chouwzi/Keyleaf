@@ -50,7 +50,12 @@ data class ReplacementSpec(
     val audioStartMs: Long,
     val audioEndMs: Long,
     val targetStatus: BlockStatus = BlockStatus.STABLE,
-)
+) {
+    init {
+        require(audioStartMs >= 0L) { "audioStartMs must be non-negative" }
+        require(audioEndMs >= audioStartMs) { "audioEndMs must be >= audioStartMs" }
+    }
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @JsonClassDiscriminator("op")
@@ -67,7 +72,12 @@ sealed interface SanitizedBlockMutation {
         val audioStartMs: Long,
         val audioEndMs: Long,
         val targetStatus: BlockStatus = BlockStatus.DRAFT,
-    ) : SanitizedBlockMutation
+    ) : SanitizedBlockMutation {
+        init {
+            require(audioStartMs >= 0L) { "audioStartMs must be non-negative" }
+            require(audioEndMs >= audioStartMs) { "audioEndMs must be >= audioStartMs" }
+        }
+    }
 
     @Serializable
     @SerialName("insert_after")
@@ -81,7 +91,13 @@ sealed interface SanitizedBlockMutation {
         val audioStartMs: Long,
         val audioEndMs: Long,
         val targetStatus: BlockStatus = BlockStatus.DRAFT,
-    ) : SanitizedBlockMutation
+    ) : SanitizedBlockMutation {
+        init {
+            require(afterBlockId.isNotBlank()) { "afterBlockId must not be blank" }
+            require(audioStartMs >= 0L) { "audioStartMs must be non-negative" }
+            require(audioEndMs >= audioStartMs) { "audioEndMs must be >= audioStartMs" }
+        }
+    }
 
     @Serializable
     @SerialName("append_lines")
@@ -89,7 +105,12 @@ sealed interface SanitizedBlockMutation {
         val targetBlockId: String,
         val appendedMd: String,
         val audioEndMs: Long,
-    ) : SanitizedBlockMutation
+    ) : SanitizedBlockMutation {
+        init {
+            require(targetBlockId.isNotBlank()) { "targetBlockId must not be blank" }
+            require(audioEndMs >= 0L) { "audioEndMs must be non-negative" }
+        }
+    }
 
     @Serializable
     @SerialName("update_block")
@@ -100,7 +121,11 @@ sealed interface SanitizedBlockMutation {
         val codeLang: String? = null,
         val calloutKind: CalloutKind? = null,
         val targetStatus: BlockStatus? = null,
-    ) : SanitizedBlockMutation
+    ) : SanitizedBlockMutation {
+        init {
+            require(targetBlockId.isNotBlank()) { "targetBlockId must not be blank" }
+        }
+    }
 
     @Serializable
     @SerialName("retract_block")
@@ -108,7 +133,11 @@ sealed interface SanitizedBlockMutation {
         val targetBlockId: String,
         val reason: String? = null,
         val replacement: ReplacementSpec? = null,
-    ) : SanitizedBlockMutation
+    ) : SanitizedBlockMutation {
+        init {
+            require(targetBlockId.isNotBlank()) { "targetBlockId must not be blank" }
+        }
+    }
 }
 
 @Serializable

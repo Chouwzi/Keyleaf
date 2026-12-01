@@ -19,7 +19,13 @@ data class AudioStatusPayload(
     val rmsDb: Float,
     val pendingChunks: Int,
     val isSilenced: Boolean,
-)
+) {
+    init {
+        require(elapsedMs >= 0L) { "elapsedMs must be non-negative" }
+        require(rmsDb.isFinite()) { "rmsDb must be finite" }
+        require(pendingChunks >= 0) { "pendingChunks must be non-negative" }
+    }
+}
 
 @Serializable
 enum class ExportMode {
