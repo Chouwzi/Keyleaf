@@ -2170,4 +2170,407 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       ),
     ).toEqual(['y', 'c1', 'after_tail']);
   });
+
+  it('E1g: cancelling pending replacement while preceding block is retracting resolves dependent insert to live predecessor or prepends', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Preceding p0' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Target r1' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Tail c1' });
+    const r1New = makeBlock({ id: 'r1_new', sortKey: 'a1', contentMd: 'Replacement r1_new', revision: 3 });
+    const y = makeBlock({ id: 'y', sortKey: 'a2', contentMd: 'Dependent y after r1_new', revision: 4 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, c1], null);
+
+    // t=0ms: retract(p0)
+    await renderWith([r1, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+    });
+
+    // t=500ms: replace(r1 -> r1_new)
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    await renderWith([r1New, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'replace', retractedBlockId: 'r1', replacement: r1New }],
+    });
+
+    // t=800ms (while p0 is in Phase 3 collapse): insert(y after r1_new) + retract(r1_new)
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await renderWith([y, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [
+        { type: 'insert', afterBlockId: 'r1_new', block: y },
+        { type: 'retract', blockId: 'r1_new', reason: 'Cancelled replacement' },
+      ],
+    });
+
+    // Drain all retract & insert phases
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['y', 'c1']);
+  });
+
+  it('E1h: cancelling pending replacement while preceding block is mid-replace anchors dependent insert to preceding replacement', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Preceding p0' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a1', contentMd: 'Target r1' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Tail c1' });
+    const p0New = makeBlock({ id: 'p0_new', sortKey: 'a0', contentMd: 'Replacement p0_new', revision: 2 });
+    const r1New = makeBlock({ id: 'r1_new', sortKey: 'a1', contentMd: 'Replacement r1_new', revision: 3 });
+    const y = makeBlock({ id: 'y', sortKey: 'a2', contentMd: 'Dependent y after r1_new', revision: 4 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, r1, c1], null);
+
+    // t=0ms: replace(p0 -> p0_new)
+    await renderWith([p0New, r1, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'p0', replacement: p0New }],
+    });
+
+    // t=20ms: replace(r1 -> r1_new)
+    await act(async () => {
+      vi.advanceTimersByTime(20);
+    });
+    await renderWith([p0New, r1New, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'replace', retractedBlockId: 'r1', replacement: r1New }],
+    });
+
+    // t=800ms (while p0 is in Phase 3 collapse): insert(y after r1_new) + retract(r1_new)
+    await act(async () => {
+      vi.advanceTimersByTime(780);
+    });
+    await renderWith([p0New, y, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [
+        { type: 'insert', afterBlockId: 'r1_new', block: y },
+        { type: 'retract', blockId: 'r1_new', reason: 'Cancelled replacement' },
+      ],
+    });
+
+    // Drain all retract & insert phases
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0_new', 'y', 'c1']);
+  });
+
+  it('E1h deferred-insert variant: cancelling deferred insert whose afterBlockId is mid-replace preserves order after swap', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Preceding p0' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Tail c1' });
+    const p0New = makeBlock({ id: 'p0_new', sortKey: 'a0', contentMd: 'Replacement p0_new', revision: 2 });
+    const x = makeBlock({ id: 'x', sortKey: 'a1', contentMd: 'Deferred x after p0', revision: 3 });
+    const y = makeBlock({ id: 'y', sortKey: 'a2', contentMd: 'Dependent y after x', revision: 4 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, c1], null);
+    await renderWith([p0New, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'p0', replacement: p0New }],
+    });
+
+    // t=800ms (during p0 Phase 3): insert(x after p0) is deferred, then insert(y after x) + retract(x)
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    await renderWith([p0New, x, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'p0', block: x }],
+    });
+    await renderWith([p0New, y, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [
+        { type: 'insert', afterBlockId: 'x', block: y },
+        { type: 'retract', blockId: 'x', reason: 'Cancelled deferred x' },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['p0_new', 'y', 'c1']);
+  });
+
+  it('E1g deferred-insert variant: cancelling deferred insert whose afterBlockId is retracting preserves prepend/live anchor', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a0', contentMd: 'Preceding p0' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a3', contentMd: 'Tail c1' });
+    const x = makeBlock({ id: 'x', sortKey: 'a1', contentMd: 'Deferred x after p0', revision: 3 });
+    const y = makeBlock({ id: 'y', sortKey: 'a2', contentMd: 'Dependent y after x', revision: 4 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([p0, c1], null);
+    await renderWith([c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'p0', reason: 'Retracting p0' }],
+    });
+
+    // t=800ms (during p0 Phase 3): insert(x after p0) is deferred, then insert(y after x) + retract(x)
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    await renderWith([x, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'insert', afterBlockId: 'p0', block: x }],
+    });
+    await renderWith([y, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [
+        { type: 'insert', afterBlockId: 'x', block: y },
+        { type: 'retract', blockId: 'x', reason: 'Cancelled deferred x' },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['y', 'c1']);
+  });
+
+  it('E1g non-zero index and reverse same-batch retract: skips retracting predecessor to live ancestor or prepends', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const a0 = makeBlock({ id: 'a0', sortKey: 'a0', contentMd: 'Live ancestor a0' });
+    const p0 = makeBlock({ id: 'p0', sortKey: 'a1', contentMd: 'Retracting p0' });
+    const r1 = makeBlock({ id: 'r1', sortKey: 'a2', contentMd: 'Target r1' });
+    const c1 = makeBlock({ id: 'c1', sortKey: 'a4', contentMd: 'Tail c1' });
+    const r1New = makeBlock({ id: 'r1_new', sortKey: 'a2', contentMd: 'Replacement r1_new', revision: 3 });
+    const y = makeBlock({ id: 'y', sortKey: 'a3', contentMd: 'Dependent y', revision: 4 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    // Case A: non-zero index retract(p0) at 0ms -> replace(r1 -> r1_new) at 500ms -> [insert(y, r1_new), retract(r1_new)] at 800ms
+    await renderWith([a0, p0, r1, c1], null);
+    await renderWith([a0, r1, c1], {
+      lectureId: 'lec_1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    await renderWith([a0, r1New, c1], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'replace', retractedBlockId: 'r1', replacement: r1New }],
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await renderWith([a0, y, c1], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [
+        { type: 'insert', afterBlockId: 'r1_new', block: y },
+        { type: 'retract', blockId: 'r1_new', reason: 'Cancelled replacement' },
+      ],
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['a0', 'y', 'c1']);
+
+    // Case B: reverse same-batch [insert(y2, afterBlockId: r2_new), retract(r2_new), retract(y)]
+    const r2 = makeBlock({ id: 'r2', sortKey: 'a5', contentMd: 'Target r2', revision: 5 });
+    const r2New = makeBlock({ id: 'r2_new', sortKey: 'a5', contentMd: 'Replacement r2_new', revision: 6 });
+    const y2 = makeBlock({ id: 'y2', sortKey: 'a6', contentMd: 'Dependent y2', revision: 7 });
+
+    await renderWith([a0, y, r2, c1], {
+      lectureId: 'lec_1',
+      revision: 5,
+      mutations: [{ type: 'insert', afterBlockId: 'y', block: r2 }],
+    });
+    await renderWith([a0, y, r2New, c1], {
+      lectureId: 'lec_1',
+      revision: 6,
+      mutations: [{ type: 'replace', retractedBlockId: 'r2', replacement: r2New }],
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    await renderWith([a0, y2, c1], {
+      lectureId: 'lec_1',
+      revision: 7,
+      mutations: [
+        { type: 'insert', afterBlockId: 'r2_new', block: y2 },
+        { type: 'retract', blockId: 'r2_new', reason: 'Cancelled r2_new' },
+        { type: 'retract', blockId: 'y', reason: 'Removed y in same batch' },
+      ],
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(
+      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    ).toEqual(['a0', 'y2', 'c1']);
+  });
 });

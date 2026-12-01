@@ -505,4 +505,32 @@ describe('DiffEngine retract deduplication, serialization, and batching', () => 
     engine.dispose();
     reducedEngine.dispose();
   });
+
+  it('isRetracting reflects active retract window and clears after commit or dispose', () => {
+    const p0 = makeBlockEl('p0', 0, 52);
+    const r1 = makeBlockEl('r1', 52, 52);
+    container.append(p0, r1);
+
+    const engine = new DiffEngine({ getContainer: () => container });
+    expect(engine.isRetracting('r1')).toBe(false);
+
+    engine.animateRetract('r1', () => {
+      r1.remove();
+    });
+    expect(engine.isRetracting('r1')).toBe(true);
+    expect(engine.isRetracting('p0')).toBe(false);
+
+    vi.advanceTimersByTime(800);
+    expect(engine.isRetracting('r1')).toBe(true);
+
+    vi.advanceTimersByTime(250);
+    expect(engine.isRetracting('r1')).toBe(false);
+
+    engine.animateRetract('p0', () => {
+      p0.remove();
+    });
+    expect(engine.isRetracting('p0')).toBe(true);
+    engine.dispose();
+    expect(engine.isRetracting('p0')).toBe(false);
+  });
 });

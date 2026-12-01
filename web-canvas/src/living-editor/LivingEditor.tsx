@@ -347,9 +347,11 @@ export function LivingEditor({
 
     const engine = diffEngineRef.current;
     const retractBatch: RetractRequest[] = [];
+    const queuedRetractIds = new Set<string>();
     const flushRetractBatch = () => {
       if (retractBatch.length === 0) return;
       const items = retractBatch.splice(0, retractBatch.length);
+      queuedRetractIds.clear();
       if (engine) {
         engine.animateRetractBatch(items);
       } else {
@@ -357,6 +359,56 @@ export function LivingEditor({
           item.onCommitDelete();
         }
       }
+    };
+
+    const isRetractingWithoutReplacement = (blockId: string): boolean =>
+      !retractedSlotRef.current.has(blockId) &&
+      (queuedRetractIds.has(blockId) || Boolean(engine?.isRetracting(blockId)));
+
+    const resolvePrecedingLiveAnchor = (
+      doc: typeof editor.state.doc,
+      targetId: string,
+    ): { found: boolean; prevBlockId: string | null } => {
+      let targetIdx = -1;
+      for (let i = 0; i < doc.childCount; i += 1) {
+        if (doc.child(i).attrs.blockId === targetId) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) {
+        return { found: false, prevBlockId: null };
+      }
+      for (let i = targetIdx - 1; i >= 0; i -= 1) {
+        const candId = doc.child(i).attrs.blockId ? String(doc.child(i).attrs.blockId) : null;
+        if (!candId) continue;
+        const replacingId = retractedSlotRef.current.get(candId);
+        if (replacingId) {
+          return { found: true, prevBlockId: replacingId };
+        }
+        if (isRetractingWithoutReplacement(candId)) {
+          continue;
+        }
+        return { found: true, prevBlockId: candId };
+      }
+      return { found: true, prevBlockId: null };
+    };
+
+    const resolveAnchorThroughLiveState = (
+      doc: typeof editor.state.doc,
+      anchorId: string,
+    ): string | null => {
+      const replacingId = retractedSlotRef.current.get(anchorId);
+      if (replacingId) {
+        return replacingId;
+      }
+      if (isRetractingWithoutReplacement(anchorId)) {
+        const resolved = resolvePrecedingLiveAnchor(doc, anchorId);
+        if (resolved.found) {
+          return resolved.prevBlockId;
+        }
+      }
+      return anchorId;
     };
 
     const resolveEffectiveAfterTarget = (
@@ -430,7 +482,7 @@ export function LivingEditor({
         case 'retract': {
           const pendingRep = pendingReplacementsRef.current.get(delta.blockId);
           if (pendingRep) {
-            const { found, prevBlockId } = findPrecedingBlockId(
+            const { found, prevBlockId } = resolvePrecedingLiveAnchor(
               editor.state.doc,
               pendingRep.retractedBlockId,
             );
@@ -449,19 +501,35 @@ export function LivingEditor({
               cancelledDeferred.afterBlockId &&
               cancelledDeferred.afterBlockId !== delta.blockId
             ) {
-              replacedDeferredRef.current.set(delta.blockId, cancelledDeferred.afterBlockId);
+              const resolvedAnchor = resolveAnchorThroughLiveState(
+                editor.state.doc,
+                cancelledDeferred.afterBlockId,
+              );
+              if (resolvedAnchor !== delta.blockId) {
+                replacedDeferredRef.current.set(delta.blockId, resolvedAnchor);
+              }
             }
             pendingDeferredInsertsRef.current.delete(delta.blockId);
             break;
           }
-          retractBatch.push({
-            blockId: delta.blockId,
-            onCommitDelete: () => {
-              if (editor.isDestroyed) return;
-              deleteBlockFromEditor(editor, delta.blockId);
-              scrollAnchorRef.current?.refreshObservedBlocks();
-            },
-          });
+          if (!queuedRetractIds.has(delta.blockId)) {
+            const { found, prevBlockId } = resolvePrecedingLiveAnchor(
+              editor.state.doc,
+              delta.blockId,
+            );
+            if (found && prevBlockId !== delta.blockId) {
+              replacedDeferredRef.current.set(delta.blockId, prevBlockId);
+            }
+            queuedRetractIds.add(delta.blockId);
+            retractBatch.push({
+              blockId: delta.blockId,
+              onCommitDelete: () => {
+                if (editor.isDestroyed) return;
+                deleteBlockFromEditor(editor, delta.blockId);
+                scrollAnchorRef.current?.refreshObservedBlocks();
+              },
+            });
+          }
           break;
         }
         case 'replace': {
@@ -518,6 +586,9 @@ export function LivingEditor({
                 : undefined;
               if (activeRepId) {
                 pendingReplacementsRef.current.delete(activeRepId);
+                if (activeRepId !== delta.retractedBlockId) {
+                  replacedDeferredRef.current.set(delta.retractedBlockId, activeRepId);
+                }
               }
 
               if (pendingEntry) {

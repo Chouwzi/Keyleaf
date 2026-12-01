@@ -128,6 +128,10 @@ export class DiffEngine {
     return this.pendingInserts.some((item) => item.blockId === blockId);
   }
 
+  isRetracting(blockId: string): boolean {
+    return this.retractingBlockIds.has(blockId);
+  }
+
   replacePendingInsert(oldBlockId: string, newBlockId: string): boolean {
     const item = this.pendingInserts.find((entry) => entry.blockId === oldBlockId);
     if (!item) return false;
