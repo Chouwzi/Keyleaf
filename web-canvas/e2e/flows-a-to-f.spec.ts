@@ -2447,5 +2447,96 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
       ),
     );
     expect(s10Ids).toEqual(['s10_p0', 's10_cb1', 's10_x_new', 's10_c1']);
+
+    // E1f: retract(r1) at 0ms -> at 800ms [insert(x, afterBlockId: p0), insert(y, afterBlockId: x), retract(x)] -> ['e1f_p0', 'e1f_y', 'e1f_c1']
+    await page.evaluate(
+      (msg) => {
+        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      },
+      makeHydrate('lec_e1f', [
+        { id: 'e1f_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1f anchor.' },
+        { id: 'e1f_r1', sortKey: 'a1', type: 'paragraph', contentMd: 'E1f retracting.' },
+        { id: 'e1f_c1', sortKey: 'a3', type: 'paragraph', contentMd: 'E1f tail.' },
+      ]),
+    );
+    await expect(page.locator('[data-block-id="e1f_c1"]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const hook = (
+        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__voiceNoteMock;
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_e1f',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'e1f_r1', reason: 'Corrected' }],
+        },
+      });
+      setTimeout(() => {
+        hook.pushKotlinMessage({
+          type: 'ApplyPatchOps',
+          requestId: null,
+          payload: {
+            lectureId: 'lec_e1f',
+            revision: 3,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 'e1f_p0',
+                block: {
+                  id: 'e1f_x',
+                  lectureId: 'lec_e1f',
+                  sortKey: 'a1',
+                  type: 'paragraph',
+                  contentMd: 'Draft x cancelled while deferred',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 2000,
+                  audioEndMs: 3000,
+                  status: 'draft',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'insert',
+                afterBlockId: 'e1f_x',
+                block: {
+                  id: 'e1f_y',
+                  lectureId: 'lec_e1f',
+                  sortKey: 'a2',
+                  type: 'paragraph',
+                  contentMd: 'Dependent y anchored to x',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 3000,
+                  audioEndMs: 4000,
+                  status: 'stable',
+                  supersededBy: null,
+                  revision: 3,
+                  updatedAt: Date.now(),
+                },
+              },
+              {
+                type: 'retract',
+                blockId: 'e1f_x',
+                reason: 'Cancelled before drain',
+              },
+            ],
+          },
+        });
+      }, 800);
+    });
+    await expect(page.locator('[data-block-id="e1f_y"]')).toBeVisible({ timeout: 3000 });
+    await page.waitForTimeout(350);
+    const e1fIds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    );
+    expect(e1fIds).toEqual(['e1f_p0', 'e1f_y', 'e1f_c1']);
   });
 });

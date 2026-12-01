@@ -139,7 +139,7 @@ export function LivingEditor({
   const pendingDeferredInsertsRef = useRef<
     Map<string, { block: NoteBlock; blockId: string; afterBlockId?: string | null }>
   >(new Map());
-  const replacedDeferredRef = useRef<Map<string, string>>(new Map());
+  const replacedDeferredRef = useRef<Map<string, string | null>>(new Map());
 
   const editor = useEditor({
     editable: mode === 'edit',
@@ -359,17 +359,27 @@ export function LivingEditor({
       }
     };
 
-    const resolveEffectiveAfterId = (
+    const resolveEffectiveAfterTarget = (
       rawAfterId: string | null | undefined,
-    ): string | null | undefined => {
-      if (!rawAfterId) return rawAfterId;
-      let candidate = rawAfterId;
-      const visited = new Set<string>();
-      while (replacedDeferredRef.current.has(candidate) && !visited.has(candidate)) {
-        visited.add(candidate);
-        candidate = replacedDeferredRef.current.get(candidate)!;
+    ): { afterBlockId: string | null | undefined; prependIfNull: boolean } => {
+      if (!rawAfterId) {
+        return { afterBlockId: rawAfterId, prependIfNull: false };
       }
-      return pendingReplacementsRef.current.get(candidate)?.retractedBlockId ?? candidate;
+      let candidate: string | null = rawAfterId;
+      const visited = new Set<string>();
+      while (candidate && replacedDeferredRef.current.has(candidate) && !visited.has(candidate)) {
+        visited.add(candidate);
+        const mapped = replacedDeferredRef.current.get(candidate);
+        if (mapped === null) {
+          return { afterBlockId: null, prependIfNull: true };
+        }
+        candidate = mapped ?? null;
+      }
+      const pendingRep = candidate ? pendingReplacementsRef.current.get(candidate) : undefined;
+      return {
+        afterBlockId: pendingRep?.retractedBlockId ?? candidate,
+        prependIfNull: false,
+      };
     };
 
     for (const delta of pendingPatch.mutations) {
@@ -387,15 +397,19 @@ export function LivingEditor({
               const latest = pendingDeferredInsertsRef.current.get(currentId);
               pendingDeferredInsertsRef.current.delete(currentId);
               if (editor.isDestroyed) return;
-              const effectiveAfterId = resolveEffectiveAfterId(
+              const resolved = resolveEffectiveAfterTarget(
                 latest?.afterBlockId ?? delta.afterBlockId,
               );
-              insertBlockIntoEditor(editor, latest?.block ?? delta.block, effectiveAfterId);
+              insertBlockIntoEditor(editor, latest?.block ?? delta.block, resolved.afterBlockId, {
+                prependIfNull: resolved.prependIfNull,
+              });
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
-            const effectiveAfterId = resolveEffectiveAfterId(delta.afterBlockId);
-            insertBlockIntoEditor(editor, delta.block, effectiveAfterId);
+            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId);
+            insertBlockIntoEditor(editor, delta.block, resolved.afterBlockId, {
+              prependIfNull: resolved.prependIfNull,
+            });
             scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
           }
           break;
@@ -416,16 +430,27 @@ export function LivingEditor({
         case 'retract': {
           const pendingRep = pendingReplacementsRef.current.get(delta.blockId);
           if (pendingRep) {
+            const { found, prevBlockId } = findPrecedingBlockId(
+              editor.state.doc,
+              pendingRep.retractedBlockId,
+            );
+            if (found && prevBlockId !== delta.blockId) {
+              replacedDeferredRef.current.set(delta.blockId, prevBlockId);
+            }
             pendingReplacementsRef.current.delete(delta.blockId);
             if (retractedSlotRef.current.get(pendingRep.retractedBlockId) === delta.blockId) {
               retractedSlotRef.current.delete(pendingRep.retractedBlockId);
             }
             break;
           }
-          if (
-            pendingDeferredInsertsRef.current.has(delta.blockId) &&
-            engine?.cancelPendingInsert(delta.blockId)
-          ) {
+          const cancelledDeferred = pendingDeferredInsertsRef.current.get(delta.blockId);
+          if (cancelledDeferred && engine?.cancelPendingInsert(delta.blockId)) {
+            if (
+              cancelledDeferred.afterBlockId &&
+              cancelledDeferred.afterBlockId !== delta.blockId
+            ) {
+              replacedDeferredRef.current.set(delta.blockId, cancelledDeferred.afterBlockId);
+            }
             pendingDeferredInsertsRef.current.delete(delta.blockId);
             break;
           }
@@ -497,6 +522,7 @@ export function LivingEditor({
 
               if (pendingEntry) {
                 engine.animateInsert(pendingEntry.block.id, () => {
+                  if (editor.isDestroyed) return;
                   insertBlockIntoEditor(editor, pendingEntry.block, prevBlockId, {
                     prependIfNull: found && prevBlockId === null,
                   });
