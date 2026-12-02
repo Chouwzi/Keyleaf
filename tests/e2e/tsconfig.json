@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noUncheckedIndexedAccess": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "playwright.config.ts",
+    "contract.spec.ts",
+    "helpers/**/*.ts",
+    "fixtures/**/*.ts",
+    "tier1/**/*.ts",
+    "tier2/**/*.ts",
+    "tier3/**/*.ts",
+    "tier4/**/*.ts",
+    "tier5/**/*.ts"
+  ]
+}

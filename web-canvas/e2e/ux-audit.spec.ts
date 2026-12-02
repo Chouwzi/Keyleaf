@@ -1,0 +1,367 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const BANNED_UI_TERMS = [
+  /\bVAD\b/i,
+  /\bSilero\b/i,
+  /\bFTS5\b/i,
+  /\bSQLite\b/i,
+  /\bOutbox\b/i,
+  /\bFIFO\b/,
+  /\bDrainer\b/i,
+  /\bExpected Revision\b/i,
+  /\bOpus\b/i,
+  /\bOgg\b/i,
+  /\bCodec\b/i,
+  /\bBitrate\b/i,
+  /\bdBFS\b/i,
+  /\bWebMessage/i,
+  /\bRenderProcessGone\b/i,
+  /\bIdle Consolidator\b/i,
+  /\bSingle Live Writer\b/i,
+  /\bPrompt Hint\b/i,
+  /\bGlossary Hint\b/i,
+  /\bSystem Prompt\b/i,
+  /\bContext Window\b/i,
+  /\bProseMirror\b/i,
+  /\bTipTap\b/i,
+  /\bNodeView\b/i,
+  /\bRaw TeX\b/i,
+  /\bBase URL\b/i,
+  /\bAPI Key\b/i,
+  /\bBearer\b/i,
+  /\bLatency\b/i,
+  /\bStacktrace\b/i,
+  /\bRing Buffer\b/i,
+  /\bFsync\b/i,
+  /\bMuxer\b/i,
+  /\bCloudflare Access\b/i,
+  /\bCF-Access\b/i,
+  /\bDead-letter\b/i,
+  /\bisClientSilenced\b/i,
+  /\bWake Lock\b/i,
+  /\bForeground Service\b/i,
+  /\bLive Model\b/i,
+  /\bConsolidator Model\b/i,
+];
+
+const EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[▶↓🎙🔴✅⚠️]/u;
+
+async function auditCurrentSurface(page: Page, checkContentForJargon = true): Promise<void> {
+  // UX-2: Zero emojis
+  const bodyText = await page.evaluate(() => document.body.innerText);
+  expect(EMOJI_REGEX.test(bodyText)).toBe(false);
+
+  // UX-1: Zero banned jargon in visible UI chrome (and aria-label / placeholder)
+  const chromeStrings = await page.evaluate(() => {
+    const attrs: string[] = [];
+    document.querySelectorAll('[aria-label], [placeholder]').forEach((el) => {
+      const aria = el.getAttribute('aria-label');
+      const ph = el.getAttribute('placeholder');
+      if (aria) attrs.push(aria);
+      if (ph) attrs.push(ph);
+    });
+    const chromeNodes = Array.from(
+      document.querySelectorAll('header, aside, [role="dialog"], [role="alertdialog"], [role="status"], [role="alert"], button'),
+    ).map((el) => (el as HTMLElement).innerText || '');
+    return [...attrs, ...chromeNodes];
+  });
+
+  if (checkContentForJargon) {
+    chromeStrings.push(bodyText);
+  }
+  const jargonViolations: string[] = [];
+  for (const text of chromeStrings) {
+    for (const pat of BANNED_UI_TERMS) {
+      if (pat.test(text)) {
+        jargonViolations.push(`Banned jargon ${pat} in "${text.slice(0, 120)}"`);
+      }
+    }
+  }
+  expect(jargonViolations).toEqual([]);
+
+  // UX-3: Zero native select / checkbox / range
+  const nativeCount = await page
+    .locator('select, input[type="checkbox"], input[type="range"]')
+    .count();
+  expect(nativeCount).toBe(0);
+
+  // UX-4: Zero gradients on UI surfaces
+  const hasGradient = await page.evaluate(() => {
+    const els = Array.from(document.querySelectorAll('header, aside, button, [role="dialog"], [role="alertdialog"]'));
+    return els.some((el) => {
+      const bg = getComputedStyle(el).backgroundImage;
+      return bg.includes('gradient(');
+    });
+  });
+  expect(hasGradient).toBe(false);
+
+  // UX-5: Zero horizontal overflow
+  const hasHorizontalOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  );
+  expect(hasHorizontalOverflow).toBe(false);
+
+  // UX-6: All visible interactive controls >= 44x44px
+  const undersized = await page.evaluate(() => {
+    const controls = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        'button, [role="button"], [role="switch"], [role="slider"], [role="radio"], [role="combobox"], input, textarea',
+      ),
+    );
+    const bad: Array<{ label: string; width: number; height: number }> = [];
+    for (const el of controls) {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+      if (rect.width < 43.5 || rect.height < 43.5) {
+        bad.push({
+          label: el.getAttribute('aria-label') || el.textContent?.trim() || el.tagName,
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        });
+      }
+    }
+    return bad;
+  });
+  expect(undersized, `Undersized touch targets: ${JSON.stringify(undersized)}`).toEqual([]);
+}
+
+test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', () => {
+  test('audits Empty state, Demo workspace, Live Recording, Settings, and AlertDialog in Light & Dark', async ({
+    page,
+  }) => {
+    const externalRequests: string[] = [];
+    page.on('request', (req) => {
+      const url = req.url();
+      if (!url.startsWith('http://127.0.0.1:') && !url.startsWith('data:') && !url.startsWith('blob:')) {
+        externalRequests.push(url);
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'Ready for your first lecture' })).toBeVisible();
+
+    const width = page.viewportSize()?.width ?? 1244;
+    if (width >= 960) {
+      await expect(page.getByRole('complementary', { name: 'Course navigation' })).toBeVisible();
+    } else {
+      await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeVisible();
+    }
+
+    await auditCurrentSurface(page, true);
+
+    // Seed demo workspace and check Light + Dark themes
+    await page.evaluate(() => {
+      (window as unknown as { __voiceNoteMock: { seedDemoWorkspace: () => void } }).__voiceNoteMock.seedDemoWorkspace();
+    });
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+    await auditCurrentSurface(page, false);
+
+    // Verify zero duplicate 00:00 timestamp chips inside list items
+    expect(await page.locator('li .vn-ts-chip').count()).toBe(0);
+
+    // Verify Light Mode WCAG AA contrast >= 4.5:1 on .vn-ts-chip and Exam Tip header
+    const lightContrasts = await page.evaluate(() => {
+      const parseRgba = (css: string): [number, number, number, number] => {
+        const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        if (!m) return [0, 0, 0, 1];
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? Number(m[4]) : 1];
+      };
+      const luminance = (rgb: [number, number, number]) => {
+        const c = rgb.map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+      };
+      const contrastRatio = (fg: [number, number, number, number], opacity: number, bg: [number, number, number]) => {
+        const a = fg[3] * opacity;
+        const comp: [number, number, number] = [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+        ];
+        const l1 = luminance(comp);
+        const l2 = luminance(bg);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+
+      const ts = document.querySelector('.vn-ts-chip') as HTMLElement;
+      const tsStyle = getComputedStyle(ts);
+      const tsFg = parseRgba(tsStyle.color);
+      const tsOp = Number(tsStyle.opacity || '1');
+      const tsContrast = contrastRatio(tsFg, tsOp, [255, 255, 255]);
+      const tsActiveContrast = contrastRatio(tsFg, tsOp, [239, 246, 255]);
+
+      const tipCard = document.querySelector('.vn-callout[data-kind="exam_tip"]') as HTMLElement;
+      const tipHeader = tipCard.querySelector('div') as HTMLElement;
+      const tipFg = parseRgba(getComputedStyle(tipHeader).color);
+      const tipBgRaw = parseRgba(getComputedStyle(tipCard).backgroundColor);
+      const tipContrast = contrastRatio(tipFg, Number(getComputedStyle(tipHeader).opacity || '1'), [
+        tipBgRaw[0],
+        tipBgRaw[1],
+        tipBgRaw[2],
+      ]);
+
+      return { tsContrast, tsActiveContrast, tipContrast };
+    });
+    expect(lightContrasts.tsContrast).toBeGreaterThanOrEqual(4.5);
+    expect(lightContrasts.tsActiveContrast).toBeGreaterThanOrEqual(4.5);
+    expect(lightContrasts.tipContrast).toBeGreaterThanOrEqual(4.5);
+
+    // Switch to Edit mode and verify InlineMathView buttons >= 44x44px
+    await page.getByRole('radio', { name: 'Edit' }).click();
+    await expect(page.getByRole('button', { name: 'Edit math formula' }).first()).toBeVisible();
+    await auditCurrentSurface(page, false);
+    await page.getByRole('radio', { name: 'Read' }).click();
+
+    // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
+    if (width < 960) {
+      const showBtn = page.getByRole('button', { name: 'Show sidebar' });
+      await showBtn.click();
+      const drawerDialog = page.getByRole('dialog', { name: 'Lecture Notes' });
+      await expect(drawerDialog).toBeVisible();
+      await expect(drawerDialog).toHaveAttribute('aria-modal', 'true');
+      await page.keyboard.press('Tab');
+      const focusInside = await page.evaluate(() =>
+        Boolean(document.activeElement?.closest('[role="dialog"][aria-label="Lecture Notes"]')),
+      );
+      expect(focusInside).toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(drawerDialog).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
+    }
+
+    // Toggle Dark mode and verify colors change cleanly
+    const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    expect(darkBg).not.toBe(lightBg);
+    await auditCurrentSurface(page, false);
+
+    // Open Settings dialog (via Show sidebar if compact, or directly)
+    if (width < 960) {
+      await page.getByRole('button', { name: 'Show sidebar' }).click();
+    }
+    await page.getByRole('button', { name: 'Settings' }).first().click();
+    await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible();
+    await page.getByRole('button', { name: 'Private Access' }).click();
+    await auditCurrentSurface(page, true);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
+
+    if (width < 960) {
+      const hideSidebar = page.getByRole('button', { name: 'Hide sidebar' });
+      if (await hideSidebar.isVisible()) {
+        await hideSidebar.click();
+      }
+    }
+
+    // Start Lecture & verify Pause / End spacing >= 12px and End confirmation dialog
+    await page.getByRole('button', { name: 'Start Lecture' }).click();
+    const pauseBtn = page.getByRole('button', { name: 'Pause' });
+    const endBtn = page.getByRole('button', { name: 'End' });
+    await expect(pauseBtn).toBeVisible();
+    await expect(endBtn).toBeVisible();
+
+    const pauseBox = await pauseBtn.boundingBox();
+    const endBox = await endBtn.boundingBox();
+    expect(pauseBox).not.toBeNull();
+    expect(endBox).not.toBeNull();
+    if (pauseBox && endBox && Math.abs(pauseBox.y - endBox.y) < 10) {
+      expect(endBox.x - (pauseBox.x + pauseBox.width)).toBeGreaterThanOrEqual(11.5);
+    }
+
+    await auditCurrentSurface(page, true);
+
+    await endBtn.click();
+    await expect(page.getByRole('alertdialog')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Keep Recording' })).toBeFocused();
+    await auditCurrentSurface(page, true);
+    await page.getByRole('button', { name: 'End Lecture' }).click();
+
+    expect(externalRequests).toEqual([]);
+  });
+
+  test('UX-4 regression: CodeBlockNode live Light <-> Dark <-> Light toggle updates Shiki colors with >= 4.5:1 contrast', async ({
+    page,
+  }) => {
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const measureCodeTokens = async () =>
+      page.evaluate(() => {
+        const parseRgba = (css: string): [number, number, number, number] => {
+          const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+          if (!m) return [0, 0, 0, 1];
+          return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? Number(m[4]) : 1];
+        };
+        const luminance = (rgb: [number, number, number]) => {
+          const c = rgb.map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+        };
+        const contrastRatio = (fg: [number, number, number], bg: [number, number, number]) => {
+          const l1 = luminance(fg);
+          const l2 = luminance(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+
+        const card = document.querySelector('[data-block-id="blk_8"] .vn-code-card') as HTMLElement;
+        const pre = document.querySelector('[data-block-id="blk_8"] pre.shiki') as HTMLElement;
+        const cardBg = parseRgba(getComputedStyle(card).backgroundColor);
+        const spans = Array.from(pre.querySelectorAll<HTMLElement>('span[style*="color"]'));
+        const tokens = spans.map((span) => {
+          const colorStr = getComputedStyle(span).color;
+          const fg = parseRgba(colorStr);
+          return {
+            text: span.textContent ?? '',
+            color: colorStr,
+            ratio: contrastRatio([fg[0], fg[1], fg[2]], [cardBg[0], cardBg[1], cardBg[2]]),
+          };
+        });
+        return {
+          preClass: pre.className,
+          cardBg: getComputedStyle(card).backgroundColor,
+          tokens,
+        };
+      });
+
+    // 1. Light mode initial state
+    const light = await measureCodeTokens();
+    expect(light.preClass).toContain('github-light');
+    expect(light.tokens.length).toBeGreaterThan(0);
+    for (const tok of light.tokens) {
+      expect(tok.ratio, `Light token "${tok.text}" (${tok.color}) on ${light.cardBg}`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // 2. Toggle Light -> Dark
+    await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-dark/);
+
+    const dark = await measureCodeTokens();
+    expect(dark.preClass).toContain('github-dark');
+    expect(dark.cardBg).toBe('rgb(22, 25, 32)');
+    expect(dark.tokens.length).toBeGreaterThan(0);
+    for (const tok of dark.tokens) {
+      expect(tok.color).not.toBe('rgb(36, 41, 46)');
+      expect(tok.ratio, `Dark token "${tok.text}" (${tok.color}) on ${dark.cardBg}`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // 3. Toggle Dark -> Light
+    await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-light/);
+
+    const backLight = await measureCodeTokens();
+    expect(backLight.preClass).toContain('github-light');
+    for (const tok of backLight.tokens) {
+      expect(tok.ratio, `Restored light token "${tok.text}" (${tok.color}) on ${backLight.cardBg}`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});

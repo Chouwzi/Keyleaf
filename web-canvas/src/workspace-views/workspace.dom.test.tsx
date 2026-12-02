@@ -1,0 +1,1967 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
+import { sanitizePlainError, WorkspaceShell } from './index';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+let bridge: NativeBridge | null = null;
+
+function mountShell(seedDemo = false): { el: HTMLElement; bridge: NativeBridge } {
+  const adapter = new BrowserMockAdapter({
+    targetWindow: window,
+    autoInstallHook: true,
+    seedDemo,
+  });
+  bridge = new NativeBridge(adapter);
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(<WorkspaceShell bridge={bridge!} />);
+  });
+  return { el: container, bridge };
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  bridge?.dispose();
+  bridge = null;
+  if (container) {
+    container.remove();
+    container = null;
+  }
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+  delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+});
+
+describe('workspace-views Flows A–F & UX safeguards', () => {
+  beforeEach(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('min-width: 960px'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  });
+
+  it('Flow A & B: launches into clean empty state, validates New Course, and starts lecture in <= 2 taps', () => {
+    const { el } = mountShell(false);
+
+    expect(el.textContent).toContain('Ready for your first lecture');
+    expect(el.textContent).toContain('Your notes and audio stay saved on this tablet.');
+
+    const newCourseBtn = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'New Course',
+    );
+    expect(newCourseBtn).toBeDefined();
+
+    act(() => {
+      newCourseBtn!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('New Course');
+    expect(dialog.textContent).toContain('Topic Keywords');
+
+    // Submit empty name shows inline validation
+    const createBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Create Course',
+    );
+    act(() => {
+      createBtn!.click();
+    });
+    expect(dialog.textContent).toContain('Enter a course name');
+
+    // Fill Course Name & submit
+    const nameInput = dialog.querySelector('#course-name-input') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(nameInput, 'Data Structures');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    act(() => {
+      createBtn!.click();
+    });
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(el.textContent).toContain('No lectures yet');
+
+    // Tap 1: Start Lecture
+    const startBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Start Lecture'),
+    );
+    expect(startBtn).toBeDefined();
+    act(() => {
+      startBtn!.click();
+    });
+
+    expect(el.textContent).toContain('Listening quietly...');
+    expect(el.textContent).toContain('Connected');
+  });
+
+  it('Flow C, D & E: reflects offline/silenced/syncing states and confirms End only when actively recording', () => {
+    vi.useFakeTimers();
+    const { el } = mountShell(true);
+
+    const startBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Start Lecture'),
+    );
+    act(() => {
+      startBtn!.click();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: {
+          setOfflineQueue: (pending: number, online?: boolean) => void;
+          setMicSilenced: (silenced: boolean) => void;
+        };
+      }
+    ).__voiceNoteMock;
+
+    // Syncing queue online
+    act(() => {
+      hook.setOfflineQueue(3, true);
+    });
+    expect(el.textContent).toContain('Syncing · 3 left');
+
+    // Offline with waiting clips
+    act(() => {
+      hook.setOfflineQueue(4, false);
+    });
+    expect(el.textContent).toContain('Saving locally · 4 waiting');
+
+    // Back online & cleared
+    act(() => {
+      hook.setOfflineQueue(0, true);
+    });
+    expect(el.textContent).toContain('Connected');
+
+    // End while recording opens CustomAlertDialog with Keep Recording focused
+    const endBtn = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'End',
+    );
+    act(() => {
+      endBtn!.click();
+    });
+    const alert = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alert).not.toBeNull();
+    expect(alert.textContent).toContain('End this lecture?');
+    expect(document.activeElement?.textContent).toBe('Keep Recording');
+
+    act(() => {
+      (document.activeElement as HTMLButtonElement).click();
+    });
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+
+    // Silenced mic banner appears
+    act(() => {
+      hook.setMicSilenced(true);
+    });
+    expect(el.textContent).toContain('Microphone paused by another app.');
+
+    // End while PAUSED stops immediately without confirmation
+    const endPausedBtn = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'End',
+    );
+    act(() => {
+      endPausedBtn!.click();
+    });
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', { timeout: 15_000 }, () => {
+    vi.useFakeTimers();
+    const { el } = mountShell(true);
+
+    const searchInput = el.querySelector('#sidebar-search') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, 'duong di');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(el.textContent).toContain('Balanced Search Trees & Graph Paths');
+
+    // Clear search
+    const clearBtn = el.querySelector('button[aria-label="Clear search"]') as HTMLButtonElement;
+    act(() => {
+      clearBtn.click();
+    });
+    expect(searchInput.value).toBe('');
+
+    // Open Settings and verify zero-jargon labels & Private Access accordion
+    const settingsBtn = el.querySelector('button[aria-label="Settings"]') as HTMLButtonElement;
+    act(() => {
+      settingsBtn.click();
+    });
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog.textContent).toContain('Server Address');
+    expect(dialog.textContent).toContain('Access Key');
+    expect(dialog.textContent).toContain('Fast Note Mode');
+    expect(dialog.textContent).toContain('Deep Summary Mode');
+
+    const privateBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Private Access'),
+    );
+    expect(privateBtn?.getAttribute('aria-expanded')).toBe('false');
+    act(() => {
+      privateBtn!.click();
+    });
+    expect(privateBtn?.getAttribute('aria-expanded')).toBe('true');
+    expect(dialog.textContent).toContain('Service ID');
+    expect(dialog.textContent).toContain('Service Secret');
+
+    // Plain error mapping
+    expect(sanitizePlainError('HTTP 401 Unauthorized: invalid bearer token')).toBe(
+      'Invalid access key.',
+    );
+    expect(sanitizePlainError('SSLHandshakeException: certificate expired')).toBe(
+      'Secure connection failed. Check your server address.',
+    );
+    expect(sanitizePlainError('SocketTimeoutException: timeout after 10000ms')).toBe(
+      'Server took too long to respond.',
+    );
+    expect(sanitizePlainError('HTTP/1.1 500 Internal Server Error')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('502 Bad Gateway')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('connect ETIMEDOUT 127.0.0.1:8045')).toBe(
+      'Server took too long to respond.',
+    );
+    expect(sanitizePlainError('getaddrinfo ENOTFOUND example.invalid')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(
+      sanitizePlainError(
+        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.voicenote.Main.run(Main.kt:10)',
+      ),
+    ).toBe('Could not reach server. Check the address or Wi-Fi.');
+    expect(sanitizePlainError('Unexpected EOF from upstream server')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('Copied')).toBe('Copied');
+    expect(sanitizePlainError('Connected (2.1s)')).toBe('Connected (2.1s)');
+    expect(sanitizePlainError('Could not save note file. Please try again.')).toBe(
+      'Could not save note file. Please try again.',
+    );
+    expect(sanitizePlainError('Disk permission error saving note file')).toBe(
+      'Could not save note file. Please try again.',
+    );
+  });
+
+  it('queues rapid consecutive ApplyPatchOps in FIFO order without dropping earlier patches', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      let resolveFn: ((v?: unknown) => void) | null = null;
+      const finished = new Promise((resolve) => {
+        resolveFn = resolve;
+      }) as unknown as Promise<Animation>;
+      return {
+        cancel: () => resolveFn?.(),
+        finish: () => resolveFn?.(),
+        finished,
+      } as unknown as Animation;
+    });
+
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const current = b.getSnapshot();
+    const lecId = current.activeLectureId!;
+    const rev = current.revision;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          revision: rev + 1,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: current.blocks.at(-1)?.id ?? null,
+              block: {
+                id: 'rapid_1',
+                lectureId: lecId,
+                sortKey: 'z1',
+                type: 'paragraph',
+                contentMd: 'Rapid patch one',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 300_000,
+                audioEndMs: 301_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 1,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          revision: rev + 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'rapid_1',
+              block: {
+                id: 'rapid_2',
+                lectureId: lecId,
+                sortKey: 'z2',
+                type: 'paragraph',
+                contentMd: 'Rapid patch two',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 301_000,
+                audioEndMs: 302_000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 1,
+                updatedAt: Date.now(),
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Rapid patch one');
+    expect(el.textContent).toContain('Rapid patch two');
+    expect(el.querySelectorAll('[data-block-id="rapid_1"] .vn-insert-bar')).toHaveLength(1);
+    expect(el.querySelectorAll('[data-block-id="rapid_2"] .vn-insert-bar')).toHaveLength(1);
+  });
+
+  it('compact (<960px) sidebar drawer exposes dialog a11y, New course aria-label, Tab trap, and Escape focus restore', () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const { el } = mountShell(true);
+    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
+
+    act(() => {
+      showBtn.focus();
+      showBtn.click();
+    });
+
+    const drawerDialog = el.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    expect(drawerDialog).not.toBeNull();
+    expect(drawerDialog.getAttribute('aria-label')).toBe('Lecture Notes');
+    expect(drawerDialog.querySelector('button[aria-label="New course"]')).not.toBeNull();
+
+    // Tab wraps within drawer dialog
+    const focusables = Array.from(drawerDialog.querySelectorAll<HTMLElement>('button, input'));
+    const lastFocusable = focusables.at(-1)!;
+    const firstFocusable = focusables[0]!;
+    act(() => {
+      lastFocusable.focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(drawerDialog.contains(document.activeElement)).toBe(true);
+    expect(firstFocusable).toBeDefined();
+
+    // Escape closes drawer and restores focus to Show sidebar
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+
+    expect(el.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+    const restoredShowBtn = el.querySelector('button[aria-label="Show sidebar"]');
+    expect(restoredShowBtn).not.toBeNull();
+    expect(document.activeElement).toBe(restoredShowBtn);
+  });
+
+  it('keeps retracted block and .vn-strike-layer alive in WorkspaceShell at t=150ms until ~1000ms completes', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const snap = b.getSnapshot();
+    const lecId = snap.activeLectureId!;
+    const targetId = snap.blocks[1]!.id;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          revision: snap.revision + 1,
+          mutations: [{ type: 'retract', blockId: targetId, reason: 'Corrected' }],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // At t=150ms, target block and .vn-strike-layer MUST still exist in DOM!
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(el.querySelector(`[data-block-id="${targetId}"]`)).not.toBeNull();
+    expect(el.querySelectorAll(`[data-block-id="${targetId}"] .vn-strike-layer`)).toHaveLength(1);
+
+    // At t=1050ms, target block is removed cleanly
+    await act(async () => {
+      vi.advanceTimersByTime(900);
+    });
+    expect(el.querySelector(`[data-block-id="${targetId}"]`)).toBeNull();
+  });
+
+  it('Tab while ConfirmDialogs alertdialog is open over compact CourseSidebar keeps focus inside alertdialog', () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const { el } = mountShell(true);
+    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    act(() => {
+      showBtn.click();
+    });
+
+    const courseOptsBtn = el.querySelector('button[aria-label^="Course options for "]') as HTMLButtonElement;
+    expect(courseOptsBtn).not.toBeNull();
+    act(() => {
+      courseOptsBtn.click();
+    });
+
+    const deleteCourseBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Delete',
+    ) as HTMLButtonElement;
+    expect(deleteCourseBtn).not.toBeUndefined();
+    act(() => {
+      deleteCourseBtn.click();
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+
+    const alertButtons = Array.from(alertDialog.querySelectorAll<HTMLButtonElement>('button'));
+    expect(alertButtons.length).toBeGreaterThanOrEqual(2);
+    act(() => {
+      alertButtons[0]!.focus();
+      alertButtons[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+
+    act(() => {
+      alertButtons[1]!.focus();
+      alertButtons[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it('keeps LivingEditor mounted during sole-block retract in RECORDING so strikethrough plays at 200ms and Listening for speech... appears after 1000ms', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_sole',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_sole',
+          lectures: [
+            {
+              id: 'lec_sole',
+              courseId: 'c_sole',
+              title: 'Sole Block Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 5000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: 'lec_sole',
+          blocks: [
+            {
+              id: 'p0',
+              lectureId: 'lec_sole',
+              sortKey: 'a0',
+              type: 'paragraph',
+              contentMd: 'Only block p0',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 0,
+              audioEndMs: 2000,
+              status: 'draft',
+              supersededBy: null,
+              revision: 1,
+              updatedAt: 1,
+            },
+          ],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_sole',
+            captureState: 'RECORDING',
+            elapsedMs: 5000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('[data-block-id="p0"]')).not.toBeNull();
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_sole',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Corrected' }],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // At 200ms: p0 MUST still be rendered with .vn-strike-layer and Listening for speech... MUST NOT appear yet
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(el.querySelector('[data-block-id="p0"]')).not.toBeNull();
+    expect(el.querySelectorAll('[data-block-id="p0"] .vn-strike-layer')).toHaveLength(1);
+    expect(el.textContent).not.toContain('Listening for speech...');
+
+    // After 1000ms collapse finishes: p0 removed and Listening for speech... appears
+    await act(async () => {
+      vi.advanceTimersByTime(950);
+    });
+    expect(el.querySelector('[data-block-id="p0"]')).toBeNull();
+    expect(el.textContent).toContain('Listening for speech...');
+  });
+
+  it('preserves replacedDeferredRef across sole-block retract during RECORDING for both 800ms and 1200ms head-prepend follow-ups', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+      { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
+      id,
+      lectureId,
+      sortKey,
+      type: 'paragraph' as const,
+      contentMd,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'draft' as const,
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    });
+
+    const hydrateSole = (lectureId: string) =>
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_hp',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_hp',
+          lectures: [
+            {
+              id: lectureId,
+              courseId: 'c_hp',
+              title: 'Head Prepend Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 5000,
+              audioPath: '',
+              status: 'RECORDING',
+            },
+          ],
+          activeLectureId: lectureId,
+          blocks: [mkBlock(lectureId, 'p0', 'a0', 'Retracted sole block')],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId,
+            captureState: 'RECORDING',
+            elapsedMs: 5000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+
+    const sendFollowUp = (lectureId: string) =>
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId,
+          revision: 3,
+          mutations: [
+            { type: 'insert', afterBlockId: 'p0', block: mkBlock(lectureId, 'r1', 'a1', 'Temp r1') },
+            { type: 'insert', afterBlockId: 'r1', block: mkBlock(lectureId, 'y1', 'a2', 'Child y1') },
+            { type: 'insert', afterBlockId: 'p0', block: mkBlock(lectureId, 'z', 'a0', 'Sibling z') },
+            { type: 'insert', afterBlockId: 'r1', block: mkBlock(lectureId, 'y2', 'a3', 'Child y2') },
+            { type: 'retract', blockId: 'r1', reason: 'Cancelled r1' },
+          ],
+        },
+      });
+
+    // Case A: Follow-up arrives at 800ms (mid-collapse)
+    await act(async () => {
+      hydrateSole('lec_hp_800');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_800',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+        },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    await act(async () => {
+      sendFollowUp('lec_hp_800');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2200);
+    });
+
+    const ids800 = Array.from(el.querySelectorAll('[data-block-id]')).map((n) =>
+      n.getAttribute('data-block-id'),
+    );
+    expect(ids800).toEqual(['z', 'y2', 'y1']);
+
+    // Case B: Follow-up arrives at 1200ms (after p0 finished collapsing and Listening for speech... appeared)
+    await act(async () => {
+      hydrateSole('lec_hp_1200');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_hp_1200',
+          revision: 2,
+          mutations: [{ type: 'retract', blockId: 'p0', reason: 'Removed p0' }],
+        },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+
+    await act(async () => {
+      sendFollowUp('lec_hp_1200');
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2200);
+    });
+
+    const ids1200 = Array.from(el.querySelectorAll('[data-block-id]')).map((n) =>
+      n.getAttribute('data-block-id'),
+    );
+    expect(ids1200).toEqual(['z', 'y2', 'y1']);
+    expect(el.textContent).not.toContain('Listening for speech...');
+  });
+
+  it('handles brand-new empty RECORDING lecture, cross-lecture empty switch, and RECORDING -> PAUSED -> IDLE transitions cleanly', async () => {
+    vi.useFakeTimers();
+    Element.prototype.animate = vi.fn(() => {
+      const finished = Promise.resolve() as unknown as Promise<Animation>;
+      return {
+        cancel: vi.fn(),
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const pushState = (
+      lectureId: string,
+      blocks: Array<{ id: string; sortKey: string; contentMd: string }>,
+      captureState: 'RECORDING' | 'PAUSED' | 'IDLE',
+      status: 'RECORDING' | 'PAUSED' | 'COMPLETED',
+    ) =>
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_trans',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_trans',
+          lectures: [
+            {
+              id: lectureId,
+              courseId: 'c_trans',
+              title: `Lecture ${lectureId}`,
+              startedAt: 1,
+              endedAt: status === 'COMPLETED' ? 2 : null,
+              durationMs: 2000,
+              audioPath: '',
+              status,
+            },
+          ],
+          activeLectureId: lectureId,
+          blocks: blocks.map((b) => ({
+            id: b.id,
+            lectureId,
+            sortKey: b.sortKey,
+            type: 'paragraph',
+            contentMd: b.contentMd,
+            codeLang: null,
+            calloutKind: null,
+            audioStartMs: 0,
+            audioEndMs: 1000,
+            status: 'draft',
+            supersededBy: null,
+            revision: 1,
+            updatedAt: 1,
+          })),
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: captureState === 'IDLE' ? null : lectureId,
+            captureState,
+            elapsedMs: 2000,
+            rmsDb: -20,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+
+    // 1. Brand-new RECORDING lecture with blocks: []
+    await act(async () => {
+      pushState('lec_new', [], 'RECORDING', 'RECORDING');
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+
+    // First insert b1 hides Listening for speech... and leaves 0 empty <p>
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ApplyPatchOps',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_new',
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: null,
+              block: {
+                id: 'b1',
+                lectureId: 'lec_new',
+                sortKey: 'a0',
+                type: 'paragraph',
+                contentMd: 'First block',
+                codeLang: null,
+                calloutKind: null,
+                audioStartMs: 0,
+                audioEndMs: 1000,
+                status: 'draft',
+                supersededBy: null,
+                revision: 2,
+                updatedAt: 1,
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(el.textContent).not.toContain('Listening for speech...');
+    expect(Array.from(el.querySelectorAll('[data-block-id]')).map((n) => n.getAttribute('data-block-id'))).toEqual(['b1']);
+    const emptyPs = Array.from(el.querySelectorAll('.ProseMirror p')).filter(
+      (p) => !p.closest('[data-block-id]') && (p.textContent ?? '').trim() === '',
+    );
+    expect(emptyPs).toHaveLength(0);
+
+    // 2. Switch to another empty RECORDING lecture -> resets cleanly
+    await act(async () => {
+      pushState('lec_empty_2', [], 'RECORDING', 'RECORDING');
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+    expect(el.querySelectorAll('[data-block-id]')).toHaveLength(0);
+
+    // 3. PAUSED -> IDLE (COMPLETED) when empty
+    await act(async () => {
+      pushState('lec_empty_2', [], 'PAUSED', 'PAUSED');
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('Listening for speech...');
+
+    await act(async () => {
+      pushState('lec_empty_2', [], 'IDLE', 'COMPLETED');
+      await Promise.resolve();
+    });
+    expect(el.textContent).not.toContain('Listening for speech...');
+    expect(el.querySelector('[role="radio"]')).not.toBeNull();
+  });
+
+  it('preserves all 12 plain connection error strings unaltered in sanitizePlainError', () => {
+    const approvedMessages = [
+      'Enter a valid server address.',
+      'Enter a fast note mode name.',
+      'Invalid access key.',
+      'Access denied. Check your access key.',
+      'Access denied. Check your access key or private access settings.',
+      'Selected note mode was not found on the server.',
+      'Server is busy right now. Please try again shortly.',
+      'Server had a temporary problem. Please try again.',
+      'Server returned an unexpected response.',
+      'Secure connection failed. Check your server address.',
+      'Server took too long to respond.',
+      'Could not reach server. Check the server address or Wi-Fi.',
+      'Could not reach server. Check the address or Wi-Fi.',
+      'Could not copy notes.',
+      'Could not save file on this tablet.',
+      'Could not save note file. Please try again.',
+    ];
+
+    for (const message of approvedMessages) {
+      expect(sanitizePlainError(message)).toBe(message);
+    }
+  });
+
+  it('displays failed ExportResult message briefly in LectureHeader and clears it after timeout', async () => {
+    vi.useFakeTimers();
+    const { el } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ExportResult',
+        requestId: 'exp-fail',
+        payload: {
+          ok: false,
+          mode: 'clipboard',
+          message: 'Could not copy notes.',
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Could not copy notes.');
+
+    await act(async () => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(el.textContent).not.toContain('Could not copy notes.');
+  });
+
+  it('restores focus to Course options trigger inside compact (<960px) drawer after cancelling Delete CustomAlertDialog', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const { el } = mountShell(true);
+    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    act(() => {
+      showBtn.click();
+    });
+
+    const courseOptsBtn = el.querySelector(
+      'button[aria-label^="Course options for "]',
+    ) as HTMLButtonElement;
+    expect(courseOptsBtn).not.toBeNull();
+    act(() => {
+      courseOptsBtn.click();
+    });
+
+    const deleteCourseBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Delete',
+    ) as HTMLButtonElement;
+    expect(deleteCourseBtn).toBeDefined();
+    act(() => {
+      deleteCourseBtn.click();
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+
+    const cancelBtn = Array.from(alertDialog.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Cancel',
+    );
+    expect(cancelBtn).toBeDefined();
+
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(courseOptsBtn);
+  });
+
+  it('renders AudioPlayerBar and hides TranscriptStrip during PAUSED break-time playback', async () => {
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_p',
+              title: 'Systems',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_p',
+          lectures: [
+            {
+              id: 'lec_paused',
+              courseId: 'c_p',
+              title: 'Paused Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 90_000,
+              audioPath: '/tmp/master.ogg',
+              status: 'PAUSED',
+            },
+          ],
+          activeLectureId: 'lec_paused',
+          blocks: [
+            {
+              id: 'b_p1',
+              lectureId: 'lec_paused',
+              sortKey: 'a0',
+              type: 'paragraph',
+              contentMd: 'Break review point',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 12_000,
+              audioEndMs: 18_000,
+              status: 'stable',
+              supersededBy: null,
+              revision: 1,
+              updatedAt: 1,
+            },
+          ],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_paused',
+            captureState: 'PAUSED',
+            elapsedMs: 20_000,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // Before playback starts, TranscriptStrip is visible and AudioPlayerBar is hidden
+    expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
+    expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
+
+    // PlaybackProgress opens AudioPlayerBar and hides TranscriptStrip so they never overlap
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'PlaybackProgress',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_paused',
+          positionMs: 12_000,
+          durationMs: 90_000,
+          isPlaying: true,
+          speed: 1.0,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('[aria-label="Audio player"]')).not.toBeNull();
+    expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
+    expect(el.querySelector('[aria-label="Live audio text"]')).toBeNull();
+  });
+
+  it('does not emit SearchQuery on whitespace-only sidebar search input and renders failed file ExportResult message verbatim', async () => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    const transport = {
+      send: (msg: unknown) => sent.push(msg),
+      subscribe: (listener: (msg: unknown) => void) => {
+        setTimeout(() => {
+          listener({
+            type: 'HydrateState',
+            payload: {
+              courses: [
+                {
+                  id: 'c_1',
+                  title: 'Algorithms',
+                  colorHex: '#2563EB',
+                  glossaryHint: '',
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ],
+              activeCourseId: 'c_1',
+              lectures: [
+                {
+                  id: 'l_1',
+                  courseId: 'c_1',
+                  title: 'Lec 1',
+                  startedAt: 1,
+                  endedAt: 2,
+                  durationMs: 1000,
+                  audioPath: '',
+                  status: 'COMPLETED',
+                },
+              ],
+              activeLectureId: 'l_1',
+              blocks: [],
+              revision: 1,
+              theme: 'light',
+              settings: {
+                baseUrl: 'http://127.0.0.1:8045/v1',
+                apiKey: 'sk-test',
+                liveModel: 'gemini-4-hydrogen-low',
+                consolidatorModel: 'gemini-4-hydrogen-medium',
+                cfAccessClientId: '',
+                cfAccessClientSecret: '',
+                theme: 'light',
+              },
+              audioStatus: {
+                lectureId: null,
+                captureState: 'IDLE',
+                elapsedMs: 0,
+                rmsDb: -60,
+                pendingChunks: 0,
+                isSilenced: false,
+              },
+              permissions: {
+                microphoneGranted: true,
+                notificationsGranted: true,
+                batteryUnrestricted: true,
+              },
+            },
+          });
+          listener({
+            type: 'ExportResult',
+            payload: {
+              ok: false,
+              mode: 'file',
+              message: 'Could not save note file. Please try again.',
+            },
+          });
+        }, 0);
+        return () => {};
+      },
+    };
+
+    const customBridge = new NativeBridge(transport as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<WorkspaceShell bridge={customBridge} />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+    });
+
+    expect(container.textContent).toContain('Could not save note file. Please try again.');
+    expect(container.textContent).not.toContain('Could not reach server');
+
+    const searchInput = container.querySelector('#sidebar-search') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, '   ');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(250);
+    });
+
+    expect(sent.some((m) => (m as { type?: string }).type === 'SearchQuery')).toBe(false);
+    customBridge.dispose();
+  });
+
+  it('does not clobber #sidebar-search back to "b" when typing "b " then clearing to "" inside 180ms debounce as stale SearchResults("b") arrives', async () => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    let emitKotlin: ((msg: unknown) => void) | null = null;
+    const transport = {
+      send: (msg: unknown) => sent.push(msg),
+      subscribe: (listener: (msg: unknown) => void) => {
+        emitKotlin = listener;
+        setTimeout(() => {
+          listener({
+            type: 'HydrateState',
+            payload: {
+              courses: [
+                {
+                  id: 'c_1',
+                  title: 'Algorithms',
+                  colorHex: '#2563EB',
+                  glossaryHint: '',
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ],
+              activeCourseId: 'c_1',
+              lectures: [
+                {
+                  id: 'l_1',
+                  courseId: 'c_1',
+                  title: 'Lec 1',
+                  startedAt: 1,
+                  endedAt: 2,
+                  durationMs: 1000,
+                  audioPath: '',
+                  status: 'COMPLETED',
+                },
+              ],
+              activeLectureId: 'l_1',
+              blocks: [],
+              revision: 1,
+              theme: 'light',
+              settings: {
+                baseUrl: 'http://127.0.0.1:8045/v1',
+                apiKey: 'sk-test',
+                liveModel: 'gemini-4-hydrogen-low',
+                consolidatorModel: 'gemini-4-hydrogen-medium',
+                cfAccessClientId: '',
+                cfAccessClientSecret: '',
+                theme: 'light',
+              },
+              audioStatus: {
+                lectureId: null,
+                captureState: 'IDLE',
+                elapsedMs: 0,
+                rmsDb: -60,
+                pendingChunks: 0,
+                isSilenced: false,
+              },
+              permissions: {
+                microphoneGranted: true,
+                notificationsGranted: true,
+                batteryUnrestricted: true,
+              },
+            },
+          });
+        }, 0);
+        return () => {};
+      },
+    };
+
+    const customBridge = new NativeBridge(transport as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<WorkspaceShell bridge={customBridge} />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+    });
+
+    const searchInput = container.querySelector('#sidebar-search') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+
+    // 1. User searches 'b' and receives results
+    await act(async () => {
+      setter?.call(searchInput, 'b');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(200);
+    });
+    const hit = {
+      blockId: 'blk_b',
+      lectureId: 'l_1',
+      courseId: 'c_1',
+      lectureTitle: 'Lec 1',
+      courseTitle: 'Algorithms',
+      blockType: 'paragraph',
+      snippet: 'Binary search tree',
+      audioStartMs: 1000,
+      rank: -1,
+    };
+    await act(async () => {
+      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+    });
+    expect(container.textContent).toContain('Binary search tree');
+
+    // 2. User types 'b ' then immediately clears to '' inside 180ms debounce
+    await act(async () => {
+      setter?.call(searchInput, 'b ');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(50);
+      setter?.call(searchInput, '');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Stale SearchResults({ query: 'b', hits: [hit] }) arrives
+    await act(async () => {
+      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+      vi.advanceTimersByTime(250);
+    });
+
+    expect(searchInput.value).toBe('');
+    expect(customBridge.getSnapshot().searchQuery).toBe('');
+    expect(customBridge.getSnapshot().searchHits).toEqual([]);
+    expect(container.textContent).toContain('Algorithms');
+    customBridge.dispose();
+  });
+
+  it('compact (<960px) sidebar auto-closes when selecting an empty course so Start Lecture is clickable in 2 taps, but stays open for a course with lectures', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const sent: unknown[] = [];
+    let emitKotlin: ((msg: unknown) => void) | null = null;
+    const cWithLec = {
+      id: 'c_with_lec',
+      title: 'Data Structures',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const cEmpty = {
+      id: 'c_empty',
+      title: 'Operating Systems',
+      colorHex: '#0F766E',
+      glossaryHint: '',
+      createdAt: 2,
+      updatedAt: 2,
+    };
+    const lec1 = {
+      id: 'lec_1',
+      courseId: 'c_with_lec',
+      title: 'Lecture 1',
+      startedAt: 1000,
+      endedAt: 2000,
+      durationMs: 60_000,
+      audioPath: '',
+      status: 'COMPLETED' as const,
+    };
+    const basePayload = {
+      courses: [cWithLec, cEmpty],
+      lectures: [lec1],
+      blocks: [],
+      revision: 1,
+      theme: 'light' as const,
+      settings: {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        apiKey: 'sk-test',
+        liveModel: 'gemini-4-hydrogen-low',
+        consolidatorModel: 'gemini-4-hydrogen-medium',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+        theme: 'light' as const,
+      },
+      audioStatus: {
+        lectureId: null,
+        captureState: 'IDLE' as const,
+        elapsedMs: 0,
+        rmsDb: -60,
+        pendingChunks: 0,
+        isSilenced: false,
+      },
+      permissions: {
+        microphoneGranted: true,
+        notificationsGranted: true,
+        batteryUnrestricted: true,
+      },
+    };
+
+    const transport = {
+      send: (msg: unknown) => sent.push(msg),
+      subscribe: (listener: (msg: unknown) => void) => {
+        emitKotlin = listener;
+        queueMicrotask(() => {
+          listener({
+            type: 'HydrateState',
+            payload: {
+              ...basePayload,
+              activeCourseId: cEmpty.id,
+              activeLectureId: null,
+            },
+          });
+        });
+        return () => {};
+      },
+    };
+
+    const customBridge = new NativeBridge(transport as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<WorkspaceShell bridge={customBridge} />);
+      await Promise.resolve();
+    });
+
+    // 1. Open drawer and select course WITH lectures -> drawer MUST stay open for lecture picking
+    const showBtn = container.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
+    await act(async () => {
+      showBtn.click();
+    });
+    expect(container.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+
+    const courseWithLecBtn = Array.from(container.querySelectorAll('aside button')).find((b) =>
+      b.textContent?.includes('Data Structures'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      courseWithLecBtn.click();
+      emitKotlin?.({
+        type: 'HydrateState',
+        payload: {
+          ...basePayload,
+          activeCourseId: cWithLec.id,
+          activeLectureId: lec1.id,
+        },
+      });
+    });
+    expect(container.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+
+    // 2. Select empty course (0 lectures) -> drawer MUST auto-close so Start Lecture is unobstructed
+    const emptyCourseBtn = Array.from(container.querySelectorAll('aside button')).find((b) =>
+      b.textContent?.includes('Operating Systems'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      emptyCourseBtn.click();
+      emitKotlin?.({
+        type: 'HydrateState',
+        payload: {
+          ...basePayload,
+          activeCourseId: cEmpty.id,
+          activeLectureId: null,
+        },
+      });
+    });
+    expect(container.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+
+    const startLectureBtn = Array.from(container.querySelectorAll('main button')).find((b) =>
+      b.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    expect(startLectureBtn).toBeDefined();
+    await act(async () => {
+      startLectureBtn.click();
+    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: 'StartLecture',
+        payload: expect.objectContaining({ courseId: cEmpty.id }),
+      }),
+    );
+
+    customBridge.dispose();
+  });
+
+  it('shows AudioPlayerBar and hides TranscriptStrip when PlaybackProgress arrives during active RECORDING', async () => {
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const snap = b.getSnapshot();
+    const lecId = snap.activeLectureId!;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'AudioStatus',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          captureState: 'RECORDING',
+          elapsedMs: 95_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+      });
+      hook.pushKotlinMessage({
+        type: 'LiveTranscript',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          text: 'Currently listening to live speech',
+          timestampMs: 95_000,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // Before PlaybackProgress: TranscriptStrip is visible, AudioPlayerBar is absent
+    expect(el.querySelector('[data-testid="live-transcript-text"]')).not.toBeNull();
+    expect(el.querySelector('button[aria-label="Pause audio"]')).toBeNull();
+
+    // PlaybackProgress arrives during active RECORDING -> AudioPlayerBar shows, TranscriptStrip hides
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'PlaybackProgress',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          positionMs: 91_920,
+          durationMs: 95_000,
+          isPlaying: true,
+          speed: 1.0,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('button[aria-label="Pause audio"]')).not.toBeNull();
+    expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="live-transcript-text"]')).toBeNull();
+  });
+
+  it('closes AudioPlayerBar and reveals TranscriptStrip immediately when StartLecture is triggered while playing back an existing lecture', async () => {
+    vi.useFakeTimers();
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const tsBtn = el.querySelector('button[aria-label="Play audio from 00:14"]') as HTMLButtonElement;
+    expect(tsBtn).not.toBeNull();
+    act(() => {
+      tsBtn.click();
+    });
+
+    expect(b.getSnapshot().playback.lectureId).toBe('lec_avl');
+    expect(el.querySelector('[aria-label="Audio player"]')).not.toBeNull();
+
+    const startBtn = Array.from(el.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    expect(startBtn).toBeDefined();
+
+    act(() => {
+      startBtn.click();
+    });
+
+    expect(b.getSnapshot().audioStatus.captureState).toBe('RECORDING');
+    expect(b.getSnapshot().playback.lectureId).toBeNull();
+    expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
+    expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
+  });
+
+  it('cross-lecture SearchHit click scrolls target offscreen block into view once async HydrateState renders it', async () => {
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    const { el } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const targetBlocks = Array.from({ length: 35 }, (_, idx) => ({
+      id: `blk_target_${idx}`,
+      lectureId: 'lec_target',
+      sortKey: String(idx).padStart(4, '0'),
+      type: 'paragraph' as const,
+      contentMd: idx === 30 ? 'Target theorem about Dijkstra shortest path' : `Paragraph ${idx}`,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: idx * 1000,
+      audioEndMs: (idx + 1) * 1000,
+      status: 'stable' as const,
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1000,
+    }));
+
+    // Hydrate initial lecture (lec_init) and emit SearchResults pointing to lec_target / blk_target_30
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_1',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_1',
+          lectures: [
+            {
+              id: 'lec_init',
+              courseId: 'c_1',
+              title: 'Lecture 1',
+              startedAt: 1,
+              endedAt: 2,
+              durationMs: 10000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+            {
+              id: 'lec_target',
+              courseId: 'c_1',
+              title: 'Lecture 2',
+              startedAt: 3,
+              endedAt: 4,
+              durationMs: 40000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+          ],
+          activeLectureId: 'lec_init',
+          blocks: [
+            {
+              id: 'blk_init_0',
+              lectureId: 'lec_init',
+              sortKey: '0000',
+              type: 'paragraph',
+              contentMd: 'Initial lecture note',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 0,
+              audioEndMs: 1000,
+              status: 'stable',
+              supersededBy: null,
+              revision: 1,
+              updatedAt: 1000,
+            },
+          ],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: null,
+            captureState: 'IDLE',
+            elapsedMs: 0,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const searchInput = el.querySelector('#sidebar-search') as HTMLInputElement;
+    vi.useFakeTimers();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, 'Dijkstra');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    vi.useRealTimers();
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'SearchResults',
+        requestId: null,
+        payload: {
+          query: 'Dijkstra',
+          hits: [
+            {
+              blockId: 'blk_target_30',
+              lectureId: 'lec_target',
+              courseId: 'c_1',
+              lectureTitle: 'Lecture 2',
+              courseTitle: 'Algorithms',
+              blockType: 'paragraph',
+              snippet: 'Target theorem about Dijkstra shortest path',
+              audioStartMs: 30000,
+              rank: -1,
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    scrollIntoViewMock.mockClear();
+
+    const hitBtn = Array.from(el.querySelectorAll('aside button')).find((btn) =>
+      btn.textContent?.includes('Dijkstra'),
+    ) as HTMLButtonElement;
+    expect(hitBtn).toBeDefined();
+
+    await act(async () => {
+      hitBtn.click();
+      await Promise.resolve();
+    });
+
+    // Simulate async native HydrateState arriving for lec_target
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_1',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_1',
+          lectures: [
+            {
+              id: 'lec_init',
+              courseId: 'c_1',
+              title: 'Lecture 1',
+              startedAt: 1,
+              endedAt: 2,
+              durationMs: 10000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+            {
+              id: 'lec_target',
+              courseId: 'c_1',
+              title: 'Lecture 2',
+              startedAt: 3,
+              endedAt: 4,
+              durationMs: 40000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+          ],
+          activeLectureId: 'lec_target',
+          blocks: targetBlocks,
+          revision: 2,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: null,
+            captureState: 'IDLE',
+            elapsedMs: 0,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const scrolledToTarget = scrollIntoViewMock.mock.instances.some(
+      (inst) => (inst as HTMLElement)?.getAttribute?.('data-block-id') === 'blk_target_30',
+    );
+    expect(scrolledToTarget).toBe(true);
+  });
+});
