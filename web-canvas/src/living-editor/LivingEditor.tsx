@@ -12,6 +12,7 @@ import { InlineMathNode } from './extensions/InlineMathNode';
 import { MathBlockNode } from './extensions/MathBlockNode';
 import { createStarterExtension } from './extensions/starterConfig';
 import { TelexGuardExtension } from './extensions/telexGuard';
+import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorThemeContext } from './extensions/useEditorTheme';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
@@ -147,14 +148,18 @@ export function LivingEditor({
   modeRef.current = mode;
   const prevModeRef = useRef(mode);
 
-  const editDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingCompositionEditRef = useRef<{
+  interface PendingBlockEdit {
     lectureId: string;
     blockId: string;
     type: BlockType;
     contentMd: string;
     codeLang: string | null;
-  } | null>(null);
+  }
+
+  const editDebounceTimersRef = useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout>; payload: PendingBlockEdit }>
+  >(new Map());
+  const pendingCompositionEditRef = useRef<PendingBlockEdit | null>(null);
   const compositionFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedLectureRef = useRef<string | null | undefined>(undefined);
   const hydratedGenRef = useRef<number | undefined>(undefined);
@@ -167,6 +172,55 @@ export function LivingEditor({
   const retractedSlotRef = useRef<Map<string, string>>(new Map());
   const pendingDeferredInsertsRef = useRef<Map<string, DeferredInsertEntry>>(new Map());
   const replacedDeferredRef = useRef<Map<string, string | null>>(new Map());
+
+  const extractLiveBlockPayload = (ed: Editor, pending: PendingBlockEdit): PendingBlockEdit => {
+    if (!ed.isDestroyed && hydratedLectureRef.current === pending.lectureId) {
+      const range = findBlockRange(ed.state.doc, pending.blockId);
+      if (range) {
+        const extracted = extractBlockContentMd(range.node);
+        return {
+          lectureId: pending.lectureId,
+          blockId: pending.blockId,
+          type: extracted.type,
+          contentMd: extracted.contentMd,
+          codeLang: extracted.codeLang,
+        };
+      }
+    }
+    return pending;
+  };
+
+  const flushDebouncedEdits = (ed: Editor | null, keepCurrentBlockId?: string) => {
+    for (const [id, entry] of Array.from(editDebounceTimersRef.current.entries())) {
+      if (
+        keepCurrentBlockId !== undefined &&
+        id === keepCurrentBlockId &&
+        entry.payload.lectureId === lectureIdRef.current
+      ) {
+        continue;
+      }
+      clearTimeout(entry.timer);
+      editDebounceTimersRef.current.delete(id);
+      const payload = ed ? extractLiveBlockPayload(ed, entry.payload) : entry.payload;
+      onEditRef.current?.(payload);
+    }
+  };
+
+  const flushPendingCompositionEdit = (ed: Editor) => {
+    if (compositionFlushTimerRef.current) {
+      clearTimeout(compositionFlushTimerRef.current);
+      compositionFlushTimerRef.current = null;
+    }
+    const pending = pendingCompositionEditRef.current;
+    if (!pending) return;
+    pendingCompositionEditRef.current = null;
+    const staleDebounce = editDebounceTimersRef.current.get(pending.blockId);
+    if (staleDebounce) {
+      clearTimeout(staleDebounce.timer);
+      editDebounceTimersRef.current.delete(pending.blockId);
+    }
+    onEditRef.current?.(extractLiveBlockPayload(ed, pending));
+  };
 
   const syncVisualBlocks = (ed: Editor | null) => {
     const currentLectureId = lectureIdRef.current;
@@ -224,19 +278,37 @@ export function LivingEditor({
         codeLang: extracted.codeLang,
       };
 
+      if (
+        pendingCompositionEditRef.current &&
+        (pendingCompositionEditRef.current.blockId !== blockId ||
+          pendingCompositionEditRef.current.lectureId !== targetLectureId)
+      ) {
+        flushPendingCompositionEdit(ed);
+      }
+      flushDebouncedEdits(ed, blockId);
+
       if (ed.view.composing) {
+        const existingDebounce = editDebounceTimersRef.current.get(blockId);
+        if (existingDebounce) {
+          clearTimeout(existingDebounce.timer);
+          editDebounceTimersRef.current.delete(blockId);
+        }
         pendingCompositionEditRef.current = payload;
         return;
       }
 
-      pendingCompositionEditRef.current = null;
-      if (editDebounceRef.current) {
-        clearTimeout(editDebounceRef.current);
+      if (pendingCompositionEditRef.current?.blockId === blockId) {
+        pendingCompositionEditRef.current = null;
       }
-      editDebounceRef.current = setTimeout(() => {
-        editDebounceRef.current = null;
+      const existingDebounce = editDebounceTimersRef.current.get(blockId);
+      if (existingDebounce) {
+        clearTimeout(existingDebounce.timer);
+      }
+      const timer = setTimeout(() => {
+        editDebounceTimersRef.current.delete(blockId);
         onEditRef.current?.(payload);
       }, 280);
+      editDebounceTimersRef.current.set(blockId, { timer, payload });
     },
   });
 
@@ -250,6 +322,9 @@ export function LivingEditor({
         clearTimeout(compositionFlushTimerRef.current);
         compositionFlushTimerRef.current = null;
       }
+      if (immediate) {
+        flushDebouncedEdits(editor, pendingCompositionEditRef.current?.blockId);
+      }
       const attempt = (retriesLeft: number) => {
         if (editor.isDestroyed) return;
         if (editor.view.composing) {
@@ -258,41 +333,29 @@ export function LivingEditor({
               compositionFlushTimerRef.current = null;
               attempt(retriesLeft - 1);
             }, 30);
+            return;
           }
-          return;
+          if (!immediate) {
+            return;
+          }
         }
         const pending = pendingCompositionEditRef.current;
-        if (!pending || modeRef.current !== 'edit') return;
-        // Re-extract live block content if still focused in editor so committed IME text is captured
-        const { from } = editor.state.selection;
-        const resolved = editor.state.doc.resolve(Math.min(from, editor.state.doc.content.size));
-        const topNode = resolved.depth >= 1 ? resolved.node(1) : null;
-        const activeBlockId = topNode?.attrs?.blockId ? String(topNode.attrs.blockId) : null;
-        const payload =
-          topNode && activeBlockId === pending.blockId
-            ? (() => {
-                const extracted = extractBlockContentMd(topNode);
-                return {
-                  lectureId: pending.lectureId,
-                  blockId: pending.blockId,
-                  type: extracted.type,
-                  contentMd: extracted.contentMd,
-                  codeLang: extracted.codeLang,
-                };
-              })()
-            : pending;
+        if (!pending) return;
+        const payload = extractLiveBlockPayload(editor, pending);
         pendingCompositionEditRef.current = null;
-        if (editDebounceRef.current) {
-          clearTimeout(editDebounceRef.current);
-          editDebounceRef.current = null;
+        const staleDebounce = editDebounceTimersRef.current.get(pending.blockId);
+        if (staleDebounce) {
+          clearTimeout(staleDebounce.timer);
+          editDebounceTimersRef.current.delete(pending.blockId);
         }
         if (immediate) {
           onEditRef.current?.(payload);
         } else {
-          editDebounceRef.current = setTimeout(() => {
-            editDebounceRef.current = null;
+          const timer = setTimeout(() => {
+            editDebounceTimersRef.current.delete(pending.blockId);
             onEditRef.current?.(payload);
           }, 280);
+          editDebounceTimersRef.current.set(pending.blockId, { timer, payload });
         }
       };
       attempt(4);
@@ -310,12 +373,20 @@ export function LivingEditor({
         clearTimeout(compositionFlushTimerRef.current);
         compositionFlushTimerRef.current = null;
       }
+      for (const entry of editDebounceTimersRef.current.values()) {
+        clearTimeout(entry.timer);
+      }
+      editDebounceTimersRef.current.clear();
     };
   }, [editor]);
 
   // Sync editable state and notify NodeViews immediately
   useEffect(() => {
     if (!editor) return;
+    if (mode !== 'edit') {
+      flushPendingCompositionEdit(editor);
+      flushDebouncedEdits(editor);
+    }
     editor.setEditable(mode === 'edit', false);
     const tr = editor.state.tr.setMeta('editableChange', mode).setMeta('addToHistory', false);
     editor.view.dispatch(tr);
@@ -384,6 +455,8 @@ export function LivingEditor({
     }
 
     if (hydratedLectureRef.current !== lectureId) {
+      flushPendingCompositionEdit(editor);
+      flushDebouncedEdits(editor);
       diffEngineRef.current?.dispose();
       pendingReplacementsRef.current.clear();
       retractedSlotRef.current.clear();
@@ -746,9 +819,11 @@ export function LivingEditor({
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
-          <EditorThemeContext.Provider value={theme}>
-            <EditorContent editor={editor} />
-          </EditorThemeContext.Provider>
+          <EditorEditableContext.Provider value={mode === 'edit'}>
+            <EditorThemeContext.Provider value={theme}>
+              <EditorContent editor={editor} />
+            </EditorThemeContext.Provider>
+          </EditorEditableContext.Provider>
         </div>
       </div>
 

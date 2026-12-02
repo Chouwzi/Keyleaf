@@ -67,9 +67,22 @@ export function useFocusRestore(isOpen: boolean): void {
         restoreRafRef.current = requestAnimationFrame(() => {
           restoreRafRef.current = null;
           previousFocusRef.current = null;
-          if (target && target.isConnected) {
-            target.focus();
+          if (!target || !target.isConnected) return;
+          const activeModals = document.querySelectorAll(
+            '[role="alertdialog"], [role="dialog"][aria-modal="true"]',
+          );
+          const topModal =
+            activeModals.length > 0 ? activeModals[activeModals.length - 1] : null;
+          if (topModal) {
+            const activeEl = document.activeElement;
+            if (
+              (activeEl instanceof HTMLElement && topModal.contains(activeEl)) ||
+              !topModal.contains(target)
+            ) {
+              return;
+            }
           }
+          target.focus();
         });
       };
     }

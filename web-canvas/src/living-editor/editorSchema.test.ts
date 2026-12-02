@@ -119,6 +119,16 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     expect(incomplete.ok).toBe(false);
     expect(incomplete.html).toContain('vn-math-fallback');
     expect(incomplete.html).not.toContain('katex-error');
+
+    const escapedBackslashBeforeClose = renderKatexSafe('$a\\\\$', false);
+    expect(escapedBackslashBeforeClose.ok).toBe(true);
+    expect(escapedBackslashBeforeClose.html).toContain('katex');
+    expect(escapedBackslashBeforeClose.html).not.toContain('katex-error');
+
+    const escapedClosingDollar = renderKatexSafe('$a\\$', false);
+    expect(escapedClosingDollar.ok).toBe(false);
+    expect(escapedClosingDollar.html).toContain('vn-math-fallback');
+    expect(escapedClosingDollar.html).not.toContain('katex-error');
   });
 
   it('highlightCodeSync highlights all 8 supported languages synchronously in Light and Dark themes', { timeout: 15_000 }, () => {

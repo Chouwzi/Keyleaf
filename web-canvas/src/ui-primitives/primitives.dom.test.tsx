@@ -519,4 +519,69 @@ describe('ui-primitives', () => {
     });
     expect(document.activeElement).toBe(endBtn);
   });
+
+  it('closing CustomDialog in the same tick that CustomAlertDialog opens keeps focus inside the newly opened modal across rAF', async () => {
+    function TransitionHarness() {
+      const [dialogOpen, setDialogOpen] = useState(false);
+      const [alertOpen, setAlertOpen] = useState(false);
+
+      return (
+        <div>
+          <button type="button" data-testid="opener" onClick={() => setDialogOpen(true)}>
+            Open Dialog
+          </button>
+
+          <CustomDialog open={dialogOpen} onClose={() => setDialogOpen(false)} title="Settings">
+            <button
+              type="button"
+              onClick={() => {
+                setDialogOpen(false);
+                setAlertOpen(true);
+              }}
+            >
+              Switch to Confirm
+            </button>
+          </CustomDialog>
+
+          <CustomAlertDialog
+            open={alertOpen}
+            onCancel={() => setAlertOpen(false)}
+            onConfirm={() => setAlertOpen(false)}
+            title="End this lecture?"
+            description="Recording will stop."
+            cancelLabel="Keep Recording"
+            confirmLabel="End Lecture"
+          />
+        </div>
+      );
+    }
+
+    const el = mount(<TransitionHarness />);
+    const openerBtn = el.querySelector('[data-testid="opener"]') as HTMLButtonElement;
+    act(() => {
+      openerBtn.focus();
+      openerBtn.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    const switchBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Switch to Confirm',
+    ) as HTMLButtonElement;
+    expect(switchBtn).toBeDefined();
+
+    act(() => {
+      switchBtn.click();
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+    expect(document.activeElement).not.toBe(openerBtn);
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement?.textContent?.trim()).toBe('Keep Recording');
+  });
 });
