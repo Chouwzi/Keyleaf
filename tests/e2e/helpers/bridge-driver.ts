@@ -346,7 +346,12 @@ export class BridgeDriver {
   }
 
   async tapTimestampUi(mmss: string): Promise<void> {
-    await this.page.getByRole('button', { name: new RegExp(mmss) }).first().click();
+    const escaped = mmss.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await this.page
+      .locator('.ProseMirror')
+      .getByRole('button', { name: new RegExp(`Play audio from ${escaped}|^${escaped}$`) })
+      .first()
+      .click();
   }
 
   async clickJumpToLiveUi(): Promise<void> {

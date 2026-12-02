@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { Editor } from '@tiptap/core';
+import { AllSelection } from '@tiptap/pm/state';
 import { act, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5353,6 +5354,89 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
         type: 'code',
         contentMd: 'int z = 9;',
         codeLang: 'cpp',
+      }),
+    );
+  });
+
+  it('preserves replaced blockId, .vn-block/timestamp chip, user_locked status, and emits UserEditBlock on Ctrl+A AllSelection text replacement', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const blk1 = makeBlock({
+      id: 'blk_1',
+      lectureId: 'lec_all_sel',
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: 'Initial lecture note line',
+      audioStartMs: 12_000,
+      audioEndMs: 18_000,
+      status: 'draft',
+      revision: 3,
+    });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_all_sel"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[blk1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onLockBlock={onLockBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+
+    await act(async () => {
+      // Simulate Ctrl+A (AllSelection) followed by typing replacement text
+      const selTr = capturedEditor!.state.tr.setSelection(
+        new AllSelection(capturedEditor!.state.doc),
+      );
+      capturedEditor!.view.dispatch(selTr);
+      const replaceTr = capturedEditor!.state.tr.insertText(
+        'Student locked revision',
+        capturedEditor!.state.selection.from,
+        capturedEditor!.state.selection.to,
+      );
+      capturedEditor!.view.dispatch(replaceTr);
+      vi.advanceTimersByTime(350);
+    });
+
+    const firstChild = capturedEditor!.state.doc.child(0);
+    expect(firstChild.attrs.blockId).toBe('blk_1');
+    expect(firstChild.attrs.audioStartMs).toBe(12_000);
+    expect(firstChild.attrs.audioEndMs).toBe(18_000);
+    expect(firstChild.attrs.revision).toBe(3);
+    expect(firstChild.attrs.status).toBe('user_locked');
+
+    const blockEl = container.querySelector('.vn-block[data-block-id="blk_1"]');
+    expect(blockEl).not.toBeNull();
+    expect(blockEl?.getAttribute('data-block-status')).toBe('user_locked');
+    expect(blockEl?.querySelector('button.vn-ts-chip')).not.toBeNull();
+    expect(blockEl?.textContent).toContain('Student locked revision');
+
+    expect(onLockBlock).toHaveBeenCalledWith('lec_all_sel', 'blk_1');
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_all_sel',
+        blockId: 'blk_1',
+        type: 'paragraph',
+        contentMd: 'Student locked revision',
       }),
     );
   });

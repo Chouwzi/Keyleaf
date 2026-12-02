@@ -349,7 +349,12 @@ export function CourseSidebar({
                       >
                         <button
                           type="button"
-                          onClick={() => onSelectCourse(course.id)}
+                          onClick={() => {
+                            onSelectCourse(course.id);
+                            if (isCompact && !lectures.some((l) => l.courseId === course.id)) {
+                              onClose();
+                            }
+                          }}
                           className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left"
                         >
                           <span
