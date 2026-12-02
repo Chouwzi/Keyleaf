@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { readE2eConfig } from './env';
@@ -53,7 +55,175 @@ export interface ApkInspectionResult {
   missingManifestPermissions: string[];
 }
 
+const GLOBAL_GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'voicenote-e2e-gradle-global.lock');
+const GLOBAL_GRADLE_RECLAIM_PATH = path.join(
+  os.tmpdir(),
+  'voicenote-e2e-gradle-global.reclaim',
+);
+const GLOBAL_LOCK_STALE_MS = 6 * 60_000;
+const GLOBAL_LOCK_WAIT_MS = 10 * 60_000;
+const GLOBAL_LOCK_POLL_MS = 150;
+
 let gradleQueue: Promise<unknown> = Promise.resolve();
+const gradleLockContext = new AsyncLocalStorage<boolean>();
+
+interface GlobalLockRecord {
+  pid?: number;
+  token?: string;
+  createdAt?: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function isGlobalLockStale(lockPath: string): { stale: boolean; snapshotRaw?: string } {
+  let stat: fs.Stats;
+  let raw: string;
+  try {
+    stat = fs.statSync(lockPath);
+    raw = fs.readFileSync(lockPath, 'utf8');
+  } catch {
+    return { stale: false };
+  }
+
+  const ageMs = Date.now() - stat.mtimeMs;
+  if (!raw.trim()) {
+    return { stale: ageMs > 5_000, snapshotRaw: raw };
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as GlobalLockRecord;
+    const pidAlive = typeof parsed.pid === 'number' ? isPidAlive(parsed.pid) : true;
+    const createdAgeMs =
+      typeof parsed.createdAt === 'number' ? Date.now() - parsed.createdAt : ageMs;
+    if (!pidAlive && ageMs > 1_000) {
+      return { stale: true, snapshotRaw: raw };
+    }
+    if (ageMs > GLOBAL_LOCK_STALE_MS && createdAgeMs > GLOBAL_LOCK_STALE_MS) {
+      return { stale: true, snapshotRaw: raw };
+    }
+    return { stale: false };
+  } catch {
+    return { stale: ageMs > 5_000, snapshotRaw: raw };
+  }
+}
+
+async function acquireGlobalGradleLock(): Promise<string> {
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const deadline = Date.now() + GLOBAL_LOCK_WAIT_MS;
+
+  while (true) {
+    try {
+      const fd = fs.openSync(GLOBAL_GRADLE_LOCK_PATH, 'wx');
+      try {
+        const record: GlobalLockRecord = {
+          pid: process.pid,
+          token,
+          createdAt: Date.now(),
+        };
+        fs.writeFileSync(fd, JSON.stringify(record), 'utf8');
+      } catch (writeErr) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+        try {
+          fs.rmSync(GLOBAL_GRADLE_LOCK_PATH, { force: true });
+        } catch {
+          // ignore cleanup error
+        }
+        throw writeErr;
+      }
+      fs.closeSync(fd);
+      return token;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') {
+        throw err;
+      }
+
+      const staleCheck = isGlobalLockStale(GLOBAL_GRADLE_LOCK_PATH);
+      if (staleCheck.stale) {
+        try {
+          const reclaimFd = fs.openSync(GLOBAL_GRADLE_RECLAIM_PATH, 'wx');
+          fs.closeSync(reclaimFd);
+          try {
+            const recheck = isGlobalLockStale(GLOBAL_GRADLE_LOCK_PATH);
+            if (recheck.stale && recheck.snapshotRaw === staleCheck.snapshotRaw) {
+              fs.rmSync(GLOBAL_GRADLE_LOCK_PATH, { force: true });
+            }
+          } finally {
+            fs.rmSync(GLOBAL_GRADLE_RECLAIM_PATH, { force: true });
+          }
+        } catch {
+          try {
+            const rStat = fs.statSync(GLOBAL_GRADLE_RECLAIM_PATH);
+            if (Date.now() - rStat.mtimeMs > 5_000) {
+              fs.rmSync(GLOBAL_GRADLE_RECLAIM_PATH, { force: true });
+            }
+          } catch {
+            // Reclaim guard already released
+          }
+          await sleep(50);
+        }
+        continue;
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out waiting ${GLOBAL_LOCK_WAIT_MS}ms for cross-process Gradle lock at ${GLOBAL_GRADLE_LOCK_PATH}`,
+        );
+      }
+      await sleep(GLOBAL_LOCK_POLL_MS);
+    }
+  }
+}
+
+function releaseGlobalGradleLock(token: string): void {
+  try {
+    const raw = fs.readFileSync(GLOBAL_GRADLE_LOCK_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as GlobalLockRecord;
+    if (parsed.token === token) {
+      fs.rmSync(GLOBAL_GRADLE_LOCK_PATH, { force: true });
+    }
+  } catch {
+    // Lock file already reclaimed or deleted
+  }
+}
+
+async function withGlobalGradleLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (gradleLockContext.getStore() === true) {
+    return await fn();
+  }
+
+  const runWithLock = async (): Promise<T> => {
+    const token = await acquireGlobalGradleLock();
+    try {
+      return await gradleLockContext.run(true, fn);
+    } finally {
+      releaseGlobalGradleLock(token);
+    }
+  };
+
+  const next = gradleQueue.then(runWithLock, runWithLock);
+  gradleQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 function runPowershell(
   command: string,
@@ -110,7 +280,7 @@ export function runGradleTask(
     }
   }
 
-  const run = async (): Promise<GradleRunResult> => {
+  return withGlobalGradleLock(async (): Promise<GradleRunResult> => {
     const cfg = readE2eConfig();
     const androidRoot = path.resolve(opts.androidRoot ?? cfg.androidRoot);
     const timeoutMs = opts.timeoutMs ?? 240_000;
@@ -155,14 +325,7 @@ export function runGradleTask(
       durationMs: Date.now() - started,
       daemonStopped,
     };
-  };
-
-  const next = gradleQueue.then(run, run);
-  gradleQueue = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  return next;
+  });
 }
 
 function extractRegexGroups(text: string, regex: RegExp): string[] {
