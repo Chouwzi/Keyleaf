@@ -124,6 +124,7 @@ export function LivingEditor({
   highlightedBlockId,
   onSeekAudio,
   onEditBlock,
+  onLockBlock,
   onSaveAnchor,
   onPatchConsumed,
   onVisualBlocksChange,
@@ -145,6 +146,9 @@ export function LivingEditor({
 
   const onEditRef = useRef(onEditBlock);
   onEditRef.current = onEditBlock;
+
+  const onLockRef = useRef(onLockBlock);
+  onLockRef.current = onLockBlock;
 
   const onVisualBlocksChangeRef = useRef(onVisualBlocksChange);
   onVisualBlocksChangeRef.current = onVisualBlocksChange;
@@ -171,6 +175,7 @@ export function LivingEditor({
     getHydratedLectureId: () => hydratedLectureRef.current,
     getMode: () => modeRef.current,
     getOnEditBlock: () => onEditRef.current,
+    getOnLockBlock: () => onLockRef.current,
   });
 
   const syncVisualBlocks = (ed: Editor | null) => {
@@ -291,6 +296,7 @@ export function LivingEditor({
       editSync.flushAll(editor);
       diffEngineRef.current?.dispose();
       editSync.clearRetracting();
+      editSync.clearPendingEdits();
       pendingReplacementsRef.current.clear();
       retractedSlotRef.current.clear();
       pendingDeferredInsertsRef.current.clear();
@@ -341,6 +347,7 @@ export function LivingEditor({
       if (modeRef.current === 'live') {
         diffEngineRef.current?.dispose();
         editSync.clearRetracting();
+        editSync.clearPendingEdits();
         pendingReplacementsRef.current.clear();
         retractedSlotRef.current.clear();
         pendingDeferredInsertsRef.current.clear();
@@ -358,6 +365,7 @@ export function LivingEditor({
     if (modeRef.current === 'live') {
       diffEngineRef.current?.dispose();
       editSync.clearRetracting();
+      editSync.clearPendingEdits();
       pendingReplacementsRef.current.clear();
       retractedSlotRef.current.clear();
       pendingDeferredInsertsRef.current.clear();
@@ -419,6 +427,9 @@ export function LivingEditor({
       prependIfNull = false,
     ) => resolveEffectiveTarget(anchorState, rawAfterId, prependIfNull);
 
+    const isBlockUserProtected = (blockId: string): boolean =>
+      isNodeUserLocked(editor.state.doc, blockId) || editSync.isBlockPendingEdit(blockId);
+
     for (const delta of pendingPatch.mutations) {
       switch (delta.type) {
         case 'insert': {
@@ -457,7 +468,7 @@ export function LivingEditor({
         case 'update': {
           if (
             delta.block.status !== 'user_locked' &&
-            isNodeUserLocked(editor.state.doc, delta.block.id)
+            isBlockUserProtected(delta.block.id)
           ) {
             break;
           }
@@ -486,7 +497,7 @@ export function LivingEditor({
           break;
         }
         case 'retract': {
-          if (isNodeUserLocked(editor.state.doc, delta.blockId)) {
+          if (isBlockUserProtected(delta.blockId)) {
             break;
           }
           editSync.cancelPendingForBlock(delta.blockId);
@@ -551,7 +562,11 @@ export function LivingEditor({
           break;
         }
         case 'replace': {
-          if (isNodeUserLocked(editor.state.doc, delta.retractedBlockId)) {
+          if (
+            isBlockUserProtected(delta.retractedBlockId) ||
+            (delta.replacement.id !== delta.retractedBlockId &&
+              isBlockUserProtected(delta.replacement.id))
+          ) {
             break;
           }
           editSync.cancelPendingForBlock(delta.retractedBlockId);

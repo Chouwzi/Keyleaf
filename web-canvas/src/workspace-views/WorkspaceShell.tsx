@@ -330,6 +330,9 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   highlightedBlockId={highlightedBlockId}
                   onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
                   onEditBlock={(input) => bridge.editBlock(input)}
+                  onLockBlock={(lectureId, blockId) =>
+                    bridge.markBlockLocallyLocked(lectureId, blockId)
+                  }
                   onSaveAnchor={handleSaveAnchor}
                   onPatchConsumed={handlePatchConsumed}
                   onVisualBlocksChange={handleVisualBlocksChange}

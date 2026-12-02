@@ -142,7 +142,7 @@ function filterProtectedDeltas(current: NoteBlock[], deltas: BlockDelta[]): Bloc
         break;
       }
       case 'replace': {
-        if (lockedIds.has(delta.retractedBlockId)) {
+        if (lockedIds.has(delta.retractedBlockId) || lockedIds.has(delta.replacement.id)) {
           break;
         }
         if (delta.replacement.status === 'user_locked') {
@@ -298,6 +298,17 @@ export class NativeBridge {
     this.transport.send({ type: 'StopLecture', payload: { lectureId } });
   }
 
+  markBlockLocallyLocked(lectureId: string, blockId: string): void {
+    if (this.state.activeLectureId !== lectureId) return;
+    const target = this.state.blocks.find((b) => b.id === blockId);
+    if (!target || target.status === 'user_locked') return;
+    this.setState({
+      blocks: this.state.blocks.map((b) =>
+        b.id === blockId ? { ...b, status: 'user_locked' } : b,
+      ),
+    });
+  }
+
   editBlock(input: {
     lectureId: string;
     blockId: string;
@@ -364,12 +375,16 @@ export class NativeBridge {
 
   search(query: string): void {
     const trimmed = query.trim();
-    if (trimmed.length === 0 && this.state.searchQuery.trim().length === 0) {
+    if (trimmed.length === 0) {
+      if (this.state.searchQuery.trim().length === 0) {
+        return;
+      }
+      this.setState({ searchQuery: '', searchHits: [] });
+      this.transport.send({ type: 'SearchQuery', payload: { query: '' } });
       return;
     }
-    const normalized = trimmed.length === 0 ? '' : query;
-    this.setState({ searchQuery: normalized });
-    this.transport.send({ type: 'SearchQuery', payload: { query: normalized } });
+    this.setState({ searchQuery: query });
+    this.transport.send({ type: 'SearchQuery', payload: { query } });
   }
 
   saveSettings(settings: AppSettings): void {
@@ -484,11 +499,13 @@ export class NativeBridge {
         break;
       }
       case 'SearchResults': {
-        if (message.payload.query.trim() !== this.state.searchQuery.trim()) {
+        if (message.payload.query.trim().length === 0) {
+          return;
+        }
+        if (message.payload.query !== this.state.searchQuery) {
           return;
         }
         this.setState({
-          searchQuery: message.payload.query,
           searchHits: message.payload.hits,
         });
         break;

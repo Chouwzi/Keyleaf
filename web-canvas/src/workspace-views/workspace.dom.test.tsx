@@ -1343,4 +1343,130 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(sent.some((m) => (m as { type?: string }).type === 'SearchQuery')).toBe(false);
     customBridge.dispose();
   });
+
+  it('does not clobber #sidebar-search back to "b" when typing "b " then clearing to "" inside 180ms debounce as stale SearchResults("b") arrives', async () => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    let emitKotlin: ((msg: unknown) => void) | null = null;
+    const transport = {
+      send: (msg: unknown) => sent.push(msg),
+      subscribe: (listener: (msg: unknown) => void) => {
+        emitKotlin = listener;
+        setTimeout(() => {
+          listener({
+            type: 'HydrateState',
+            payload: {
+              courses: [
+                {
+                  id: 'c_1',
+                  title: 'Algorithms',
+                  colorHex: '#2563EB',
+                  glossaryHint: '',
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ],
+              activeCourseId: 'c_1',
+              lectures: [
+                {
+                  id: 'l_1',
+                  courseId: 'c_1',
+                  title: 'Lec 1',
+                  startedAt: 1,
+                  endedAt: 2,
+                  durationMs: 1000,
+                  audioPath: '',
+                  status: 'COMPLETED',
+                },
+              ],
+              activeLectureId: 'l_1',
+              blocks: [],
+              revision: 1,
+              theme: 'light',
+              settings: {
+                baseUrl: 'http://127.0.0.1:8045/v1',
+                apiKey: 'sk-test',
+                liveModel: 'gemini-4-hydrogen-low',
+                consolidatorModel: 'gemini-4-hydrogen-medium',
+                cfAccessClientId: '',
+                cfAccessClientSecret: '',
+                theme: 'light',
+              },
+              audioStatus: {
+                lectureId: null,
+                captureState: 'IDLE',
+                elapsedMs: 0,
+                rmsDb: -60,
+                pendingChunks: 0,
+                isSilenced: false,
+              },
+              permissions: {
+                microphoneGranted: true,
+                notificationsGranted: true,
+                batteryUnrestricted: true,
+              },
+            },
+          });
+        }, 0);
+        return () => {};
+      },
+    };
+
+    const customBridge = new NativeBridge(transport as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<WorkspaceShell bridge={customBridge} />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+    });
+
+    const searchInput = container.querySelector('#sidebar-search') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+
+    // 1. User searches 'b' and receives results
+    await act(async () => {
+      setter?.call(searchInput, 'b');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(200);
+    });
+    const hit = {
+      blockId: 'blk_b',
+      lectureId: 'l_1',
+      courseId: 'c_1',
+      lectureTitle: 'Lec 1',
+      courseTitle: 'Algorithms',
+      blockType: 'paragraph',
+      snippet: 'Binary search tree',
+      audioStartMs: 1000,
+      rank: -1,
+    };
+    await act(async () => {
+      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+    });
+    expect(container.textContent).toContain('Binary search tree');
+
+    // 2. User types 'b ' then immediately clears to '' inside 180ms debounce
+    await act(async () => {
+      setter?.call(searchInput, 'b ');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(50);
+      setter?.call(searchInput, '');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Stale SearchResults({ query: 'b', hits: [hit] }) arrives
+    await act(async () => {
+      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+      vi.advanceTimersByTime(250);
+    });
+
+    expect(searchInput.value).toBe('');
+    expect(customBridge.getSnapshot().searchQuery).toBe('');
+    expect(customBridge.getSnapshot().searchHits).toEqual([]);
+    expect(container.textContent).toContain('Algorithms');
+    customBridge.dispose();
+  });
 });

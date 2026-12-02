@@ -1,4 +1,5 @@
 import type { Editor } from '@tiptap/core';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { Transaction } from '@tiptap/pm/state';
 import { useRef } from 'react';
 import type { BlockType } from '../../bridge-client/types';
@@ -32,6 +33,85 @@ export interface BlockEditSyncDeps {
         codeLang?: string | null;
       }) => void)
     | undefined;
+  getOnLockBlock?: () => ((lectureId: string, blockId: string) => void) | undefined;
+}
+
+function collectTopLevelBlocksInSpan(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+  out: Set<string>,
+): void {
+  const docSize = doc.content.size;
+  const clampedFrom = Math.max(0, Math.min(from, docSize));
+  const clampedTo = Math.max(clampedFrom, Math.min(to, docSize));
+  if (clampedTo > clampedFrom) {
+    doc.nodesBetween(clampedFrom, clampedTo, (node, _pos, parent) => {
+      if (parent === doc) {
+        const blockId = node.attrs?.blockId ? String(node.attrs.blockId) : null;
+        if (blockId) out.add(blockId);
+        return false;
+      }
+      return true;
+    });
+    return;
+  }
+  const resolved = doc.resolve(clampedFrom);
+  if (resolved.depth >= 1) {
+    const topNode = resolved.node(1);
+    const blockId = topNode.attrs?.blockId ? String(topNode.attrs.blockId) : null;
+    if (blockId) out.add(blockId);
+  }
+}
+
+function resolveModifiedBlockIds(
+  doc: ProseMirrorNode,
+  transaction: Transaction,
+  fallbackSelectionFrom: number,
+): string[] {
+  const blockIds = new Set<string>();
+  let sawAnyMappedRange = false;
+
+  for (let i = 0; i < transaction.mapping.maps.length; i += 1) {
+    const stepMap = transaction.mapping.maps[i];
+    if (!stepMap) continue;
+    const restMapping = transaction.mapping.slice(i + 1);
+    let stepHadRange = false;
+
+    stepMap.forEach((_oldStart, _oldEnd, newStart, newEnd) => {
+      stepHadRange = true;
+      sawAnyMappedRange = true;
+      const mappedStart = restMapping.map(newStart);
+      const mappedEnd = restMapping.map(newEnd);
+      collectTopLevelBlocksInSpan(doc, mappedStart, mappedEnd, blockIds);
+    });
+
+    if (!stepHadRange) {
+      const step = transaction.steps[i] as { pos?: number } | undefined;
+      if (step && typeof step.pos === 'number') {
+        sawAnyMappedRange = true;
+        const mappedPos = Math.max(0, Math.min(restMapping.map(step.pos), doc.content.size));
+        const resolved = doc.resolve(mappedPos);
+        if (resolved.depth >= 1) {
+          const id = resolved.node(1).attrs?.blockId;
+          if (id) blockIds.add(String(id));
+        } else if (resolved.nodeAfter?.attrs?.blockId) {
+          blockIds.add(String(resolved.nodeAfter.attrs.blockId));
+        }
+      }
+    }
+  }
+
+  if (!sawAnyMappedRange && blockIds.size === 0) {
+    const clamped = Math.max(0, Math.min(fallbackSelectionFrom, doc.content.size));
+    const resolved = doc.resolve(clamped);
+    const topNode = resolved.depth >= 1 ? resolved.node(1) : null;
+    if (topNode?.attrs?.blockId) {
+      blockIds.add(String(topNode.attrs.blockId));
+    }
+  }
+
+  return Array.from(blockIds);
 }
 
 export class BlockEditSyncController {
@@ -43,6 +123,7 @@ export class BlockEditSyncController {
   private pendingCompositionEdit: BlockEditPayload | null = null;
   private compositionFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private retractingIds = new Set<string>();
+  private pendingLockedIds = new Set<string>();
 
   constructor(deps: BlockEditSyncDeps) {
     this.deps = deps;
@@ -64,7 +145,20 @@ export class BlockEditSyncController {
     this.retractingIds.clear();
   }
 
+  isBlockPendingEdit(blockId: string): boolean {
+    return (
+      this.editDebounceTimers.has(blockId) ||
+      this.pendingCompositionEdit?.blockId === blockId ||
+      this.pendingLockedIds.has(blockId)
+    );
+  }
+
+  clearPendingEdits(): void {
+    this.pendingLockedIds.clear();
+  }
+
   cancelPendingForBlock(blockId: string): void {
+    this.pendingLockedIds.delete(blockId);
     const debounced = this.editDebounceTimers.get(blockId);
     if (debounced) {
       clearTimeout(debounced.timer);
@@ -77,6 +171,19 @@ export class BlockEditSyncController {
         this.compositionFlushTimer = null;
       }
     }
+  }
+
+  private lockBlockNode(ed: Editor, blockId: string): void {
+    if (ed.isDestroyed || ed.view.composing) return;
+    const range = findBlockRange(ed.state.doc, blockId);
+    if (range && range.node.attrs.status !== 'user_locked') {
+      ed.view.dispatch(
+        ed.state.tr
+          .setNodeMarkup(range.pos, undefined, { ...range.node.attrs, status: 'user_locked' })
+          .setMeta('addToHistory', false),
+      );
+    }
+    this.pendingLockedIds.delete(blockId);
   }
 
   private extractLiveBlockPayload(
@@ -101,13 +208,10 @@ export class BlockEditSyncController {
   private emitIfLive(ed: Editor, pending: BlockEditPayload): void {
     const live = this.extractLiveBlockPayload(ed, pending);
     if (live) {
-      const range = findBlockRange(ed.state.doc, live.blockId);
-      if (range && range.node.attrs.status !== 'user_locked' && !ed.view.composing) {
-        ed.view.dispatch(
-          ed.state.tr
-            .setNodeMarkup(range.pos, undefined, { ...range.node.attrs, status: 'user_locked' })
-            .setMeta('addToHistory', false),
-        );
+      if (!ed.view.composing) {
+        this.lockBlockNode(ed, live.blockId);
+      } else {
+        this.pendingLockedIds.add(live.blockId);
       }
       this.deps.getOnEditBlock()?.(live);
     }
@@ -125,13 +229,10 @@ export class BlockEditSyncController {
     this.editDebounceTimers.set(payload.blockId, { timer, payload });
   }
 
-  flushDebouncedEdits(ed: Editor | null, keepCurrentBlockId?: string): void {
+  private flushDebouncedEditsForSet(ed: Editor | null, keepBlockIds?: Set<string>): void {
+    const currentLectureId = this.deps.getLectureId();
     for (const [id, entry] of Array.from(this.editDebounceTimers.entries())) {
-      if (
-        keepCurrentBlockId !== undefined &&
-        id === keepCurrentBlockId &&
-        entry.payload.lectureId === this.deps.getLectureId()
-      ) {
+      if (keepBlockIds?.has(id) && entry.payload.lectureId === currentLectureId) {
         continue;
       }
       clearTimeout(entry.timer);
@@ -140,6 +241,13 @@ export class BlockEditSyncController {
         this.emitIfLive(ed, entry.payload);
       }
     }
+  }
+
+  flushDebouncedEdits(ed: Editor | null, keepCurrentBlockId?: string): void {
+    this.flushDebouncedEditsForSet(
+      ed,
+      keepCurrentBlockId !== undefined ? new Set([keepCurrentBlockId]) : undefined,
+    );
   }
 
   flushPendingCompositionEdit(ed: Editor): void {
@@ -168,49 +276,59 @@ export class BlockEditSyncController {
     if (this.deps.getMode() !== 'edit' || !targetLectureId) return;
     if (transaction.getMeta('addToHistory') === false) return;
 
-    const { from } = ed.state.selection;
-    const resolved = ed.state.doc.resolve(Math.min(from, ed.state.doc.content.size));
-    const topNode = resolved.depth >= 1 ? resolved.node(1) : null;
-    const blockId = topNode?.attrs?.blockId ? String(topNode.attrs.blockId) : null;
-    if (!blockId || !topNode) return;
+    const blockIds = resolveModifiedBlockIds(
+      ed.state.doc,
+      transaction,
+      ed.state.selection.from,
+    );
+    if (blockIds.length === 0) return;
+    const modifiedSet = new Set(blockIds);
 
     if (
       this.pendingCompositionEdit &&
-      (this.pendingCompositionEdit.blockId !== blockId ||
+      (!modifiedSet.has(this.pendingCompositionEdit.blockId) ||
         this.pendingCompositionEdit.lectureId !== targetLectureId)
     ) {
       this.flushPendingCompositionEdit(ed);
     }
-    this.flushDebouncedEdits(ed, blockId);
+    this.flushDebouncedEditsForSet(ed, modifiedSet);
 
-    if (this.retractingIds.has(blockId)) {
-      this.cancelPendingForBlock(blockId);
-      return;
-    }
-
-    const extracted = extractBlockContentMd(topNode);
-    const payload: BlockEditPayload = {
-      lectureId: targetLectureId,
-      blockId,
-      type: extracted.type,
-      contentMd: extracted.contentMd,
-      codeLang: extracted.codeLang,
-    };
-
-    if (ed.view.composing) {
-      const existingDebounce = this.editDebounceTimers.get(blockId);
-      if (existingDebounce) {
-        clearTimeout(existingDebounce.timer);
-        this.editDebounceTimers.delete(blockId);
+    for (const blockId of blockIds) {
+      if (this.retractingIds.has(blockId)) {
+        this.cancelPendingForBlock(blockId);
+        continue;
       }
-      this.pendingCompositionEdit = payload;
-      return;
-    }
+      const range = findBlockRange(ed.state.doc, blockId);
+      if (!range) continue;
 
-    if (this.pendingCompositionEdit?.blockId === blockId) {
-      this.pendingCompositionEdit = null;
+      const extracted = extractBlockContentMd(range.node);
+      const payload: BlockEditPayload = {
+        lectureId: targetLectureId,
+        blockId,
+        type: extracted.type,
+        contentMd: extracted.contentMd,
+        codeLang: extracted.codeLang,
+      };
+
+      this.deps.getOnLockBlock?.()?.(targetLectureId, blockId);
+
+      if (ed.view.composing) {
+        const existingDebounce = this.editDebounceTimers.get(blockId);
+        if (existingDebounce) {
+          clearTimeout(existingDebounce.timer);
+          this.editDebounceTimers.delete(blockId);
+        }
+        this.pendingLockedIds.add(blockId);
+        this.pendingCompositionEdit = payload;
+        continue;
+      }
+
+      if (this.pendingCompositionEdit?.blockId === blockId) {
+        this.pendingCompositionEdit = null;
+      }
+      this.lockBlockNode(ed, blockId);
+      this.scheduleDebounce(ed, payload);
     }
-    this.scheduleDebounce(ed, payload);
   }
 
   handleNodeViewEdit(ed: Editor | null, input: NodeViewEditInput): void {
@@ -220,6 +338,7 @@ export class BlockEditSyncController {
     if (this.retractingIds.has(input.blockId)) return;
     if (!ed || ed.isDestroyed || findBlockRange(ed.state.doc, input.blockId) === null) return;
     this.cancelPendingForBlock(input.blockId);
+    this.lockBlockNode(ed, input.blockId);
     this.deps.getOnEditBlock()?.({
       lectureId: targetLectureId,
       ...input,
@@ -262,8 +381,9 @@ export class BlockEditSyncController {
         const payload = this.extractLiveBlockPayload(ed, pending);
         if (!payload) return;
         if (immediate) {
-          this.deps.getOnEditBlock()?.(payload);
+          this.emitIfLive(ed, payload);
         } else {
+          this.lockBlockNode(ed, payload.blockId);
           this.scheduleDebounce(ed, payload);
         }
       };
@@ -288,6 +408,7 @@ export class BlockEditSyncController {
       this.editDebounceTimers.clear();
       this.pendingCompositionEdit = null;
       this.retractingIds.clear();
+      this.pendingLockedIds.clear();
     };
   }
 }
