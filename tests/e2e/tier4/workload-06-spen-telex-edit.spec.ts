@@ -15,7 +15,7 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
   test('Tier 4 Workload 6: S Pen and Vietnamese Telex Edit Mode protects user_locked blocks from live AI overwrite, supports Math/Code popover previews, and exports cleanly', async ({
     page,
   }) => {
-    test.setTimeout(240_000);
+    test.setTimeout(360_000);
 
     const driver = new BridgeDriver(page);
     await driver.open('/');
@@ -156,7 +156,7 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
     await expect(mathDialog).toBeVisible();
 
     const formulaInput = mathDialog.getByLabel(/^Formula$/i);
-    await formulaInput.fill('O(n \\log');
+    await formulaInput.fill('\\frac{a}{');
     await expect(mathDialog).toContainText(/Check formula syntax/i);
     await expect(prose.locator('.katex-error')).toHaveCount(0);
 

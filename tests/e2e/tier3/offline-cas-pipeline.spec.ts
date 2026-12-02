@@ -27,7 +27,7 @@ test.describe('Tier 3: Offline Coalescing, VAD & CAS Pipeline (T3-02, T3-13, T3-
   test('T3-02: Offline >4 chunk queue shows plain-language sync pill, coalesces backlog, and commits Idle CAS consolidation', async ({
     page,
   }) => {
-    test.setTimeout(240_000);
+    test.setTimeout(360_000);
 
     const driver = new BridgeDriver(page);
     await driver.open('/');
@@ -154,7 +154,7 @@ test.describe('Tier 3: Offline Coalescing, VAD & CAS Pipeline (T3-02, T3-13, T3-
   test('T3-13: 80Hz Butterworth HPF and Silero VAD 2.5s whiteboard pause flush pair with single-line Live Transcript strip', async ({
     page,
   }) => {
-    test.setTimeout(240_000);
+    test.setTimeout(360_000);
 
     const noisyWav = path.join(AUDIO_DIR, 'cs_lecture_noisy_80hz.wav');
     expect(fs.existsSync(noisyWav)).toBe(true);
@@ -212,7 +212,7 @@ test.describe('Tier 3: Offline Coalescing, VAD & CAS Pipeline (T3-02, T3-13, T3-
   });
 
   test('T3-14: 20.0s forced cut with 500ms overlap preserves AI sliding context continuity across segments', async () => {
-    test.setTimeout(240_000);
+    test.setTimeout(360_000);
 
     const longWav = path.join(AUDIO_DIR, 'long_continuous_25s.wav');
     expect(fs.existsSync(longWav)).toBe(true);

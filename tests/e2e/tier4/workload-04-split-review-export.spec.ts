@@ -118,11 +118,13 @@ test.describe('Tier 4 Workload 4: Split-Screen Review, Playback & Export', () =>
     );
 
     await expect(page.getByRole('slider', { name: /Audio position/i })).toBeVisible();
-    await expect(page.getByText(/02:14|02:15/)).toBeVisible();
-    await expect(page.getByText(/05:00/)).toBeVisible();
+    const playerRegion = page.getByRole('region', { name: 'Audio player' });
+    await expect(playerRegion.getByText(/02:14|02:15/)).toBeVisible();
+    await expect(playerRegion.getByText(/05:00/)).toBeVisible();
 
     const speedControl = page
-      .getByRole('button', { name: /Playback speed|1\.0x/i })
+      .getByRole('combobox', { name: /Playback speed|1\.0x/i })
+      .or(page.getByRole('button', { name: /Playback speed|1\.0x/i }))
       .first();
     await expect(speedControl).toBeVisible();
     await speedControl.click();

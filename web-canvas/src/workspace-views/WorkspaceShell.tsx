@@ -162,6 +162,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     [bridge],
   );
 
+  const handleAnchorRestored = useCallback(() => {
+    bridge.clearRestoreAnchor();
+  }, [bridge]);
+
   const handlePatchConsumed = useCallback((revision: number) => {
     setPatchQueue((prev) => prev.filter((p) => p.revision !== revision));
   }, []);
@@ -200,8 +204,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     state.blocks.length === 0 &&
     activePatchQueue.length === 0 &&
     !editorHasVisualBlocks;
-  const showPlayer =
-    state.audioStatus.captureState !== 'RECORDING' && state.playback.lectureId !== null;
+  const showPlayer = state.playback.lectureId !== null;
   const activePlaybackMs =
     showPlayer && state.playback.lectureId === state.activeLectureId
       ? state.playback.positionMs
@@ -328,6 +331,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   theme={state.theme}
                   activePlaybackMs={activePlaybackMs}
                   highlightedBlockId={highlightedBlockId}
+                  restoreAnchorBlockId={state.restoreAnchorBlockId}
+                  onAnchorRestored={handleAnchorRestored}
                   onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
                   onEditBlock={(input) => bridge.editBlock(input)}
                   onLockBlock={(lectureId, blockId) =>

@@ -122,6 +122,8 @@ export function LivingEditor({
   theme,
   activePlaybackMs,
   highlightedBlockId,
+  restoreAnchorBlockId = null,
+  onAnchorRestored,
   onSeekAudio,
   onEditBlock,
   onLockBlock,
@@ -152,6 +154,9 @@ export function LivingEditor({
 
   const onVisualBlocksChangeRef = useRef(onVisualBlocksChange);
   onVisualBlocksChangeRef.current = onVisualBlocksChange;
+
+  const onAnchorRestoredRef = useRef(onAnchorRestored);
+  onAnchorRestoredRef.current = onAnchorRestored;
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -307,7 +312,9 @@ export function LivingEditor({
       appliedPatchRevisionRef.current = -1;
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.resetPinned(true);
-      if (modeRef.current === 'live') {
+      if (restoreAnchorBlockId) {
+        scrollAnchorRef.current?.refreshObservedBlocks();
+      } else if (modeRef.current === 'live') {
         scrollAnchorRef.current?.notifyContentMutated(true);
         const targetLectureId = lectureId;
         queueMicrotask(() => {
@@ -353,7 +360,13 @@ export function LivingEditor({
         pendingDeferredInsertsRef.current.clear();
         replacedDeferredRef.current.clear();
         editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-        scrollAnchorRef.current?.notifyContentMutated(true);
+        if (restoreAnchorBlockId) {
+          scrollAnchorRef.current?.refreshObservedBlocks();
+        } else {
+          scrollAnchorRef.current?.notifyContentMutated(true);
+        }
+      } else if (restoreAnchorBlockId) {
+        scrollAnchorRef.current?.refreshObservedBlocks();
       }
       syncVisualBlocks(editor);
       return;
@@ -371,10 +384,27 @@ export function LivingEditor({
       pendingDeferredInsertsRef.current.clear();
       replacedDeferredRef.current.clear();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-      scrollAnchorRef.current?.notifyContentMutated(true);
+      if (restoreAnchorBlockId) {
+        scrollAnchorRef.current?.refreshObservedBlocks();
+      } else {
+        scrollAnchorRef.current?.notifyContentMutated(true);
+      }
     }
     syncVisualBlocks(editor);
-  }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch]);
+  }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch, restoreAnchorBlockId]);
+
+  // Restore saved scroll anchor independently so StrictMode remounts re-schedule cleanly
+  useEffect(() => {
+    if (!editor || !restoreAnchorBlockId) return;
+    const ctrl = scrollAnchorRef.current;
+    if (!ctrl) return;
+    ctrl.restoreAnchor(restoreAnchorBlockId, () => {
+      onAnchorRestoredRef.current?.();
+    });
+    return () => {
+      ctrl.cancelRestoreAnchor();
+    };
+  }, [editor, lectureId, hydrateGeneration, restoreAnchorBlockId]);
 
   // Apply incremental 120Hz DiffEngine patches
   useEffect(() => {
