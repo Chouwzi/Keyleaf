@@ -120,7 +120,7 @@ export class BlockEditSyncController {
     string,
     { timer: ReturnType<typeof setTimeout>; payload: BlockEditPayload }
   >();
-  private pendingCompositionEdit: BlockEditPayload | null = null;
+  private pendingCompositionEdits = new Map<string, BlockEditPayload>();
   private compositionFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private retractingIds = new Set<string>();
   private pendingLockedIds = new Set<string>();
@@ -148,13 +148,18 @@ export class BlockEditSyncController {
   isBlockPendingEdit(blockId: string): boolean {
     return (
       this.editDebounceTimers.has(blockId) ||
-      this.pendingCompositionEdit?.blockId === blockId ||
+      this.pendingCompositionEdits.has(blockId) ||
       this.pendingLockedIds.has(blockId)
     );
   }
 
   clearPendingEdits(): void {
     this.pendingLockedIds.clear();
+    this.pendingCompositionEdits.clear();
+    if (this.compositionFlushTimer) {
+      clearTimeout(this.compositionFlushTimer);
+      this.compositionFlushTimer = null;
+    }
   }
 
   cancelPendingForBlock(blockId: string): void {
@@ -164,8 +169,7 @@ export class BlockEditSyncController {
       clearTimeout(debounced.timer);
       this.editDebounceTimers.delete(blockId);
     }
-    if (this.pendingCompositionEdit?.blockId === blockId) {
-      this.pendingCompositionEdit = null;
+    if (this.pendingCompositionEdits.delete(blockId) && this.pendingCompositionEdits.size === 0) {
       if (this.compositionFlushTimer) {
         clearTimeout(this.compositionFlushTimer);
         this.compositionFlushTimer = null;
@@ -250,20 +254,34 @@ export class BlockEditSyncController {
     );
   }
 
-  flushPendingCompositionEdit(ed: Editor): void {
-    if (this.compositionFlushTimer) {
+  private flushPendingCompositionEditsForSet(
+    ed: Editor,
+    keepBlockIds?: Set<string>,
+    lectureIdFilter?: string,
+  ): void {
+    for (const [id, pending] of Array.from(this.pendingCompositionEdits.entries())) {
+      if (
+        keepBlockIds?.has(id) &&
+        (lectureIdFilter === undefined || pending.lectureId === lectureIdFilter)
+      ) {
+        continue;
+      }
+      this.pendingCompositionEdits.delete(id);
+      const staleDebounce = this.editDebounceTimers.get(pending.blockId);
+      if (staleDebounce) {
+        clearTimeout(staleDebounce.timer);
+        this.editDebounceTimers.delete(pending.blockId);
+      }
+      this.emitIfLive(ed, pending);
+    }
+    if (this.pendingCompositionEdits.size === 0 && this.compositionFlushTimer) {
       clearTimeout(this.compositionFlushTimer);
       this.compositionFlushTimer = null;
     }
-    const pending = this.pendingCompositionEdit;
-    if (!pending) return;
-    this.pendingCompositionEdit = null;
-    const staleDebounce = this.editDebounceTimers.get(pending.blockId);
-    if (staleDebounce) {
-      clearTimeout(staleDebounce.timer);
-      this.editDebounceTimers.delete(pending.blockId);
-    }
-    this.emitIfLive(ed, pending);
+  }
+
+  flushPendingCompositionEdit(ed: Editor): void {
+    this.flushPendingCompositionEditsForSet(ed);
   }
 
   flushAll(ed: Editor): void {
@@ -284,12 +302,8 @@ export class BlockEditSyncController {
     if (blockIds.length === 0) return;
     const modifiedSet = new Set(blockIds);
 
-    if (
-      this.pendingCompositionEdit &&
-      (!modifiedSet.has(this.pendingCompositionEdit.blockId) ||
-        this.pendingCompositionEdit.lectureId !== targetLectureId)
-    ) {
-      this.flushPendingCompositionEdit(ed);
+    if (this.pendingCompositionEdits.size > 0) {
+      this.flushPendingCompositionEditsForSet(ed, modifiedSet, targetLectureId);
     }
     this.flushDebouncedEditsForSet(ed, modifiedSet);
 
@@ -319,13 +333,11 @@ export class BlockEditSyncController {
           this.editDebounceTimers.delete(blockId);
         }
         this.pendingLockedIds.add(blockId);
-        this.pendingCompositionEdit = payload;
+        this.pendingCompositionEdits.set(blockId, payload);
         continue;
       }
 
-      if (this.pendingCompositionEdit?.blockId === blockId) {
-        this.pendingCompositionEdit = null;
-      }
+      this.pendingCompositionEdits.delete(blockId);
       this.lockBlockNode(ed, blockId);
       this.scheduleDebounce(ed, payload);
     }
@@ -355,7 +367,7 @@ export class BlockEditSyncController {
         this.compositionFlushTimer = null;
       }
       if (immediate) {
-        this.flushDebouncedEdits(ed, this.pendingCompositionEdit?.blockId);
+        this.flushDebouncedEditsForSet(ed, new Set(this.pendingCompositionEdits.keys()));
       }
       const attempt = (retriesLeft: number) => {
         if (ed.isDestroyed) return;
@@ -371,21 +383,23 @@ export class BlockEditSyncController {
             return;
           }
         }
-        const pending = this.pendingCompositionEdit;
-        if (!pending) return;
-        this.pendingCompositionEdit = null;
-        const staleDebounce = this.editDebounceTimers.get(pending.blockId);
-        if (staleDebounce) {
-          clearTimeout(staleDebounce.timer);
-          this.editDebounceTimers.delete(pending.blockId);
-        }
-        const payload = this.extractLiveBlockPayload(ed, pending);
-        if (!payload) return;
-        if (immediate) {
-          this.emitIfLive(ed, payload);
-        } else {
-          this.lockBlockNode(ed, payload.blockId);
-          this.scheduleDebounce(ed, payload);
+        if (this.pendingCompositionEdits.size === 0) return;
+        const entries = Array.from(this.pendingCompositionEdits.values());
+        this.pendingCompositionEdits.clear();
+        for (const pending of entries) {
+          const staleDebounce = this.editDebounceTimers.get(pending.blockId);
+          if (staleDebounce) {
+            clearTimeout(staleDebounce.timer);
+            this.editDebounceTimers.delete(pending.blockId);
+          }
+          const payload = this.extractLiveBlockPayload(ed, pending);
+          if (!payload) continue;
+          if (immediate) {
+            this.emitIfLive(ed, payload);
+          } else {
+            this.lockBlockNode(ed, payload.blockId);
+            this.scheduleDebounce(ed, payload);
+          }
         }
       };
       attempt(4);
@@ -407,7 +421,7 @@ export class BlockEditSyncController {
         clearTimeout(entry.timer);
       }
       this.editDebounceTimers.clear();
-      this.pendingCompositionEdit = null;
+      this.pendingCompositionEdits.clear();
       this.retractingIds.clear();
       this.pendingLockedIds.clear();
     };

@@ -70,13 +70,14 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   };
 
   const handleSave = () => {
-    updateAttributes({ code: draftCode, language: draftLang });
+    const normalizedLang = normalizeCodeLang(draftLang);
+    updateAttributes({ code: draftCode, language: normalizedLang });
     if (blockId) {
       opts.onEditBlock?.({
         blockId,
         type: 'code',
         contentMd: draftCode,
-        codeLang: draftLang,
+        codeLang: normalizedLang === 'plaintext' ? null : normalizedLang,
       });
     }
     setPopoverOpen(false);
@@ -157,7 +158,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
           <CustomSelect
             id={`code-lang-${blockId}`}
             label="Language"
-            value={draftLang === 'plaintext' ? 'cpp' : draftLang}
+            value={draftLang}
             options={SUPPORTED_CODE_LANGUAGES}
             onChange={setDraftLang}
           />

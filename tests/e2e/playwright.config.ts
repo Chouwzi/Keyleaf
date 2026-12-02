@@ -25,6 +25,7 @@ export default defineConfig({
     'tier2/**/*.spec.ts',
     'tier3/**/*.spec.ts',
     'tier4/**/*.spec.ts',
+    'tier5/**/*.spec.ts',
   ],
   fullyParallel: false,
   workers: process.env.E2E_WORKERS ? Math.max(1, Number(process.env.E2E_WORKERS)) : 2,

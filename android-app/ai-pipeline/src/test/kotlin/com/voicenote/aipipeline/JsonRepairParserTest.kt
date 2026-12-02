@@ -284,4 +284,99 @@ class JsonRepairParserTest {
         assertEquals(1, parsedWrapped.ops.size)
         assertEquals("Snippet:\n```json\n{\"k\": 2}\n```", parsedWrapped.ops.single().contentMd)
     }
+
+    @Test
+    fun repairsSingleBackslashLatexIncludingJsonEscapePrefixCommands() {
+        val raw = """
+            {
+              "verbatim_heard": "Formula with sum, frac, text, binom, right, nabla",
+              "no_lecture_content": false,
+              "ops": [
+                {
+                  "op": "append_block",
+                  "type": "math",
+                  "content_md": "$\sum_{i=1}^n \alpha_i + \sqrt{x} + \frac{1}{2} + \text{ok} + \binom{n}{k} + \left(x\right) + \nabla f$"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = parser.parsePatchResponse(raw)
+        assertEquals("Formula with sum, frac, text, binom, right, nabla", parsed.verbatimHeard)
+        assertEquals(1, parsed.ops.size)
+        val md = parsed.ops.single().contentMd!!
+        assertTrue(md.contains("\\sum"), "Expected \\sum preserved, got: $md")
+        assertTrue(md.contains("\\alpha"), "Expected \\alpha preserved, got: $md")
+        assertTrue(md.contains("\\sqrt{x}"), "Expected \\sqrt{x} preserved, got: $md")
+        assertTrue(md.contains("\\frac{1}{2}"), "Expected \\frac{1}{2} preserved (not <FF>rac), got: $md")
+        assertTrue(md.contains("\\text{ok}"), "Expected \\text{ok} preserved (not <TAB>ext), got: $md")
+        assertTrue(md.contains("\\binom{n}{k}"), "Expected \\binom{n}{k} preserved (not <BS>inom), got: $md")
+        assertTrue(md.contains("\\right)"), "Expected \\right) preserved (not <CR>ight), got: $md")
+        assertTrue(md.contains("\\nabla"), "Expected \\nabla preserved (not <NL>abla), got: $md")
+
+        // Real JSON \n and \t outside LaTeX must still decode cleanly
+        val rawWithRealEscapes = """
+            {
+              "verbatim_heard": "Line1\nLine2",
+              "no_lecture_content": false,
+              "ops": [
+                {
+                  "op": "append_block",
+                  "type": "code",
+                  "code_lang": "python",
+                  "content_md": "if True:\n\treturn 1"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedEscapes = parser.parsePatchResponse(rawWithRealEscapes)
+        assertEquals("Line1\nLine2", parsedEscapes.verbatimHeard)
+        assertEquals("if True:\n\treturn 1", parsedEscapes.ops.single().contentMd)
+    }
+
+    @Test
+    fun preservesVerbatimHeardAndPartialFieldsOnMidKeyAndTruncatedBooleanInFirstOp() {
+        val midKeyRaw = """{"verbatim_heard":"Trees","ops":[{"op":"append_block","type":"paragraph","content_md""""
+        val parsedMidKey = parser.parsePatchResponse(midKeyRaw)
+        assertEquals("Trees", parsedMidKey.verbatimHeard)
+        assertEquals(1, parsedMidKey.ops.size)
+        assertEquals("append_block", parsedMidKey.ops.single().op)
+
+        val midKeyOpenQuoteRaw = """{"verbatim_heard":"Trees","ops":[{"op":"append_block","content_"""
+        val parsedOpenKey = parser.parsePatchResponse(midKeyOpenQuoteRaw)
+        assertEquals("Trees", parsedOpenKey.verbatimHeard)
+        assertEquals(1, parsedOpenKey.ops.size)
+
+        val truncBoolRaw = """{"verbatim_heard":"Trees","no_lecture_content": tr"""
+        val parsedTruncBool = parser.parsePatchResponse(truncBoolRaw)
+        assertEquals("Trees", parsedTruncBool.verbatimHeard)
+        assertTrue(parsedTruncBool.noLectureContent)
+
+        val truncBoolFalseRaw = """{"verbatim_heard":"Trees","no_lecture_content": fa"""
+        val parsedTruncFalse = parser.parsePatchResponse(truncBoolFalseRaw)
+        assertEquals("Trees", parsedTruncFalse.verbatimHeard)
+        assertFalse(parsedTruncFalse.noLectureContent)
+
+        // Replacement without explicit target_status in Live Mode settles to STABLE per schema contract
+        val replaceRaw = """
+            {
+              "verbatim_heard": "Actually O(log n)",
+              "no_lecture_content": false,
+              "ops": [
+                {
+                  "op": "retract_block",
+                  "target_id": "b1",
+                  "replacement": {
+                    "type": "paragraph",
+                    "content_md": "Runs in O(log n)."
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val mutations = parser.parsePatchResponse(replaceRaw)
+            .toSanitizedMutations(defaultStartMs = 0L, defaultEndMs = 1000L, defaultStatus = BlockStatus.DRAFT)
+        val retract = assertIs<SanitizedBlockMutation.RetractBlock>(mutations.single())
+        assertEquals(BlockStatus.STABLE, retract.replacement?.targetStatus)
+    }
 }

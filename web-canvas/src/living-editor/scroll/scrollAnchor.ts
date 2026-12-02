@@ -101,12 +101,23 @@ export class ScrollAnchorController {
     });
   }
 
-  scrollToBlock(blockId: string, behavior: ScrollBehavior = 'smooth'): void {
+  scrollToBlock(blockId: string, behavior: ScrollBehavior = 'smooth'): boolean {
     const target = this.scrollEl.querySelector<HTMLElement>(
       `[data-block-id="${CSS.escape(blockId)}"]`,
     );
-    if (!target) return;
+    if (!target) return false;
+    this.clearSmoothScroll();
+    this.clearProgrammaticScrollTimers();
+    this.followingBottom = false;
     target.scrollIntoView({ behavior, block: 'center' });
+    const distFromBottom =
+      this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+    const nextPinned = distFromBottom <= 32;
+    if (nextPinned !== this.pinned) {
+      this.pinned = nextPinned;
+      this.onPinnedChange(nextPinned);
+    }
+    return true;
   }
 
   restoreAnchor(blockId: string, onDone?: () => void): void {

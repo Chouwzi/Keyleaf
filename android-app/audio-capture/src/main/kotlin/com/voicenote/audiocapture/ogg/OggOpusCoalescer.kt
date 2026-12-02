@@ -76,6 +76,7 @@ object OggOpusCoalescer {
 
         val rawPackets = ArrayList<ByteArray>()
         val packetBuf = ByteArrayOutputStream()
+        var packetOpen = false
         for (page in pages) {
             var payloadOffset = 0
             for (segLen in page.lacingValues) {
@@ -86,11 +87,14 @@ object OggOpusCoalescer {
                 if (segLen < 255) {
                     rawPackets.add(packetBuf.toByteArray())
                     packetBuf.reset()
+                    packetOpen = false
+                } else {
+                    packetOpen = true
                 }
             }
         }
-        if (packetBuf.size() > 0) {
-            rawPackets.add(packetBuf.toByteArray())
+        require(!packetOpen && packetBuf.size() == 0) {
+            "Truncated Ogg packet without <255 lacing terminator in ${oggFile.name}"
         }
 
         require(rawPackets.size >= 2) { "Missing OpusHead / OpusTags packets in ${oggFile.name}" }

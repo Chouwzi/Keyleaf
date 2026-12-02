@@ -75,6 +75,8 @@ class WebBridge(
     private val pendingFileExportRequestId = AtomicReference<String?>(null)
     private val notificationPromptedInSession = AtomicBoolean(false)
     private val actorLock = Any()
+    private val sendOrderLock = Any()
+    private val lastSentRevisionByLecture = mutableMapOf<String, Long>()
     private val mutationQueue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private var mutationActorJob: Job? = null
     private var observerJobs: List<Job> = emptyList()
@@ -215,11 +217,7 @@ class WebBridge(
         val hydrate = buildHydratePayload()
         sessionStateStore.lastTheme = hydrate.theme
         platformActions.onThemeChanged(hydrate.theme)
-        sendToWeb(
-            type = BridgeMessageType.HYDRATE_STATE,
-            requestId = requestId,
-            payload = wireJson.encodeToJsonElement(hydrate).jsonObject,
-        )
+        sendHydrate(requestId, hydrate)
 
         val explicitAnchor = payload.strOrNull("anchorBlockId")
         val targetLectureId = hydrate.activeLectureId
@@ -293,6 +291,9 @@ class WebBridge(
             lecturesInCourse.forEach { lecture ->
                 sessionStateStore.clearAnchorIfMatches(lecture.id)
                 platformActions.deleteAudioDirectory(lecture.audioPath)
+                synchronized(sendOrderLock) {
+                    lastSentRevisionByLecture.remove(lecture.id)
+                }
             }
             repository.deleteCourse(courseId)
         }
@@ -332,6 +333,9 @@ class WebBridge(
         }
         if (sessionStateStore.activeLectureId == lectureId) {
             sessionStateStore.activeLectureId = null
+        }
+        synchronized(sendOrderLock) {
+            lastSentRevisionByLecture.remove(lectureId)
         }
         emitHydrate(requestId)
     }
@@ -408,18 +412,23 @@ class WebBridge(
         val type = payload.strOrNull("type")?.let { BlockType.fromWire(it) }
         val codeLang = payload.strOrNull("codeLang")
 
-        val updated = withContext(ioDispatcher) {
-            repository.applyUserEdit(lectureId, blockId, type, contentMd, codeLang)
+        val updated = try {
+            withContext(ioDispatcher) {
+                repository.applyUserEdit(lectureId, blockId, type, contentMd, codeLang)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IllegalArgumentException) {
+            emitHydrate(requestId = null)
+            return
+        } catch (_: NoSuchElementException) {
+            emitHydrate(requestId = null)
+            return
         }
-        val patchPayload = ApplyPatchOpsPayload(
+        sendPatchOpsOrResync(
             lectureId = lectureId,
             revision = updated.revision,
             mutations = listOf(BlockDelta.Update(updated)),
-        )
-        sendToWeb(
-            type = BridgeMessageType.APPLY_PATCH_OPS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(patchPayload).jsonObject,
         )
     }
 
@@ -460,37 +469,47 @@ class WebBridge(
             )
         }
 
-        val commitResult = withContext(ioDispatcher) {
-            repository.commitLivePatchBatch(lectureId, listOf(mutation), rawTranscript = "")
+        val commitResult = try {
+            withContext(ioDispatcher) {
+                repository.commitLivePatchBatch(lectureId, listOf(mutation), rawTranscript = "")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IllegalArgumentException) {
+            emitHydrate(requestId = null)
+            return
+        } catch (_: NoSuchElementException) {
+            emitHydrate(requestId = null)
+            return
         }
-        val patchPayload = ApplyPatchOpsPayload(
+        sendPatchOpsOrResync(
             lectureId = lectureId,
             revision = commitResult.newRevision,
             mutations = commitResult.deltas,
-        )
-        sendToWeb(
-            type = BridgeMessageType.APPLY_PATCH_OPS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(patchPayload).jsonObject,
         )
     }
 
     private suspend fun handleUserDeleteBlock(payload: JsonObject) {
         val lectureId = payload.strOrNull("lectureId") ?: return
         val blockId = payload.strOrNull("blockId") ?: return
-        val revision = withContext(ioDispatcher) {
-            repository.deleteUserBlock(lectureId, blockId)
-            repository.getLectureSnapshot(lectureId).latestRevision
+        val revision = try {
+            withContext(ioDispatcher) {
+                repository.deleteUserBlock(lectureId, blockId)
+                repository.getLectureSnapshot(lectureId).latestRevision
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IllegalArgumentException) {
+            emitHydrate(requestId = null)
+            return
+        } catch (_: NoSuchElementException) {
+            emitHydrate(requestId = null)
+            return
         }
-        val patchPayload = ApplyPatchOpsPayload(
+        sendPatchOpsOrResync(
             lectureId = lectureId,
             revision = revision,
             mutations = listOf(BlockDelta.Retract(blockId = blockId)),
-        )
-        sendToWeb(
-            type = BridgeMessageType.APPLY_PATCH_OPS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(patchPayload).jsonObject,
         )
     }
 
@@ -680,15 +699,10 @@ class WebBridge(
             }
             is PipelineEvent.PatchCommitted -> {
                 if (event.result.deltas.isEmpty()) return
-                val payload = ApplyPatchOpsPayload(
+                sendPatchOpsOrResync(
                     lectureId = event.lectureId,
                     revision = event.result.newRevision,
                     mutations = event.result.deltas,
-                )
-                sendToWeb(
-                    type = BridgeMessageType.APPLY_PATCH_OPS,
-                    requestId = null,
-                    payload = wireJson.encodeToJsonElement(payload).jsonObject,
                 )
             }
             is PipelineEvent.ConsolidationCommitted -> {
@@ -696,15 +710,10 @@ class WebBridge(
                 if (event.result.status != CasCommitStatus.COMMITTED || event.result.deltas.isEmpty()) {
                     return
                 }
-                val payload = ApplyPatchOpsPayload(
+                sendPatchOpsOrResync(
                     lectureId = event.lectureId,
                     revision = rev,
                     mutations = event.result.deltas,
-                )
-                sendToWeb(
-                    type = BridgeMessageType.APPLY_PATCH_OPS,
-                    requestId = null,
-                    payload = wireJson.encodeToJsonElement(payload).jsonObject,
                 )
             }
             is PipelineEvent.ChunkBookmarked,
@@ -714,11 +723,53 @@ class WebBridge(
 
     private suspend fun emitHydrate(requestId: String?) {
         val hydrate = buildHydratePayload()
-        sendToWeb(
-            type = BridgeMessageType.HYDRATE_STATE,
-            requestId = requestId,
-            payload = wireJson.encodeToJsonElement(hydrate).jsonObject,
-        )
+        sendHydrate(requestId, hydrate)
+    }
+
+    private fun sendHydrate(requestId: String?, hydrate: HydrateStatePayload) {
+        synchronized(sendOrderLock) {
+            val activeLecId = hydrate.activeLectureId
+            if (activeLecId != null) {
+                val prev = lastSentRevisionByLecture[activeLecId] ?: -1L
+                lastSentRevisionByLecture[activeLecId] = maxOf(prev, hydrate.revision)
+            }
+            sendToWeb(
+                type = BridgeMessageType.HYDRATE_STATE,
+                requestId = requestId,
+                payload = wireJson.encodeToJsonElement(hydrate).jsonObject,
+            )
+        }
+    }
+
+    private fun sendPatchOpsOrResync(
+        lectureId: String,
+        revision: Long,
+        mutations: List<BlockDelta>,
+    ) {
+        val inOrder = synchronized(sendOrderLock) {
+            val prev = lastSentRevisionByLecture[lectureId] ?: -1L
+            if (revision > prev) {
+                lastSentRevisionByLecture[lectureId] = revision
+                val patchPayload = ApplyPatchOpsPayload(
+                    lectureId = lectureId,
+                    revision = revision,
+                    mutations = mutations,
+                )
+                sendToWeb(
+                    type = BridgeMessageType.APPLY_PATCH_OPS,
+                    requestId = null,
+                    payload = wireJson.encodeToJsonElement(patchPayload).jsonObject,
+                )
+                true
+            } else {
+                false
+            }
+        }
+        if (!inOrder && sessionStateStore.activeLectureId == lectureId) {
+            enqueueMutation {
+                emitHydrate(requestId = null)
+            }
+        }
     }
 
     private suspend fun buildHydratePayload(): HydrateStatePayload = withContext(ioDispatcher) {
@@ -763,7 +814,10 @@ class WebBridge(
 
     private fun sendToWeb(type: String, requestId: String?, payload: JsonObject) {
         val envelope = BridgeEnvelope(type = type, requestId = requestId, payload = payload)
-        transport.sendToWeb(wireJson.encodeToString(envelope))
+        val encoded = wireJson.encodeToString(envelope)
+        synchronized(sendOrderLock) {
+            transport.sendToWeb(encoded)
+        }
     }
 
     private fun JsonObject.rawStrOrNull(key: String): String? {

@@ -287,14 +287,22 @@ class InMemoryNotebookRepository : NotebookRepository {
         newContentMd: String,
         codeLang: String?,
     ): NoteBlock {
-        val blocks = blocksByLecture.getValue(lectureId)
+        val blocks = blocksByLecture[lectureId]
+            ?: throw IllegalArgumentException("Lecture not found: $lectureId")
         val idx = blocks.indexOfFirst { it.id == blockId }
+        if (idx < 0) {
+            throw IllegalArgumentException("Block not found: $blockId")
+        }
+        val existing = blocks[idx]
+        require(existing.status != BlockStatus.RETRACTED) {
+            "Cannot edit retracted block: $blockId"
+        }
         val newRev = revisionsByLecture.getValue(lectureId) + 1L
         revisionsByLecture[lectureId] = newRev
-        val updated = blocks[idx].copy(
-            type = newType ?: blocks[idx].type,
+        val updated = existing.copy(
+            type = newType ?: existing.type,
             contentMd = newContentMd,
-            codeLang = codeLang ?: blocks[idx].codeLang,
+            codeLang = codeLang ?: existing.codeLang,
             status = BlockStatus.USER_LOCKED,
             revision = newRev,
         )

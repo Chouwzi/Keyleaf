@@ -305,7 +305,10 @@ class LectureCaptureCoordinator(
                             val snapshot = repository.getLectureSnapshot(lectureId)
                             snapshot.pendingOutboxCount > 0 ||
                                 snapshot.blocks.any { it.status == BlockStatus.DRAFT }
-                        }.getOrDefault(true)
+                        }.getOrElse { t ->
+                            if (t is CancellationException) throw t
+                            t !is NoSuchElementException && t !is IllegalArgumentException
+                        }
                         if (!finalized || remaining) {
                             outboxDrainScheduler.enqueueDrain()
                         }

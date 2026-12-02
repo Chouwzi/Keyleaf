@@ -189,4 +189,30 @@ class VadSegmenterTest {
         assertTrue(second.startSample >= first.endSample, "Normal onset pre-roll must clamp >= previousCutSample")
         assertEquals(0, second.overlapMs)
     }
+
+    @Test
+    fun `guards Float_NaN probability clamping and minEnergyInWindow quiet-frame selection`() {
+        assertEquals(0f, OnnxSileroVadEngine.clampVadProbability(Float.NaN))
+        assertEquals(0f, OnnxSileroVadEngine.clampVadProbability(-0.5f))
+        assertEquals(1f, OnnxSileroVadEngine.clampVadProbability(1.5f))
+
+        val segmenter = VadSegmenter()
+        // NaN probability while IDLE must not trigger speech onset
+        assertEquals(null, segmenter.processFrame(Float.NaN, 0.5f))
+        assertFalse(segmenter.isSpeechActive)
+
+        // Feed 592 active speech frames -> totalSamples = 593 * 512 = 303,616 (< 304,000)
+        feedFrames(segmenter, 592, prob = 0.90f, rms = 0.10f)
+
+        // Frame 593 (first frame in [19s, 20s] at 594*512 = 304,128): NaN rmsEnergy must NOT poison minEnergyInWindow
+        assertEquals(null, segmenter.processFrame(prob = 0.90f, rmsEnergy = Float.NaN))
+        // Frame 594..624: place quiet non-NaN frame at idx 605 (ends at 606 * 512 = 310,272)
+        val emitted = mutableListOf<VadSegment>()
+        for (idx in 594 until 625) {
+            val rms = if (idx == 605) 0.0001f else 0.10f
+            segmenter.processFrame(prob = 0.90f, rmsEnergy = rms)?.let { emitted.add(it) }
+        }
+        assertEquals(1, emitted.size)
+        assertEquals(606L * 512L, emitted.single().endSample)
+    }
 }

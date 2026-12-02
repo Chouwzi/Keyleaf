@@ -125,6 +125,21 @@ class JsonRepairParser {
     private companion object {
         const val THINK_OPEN_TAG = "<think>"
         const val THINK_CLOSE_TAG = "</think>"
+
+        val LATEX_R_COMMANDS = setOf(
+            "right", "rightarrow", "Rightarrow", "rightleftharpoons", "rightsquigarrow",
+            "rceil", "rfloor", "rangle", "rbrace", "rbrack", "rho", "varrho", "rm",
+        )
+        val LATEX_T_COMMANDS = setOf(
+            "text", "textbf", "textit", "texttt", "textrm", "textsc", "textsf", "textnormal",
+            "times", "theta", "vartheta", "tau", "tilde", "widetilde", "triangle", "triangledown",
+            "tfrac", "tbinom", "tan", "tanh", "top",
+        )
+        val LATEX_N_COMMANDS = setOf(
+            "nabla", "neq", "ne", "notin", "neg", "nu", "nmid", "nless", "ngtr",
+            "nleq", "ngeq", "nsubseteq", "newline", "natural", "ni", "nexists",
+            "nolimits", "normalsize", "notag", "nrightarrow",
+        )
     }
 
     private fun extractOutermostObjectOrTruncated(text: String, startIndex: Int): String {
@@ -190,8 +205,42 @@ class JsonRepairParser {
                 } else {
                     when (c) {
                         '\\' -> {
-                            out.append(c)
-                            escaped = true
+                            val next = if (i + 1 < input.length) input[i + 1] else null
+                            when {
+                                next == null -> {
+                                    out.append(c)
+                                    escaped = true
+                                }
+                                next == '\\' || next == '"' || next == '/' -> {
+                                    out.append('\\').append(next)
+                                    i += 2
+                                    continue
+                                }
+                                next == 'u' -> {
+                                    if (hasFourHexDigits(input, i + 2)) {
+                                        out.append(input, i, i + 6)
+                                        i += 6
+                                    } else {
+                                        out.append("\\\\").append('u')
+                                        i += 2
+                                    }
+                                    continue
+                                }
+                                next == 'b' || next == 'f' || next == 'n' || next == 'r' || next == 't' -> {
+                                    if (isLatexEscapePrefix(input, i)) {
+                                        out.append("\\\\").append(next)
+                                    } else {
+                                        out.append('\\').append(next)
+                                    }
+                                    i += 2
+                                    continue
+                                }
+                                else -> {
+                                    out.append("\\\\").append(next)
+                                    i += 2
+                                    continue
+                                }
+                            }
                         }
                         '"' -> {
                             out.append(c)
@@ -264,7 +313,7 @@ class JsonRepairParser {
             out.append('"')
         }
 
-        // Remove trailing whitespace, trailing commas, or dangling colons
+        // Remove trailing whitespace, trailing commas, or dangling colons / truncated literals / bare object keys
         while (out.isNotEmpty() && out.last().isWhitespace()) {
             out.deleteCharAt(out.length - 1)
         }
@@ -272,12 +321,93 @@ class JsonRepairParser {
             out.deleteCharAt(out.length - 1)
         } else if (out.isNotEmpty() && out.last() == ':') {
             out.append("null")
+        } else {
+            repairTrailingTruncatedLiteralOrBareKey(out, insideObject = stack.lastOrNull() == '}')
         }
 
         while (stack.isNotEmpty()) {
             out.append(stack.removeLast())
         }
         return out.toString()
+    }
+
+    private fun hasFourHexDigits(text: String, start: Int): Boolean {
+        if (start + 4 > text.length) return false
+        for (idx in start until start + 4) {
+            val ch = text[idx]
+            val isHex = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+            if (!isHex) return false
+        }
+        return true
+    }
+
+    private fun isLatexEscapePrefix(input: String, backslashIdx: Int): Boolean {
+        val next = input[backslashIdx + 1]
+        var end = backslashIdx + 1
+        while (end < input.length && input[end].isLetter()) {
+            end++
+        }
+        val cmd = input.substring(backslashIdx + 1, end)
+        val followedByBrace = end < input.length && (input[end] == '{' || input[end] == '[')
+        return when (next) {
+            'b', 'f' -> cmd.length >= 2
+            'r' -> cmd in LATEX_R_COMMANDS || (followedByBrace && cmd.length >= 2)
+            't' -> cmd in LATEX_T_COMMANDS || (followedByBrace && cmd.length >= 2)
+            'n' -> cmd in LATEX_N_COMMANDS || (followedByBrace && cmd.length >= 2) ||
+                (cmd == "not" && end < input.length && (input[end] == '=' || input[end] == '\\'))
+            else -> false
+        }
+    }
+
+    private fun repairTrailingTruncatedLiteralOrBareKey(out: StringBuilder, insideObject: Boolean) {
+        if (out.isEmpty()) return
+        val last = out.last()
+        if (last == '"' && insideObject) {
+            // Find matching opening quote of this trailing string
+            var idx = out.length - 2
+            while (idx >= 0) {
+                if (out[idx] == '"') {
+                    var slashCount = 0
+                    var s = idx - 1
+                    while (s >= 0 && out[s] == '\\') {
+                        slashCount++
+                        s--
+                    }
+                    if (slashCount % 2 == 0) break
+                }
+                idx--
+            }
+            if (idx >= 0) {
+                var prevSigIdx = idx - 1
+                while (prevSigIdx >= 0 && out[prevSigIdx].isWhitespace()) prevSigIdx--
+                if (prevSigIdx >= 0 && (out[prevSigIdx] == '{' || out[prevSigIdx] == ',')) {
+                    out.append(":null")
+                }
+            }
+            return
+        }
+
+        if (last.isLetter() || last == '.' || last == '-' || last == '+') {
+            var tokenStart = out.length - 1
+            while (tokenStart > 0 && (out[tokenStart - 1].isLetterOrDigit() || out[tokenStart - 1] in charArrayOf('.', '-', '+'))) {
+                tokenStart--
+            }
+            var prevSigIdx = tokenStart - 1
+            while (prevSigIdx >= 0 && out[prevSigIdx].isWhitespace()) prevSigIdx--
+            if (prevSigIdx >= 0 && (out[prevSigIdx] == ':' || out[prevSigIdx] == '[' || out[prevSigIdx] == ',')) {
+                val token = out.substring(tokenStart)
+                val lower = token.lowercase()
+                when {
+                    lower == "true" || lower == "false" || lower == "null" -> Unit
+                    "true".startsWith(lower) -> out.replace(tokenStart, out.length, "true")
+                    "false".startsWith(lower) -> out.replace(tokenStart, out.length, "false")
+                    "null".startsWith(lower) -> out.replace(tokenStart, out.length, "null")
+                    token.endsWith(".") || token.endsWith("e", ignoreCase = true) || token.endsWith("-") || token.endsWith("+") -> {
+                        out.replace(tokenStart, out.length, "null")
+                    }
+                }
+            }
+        }
     }
 
     private fun findNextSignificantChar(input: String, startIndex: Int): Char? {

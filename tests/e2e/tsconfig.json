@@ -23,6 +23,7 @@
     "tier1/**/*.ts",
     "tier2/**/*.ts",
     "tier3/**/*.ts",
-    "tier4/**/*.ts"
+    "tier4/**/*.ts",
+    "tier5/**/*.ts"
   ]
 }

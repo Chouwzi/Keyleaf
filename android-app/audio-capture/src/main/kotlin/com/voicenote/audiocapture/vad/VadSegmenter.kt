@@ -42,12 +42,13 @@ class VadSegmenter {
         get() = state == State.SPEAKING
 
     fun processFrame(prob: Float, rmsEnergy: Float): VadSegment? {
+        val safeProb = if (prob.isNaN()) 0f else prob
         val frameStart = totalSamples
         val frameEnd = frameStart + FRAME_SAMPLES
         totalSamples = frameEnd
 
         if (state == State.IDLE) {
-            if (prob >= ONSET_THRESHOLD) {
+            if (safeProb >= ONSET_THRESHOLD) {
                 state = State.SPEAKING
                 segmentStartSample = maxOf(previousCutSample, frameStart - PRE_ROLL_SAMPLES)
                 lastActiveFrameEndSample = frameEnd
@@ -62,7 +63,7 @@ class VadSegmenter {
         }
 
         // State.SPEAKING
-        if (prob >= RELEASE_THRESHOLD) {
+        if (safeProb >= RELEASE_THRESHOLD) {
             lastActiveFrameEndSample = frameEnd
             activeVoicedMs += FRAME_MS
             trailingSilenceMs = 0L
@@ -72,7 +73,7 @@ class VadSegmenter {
 
         val segAgeSamples = frameEnd - segmentStartSample
         if (segAgeSamples in ADAPTIVE_END_SAMPLES..HARD_CAP_SAMPLES) {
-            if (!hasMinEnergyCandidate || rmsEnergy < minEnergyInWindow) {
+            if (rmsEnergy.isFinite() && (!hasMinEnergyCandidate || rmsEnergy < minEnergyInWindow)) {
                 minEnergyInWindow = rmsEnergy
                 minEnergyFrameEndSample = frameEnd
                 hasMinEnergyCandidate = true
@@ -96,12 +97,12 @@ class VadSegmenter {
             nextOverlapMs = OVERLAP_MS
             lastActiveFrameEndSample = maxOf(cutSample, lastActiveFrameEndSample)
             val capturedAfterCutMs = ((frameEnd - cutSample) / SAMPLES_PER_MS).coerceAtLeast(0L)
-            trailingSilenceMs = if (prob < RELEASE_THRESHOLD && lastActiveFrameEndSample <= cutSample) {
+            trailingSilenceMs = if (safeProb < RELEASE_THRESHOLD && lastActiveFrameEndSample <= cutSample) {
                 capturedAfterCutMs
             } else {
                 0L
             }
-            activeVoicedMs = OVERLAP_MS.toLong() + if (prob >= RELEASE_THRESHOLD) capturedAfterCutMs else 0L
+            activeVoicedMs = OVERLAP_MS.toLong() + if (safeProb >= RELEASE_THRESHOLD) capturedAfterCutMs else 0L
             hasMinEnergyCandidate = false
             minEnergyInWindow = Float.POSITIVE_INFINITY
             minEnergyFrameEndSample = frameEnd
