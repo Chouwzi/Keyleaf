@@ -21,6 +21,8 @@ export class ScrollAnchorController {
   private programmaticScrollTarget: number | null = null;
   private programmaticRafId: number | null = null;
   private programmaticTimerId: ReturnType<typeof setTimeout> | null = null;
+  private restoreRaf1: number | null = null;
+  private restoreRaf2: number | null = null;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
   private observer: IntersectionObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -62,12 +64,14 @@ export class ScrollAnchorController {
 
   resetToTop(): void {
     this.clearSmoothScroll();
+    this.clearRestoreTimers();
     this.followingBottom = false;
     this.setProgrammaticScrollTarget(0);
     this.scrollEl.scrollTop = 0;
   }
 
   scrollToBottom(behavior: ScrollBehavior = 'smooth'): void {
+    this.clearRestoreTimers();
     this.pinned = true;
     this.followingBottom = true;
     this.onPinnedChange(true);
@@ -105,10 +109,49 @@ export class ScrollAnchorController {
     target.scrollIntoView({ behavior, block: 'center' });
   }
 
+  restoreAnchor(blockId: string, onDone?: () => void): void {
+    this.clearSmoothScroll();
+    this.clearProgrammaticScrollTimers();
+    this.clearRestoreTimers();
+    this.followingBottom = false;
+
+    const applyRestore = () => {
+      const target = this.scrollEl.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(blockId)}"]`,
+      );
+      if (target) {
+        target.scrollIntoView({ behavior: 'auto', block: 'center' });
+        const distFromBottom =
+          this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
+        const nextPinned = distFromBottom <= 32;
+        this.pinned = nextPinned;
+        this.followingBottom = nextPinned;
+        this.onPinnedChange(nextPinned);
+      }
+      onDone?.();
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      this.restoreRaf1 = requestAnimationFrame(() => {
+        this.restoreRaf1 = null;
+        this.restoreRaf2 = requestAnimationFrame(() => {
+          this.restoreRaf2 = null;
+          applyRestore();
+        });
+      });
+    } else {
+      applyRestore();
+    }
+  }
+
+  cancelRestoreAnchor(): void {
+    this.clearRestoreTimers();
+  }
+
   notifyContentMutated(isLiveMode: boolean): void {
     this.liveMode = isLiveMode;
     this.refreshObservedBlocks();
-    if (isLiveMode && this.pinned) {
+    if (isLiveMode && this.pinned && this.restoreRaf1 === null && this.restoreRaf2 === null) {
       this.scrollToBottom(this.smoothScrollingToBottom ? 'smooth' : 'auto');
     }
   }
@@ -130,6 +173,7 @@ export class ScrollAnchorController {
     this.scrollEl.removeEventListener('touchstart', this.handleTouchStart);
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    this.clearRestoreTimers();
     this.programmaticScrollTarget = null;
     if (this.anchorTimer) {
       clearTimeout(this.anchorTimer);
@@ -143,6 +187,9 @@ export class ScrollAnchorController {
   }
 
   private readonly handleScroll = (): void => {
+    if (this.anchorTimer !== null) {
+      this.scheduleAnchorSave();
+    }
     if (!this.liveMode) {
       return;
     }
@@ -305,6 +352,17 @@ export class ScrollAnchorController {
     if (this.programmaticTimerId !== null) {
       clearTimeout(this.programmaticTimerId);
       this.programmaticTimerId = null;
+    }
+  }
+
+  private clearRestoreTimers(): void {
+    if (this.restoreRaf1 !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.restoreRaf1);
+      this.restoreRaf1 = null;
+    }
+    if (this.restoreRaf2 !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.restoreRaf2);
+      this.restoreRaf2 = null;
     }
   }
 

@@ -155,14 +155,26 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
     });
 
     await driver.clickJumpToLiveUi();
+    await expect
+      .poll(
+        async () =>
+          page.evaluate((sel) => {
+            const el = document.querySelector(sel) as HTMLElement | null;
+            if (!el) return -1;
+            return el.scrollHeight - el.clientHeight - el.scrollTop;
+          }, scrollSelector),
+        { timeout: 3_000 },
+      )
+      .toBeLessThanOrEqual(4);
 
     // Scroll back to mid-lecture anchor (blk_w8_008) and confirm SaveAnchor BEFORE simulating crash
-    await driver.drainOutbound();
     const midAnchorLocator = page
       .locator(`[data-block-id="${midAnchor!.id}"], [data-id="${midAnchor!.id}"]`)
       .or(page.locator('.ProseMirror').getByText('int mid = low + (high - low) / 2;'))
       .first();
     await expect(midAnchorLocator).toBeAttached();
+    await page.waitForTimeout(700);
+    await driver.drainOutbound();
 
     await page.evaluate(
       ({ sel, blockId }) => {

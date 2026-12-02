@@ -58,6 +58,7 @@ function CalloutView({ node, extension }: NodeViewProps) {
         <div className="vn-callout" data-kind={kind}>
           <div
             contentEditable={false}
+            data-callout-label="true"
             className="mb-1 flex items-center gap-1.5 text-[13px] font-semibold"
             style={{ color: meta.colorVar }}
           >

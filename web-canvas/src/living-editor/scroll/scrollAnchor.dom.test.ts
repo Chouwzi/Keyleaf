@@ -327,4 +327,109 @@ describe('ScrollAnchorController smooth scroll & followingBottom', () => {
 
     ctrl.dispose();
   });
+
+  it('restoreAnchor scrolls target block into center after 2 rAFs and updates pinned=false when scrolled above bottom', () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    const fixture = createScrollFixture(2400, 500);
+    const blockEl = document.createElement('div');
+    blockEl.setAttribute('data-block-id', 'blk_mid');
+    const scrollIntoViewMock = vi.fn(() => {
+      fixture.setScrollTop(900);
+    });
+    blockEl.scrollIntoView = scrollIntoViewMock;
+    fixture.contentEl.appendChild(blockEl);
+
+    const onPinnedChange = vi.fn();
+    const ctrl = new ScrollAnchorController({
+      scrollElement: fixture.scrollEl,
+      contentElement: fixture.contentEl,
+      liveMode: true,
+      onPinnedChange,
+    });
+
+    ctrl.restoreAnchor('blk_mid');
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
+    expect(rafQueue).toHaveLength(1);
+
+    rafQueue.shift()!(performance.now());
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
+    expect(rafQueue).toHaveLength(1);
+
+    rafQueue.shift()!(performance.now());
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({
+      behavior: 'auto',
+      block: 'center',
+    });
+    expect(ctrl.isPinned()).toBe(false);
+    expect(onPinnedChange).toHaveBeenLastCalledWith(false);
+
+    ctrl.dispose();
+  });
+
+  it('reschedules pending SaveAnchor debounce when a new scroll event occurs before 300ms elapses', () => {
+    vi.useFakeTimers();
+    let ioCallback: IntersectionObserverCallback = () => {};
+    class MockIntersectionObserver {
+      constructor(cb: IntersectionObserverCallback) {
+        ioCallback = cb;
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+
+    const fixture = createScrollFixture(2400, 500);
+    const b1 = document.createElement('div');
+    b1.setAttribute('data-block-id', 'b_old');
+    const b2 = document.createElement('div');
+    b2.setAttribute('data-block-id', 'b_new');
+    fixture.contentEl.appendChild(b1);
+    fixture.contentEl.appendChild(b2);
+
+    const onSaveAnchor = vi.fn();
+    const ctrl = new ScrollAnchorController({
+      scrollElement: fixture.scrollEl,
+      contentElement: fixture.contentEl,
+      liveMode: true,
+      onPinnedChange: vi.fn(),
+      onSaveAnchor,
+    });
+
+    // Initial intersection sees b_old
+    ioCallback(
+      [{ target: b1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    // At 250ms (before 300ms fires), user scrolls -> timer must debounce from scroll
+    vi.advanceTimersByTime(250);
+    fixture.setScrollTop(400);
+    fixture.scrollEl.dispatchEvent(new Event('scroll'));
+
+    // At 300ms total (50ms after scroll), stale b_old must NOT have fired yet
+    vi.advanceTimersByTime(50);
+    expect(onSaveAnchor).not.toHaveBeenCalled();
+
+    // IntersectionObserver updates visible block to b_new
+    ioCallback(
+      [
+        { target: b1, isIntersecting: false } as unknown as IntersectionObserverEntry,
+        { target: b2, isIntersecting: true } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+
+    vi.advanceTimersByTime(300);
+    expect(onSaveAnchor).toHaveBeenCalledTimes(1);
+    expect(onSaveAnchor).toHaveBeenCalledWith('b_new');
+
+    ctrl.dispose();
+  });
 });

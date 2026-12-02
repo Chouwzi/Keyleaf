@@ -269,9 +269,11 @@ describe('BrowserMockAdapter', () => {
 describe('NativeBridge', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
+    sessionStorage.clear();
     vi.useRealTimers();
   });
 
@@ -882,5 +884,75 @@ describe('NativeBridge', () => {
     expect(bridge.getSnapshot().blocks[0]?.id).toBe('b_1');
 
     bridge.dispose();
+  });
+
+  it('persists SaveAnchor in sessionStorage, sends anchorBlockId in Ready after reload, surfaces restoreAnchorBlockId on HydrateState, and clears on stop/delete', () => {
+    const transport1 = new MemoryTransport();
+    const bridge1 = new NativeBridge(transport1);
+    bridge1.start();
+    expect(transport1.sent[0]).toEqual({ type: 'Ready', payload: { anchorBlockId: null } });
+
+    bridge1.saveAnchor('l_1', 'b_2');
+    vi.advanceTimersByTime(300);
+    bridge1.dispose();
+
+    // Simulate page reload with a fresh NativeBridge
+    const transport2 = new MemoryTransport();
+    const bridge2 = new NativeBridge(transport2);
+    bridge2.start();
+    expect(transport2.sent[0]).toEqual({ type: 'Ready', payload: { anchorBlockId: 'b_2' } });
+
+    // HydrateState for matching lecture & block surfaces restoreAnchorBlockId
+    transport2.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: 'l_1',
+        blocks: [
+          makeBlock({ id: 'b_1', sortKey: 'a0' }),
+          makeBlock({ id: 'b_2', sortKey: 'a1' }),
+        ],
+        revision: 2,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: 'l_1',
+          captureState: 'RECORDING',
+          elapsedMs: 1000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+    expect(bridge2.getSnapshot().restoreAnchorBlockId).toBe('b_2');
+
+    bridge2.clearRestoreAnchor();
+    expect(bridge2.getSnapshot().restoreAnchorBlockId).toBeNull();
+
+    // StopLecture clears saved anchor for l_1
+    bridge2.stopLecture('l_1');
+    bridge2.dispose();
+
+    const transport3 = new MemoryTransport();
+    const bridge3 = new NativeBridge(transport3);
+    bridge3.start();
+    expect(transport3.sent[0]).toEqual({ type: 'Ready', payload: { anchorBlockId: null } });
+    bridge3.dispose();
   });
 });

@@ -12,6 +12,8 @@ export interface LivingEditorProps {
   theme: AppTheme;
   activePlaybackMs: number | null;
   highlightedBlockId: string | null;
+  restoreAnchorBlockId?: string | null;
+  onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;
   onEditBlock?: (input: {
     lectureId: string;

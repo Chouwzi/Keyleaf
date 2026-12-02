@@ -62,31 +62,36 @@ test.describe('Tier 4 Workload 5: Offline Basement Wi-Fi Outage & Coalescing', (
     );
 
     // Wi-Fi drops: pending audio backlog climbs past 4 clips -> triggers <=30s coalescer
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
-        lectureId: lecture.id,
-        captureState: 'RECORDING',
-        elapsedMs: 65_000,
-        pendingChunks: 3,
-      }),
-    );
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
-        lectureId: lecture.id,
-        captureState: 'RECORDING',
-        elapsedMs: 110_000,
-        pendingChunks: 6,
-      }),
-    );
+    await page.context().setOffline(true);
+    try {
+      await driver.injectEnvelope(
+        makeAudioStatusEnvelope({
+          lectureId: lecture.id,
+          captureState: 'RECORDING',
+          elapsedMs: 65_000,
+          pendingChunks: 3,
+        }),
+      );
+      await driver.injectEnvelope(
+        makeAudioStatusEnvelope({
+          lectureId: lecture.id,
+          captureState: 'RECORDING',
+          elapsedMs: 110_000,
+          pendingChunks: 6,
+        }),
+      );
 
-    await expect(
-      page
-        .locator('header, [role="status"]')
-        .filter({ hasText: /Offline|Saving locally/i })
-        .first(),
-    ).toBeVisible();
-    await expect(page.getByRole('dialog')).toHaveCount(0);
-    await assertPageZeroJargon(page);
+      await expect(
+        page
+          .locator('header, [role="status"]')
+          .filter({ hasText: /Offline|Saving locally/i })
+          .first(),
+      ).toBeVisible();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      await assertPageZeroJargon(page);
+    } finally {
+      await page.context().setOffline(false).catch(() => {});
+    }
 
     // Signal returns: draining coalesced backlog
     await driver.injectEnvelope(

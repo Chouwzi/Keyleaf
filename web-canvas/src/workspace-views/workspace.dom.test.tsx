@@ -1627,4 +1627,69 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     customBridge.dispose();
   });
+
+  it('shows AudioPlayerBar and hides TranscriptStrip when PlaybackProgress arrives during active RECORDING', async () => {
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const snap = b.getSnapshot();
+    const lecId = snap.activeLectureId!;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'AudioStatus',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          captureState: 'RECORDING',
+          elapsedMs: 95_000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+      });
+      hook.pushKotlinMessage({
+        type: 'LiveTranscript',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          text: 'Currently listening to live speech',
+          timestampMs: 95_000,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // Before PlaybackProgress: TranscriptStrip is visible, AudioPlayerBar is absent
+    expect(el.querySelector('[data-testid="live-transcript-text"]')).not.toBeNull();
+    expect(el.querySelector('button[aria-label="Pause audio"]')).toBeNull();
+
+    // PlaybackProgress arrives during active RECORDING -> AudioPlayerBar shows, TranscriptStrip hides
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'PlaybackProgress',
+        requestId: null,
+        payload: {
+          lectureId: lecId,
+          positionMs: 91_920,
+          durationMs: 95_000,
+          isPlaying: true,
+          speed: 1.0,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('button[aria-label="Pause audio"]')).not.toBeNull();
+    expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="live-transcript-text"]')).toBeNull();
+  });
 });

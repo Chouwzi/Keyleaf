@@ -238,6 +238,9 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(calloutEl).not.toBeNull();
     const headerDiv = calloutEl?.querySelector('div') as HTMLElement | null;
     expect(headerDiv?.style.color).toBe('var(--success-text)');
+    const labelEl = calloutEl?.querySelector('[data-callout-label]');
+    expect(labelEl).not.toBeNull();
+    expect(labelEl?.textContent).toContain('Exam Tip');
   });
 
   it('skips scheduling UserEditBlock in onUpdate while editor.view.composing is true', async () => {
@@ -5439,5 +5442,71 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
         contentMd: 'Student locked revision',
       }),
     );
+  });
+
+  it('restores scroll to restoreAnchorBlockId across StrictMode remounts and notifies onAnchorRestored after 2 rAFs', async () => {
+    const { StrictMode } = await import('react');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafQueue.delete(id);
+    });
+
+    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Block 1' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Anchor Block 2' });
+    const b3 = makeBlock({ id: 'b3', sortKey: 'a2', contentMd: 'Block 3' });
+
+    const onAnchorRestored = vi.fn();
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    await act(async () => {
+      root!.render(
+        <StrictMode>
+          <LivingEditor
+            lectureId="lec_1"
+            revision={1}
+            hydrateGeneration={1}
+            blocks={[b1, b2, b3]}
+            pendingPatch={null}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            restoreAnchorBlockId="b2"
+            onAnchorRestored={onAnchorRestored}
+            onSeekAudio={vi.fn()}
+          />
+        </StrictMode>,
+      );
+      await Promise.resolve();
+    });
+
+    // Not notified before rAFs fire (StrictMode cancelled first mount's rAF)
+    expect(onAnchorRestored).not.toHaveBeenCalled();
+
+    // Run 2 animation frames for active mount
+    while (rafQueue.size > 0) {
+      const entries = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (const [, cb] of entries) {
+        cb(performance.now());
+      }
+    }
+
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({
+      behavior: 'auto',
+      block: 'center',
+    });
+    expect(onAnchorRestored).toHaveBeenCalledTimes(1);
   });
 });
