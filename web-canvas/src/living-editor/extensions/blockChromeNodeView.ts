@@ -119,6 +119,20 @@ export function createBlockChromeNodeView(
       ignoreMutation(mutation) {
         const target = mutation.target;
         if (tsButton.contains(target)) return true;
+        if (
+          target instanceof Element &&
+          (target.closest('.vn-strike-layer') || target.closest('.vn-insert-bar'))
+        ) {
+          return true;
+        }
+        if (mutation.type === 'childList' && target === dom) {
+          const hasOverlayNode = [...mutation.addedNodes, ...mutation.removedNodes].some(
+            (n) =>
+              n instanceof Element &&
+              (n.classList.contains('vn-strike-layer') || n.classList.contains('vn-insert-bar')),
+          );
+          if (hasOverlayNode) return true;
+        }
         return mutation.type === 'attributes' && target === dom;
       },
     };

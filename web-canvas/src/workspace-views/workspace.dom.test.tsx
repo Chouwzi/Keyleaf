@@ -1068,4 +1068,60 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(el.textContent).not.toContain('Could not copy notes.');
   });
+
+  it('restores focus to Course options trigger inside compact (<960px) drawer after cancelling Delete CustomAlertDialog', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const { el } = mountShell(true);
+    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    act(() => {
+      showBtn.click();
+    });
+
+    const courseOptsBtn = el.querySelector(
+      'button[aria-label^="Course options for "]',
+    ) as HTMLButtonElement;
+    expect(courseOptsBtn).not.toBeNull();
+    act(() => {
+      courseOptsBtn.click();
+    });
+
+    const deleteCourseBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Delete',
+    ) as HTMLButtonElement;
+    expect(deleteCourseBtn).toBeDefined();
+    act(() => {
+      deleteCourseBtn.click();
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+
+    const cancelBtn = Array.from(alertDialog.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Cancel',
+    );
+    expect(cancelBtn).toBeDefined();
+
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(courseOptsBtn);
+  });
 });
