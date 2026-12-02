@@ -31,17 +31,38 @@ class AntiFlickerGatekeeper {
 
         var pendingOpenTargetId = openConstructTargetId
         val output = mutableListOf<SanitizedBlockMutation>()
-        val batchTempIds = mutableSetOf<String>()
+        val batchTempState = mutableMapOf<String, NoteBlock>()
+        val tempAliases = mutableMapOf<String, String>()
         var lastBatchAppendCodeIndex: Int? = null
+
+        fun resolveTarget(rawId: String): Pair<String, NoteBlock?> {
+            val canonicalId = tempAliases[rawId] ?: rawId
+            val target = blocksById[canonicalId] ?: batchTempState[canonicalId]
+            return canonicalId to target
+        }
+
+        fun updateBlockState(blockId: String, updated: NoteBlock) {
+            if (blockId in blocksById) {
+                blocksById[blockId] = updated
+            } else {
+                batchTempState[blockId] = updated
+            }
+        }
 
         for (rawOp in ops) {
             when (rawOp) {
                 is SanitizedBlockMutation.UpdateBlock -> {
-                    val target = blocksById[rawOp.targetBlockId] ?: continue
+                    val (resolvedId, target) = resolveTarget(rawOp.targetBlockId)
+                    if (target == null) continue
                     if (target.status == BlockStatus.USER_LOCKED || target.status == BlockStatus.RETRACTED) {
                         continue
                     }
-                    output.add(rawOp)
+                    val emittedOp = if (resolvedId != rawOp.targetBlockId) {
+                        rawOp.copy(targetBlockId = resolvedId)
+                    } else {
+                        rawOp
+                    }
+                    output.add(emittedOp)
                     val updatedBlock = target.copy(
                         type = rawOp.type ?: target.type,
                         contentMd = rawOp.contentMd,
@@ -49,7 +70,7 @@ class AntiFlickerGatekeeper {
                         calloutKind = rawOp.calloutKind ?: target.calloutKind,
                         status = rawOp.targetStatus ?: target.status,
                     )
-                    blocksById[target.id] = updatedBlock
+                    updateBlockState(target.id, updatedBlock)
                     if (tailExistingCode?.blockId == target.id) {
                         tailExistingCode = codeTailFromBlock(updatedBlock)
                     }
@@ -60,16 +81,20 @@ class AntiFlickerGatekeeper {
                 }
 
                 is SanitizedBlockMutation.AppendLines -> {
-                    val target = blocksById[rawOp.targetBlockId] ?: continue
+                    val (resolvedId, target) = resolveTarget(rawOp.targetBlockId)
+                    if (target == null) continue
                     if (target.status == BlockStatus.USER_LOCKED || target.status == BlockStatus.RETRACTED) {
                         continue
                     }
                     val safeEndMs = maxOf(target.audioEndMs, rawOp.audioEndMs)
-                    val normalizedOp = rawOp.copy(audioEndMs = safeEndMs)
+                    val normalizedOp = rawOp.copy(targetBlockId = resolvedId, audioEndMs = safeEndMs)
                     output.add(normalizedOp)
-                    blocksById[target.id] = target.copy(
-                        contentMd = target.contentMd + "\n" + rawOp.appendedMd,
-                        audioEndMs = safeEndMs,
+                    updateBlockState(
+                        target.id,
+                        target.copy(
+                            contentMd = target.contentMd + "\n" + rawOp.appendedMd,
+                            audioEndMs = safeEndMs,
+                        ),
                     )
                     if (tailExistingCode?.blockId == target.id) {
                         tailExistingCode = tailExistingCode.copy(audioEndMs = safeEndMs)
@@ -81,7 +106,8 @@ class AntiFlickerGatekeeper {
                 }
 
                 is SanitizedBlockMutation.RetractBlock -> {
-                    val target = blocksById[rawOp.targetBlockId] ?: continue
+                    val (resolvedId, target) = resolveTarget(rawOp.targetBlockId)
+                    if (target == null) continue
                     if (target.status == BlockStatus.USER_LOCKED || target.status == BlockStatus.RETRACTED) {
                         continue
                     }
@@ -103,7 +129,10 @@ class AntiFlickerGatekeeper {
                             calloutKind = replacement.calloutKind,
                             status = replacement.targetStatus,
                         )
-                        blocksById[target.id] = updatedBlock
+                        updateBlockState(target.id, updatedBlock)
+                        replacement.tempId?.takeIf { it.isNotBlank() && it != target.id }?.let { repTempId ->
+                            tempAliases[repTempId] = target.id
+                        }
                         if (tailExistingCode?.blockId == target.id) {
                             tailExistingCode = codeTailFromBlock(updatedBlock)
                         }
@@ -111,9 +140,16 @@ class AntiFlickerGatekeeper {
                             pendingOpenTargetId = if (ContextBuilder.isOpenConstruct(updatedBlock)) updatedBlock.id else null
                         }
                     } else {
-                        output.add(rawOp)
-                        blocksById[target.id] = target.copy(status = BlockStatus.RETRACTED)
-                        replacement?.tempId?.takeIf { it.isNotBlank() }?.let(batchTempIds::add)
+                        val emittedOp = if (resolvedId != rawOp.targetBlockId) {
+                            rawOp.copy(targetBlockId = resolvedId)
+                        } else {
+                            rawOp
+                        }
+                        output.add(emittedOp)
+                        updateBlockState(target.id, target.copy(status = BlockStatus.RETRACTED))
+                        replacement?.tempId?.takeIf { it.isNotBlank() }?.let { repTempId ->
+                            batchTempState[repTempId] = tempBlockFromReplacement(repTempId, replacement)
+                        }
                         if (tailExistingCode?.blockId == target.id) {
                             tailExistingCode = null
                         }
@@ -125,9 +161,8 @@ class AntiFlickerGatekeeper {
                 }
 
                 is SanitizedBlockMutation.InsertAfter -> {
-                    val anchor = blocksById[rawOp.afterBlockId]
-                    val isValidAnchor = rawOp.afterBlockId in batchTempIds ||
-                        (anchor != null && anchor.status != BlockStatus.RETRACTED)
+                    val (resolvedAfterId, anchor) = resolveTarget(rawOp.afterBlockId)
+                    val isValidAnchor = anchor != null && anchor.status != BlockStatus.RETRACTED
                     if (!isValidAnchor) {
                         // Missing or retracted anchor falls back to AppendBlock so spoken content is never dropped or hidden
                         val fallback = SanitizedBlockMutation.AppendBlock(
@@ -144,7 +179,8 @@ class AntiFlickerGatekeeper {
                             op = fallback,
                             output = output,
                             blocksById = blocksById,
-                            batchTempIds = batchTempIds,
+                            batchTempState = batchTempState,
+                            tempAliases = tempAliases,
                             openTargetId = pendingOpenTargetId,
                             clearOpenTarget = { pendingOpenTargetId = null },
                             tailExistingCode = tailExistingCode,
@@ -153,8 +189,15 @@ class AntiFlickerGatekeeper {
                         )
                     } else {
                         // InsertAfter after USER_LOCKED or same-batch tempId anchor is explicitly allowed
-                        output.add(rawOp)
-                        rawOp.tempId?.takeIf { it.isNotBlank() }?.let(batchTempIds::add)
+                        val emittedOp = if (resolvedAfterId != rawOp.afterBlockId) {
+                            rawOp.copy(afterBlockId = resolvedAfterId)
+                        } else {
+                            rawOp
+                        }
+                        output.add(emittedOp)
+                        rawOp.tempId?.takeIf { it.isNotBlank() }?.let { tid ->
+                            batchTempState[tid] = tempBlockFromInsertAfter(tid, emittedOp)
+                        }
                         tailExistingCode = null
                         lastBatchAppendCodeIndex = null
                         pendingOpenTargetId = null
@@ -166,7 +209,8 @@ class AntiFlickerGatekeeper {
                         op = rawOp,
                         output = output,
                         blocksById = blocksById,
-                        batchTempIds = batchTempIds,
+                        batchTempState = batchTempState,
+                        tempAliases = tempAliases,
                         openTargetId = pendingOpenTargetId,
                         clearOpenTarget = { pendingOpenTargetId = null },
                         tailExistingCode = tailExistingCode,
@@ -194,7 +238,8 @@ class AntiFlickerGatekeeper {
         op: SanitizedBlockMutation.AppendBlock,
         output: MutableList<SanitizedBlockMutation>,
         blocksById: MutableMap<String, NoteBlock>,
-        batchTempIds: MutableSet<String>,
+        batchTempState: MutableMap<String, NoteBlock>,
+        tempAliases: MutableMap<String, String>,
         openTargetId: String?,
         clearOpenTarget: () -> Unit,
         tailExistingCode: CodeTail?,
@@ -226,6 +271,9 @@ class AntiFlickerGatekeeper {
                     contentMd = openTarget.contentMd + "\n" + op.contentMd,
                     audioEndMs = safeEnd,
                 )
+                op.tempId?.takeIf { it.isNotBlank() }?.let { tid ->
+                    tempAliases[tid] = openTarget.id
+                }
                 clearOpenTarget()
                 if (tailExistingCode?.blockId == openTarget.id) {
                     updateExistingTail(tailExistingCode.copy(audioEndMs = safeEnd))
@@ -245,10 +293,20 @@ class AntiFlickerGatekeeper {
                     val prevLang = normalizeCodeLang(prevOp?.codeLang)
                     if (prevOp != null && prevLang == normLang && (op.audioStartMs - prevOp.audioEndMs) < CODE_MERGE_GAP_MS) {
                         val safeEnd = maxOf(prevOp.audioEndMs, op.audioEndMs)
-                        output[lastBatchAppendCodeIndex] = prevOp.copy(
+                        val incomingTempId = op.tempId?.takeIf { it.isNotBlank() }
+                        val mergedTempId = prevOp.tempId?.takeIf { it.isNotBlank() } ?: incomingTempId
+                        val mergedOp = prevOp.copy(
+                            tempId = mergedTempId,
                             contentMd = prevOp.contentMd + "\n" + op.contentMd,
                             audioEndMs = safeEnd,
                         )
+                        output[lastBatchAppendCodeIndex] = mergedOp
+                        if (mergedTempId != null) {
+                            batchTempState[mergedTempId] = tempBlockFromAppend(mergedTempId, mergedOp)
+                            if (incomingTempId != null && incomingTempId != mergedTempId) {
+                                tempAliases[incomingTempId] = mergedTempId
+                            }
+                        }
                         return lastBatchAppendCodeIndex
                     }
                 }
@@ -272,20 +330,90 @@ class AntiFlickerGatekeeper {
                             audioEndMs = safeEnd,
                         )
                     }
+                    op.tempId?.takeIf { it.isNotBlank() }?.let { tid ->
+                        tempAliases[tid] = tailExistingCode.blockId
+                    }
                     updateExistingTail(tailExistingCode.copy(audioEndMs = safeEnd))
                     return null
                 }
             }
             output.add(op)
-            op.tempId?.takeIf { it.isNotBlank() }?.let(batchTempIds::add)
+            op.tempId?.takeIf { it.isNotBlank() }?.let { tid ->
+                batchTempState[tid] = tempBlockFromAppend(tid, op)
+            }
             updateExistingTail(null)
             return output.lastIndex
         }
 
         output.add(op)
-        op.tempId?.takeIf { it.isNotBlank() }?.let(batchTempIds::add)
+        op.tempId?.takeIf { it.isNotBlank() }?.let { tid ->
+            batchTempState[tid] = tempBlockFromAppend(tid, op)
+        }
         updateExistingTail(null)
         return null
+    }
+
+    private fun tempBlockFromAppend(tempId: String, op: SanitizedBlockMutation.AppendBlock): NoteBlock {
+        val safeStart = op.audioStartMs.coerceAtLeast(0L)
+        val safeEnd = maxOf(safeStart, op.audioEndMs)
+        return NoteBlock(
+            id = tempId,
+            lectureId = "batch",
+            sortKey = tempId,
+            type = op.type,
+            contentMd = op.contentMd,
+            codeLang = op.codeLang,
+            calloutKind = op.calloutKind,
+            audioStartMs = safeStart,
+            audioEndMs = safeEnd,
+            status = op.targetStatus,
+            supersededBy = null,
+            revision = 1L,
+            updatedAt = safeEnd,
+        )
+    }
+
+    private fun tempBlockFromInsertAfter(tempId: String, op: SanitizedBlockMutation.InsertAfter): NoteBlock {
+        val safeStart = op.audioStartMs.coerceAtLeast(0L)
+        val safeEnd = maxOf(safeStart, op.audioEndMs)
+        return NoteBlock(
+            id = tempId,
+            lectureId = "batch",
+            sortKey = tempId,
+            type = op.type,
+            contentMd = op.contentMd,
+            codeLang = op.codeLang,
+            calloutKind = op.calloutKind,
+            audioStartMs = safeStart,
+            audioEndMs = safeEnd,
+            status = op.targetStatus,
+            supersededBy = null,
+            revision = 1L,
+            updatedAt = safeEnd,
+        )
+    }
+
+    private fun tempBlockFromReplacement(
+        tempId: String,
+        spec: com.voicenote.core.model.ReplacementSpec,
+    ): NoteBlock {
+        val safeStart = spec.audioStartMs.coerceAtLeast(0L)
+        val safeEnd = maxOf(safeStart, spec.audioEndMs)
+        return NoteBlock(
+            id = tempId,
+            lectureId = "batch",
+            sortKey = tempId,
+            type = spec.type,
+            contentMd = spec.contentMd,
+            codeLang = spec.codeLang,
+            calloutKind = spec.calloutKind,
+            audioStartMs = safeStart,
+            audioEndMs = safeEnd,
+            status = spec.targetStatus,
+            supersededBy = null,
+            revision = 1L,
+            updatedAt = safeEnd,
+        )
     }
 
     internal fun shouldDowngradeRetract(oldText: String, newText: String): Boolean {
@@ -395,6 +523,27 @@ class AntiFlickerGatekeeper {
                         invariants.add("$ident$subscripts")
                         i = argPos
                         continue
+                    }
+                } else if (i == 0 || !normalized[i - 1].isLetterOrDigit()) {
+                    var wordEnd = i
+                    while (
+                        wordEnd < normalized.length &&
+                        (normalized[wordEnd].isLetter() ||
+                            ((normalized[wordEnd] == '\'' || normalized[wordEnd] == '’') &&
+                                wordEnd + 1 < normalized.length &&
+                                normalized[wordEnd + 1].isLetter()))
+                    ) {
+                        wordEnd++
+                    }
+                    val boundaryAfter = wordEnd >= normalized.length || !normalized[wordEnd].isLetterOrDigit()
+                    if (boundaryAfter && wordEnd > i) {
+                        val word = normalized.substring(i, wordEnd).replace('’', '\'')
+                        val polarity = POLARITY_CANONICAL_MAP[word]
+                        if (polarity != null) {
+                            invariants.add("pol:$polarity")
+                            i = wordEnd
+                            continue
+                        }
                     }
                 }
             }
@@ -620,5 +769,38 @@ class AntiFlickerGatekeeper {
         )
         private val BULLET_MARKER_REGEX = Regex("(?m)^[ \\t]*-[ \\t]+")
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val POLARITY_CANONICAL_MAP = mapOf(
+            "not" to "not",
+            "cannot" to "not",
+            "can't" to "not",
+            "don't" to "not",
+            "doesn't" to "not",
+            "didn't" to "not",
+            "isn't" to "not",
+            "aren't" to "not",
+            "wasn't" to "not",
+            "weren't" to "not",
+            "won't" to "not",
+            "wouldn't" to "not",
+            "shouldn't" to "not",
+            "couldn't" to "not",
+            "haven't" to "not",
+            "hasn't" to "not",
+            "hadn't" to "not",
+            "never" to "never",
+            "no" to "no",
+            "neither" to "neither",
+            "nor" to "nor",
+            "none" to "none",
+            "nothing" to "nothing",
+            "false" to "false",
+            "true" to "true",
+            "không" to "không",
+            "chưa" to "chưa",
+            "chẳng" to "chẳng",
+            "đừng" to "đừng",
+            "sai" to "sai",
+            "đúng" to "đúng",
+        )
     }
 }

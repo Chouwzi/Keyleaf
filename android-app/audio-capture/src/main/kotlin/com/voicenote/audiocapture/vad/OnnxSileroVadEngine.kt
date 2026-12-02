@@ -58,7 +58,7 @@ class OnnxSileroVadEngine(
             session.run(inputs).use { results ->
                 val outTensor = results.get(0) as OnnxTensor
                 val nextStateTensor = results.get(1) as OnnxTensor
-                val prob = outTensor.floatBuffer.get(0).coerceIn(0f, 1f)
+                val prob = clampVadProbability(outTensor.floatBuffer.get(0))
                 nextStateTensor.floatBuffer.get(state)
                 // Save last 64 samples of frame512 as next frame's context
                 frame512.copyInto(
@@ -108,5 +108,8 @@ class OnnxSileroVadEngine(
         fun fromFile(modelFile: File): OnnxSileroVadEngine {
             return OnnxSileroVadEngine(modelFile.readBytes())
         }
+
+        internal fun clampVadProbability(rawProb: Float): Float =
+            if (rawProb.isNaN()) 0f else rawProb.coerceIn(0f, 1f)
     }
 }

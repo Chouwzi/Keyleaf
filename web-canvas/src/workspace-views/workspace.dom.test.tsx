@@ -1723,4 +1723,245 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
     expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
   });
+
+  it('cross-lecture SearchHit click scrolls target offscreen block into view once async HydrateState renders it', async () => {
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    const { el } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    const targetBlocks = Array.from({ length: 35 }, (_, idx) => ({
+      id: `blk_target_${idx}`,
+      lectureId: 'lec_target',
+      sortKey: String(idx).padStart(4, '0'),
+      type: 'paragraph' as const,
+      contentMd: idx === 30 ? 'Target theorem about Dijkstra shortest path' : `Paragraph ${idx}`,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: idx * 1000,
+      audioEndMs: (idx + 1) * 1000,
+      status: 'stable' as const,
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1000,
+    }));
+
+    // Hydrate initial lecture (lec_init) and emit SearchResults pointing to lec_target / blk_target_30
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_1',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_1',
+          lectures: [
+            {
+              id: 'lec_init',
+              courseId: 'c_1',
+              title: 'Lecture 1',
+              startedAt: 1,
+              endedAt: 2,
+              durationMs: 10000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+            {
+              id: 'lec_target',
+              courseId: 'c_1',
+              title: 'Lecture 2',
+              startedAt: 3,
+              endedAt: 4,
+              durationMs: 40000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+          ],
+          activeLectureId: 'lec_init',
+          blocks: [
+            {
+              id: 'blk_init_0',
+              lectureId: 'lec_init',
+              sortKey: '0000',
+              type: 'paragraph',
+              contentMd: 'Initial lecture note',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 0,
+              audioEndMs: 1000,
+              status: 'stable',
+              supersededBy: null,
+              revision: 1,
+              updatedAt: 1000,
+            },
+          ],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: null,
+            captureState: 'IDLE',
+            elapsedMs: 0,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const searchInput = el.querySelector('#sidebar-search') as HTMLInputElement;
+    vi.useFakeTimers();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, 'Dijkstra');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    vi.useRealTimers();
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'SearchResults',
+        requestId: null,
+        payload: {
+          query: 'Dijkstra',
+          hits: [
+            {
+              blockId: 'blk_target_30',
+              lectureId: 'lec_target',
+              courseId: 'c_1',
+              lectureTitle: 'Lecture 2',
+              courseTitle: 'Algorithms',
+              blockType: 'paragraph',
+              snippet: 'Target theorem about Dijkstra shortest path',
+              audioStartMs: 30000,
+              rank: -1,
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+
+    scrollIntoViewMock.mockClear();
+
+    const hitBtn = Array.from(el.querySelectorAll('aside button')).find((btn) =>
+      btn.textContent?.includes('Dijkstra'),
+    ) as HTMLButtonElement;
+    expect(hitBtn).toBeDefined();
+
+    await act(async () => {
+      hitBtn.click();
+      await Promise.resolve();
+    });
+
+    // Simulate async native HydrateState arriving for lec_target
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_1',
+              title: 'Algorithms',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_1',
+          lectures: [
+            {
+              id: 'lec_init',
+              courseId: 'c_1',
+              title: 'Lecture 1',
+              startedAt: 1,
+              endedAt: 2,
+              durationMs: 10000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+            {
+              id: 'lec_target',
+              courseId: 'c_1',
+              title: 'Lecture 2',
+              startedAt: 3,
+              endedAt: 4,
+              durationMs: 40000,
+              audioPath: '',
+              status: 'COMPLETED',
+            },
+          ],
+          activeLectureId: 'lec_target',
+          blocks: targetBlocks,
+          revision: 2,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: null,
+            captureState: 'IDLE',
+            elapsedMs: 0,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const scrolledToTarget = scrollIntoViewMock.mock.instances.some(
+      (inst) => (inst as HTMLElement)?.getAttribute?.('data-block-id') === 'blk_target_30',
+    );
+    expect(scrolledToTarget).toBe(true);
+  });
 });

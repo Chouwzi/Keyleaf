@@ -722,6 +722,154 @@ class AntiFlickerGatekeeperTest {
         }
     }
 
+    @Test
+    fun supportsSameBatchTempIdInAppendLinesUpdateRetractAndMergedCodeInsertAfter() {
+        val appendThenMutateOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "t1",
+                type = BlockType.CODE,
+                contentMd = "def f():",
+                codeLang = "python",
+                audioStartMs = 0L,
+                audioEndMs = 1000L,
+            ),
+            SanitizedBlockMutation.AppendLines(
+                targetBlockId = "t1",
+                appendedMd = "    return 1",
+                audioEndMs = 2000L,
+            ),
+            SanitizedBlockMutation.UpdateBlock(
+                targetBlockId = "t1",
+                contentMd = "def f():\n    return 2",
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "t2",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Temporary draft statement to retract",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+            SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "t2",
+                reason = "misspoke",
+            ),
+        )
+        val sanitizedTemp = gatekeeper.sanitize(appendThenMutateOps, emptyList())
+        assertEquals(5, sanitizedTemp.size)
+        assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedTemp[0])
+        assertEquals("t1", assertIs<SanitizedBlockMutation.AppendLines>(sanitizedTemp[1]).targetBlockId)
+        assertEquals("t1", assertIs<SanitizedBlockMutation.UpdateBlock>(sanitizedTemp[2]).targetBlockId)
+        assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedTemp[3])
+        assertEquals("t2", assertIs<SanitizedBlockMutation.RetractBlock>(sanitizedTemp[4]).targetBlockId)
+
+        // Merged adjacent CODE AppendBlocks preserve/alias c2 for subsequent InsertAfter(afterBlockId="c2")
+        val mergedCodeOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "c1",
+                type = BlockType.CODE,
+                contentMd = "int x = 1;",
+                codeLang = "cpp",
+                audioStartMs = 0L,
+                audioEndMs = 2000L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "c2",
+                type = BlockType.CODE,
+                contentMd = "int y = 2;",
+                codeLang = "cpp",
+                audioStartMs = 4000L,
+                audioEndMs = 6000L,
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "c2",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Explanation after merged code block",
+                audioStartMs = 6000L,
+                audioEndMs = 8000L,
+            ),
+        )
+        val sanitizedMerged = gatekeeper.sanitize(mergedCodeOps, emptyList())
+        assertEquals(2, sanitizedMerged.size)
+        val mergedCode = assertIs<SanitizedBlockMutation.AppendBlock>(sanitizedMerged[0])
+        assertEquals("c1", mergedCode.tempId)
+        val insertAfter = assertIs<SanitizedBlockMutation.InsertAfter>(sanitizedMerged[1])
+        assertEquals("c1", insertAfter.afterBlockId)
+    }
+
+    @Test
+    fun preservesRetractBlockWhenNegationOrPolarityFlipsInEnglishOrVietnamese() {
+        val polarityFlipCases = listOf(
+            "Binary search is not O(n) for unsorted arrays in practice." to
+                "Binary search is O(n) for unsorted arrays in practice.",
+            "This greedy approach never works on negative edge weights in graphs." to
+                "This greedy approach works on negative edge weights in graphs.",
+            "The invariant is false for every empty tree input case." to
+                "The invariant is true for every empty tree input case.",
+            "Thuật toán này không chạy được trên đồ thị có chu trình âm." to
+                "Thuật toán này chạy được trên đồ thị có chu trình âm.",
+            "Điều kiện dừng chưa đúng khi mảng đầu vào rỗng hoàn toàn." to
+                "Điều kiện dừng đúng khi mảng đầu vào rỗng hoàn toàn.",
+        )
+
+        polarityFlipCases.forEachIndexed { idx, (oldText, newText) ->
+            val existing = block("pol-$idx", BlockType.PARAGRAPH, oldText)
+            val retract = SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "pol-$idx",
+                reason = "polarity correction",
+                replacement = ReplacementSpec(
+                    type = BlockType.PARAGRAPH,
+                    contentMd = newText,
+                    audioStartMs = 0L,
+                    audioEndMs = 2000L,
+                ),
+            )
+            val sanitized = gatekeeper.sanitize(listOf(retract), listOf(existing))
+            assertIs<SanitizedBlockMutation.RetractBlock>(
+                sanitized.single(),
+                "Polarity-flip case $idx ('$oldText' -> '$newText') must NOT downgrade to UpdateBlock!",
+            )
+        }
+    }
+
+    @Test
+    fun downgradedRetractBlockAliasesReplacementTempIdToTargetIdForSubsequentOps() {
+        val existing = block("b1", BlockType.PARAGRAPH, "Binary search runs in O(log n) time on sorted arrays.")
+        val ops = listOf(
+            SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "b1",
+                reason = "minor polish",
+                replacement = ReplacementSpec(
+                    tempId = "r1",
+                    type = BlockType.PARAGRAPH,
+                    contentMd = "Binary search runs in O(log n) time for sorted arrays.",
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "r1",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Follows r1",
+                audioStartMs = 1000L,
+                audioEndMs = 2000L,
+            ),
+            SanitizedBlockMutation.AppendLines(
+                targetBlockId = "r1",
+                appendedMd = "Extra detail",
+                audioEndMs = 2500L,
+            ),
+        )
+        val sanitized = gatekeeper.sanitize(ops, listOf(existing))
+        assertEquals(3, sanitized.size)
+        val update = assertIs<SanitizedBlockMutation.UpdateBlock>(sanitized[0])
+        assertEquals("b1", update.targetBlockId)
+        val insertAfter = assertIs<SanitizedBlockMutation.InsertAfter>(sanitized[1])
+        assertEquals("b1", insertAfter.afterBlockId)
+        assertEquals("Follows r1", insertAfter.contentMd)
+        val appendLines = assertIs<SanitizedBlockMutation.AppendLines>(sanitized[2])
+        assertEquals("b1", appendLines.targetBlockId)
+    }
+
     private fun block(
         id: String,
         type: BlockType,

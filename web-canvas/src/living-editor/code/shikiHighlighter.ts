@@ -13,6 +13,7 @@ import githubLight from 'shiki/themes/github-light.mjs';
 import type { AppTheme } from '../../bridge-client/types';
 
 export const SUPPORTED_CODE_LANGUAGES = [
+  { value: 'plaintext', label: 'Plain Text' },
   { value: 'cpp', label: 'C++' },
   { value: 'c', label: 'C' },
   { value: 'python', label: 'Python' },

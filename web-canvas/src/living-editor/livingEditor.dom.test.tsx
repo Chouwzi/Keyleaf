@@ -6,7 +6,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
 import { LivingEditor } from './LivingEditor';
-import { createLivingEditor, deleteBlockFromEditor, updateBlockInEditor } from './index';
+import {
+  createLivingEditor,
+  deleteBlockFromEditor,
+  extractBlockContentMd,
+  parseInlineMarkdown,
+  updateBlockInEditor,
+} from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -5508,5 +5514,335 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       block: 'center',
     });
     expect(onAnchorRestored).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-syncs non-user_locked blocks from edit-mode HydrateState when switching back to live while preserving user_locked edits', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b0 = makeBlock({ id: 'b0', sortKey: 'a0', contentMd: 'User base', status: 'draft', revision: 1 });
+    const b1 = makeBlock({ id: 'b1', sortKey: 'a1', contentMd: 'Draft v1', status: 'draft', revision: 1 });
+    const b1Consolidated = makeBlock({
+      id: 'b1',
+      sortKey: 'a1',
+      contentMd: 'Consolidated v2',
+      status: 'stable',
+      revision: 2,
+    });
+    const b2New = makeBlock({
+      id: 'b2',
+      sortKey: 'a2',
+      contentMd: 'New consolidated block',
+      status: 'stable',
+      revision: 2,
+    });
+
+    const renderWith = async (mode: 'live' | 'edit', hydrateGen: number, blocks: NoteBlock[]) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={hydrateGen}
+            hydrateGeneration={hydrateGen}
+            blocks={blocks}
+            pendingPatch={null}
+            mode={mode}
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith('edit', 1, [b0, b1]);
+
+    // Simulate local user edit locking b0 in ProseMirror
+    const b0El = container.querySelector('[data-block-id="b0"]');
+    expect(b0El).not.toBeNull();
+
+    // Same-lecture HydrateState arrives while mode === 'edit'
+    await renderWith('edit', 2, [b0, b1Consolidated, b2New]);
+
+    // Switch back to 'live' -> b1Consolidated and b2New MUST appear in DOM
+    await renderWith('live', 2, [b0, b1Consolidated, b2New]);
+
+    const ids = Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+      el.getAttribute('data-block-id'),
+    );
+    expect(ids).toEqual(['b0', 'b1', 'b2']);
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('Consolidated v2');
+    expect(container.querySelector('[data-block-id="b2"]')?.textContent).toContain('New consolidated block');
+  });
+
+  it('flushes ALL modified blocks on compositionend after multi-block edit while view.composing is true', async () => {
+    const onEditBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'First' });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Second' });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1, b2]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const pos1 = 2;
+      const pos2 = capturedEditor!.state.doc.child(0).nodeSize + 2;
+      const tr = capturedEditor!.state.tr.insertText('A', pos1).insertText('B', pos2 + 1);
+      view.dispatch(tr);
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend'));
+      vi.advanceTimersByTime(350);
+    });
+
+    const emittedIds = onEditBlock.mock.calls.map((c) => c[0]?.blockId).sort();
+    expect(emittedIds).toEqual(['b1', 'b2']);
+  });
+
+  it('cancels deferred replace insertion cleanly when retract(replacement.id) arrives while pendingPortalCount > 0', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Original block 1' });
+    const cPortal = makeBlock({
+      id: 'c_portal',
+      sortKey: 'a1',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int a = 1;',
+      revision: 2,
+    });
+    const b1New = makeBlock({ id: 'b1_new', sortKey: 'a0', contentMd: 'Replacement 1', revision: 3 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1, cPortal], null);
+
+    // Start replace(b1 -> b1_new)
+    await renderWith([b1New, cPortal], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [{ type: 'replace', retractedBlockId: 'b1', replacement: b1New }],
+    });
+
+    // At t=990ms (just before b1's 1000ms retract commit), insert c_portal_2 so pendingPortalCount > 0 when b1 commits at t=1000ms!
+    await act(async () => {
+      vi.advanceTimersByTime(990);
+    });
+    const cPortal2 = makeBlock({
+      id: 'c_portal_2',
+      sortKey: 'a2',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int b = 2;',
+      revision: 4,
+    });
+    await renderWith([b1New, cPortal, cPortal2], {
+      lectureId: 'lec_1',
+      revision: 4,
+      mutations: [{ type: 'insert', afterBlockId: 'c_portal', block: cPortal2 }],
+    });
+
+    // Advance 20ms so b1 commits at t=1000ms while c_portal_2's portal is pending (50ms fallback)
+    await act(async () => {
+      vi.advanceTimersByTime(20);
+      await Promise.resolve();
+    });
+
+    // Update b1_new while deferred -> must preserve slot 0 and latest text
+    const b1NewUpdated = makeBlock({
+      id: 'b1_new',
+      sortKey: 'a0',
+      contentMd: 'Replacement 1 updated',
+      revision: 5,
+    });
+    await renderWith([b1NewUpdated, cPortal, cPortal2], {
+      lectureId: 'lec_1',
+      revision: 5,
+      mutations: [{ type: 'update', block: b1NewUpdated }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+      await Promise.resolve();
+    });
+    const idsAfterUpdate = Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+      el.getAttribute('data-block-id'),
+    );
+    expect(idsAfterUpdate).toEqual(['b1_new', 'c_portal', 'c_portal_2']);
+    expect(container.querySelector('[data-block-id="b1_new"]')?.textContent).toContain(
+      'Replacement 1 updated',
+    );
+
+    // Retract b1_new -> must remove cleanly with zero zombie
+    await renderWith([cPortal, cPortal2], {
+      lectureId: 'lec_1',
+      revision: 6,
+      mutations: [{ type: 'retract', blockId: 'b1_new', reason: 'cancelled' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+      await Promise.resolve();
+    });
+
+    const ids = Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+      el.getAttribute('data-block-id'),
+    );
+    expect(ids).toEqual(['c_portal', 'c_portal_2']);
+  });
+
+  it('preserves Plain Text in CodeBlockNode Edit popover, normalizes plaintext to null, and round-trips bold+code inline markdown', async () => {
+    // 1. Bold + code inline round-trip
+    const parsed = parseInlineMarkdown('Use **`binarySearch`** here');
+    expect(parsed).toEqual([
+      { type: 'text', text: 'Use ' },
+      {
+        type: 'text',
+        text: 'binarySearch',
+        marks: expect.arrayContaining([{ type: 'code' }, { type: 'bold' }]),
+      },
+      { type: 'text', text: ' here' },
+    ]);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const bInline = makeBlock({
+      id: 'b_inline',
+      type: 'paragraph',
+      contentMd: 'Use **`binarySearch`** here',
+    });
+    const bCodeNull = makeBlock({
+      id: 'b_code_plain',
+      type: 'code',
+      codeLang: null,
+      contentMd: 'echo hello',
+    });
+    const standaloneEd = createLivingEditor({
+      element: host,
+      blocks: [bInline, bCodeNull],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    const extractedInline = extractBlockContentMd(standaloneEd.state.doc.child(0));
+    expect(extractedInline.contentMd).toBe('Use **`binarySearch`** here');
+
+    const extractedCode = extractBlockContentMd(standaloneEd.state.doc.child(1));
+    expect(extractedCode.codeLang).toBeNull();
+
+    // Select the codeBlock NodeSelection so selectionInside === true in updateBlockInEditor
+    standaloneEd.commands.setNodeSelection(standaloneEd.state.doc.child(0).nodeSize);
+    const dispatchSpy = vi.spyOn(standaloneEd.view, 'dispatch');
+    updateBlockInEditor(standaloneEd, { ...bCodeNull, status: 'user_locked', revision: 2 });
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    standaloneEd.destroy();
+
+    // 2. CodeBlockNode Edit popover displays Plain Text (not C++) and emits codeLang: null
+    const onEditBlock = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bCodeNull]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+      vi.advanceTimersByTime(50);
+    });
+
+    const editBtn = container.querySelector('button[aria-label="Edit code block"]') as HTMLButtonElement;
+    expect(editBtn).not.toBeNull();
+    await act(async () => {
+      editBtn.click();
+      await Promise.resolve();
+    });
+
+    const selectTrigger = document.body.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    expect(selectTrigger).not.toBeNull();
+    expect(selectTrigger.textContent).toContain('Plain Text');
+
+    const doneBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      doneBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        blockId: 'b_code_plain',
+        type: 'code',
+        codeLang: null,
+      }),
+    );
   });
 });

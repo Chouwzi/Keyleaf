@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -631,6 +632,392 @@ class WebBridgeTest {
         )
         advanceUntilIdle()
         assertEquals(AppTheme.DARK, stateStore.lastTheme)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun userEditOnConcurrentlyRetractedOrDeletedBlockEmitsHydrateStateToConvergeWebView() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 8)
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = pipelineEvents,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = repo.createCourse("Math", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Calculus", "/tmp/calc.ogg")
+        val commit = repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Draft", audioStartMs = 0L, audioEndMs = 1000L)),
+            "Draft",
+        )
+        val blockId = (commit.deltas.single() as BlockDelta.Insert).block.id
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        // Concurrently retract the block in SQLite before WebView UserEditBlock arrives
+        repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.RetractBlock(targetBlockId = blockId, reason = "superseded")),
+            "",
+        )
+        outbound.clear()
+
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.USER_EDIT_BLOCK,
+                    null,
+                    buildJsonObject {
+                        put("lectureId", lecture.id)
+                        put("blockId", blockId)
+                        put("contentMd", "Stale optimistic edit")
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        val resyncHydrate = outbound.lastOrNull { it.type == BridgeMessageType.HYDRATE_STATE }
+        assertTrue(resyncHydrate != null, "Expected HydrateState resync after UserEditBlock on retracted block")
+        assertTrue(resyncHydrate.payload["blocks"]!!.jsonArray.isEmpty())
+
+        // Also test missing/deleted block
+        outbound.clear()
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.USER_EDIT_BLOCK,
+                    null,
+                    buildJsonObject {
+                        put("lectureId", lecture.id)
+                        put("blockId", "non-existent-id")
+                        put("contentMd", "Ghost edit")
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.any { it.type == BridgeMessageType.HYDRATE_STATE })
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun deleteLectureDuringInFlightFinalizeLectureCompletesCleanlyWithConsistentState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 8)
+
+        val aiStarted = CompletableDeferred<Unit>()
+        val allowAiFinish = CompletableDeferred<Unit>()
+        val aiPort = FakeAiCompletionPort(
+            onConsolidate = { _, _ ->
+                aiStarted.complete(Unit)
+                allowAiFinish.await()
+                com.voicenote.core.model.AiRawResponse("""{"ops":[]}""", "m", 10L)
+            },
+        )
+        val pipeline = com.voicenote.aipipeline.LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            oggCoalescer = { ByteArray(0) },
+        )
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = pipeline.events,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = repo.createCourse("OS", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Scheduling", "/tmp/lec_sched/master.ogg")
+        repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Draft 1", audioStartMs = 0L, audioEndMs = 1000L)),
+            "Draft 1",
+        )
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        val finalizeJob = kotlinx.coroutines.CoroutineScope(dispatcher).launch {
+            pipeline.finalizeLecture(lecture.id)
+        }
+        aiStarted.await()
+
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.DELETE_LECTURE,
+                    "del-1",
+                    buildJsonObject { put("lectureId", lecture.id) },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        allowAiFinish.complete(Unit)
+        finalizeJob.join()
+        advanceUntilIdle()
+
+        assertTrue(repo.listLectures(course.id).isEmpty())
+        assertNull(stateStore.activeLectureId)
+        val lastHydrate = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }
+        assertTrue(lastHydrate.payload["lectures"]!!.jsonArray.isEmpty())
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun serializesPipelinePatchEventsAfterNewerUserEditByResyncingWithHydrateState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = pipelineEvents,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = repo.createCourse("CS", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Graphs", "/tmp/graphs.ogg")
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        // Commit rev 1 (AI block) and rev 2 (User block), then emit UserEditBlock (rev 3) BEFORE stale PipelineEvent(rev 1) arrives
+        val commitRev1 = repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "AI rev 1", audioStartMs = 0L, audioEndMs = 1000L)),
+            "AI rev 1",
+        )
+        val commitRev2 = repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Editable block", audioStartMs = 1000L, audioEndMs = 2000L)),
+            "Editable",
+        )
+        val blk2Id = (commitRev2.deltas.single() as BlockDelta.Insert).block.id
+
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.USER_EDIT_BLOCK,
+                    null,
+                    buildJsonObject {
+                        put("lectureId", lecture.id)
+                        put("blockId", blk2Id)
+                        put("contentMd", "User rev 3")
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        outbound.clear()
+        // Now delayed PatchCommitted(rev 1) arrives from pipelineEvents AFTER rev 3 was already emitted
+        pipelineEvents.emit(PipelineEvent.PatchCommitted(lecture.id, commitRev1))
+        advanceUntilIdle()
+
+        // WebBridge must NOT emit out-of-order rev 1 ApplyPatchOps after rev 3; instead it resyncs via HydrateState (or guarantees order)
+        val sentOutOfOrderPatch = outbound.any {
+            it.type == BridgeMessageType.APPLY_PATCH_OPS &&
+                it.payload["revision"]!!.jsonPrimitive.content.toLong() <= 1L
+        }
+        assertFalse(sentOutOfOrderPatch, "Must not emit out-of-order rev 1 ApplyPatchOps after rev 3")
+        assertTrue(outbound.any { it.type == BridgeMessageType.HYDRATE_STATE })
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun refreshPermissionsHydrateNeverEmitsStaleRevisionAfterConcurrentPatchCommitted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val baseRepo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
+
+        val course = baseRepo.createCourse("Algorithms", "#2563EB", "")
+        val lecture = baseRepo.createLecture(course.id, "DP", "/tmp/dp.ogg")
+        baseRepo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Rev 1 block", audioStartMs = 0L, audioEndMs = 1000L)),
+            "Rev 1 block",
+        )
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        val firstSnapshotStarted = CompletableDeferred<Unit>()
+        val allowFirstSnapshotReturn = CompletableDeferred<Unit>()
+        var snapshotCalls = 0
+        val racingRepo = object : NotebookRepository by baseRepo {
+            override suspend fun getLectureSnapshot(lectureId: String) =
+                baseRepo.getLectureSnapshot(lectureId).also { snapshot ->
+                    snapshotCalls++
+                    if (snapshotCalls == 1) {
+                        firstSnapshotStarted.complete(Unit)
+                        allowFirstSnapshotReturn.await()
+                    }
+                }
+        }
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = racingRepo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(baseRepo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = pipelineEvents,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        // Start refreshPermissions() -> buildHydratePayload() reads rev 1 and suspends before sendHydrate
+        bridge.refreshPermissions()
+        dispatcher.scheduler.runCurrent()
+        firstSnapshotStarted.await()
+
+        // Concurrently commit rev 2 and deliver PatchCommitted(rev 2) before first buildHydratePayload() finishes
+        val commitRev2 = baseRepo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Rev 2 block", audioStartMs = 1000L, audioEndMs = 2000L)),
+            "Rev 2 block",
+        )
+        pipelineEvents.emit(PipelineEvent.PatchCommitted(lecture.id, commitRev2))
+        dispatcher.scheduler.runCurrent()
+
+        // Release stale rev 1 snapshot
+        allowFirstSnapshotReturn.complete(Unit)
+        advanceUntilIdle()
+
+        val applyIdx = outbound.indexOfFirst { it.type == BridgeMessageType.APPLY_PATCH_OPS }
+        assertTrue(applyIdx >= 0, "Expected ApplyPatchOps(rev=2) to be sent")
+        val staleHydrateAfterApply = outbound.drop(applyIdx + 1).any {
+            it.type == BridgeMessageType.HYDRATE_STATE &&
+                (it.payload["revision"]!!.jsonPrimitive.content.toLong()) < 2L
+        }
+        assertFalse(staleHydrateAfterApply, "Must never emit stale HydrateState(rev=1) after ApplyPatchOps(rev=2)")
+        val finalHydrate = outbound.lastOrNull { it.type == BridgeMessageType.HYDRATE_STATE }
+        assertTrue(finalHydrate != null && finalHydrate.payload["revision"]!!.jsonPrimitive.content.toLong() >= 2L)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun userEditCodeBlockWithExplicitNullCodeLangClearsExistingLanguageToPlainText() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = repo.createCourse("Compilers", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Lexing", "/tmp/lex.ogg")
+        val init = repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(
+                SanitizedBlockMutation.AppendBlock(
+                    type = BlockType.CODE,
+                    contentMd = "print(1)",
+                    codeLang = "python",
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            ),
+            "print(1)",
+        )
+        val codeBlockId = (init.deltas.single() as BlockDelta.Insert).block.id
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        // Switch from python to Plain Text (codeLang: null)
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.USER_EDIT_BLOCK,
+                    null,
+                    buildJsonObject {
+                        put("lectureId", lecture.id)
+                        put("blockId", codeBlockId)
+                        put("type", "code")
+                        put("contentMd", "plain text snippet")
+                        put("codeLang", JsonNull)
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        val stored = repo.getLectureSnapshot(lecture.id).blocks.single()
+        assertNull(stored.codeLang, "Expected codeLang cleared to null in repository")
+        val patch = outbound.last { it.type == BridgeMessageType.APPLY_PATCH_OPS }
+        val blockPayload = patch.payload["mutations"]!!.jsonArray[0].jsonObject["block"]!!.jsonObject
+        assertEquals(JsonNull, blockPayload["codeLang"], "Expected echoed ApplyPatchOps codeLang to be null")
         bridge.stopObserving()
     }
 

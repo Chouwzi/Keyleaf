@@ -68,6 +68,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }>({ lectureId: null, hasBlocks: false });
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     bridge.start();
@@ -76,6 +77,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     });
     return () => {
       unsubPatch();
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
     };
   }, [bridge]);
 
@@ -146,9 +151,14 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
   const handleSelectSearchHit = useCallback(
     (hit: SearchHit) => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
       bridge.selectLecture(hit.lectureId);
       setHighlightedBlockId(hit.blockId);
-      setTimeout(() => {
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
         setHighlightedBlockId((curr) => (curr === hit.blockId ? null : curr));
       }, 1500);
     },

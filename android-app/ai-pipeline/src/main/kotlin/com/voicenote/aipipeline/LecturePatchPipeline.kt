@@ -111,7 +111,17 @@ class LecturePatchPipeline(
                 continue
             }
 
-            val snapshot = repository.getLectureSnapshot(lectureId)
+            val snapshot = try {
+                repository.getLectureSnapshot(lectureId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isLectureMissing(lectureId, t)) {
+                    updateSyncState(lectureId, SyncState.IDLE, pendingCount = 0)
+                    break
+                }
+                throw t
+            }
             val settings = settingsRepository.getSettings()
             val glossaryHint = repository.listCourses()
                 .firstOrNull { it.id == snapshot.lecture.courseId }
@@ -128,6 +138,7 @@ class LecturePatchPipeline(
             )
 
             var succeeded = false
+            var lectureDeleted = false
             var attemptIndex = batch.maxOf { it.retryCount }.coerceIn(0, MAX_RETRIES)
             var failuresRecordedInLoop = 0
 
@@ -142,6 +153,10 @@ class LecturePatchPipeline(
                     val parsed = jsonRepairParser.parsePatchResponse(raw.rawContent)
 
                     withContext(NonCancellable) {
+                        if (isLectureMissing(lectureId)) {
+                            lectureDeleted = true
+                            return@withContext
+                        }
                         if (parsed.verbatimHeard.isNotBlank()) {
                             recordTranscript(lectureId, parsed.verbatimHeard)
                             _events.emit(
@@ -194,6 +209,10 @@ class LecturePatchPipeline(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
+                    if (isLectureMissing(lectureId, t)) {
+                        lectureDeleted = true
+                        break
+                    }
                     val safeError = if (t is AiAdapterException) {
                         t.userMessage
                     } else {
@@ -214,6 +233,17 @@ class LecturePatchPipeline(
                 }
             }
 
+            if (lectureDeleted) {
+                updateSyncState(lectureId, SyncState.IDLE, pendingCount = 0)
+                return DrainResult(
+                    processedChunks = processedCount,
+                    ackedChunkIds = ackedIds,
+                    bookmarkedChunkIds = bookmarkedIds,
+                    skippedOrDeferredCount = 0,
+                    committedRevision = lastRevision,
+                )
+            }
+
             if (!succeeded) {
                 for (chunk in batch) {
                     val remaining = (MAX_RETRIES - (chunk.retryCount + failuresRecordedInLoop)).coerceAtLeast(0)
@@ -227,7 +257,7 @@ class LecturePatchPipeline(
             }
         }
 
-        val deferredCount = repository.listPendingChunks(lectureId).size
+        val deferredCount = runCatching { repository.listPendingChunks(lectureId).size }.getOrDefault(0)
         return DrainResult(
             processedChunks = processedCount,
             ackedChunkIds = ackedIds,
@@ -241,7 +271,20 @@ class LecturePatchPipeline(
         lectureId: String,
         minDraftCount: Int,
     ): ConsolidationResult {
-        val snapshot = repository.getLectureSnapshot(lectureId)
+        val snapshot = try {
+            repository.getLectureSnapshot(lectureId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (isLectureMissing(lectureId, t)) {
+                return ConsolidationResult(
+                    committed = false,
+                    status = null,
+                    draftCountConsidered = 0,
+                )
+            }
+            throw t
+        }
         val drafts = snapshot.blocks.filter { it.status == BlockStatus.DRAFT }
         if (drafts.size < minDraftCount) {
             return ConsolidationResult(
@@ -310,11 +353,24 @@ class LecturePatchPipeline(
         }
 
         val expectedRevisions = drafts.associate { it.id to it.revision }
-        val casResult = repository.tryConsolidateWithCas(
-            lectureId = lectureId,
-            expectedRevisions = expectedRevisions,
-            consolidatedOps = sanitized,
-        )
+        val casResult = try {
+            repository.tryConsolidateWithCas(
+                lectureId = lectureId,
+                expectedRevisions = expectedRevisions,
+                consolidatedOps = sanitized,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (isLectureMissing(lectureId, t)) {
+                return ConsolidationResult(
+                    committed = false,
+                    status = null,
+                    draftCountConsidered = drafts.size,
+                )
+            }
+            throw t
+        }
         if (casResult.status == CasCommitStatus.COMMITTED) {
             _events.emit(PipelineEvent.ConsolidationCommitted(lectureId, casResult))
             return ConsolidationResult(
@@ -334,7 +390,15 @@ class LecturePatchPipeline(
     }
 
     private suspend fun actionablePendingChunks(lectureId: String): List<ChunkOutboxItem> {
-        return repository.listPendingChunks(lectureId)
+        val pending = try {
+            repository.listPendingChunks(lectureId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (isLectureMissing(lectureId, t)) return emptyList()
+            throw t
+        }
+        return pending
             .filter {
                 it.status != ChunkStatus.DONE &&
                     it.status != ChunkStatus.BOOKMARKED &&
@@ -342,6 +406,22 @@ class LecturePatchPipeline(
                     it.id !in bookmarkedChunkIds
             }
             .sortedBy { it.seq }
+    }
+
+    private suspend fun isLectureMissing(lectureId: String, t: Throwable? = null): Boolean {
+        if (t != null && t !is NoSuchElementException && t !is IllegalArgumentException) {
+            return false
+        }
+        return try {
+            repository.getLectureSnapshot(lectureId)
+            false
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: NoSuchElementException) {
+            true
+        } catch (_: IllegalArgumentException) {
+            true
+        }
     }
 
     private fun selectNextChunkGroup(actionableSorted: List<ChunkOutboxItem>): List<ChunkOutboxItem> {

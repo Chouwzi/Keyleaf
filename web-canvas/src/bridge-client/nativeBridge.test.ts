@@ -1182,4 +1182,149 @@ describe('NativeBridge', () => {
     expect(bridge2.getSnapshot().restoreAnchorBlockId).toBeNull();
     bridge2.dispose();
   });
+
+  it('applies disjoint out-of-order ApplyPatchOps (rev=7 then rev=6) without dropping rev=6 while protecting newer block revisions and rejecting <= hydratedRevision', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    const patchEvents: Array<{ revision: number; ids: string[] }> = [];
+    bridge.subscribePatches((p) => {
+      patchEvents.push({
+        revision: p.revision,
+        ids: p.mutations.map((m) =>
+          m.type === 'insert' || m.type === 'update'
+            ? m.block.id
+            : m.type === 'replace'
+              ? m.replacement.id
+              : m.blockId,
+        ),
+      });
+    });
+    bridge.start();
+
+    transport.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: 'l_1',
+        blocks: [makeBlock({ id: 'b_1', sortKey: 'a0', contentMd: 'Hydrated rev 5', revision: 5 })],
+        revision: 5,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: 'l_1',
+          captureState: 'RECORDING',
+          elapsedMs: 1000,
+          rmsDb: -20,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    // User edit commits rev=7 first
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 7,
+        mutations: [
+          {
+            type: 'update',
+            block: makeBlock({
+              id: 'b_1',
+              sortKey: 'a0',
+              contentMd: 'User edit rev 7',
+              status: 'user_locked',
+              revision: 7,
+            }),
+          },
+        ],
+      },
+    });
+
+    // Late pipeline PatchCommitted rev=6 arrives after rev=7 with disjoint insert b_2 AND stale update on b_1
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [
+          {
+            type: 'update',
+            block: makeBlock({
+              id: 'b_1',
+              sortKey: 'a0',
+              contentMd: 'Stale rev 6 overwrite',
+              status: 'draft',
+              revision: 6,
+            }),
+          },
+          {
+            type: 'insert',
+            afterBlockId: 'b_1',
+            block: makeBlock({
+              id: 'b_2',
+              sortKey: 'a1',
+              contentMd: 'Disjoint AI block rev 6',
+              status: 'draft',
+              revision: 6,
+            }),
+          },
+        ],
+      },
+    });
+
+    // Duplicate rev=6 and <= hydratedRevision rev=5 must still be rejected
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [
+          {
+            type: 'insert',
+            block: makeBlock({ id: 'b_dup', sortKey: 'a2', contentMd: 'Dup rev 6', revision: 6 }),
+          },
+        ],
+      },
+    });
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 5,
+        mutations: [
+          {
+            type: 'insert',
+            block: makeBlock({ id: 'b_old', sortKey: 'a3', contentMd: 'Old rev 5', revision: 5 }),
+          },
+        ],
+      },
+    });
+
+    expect(bridge.getSnapshot().blocks.map((b) => b.id)).toEqual(['b_1', 'b_2']);
+    expect(bridge.getSnapshot().blocks[0]?.contentMd).toBe('User edit rev 7');
+    expect(bridge.getSnapshot().revision).toBe(7);
+    expect(patchEvents).toEqual([
+      { revision: 7, ids: ['b_1'] },
+      { revision: 6, ids: ['b_2'] },
+    ]);
+
+    bridge.dispose();
+  });
 });

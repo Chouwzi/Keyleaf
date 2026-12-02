@@ -18,6 +18,7 @@ import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
   deleteBlockFromEditor,
+  extractBlockContentMd,
   findBlockRange,
   findPrecedingBlockId,
   insertBlockIntoEditor,
@@ -54,6 +55,27 @@ function docHasBlocks(doc: ProseMirrorNode): boolean {
 function isNodeUserLocked(doc: ProseMirrorNode, blockId: string): boolean {
   const range = findBlockRange(doc, blockId);
   return range?.node.attrs.status === 'user_locked';
+}
+
+function mergeBlocksPreservingLocked(
+  doc: ProseMirrorNode,
+  incomingBlocks: NoteBlock[],
+): NoteBlock[] {
+  return incomingBlocks.map((block) => {
+    if (block.status === 'user_locked') return block;
+    const range = findBlockRange(doc, block.id);
+    if (range && range.node.attrs.status === 'user_locked') {
+      const extracted = extractBlockContentMd(range.node);
+      return {
+        ...block,
+        type: extracted.type,
+        contentMd: extracted.contentMd,
+        codeLang: extracted.codeLang,
+        status: 'user_locked',
+      };
+    }
+    return block;
+  });
 }
 
 export interface CreateLivingEditorOptions {
@@ -166,7 +188,15 @@ export function LivingEditor({
   const hydratedLectureRef = useRef<string | null | undefined>(undefined);
   const hydratedGenRef = useRef<number | undefined>(undefined);
   const blocksSignatureRef = useRef<string>('');
-  const appliedPatchRevisionRef = useRef<number>(-1);
+  const blocksRef = useRef<NoteBlock[]>(blocks);
+  blocksRef.current = blocks;
+  const pendingHydrateSyncRef = useRef<boolean>(false);
+  const appliedPatchRevisionsRef = useRef<Set<number>>(new Set());
+  const scrolledHighlightKeyRef = useRef<string | null>(null);
+  const highlightedBlockIdRef = useRef<string | null>(highlightedBlockId);
+  highlightedBlockIdRef.current = highlightedBlockId;
+  const restoreAnchorBlockIdRef = useRef<string | null>(restoreAnchorBlockId);
+  restoreAnchorBlockIdRef.current = restoreAnchorBlockId;
   const lastVisualBlocksRef = useRef<{ lectureId: string | null; hasBlocks: boolean } | null>(null);
   const pendingReplacementsRef = useRef<
     Map<string, { block: NoteBlock; retractedBlockId: string }>
@@ -229,6 +259,32 @@ export function LivingEditor({
     if (!editor) return;
     if (mode !== 'edit') {
       editSync.flushAll(editor);
+      if (mode === 'live' && pendingHydrateSyncRef.current) {
+        pendingHydrateSyncRef.current = false;
+        diffEngineRef.current?.dispose();
+        editSync.clearRetracting();
+        pendingReplacementsRef.current.clear();
+        retractedSlotRef.current.clear();
+        pendingDeferredInsertsRef.current.clear();
+        replacedDeferredRef.current.clear();
+        appliedPatchRevisionsRef.current.clear();
+        const merged = mergeBlocksPreservingLocked(editor.state.doc, blocksRef.current);
+        blocksSignatureRef.current = computeBlocksSignature(
+          lectureIdRef.current,
+          blocksRef.current,
+        );
+        editor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+        syncVisualBlocks(editor);
+        const hasHighlightTarget = Boolean(
+          highlightedBlockIdRef.current &&
+            merged.some((b) => b.id === highlightedBlockIdRef.current),
+        );
+        if (restoreAnchorBlockIdRef.current || hasHighlightTarget) {
+          scrollAnchorRef.current?.refreshObservedBlocks();
+        } else {
+          scrollAnchorRef.current?.notifyContentMutated(true);
+        }
+      }
     }
     editor.setEditable(mode === 'edit', false);
     const tr = editor.state.tr.setMeta('editableChange', mode).setMeta('addToHistory', false);
@@ -278,7 +334,13 @@ export function LivingEditor({
     const prevMode = prevModeRef.current;
     prevModeRef.current = mode;
     scrollAnchorRef.current?.setLiveMode(mode === 'live');
-    if (prevMode === 'edit' && mode === 'live' && scrollAnchorRef.current?.isPinned()) {
+    if (
+      prevMode === 'edit' &&
+      mode === 'live' &&
+      scrollAnchorRef.current?.isPinned() &&
+      !restoreAnchorBlockIdRef.current &&
+      !highlightedBlockIdRef.current
+    ) {
       scrollAnchorRef.current.notifyContentMutated(true);
     }
   }, [mode]);
@@ -287,6 +349,9 @@ export function LivingEditor({
   useEffect(() => {
     if (!editor) return;
     const sig = computeBlocksSignature(lectureId, blocks);
+    const hasHighlightedTarget = Boolean(
+      highlightedBlockId && blocks.some((b) => b.id === highlightedBlockId),
+    );
 
     if (hydratedLectureRef.current === undefined) {
       hydratedLectureRef.current = lectureId;
@@ -306,13 +371,14 @@ export function LivingEditor({
       retractedSlotRef.current.clear();
       pendingDeferredInsertsRef.current.clear();
       replacedDeferredRef.current.clear();
+      pendingHydrateSyncRef.current = false;
       hydratedLectureRef.current = lectureId;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
-      appliedPatchRevisionRef.current = -1;
+      appliedPatchRevisionsRef.current.clear();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.resetPinned(true);
-      if (restoreAnchorBlockId) {
+      if (restoreAnchorBlockId || hasHighlightedTarget) {
         scrollAnchorRef.current?.refreshObservedBlocks();
       } else if (modeRef.current === 'live') {
         scrollAnchorRef.current?.notifyContentMutated(true);
@@ -322,7 +388,9 @@ export function LivingEditor({
             if (
               hydratedLectureRef.current === targetLectureId &&
               modeRef.current === 'live' &&
-              scrollAnchorRef.current?.isPinned()
+              scrollAnchorRef.current?.isPinned() &&
+              !restoreAnchorBlockIdRef.current &&
+              !highlightedBlockIdRef.current
             ) {
               scrollAnchorRef.current.notifyContentMutated(true);
             }
@@ -345,13 +413,14 @@ export function LivingEditor({
       if (hydrateGeneration === hydratedGenRef.current) return;
       if (pendingPatch) return;
       hydratedGenRef.current = hydrateGeneration;
-      appliedPatchRevisionRef.current = -1;
+      appliedPatchRevisionsRef.current.clear();
       if (sig === blocksSignatureRef.current) {
         syncVisualBlocks(editor);
         return;
       }
       blocksSignatureRef.current = sig;
       if (modeRef.current === 'live') {
+        pendingHydrateSyncRef.current = false;
         diffEngineRef.current?.dispose();
         editSync.clearRetracting();
         editSync.clearPendingEdits();
@@ -360,13 +429,16 @@ export function LivingEditor({
         pendingDeferredInsertsRef.current.clear();
         replacedDeferredRef.current.clear();
         editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-        if (restoreAnchorBlockId) {
+        if (restoreAnchorBlockId || hasHighlightedTarget) {
           scrollAnchorRef.current?.refreshObservedBlocks();
         } else {
           scrollAnchorRef.current?.notifyContentMutated(true);
         }
-      } else if (restoreAnchorBlockId) {
-        scrollAnchorRef.current?.refreshObservedBlocks();
+      } else {
+        pendingHydrateSyncRef.current = true;
+        if (restoreAnchorBlockId || hasHighlightedTarget) {
+          scrollAnchorRef.current?.refreshObservedBlocks();
+        }
       }
       syncVisualBlocks(editor);
       return;
@@ -374,8 +446,9 @@ export function LivingEditor({
 
     if (pendingPatch || sig === blocksSignatureRef.current) return;
     blocksSignatureRef.current = sig;
-    appliedPatchRevisionRef.current = -1;
+    appliedPatchRevisionsRef.current.clear();
     if (modeRef.current === 'live') {
+      pendingHydrateSyncRef.current = false;
       diffEngineRef.current?.dispose();
       editSync.clearRetracting();
       editSync.clearPendingEdits();
@@ -384,14 +457,16 @@ export function LivingEditor({
       pendingDeferredInsertsRef.current.clear();
       replacedDeferredRef.current.clear();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-      if (restoreAnchorBlockId) {
+      if (restoreAnchorBlockId || hasHighlightedTarget) {
         scrollAnchorRef.current?.refreshObservedBlocks();
       } else {
         scrollAnchorRef.current?.notifyContentMutated(true);
       }
+    } else {
+      pendingHydrateSyncRef.current = true;
     }
     syncVisualBlocks(editor);
-  }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch, restoreAnchorBlockId]);
+  }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch, restoreAnchorBlockId, highlightedBlockId]);
 
   // Restore saved scroll anchor independently so StrictMode remounts re-schedule cleanly
   useEffect(() => {
@@ -413,11 +488,11 @@ export function LivingEditor({
       onPatchConsumed?.(pendingPatch.revision);
       return;
     }
-    if (appliedPatchRevisionRef.current === pendingPatch.revision) {
+    if (appliedPatchRevisionsRef.current.has(pendingPatch.revision)) {
       onPatchConsumed?.(pendingPatch.revision);
       return;
     }
-    appliedPatchRevisionRef.current = pendingPatch.revision;
+    appliedPatchRevisionsRef.current.add(pendingPatch.revision);
     if (hydrateGeneration === undefined || hydrateGeneration === hydratedGenRef.current) {
       blocksSignatureRef.current = computeBlocksSignature(lectureId, blocks);
     }
@@ -665,11 +740,28 @@ export function LivingEditor({
                 : undefined;
 
               if (pendingEntry) {
+                const deferredEntry: DeferredInsertEntry = {
+                  block: pendingEntry.block,
+                  blockId: pendingEntry.block.id,
+                  afterBlockId: prevBlockId,
+                  prependIfNull: found && prevBlockId === null,
+                };
+                pendingDeferredInsertsRef.current.set(pendingEntry.block.id, deferredEntry);
                 engine.animateInsert(pendingEntry.block.id, () => {
+                  const currentId = deferredEntry.blockId;
+                  const latest = pendingDeferredInsertsRef.current.get(currentId);
+                  pendingDeferredInsertsRef.current.delete(currentId);
                   if (editor.isDestroyed) return;
-                  insertBlockIntoEditor(editor, pendingEntry.block, prevBlockId, {
-                    prependIfNull: found && prevBlockId === null,
+                  const targetEntry = latest ?? deferredEntry;
+                  const resolved = resolveEffectiveAfterTarget(
+                    targetEntry.afterBlockId,
+                    targetEntry.prependIfNull,
+                  );
+                  insertBlockIntoEditor(editor, targetEntry.block, resolved.afterBlockId, {
+                    prependIfNull: resolved.prependIfNull,
                   });
+                  syncVisualBlocks(editor);
+                  scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
                 });
               }
               if (activeRepId) {
@@ -726,9 +818,36 @@ export function LivingEditor({
   }, [blocks, activePlaybackMs, highlightedBlockId]);
 
   useEffect(() => {
-    if (!highlightedBlockId) return;
-    scrollAnchorRef.current?.scrollToBlock(highlightedBlockId);
-  }, [highlightedBlockId]);
+    if (!highlightedBlockId) {
+      scrolledHighlightKeyRef.current = null;
+      return;
+    }
+    const key = `${lectureId ?? ''}:${highlightedBlockId}`;
+    if (scrolledHighlightKeyRef.current === key) return;
+    const tryScroll = () => {
+      if (scrollAnchorRef.current?.scrollToBlock(highlightedBlockId)) {
+        scrolledHighlightKeyRef.current = key;
+        return true;
+      }
+      return false;
+    };
+    if (tryScroll()) return;
+    let cancelled = false;
+    let rafId: number | null = null;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        if (!cancelled) {
+          tryScroll();
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">

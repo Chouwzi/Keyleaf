@@ -458,6 +458,105 @@ class LecturePatchPipelineTest {
         assertEquals(SyncState.IDLE, pipeline.syncState.value)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun mixedRetryCountCoalescedBatchBoundsRetriesEmitsSingleBookmarkAndSplitsOver30sBoundary() = runTest {
+        val course = repo.createCourse("Algorithms", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Lecture 8", File(tempDir, "master.ogg").absolutePath)
+
+        // 6 chunks x 6s = 36s -> first batch coalesces seq 0..4 (30s), seq 5 waits separately
+        val f0 = File(tempDir, "chunk_0.ogg").apply { writeBytes("c0".encodeToByteArray()) }
+        repo.enqueueAudioChunk(lecture.id, 0L, f0.absolutePath, 0L, 6_000L, 0)
+        val c0Id = repo.listPendingChunks(lecture.id).single().id
+        assertEquals(1, repo.recordChunkFailure(c0Id, "err1"))
+        assertEquals(2, repo.recordChunkFailure(c0Id, "err2"))
+
+        for (seq in 1L..5L) {
+            val f = File(tempDir, "chunk_$seq.ogg").apply { writeBytes("c$seq".encodeToByteArray()) }
+            repo.enqueueAudioChunk(lecture.id, seq, f.absolutePath, seq * 6_000L, (seq + 1L) * 6_000L, 0)
+        }
+
+        var batch1Calls = 0
+        val ai = FakeAiPort(
+            onAudio = { _, _, bytes ->
+                val tag = bytes.decodeToString()
+                if (tag.startsWith("COAL5:")) {
+                    batch1Calls++
+                    throw IllegalStateException("fail coalesced batch")
+                }
+                AiRawResponse(
+                    rawContent = """{"verbatim_heard":"seq 5 ok","no_lecture_content":false,"ops":[{"op":"append_block","type":"paragraph","content_md":"Seq 5 note"}]}""",
+                    model = "gemini-4-hydrogen-low",
+                    latencyMs = 10L,
+                )
+            }
+        )
+
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = ai,
+            oggCoalescer = { files -> "COAL${files.size}:${files.joinToString("+") { it.name }}".encodeToByteArray() },
+            clock = fakeClock,
+            jitterSource = { 0.0 },
+        )
+
+        val drain = pipeline.drainOutboxOnce(lecture.id)
+        // max(retryCount) = 2 -> initial attempt (idx 2) + 1 retry (idx 3) = 2 AI calls total
+        assertEquals(2, batch1Calls)
+        assertEquals(5, drain.bookmarkedChunkIds.size)
+        assertEquals(listOf("chunk_5.ogg").size, drain.ackedChunkIds.size)
+
+        val blocks = repo.getLectureSnapshot(lecture.id).blocks
+        val bookmarks = blocks.filter { it.type == BlockType.AUDIO_BOOKMARK }
+        assertEquals(1, bookmarks.size)
+        assertEquals(0L, bookmarks.single().audioStartMs)
+        assertEquals(30_000L, bookmarks.single().audioEndMs)
+        assertTrue(blocks.any { it.contentMd == "Seq 5 note" })
+    }
+
+    @Test
+    fun finalizeLectureAbortsCleanlyWithoutCrashWhenLectureIsDeletedMidFlight() = runTest {
+        val course = repo.createCourse("OS", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "To Delete", File(tempDir, "master.ogg").absolutePath)
+        val f0 = File(tempDir, "chunk_del.ogg").apply { writeBytes("c0".encodeToByteArray()) }
+        repo.enqueueAudioChunk(lecture.id, 0L, f0.absolutePath, 0L, 5_000L, 0)
+
+        val aiStarted = CompletableDeferred<Unit>()
+        val allowAiFinish = CompletableDeferred<Unit>()
+        val ai = FakeAiPort(
+            onAudio = { _, _, _ ->
+                aiStarted.complete(Unit)
+                allowAiFinish.await()
+                AiRawResponse(
+                    rawContent = """{"verbatim_heard":"late","no_lecture_content":false,"ops":[{"op":"append_block","type":"paragraph","content_md":"Late block"}]}""",
+                    model = "gemini-4-hydrogen-low",
+                    latencyMs = 10L,
+                )
+            }
+        )
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = ai,
+            oggCoalescer = { ByteArray(0) },
+            clock = fakeClock,
+            jitterSource = { 0.0 },
+        )
+
+        val finalizeJob = launch {
+            val res = pipeline.finalizeLecture(lecture.id)
+            assertFalse(res.committed)
+        }
+        aiStarted.await()
+        repo.deleteLecture(lecture.id)
+        allowAiFinish.complete(Unit)
+        finalizeJob.join()
+
+        assertTrue(repo.listLectures(course.id).isEmpty())
+        assertEquals(SyncState.IDLE, pipeline.syncState.value)
+    }
+
     private class FakeSettingsRepository(initial: AppSettings) : SettingsRepository {
         private val flow = MutableStateFlow(initial)
         override fun observeSettings(): Flow<AppSettings> = flow
@@ -706,15 +805,27 @@ class LecturePatchPipelineTest {
             newType: BlockType?,
             newContentMd: String,
             codeLang: String?,
+            clearCodeLang: Boolean,
         ): NoteBlock {
             val blocks = blocksByLecture.getValue(lectureId)
             val idx = blocks.indexOfFirst { it.id == blockId }
-            val updated = blocks[idx].copy(
-                type = newType ?: blocks[idx].type,
+            val existing = blocks[idx]
+            val resolvedType = newType ?: existing.type
+            val normalizedIncomingLang = codeLang?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals("plaintext", ignoreCase = true)
+            }
+            val resolvedCodeLang = when {
+                resolvedType != BlockType.CODE -> null
+                clearCodeLang -> null
+                codeLang != null -> normalizedIncomingLang
+                else -> existing.codeLang
+            }
+            val updated = existing.copy(
+                type = resolvedType,
                 contentMd = newContentMd,
-                codeLang = codeLang ?: blocks[idx].codeLang,
+                codeLang = resolvedCodeLang,
                 status = BlockStatus.USER_LOCKED,
-                revision = blocks[idx].revision + 1L,
+                revision = existing.revision + 1L,
             )
             blocks[idx] = updated
             return updated

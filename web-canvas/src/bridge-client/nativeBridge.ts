@@ -160,6 +160,55 @@ function filterProtectedDeltas(current: NoteBlock[], deltas: BlockDelta[]): Bloc
   return safe;
 }
 
+function filterStaleOutOfOrderDeltas(
+  deltas: BlockDelta[],
+  patchRevision: number,
+  blockRevisions: Map<string, number>,
+): BlockDelta[] {
+  return deltas.filter((delta) => {
+    switch (delta.type) {
+      case 'insert':
+      case 'update':
+        return (blockRevisions.get(delta.block.id) ?? -1) < patchRevision;
+      case 'retract':
+        return (blockRevisions.get(delta.blockId) ?? -1) < patchRevision;
+      case 'replace':
+        return (
+          (blockRevisions.get(delta.retractedBlockId) ?? -1) < patchRevision &&
+          (blockRevisions.get(delta.replacement.id) ?? -1) < patchRevision
+        );
+    }
+  });
+}
+
+function recordDeltaRevisions(
+  deltas: BlockDelta[],
+  patchRevision: number,
+  blockRevisions: Map<string, number>,
+): void {
+  const bump = (id: string) => {
+    const prev = blockRevisions.get(id) ?? -1;
+    if (patchRevision > prev) {
+      blockRevisions.set(id, patchRevision);
+    }
+  };
+  for (const delta of deltas) {
+    switch (delta.type) {
+      case 'insert':
+      case 'update':
+        bump(delta.block.id);
+        break;
+      case 'retract':
+        bump(delta.blockId);
+        break;
+      case 'replace':
+        bump(delta.retractedBlockId);
+        bump(delta.replacement.id);
+        break;
+    }
+  }
+}
+
 function applyBlockDeltas(current: NoteBlock[], deltas: BlockDelta[]): NoteBlock[] {
   const next = [...current];
   for (const delta of deltas) {
@@ -217,6 +266,9 @@ export class NativeBridge {
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingAnchorLectureId: string | null = null;
   private pendingRestoreAnchor: { lectureId: string | null; blockId: string } | null = null;
+  private hydratedRevision = 0;
+  private readonly appliedPatchRevisions = new Set<number>();
+  private readonly blockRevisions = new Map<string, number>();
   private started = false;
 
   constructor(transport: TransportPort = createDefaultTransport()) {
@@ -238,6 +290,9 @@ export class NativeBridge {
   dispose(): void {
     this.cancelPendingAnchor();
     this.pendingRestoreAnchor = null;
+    this.hydratedRevision = 0;
+    this.appliedPatchRevisions.clear();
+    this.blockRevisions.clear();
     this.unsubTransport?.();
     this.unsubTransport = null;
     this.transport.dispose?.();
@@ -510,6 +565,12 @@ export class NativeBridge {
           this.pendingRestoreAnchor = null;
           clearSavedAnchor();
         }
+        this.hydratedRevision = p.revision;
+        this.appliedPatchRevisions.clear();
+        this.blockRevisions.clear();
+        for (const b of activeBlocks) {
+          this.blockRevisions.set(b.id, b.revision);
+        }
         this.setState({
           hydrated: true,
           hydrateGeneration: this.state.hydrateGeneration + 1,
@@ -535,12 +596,21 @@ export class NativeBridge {
       case 'ApplyPatchOps': {
         const p = message.payload;
         if (p.lectureId !== this.state.activeLectureId) return;
-        if (p.revision <= this.state.revision) return;
-        const safeMutations = filterProtectedDeltas(this.state.blocks, p.mutations);
+        if (p.revision <= this.hydratedRevision) return;
+        if (this.appliedPatchRevisions.has(p.revision)) return;
+        this.appliedPatchRevisions.add(p.revision);
+
+        const freshDeltas =
+          p.revision < this.state.revision
+            ? filterStaleOutOfOrderDeltas(p.mutations, p.revision, this.blockRevisions)
+            : p.mutations;
+        const safeMutations = filterProtectedDeltas(this.state.blocks, freshDeltas);
+        recordDeltaRevisions(safeMutations, p.revision, this.blockRevisions);
         const nextBlocks = applyBlockDeltas(this.state.blocks, safeMutations);
+        const nextRevision = Math.max(this.state.revision, p.revision);
         this.setState({
           blocks: nextBlocks,
-          revision: p.revision,
+          revision: nextRevision,
         });
         if (safeMutations.length > 0) {
           const safePatch: ApplyPatchOpsPayload =

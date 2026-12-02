@@ -11,6 +11,7 @@
     "test:e2e:tier2": "playwright test tier2",
     "test:e2e:tier3": "playwright test tier3",
     "test:e2e:tier4": "playwright test tier4",
+    "test:e2e:tier5": "playwright test tier5",
     "test:e2e": "playwright test"
   },
   "devDependencies": {

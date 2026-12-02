@@ -218,4 +218,54 @@ class OggOpusMuxerAndCoalescerTest {
         }
         assertTrue(crcFailed, "Expected IllegalArgumentException on corrupt Ogg CRC32")
     }
+
+    @Test
+    fun `OggPageReader and Coalescer reject truncated continuation page and handle 255-segment page full-flush and 0-byte lacing`() {
+        // 1. Truncated continuation page (first audio page ends with 0xFF lacing, continuation page missing)
+        val bigPacket = ByteArray(70_000) { idx -> if (idx == 0) 0x78.toByte() else (idx and 0x7F).toByte() }
+        val fullFile = tempFolder.newFile("full_cont.ogg")
+        fullFile.outputStream().use { fos ->
+            val w = OggOpusStreamWriter(fos, serialNumber = 0x55667788, preSkipSamples48k = 312)
+            w.writeAudioPacket(bigPacket, durationSamples48k = 960L)
+            w.finish()
+        }
+        val allPages = OggPageReader.readAllPages(fullFile.readBytes())
+        assertTrue(allPages.size >= 4) // OpusHead, OpusTags, page2 (ends with 255), page3 (continuation)
+
+        // Rebuild truncated Ogg containing OpusHead, OpusTags, and ONLY the first page of bigPacket (which ends with 255)
+        val rawFull = fullFile.readBytes()
+        var offsetAfterPage2 = 0
+        for (pageIdx in 0..2) {
+            val nSegs = rawFull[offsetAfterPage2 + 26].toInt() and 0xFF
+            var bodyLen = 0
+            for (i in 0 until nSegs) bodyLen += rawFull[offsetAfterPage2 + 27 + i].toInt() and 0xFF
+            offsetAfterPage2 += 27 + nSegs + bodyLen
+        }
+        val truncatedContFile = tempFolder.newFile("truncated_cont.ogg")
+        truncatedContFile.writeBytes(rawFull.copyOfRange(0, offsetAfterPage2))
+
+        var truncatedRejected = false
+        try {
+            OggOpusCoalescer.extractAudioPackets(truncatedContFile)
+        } catch (_: IllegalArgumentException) {
+            truncatedRejected = true
+        }
+        assertTrue(truncatedRejected, "Expected IllegalArgumentException when Ogg ends mid-continuation-page without <255 terminator")
+
+        // 2. Exact 255-segment page full-flush boundary & 0-byte packet lacing
+        val boundaryOut = ByteArrayOutputStream()
+        val pageWriter = OggPageWriter(boundaryOut, serialNumber = 0x22334455)
+        // Write 255 packets of 4 bytes each -> fills page 0 to exact 255 segments without flushing until 256th packet
+        repeat(255) { idx ->
+            pageWriter.writePacket(byteArrayOf(0x78, idx.toByte(), 1, 2), granulePosition = (idx + 1) * 960L)
+        }
+        // Write 0-byte packet -> forces page 0 flush at exactly 255 segments, starts page 1 with [0x00] lacing
+        pageWriter.writePacket(ByteArray(0), granulePosition = 256L * 960L, headerFlags = OggPageWriter.FLAG_EOS)
+
+        val boundaryPages = OggPageReader.readAllPages(boundaryOut.toByteArray())
+        assertEquals(2, boundaryPages.size)
+        assertEquals(255, boundaryPages[0].lacingValues.size)
+        assertEquals(1, boundaryPages[1].lacingValues.size)
+        assertEquals(0, boundaryPages[1].lacingValues[0])
+    }
 }
