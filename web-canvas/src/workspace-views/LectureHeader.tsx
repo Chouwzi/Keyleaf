@@ -9,6 +9,7 @@ import type {
 } from '../bridge-client/types';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, Popover, SegmentedControl } from '../ui-primitives';
+import { sanitizePlainError } from './plainErrors';
 
 export interface LectureHeaderProps {
   sidebarOpen: boolean;
@@ -77,10 +78,10 @@ export function LectureHeader({
   const exportBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (!exportResult?.ok) return;
+    if (!exportResult) return;
     const timer = setTimeout(() => {
       onClearExportResult();
-    }, 1800);
+    }, exportResult.ok ? 1800 : 2400);
     return () => clearTimeout(timer);
   }, [exportResult, onClearExportResult]);
 
@@ -228,7 +229,17 @@ export function LectureHeader({
               onClick={() => setExportOpen((prev) => !prev)}
             >
               <Icon name="export" size={16} />
-              <span>{exportResult?.ok ? exportResult.message : 'Export'}</span>
+              <span
+                style={{
+                  color: exportResult && !exportResult.ok ? 'var(--danger-text)' : undefined,
+                }}
+              >
+                {exportResult
+                  ? exportResult.ok
+                    ? exportResult.message
+                    : sanitizePlainError(exportResult.message)
+                  : 'Export'}
+              </span>
             </CustomButton>
             {activeCourse ? (
               <CustomButton
