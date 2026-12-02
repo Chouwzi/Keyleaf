@@ -71,7 +71,9 @@ export async function assertPageZeroJargon(page: Page): Promise<void> {
       'button',
       'label',
       '[data-callout-label]',
+      '.vn-callout > div:first-child',
       '[data-code-header]',
+      '.vn-code-header',
       '[data-audio-bookmark-label]',
       '[data-empty-state]',
     ].join(',');
@@ -80,12 +82,17 @@ export async function assertPageZeroJargon(page: Page): Promise<void> {
     for (const el of document.querySelectorAll(chromeSelector)) {
       if (seenElements.has(el)) continue;
       seenElements.add(el);
-      if (el.closest('.ProseMirror') && !el.matches('[data-callout-label], [data-code-header], [data-audio-bookmark-label], button')) {
+      if (
+        el.closest('.ProseMirror') &&
+        !el.matches(
+          '[data-callout-label], .vn-callout > div:first-child, [data-code-header], .vn-code-header, [data-audio-bookmark-label], button',
+        )
+      ) {
         continue;
       }
       const clone = el.cloneNode(true) as HTMLElement;
       for (const excluded of clone.querySelectorAll(
-        '.ProseMirror [data-block-content], [data-lecture-content], [data-testid="live-transcript-text"]',
+        '.ProseMirror [data-block-content], [data-lecture-content], [data-testid="live-transcript-text"], [aria-label="Live audio text"] > span:last-child',
       )) {
         excluded.remove();
       }
@@ -99,7 +106,7 @@ export async function assertPageZeroJargon(page: Page): Promise<void> {
     if (mainEl) {
       const clone = mainEl.cloneNode(true) as HTMLElement;
       for (const excluded of clone.querySelectorAll(
-        '.ProseMirror, [data-block-content], [data-lecture-content], [data-testid="live-transcript-text"]',
+        '.ProseMirror, [data-block-content], [data-lecture-content], [data-testid="live-transcript-text"], [aria-label="Live audio text"] > span:last-child',
       )) {
         excluded.remove();
       }
@@ -172,6 +179,16 @@ export async function assertLightDarkContrast(
   options: { toggleThemes?: boolean } = {},
 ): Promise<void> {
   const checkCurrentTheme = async (themeLabel: string) => {
+    await page.evaluate(async () => {
+      const anims = document
+        .getAnimations()
+        .filter((a) => a.effect?.getTiming().iterations !== Infinity);
+      if (anims.length === 0) return;
+      await Promise.race([
+        Promise.all(anims.map((a) => a.finished.catch(() => {}))),
+        new Promise((resolve) => setTimeout(resolve, 300)),
+      ]);
+    });
     const issues = await page.evaluate(() => {
       type RGBA = { r: number; g: number; b: number; a: number };
 
@@ -778,6 +795,18 @@ function isUiStringCandidate(
 
   let curr: ts.Node | undefined = node.parent;
   while (curr) {
+    if (ts.isBindingElement(curr)) {
+      const propName =
+        curr.propertyName && ts.isIdentifier(curr.propertyName)
+          ? curr.propertyName.text
+          : ts.isIdentifier(curr.name)
+            ? curr.name.text
+            : '';
+      return UI_OBJECT_PROP_NAMES.has(propName) && !INTERNAL_WIRE_STATUS_TOKENS.has(text);
+    }
+    if (ts.isParameter(curr)) {
+      return false;
+    }
     if (ts.isJsxAttribute(curr)) {
       return UI_ATTR_NAMES.has(curr.name.getText());
     }

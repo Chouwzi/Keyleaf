@@ -277,6 +277,15 @@ export class NativeBridge {
   }
 
   togglePlayPause(lectureId?: string | null): void {
+    if (lectureId === null) {
+      this.setState({
+        playback: {
+          ...this.state.playback,
+          lectureId: null,
+          isPlaying: false,
+        },
+      });
+    }
     this.transport.send({ type: 'TogglePlayPause', payload: { lectureId } });
   }
 

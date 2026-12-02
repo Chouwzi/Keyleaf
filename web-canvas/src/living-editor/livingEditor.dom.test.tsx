@@ -3831,4 +3831,740 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(events.at(-1)).toEqual({ lectureId: 'lec_v', hasBlocks: false });
     expect(container.querySelectorAll('[data-block-id]')).toHaveLength(0);
   });
+
+  it('flushes deferred IME composition edit after compositionend when onUpdate ran while view.composing was true', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b_ime', lectureId: 'lec_ime', contentMd: 'Start' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_ime"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    // Simulate Chromium/ProseMirror order: transaction fires while view.composing is still true
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      view.dispatch(capturedEditor!.state.tr.insertText(' đường đi', 6));
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Composition finishes and compositionend fires with view.composing === false
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_ime',
+        blockId: 'b_ime',
+        contentMd: 'Start đường đi',
+      }),
+    );
+  });
+
+  it('emits UserEditBlock for both b1 and b2 on rapid cross-block normal edits within 50ms', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_rapid', sortKey: 'a0', contentMd: 'One' });
+    const b2 = makeBlock({ id: 'b2', lectureId: 'lec_rapid', sortKey: 'a1', contentMd: 'Two' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_rapid"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1, b2]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' alpha', b1End));
+      vi.advanceTimersByTime(40);
+      const b2End = capturedEditor!.state.doc.content.size - 1;
+      capturedEditor!.commands.setTextSelection(b2End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' beta', b2End));
+      vi.advanceTimersByTime(350);
+    });
+
+    expect(onEditBlock).toHaveBeenCalledTimes(2);
+    expect(onEditBlock).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        lectureId: 'lec_rapid',
+        blockId: 'b1',
+        contentMd: 'One alpha',
+      }),
+    );
+    expect(onEditBlock).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        lectureId: 'lec_rapid',
+        blockId: 'b2',
+        contentMd: 'Two beta',
+      }),
+    );
+  });
+
+  it('emits UserEditBlock for both b1 and b2 on rapid cross-block IME compositions within 50ms', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_ime2', sortKey: 'a0', contentMd: 'One' });
+    const b2 = makeBlock({ id: 'b2', lectureId: 'lec_ime2', sortKey: 'a1', contentMd: 'Two' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_ime2"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1, b2]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    // Compose in b1, compositionend fires while view.composing is still true (schedules 30ms retry)
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' mới', b1End));
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      vi.advanceTimersByTime(10);
+      // User immediately switches to b2 and starts composing before b1's 30ms retry settles
+      const b2End = capturedEditor!.state.doc.content.size - 1;
+      capturedEditor!.commands.setTextSelection(b2End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' hai', b2End));
+    });
+
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      vi.advanceTimersByTime(350);
+    });
+
+    expect(onEditBlock).toHaveBeenCalledTimes(2);
+    expect(onEditBlock).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        lectureId: 'lec_ime2',
+        blockId: 'b1',
+        contentMd: 'One mới',
+      }),
+    );
+    expect(onEditBlock).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        lectureId: 'lec_ime2',
+        blockId: 'b2',
+        contentMd: 'Two hai',
+      }),
+    );
+  });
+
+  it('flushes UserEditBlock on blur even when view.composing stays true longer than 120ms', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_blur_slow', contentMd: 'Hello' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_blur_slow"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      view.dispatch(capturedEditor!.state.tr.insertText(' phố', b1End));
+      view.dom.dispatchEvent(new Event('blur', { bubbles: true }));
+      vi.advanceTimersByTime(160);
+    });
+
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_blur_slow',
+        blockId: 'b1',
+        contentMd: 'Hello phố',
+      }),
+    );
+  });
+
+  it('flushes captured blur composition edit even if mode transitions from edit to live immediately after blur', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_blur_mode', contentMd: 'Hello' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    const renderMode = async (mode: 'edit' | 'live') => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_blur_mode"
+            revision={1}
+            hydrateGeneration={1}
+            blocks={[b1]}
+            pendingPatch={null}
+            mode={mode}
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderMode('edit');
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      view.dispatch(capturedEditor!.state.tr.insertText(' mới', b1End));
+      view.dom.dispatchEvent(new Event('blur', { bubbles: true }));
+    });
+
+    // Switch mode to 'live' before blur's 30ms retry settles
+    await renderMode('live');
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_blur_mode',
+        blockId: 'b1',
+        contentMd: 'Hello mới',
+      }),
+    );
+  });
+
+  it('does not emit UserEditBlock when retract arrives while 280ms debounce timer is pending', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_r1', contentMd: 'Initial text' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_r1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1], null);
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      capturedEditor!.view.dispatch(capturedEditor!.state.tr.insertText(' draft edit', b1End));
+      vi.advanceTimersByTime(50);
+    });
+
+    await renderWith([], {
+      lectureId: 'lec_r1',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b1', reason: 'Corrected' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+  });
+
+  it('does not emit UserEditBlock for a block currently mid-retract animation across mode switch and sibling edits', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_mid', sortKey: 'a0', contentMd: 'Retracting block' });
+    const b2 = makeBlock({ id: 'b2', lectureId: 'lec_mid', sortKey: 'a1', contentMd: 'Surviving sibling' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    const renderWith = async (
+      blocks: NoteBlock[],
+      pendingPatch: ApplyPatchOpsPayload | null,
+      mode: 'edit' | 'live' = 'edit',
+    ) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_mid"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode={mode}
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null, mode);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1, b2], null, 'edit');
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    await renderWith([b2], {
+      lectureId: 'lec_mid',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b1', reason: 'Retracted' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(container.querySelectorAll('[data-block-id="b1"] .vn-strike-layer')).toHaveLength(1);
+
+    // Mid-animation: attempt normal edit, IME composition + blur on retracting b1, then edit b2 & switch to live
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' late', b1End));
+      view.dom.dispatchEvent(new Event('blur', { bubbles: true }));
+    });
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+
+    await act(async () => {
+      const b2Start = capturedEditor!.state.doc.child(0).nodeSize + 1;
+      const b2End = b2Start + capturedEditor!.state.doc.child(1).nodeSize - 2;
+      capturedEditor!.commands.setTextSelection(b2End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' keep', b2End));
+    });
+
+    await renderWith([b2], null, 'live');
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    const b1Calls = onEditBlock.mock.calls.filter((c) => c[0]?.blockId === 'b1');
+    expect(b1Calls).toHaveLength(0);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_mid',
+        blockId: 'b2',
+        contentMd: 'Surviving sibling keep',
+      }),
+    );
+  });
+
+  it('does not emit UserEditBlock when replace arrives during active IME composition followed by blur and mode -> live', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_r4', contentMd: 'Draft phrase' });
+    const b1Rep = makeBlock({
+      id: 'b1_rep',
+      lectureId: 'lec_r4',
+      contentMd: 'Clean replacement',
+      revision: 2,
+    });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    const renderWith = async (
+      blocks: NoteBlock[],
+      pendingPatch: ApplyPatchOpsPayload | null,
+      mode: 'edit' | 'live' = 'edit',
+    ) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_r4"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode={mode}
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null, mode);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1], null, 'edit');
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' mới', b1End));
+    });
+
+    await renderWith(
+      [b1Rep],
+      {
+        lectureId: 'lec_r4',
+        revision: 2,
+        mutations: [{ type: 'replace', retractedBlockId: 'b1', replacement: b1Rep }],
+      },
+      'edit',
+    );
+
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('blur', { bubbles: true }));
+    });
+    await renderWith([b1Rep], null, 'live');
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-block-id="b1_rep"]')?.textContent).toContain(
+      'Clean replacement',
+    );
+  });
+
+  it('does not emit UserEditBlock when user deletes edited block from ProseMirror during 280ms debounce window', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b0 = makeBlock({ id: 'b0', lectureId: 'lec_del_pm', sortKey: 'a0', contentMd: 'Block zero' });
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_del_pm', sortKey: 'a1', contentMd: 'Block one' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    // (a) Edit b1 -> delete b1 from doc -> edit b0 -> only b0 emitted
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_del_pm"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b0, b1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const editorA = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(editorA).toBeDefined();
+
+    await act(async () => {
+      const b1From = editorA!.state.doc.child(0).nodeSize;
+      const b1End = b1From + editorA!.state.doc.child(1).nodeSize - 1;
+      editorA!.commands.setTextSelection(b1End);
+      editorA!.view.dispatch(editorA!.state.tr.insertText(' temp', b1End));
+      vi.advanceTimersByTime(40);
+
+      // Delete b1 from ProseMirror doc
+      const b1NodeEnd = b1From + editorA!.state.doc.child(1).nodeSize;
+      editorA!.view.dispatch(editorA!.state.tr.delete(b1From, b1NodeEnd));
+
+      // Edit b0
+      const b0End = editorA!.state.doc.child(0).nodeSize - 1;
+      editorA!.commands.setTextSelection(b0End);
+      editorA!.view.dispatch(editorA!.state.tr.insertText(' updated', b0End));
+      vi.advanceTimersByTime(350);
+    });
+
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_del_pm',
+        blockId: 'b0',
+        contentMd: 'Block zero updated',
+      }),
+    );
+
+    // (b) Edit sole b1 -> tr.delete(0, doc.content.size) leaving empty <p> -> onEditBlock NOT called
+    onEditBlock.mockClear();
+    await act(async () => {
+      root!.unmount();
+    });
+    root = createRoot(container);
+    setEditableSpy.mockClear();
+
+    const soleB1 = makeBlock({ id: 'b1_sole', lectureId: 'lec_del_sole', contentMd: 'Only block' });
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_del_sole"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[soleB1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const editorB = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(editorB).toBeDefined();
+
+    await act(async () => {
+      const endPos = editorB!.state.doc.child(0).nodeSize - 1;
+      editorB!.commands.setTextSelection(endPos);
+      editorB!.view.dispatch(editorB!.state.tr.insertText(' edited', endPos));
+      vi.advanceTimersByTime(40);
+
+      editorB!.view.dispatch(editorB!.state.tr.delete(0, editorB!.state.doc.content.size));
+      vi.advanceTimersByTime(350);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+  });
+
+  it('does not emit UserEditBlock from MathBlockNode or CodeBlockNode popover Done after retract', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const blkM = makeBlock({
+      id: 'blk_m',
+      lectureId: 'lec_nv_ret',
+      sortKey: 'a0',
+      type: 'math',
+      contentMd: 'x^2',
+    });
+    const blkC = makeBlock({
+      id: 'blk_c',
+      lectureId: 'lec_nv_ret',
+      sortKey: 'a1',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int x = 1;',
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_nv_ret"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([blkM, blkC], null);
+
+    // Open MathBlockNode popover, then retract blk_m, then click Done
+    const mathEditBtn = container.querySelector(
+      '[data-block-id="blk_m"] button[aria-label="Edit math formula"]',
+    ) as HTMLButtonElement | null;
+    expect(mathEditBtn).not.toBeNull();
+    await act(async () => {
+      mathEditBtn!.click();
+    });
+
+    await renderWith([blkC], {
+      lectureId: 'lec_nv_ret',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'blk_m', reason: 'Retracted math' }],
+    });
+
+    const mathDoneBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement | undefined;
+    expect(mathDoneBtn).toBeDefined();
+    await act(async () => {
+      mathDoneBtn!.click();
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Also verify CodeBlockNode popover Done after retract
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    const codeEditBtn = container.querySelector(
+      '[data-block-id="blk_c"] button[aria-label="Edit code block"]',
+    ) as HTMLButtonElement | null;
+    expect(codeEditBtn).not.toBeNull();
+    await act(async () => {
+      codeEditBtn!.click();
+    });
+
+    await renderWith([], {
+      lectureId: 'lec_nv_ret',
+      revision: 3,
+      mutations: [{ type: 'retract', blockId: 'blk_c', reason: 'Retracted code' }],
+    });
+
+    const codeDoneBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement | undefined;
+    expect(codeDoneBtn).toBeDefined();
+    await act(async () => {
+      codeDoneBtn!.click();
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+  });
 });

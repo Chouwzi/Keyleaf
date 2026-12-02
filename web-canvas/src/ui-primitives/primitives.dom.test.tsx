@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, useRef, useState } from 'react';
+import { StrictMode, act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -466,5 +466,122 @@ describe('ui-primitives', () => {
     expect(document.body.querySelector('[role="listbox"]')).toBeNull();
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
     expect(document.activeElement).toBe(combo);
+  });
+
+  it('CustomAlertDialog inside StrictMode keeps default focus on Cancel button when opener remains mounted and restores focus on close', async () => {
+    function StrictAlertHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <StrictMode>
+          <button type="button" onClick={() => setOpen(true)}>
+            End
+          </button>
+          {open ? (
+            <CustomAlertDialog
+              open
+              onCancel={() => setOpen(false)}
+              onConfirm={() => setOpen(false)}
+              title="End this lecture?"
+              description="Recording will stop."
+              cancelLabel="Keep Recording"
+              confirmLabel="End Lecture"
+              confirmVariant="danger"
+            />
+          ) : null}
+        </StrictMode>
+      );
+    }
+
+    const el = mount(<StrictAlertHarness />);
+    const endBtn = el.querySelector('button') as HTMLButtonElement;
+    act(() => {
+      endBtn.focus();
+      endBtn.click();
+    });
+
+    // Wait a frame so any StrictMode cleanup requestAnimationFrame would fire if uncancelled
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+    const keepBtn = Array.from(alertDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Keep Recording',
+    );
+    expect(document.activeElement).toBe(keepBtn);
+
+    act(() => {
+      keepBtn?.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(document.activeElement).toBe(endBtn);
+  });
+
+  it('closing CustomDialog in the same tick that CustomAlertDialog opens keeps focus inside the newly opened modal across rAF', async () => {
+    function TransitionHarness() {
+      const [dialogOpen, setDialogOpen] = useState(false);
+      const [alertOpen, setAlertOpen] = useState(false);
+
+      return (
+        <div>
+          <button type="button" data-testid="opener" onClick={() => setDialogOpen(true)}>
+            Open Dialog
+          </button>
+
+          <CustomDialog open={dialogOpen} onClose={() => setDialogOpen(false)} title="Settings">
+            <button
+              type="button"
+              onClick={() => {
+                setDialogOpen(false);
+                setAlertOpen(true);
+              }}
+            >
+              Switch to Confirm
+            </button>
+          </CustomDialog>
+
+          <CustomAlertDialog
+            open={alertOpen}
+            onCancel={() => setAlertOpen(false)}
+            onConfirm={() => setAlertOpen(false)}
+            title="End this lecture?"
+            description="Recording will stop."
+            cancelLabel="Keep Recording"
+            confirmLabel="End Lecture"
+          />
+        </div>
+      );
+    }
+
+    const el = mount(<TransitionHarness />);
+    const openerBtn = el.querySelector('[data-testid="opener"]') as HTMLButtonElement;
+    act(() => {
+      openerBtn.focus();
+      openerBtn.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    const switchBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Switch to Confirm',
+    ) as HTMLButtonElement;
+    expect(switchBtn).toBeDefined();
+
+    act(() => {
+      switchBtn.click();
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+    expect(document.activeElement).not.toBe(openerBtn);
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement?.textContent?.trim()).toBe('Keep Recording');
   });
 });

@@ -486,6 +486,7 @@ export function CourseSidebar({
               className="w-full justify-start"
               onClick={() => {
                 const target = menuTarget.course;
+                menuAnchorRef.current?.focus();
                 setMenuTarget(null);
                 onEditCourse(target);
               }}
@@ -499,6 +500,7 @@ export function CourseSidebar({
               style={{ color: 'var(--danger-text)' }}
               onClick={() => {
                 const target = menuTarget.course;
+                menuAnchorRef.current?.focus();
                 setMenuTarget(null);
                 onDeleteCourse(target);
               }}
@@ -516,6 +518,7 @@ export function CourseSidebar({
               style={{ color: 'var(--danger-text)' }}
               onClick={() => {
                 const target = menuTarget.lecture;
+                menuAnchorRef.current?.focus();
                 setMenuTarget(null);
                 onDeleteLecture(target);
               }}
