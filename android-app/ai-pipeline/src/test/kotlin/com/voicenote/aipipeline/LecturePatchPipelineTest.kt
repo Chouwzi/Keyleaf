@@ -21,8 +21,11 @@ import com.voicenote.core.model.SearchHit
 import com.voicenote.core.port.AiCompletionPort
 import com.voicenote.core.port.NotebookRepository
 import com.voicenote.core.port.SettingsRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.take
@@ -353,6 +356,106 @@ class LecturePatchPipelineTest {
         assertEquals(listOf("audio", "consolidate"), callOrder)
         assertTrue(res.committed)
         assertEquals("Final clean note", repo.getLectureSnapshot(lecture.id).blocks.single().contentMd)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun mixedRetryCountCoalescedBatchFailureTransitionsAllChunksToBookmarked() = runTest {
+        val course = repo.createCourse("Systems", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Lecture 6", File(tempDir, "master.ogg").absolutePath)
+
+        val f0 = File(tempDir, "chunk_0.ogg").apply { writeBytes("c0".encodeToByteArray()) }
+        repo.enqueueAudioChunk(lecture.id, 0L, f0.absolutePath, 0L, 6_000L, 0)
+        val chunk0Id = repo.listPendingChunks(lecture.id).single().id
+        assertEquals(1, repo.recordChunkFailure(chunk0Id, "prior transient error 1"))
+        assertEquals(2, repo.recordChunkFailure(chunk0Id, "prior transient error 2"))
+
+        for (seq in 1L..4L) {
+            val f = File(tempDir, "chunk_$seq.ogg").apply { writeBytes("c$seq".encodeToByteArray()) }
+            repo.enqueueAudioChunk(lecture.id, seq, f.absolutePath, seq * 6_000L, (seq + 1L) * 6_000L, 0)
+        }
+
+        val ai = FakeAiPort(
+            onAudio = { _, _, _ -> throw IllegalStateException("upstream error") },
+        )
+
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = ai,
+            oggCoalescer = { "COALESCED".encodeToByteArray() },
+            clock = fakeClock,
+            jitterSource = { 0.0 },
+        )
+
+        val drain = pipeline.drainOutboxOnce(lecture.id)
+        assertEquals(5, drain.bookmarkedChunkIds.size)
+        assertEquals(0, drain.skippedOrDeferredCount)
+        assertTrue(
+            repo.listPendingChunks(lecture.id).isEmpty(),
+            "All chunks in failed mixed-retryCount batch must reach BOOKMARKED and leave 0 pending chunks",
+        )
+
+        // Simulate app/worker restart with fresh in-memory state
+        val restartedPipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = ai,
+            oggCoalescer = { "COALESCED".encodeToByteArray() },
+            clock = fakeClock,
+            jitterSource = { 0.0 },
+        )
+        val restartedDrain = restartedPipeline.drainOutboxOnce(lecture.id)
+        assertEquals(0, restartedDrain.processedChunks)
+        assertEquals(0, restartedDrain.bookmarkedChunkIds.size)
+    }
+
+    @Test
+    fun cancellationDuringCommitAckSequenceStillCompletesMarkChunksAckedAndUpdatesSyncState() = runTest {
+        val course = repo.createCourse("Systems", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Lecture 7", File(tempDir, "master.ogg").absolutePath)
+        val f0 = File(tempDir, "chunk_0.ogg").apply { writeBytes("c0".encodeToByteArray()) }
+        repo.enqueueAudioChunk(lecture.id, 0L, f0.absolutePath, 0L, 5_000L, 0)
+
+        val ackStarted = CompletableDeferred<Unit>()
+        val releaseAck = CompletableDeferred<Unit>()
+        val suspendingRepo = object : NotebookRepository by repo {
+            override suspend fun markChunksAcked(chunkIds: List<String>) {
+                ackStarted.complete(Unit)
+                releaseAck.await()
+                repo.markChunksAcked(chunkIds)
+            }
+        }
+        val ai = FakeAiPort(
+            onAudio = { _, _, _ ->
+                AiRawResponse(
+                    rawContent = """{"verbatim_heard":"hello","no_lecture_content":false,"ops":[{"op":"append_block","type":"paragraph","content_md":"Committed block"}]}""",
+                    model = "gemini-4-hydrogen-low",
+                    latencyMs = 10L,
+                )
+            },
+        )
+        val pipeline = LecturePatchPipeline(
+            repository = suspendingRepo,
+            settingsRepository = settingsRepo,
+            aiPort = ai,
+            oggCoalescer = { ByteArray(0) },
+            clock = fakeClock,
+            jitterSource = { 0.0 },
+        )
+
+        val drainJob = launch {
+            pipeline.drainOutboxOnce(lecture.id)
+        }
+        ackStarted.await()
+        // Cancel drainJob while markChunksAcked is suspended after commitLivePatchBatch
+        drainJob.cancel()
+        releaseAck.complete(Unit)
+        drainJob.join()
+
+        assertEquals(1, repo.getLectureSnapshot(lecture.id).blocks.size)
+        assertEquals(0, repo.listPendingChunks(lecture.id).size)
+        assertEquals(SyncState.IDLE, pipeline.syncState.value)
     }
 
     private class FakeSettingsRepository(initial: AppSettings) : SettingsRepository {

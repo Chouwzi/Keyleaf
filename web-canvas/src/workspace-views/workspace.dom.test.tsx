@@ -1010,4 +1010,62 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(el.textContent).not.toContain('Listening for speech...');
     expect(el.querySelector('[role="radio"]')).not.toBeNull();
   });
+
+  it('preserves all 12 plain connection error strings unaltered in sanitizePlainError', () => {
+    const approvedMessages = [
+      'Enter a valid server address.',
+      'Enter a fast note mode name.',
+      'Invalid access key.',
+      'Access denied. Check your access key.',
+      'Access denied. Check your access key or private access settings.',
+      'Selected note mode was not found on the server.',
+      'Server is busy right now. Please try again shortly.',
+      'Server had a temporary problem. Please try again.',
+      'Server returned an unexpected response.',
+      'Secure connection failed. Check your server address.',
+      'Server took too long to respond.',
+      'Could not reach server. Check the server address or Wi-Fi.',
+      'Could not reach server. Check the address or Wi-Fi.',
+      'Could not copy notes.',
+      'Could not save file on this tablet.',
+    ];
+
+    for (const message of approvedMessages) {
+      expect(sanitizePlainError(message)).toBe(message);
+    }
+  });
+
+  it('displays failed ExportResult message briefly in LectureHeader and clears it after timeout', async () => {
+    vi.useFakeTimers();
+    const { el } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'ExportResult',
+        requestId: 'exp-fail',
+        payload: {
+          ok: false,
+          mode: 'clipboard',
+          message: 'Could not copy notes.',
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Could not copy notes.');
+
+    await act(async () => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(el.textContent).not.toContain('Could not copy notes.');
+  });
 });

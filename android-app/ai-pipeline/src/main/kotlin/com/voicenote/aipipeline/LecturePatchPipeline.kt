@@ -11,6 +11,8 @@ import com.voicenote.core.port.AiCompletionPort
 import com.voicenote.core.port.NotebookRepository
 import com.voicenote.core.port.SettingsRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -19,8 +21,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToLong
 
 class LecturePatchPipeline(
@@ -125,6 +129,7 @@ class LecturePatchPipeline(
 
             var succeeded = false
             var attemptIndex = batch.maxOf { it.retryCount }.coerceIn(0, MAX_RETRIES)
+            var failuresRecordedInLoop = 0
 
             while (attemptIndex <= MAX_RETRIES) {
                 try {
@@ -136,45 +141,55 @@ class LecturePatchPipeline(
                     )
                     val parsed = jsonRepairParser.parsePatchResponse(raw.rawContent)
 
-                    if (parsed.verbatimHeard.isNotBlank()) {
-                        recordTranscript(lectureId, parsed.verbatimHeard)
-                        _events.emit(
-                            PipelineEvent.TranscriptUpdated(
-                                lectureId = lectureId,
-                                text = parsed.verbatimHeard,
-                                timestampMs = clock.nowMs(),
+                    withContext(NonCancellable) {
+                        if (parsed.verbatimHeard.isNotBlank()) {
+                            recordTranscript(lectureId, parsed.verbatimHeard)
+                            _events.emit(
+                                PipelineEvent.TranscriptUpdated(
+                                    lectureId = lectureId,
+                                    text = parsed.verbatimHeard,
+                                    timestampMs = clock.nowMs(),
+                                )
                             )
-                        )
-                    }
-
-                    if (!parsed.noLectureContent) {
-                        val mutations = parsed.toSanitizedMutations(
-                            defaultStartMs = groupStartMs,
-                            defaultEndMs = groupEndMs,
-                            defaultStatus = BlockStatus.DRAFT,
-                        )
-                        val sanitized = gatekeeper.sanitize(
-                            ops = mutations,
-                            existingBlocks = snapshot.blocks,
-                            openConstructTargetId = contextWindow.openConstructTargetId,
-                        )
-                        if (sanitized.isNotEmpty() || parsed.verbatimHeard.isNotBlank()) {
-                            val commitResult = repository.commitLivePatchBatch(
-                                lectureId = lectureId,
-                                ops = sanitized,
-                                rawTranscript = parsed.verbatimHeard,
-                            )
-                            lastRevision = commitResult.newRevision
-                            _events.emit(PipelineEvent.PatchCommitted(lectureId, commitResult))
                         }
-                    }
 
-                    val ids = batch.map { it.id }
-                    repository.markChunksAcked(ids)
-                    ackedIds.addAll(ids)
-                    cleanupTransientChunkFiles(batch, masterAudioPath = snapshot.lecture.audioPath)
-                    processedCount += batch.size
-                    succeeded = true
+                        if (!parsed.noLectureContent) {
+                            val mutations = parsed.toSanitizedMutations(
+                                defaultStartMs = groupStartMs,
+                                defaultEndMs = groupEndMs,
+                                defaultStatus = BlockStatus.DRAFT,
+                            )
+                            val sanitized = gatekeeper.sanitize(
+                                ops = mutations,
+                                existingBlocks = snapshot.blocks,
+                                openConstructTargetId = contextWindow.openConstructTargetId,
+                            )
+                            if (sanitized.isNotEmpty() || parsed.verbatimHeard.isNotBlank()) {
+                                val commitResult = repository.commitLivePatchBatch(
+                                    lectureId = lectureId,
+                                    ops = sanitized,
+                                    rawTranscript = parsed.verbatimHeard,
+                                )
+                                lastRevision = commitResult.newRevision
+                                _events.emit(PipelineEvent.PatchCommitted(lectureId, commitResult))
+                            }
+                        }
+
+                        val ids = batch.map { it.id }
+                        repository.markChunksAcked(ids)
+                        ackedIds.addAll(ids)
+                        cleanupTransientChunkFiles(batch, masterAudioPath = snapshot.lecture.audioPath)
+                        processedCount += batch.size
+                        succeeded = true
+
+                        val remaining = actionablePendingChunks(lectureId).size
+                        updateSyncState(
+                            lectureId = lectureId,
+                            state = if (remaining == 0) SyncState.IDLE else SyncState.SYNCING,
+                            pendingCount = remaining,
+                        )
+                    }
+                    coroutineContext.ensureActive()
                     break
                 } catch (ce: CancellationException) {
                     throw ce
@@ -188,6 +203,7 @@ class LecturePatchPipeline(
                         for (chunk in batch) {
                             repository.recordChunkFailure(chunk.id, safeError)
                         }
+                        failuresRecordedInLoop++
                         val delayMs = computeJitteredBackoffMs(attemptIndex)
                         updateSyncState(lectureId, SyncState.OFFLINE, pendingCount = actionable.size)
                         clock.delayMs(delayMs)
@@ -199,6 +215,12 @@ class LecturePatchPipeline(
             }
 
             if (!succeeded) {
+                for (chunk in batch) {
+                    val remaining = (MAX_RETRIES - (chunk.retryCount + failuresRecordedInLoop)).coerceAtLeast(0)
+                    repeat(remaining) {
+                        repository.recordChunkFailure(chunk.id, AUDIO_BOOKMARK_TEXT)
+                    }
+                }
                 insertAudioBookmark(lectureId, batch, groupStartMs, groupEndMs)
                 bookmarkedIds.addAll(batch.map { it.id })
                 processedCount += batch.size
