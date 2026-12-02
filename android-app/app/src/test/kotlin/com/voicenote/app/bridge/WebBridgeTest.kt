@@ -871,6 +871,156 @@ class WebBridgeTest {
         bridge.stopObserving()
     }
 
+    @Test
+    fun refreshPermissionsHydrateNeverEmitsStaleRevisionAfterConcurrentPatchCommitted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val baseRepo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
+
+        val course = baseRepo.createCourse("Algorithms", "#2563EB", "")
+        val lecture = baseRepo.createLecture(course.id, "DP", "/tmp/dp.ogg")
+        baseRepo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Rev 1 block", audioStartMs = 0L, audioEndMs = 1000L)),
+            "Rev 1 block",
+        )
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        val firstSnapshotStarted = CompletableDeferred<Unit>()
+        val allowFirstSnapshotReturn = CompletableDeferred<Unit>()
+        var snapshotCalls = 0
+        val racingRepo = object : NotebookRepository by baseRepo {
+            override suspend fun getLectureSnapshot(lectureId: String) =
+                baseRepo.getLectureSnapshot(lectureId).also { snapshot ->
+                    snapshotCalls++
+                    if (snapshotCalls == 1) {
+                        firstSnapshotStarted.complete(Unit)
+                        allowFirstSnapshotReturn.await()
+                    }
+                }
+        }
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = racingRepo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(baseRepo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = pipelineEvents,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        // Start refreshPermissions() -> buildHydratePayload() reads rev 1 and suspends before sendHydrate
+        bridge.refreshPermissions()
+        dispatcher.scheduler.runCurrent()
+        firstSnapshotStarted.await()
+
+        // Concurrently commit rev 2 and deliver PatchCommitted(rev 2) before first buildHydratePayload() finishes
+        val commitRev2 = baseRepo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Rev 2 block", audioStartMs = 1000L, audioEndMs = 2000L)),
+            "Rev 2 block",
+        )
+        pipelineEvents.emit(PipelineEvent.PatchCommitted(lecture.id, commitRev2))
+        dispatcher.scheduler.runCurrent()
+
+        // Release stale rev 1 snapshot
+        allowFirstSnapshotReturn.complete(Unit)
+        advanceUntilIdle()
+
+        val applyIdx = outbound.indexOfFirst { it.type == BridgeMessageType.APPLY_PATCH_OPS }
+        assertTrue(applyIdx >= 0, "Expected ApplyPatchOps(rev=2) to be sent")
+        val staleHydrateAfterApply = outbound.drop(applyIdx + 1).any {
+            it.type == BridgeMessageType.HYDRATE_STATE &&
+                (it.payload["revision"]!!.jsonPrimitive.content.toLong()) < 2L
+        }
+        assertFalse(staleHydrateAfterApply, "Must never emit stale HydrateState(rev=1) after ApplyPatchOps(rev=2)")
+        val finalHydrate = outbound.lastOrNull { it.type == BridgeMessageType.HYDRATE_STATE }
+        assertTrue(finalHydrate != null && finalHydrate.payload["revision"]!!.jsonPrimitive.content.toLong() >= 2L)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun userEditCodeBlockWithExplicitNullCodeLangClearsExistingLanguageToPlainText() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<BridgeEnvelope>()
+
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = repo.createCourse("Compilers", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Lexing", "/tmp/lex.ogg")
+        val init = repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(
+                SanitizedBlockMutation.AppendBlock(
+                    type = BlockType.CODE,
+                    contentMd = "print(1)",
+                    codeLang = "python",
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            ),
+            "print(1)",
+        )
+        val codeBlockId = (init.deltas.single() as BlockDelta.Insert).block.id
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        // Switch from python to Plain Text (codeLang: null)
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.USER_EDIT_BLOCK,
+                    null,
+                    buildJsonObject {
+                        put("lectureId", lecture.id)
+                        put("blockId", codeBlockId)
+                        put("type", "code")
+                        put("contentMd", "plain text snippet")
+                        put("codeLang", JsonNull)
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        val stored = repo.getLectureSnapshot(lecture.id).blocks.single()
+        assertNull(stored.codeLang, "Expected codeLang cleared to null in repository")
+        val patch = outbound.last { it.type == BridgeMessageType.APPLY_PATCH_OPS }
+        val blockPayload = patch.payload["mutations"]!!.jsonArray[0].jsonObject["block"]!!.jsonObject
+        assertEquals(JsonNull, blockPayload["codeLang"], "Expected echoed ApplyPatchOps codeLang to be null")
+        bridge.stopObserving()
+    }
+
     private class InMemoryStorage : KeyValueStorage {
         private val map = linkedMapOf<String, String>()
         override fun getString(key: String): String? = map[key]

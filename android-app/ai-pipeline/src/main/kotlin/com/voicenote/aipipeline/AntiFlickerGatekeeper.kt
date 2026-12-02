@@ -130,6 +130,9 @@ class AntiFlickerGatekeeper {
                             status = replacement.targetStatus,
                         )
                         updateBlockState(target.id, updatedBlock)
+                        replacement.tempId?.takeIf { it.isNotBlank() && it != target.id }?.let { repTempId ->
+                            tempAliases[repTempId] = target.id
+                        }
                         if (tailExistingCode?.blockId == target.id) {
                             tailExistingCode = codeTailFromBlock(updatedBlock)
                         }

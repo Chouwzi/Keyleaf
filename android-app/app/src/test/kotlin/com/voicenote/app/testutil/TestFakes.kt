@@ -286,6 +286,7 @@ class InMemoryNotebookRepository : NotebookRepository {
         newType: BlockType?,
         newContentMd: String,
         codeLang: String?,
+        clearCodeLang: Boolean,
     ): NoteBlock {
         val blocks = blocksByLecture[lectureId]
             ?: throw IllegalArgumentException("Lecture not found: $lectureId")
@@ -299,10 +300,20 @@ class InMemoryNotebookRepository : NotebookRepository {
         }
         val newRev = revisionsByLecture.getValue(lectureId) + 1L
         revisionsByLecture[lectureId] = newRev
+        val resolvedType = newType ?: existing.type
+        val normalizedIncomingLang = codeLang?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("plaintext", ignoreCase = true)
+        }
+        val resolvedCodeLang = when {
+            resolvedType != BlockType.CODE -> null
+            clearCodeLang -> null
+            codeLang != null -> normalizedIncomingLang
+            else -> existing.codeLang
+        }
         val updated = existing.copy(
-            type = newType ?: existing.type,
+            type = resolvedType,
             contentMd = newContentMd,
-            codeLang = codeLang ?: existing.codeLang,
+            codeLang = resolvedCodeLang,
             status = BlockStatus.USER_LOCKED,
             revision = newRev,
         )

@@ -214,10 +214,9 @@ class WebBridge(
     }
 
     private suspend fun handleReady(requestId: String?, payload: JsonObject) {
-        val hydrate = buildHydratePayload()
+        val hydrate = emitHydrate(requestId)
         sessionStateStore.lastTheme = hydrate.theme
         platformActions.onThemeChanged(hydrate.theme)
-        sendHydrate(requestId, hydrate)
 
         val explicitAnchor = payload.strOrNull("anchorBlockId")
         val targetLectureId = hydrate.activeLectureId
@@ -410,11 +409,19 @@ class WebBridge(
         val blockId = payload.strOrNull("blockId") ?: return
         val contentMd = payload.rawStrOrNull("contentMd") ?: return
         val type = payload.strOrNull("type")?.let { BlockType.fromWire(it) }
-        val codeLang = payload.strOrNull("codeLang")
+        val hasCodeLangField = payload.containsKey("codeLang")
+        val rawCodeLang = payload.rawStrOrNull("codeLang")?.trim()
+        val clearCodeLang = hasCodeLangField && (
+            payload["codeLang"] is JsonNull ||
+                rawCodeLang == null ||
+                rawCodeLang.isEmpty() ||
+                rawCodeLang.equals("plaintext", ignoreCase = true)
+            )
+        val codeLang = if (clearCodeLang) null else rawCodeLang?.takeIf { it.isNotEmpty() }
 
         val updated = try {
             withContext(ioDispatcher) {
-                repository.applyUserEdit(lectureId, blockId, type, contentMd, codeLang)
+                repository.applyUserEdit(lectureId, blockId, type, contentMd, codeLang, clearCodeLang)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -438,7 +445,9 @@ class WebBridge(
         val blockType = BlockType.fromWire(typeWire)
         val contentMd = payload.rawStrOrNull("contentMd").orEmpty()
         val afterBlockId = payload.strOrNull("afterBlockId")
-        val codeLang = payload.strOrNull("codeLang")
+        val codeLang = payload.strOrNull("codeLang")?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("plaintext", ignoreCase = true)
+        }
         val calloutKind = payload.strOrNull("calloutKind")?.let { CalloutKind.fromWire(it) }
         val elapsedMs = if (captureController.activeLectureId() == lectureId) {
             captureController.audioStatusFlow.value.elapsedMs.coerceAtLeast(0L)
@@ -721,23 +730,40 @@ class WebBridge(
         }
     }
 
-    private suspend fun emitHydrate(requestId: String?) {
-        val hydrate = buildHydratePayload()
-        sendHydrate(requestId, hydrate)
-    }
-
-    private fun sendHydrate(requestId: String?, hydrate: HydrateStatePayload) {
-        synchronized(sendOrderLock) {
-            val activeLecId = hydrate.activeLectureId
-            if (activeLecId != null) {
-                val prev = lastSentRevisionByLecture[activeLecId] ?: -1L
-                lastSentRevisionByLecture[activeLecId] = maxOf(prev, hydrate.revision)
+    private suspend fun emitHydrate(requestId: String?): HydrateStatePayload {
+        var attempt = 0
+        while (true) {
+            val hydrate = buildHydratePayload()
+            val sent = synchronized(sendOrderLock) {
+                val activeLecId = hydrate.activeLectureId
+                val prev = if (activeLecId != null) {
+                    lastSentRevisionByLecture[activeLecId] ?: -1L
+                } else {
+                    -1L
+                }
+                if (activeLecId == null || hydrate.revision >= prev) {
+                    if (activeLecId != null) {
+                        lastSentRevisionByLecture[activeLecId] = hydrate.revision
+                    }
+                    sendToWeb(
+                        type = BridgeMessageType.HYDRATE_STATE,
+                        requestId = requestId,
+                        payload = wireJson.encodeToJsonElement(hydrate).jsonObject,
+                    )
+                    true
+                } else {
+                    false
+                }
             }
-            sendToWeb(
-                type = BridgeMessageType.HYDRATE_STATE,
-                requestId = requestId,
-                payload = wireJson.encodeToJsonElement(hydrate).jsonObject,
-            )
+            if (sent) return hydrate
+            attempt++
+            if (attempt >= MAX_HYDRATE_SYNC_RETRIES) {
+                enqueueMutation {
+                    emitHydrate(requestId = requestId)
+                }
+                return hydrate
+            }
+            kotlinx.coroutines.yield()
         }
     }
 
@@ -839,6 +865,7 @@ class WebBridge(
     }
 
     companion object {
+        private const val MAX_HYDRATE_SYNC_RETRIES = 16
         private const val CONNECTION_FALLBACK_TEXT =
             "Could not reach server. Check the server address or Wi-Fi."
 

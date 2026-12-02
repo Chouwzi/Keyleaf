@@ -306,6 +306,7 @@ class RoomNotebookRepository(
         newType: BlockType?,
         newContentMd: String,
         codeLang: String?,
+        clearCodeLang: Boolean,
     ): NoteBlock =
         database.useWriterConnection { transactor ->
             transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
@@ -319,10 +320,14 @@ class RoomNotebookRepository(
 
                 val newRevision = lecture.latestRevision + 1L
                 val resolvedType = newType?.wireName ?: existing.type
+                val normalizedIncomingLang = codeLang?.trim()?.takeIf {
+                    it.isNotEmpty() && !it.equals("plaintext", ignoreCase = true)
+                }
                 val resolvedCodeLang = when {
-                    codeLang != null -> codeLang
-                    resolvedType == BlockType.CODE.wireName -> existing.codeLang
-                    else -> null
+                    resolvedType != BlockType.CODE.wireName -> null
+                    clearCodeLang -> null
+                    codeLang != null -> normalizedIncomingLang
+                    else -> existing.codeLang
                 }
                 val updated = existing.copy(
                     type = resolvedType,

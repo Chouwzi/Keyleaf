@@ -55,6 +55,7 @@ interface NotebookRepository {
         newType: BlockType?,
         newContentMd: String,
         codeLang: String?,
+        clearCodeLang: Boolean = false,
     ): NoteBlock
 
     suspend fun deleteUserBlock(lectureId: String, blockId: String)

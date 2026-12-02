@@ -379,4 +379,19 @@ class JsonRepairParserTest {
         val retract = assertIs<SanitizedBlockMutation.RetractBlock>(mutations.single())
         assertEquals(BlockStatus.STABLE, retract.replacement?.targetStatus)
     }
+
+    @Test
+    fun fallbackTrimIgnoresBracesInsideStringsAndWalksBackToLastValidOp() {
+        val raw = """{"verbatim_heard":"Trees","ops":[{"op":"append_block","type":"paragraph","content_md":"op1"},{"op":"append_block","bad":"a" "b","content_md":"x}y"""
+        val parsed = parser.parsePatchResponse(raw)
+        assertEquals("Trees", parsed.verbatimHeard)
+        assertEquals(1, parsed.ops.size)
+        assertEquals("op1", parsed.ops.single().contentMd)
+
+        val latexInFirstOpRaw = """{"verbatim_heard":"Math","ops":[{"op":"append_block","type":"math","content_md":"$\frac{1}{2}$"},{"op":"append_block","bad":"a" "b","content_md":"\frac{3}{4}"""
+        val parsedLatex = parser.parsePatchResponse(latexInFirstOpRaw)
+        assertEquals("Math", parsedLatex.verbatimHeard)
+        assertEquals(1, parsedLatex.ops.size)
+        assertEquals("""$\frac{1}{2}$""", parsedLatex.ops.single().contentMd)
+    }
 }

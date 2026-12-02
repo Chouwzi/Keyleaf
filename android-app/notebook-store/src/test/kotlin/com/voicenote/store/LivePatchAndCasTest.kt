@@ -588,4 +588,48 @@ class LivePatchAndCasTest {
             db.close()
         }
     }
+
+    @Test
+    fun applyUserEditClearsCodeLangWhenPlainTextNormalizedAndPreservesWhenOmitted() = runTest {
+        val db = NotebookDatabase.openInMemory()
+        try {
+            val repo = RoomNotebookRepository(db)
+            val course = repo.createCourse("Systems", "#2563EB", "")
+            val lec = repo.createLecture(course.id, "CodeEdit", "/data/codeedit.ogg")
+
+            val init = repo.commitLivePatchBatch(
+                lec.id,
+                listOf(
+                    SanitizedBlockMutation.AppendBlock(
+                        tempId = "c1",
+                        type = BlockType.CODE,
+                        contentMd = "print(1)",
+                        codeLang = "python",
+                        audioStartMs = 0L,
+                        audioEndMs = 500L,
+                    ),
+                ),
+                "print(1)",
+            )
+            val c1 = init.idMappings.getValue("c1")
+
+            // Omitting codeLang (null without clearCodeLang) preserves "python"
+            val preserved = repo.applyUserEdit(lec.id, c1, BlockType.CODE, "print(2)", null)
+            assertEquals("python", preserved.codeLang)
+
+            // Passing "plaintext" clears codeLang to null
+            val clearedByPlaintext = repo.applyUserEdit(lec.id, c1, BlockType.CODE, "plain snippet", "plaintext")
+            assertNull(clearedByPlaintext.codeLang)
+            assertNull(repo.getLectureSnapshot(lec.id).blocks.single().codeLang)
+
+            // Restore python then clear explicitly with clearCodeLang = true
+            val restored = repo.applyUserEdit(lec.id, c1, BlockType.CODE, "print(3)", "python")
+            assertEquals("python", restored.codeLang)
+            val clearedByFlag = repo.applyUserEdit(lec.id, c1, BlockType.CODE, "plain again", null, clearCodeLang = true)
+            assertNull(clearedByFlag.codeLang)
+            assertNull(repo.getLectureSnapshot(lec.id).blocks.single().codeLang)
+        } finally {
+            db.close()
+        }
+    }
 }

@@ -831,6 +831,45 @@ class AntiFlickerGatekeeperTest {
         }
     }
 
+    @Test
+    fun downgradedRetractBlockAliasesReplacementTempIdToTargetIdForSubsequentOps() {
+        val existing = block("b1", BlockType.PARAGRAPH, "Binary search runs in O(log n) time on sorted arrays.")
+        val ops = listOf(
+            SanitizedBlockMutation.RetractBlock(
+                targetBlockId = "b1",
+                reason = "minor polish",
+                replacement = ReplacementSpec(
+                    tempId = "r1",
+                    type = BlockType.PARAGRAPH,
+                    contentMd = "Binary search runs in O(log n) time for sorted arrays.",
+                    audioStartMs = 0L,
+                    audioEndMs = 1000L,
+                ),
+            ),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "r1",
+                type = BlockType.PARAGRAPH,
+                contentMd = "Follows r1",
+                audioStartMs = 1000L,
+                audioEndMs = 2000L,
+            ),
+            SanitizedBlockMutation.AppendLines(
+                targetBlockId = "r1",
+                appendedMd = "Extra detail",
+                audioEndMs = 2500L,
+            ),
+        )
+        val sanitized = gatekeeper.sanitize(ops, listOf(existing))
+        assertEquals(3, sanitized.size)
+        val update = assertIs<SanitizedBlockMutation.UpdateBlock>(sanitized[0])
+        assertEquals("b1", update.targetBlockId)
+        val insertAfter = assertIs<SanitizedBlockMutation.InsertAfter>(sanitized[1])
+        assertEquals("b1", insertAfter.afterBlockId)
+        assertEquals("Follows r1", insertAfter.contentMd)
+        val appendLines = assertIs<SanitizedBlockMutation.AppendLines>(sanitized[2])
+        assertEquals("b1", appendLines.targetBlockId)
+    }
+
     private fun block(
         id: String,
         type: BlockType,

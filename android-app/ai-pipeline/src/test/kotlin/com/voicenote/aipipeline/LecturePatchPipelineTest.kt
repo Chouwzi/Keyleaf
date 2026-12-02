@@ -805,15 +805,27 @@ class LecturePatchPipelineTest {
             newType: BlockType?,
             newContentMd: String,
             codeLang: String?,
+            clearCodeLang: Boolean,
         ): NoteBlock {
             val blocks = blocksByLecture.getValue(lectureId)
             val idx = blocks.indexOfFirst { it.id == blockId }
-            val updated = blocks[idx].copy(
-                type = newType ?: blocks[idx].type,
+            val existing = blocks[idx]
+            val resolvedType = newType ?: existing.type
+            val normalizedIncomingLang = codeLang?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals("plaintext", ignoreCase = true)
+            }
+            val resolvedCodeLang = when {
+                resolvedType != BlockType.CODE -> null
+                clearCodeLang -> null
+                codeLang != null -> normalizedIncomingLang
+                else -> existing.codeLang
+            }
+            val updated = existing.copy(
+                type = resolvedType,
                 contentMd = newContentMd,
-                codeLang = codeLang ?: blocks[idx].codeLang,
+                codeLang = resolvedCodeLang,
                 status = BlockStatus.USER_LOCKED,
-                revision = blocks[idx].revision + 1L,
+                revision = existing.revision + 1L,
             )
             blocks[idx] = updated
             return updated

@@ -178,11 +178,16 @@ class JsonRepairParser {
             val el = json.parseToJsonElement(repaired)
             if (el is JsonObject) return el
         }
-        // Fallback: if truncated mid-property inside an ops item, trim back to the last complete '}' before EOF
-        val trimmedFallback = trimToLastCompleteStructure(repaired)
-        if (trimmedFallback != null) {
+        // Fallback: if truncated or malformed inside a trailing op, walk structural '}' backwards until a valid JsonObject parses
+        val tried = hashSetOf(repaired)
+        val closingIndices = structuralClosingBraceIndices(repaired)
+        for (i in closingIndices.indices.reversed()) {
+            val idx = closingIndices[i]
+            if (idx <= 0) continue
+            val candidateTrimmed = repairJsonSyntax(repaired.substring(0, idx + 1))
+            if (!tried.add(candidateTrimmed)) continue
             runCatching {
-                val el = json.parseToJsonElement(trimmedFallback)
+                val el = json.parseToJsonElement(candidateTrimmed)
                 if (el is JsonObject) return el
             }
         }
@@ -436,17 +441,28 @@ class JsonRepairParser {
         return null
     }
 
-    private fun trimToLastCompleteStructure(repaired: String): String? {
-        // Walk backwards looking for a ',' before an incomplete tail inside an array/object
-        var idx = repaired.length - 1
-        while (idx > 0) {
-            if (repaired[idx] == '}') {
-                val candidate = repairJsonSyntax(repaired.substring(0, idx + 1))
-                if (candidate != repaired) return candidate
+    private fun structuralClosingBraceIndices(text: String): List<Int> {
+        val indices = mutableListOf<Int>()
+        var inString = false
+        var escaped = false
+        for (i in text.indices) {
+            val c = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '}' -> indices.add(i)
+                }
             }
-            idx--
         }
-        return null
+        return indices
     }
 
     private fun parseOpObject(obj: JsonObject): AiOpDto? {
