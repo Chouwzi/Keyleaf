@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, useRef, useState } from 'react';
+import { StrictMode, act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -466,5 +466,57 @@ describe('ui-primitives', () => {
     expect(document.body.querySelector('[role="listbox"]')).toBeNull();
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
     expect(document.activeElement).toBe(combo);
+  });
+
+  it('CustomAlertDialog inside StrictMode keeps default focus on Cancel button when opener remains mounted and restores focus on close', async () => {
+    function StrictAlertHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <StrictMode>
+          <button type="button" onClick={() => setOpen(true)}>
+            End
+          </button>
+          {open ? (
+            <CustomAlertDialog
+              open
+              onCancel={() => setOpen(false)}
+              onConfirm={() => setOpen(false)}
+              title="End this lecture?"
+              description="Recording will stop."
+              cancelLabel="Keep Recording"
+              confirmLabel="End Lecture"
+              confirmVariant="danger"
+            />
+          ) : null}
+        </StrictMode>
+      );
+    }
+
+    const el = mount(<StrictAlertHarness />);
+    const endBtn = el.querySelector('button') as HTMLButtonElement;
+    act(() => {
+      endBtn.focus();
+      endBtn.click();
+    });
+
+    // Wait a frame so any StrictMode cleanup requestAnimationFrame would fire if uncancelled
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+
+    const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(alertDialog).not.toBeNull();
+    const keepBtn = Array.from(alertDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Keep Recording',
+    );
+    expect(document.activeElement).toBe(keepBtn);
+
+    act(() => {
+      keepBtn?.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(document.activeElement).toBe(endBtn);
   });
 });

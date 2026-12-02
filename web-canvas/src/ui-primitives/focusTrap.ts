@@ -45,23 +45,35 @@ export function trapTabKey(event: KeyboardEvent, container: HTMLElement): void {
 
 export function useFocusRestore(isOpen: boolean): void {
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const restoreRafRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (isOpen) {
-      previousFocusRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (restoreRafRef.current !== null) {
+        cancelAnimationFrame(restoreRafRef.current);
+        restoreRafRef.current = null;
+      }
+      if (!previousFocusRef.current) {
+        const active = document.activeElement;
+        previousFocusRef.current =
+          active instanceof HTMLElement &&
+          active !== document.body &&
+          active !== document.documentElement
+            ? active
+            : null;
+      }
       return () => {
         const target = previousFocusRef.current;
-        previousFocusRef.current = null;
-        if (target && target.isConnected) {
-          requestAnimationFrame(() => {
-            if (target.isConnected) {
-              target.focus();
-            }
-          });
-        }
+        restoreRafRef.current = requestAnimationFrame(() => {
+          restoreRafRef.current = null;
+          previousFocusRef.current = null;
+          if (target && target.isConnected) {
+            target.focus();
+          }
+        });
       };
     }
+    previousFocusRef.current = null;
     return undefined;
   }, [isOpen]);
 }

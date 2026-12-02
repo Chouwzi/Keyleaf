@@ -14,8 +14,25 @@ function escapeHtml(raw: string): string {
     .replaceAll("'", '&#39;');
 }
 
+function stripBalancedMathDelimiters(trimmed: string): string {
+  if (trimmed.startsWith('$$') && trimmed.endsWith('$$') && trimmed.length > 4) {
+    return trimmed.slice(2, -2).trim();
+  }
+  if (
+    trimmed.startsWith('$') &&
+    !trimmed.startsWith('$$') &&
+    trimmed.endsWith('$') &&
+    !trimmed.endsWith('$$') &&
+    !trimmed.endsWith('\\$') &&
+    trimmed.length > 2
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function renderKatexSafe(tex: string, displayMode: boolean): KatexRenderResult {
-  const trimmed = tex.trim();
+  const trimmed = stripBalancedMathDelimiters(tex.trim());
   if (!trimmed) {
     return {
       ok: false,

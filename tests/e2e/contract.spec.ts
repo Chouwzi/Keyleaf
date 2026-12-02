@@ -185,7 +185,8 @@ test.describe('@contract M1 Baseline & Infrastructure', () => {
     await driver.open('/');
 
     await expect(page).toHaveTitle(APPROVED_CONTROL_TEXT.appTitle);
-    await expect(page.getByText(APPROVED_CONTROL_TEXT.appTitle)).toBeVisible();
+    await expect(page.locator('aside').getByText(APPROVED_CONTROL_TEXT.appTitle)).toBeVisible();
+    await expect(page.locator('header').getByText(APPROVED_CONTROL_TEXT.appTitle)).toBeVisible();
     await expect(
       page.getByRole('heading', { name: APPROVED_CONTROL_TEXT.emptyHeadline }),
     ).toBeVisible();
@@ -193,7 +194,7 @@ test.describe('@contract M1 Baseline & Infrastructure', () => {
       page.getByText(APPROVED_CONTROL_TEXT.emptySubtitle),
     ).toBeVisible();
     await expect(
-      page.getByRole('button', { name: APPROVED_CONTROL_TEXT.newCourse }),
+      page.locator('main').getByRole('button', { name: APPROVED_CONTROL_TEXT.newCourse, exact: true }),
     ).toBeVisible();
 
     expect(await driver.getTheme()).toBe('light');
@@ -302,7 +303,7 @@ test.describe('@contract M1 Baseline & Infrastructure', () => {
       fs.writeFileSync(
         path.join(webSrc, 'Violations.tsx'),
         `
-export function Violations({ count }: { count: number }) {
+export function Violations({ count, label = 'Save md', size = 'md' }: { count: number; label?: string; size?: 'sm' | 'md' }) {
   const ERR = "HTTP 500 JSON parse error";
   const objItem = { subtitle: 'SQLite FTS5' };
   const dynamicType = 'range';
@@ -314,7 +315,9 @@ export function Violations({ count }: { count: number }) {
   }
   const fail = () => { throw new Error('Missing API Key'); };
   return (
-    <div>
+    <div data-size={size}>
+      <span>{label}</span>
+      <span>Export MD</span>
       <span>{ERR}</span>
       <span>{objItem.subtitle}</span>
       <p>{\`Syncing \${count} chunks\`}</p>
@@ -324,6 +327,16 @@ export function Violations({ count }: { count: number }) {
     </div>
   );
 }
+`,
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(webSrc, 'CleanPropDefaults.tsx'),
+        `
+import { forwardRef } from 'react';
+export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | 'md' }>(
+  ({ size = 'md' }, ref) => <button ref={ref} data-size={size}>Save</button>,
+);
 `,
         'utf8',
       );
@@ -342,12 +355,15 @@ export function Violations({ count }: { count: number }) {
           'SQLite',
           'FTS5',
           'Chunk',
+          'MD',
           '<input type={dynamicType}>',
           'globalThis.alert()',
           'transition: all',
         ]),
       );
       // Clean constructs must not false-positive
+      expect(webReport.violations.some((v) => v.file.endsWith('CleanPropDefaults.tsx'))).toBe(false);
+      expect(webReport.violations.filter((v) => v.token === 'MD')).toHaveLength(2);
       expect(webReport.violations.some((v) => v.token === 'VAD')).toBe(false);
       expect(webReport.violations.some((v) => v.token === 'API Key')).toBe(false);
       expect(webReport.violations.some((v) => v.token === 'Retracted')).toBe(false);

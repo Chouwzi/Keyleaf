@@ -124,6 +124,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     const activeBlk = page.locator('.ProseMirror [data-block-id="blk_001"]');
     const isHighlighted = await activeBlk.evaluate(
       (el) =>
+        el.getAttribute('data-active-playback') === 'true' ||
         el.getAttribute('data-playing') === 'true' ||
         el.getAttribute('aria-current') !== null,
     );
@@ -411,7 +412,9 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     await driver.injectEnvelope(makeSearchResults('nonexistent_xyz', []));
 
     await expect(page.getByText(/No matching notes/i)).toBeVisible();
-    await expect(page.getByRole('button', { name: /Clear search/i })).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Clear search', exact: true }).filter({ hasText: 'Clear search' }),
+    ).toBeVisible();
     await assertPageZeroJargon(page);
   });
 
@@ -833,7 +836,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     await expect(dialog.getByLabel(APPROVED_CONTROL_TEXT.fastNoteModeLabel)).toBeVisible();
     await expect(dialog.getByLabel(APPROVED_CONTROL_TEXT.deepSummaryModeLabel)).toBeVisible();
 
-    const showBtn = dialog.getByRole('button', { name: /^Show$/i }).first();
+    const showBtn = dialog.getByRole('button', { name: /^Show(?:\s+value)?$/i }).first();
     await showBtn.click();
     await expect(keyInput).toHaveAttribute('type', 'text');
 
@@ -962,15 +965,32 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     );
 
     await expect(page.getByText(/Allow microphone/i).first()).toBeVisible();
-    await expect(page.getByText(/Keep recording/i).first()).toBeVisible();
     await expect(
       page.getByRole('button', { name: APPROVED_CONTROL_TEXT.startLecture }),
     ).toBeVisible();
 
     await driver.drainOutbound();
     await page.getByRole('button', { name: /^Allow$/i }).first().click();
-    const reqMsg = await driver.waitForOutbound('RequestPermissions');
-    expect(['microphone', 'battery', 'all']).toContain(reqMsg.payload.kind);
+    const micReqMsg = await driver.waitForOutbound('RequestPermissions');
+    expect(['microphone', 'all']).toContain(micReqMsg.payload.kind);
+
+    await driver.injectEnvelope(
+      makeHydrateState({
+        courses: [course],
+        activeCourseId: course.id,
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: false,
+        },
+      }),
+    );
+
+    await expect(page.getByText(/Keep recording/i).first()).toBeVisible();
+    await driver.drainOutbound();
+    await page.getByRole('button', { name: /Open Battery Settings/i }).first().click();
+    const batteryReqMsg = await driver.waitForOutbound('RequestPermissions');
+    expect(['battery', 'all']).toContain(batteryReqMsg.payload.kind);
 
     await assertPageZeroJargon(page);
   });

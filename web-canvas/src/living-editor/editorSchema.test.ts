@@ -100,6 +100,21 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     expect(valid.html).toContain('katex');
     expect(valid.html).not.toContain('katex-error');
 
+    const wrappedDisplay = renderKatexSafe('$$T(n) = 2T(n/2) + \\Theta(n)$$', true);
+    expect(wrappedDisplay.ok).toBe(true);
+    expect(wrappedDisplay.html).toContain('katex');
+    expect(wrappedDisplay.html).not.toContain('katex-error');
+
+    const wrappedInline = renderKatexSafe('$O(n^2)$', false);
+    expect(wrappedInline.ok).toBe(true);
+    expect(wrappedInline.html).toContain('katex');
+    expect(wrappedInline.html).not.toContain('katex-error');
+
+    const unbalancedDelim = renderKatexSafe('$O(n \\log', true);
+    expect(unbalancedDelim.ok).toBe(false);
+    expect(unbalancedDelim.html).toContain('vn-math-fallback');
+    expect(unbalancedDelim.html).not.toContain('katex-error');
+
     const incomplete = renderKatexSafe('\\frac{a}{', true);
     expect(incomplete.ok).toBe(false);
     expect(incomplete.html).toContain('vn-math-fallback');

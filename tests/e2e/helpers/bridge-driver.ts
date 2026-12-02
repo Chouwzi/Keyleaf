@@ -12,6 +12,12 @@ interface E2eWindowHooks extends Window {
   __e2eNativeDialogCalls?: string[];
   __e2eOutboundMessages?: WebToKotlinMessage[];
   __e2eCapturedPorts?: MessagePort[];
+  __voiceNoteNative?: {
+    postMessage: (raw: string) => void;
+  };
+  __voiceNoteMock?: {
+    pushKotlinMessage?: (envelope: KotlinToWebMessage) => void;
+  };
   __VOICENOTE_BRIDGE_MOCK__?: {
     dispatch?: (envelope: KotlinToWebMessage) => void;
   };
@@ -69,6 +75,14 @@ export class BridgeDriver {
       wrapDialog('confirm', false);
       wrapDialog('prompt', null);
 
+      if (!w.__voiceNoteNative) {
+        w.__voiceNoteNative = {
+          postMessage: (raw: string) => {
+            recordOutbound(raw);
+          },
+        };
+      }
+
       const origWindowPostMessage = window.postMessage.bind(window);
       window.postMessage = function (
         message: unknown,
@@ -114,6 +128,11 @@ export class BridgeDriver {
       const w = window as unknown as E2eWindowHooks;
       if (w.__VOICENOTE_BRIDGE_MOCK__?.dispatch) {
         w.__VOICENOTE_BRIDGE_MOCK__.dispatch(env);
+        return;
+      }
+
+      if (w.__voiceNoteMock?.pushKotlinMessage) {
+        w.__voiceNoteMock.pushKotlinMessage(env);
         return;
       }
 
@@ -219,7 +238,11 @@ export class BridgeDriver {
     await dialog.getByLabel(/Course Name/i).fill(opts.title);
 
     if (opts.colorLabel) {
-      await dialog.getByRole('button', { name: new RegExp(opts.colorLabel, 'i') }).click();
+      await dialog
+        .getByRole('radio', { name: new RegExp(opts.colorLabel, 'i') })
+        .or(dialog.getByRole('button', { name: new RegExp(opts.colorLabel, 'i') }))
+        .first()
+        .click();
     }
     if (opts.topicKeywords !== undefined) {
       await dialog.getByLabel(/Topic Keywords/i).fill(opts.topicKeywords);

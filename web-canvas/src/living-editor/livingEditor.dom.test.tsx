@@ -3831,4 +3831,60 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(events.at(-1)).toEqual({ lectureId: 'lec_v', hasBlocks: false });
     expect(container.querySelectorAll('[data-block-id]')).toHaveLength(0);
   });
+
+  it('flushes deferred IME composition edit after compositionend when onUpdate ran while view.composing was true', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const b1 = makeBlock({ id: 'b_ime', lectureId: 'lec_ime', contentMd: 'Start' });
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_ime"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[b1]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    // Simulate Chromium/ProseMirror order: transaction fires while view.composing is still true
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      view.dispatch(capturedEditor!.state.tr.insertText(' đường đi', 6));
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Composition finishes and compositionend fires with view.composing === false
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      vi.advanceTimersByTime(350);
+    });
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_ime',
+        blockId: 'b_ime',
+        contentMd: 'Start đường đi',
+      }),
+    );
+  });
 });

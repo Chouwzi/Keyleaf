@@ -504,4 +504,35 @@ describe('NativeBridge', () => {
 
     bridge.dispose();
   });
+
+  it('togglePlayPause(null) optimistically clears playback.lectureId and isPlaying while sending TogglePlayPause', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    bridge.start();
+
+    transport.emit({
+      type: 'PlaybackProgress',
+      payload: {
+        lectureId: 'l_1',
+        positionMs: 12000,
+        durationMs: 60000,
+        isPlaying: true,
+        speed: 1.25,
+      },
+    });
+    expect(bridge.getSnapshot().playback.lectureId).toBe('l_1');
+    expect(bridge.getSnapshot().playback.isPlaying).toBe(true);
+
+    bridge.togglePlayPause(null);
+
+    expect(bridge.getSnapshot().playback.lectureId).toBeNull();
+    expect(bridge.getSnapshot().playback.isPlaying).toBe(false);
+    expect(bridge.getSnapshot().playback.speed).toBe(1.25);
+    expect(transport.sent.at(-1)).toEqual({
+      type: 'TogglePlayPause',
+      payload: { lectureId: null },
+    });
+
+    bridge.dispose();
+  });
 });

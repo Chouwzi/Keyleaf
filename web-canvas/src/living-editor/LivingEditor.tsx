@@ -148,6 +148,14 @@ export function LivingEditor({
   const prevModeRef = useRef(mode);
 
   const editDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingCompositionEditRef = useRef<{
+    lectureId: string;
+    blockId: string;
+    type: BlockType;
+    contentMd: string;
+    codeLang: string | null;
+  } | null>(null);
+  const compositionFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedLectureRef = useRef<string | null | undefined>(undefined);
   const hydratedGenRef = useRef<number | undefined>(undefined);
   const blocksSignatureRef = useRef<string>('');
@@ -198,7 +206,6 @@ export function LivingEditor({
       syncVisualBlocks(ed);
     },
     onUpdate: ({ editor: ed, transaction }) => {
-      if (ed.view.composing) return;
       if (modeRef.current !== 'edit' || !lectureIdRef.current) return;
       if (transaction.getMeta('addToHistory') === false) return;
       const { from } = ed.state.selection;
@@ -209,20 +216,102 @@ export function LivingEditor({
 
       const extracted = extractBlockContentMd(topNode);
       const targetLectureId = lectureIdRef.current;
+      const payload = {
+        lectureId: targetLectureId,
+        blockId,
+        type: extracted.type,
+        contentMd: extracted.contentMd,
+        codeLang: extracted.codeLang,
+      };
+
+      if (ed.view.composing) {
+        pendingCompositionEditRef.current = payload;
+        return;
+      }
+
+      pendingCompositionEditRef.current = null;
       if (editDebounceRef.current) {
         clearTimeout(editDebounceRef.current);
       }
       editDebounceRef.current = setTimeout(() => {
-        onEditRef.current?.({
-          lectureId: targetLectureId,
-          blockId,
-          type: extracted.type,
-          contentMd: extracted.contentMd,
-          codeLang: extracted.codeLang,
-        });
+        editDebounceRef.current = null;
+        onEditRef.current?.(payload);
       }, 280);
     },
   });
+
+  // Flush any deferred IME composition edit once view.composing ends (or on blur)
+  useEffect(() => {
+    if (!editor) return;
+    const dom = editor.view.dom;
+
+    const scheduleOrFlushDeferredEdit = (immediate: boolean) => {
+      if (compositionFlushTimerRef.current) {
+        clearTimeout(compositionFlushTimerRef.current);
+        compositionFlushTimerRef.current = null;
+      }
+      const attempt = (retriesLeft: number) => {
+        if (editor.isDestroyed) return;
+        if (editor.view.composing) {
+          if (retriesLeft > 0) {
+            compositionFlushTimerRef.current = setTimeout(() => {
+              compositionFlushTimerRef.current = null;
+              attempt(retriesLeft - 1);
+            }, 30);
+          }
+          return;
+        }
+        const pending = pendingCompositionEditRef.current;
+        if (!pending || modeRef.current !== 'edit') return;
+        // Re-extract live block content if still focused in editor so committed IME text is captured
+        const { from } = editor.state.selection;
+        const resolved = editor.state.doc.resolve(Math.min(from, editor.state.doc.content.size));
+        const topNode = resolved.depth >= 1 ? resolved.node(1) : null;
+        const activeBlockId = topNode?.attrs?.blockId ? String(topNode.attrs.blockId) : null;
+        const payload =
+          topNode && activeBlockId === pending.blockId
+            ? (() => {
+                const extracted = extractBlockContentMd(topNode);
+                return {
+                  lectureId: pending.lectureId,
+                  blockId: pending.blockId,
+                  type: extracted.type,
+                  contentMd: extracted.contentMd,
+                  codeLang: extracted.codeLang,
+                };
+              })()
+            : pending;
+        pendingCompositionEditRef.current = null;
+        if (editDebounceRef.current) {
+          clearTimeout(editDebounceRef.current);
+          editDebounceRef.current = null;
+        }
+        if (immediate) {
+          onEditRef.current?.(payload);
+        } else {
+          editDebounceRef.current = setTimeout(() => {
+            editDebounceRef.current = null;
+            onEditRef.current?.(payload);
+          }, 280);
+        }
+      };
+      attempt(4);
+    };
+
+    const handleCompositionEnd = () => scheduleOrFlushDeferredEdit(false);
+    const handleBlur = () => scheduleOrFlushDeferredEdit(true);
+
+    dom.addEventListener('compositionend', handleCompositionEnd);
+    dom.addEventListener('blur', handleBlur);
+    return () => {
+      dom.removeEventListener('compositionend', handleCompositionEnd);
+      dom.removeEventListener('blur', handleBlur);
+      if (compositionFlushTimerRef.current) {
+        clearTimeout(compositionFlushTimerRef.current);
+        compositionFlushTimerRef.current = null;
+      }
+    };
+  }, [editor]);
 
   // Sync editable state and notify NodeViews immediately
   useEffect(() => {
