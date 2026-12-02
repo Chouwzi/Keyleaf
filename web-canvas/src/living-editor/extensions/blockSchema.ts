@@ -1,6 +1,7 @@
 import { Extension } from '@tiptap/core';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { createBlockChromeNodeView } from './blockChromeNodeView';
+import { createBlockIdPreservationPlugin } from './blockIdPreservation';
 
 export const BLOCK_SCHEMA_TYPES = [
   'paragraph',
@@ -76,6 +77,7 @@ export const BlockSchemaExtension = Extension.create<BlockSchemaOptions>({
   addProseMirrorPlugins() {
     const factory = createBlockChromeNodeView(this.options.onSeekAudio);
     return [
+      createBlockIdPreservationPlugin(BLOCK_SCHEMA_TYPES),
       new Plugin({
         key: blockChromePluginKey,
         props: {

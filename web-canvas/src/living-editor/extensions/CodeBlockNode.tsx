@@ -92,7 +92,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
     >
       <div className="vn-block-content">
         <div className="vn-code-card">
-          <div className="vn-code-header">
+          <div className="vn-code-header" data-code-header="true">
             <span
               className="text-[12px] font-medium"
               style={{ color: 'var(--text-secondary)' }}

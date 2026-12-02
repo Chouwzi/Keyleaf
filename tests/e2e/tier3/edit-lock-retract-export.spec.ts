@@ -197,6 +197,26 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
     await expect(prose).toContainText('Bubble sort is');
     await expect(prose).toContainText('n2');
 
+    await driver.endLectureUi(true);
+    const stopMsg = await driver.waitForOutbound('StopLecture');
+    expect(stopMsg.payload.lectureId).toBe(lecture.id);
+
+    await driver.injectEnvelope(
+      makeHydrateState({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [{ ...lecture, status: 'COMPLETED', durationMs: 35_000 }],
+        activeLectureId: lecture.id,
+        blocks: [headingBlock, replacementBlock],
+        revision: 2,
+        audioStatus: makeAudioStatus({
+          lectureId: lecture.id,
+          captureState: 'IDLE',
+          elapsedMs: 35_000,
+        }),
+      }),
+    );
+
     await driver.exportNotesUi('Save Note File');
     const expMsg = await driver.waitForOutbound('ExportMarkdown');
     expect(expMsg.payload.lectureId).toBe(lecture.id);

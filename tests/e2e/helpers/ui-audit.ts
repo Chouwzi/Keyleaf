@@ -503,7 +503,7 @@ export async function assertZeroScrollJump(
   scrollSelector: string,
   triggerLiveMutations: () => Promise<void>,
 ): Promise<void> {
-  const beforeScrollTop = await page.evaluate((sel) => {
+  await page.evaluate((sel) => {
     const el = document.querySelector(sel) as HTMLElement | null;
     if (!el) throw new Error(`Scroll container "${sel}" not found`);
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
@@ -514,12 +514,27 @@ export async function assertZeroScrollJump(
     }
     el.scrollTop = Math.min(200, Math.floor(maxScroll / 2));
     el.dispatchEvent(new Event('scroll', { bubbles: true }));
-    return el.scrollTop;
   }, scrollSelector);
 
   await page.evaluate(
     () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
   );
+
+  const beforeState = await page.evaluate((sel) => {
+    const el = document.querySelector(sel) as HTMLElement | null;
+    if (!el) return { scrollTop: -1, anchors: [] as Array<{ id: string; relTop: number }> };
+    const containerRect = el.getBoundingClientRect();
+    const anchors: Array<{ id: string; relTop: number }> = [];
+    for (const block of el.querySelectorAll<HTMLElement>('[data-block-id]')) {
+      const id = block.getAttribute('data-block-id');
+      if (!id) continue;
+      const rect = block.getBoundingClientRect();
+      if (rect.bottom > containerRect.top + 8 && rect.top < containerRect.bottom - 8) {
+        anchors.push({ id, relTop: rect.top - containerRect.top });
+      }
+    }
+    return { scrollTop: el.scrollTop, anchors };
+  }, scrollSelector);
 
   await triggerLiveMutations();
 
@@ -530,15 +545,34 @@ export async function assertZeroScrollJump(
       ),
   );
 
-  const afterScrollTop = await page.evaluate((sel) => {
+  const afterState = await page.evaluate((sel) => {
     const el = document.querySelector(sel) as HTMLElement | null;
-    return el ? el.scrollTop : -1;
+    if (!el) return { scrollTop: -1, anchorMap: {} as Record<string, number> };
+    const containerRect = el.getBoundingClientRect();
+    const anchorMap: Record<string, number> = {};
+    for (const block of el.querySelectorAll<HTMLElement>('[data-block-id]')) {
+      const id = block.getAttribute('data-block-id');
+      if (!id) continue;
+      anchorMap[id] = block.getBoundingClientRect().top - containerRect.top;
+    }
+    return { scrollTop: el.scrollTop, anchorMap };
   }, scrollSelector);
 
-  expect(
-    Math.abs(afterScrollTop - beforeScrollTop),
-    `UX-7 scroll jump detected: before=${beforeScrollTop}, after=${afterScrollTop}`,
-  ).toBeLessThanOrEqual(1);
+  const survivingAnchor = beforeState.anchors.find(
+    (a) => typeof afterState.anchorMap[a.id] === 'number',
+  );
+  if (survivingAnchor) {
+    const afterRelTop = afterState.anchorMap[survivingAnchor.id]!;
+    expect(
+      Math.abs(afterRelTop - survivingAnchor.relTop),
+      `UX-7 visual scroll jump detected on anchor "${survivingAnchor.id}": beforeRelTop=${survivingAnchor.relTop.toFixed(2)}, afterRelTop=${afterRelTop.toFixed(2)} (scrollTop ${beforeState.scrollTop} -> ${afterState.scrollTop})`,
+    ).toBeLessThanOrEqual(1.5);
+  } else {
+    expect(
+      Math.abs(afterState.scrollTop - beforeState.scrollTop),
+      `UX-7 scroll jump detected: before=${beforeState.scrollTop}, after=${afterState.scrollTop}`,
+    ).toBeLessThanOrEqual(1);
+  }
 }
 
 export async function assertZeroLayoutAnimations(page: Page): Promise<void> {

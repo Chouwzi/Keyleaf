@@ -25,7 +25,12 @@ export function TranscriptStrip({ visible, text }: TranscriptStripProps) {
       <span className="shrink-0" style={{ color: 'var(--accent-text)' }}>
         <Icon name="mic" size={16} />
       </span>
-      <span className="min-w-0 flex-1 truncate text-[13px] leading-none">{display}</span>
+      <span
+        data-testid="live-transcript-text"
+        className="min-w-0 flex-1 truncate text-[13px] leading-none"
+      >
+        {display}
+      </span>
     </div>
   );
 }

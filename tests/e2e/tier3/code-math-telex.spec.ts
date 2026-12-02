@@ -188,6 +188,34 @@ test.describe('Tier 3: Code Coalescing, KaTeX Math & Telex Guard (T3-07, T3-08)'
 
     await expect(page.locator('.ProseMirror .katex').first()).toBeVisible();
 
+    await driver.endLectureUi(true);
+    const stopMsg = await driver.waitForOutbound('StopLecture');
+    expect(stopMsg.payload.lectureId).toBe(lecture.id);
+
+    await driver.injectEnvelope(
+      makeHydrateState({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [{ ...lecture, status: 'COMPLETED', durationMs: 20_000 }],
+        activeLectureId: lecture.id,
+        blocks: [
+          paraBlock,
+          {
+            ...mathBlock,
+            contentMd: 'O(n \\log n)',
+            status: 'stable',
+            revision: 2,
+          },
+        ],
+        revision: 3,
+        audioStatus: makeAudioStatus({
+          lectureId: lecture.id,
+          captureState: 'IDLE',
+          elapsedMs: 20_000,
+        }),
+      }),
+    );
+
     await driver.setEditorModeUi('Edit');
     await page.locator('.ProseMirror .katex').first().click();
 

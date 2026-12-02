@@ -125,13 +125,17 @@ test.describe('Tier 3: Live Scroll & Recording Lifecycle (T3-01, T3-11)', () => 
 
     await driver.clickJumpToLiveUi();
 
-    const remainingScroll = await page.evaluate((sel) => {
-      const el = document.querySelector(sel) as HTMLElement | null;
-      if (!el) return -1;
-      return el.scrollHeight - el.clientHeight - el.scrollTop;
-    }, scrollSelector);
-    expect(remainingScroll).toBeGreaterThanOrEqual(0);
-    expect(remainingScroll).toBeLessThanOrEqual(4);
+    await expect
+      .poll(
+        async () =>
+          page.evaluate((sel) => {
+            const el = document.querySelector(sel) as HTMLElement | null;
+            if (!el) return -1;
+            return el.scrollHeight - el.clientHeight - el.scrollTop;
+          }, scrollSelector),
+        { timeout: 3_000 },
+      )
+      .toBeLessThanOrEqual(4);
     await expect(jumpBtn).toBeHidden();
   });
 

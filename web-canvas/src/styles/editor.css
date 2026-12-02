@@ -207,7 +207,7 @@
   margin: 0 !important;
   padding: 12px 14px !important;
   overflow-x: auto;
-  background-color: transparent !important;
+  background-color: var(--bg-elevated) !important;
   font-family: var(--font-mono) !important;
   font-size: 0.875rem !important;
   line-height: 1.55 !important;

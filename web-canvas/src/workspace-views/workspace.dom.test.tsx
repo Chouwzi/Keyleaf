@@ -1469,4 +1469,162 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(container.textContent).toContain('Algorithms');
     customBridge.dispose();
   });
+
+  it('compact (<960px) sidebar auto-closes when selecting an empty course so Start Lecture is clickable in 2 taps, but stays open for a course with lectures', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        media: '(min-width: 960px)',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const sent: unknown[] = [];
+    let emitKotlin: ((msg: unknown) => void) | null = null;
+    const cWithLec = {
+      id: 'c_with_lec',
+      title: 'Data Structures',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const cEmpty = {
+      id: 'c_empty',
+      title: 'Operating Systems',
+      colorHex: '#0F766E',
+      glossaryHint: '',
+      createdAt: 2,
+      updatedAt: 2,
+    };
+    const lec1 = {
+      id: 'lec_1',
+      courseId: 'c_with_lec',
+      title: 'Lecture 1',
+      startedAt: 1000,
+      endedAt: 2000,
+      durationMs: 60_000,
+      audioPath: '',
+      status: 'COMPLETED' as const,
+    };
+    const basePayload = {
+      courses: [cWithLec, cEmpty],
+      lectures: [lec1],
+      blocks: [],
+      revision: 1,
+      theme: 'light' as const,
+      settings: {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        apiKey: 'sk-test',
+        liveModel: 'gemini-4-hydrogen-low',
+        consolidatorModel: 'gemini-4-hydrogen-medium',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+        theme: 'light' as const,
+      },
+      audioStatus: {
+        lectureId: null,
+        captureState: 'IDLE' as const,
+        elapsedMs: 0,
+        rmsDb: -60,
+        pendingChunks: 0,
+        isSilenced: false,
+      },
+      permissions: {
+        microphoneGranted: true,
+        notificationsGranted: true,
+        batteryUnrestricted: true,
+      },
+    };
+
+    const transport = {
+      send: (msg: unknown) => sent.push(msg),
+      subscribe: (listener: (msg: unknown) => void) => {
+        emitKotlin = listener;
+        queueMicrotask(() => {
+          listener({
+            type: 'HydrateState',
+            payload: {
+              ...basePayload,
+              activeCourseId: cEmpty.id,
+              activeLectureId: null,
+            },
+          });
+        });
+        return () => {};
+      },
+    };
+
+    const customBridge = new NativeBridge(transport as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<WorkspaceShell bridge={customBridge} />);
+      await Promise.resolve();
+    });
+
+    // 1. Open drawer and select course WITH lectures -> drawer MUST stay open for lecture picking
+    const showBtn = container.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
+    await act(async () => {
+      showBtn.click();
+    });
+    expect(container.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+
+    const courseWithLecBtn = Array.from(container.querySelectorAll('aside button')).find((b) =>
+      b.textContent?.includes('Data Structures'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      courseWithLecBtn.click();
+      emitKotlin?.({
+        type: 'HydrateState',
+        payload: {
+          ...basePayload,
+          activeCourseId: cWithLec.id,
+          activeLectureId: lec1.id,
+        },
+      });
+    });
+    expect(container.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+
+    // 2. Select empty course (0 lectures) -> drawer MUST auto-close so Start Lecture is unobstructed
+    const emptyCourseBtn = Array.from(container.querySelectorAll('aside button')).find((b) =>
+      b.textContent?.includes('Operating Systems'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      emptyCourseBtn.click();
+      emitKotlin?.({
+        type: 'HydrateState',
+        payload: {
+          ...basePayload,
+          activeCourseId: cEmpty.id,
+          activeLectureId: null,
+        },
+      });
+    });
+    expect(container.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+
+    const startLectureBtn = Array.from(container.querySelectorAll('main button')).find((b) =>
+      b.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    expect(startLectureBtn).toBeDefined();
+    await act(async () => {
+      startLectureBtn.click();
+    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: 'StartLecture',
+        payload: expect.objectContaining({ courseId: cEmpty.id }),
+      }),
+    );
+
+    customBridge.dispose();
+  });
 });
