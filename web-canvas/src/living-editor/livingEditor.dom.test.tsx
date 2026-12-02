@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
 import { LivingEditor } from './LivingEditor';
-import { createLivingEditor, updateBlockInEditor } from './index';
+import { createLivingEditor, deleteBlockFromEditor, updateBlockInEditor } from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -4137,7 +4137,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     );
   });
 
-  it('does not emit UserEditBlock when retract arrives while 280ms debounce timer is pending', async () => {
+  it('preserves user edit and emits UserEditBlock when retract arrives while 280ms debounce timer is pending', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -4181,7 +4181,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       vi.advanceTimersByTime(50);
     });
 
-    await renderWith([], {
+    await renderWith([b1], {
       lectureId: 'lec_r1',
       revision: 2,
       mutations: [{ type: 'retract', blockId: 'b1', reason: 'Corrected' }],
@@ -4191,7 +4191,17 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       vi.advanceTimersByTime(1500);
     });
 
-    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain(
+      'Initial text draft edit',
+    );
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_r1',
+        blockId: 'b1',
+        contentMd: 'Initial text draft edit',
+      }),
+    );
   });
 
   it('does not emit UserEditBlock for a block currently mid-retract animation across mode switch and sibling edits', async () => {
@@ -4281,7 +4291,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     );
   });
 
-  it('does not emit UserEditBlock when replace arrives during active IME composition followed by blur and mode -> live', async () => {
+  it('preserves user composition and emits UserEditBlock when replace arrives during active IME composition followed by blur and mode -> live', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -4337,7 +4347,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     });
 
     await renderWith(
-      [b1Rep],
+      [b1],
       {
         lectureId: 'lec_r4',
         revision: 2,
@@ -4349,17 +4359,25 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     await act(async () => {
       view.dom.dispatchEvent(new Event('blur', { bubbles: true }));
     });
-    await renderWith([b1Rep], null, 'live');
+    await renderWith([b1], null, 'live');
     Object.defineProperty(view, 'composing', { value: false, configurable: true });
 
     await act(async () => {
       vi.advanceTimersByTime(1500);
     });
 
-    expect(onEditBlock).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-block-id="b1_rep"]')?.textContent).toContain(
-      'Clean replacement',
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_r4',
+        blockId: 'b1',
+        contentMd: 'Draft phrase mới',
+      }),
     );
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain(
+      'Draft phrase mới',
+    );
+    expect(container.querySelector('[data-block-id="b1_rep"]')).toBeNull();
   });
 
   it('does not emit UserEditBlock when user deletes edited block from ProseMirror during 280ms debounce window', async () => {
@@ -4566,5 +4584,776 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       vi.advanceTimersByTime(350);
     });
     expect(onEditBlock).not.toHaveBeenCalled();
+  });
+
+  it('protects user_locked blocks from updateBlockInEditor, deleteBlockFromEditor, and LivingEditor AI patches', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const locked = makeBlock({
+      id: 'b_lock',
+      contentMd: 'Student locked paragraph',
+      status: 'user_locked',
+      revision: 2,
+    });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [locked],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    expect(
+      updateBlockInEditor(editor, {
+        ...locked,
+        contentMd: 'AI attempted overwrite',
+        status: 'draft',
+        revision: 3,
+      }),
+    ).toBe(false);
+    expect(host.textContent).toContain('Student locked paragraph');
+    expect(host.textContent).not.toContain('AI attempted overwrite');
+
+    expect(deleteBlockFromEditor(editor, 'b_lock')).toBe(false);
+    expect(host.textContent).toContain('Student locked paragraph');
+    editor.destroy();
+    host.remove();
+
+    // Also verify LivingEditor patch handlers ignore AI retract/replace/update on user_locked nodes
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 2}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([locked], null);
+    await renderWith([locked], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [
+        {
+          type: 'update',
+          block: { ...locked, contentMd: 'AI overwrite', status: 'draft', revision: 3 },
+        },
+        { type: 'retract', blockId: 'b_lock', reason: 'AI retract' },
+        {
+          type: 'replace',
+          retractedBlockId: 'b_lock',
+          replacement: makeBlock({ id: 'b_rep', contentMd: 'AI replace', status: 'stable', revision: 3 }),
+        },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+    });
+    expect(container.querySelector('[data-block-id="b_lock"]')?.textContent).toContain('Student locked paragraph');
+    expect(container.textContent).not.toContain('AI overwrite');
+    expect(container.textContent).not.toContain('AI replace');
+  });
+
+  it('opens MathBlockNode popover when clicking .katex in edit mode and blocks Done on invalid TeX in MathBlockNode & InlineMathNode', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const mathBlock = makeBlock({
+      id: 'blk_math',
+      type: 'math',
+      contentMd: 'O(n \\log n)',
+      status: 'stable',
+    });
+    const inlineBlock = makeBlock({
+      id: 'blk_inline',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Formula $x^2$ here',
+      status: 'stable',
+    });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[mathBlock, inlineBlock]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // Clicking .katex inside MathBlockNode opens popover
+    const mathKatex = container.querySelector('[data-block-id="blk_math"] .katex') as HTMLElement | null;
+    expect(mathKatex).not.toBeNull();
+    await act(async () => {
+      mathKatex!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="Edit Math Formula"]') as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+
+    const textarea = dialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, '\\frac{a');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    expect(dialog!.textContent).toContain('Check formula syntax');
+    const doneBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    expect(doneBtn.disabled).toBe(true);
+    await act(async () => {
+      doneBtn.click();
+    });
+    expect(document.body.querySelector('[role="dialog"][aria-label="Edit Math Formula"]')).not.toBeNull();
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Close MathBlockNode popover via Cancel and verify InlineMathNode Done also disables on invalid TeX
+    const cancelBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    const inlineMathBtn = container.querySelector('[data-block-id="blk_inline"] button[aria-label="Edit math formula"]') as HTMLButtonElement | null;
+    expect(inlineMathBtn).not.toBeNull();
+    await act(async () => {
+      inlineMathBtn!.click();
+    });
+
+    const inlineDialog = document.body.querySelector('[role="dialog"][aria-label="Edit Math Formula"]') as HTMLElement | null;
+    expect(inlineDialog).not.toBeNull();
+    const inlineTextarea = inlineDialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(inlineTextarea, '\\frac{a');
+      inlineTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const inlineDoneBtn = Array.from(inlineDialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    expect(inlineDoneBtn.disabled).toBe(true);
+    expect(onEditBlock).not.toHaveBeenCalled();
+  });
+
+  it('editing InlineMathNode in b_b while selection is in b_a emits UserEditBlock for b_b, locks b_b, and leaves b_a unlocked', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const bA = makeBlock({
+      id: 'b_a',
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: 'Paragraph A',
+      status: 'draft',
+    });
+    const bB = makeBlock({
+      id: 'b_b',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Inline $x^2$ here',
+      status: 'draft',
+    });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bA, bB]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    await act(async () => {
+      capturedEditor!.commands.setTextSelection(2);
+    });
+
+    const inlineMathBtn = container.querySelector(
+      '[data-block-id="b_b"] button[aria-label="Edit math formula"]',
+    ) as HTMLButtonElement | null;
+    expect(inlineMathBtn).not.toBeNull();
+
+    await act(async () => {
+      inlineMathBtn!.click();
+    });
+
+    const inlineDialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Math Formula"]',
+    ) as HTMLElement | null;
+    expect(inlineDialog).not.toBeNull();
+
+    const textarea = inlineDialog!.querySelector('#inline-math-formula') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, 'y^3');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const doneBtn = Array.from(inlineDialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    expect(doneBtn.disabled).toBe(false);
+
+    await act(async () => {
+      doneBtn.click();
+    });
+
+    expect(container.querySelector('[data-block-id="b_b"]')?.getAttribute('data-block-status')).toBe(
+      'user_locked',
+    );
+    expect(container.querySelector('[data-block-id="b_a"]')?.getAttribute('data-block-status')).toBe(
+      'draft',
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_1',
+        blockId: 'b_b',
+        contentMd: 'Inline $y^3$ here',
+      }),
+    );
+  });
+
+  it('marks edited block user_locked immediately inside 280ms debounce window and resists retract/update/replace', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const b1 = makeBlock({
+      id: 'b1',
+      lectureId: 'lec_deb',
+      contentMd: 'Initial text',
+      status: 'draft',
+    });
+    const bRep = makeBlock({
+      id: 'b1_rep',
+      lectureId: 'lec_deb',
+      contentMd: 'AI replacement',
+      status: 'stable',
+      revision: 2,
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_deb"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1], null);
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      capturedEditor!.view.dispatch(capturedEditor!.state.tr.insertText(' edited', b1End));
+      vi.advanceTimersByTime(50);
+    });
+
+    // Immediately locked before 280ms debounce fires
+    expect(container.querySelector('[data-block-id="b1"]')?.getAttribute('data-block-status')).toBe(
+      'user_locked',
+    );
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Incoming retract/update/replace inside 280ms window must NOT delete or overwrite b1
+    await renderWith([b1], {
+      lectureId: 'lec_deb',
+      revision: 2,
+      mutations: [
+        { type: 'update', block: { ...b1, contentMd: 'AI overwrite', status: 'draft', revision: 2 } },
+        { type: 'retract', blockId: 'b1', reason: 'Corrected' },
+        { type: 'replace', retractedBlockId: 'b1', replacement: bRep },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('Initial text edited');
+    expect(container.textContent).not.toContain('AI overwrite');
+    expect(container.textContent).not.toContain('AI replacement');
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_deb',
+        blockId: 'b1',
+        contentMd: 'Initial text edited',
+      }),
+    );
+  });
+
+  it('protects actively composing block from AI replace/retract without early emit and locks node on immediate blur', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const b1 = makeBlock({
+      id: 'b1',
+      lectureId: 'lec_ime_lock',
+      contentMd: 'Xin',
+      status: 'draft',
+    });
+    const bRep = makeBlock({
+      id: 'b1_rep',
+      lectureId: 'lec_ime_lock',
+      contentMd: 'Replaced by AI',
+      status: 'stable',
+      revision: 2,
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_ime_lock"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1], null);
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      view.dispatch(capturedEditor!.state.tr.insertText(' chào', b1End));
+      vi.advanceTimersByTime(100);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // AI replace arrives while view.composing is still true -> must NOT replace b1
+    await renderWith([b1], {
+      lectureId: 'lec_ime_lock',
+      revision: 2,
+      mutations: [{ type: 'replace', retractedBlockId: 'b1', replacement: bRep }],
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(container.querySelector('[data-block-id="b1"]')).not.toBeNull();
+    expect(container.querySelector('[data-block-id="b1_rep"]')).toBeNull();
+
+    // Blur completes composition -> ProseMirror node is marked user_locked and edit emits immediately
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('blur', { bubbles: true }));
+    });
+
+    expect(container.querySelector('[data-block-id="b1"]')?.getAttribute('data-block-status')).toBe(
+      'user_locked',
+    );
+    expect(onEditBlock).toHaveBeenCalledTimes(1);
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_ime_lock',
+        blockId: 'b1',
+        contentMd: 'Xin chào',
+      }),
+    );
+  });
+
+  it('does not emit UserEditBlock or leave zombie user_locked MathBlockNode when popover Done is clicked mid-retract', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const bMath = makeBlock({
+      id: 'b_m',
+      lectureId: 'lec_m_ret',
+      sortKey: 'a0',
+      type: 'math',
+      contentMd: 'x + 1',
+      status: 'draft',
+    });
+    const bKeep = makeBlock({
+      id: 'b_keep',
+      lectureId: 'lec_m_ret',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Surviving block',
+      status: 'draft',
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_m_ret"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([bMath, bKeep], null);
+    await renderWith([bKeep], {
+      lectureId: 'lec_m_ret',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b_m', reason: 'Retracted math' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+
+    const mathEditBtn = container.querySelector(
+      '[data-block-id="b_m"] button[aria-label="Edit math formula"]',
+    ) as HTMLButtonElement | null;
+    expect(mathEditBtn).not.toBeNull();
+    await act(async () => {
+      mathEditBtn!.click();
+    });
+
+    const dialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Math Formula"]',
+    ) as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+    const textarea = dialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, 'y + 2');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const doneBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      doneBtn.click();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(onLockBlock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-block-id="b_m"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_keep"]')).not.toBeNull();
+  });
+
+  it('does not emit UserEditBlock or leave zombie user_locked CodeBlockNode when popover Done is clicked mid-retract', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const bCode = makeBlock({
+      id: 'b_c',
+      lectureId: 'lec_c_ret',
+      sortKey: 'a0',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int x = 1;',
+      status: 'draft',
+    });
+    const bKeep = makeBlock({
+      id: 'b_keep',
+      lectureId: 'lec_c_ret',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Surviving block',
+      status: 'draft',
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_c_ret"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([bCode, bKeep], null);
+    await renderWith([bKeep], {
+      lectureId: 'lec_c_ret',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b_c', reason: 'Retracted code' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+
+    const codeEditBtn = container.querySelector(
+      '[data-block-id="b_c"] button[aria-label="Edit code block"]',
+    ) as HTMLButtonElement | null;
+    expect(codeEditBtn).not.toBeNull();
+    await act(async () => {
+      codeEditBtn!.click();
+    });
+
+    const dialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Code"]',
+    ) as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+    const textarea = dialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, 'int z = 9;');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const doneBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      doneBtn.click();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(onLockBlock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-block-id="b_c"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_keep"]')).not.toBeNull();
+  });
+
+  it('transitions MathBlockNode and CodeBlockNode to user_locked via BlockEditSyncController on normal popover Done', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const bMath = makeBlock({
+      id: 'b_m_ok',
+      lectureId: 'lec_nv_ok',
+      sortKey: 'a0',
+      type: 'math',
+      contentMd: 'x^2',
+      status: 'draft',
+    });
+    const bCode = makeBlock({
+      id: 'b_c_ok',
+      lectureId: 'lec_nv_ok',
+      sortKey: 'a1',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int x = 1;',
+      status: 'draft',
+    });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_nv_ok"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bMath, bCode]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onLockBlock={onLockBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // Edit MathBlockNode
+    const mathEditBtn = container.querySelector(
+      '[data-block-id="b_m_ok"] button[aria-label="Edit math formula"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      mathEditBtn.click();
+    });
+    const mathDialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Math Formula"]',
+    ) as HTMLElement;
+    const mathTa = mathDialog.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(mathTa, 'y^3');
+      mathTa.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const mathDone = Array.from(mathDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      mathDone.click();
+    });
+
+    expect(
+      container.querySelector('[data-block-id="b_m_ok"]')?.getAttribute('data-block-status'),
+    ).toBe('user_locked');
+    expect(onLockBlock).toHaveBeenCalledWith('lec_nv_ok', 'b_m_ok');
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_nv_ok',
+        blockId: 'b_m_ok',
+        type: 'math',
+        contentMd: 'y^3',
+      }),
+    );
+
+    // Edit CodeBlockNode
+    const codeEditBtn = container.querySelector(
+      '[data-block-id="b_c_ok"] button[aria-label="Edit code block"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      codeEditBtn.click();
+    });
+    const codeDialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Code"]',
+    ) as HTMLElement;
+    const codeTa = codeDialog.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(codeTa, 'int z = 9;');
+      codeTa.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const codeDone = Array.from(codeDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      codeDone.click();
+    });
+
+    expect(
+      container.querySelector('[data-block-id="b_c_ok"]')?.getAttribute('data-block-status'),
+    ).toBe('user_locked');
+    expect(onLockBlock).toHaveBeenCalledWith('lec_nv_ok', 'b_c_ok');
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_nv_ok',
+        blockId: 'b_c_ok',
+        type: 'code',
+        contentMd: 'int z = 9;',
+        codeLang: 'cpp',
+      }),
+    );
   });
 });

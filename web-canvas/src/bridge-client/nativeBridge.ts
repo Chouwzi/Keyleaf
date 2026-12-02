@@ -106,6 +106,57 @@ export function createDefaultTransport(): TransportPort {
   return new BrowserMockAdapter({ targetWindow: window });
 }
 
+function filterProtectedDeltas(current: NoteBlock[], deltas: BlockDelta[]): BlockDelta[] {
+  const lockedIds = new Set(
+    current.filter((b) => b.status === 'user_locked').map((b) => b.id),
+  );
+  const safe: BlockDelta[] = [];
+
+  for (const delta of deltas) {
+    switch (delta.type) {
+      case 'insert': {
+        if (lockedIds.has(delta.block.id)) {
+          break;
+        }
+        if (delta.block.status === 'user_locked') {
+          lockedIds.add(delta.block.id);
+        }
+        safe.push(delta);
+        break;
+      }
+      case 'update': {
+        if (lockedIds.has(delta.block.id) && delta.block.status !== 'user_locked') {
+          break;
+        }
+        if (delta.block.status === 'user_locked') {
+          lockedIds.add(delta.block.id);
+        }
+        safe.push(delta);
+        break;
+      }
+      case 'retract': {
+        if (lockedIds.has(delta.blockId)) {
+          break;
+        }
+        safe.push(delta);
+        break;
+      }
+      case 'replace': {
+        if (lockedIds.has(delta.retractedBlockId) || lockedIds.has(delta.replacement.id)) {
+          break;
+        }
+        if (delta.replacement.status === 'user_locked') {
+          lockedIds.add(delta.replacement.id);
+        }
+        safe.push(delta);
+        break;
+      }
+    }
+  }
+
+  return safe;
+}
+
 function applyBlockDeltas(current: NoteBlock[], deltas: BlockDelta[]): NoteBlock[] {
   const next = [...current];
   for (const delta of deltas) {
@@ -247,6 +298,17 @@ export class NativeBridge {
     this.transport.send({ type: 'StopLecture', payload: { lectureId } });
   }
 
+  markBlockLocallyLocked(lectureId: string, blockId: string): void {
+    if (this.state.activeLectureId !== lectureId) return;
+    const target = this.state.blocks.find((b) => b.id === blockId);
+    if (!target || target.status === 'user_locked') return;
+    this.setState({
+      blocks: this.state.blocks.map((b) =>
+        b.id === blockId ? { ...b, status: 'user_locked' } : b,
+      ),
+    });
+  }
+
   editBlock(input: {
     lectureId: string;
     blockId: string;
@@ -254,6 +316,24 @@ export class NativeBridge {
     contentMd: string;
     codeLang?: string | null;
   }): void {
+    if (
+      this.state.activeLectureId === input.lectureId &&
+      this.state.blocks.some((b) => b.id === input.blockId)
+    ) {
+      this.setState({
+        blocks: this.state.blocks.map((b) =>
+          b.id === input.blockId
+            ? {
+                ...b,
+                ...(input.type ? { type: input.type } : {}),
+                contentMd: input.contentMd,
+                ...(input.codeLang !== undefined ? { codeLang: input.codeLang ?? null } : {}),
+                status: 'user_locked',
+              }
+            : b,
+        ),
+      });
+    }
     this.transport.send({ type: 'UserEditBlock', payload: input });
   }
 
@@ -294,6 +374,15 @@ export class NativeBridge {
   }
 
   search(query: string): void {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      if (this.state.searchQuery.trim().length === 0) {
+        return;
+      }
+      this.setState({ searchQuery: '', searchHits: [] });
+      this.transport.send({ type: 'SearchQuery', payload: { query: '' } });
+      return;
+    }
     this.setState({ searchQuery: query });
     this.transport.send({ type: 'SearchQuery', payload: { query } });
   }
@@ -373,13 +462,18 @@ export class NativeBridge {
         const p = message.payload;
         if (p.lectureId !== this.state.activeLectureId) return;
         if (p.revision <= this.state.revision) return;
-        const nextBlocks = applyBlockDeltas(this.state.blocks, p.mutations);
+        const safeMutations = filterProtectedDeltas(this.state.blocks, p.mutations);
+        const nextBlocks = applyBlockDeltas(this.state.blocks, safeMutations);
         this.setState({
           blocks: nextBlocks,
           revision: p.revision,
         });
-        for (const listener of this.patchListeners) {
-          listener(p);
+        if (safeMutations.length > 0) {
+          const safePatch: ApplyPatchOpsPayload =
+            safeMutations.length === p.mutations.length ? p : { ...p, mutations: safeMutations };
+          for (const listener of this.patchListeners) {
+            listener(safePatch);
+          }
         }
         break;
       }
@@ -405,8 +499,13 @@ export class NativeBridge {
         break;
       }
       case 'SearchResults': {
+        if (message.payload.query.trim().length === 0) {
+          return;
+        }
+        if (message.payload.query !== this.state.searchQuery) {
+          return;
+        }
         this.setState({
-          searchQuery: message.payload.query,
           searchHits: message.payload.hits,
         });
         break;

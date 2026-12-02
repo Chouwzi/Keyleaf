@@ -19,8 +19,10 @@ function InlineMathView({ node, editor, updateAttributes }: NodeViewProps) {
   const rendered = useMemo(() => renderKatexSafe(latex, false), [latex]);
   const preview = useMemo(() => renderKatexSafe(draft, false), [draft]);
   const editable = useEditorEditable(editor);
+  const canSave = preview.ok && draft.trim().length > 0;
 
   const handleSave = () => {
+    if (!preview.ok || draft.trim().length === 0) return;
     updateAttributes({ latex: draft });
     setPopoverOpen(false);
   };
@@ -89,7 +91,7 @@ function InlineMathView({ node, editor, updateAttributes }: NodeViewProps) {
             <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
               Cancel
             </CustomButton>
-            <CustomButton variant="primary" size="sm" onClick={handleSave}>
+            <CustomButton variant="primary" size="sm" disabled={!canSave} onClick={handleSave}>
               Done
             </CustomButton>
           </div>

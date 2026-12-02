@@ -566,4 +566,50 @@ describe('DiffEngine retract deduplication, serialization, and batching', () => 
     engine.dispose();
     expect(engine.hasPendingWork()).toBe(false);
   });
+
+  it('does not emit unhandled AbortError rejections from trackAnim(opSet) when cancelOpAnimations cancels WAAPI animations', async () => {
+    const p0 = makeBlockEl('p0', 0, 52);
+    const r1 = makeBlockEl('r1', 52, 52);
+    const c1 = makeBlockEl('c1', 104, 120);
+    container.append(p0, r1, c1);
+
+    Element.prototype.animate = vi.fn(() => {
+      let rejectFn: ((reason?: unknown) => void) | null = null;
+      const finished = new Promise<Animation>((_resolve, reject) => {
+        rejectFn = reject;
+      });
+      return {
+        cancel: () => {
+          rejectFn?.(new DOMException('The animation was canceled', 'AbortError'));
+        },
+        finish: vi.fn(),
+        finished,
+      } as unknown as Animation;
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const engine = new DiffEngine({ getContainer: () => container });
+      engine.animateRetractBatch([
+        {
+          blockId: 'r1',
+          onCommitDelete: () => r1.remove(),
+        },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(1500);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(unhandled).toHaveLength(0);
+      engine.dispose();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

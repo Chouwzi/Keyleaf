@@ -641,7 +641,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     // Open contextual menu on RECORDING lecture -> Delete must be disabled or blocked
     const liveMenuBtn = page
       .locator('aside')
-      .getByRole('button', { name: /More options.*Live Lecture|Live Lecture.*options/i })
+      .getByRole('button', { name: /^(?:More|Lecture) options.*Live Lecture|Live Lecture.*options/i })
       .first();
     await expect(liveMenuBtn).toBeVisible();
     await liveMenuBtn.click();
@@ -659,7 +659,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     // Open Delete on COMPLETED lecture -> CustomAlertDialog with Cancel focused by default
     const doneMenuBtn = page
       .locator('aside')
-      .getByRole('button', { name: /More options.*Finished Lecture|Finished Lecture.*options/i })
+      .getByRole('button', { name: /^(?:More|Lecture) options.*Finished Lecture|Finished Lecture.*options/i })
       .first();
     await doneMenuBtn.click();
     await page
@@ -1107,7 +1107,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await expect(keyInput).toHaveValue('sk-test');
 
     const revealBtn = dialog
-      .getByRole('button', { name: /Show.*key|Show/i })
+      .getByRole('button', { name: /^(?:Show|Hide)(?:\s+value|\s*key)?$/i })
       .first();
     await expect(revealBtn).toHaveAttribute('aria-pressed', 'false');
     await revealBtn.click();
@@ -1180,8 +1180,10 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       }),
     );
 
-    await expect(page.getByText(/Allow microphone/i).first()).toBeVisible();
-    await expect(page.getByText(/Keep recording/i).first()).toBeVisible();
+    const micBanner = page.getByText(/Allow microphone/i).first();
+    const batteryBanner = page.getByText(/Keep recording/i).first();
+    await expect(micBanner).toBeVisible();
+    await expect(batteryBanner).toBeHidden();
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
 
@@ -1189,6 +1191,22 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await page.getByRole('button', { name: /^Allow$/i }).first().click();
     const permMsg = await driver.waitForOutbound('RequestPermissions');
     expect(['microphone', 'battery', 'notifications', 'all']).toContain(permMsg.payload.kind);
+
+    // Grant mic while keeping battery unrestricted = false -> Battery pill appears sequentially
+    await driver.injectEnvelope(
+      makeHydrateState({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [],
+        activeLectureId: null,
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: false,
+        },
+      }),
+    );
+    await expect(batteryBanner).toBeVisible();
 
     // Non-blocking: Settings dialog can still be opened and closed cleanly
     await driver.openSettingsUi();

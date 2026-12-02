@@ -38,9 +38,16 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const preview = useMemo(() => renderKatexSafe(draft, true), [draft]);
   const formattedTs = formatTimestampMs(audioStartMs);
   const editable = useEditorEditable(editor);
+  const canSave = preview.ok && draft.trim().length > 0;
+
+  const openEditor = () => {
+    setDraft(latex);
+    setPopoverOpen(true);
+  };
 
   const handleSave = () => {
-    updateAttributes({ latex: draft, status: 'user_locked' });
+    if (!preview.ok || draft.trim().length === 0) return;
+    updateAttributes({ latex: draft });
     if (blockId) {
       opts.onEditBlock?.({
         blockId,
@@ -62,7 +69,15 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
     >
       <div className="vn-block-content">
         <div className="vn-math-card flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1 overflow-x-auto py-1">
+          <div
+            data-vn-interactive={editable ? 'true' : undefined}
+            className={
+              editable
+                ? 'min-w-0 flex-1 cursor-pointer overflow-x-auto py-1'
+                : 'min-w-0 flex-1 overflow-x-auto py-1'
+            }
+            onClick={editable ? openEditor : undefined}
+          >
             <div dangerouslySetInnerHTML={{ __html: rendered.html }} />
           </div>
           {editable ? (
@@ -71,10 +86,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
               variant="ghost"
               size="sm"
               aria-label="Edit math formula"
-              onClick={() => {
-                setDraft(latex);
-                setPopoverOpen(true);
-              }}
+              onClick={openEditor}
             >
               <Icon name="pencil" size={16} />
               <span>Edit</span>
@@ -134,7 +146,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
             <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
               Cancel
             </CustomButton>
-            <CustomButton variant="primary" size="sm" onClick={handleSave}>
+            <CustomButton variant="primary" size="sm" disabled={!canSave} onClick={handleSave}>
               Done
             </CustomButton>
           </div>

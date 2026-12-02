@@ -137,4 +137,9 @@ button,
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+
+  .vn-wave-bar {
+    animation: none !important;
+    transform: none !important;
+  }
 }

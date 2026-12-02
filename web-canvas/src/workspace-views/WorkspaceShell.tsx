@@ -200,7 +200,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     state.blocks.length === 0 &&
     activePatchQueue.length === 0 &&
     !editorHasVisualBlocks;
-  const showPlayer = !isCapturing && state.playback.lectureId !== null;
+  const showPlayer =
+    state.audioStatus.captureState !== 'RECORDING' && state.playback.lectureId !== null;
   const activePlaybackMs =
     showPlayer && state.playback.lectureId === state.activeLectureId
       ? state.playback.positionMs
@@ -329,6 +330,9 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   highlightedBlockId={highlightedBlockId}
                   onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
                   onEditBlock={(input) => bridge.editBlock(input)}
+                  onLockBlock={(lectureId, blockId) =>
+                    bridge.markBlockLocallyLocked(lectureId, blockId)
+                  }
                   onSaveAnchor={handleSaveAnchor}
                   onPatchConsumed={handlePatchConsumed}
                   onVisualBlocksChange={handleVisualBlocksChange}
@@ -338,7 +342,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           )}
         </main>
 
-        <TranscriptStrip visible={isCapturing} text={state.liveTranscript} />
+        <TranscriptStrip visible={isCapturing && !showPlayer} text={state.liveTranscript} />
 
         {showPlayer ? (
           <AudioPlayerBar

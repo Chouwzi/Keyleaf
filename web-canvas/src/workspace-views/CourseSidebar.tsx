@@ -92,7 +92,7 @@ export function CourseSidebar({
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    setLocalSearch(searchQuery);
+    setLocalSearch((prev) => (prev.trim() === searchQuery.trim() ? prev : searchQuery));
   }, [searchQuery]);
 
   useEffect(() => {
@@ -148,8 +148,17 @@ export function CourseSidebar({
     setLocalSearch(nextValue);
     if (searchDebounceRef.current) {
       clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    const trimmedNext = nextValue.trim();
+    if (trimmedNext.length === 0) {
+      if (searchQuery.length > 0 || searchHits.length > 0) {
+        onSearchChange('');
+      }
+      return;
     }
     searchDebounceRef.current = setTimeout(() => {
+      searchDebounceRef.current = null;
       onSearchChange(nextValue);
     }, 180);
   };

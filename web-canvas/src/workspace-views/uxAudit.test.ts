@@ -107,4 +107,15 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
       }
     }
   });
+
+  it('disables .vn-wave-bar transform animation cleanly under @media (prefers-reduced-motion: reduce)', () => {
+    const tokensCss = fs.readFileSync(path.join(SRC_ROOT, 'styles', 'tokens.css'), 'utf8');
+    const reducedBlockMatch = tokensCss.match(
+      /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{([\s\S]*)\}\s*$/,
+    );
+    expect(reducedBlockMatch).not.toBeNull();
+    const reducedBlock = reducedBlockMatch?.[1] ?? '';
+    expect(reducedBlock).toMatch(/\.vn-wave-bar[\s\S]*animation:\s*none\s*!important/);
+    expect(reducedBlock).toMatch(/\.vn-wave-bar[\s\S]*transform:\s*none\s*!important/);
+  });
 });

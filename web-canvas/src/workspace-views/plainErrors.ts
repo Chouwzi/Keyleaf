@@ -5,6 +5,7 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^Saved$/,
   /^Could not copy notes\.$/,
   /^Could not save file on this tablet\.$/,
+  /^Could not save note file\. Please try again\.$/,
   /^Connected(?: \(\d+(?:\.\d+)?s\))?$/,
   /^Enter a valid server address\.$/,
   /^Enter a fast note mode name\.$/,
@@ -23,10 +24,13 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^Audio file unavailable\.$/,
 ];
 
-export function sanitizePlainError(rawError: string | null | undefined): string {
+export function sanitizePlainError(
+  rawError: string | null | undefined,
+  fallback: string = FALLBACK_SERVER_ERROR,
+): string {
   const raw = (rawError ?? '').trim();
   if (!raw) {
-    return FALLBACK_SERVER_ERROR;
+    return fallback;
   }
 
   for (const allowed of ALLOWED_PLAIN_PATTERNS) {
@@ -64,6 +68,22 @@ export function sanitizePlainError(rawError: string | null | undefined): string 
     return 'Server took too long to respond.';
   }
 
+  if (lower.includes('clipboard') || lower.includes('copy notes')) {
+    return 'Could not copy notes.';
+  }
+
+  if (
+    lower.includes('save file') ||
+    lower.includes('note file') ||
+    lower.includes('export') ||
+    lower.includes('storage') ||
+    lower.includes('disk') ||
+    lower.includes('eacces') ||
+    lower.includes('enospc')
+  ) {
+    return 'Could not save note file. Please try again.';
+  }
+
   if (
     /\b(500|502|503|404|429)\b/.test(lower) ||
     lower.includes('http/') ||
@@ -81,8 +101,8 @@ export function sanitizePlainError(rawError: string | null | undefined): string 
     lower.includes('json') ||
     lower.includes('stack')
   ) {
-    return FALLBACK_SERVER_ERROR;
+    return fallback;
   }
 
-  return FALLBACK_SERVER_ERROR;
+  return fallback;
 }

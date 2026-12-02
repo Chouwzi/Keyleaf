@@ -20,6 +20,7 @@ export interface LivingEditorProps {
     contentMd: string;
     codeLang?: string | null;
   }) => void;
+  onLockBlock?: (lectureId: string, blockId: string) => void;
   onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
   onPatchConsumed?: (revision: number) => void;
   onVisualBlocksChange?: (lectureId: string | null, hasBlocks: boolean) => void;
