@@ -47,7 +47,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
 
   const handleSave = () => {
     if (!preview.ok || draft.trim().length === 0) return;
-    updateAttributes({ latex: draft, status: 'user_locked' });
+    updateAttributes({ latex: draft });
     if (blockId) {
       opts.onEditBlock?.({
         blockId,

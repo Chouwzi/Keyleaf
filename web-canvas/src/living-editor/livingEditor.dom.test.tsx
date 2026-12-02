@@ -5044,4 +5044,316 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       }),
     );
   });
+
+  it('does not emit UserEditBlock or leave zombie user_locked MathBlockNode when popover Done is clicked mid-retract', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const bMath = makeBlock({
+      id: 'b_m',
+      lectureId: 'lec_m_ret',
+      sortKey: 'a0',
+      type: 'math',
+      contentMd: 'x + 1',
+      status: 'draft',
+    });
+    const bKeep = makeBlock({
+      id: 'b_keep',
+      lectureId: 'lec_m_ret',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Surviving block',
+      status: 'draft',
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_m_ret"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([bMath, bKeep], null);
+    await renderWith([bKeep], {
+      lectureId: 'lec_m_ret',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b_m', reason: 'Retracted math' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+
+    const mathEditBtn = container.querySelector(
+      '[data-block-id="b_m"] button[aria-label="Edit math formula"]',
+    ) as HTMLButtonElement | null;
+    expect(mathEditBtn).not.toBeNull();
+    await act(async () => {
+      mathEditBtn!.click();
+    });
+
+    const dialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Math Formula"]',
+    ) as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+    const textarea = dialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, 'y + 2');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const doneBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      doneBtn.click();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(onLockBlock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-block-id="b_m"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_keep"]')).not.toBeNull();
+  });
+
+  it('does not emit UserEditBlock or leave zombie user_locked CodeBlockNode when popover Done is clicked mid-retract', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const bCode = makeBlock({
+      id: 'b_c',
+      lectureId: 'lec_c_ret',
+      sortKey: 'a0',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int x = 1;',
+      status: 'draft',
+    });
+    const bKeep = makeBlock({
+      id: 'b_keep',
+      lectureId: 'lec_c_ret',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Surviving block',
+      status: 'draft',
+    });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_c_ret"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([bCode, bKeep], null);
+    await renderWith([bKeep], {
+      lectureId: 'lec_c_ret',
+      revision: 2,
+      mutations: [{ type: 'retract', blockId: 'b_c', reason: 'Retracted code' }],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+
+    const codeEditBtn = container.querySelector(
+      '[data-block-id="b_c"] button[aria-label="Edit code block"]',
+    ) as HTMLButtonElement | null;
+    expect(codeEditBtn).not.toBeNull();
+    await act(async () => {
+      codeEditBtn!.click();
+    });
+
+    const dialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Code"]',
+    ) as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+    const textarea = dialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, 'int z = 9;');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const doneBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      doneBtn.click();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(onLockBlock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-block-id="b_c"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_keep"]')).not.toBeNull();
+  });
+
+  it('transitions MathBlockNode and CodeBlockNode to user_locked via BlockEditSyncController on normal popover Done', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const bMath = makeBlock({
+      id: 'b_m_ok',
+      lectureId: 'lec_nv_ok',
+      sortKey: 'a0',
+      type: 'math',
+      contentMd: 'x^2',
+      status: 'draft',
+    });
+    const bCode = makeBlock({
+      id: 'b_c_ok',
+      lectureId: 'lec_nv_ok',
+      sortKey: 'a1',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int x = 1;',
+      status: 'draft',
+    });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_nv_ok"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bMath, bCode]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onLockBlock={onLockBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // Edit MathBlockNode
+    const mathEditBtn = container.querySelector(
+      '[data-block-id="b_m_ok"] button[aria-label="Edit math formula"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      mathEditBtn.click();
+    });
+    const mathDialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Math Formula"]',
+    ) as HTMLElement;
+    const mathTa = mathDialog.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(mathTa, 'y^3');
+      mathTa.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const mathDone = Array.from(mathDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      mathDone.click();
+    });
+
+    expect(
+      container.querySelector('[data-block-id="b_m_ok"]')?.getAttribute('data-block-status'),
+    ).toBe('user_locked');
+    expect(onLockBlock).toHaveBeenCalledWith('lec_nv_ok', 'b_m_ok');
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_nv_ok',
+        blockId: 'b_m_ok',
+        type: 'math',
+        contentMd: 'y^3',
+      }),
+    );
+
+    // Edit CodeBlockNode
+    const codeEditBtn = container.querySelector(
+      '[data-block-id="b_c_ok"] button[aria-label="Edit code block"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      codeEditBtn.click();
+    });
+    const codeDialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Edit Code"]',
+    ) as HTMLElement;
+    const codeTa = codeDialog.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(codeTa, 'int z = 9;');
+      codeTa.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const codeDone = Array.from(codeDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      codeDone.click();
+    });
+
+    expect(
+      container.querySelector('[data-block-id="b_c_ok"]')?.getAttribute('data-block-status'),
+    ).toBe('user_locked');
+    expect(onLockBlock).toHaveBeenCalledWith('lec_nv_ok', 'b_c_ok');
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_nv_ok',
+        blockId: 'b_c_ok',
+        type: 'code',
+        contentMd: 'int z = 9;',
+        codeLang: 'cpp',
+      }),
+    );
+  });
 });

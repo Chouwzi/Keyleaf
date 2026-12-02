@@ -338,6 +338,7 @@ export class BlockEditSyncController {
     if (this.retractingIds.has(input.blockId)) return;
     if (!ed || ed.isDestroyed || findBlockRange(ed.state.doc, input.blockId) === null) return;
     this.cancelPendingForBlock(input.blockId);
+    this.deps.getOnLockBlock?.()?.(targetLectureId, input.blockId);
     this.lockBlockNode(ed, input.blockId);
     this.deps.getOnEditBlock()?.({
       lectureId: targetLectureId,

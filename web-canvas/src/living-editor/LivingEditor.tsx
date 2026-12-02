@@ -552,7 +552,7 @@ export function LivingEditor({
               blockId: delta.blockId,
               onCommitDelete: () => {
                 if (!editor.isDestroyed) {
-                  deleteBlockFromEditor(editor, delta.blockId);
+                  deleteBlockFromEditor(editor, delta.blockId, { force: true });
                   scrollAnchorRef.current?.refreshObservedBlocks();
                 }
                 editSync.unmarkRetracting(delta.blockId);
@@ -625,7 +625,7 @@ export function LivingEditor({
               const { found, prevBlockId } = currentPreceding.found
                 ? currentPreceding
                 : initialPreceding;
-              deleteBlockFromEditor(editor, delta.retractedBlockId);
+              deleteBlockFromEditor(editor, delta.retractedBlockId, { force: true });
               editSync.unmarkRetracting(delta.retractedBlockId);
 
               const activeRepId = retractedSlotRef.current.get(delta.retractedBlockId);

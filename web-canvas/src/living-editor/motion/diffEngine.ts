@@ -806,6 +806,7 @@ export class DiffEngine {
     this.activeAnimations.add(anim);
     if (opSet) {
       opSet.add(anim);
+      void anim.finished?.catch(() => {});
       return;
     }
     void anim.finished

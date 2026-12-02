@@ -70,7 +70,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   };
 
   const handleSave = () => {
-    updateAttributes({ code: draftCode, language: draftLang, status: 'user_locked' });
+    updateAttributes({ code: draftCode, language: draftLang });
     if (blockId) {
       opts.onEditBlock?.({
         blockId,
