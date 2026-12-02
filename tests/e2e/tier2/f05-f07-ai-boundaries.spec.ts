@@ -305,7 +305,9 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     );
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.missedAudioCard)).toBeVisible();
-    await expect(page.getByText(/14:22/)).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: /Play audio from 14:22/i }).first(),
+    ).toBeVisible();
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
   });

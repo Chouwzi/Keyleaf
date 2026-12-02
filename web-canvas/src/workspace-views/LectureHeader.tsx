@@ -237,7 +237,12 @@ export function LectureHeader({
                 {exportResult
                   ? exportResult.ok
                     ? exportResult.message
-                    : sanitizePlainError(exportResult.message)
+                    : sanitizePlainError(
+                        exportResult.message,
+                        exportResult.mode === 'clipboard'
+                          ? 'Could not copy notes.'
+                          : 'Could not save note file. Please try again.',
+                      )
                   : 'Export'}
               </span>
             </CustomButton>

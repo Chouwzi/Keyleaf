@@ -535,4 +535,160 @@ describe('NativeBridge', () => {
 
     bridge.dispose();
   });
+
+  it('protects user_locked blocks from AI update/retract/replace deltas and filters them out of patchListeners', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    const receivedPatches: Array<{ revision: number; types: string[] }> = [];
+    bridge.subscribePatches((p) => {
+      receivedPatches.push({
+        revision: p.revision,
+        types: p.mutations.map((m) => m.type),
+      });
+    });
+    bridge.start();
+
+    const b1 = makeBlock({ id: 'b_1', sortKey: 'a0', contentMd: 'Original draft', status: 'draft', revision: 1 });
+    transport.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: 'l_1',
+        blocks: [b1],
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: 'l_1',
+          captureState: 'IDLE',
+          elapsedMs: 0,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    // Local user edit optimistically marks block user_locked
+    bridge.editBlock({
+      lectureId: 'l_1',
+      blockId: 'b_1',
+      contentMd: 'Student edited formula',
+    });
+    expect(bridge.getSnapshot().blocks[0]).toMatchObject({
+      id: 'b_1',
+      contentMd: 'Student edited formula',
+      status: 'user_locked',
+    });
+
+    // AI attempts update (draft), retract, and replace on b_1 alongside insert of b_2
+    const b2 = makeBlock({ id: 'b_2', sortKey: 'a1', contentMd: 'New AI block', status: 'draft', revision: 2 });
+    const bRep = makeBlock({ id: 'b_rep', sortKey: 'a0', contentMd: 'AI replacement', status: 'stable', revision: 2 });
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 2,
+        mutations: [
+          {
+            type: 'update',
+            block: makeBlock({ id: 'b_1', contentMd: 'AI attempted overwrite', status: 'draft', revision: 2 }),
+          },
+          { type: 'retract', blockId: 'b_1', reason: 'AI retract' },
+          { type: 'replace', retractedBlockId: 'b_1', replacement: bRep },
+          { type: 'insert', afterBlockId: 'b_1', block: b2 },
+        ],
+      },
+    });
+
+    expect(bridge.getSnapshot().blocks.map((b) => ({ id: b.id, contentMd: b.contentMd, status: b.status }))).toEqual([
+      { id: 'b_1', contentMd: 'Student edited formula', status: 'user_locked' },
+      { id: 'b_2', contentMd: 'New AI block', status: 'draft' },
+    ]);
+    expect(receivedPatches).toEqual([{ revision: 2, types: ['insert'] }]);
+
+    // Batch containing ONLY protected mutations emits nothing to patchListeners
+    transport.emit({
+      type: 'ApplyPatchOps',
+      payload: {
+        lectureId: 'l_1',
+        revision: 3,
+        mutations: [{ type: 'retract', blockId: 'b_1', reason: 'AI retract again' }],
+      },
+    });
+    expect(bridge.getSnapshot().blocks.map((b) => b.id)).toEqual(['b_1', 'b_2']);
+    expect(receivedPatches).toEqual([{ revision: 2, types: ['insert'] }]);
+
+    bridge.dispose();
+  });
+
+  it('suppresses whitespace-only SearchQuery when no search is active and ignores stale out-of-order SearchResults', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    bridge.start();
+
+    // Whitespace when searchQuery is empty does NOT send SearchQuery
+    bridge.search('   ');
+    expect(transport.sent.filter((m) => m.type === 'SearchQuery')).toHaveLength(0);
+
+    // Active search sends query; stale earlier response is ignored
+    bridge.search('binary');
+    expect(transport.sent.filter((m) => m.type === 'SearchQuery')).toEqual([
+      { type: 'SearchQuery', payload: { query: 'binary' } },
+    ]);
+
+    const freshHit = {
+      blockId: 'blk_fresh',
+      lectureId: 'l_1',
+      courseId: 'c_1',
+      lectureTitle: 'Lec 1',
+      courseTitle: 'CS',
+      blockType: 'paragraph' as const,
+      snippet: 'Fresh binary search hit',
+      audioStartMs: 1000,
+      rank: -1,
+    };
+    const staleHit = {
+      ...freshHit,
+      blockId: 'blk_stale',
+      snippet: 'Stale single letter hit',
+    };
+
+    transport.emit({
+      type: 'SearchResults',
+      payload: { query: 'binary', hits: [freshHit] },
+    });
+    transport.emit({
+      type: 'SearchResults',
+      payload: { query: 'b', hits: [staleHit] },
+    });
+
+    expect(bridge.getSnapshot().searchQuery).toBe('binary');
+    expect(bridge.getSnapshot().searchHits).toEqual([freshHit]);
+
+    // Clearing an active search emits '' once, and repeat whitespace emits nothing
+    bridge.search('   ');
+    bridge.search('');
+    expect(transport.sent.filter((m) => m.type === 'SearchQuery')).toEqual([
+      { type: 'SearchQuery', payload: { query: 'binary' } },
+      { type: 'SearchQuery', payload: { query: '' } },
+    ]);
+
+    bridge.dispose();
+  });
 });

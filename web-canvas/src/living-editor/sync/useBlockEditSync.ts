@@ -101,6 +101,14 @@ export class BlockEditSyncController {
   private emitIfLive(ed: Editor, pending: BlockEditPayload): void {
     const live = this.extractLiveBlockPayload(ed, pending);
     if (live) {
+      const range = findBlockRange(ed.state.doc, live.blockId);
+      if (range && range.node.attrs.status !== 'user_locked' && !ed.view.composing) {
+        ed.view.dispatch(
+          ed.state.tr
+            .setNodeMarkup(range.pos, undefined, { ...range.node.attrs, status: 'user_locked' })
+            .setMeta('addToHistory', false),
+        );
+      }
       this.deps.getOnEditBlock()?.(live);
     }
   }

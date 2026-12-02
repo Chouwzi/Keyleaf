@@ -51,6 +51,11 @@ function docHasBlocks(doc: ProseMirrorNode): boolean {
   return false;
 }
 
+function isNodeUserLocked(doc: ProseMirrorNode, blockId: string): boolean {
+  const range = findBlockRange(doc, blockId);
+  return range?.node.attrs.status === 'user_locked';
+}
+
 export interface CreateLivingEditorOptions {
   element?: HTMLElement;
   blocks: NoteBlock[];
@@ -450,11 +455,29 @@ export function LivingEditor({
           break;
         }
         case 'update': {
+          if (
+            delta.block.status !== 'user_locked' &&
+            isNodeUserLocked(editor.state.doc, delta.block.id)
+          ) {
+            break;
+          }
           const pendingRep = pendingReplacementsRef.current.get(delta.block.id);
           const pendingIns = pendingDeferredInsertsRef.current.get(delta.block.id);
           if (pendingRep) {
+            if (
+              pendingRep.block.status === 'user_locked' &&
+              delta.block.status !== 'user_locked'
+            ) {
+              break;
+            }
             pendingRep.block = delta.block;
           } else if (pendingIns && engine?.hasPendingInsert(delta.block.id)) {
+            if (
+              pendingIns.block.status === 'user_locked' &&
+              delta.block.status !== 'user_locked'
+            ) {
+              break;
+            }
             pendingIns.block = delta.block;
           } else if (!replacedDeferredRef.current.has(delta.block.id)) {
             updateBlockInEditor(editor, delta.block);
@@ -463,6 +486,9 @@ export function LivingEditor({
           break;
         }
         case 'retract': {
+          if (isNodeUserLocked(editor.state.doc, delta.blockId)) {
+            break;
+          }
           editSync.cancelPendingForBlock(delta.blockId);
           const pendingRep = pendingReplacementsRef.current.get(delta.blockId);
           if (pendingRep) {
@@ -525,6 +551,9 @@ export function LivingEditor({
           break;
         }
         case 'replace': {
+          if (isNodeUserLocked(editor.state.doc, delta.retractedBlockId)) {
+            break;
+          }
           editSync.cancelPendingForBlock(delta.retractedBlockId);
           flushRetractBatch();
           const chainedPending = pendingReplacementsRef.current.get(delta.retractedBlockId);

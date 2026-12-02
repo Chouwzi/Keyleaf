@@ -7,6 +7,7 @@ import {
   makeLecture,
   makeLiveTranscript,
   makeNoteBlock,
+  makePlaybackProgress,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -128,7 +129,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await expect(page.locator('.ProseMirror pre code')).toHaveCount(2);
     await expect(page.locator('.ProseMirror')).toContainText('int x = 1;');
     await expect(page.locator('.ProseMirror')).toContainText('echo ok');
-    await expect(page.locator('[data-code-header]')).toHaveCount(2);
+    await expect(page.locator('.vn-code-header, [data-code-header]')).toHaveCount(2);
 
     const copyBtn = page.getByRole('button', { name: /Copy code/i }).first();
     await expect(copyBtn).toBeVisible();
@@ -184,7 +185,9 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
 
     await expect(page.locator('.ProseMirror hr')).toHaveCount(1);
     await expect(page.getByText(APPROVED_CONTROL_TEXT.missedAudioCard)).toBeVisible();
-    await expect(page.getByText(/14:22/)).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: /Play audio from 14:22/i }).first(),
+    ).toBeVisible();
     await expect(page.locator('.ProseMirror')).toContainText('Edge Heading');
     expect(pageErrors).toEqual([]);
   });
@@ -271,7 +274,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     });
 
     await driver.setEditorModeUi('Edit');
-    const editCodeBtn = page.getByRole('button', { name: /^Edit$/i }).last();
+    const editCodeBtn = page.getByRole('button', { name: /^Edit(?:\s+code\s+block)?$/i }).last();
     if (await editCodeBtn.isVisible().catch(() => false)) {
       await editCodeBtn.click();
     } else {
@@ -289,7 +292,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await expect(codeArea).toHaveAttribute('spellcheck', 'false');
     await expect(codeArea).toHaveAttribute('autocorrect', 'off');
 
-    const langTrigger = popover.getByRole('button', { name: /Language|C\+\+/i }).first();
+    const langTrigger = popover.getByRole('combobox', { name: /Language/i }).first();
     await langTrigger.click();
     const listbox = page.getByRole('listbox');
     await expect(listbox).toBeVisible();
@@ -364,7 +367,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
 
     for (const label of ['Definition', 'Important', 'Exam Tip', 'Note']) {
       await expect(
-        page.locator('[data-callout-label]').filter({ hasText: label }).first(),
+        page.locator('[data-callout-label], .vn-callout > div:first-child').filter({ hasText: label }).first(),
       ).toBeVisible();
     }
 
@@ -803,13 +806,16 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     }
 
     await driver.clickJumpToLiveUi();
-    await page.waitForTimeout(350);
-
-    const distanceFromBottom = await page.evaluate((sel) => {
-      const el = document.querySelector(sel) as HTMLElement;
-      return el.scrollHeight - el.clientHeight - el.scrollTop;
-    }, scrollSelector);
-    expect(distanceFromBottom).toBeLessThanOrEqual(4);
+    await expect
+      .poll(
+        async () =>
+          page.evaluate((sel) => {
+            const el = document.querySelector(sel) as HTMLElement;
+            return el.scrollHeight - el.clientHeight - el.scrollTop;
+          }, scrollSelector),
+        { timeout: 3_000 },
+      )
+      .toBeLessThanOrEqual(4);
     await expect(jumpBtn).toBeHidden();
   });
 
@@ -1075,7 +1081,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     page,
   }) => {
     const driver = new BridgeDriver(page);
-    await hydrateActiveLecture(driver, {
+    const { lecture } = await hydrateActiveLecture(driver, {
       lectures: [makeLecture({ status: 'PAUSED', durationMs: 90_000 })],
       audioStatus: makeAudioStatus({ captureState: 'PAUSED', elapsedMs: 20_000 }),
       blocks: [
@@ -1089,8 +1095,25 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       ],
     });
 
+    await driver.drainOutbound();
     await driver.tapTimestampUi('00:12');
+    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    expect(seekMsg.payload.lectureId).toBe(lecture.id);
+    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(11_000);
+
+    await driver.injectEnvelope({
+      type: 'PlaybackProgress',
+      requestId: null,
+      payload: makePlaybackProgress({
+        lectureId: lecture.id,
+        positionMs: 12_000,
+        durationMs: 90_000,
+        isPlaying: true,
+      }),
+    });
+
     await expect(page.getByRole('slider', { name: /Audio position/i })).toBeVisible();
+    await expect(page.getByLabel('Live audio text')).toBeHidden();
 
     await assertViewportLayout(page, [
       { name: 'landscape', width: 1244, height: 780 },

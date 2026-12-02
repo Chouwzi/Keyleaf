@@ -123,7 +123,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     const micBanner = page.getByText(/Allow microphone/i).first();
     const batteryBanner = page.getByText(/Keep recording/i).first();
     await expect(micBanner).toBeVisible();
-    await expect(batteryBanner).toBeVisible();
+    await expect(batteryBanner).toBeHidden();
     await expect(page.getByRole('dialog')).toBeHidden();
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
@@ -133,7 +133,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     const permReq = await driver.waitForOutbound('RequestPermissions');
     expect(['microphone', 'battery', 'notifications', 'all']).toContain(permReq.payload.kind);
 
-    // Grant mic while keeping battery unrestricted = false -> Start Lecture remains unblocked
+    // Grant mic while keeping battery unrestricted = false -> Battery pill appears sequentially and Start Lecture remains unblocked
     await driver.injectEnvelope(
       makeHydrateState({
         courses: [course],
@@ -148,6 +148,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
       }),
     );
 
+    await expect(batteryBanner).toBeVisible();
     await driver.drainOutbound();
     await driver.startLectureUi();
     const startMsg = await driver.waitForOutbound('StartLecture');
@@ -375,6 +376,8 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
         'lavfi',
         '-i',
         'sine=frequency=1000:sample_rate=16000:duration=1',
+        '-af',
+        'volume=18.06dB',
         '-ac',
         '1',
         '-ar',
@@ -387,7 +390,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
       const rawVol = await measureVolumeDb(fullScaleWav);
       expect(rawVol.maxVolumeDb).toBeGreaterThanOrEqual(-0.2);
 
-      const limitedVol = await measureVolumeDb(fullScaleWav, 'alimiter=limit=-1dB');
+      const limitedVol = await measureVolumeDb(fullScaleWav, 'alimiter=limit=-1dB:level=disabled');
       expect(limitedVol.maxVolumeDb).toBeLessThanOrEqual(-0.9);
     });
 
@@ -421,7 +424,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
         '-i',
         'sine=frequency=1000:sample_rate=16000:duration=2',
         '-af',
-        'volume=-35dB',
+        'volume=18.06dB,volume=-35dB',
         '-ac',
         '1',
         '-ar',
@@ -457,7 +460,9 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     page,
   }) => {
     const driver = new BridgeDriver(page);
-    const { lecture } = await hydrateActiveLecture(driver);
+    const { lecture } = await hydrateActiveLecture(driver, {
+      blocks: [makeNoteBlock({ status: 'draft' })],
+    });
 
     await expect(page.locator('.ProseMirror')).toBeVisible();
 
@@ -556,7 +561,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     const cfg = readE2eConfig();
     const vadModelPath = path.join(
       cfg.androidRoot,
-      'app/src/main/assets/silero_vad.onnx',
+      'audio-capture/src/main/assets/silero_vad.onnx',
     );
     expect(fs.existsSync(vadModelPath), `Missing ${vadModelPath}`).toBe(true);
     expect(fs.statSync(vadModelPath).size).toBeGreaterThan(100_000);
@@ -935,7 +940,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     expect(apk.hasSileroVad).toBe(true);
     expect(apk.sileroVadSize).toBeGreaterThan(100_000);
     expect(
-      apk.arm64NativeLibs.some((lib) => lib.toLowerCase().includes('libopus')),
+      apk.arm64NativeLibs.some((lib) => /opus/i.test(lib)),
       `Expected arm64-v8a libopus native library in ${JSON.stringify(apk.arm64NativeLibs)}`,
     ).toBe(true);
     expect(apk.missingManifestPermissions).toEqual([]);

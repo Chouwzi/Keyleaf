@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
 import { LivingEditor } from './LivingEditor';
-import { createLivingEditor, updateBlockInEditor } from './index';
+import { createLivingEditor, deleteBlockFromEditor, updateBlockInEditor } from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -4565,6 +4565,188 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       codeDoneBtn!.click();
       vi.advanceTimersByTime(350);
     });
+    expect(onEditBlock).not.toHaveBeenCalled();
+  });
+
+  it('protects user_locked blocks from updateBlockInEditor, deleteBlockFromEditor, and LivingEditor AI patches', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const locked = makeBlock({
+      id: 'b_lock',
+      contentMd: 'Student locked paragraph',
+      status: 'user_locked',
+      revision: 2,
+    });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [locked],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    expect(
+      updateBlockInEditor(editor, {
+        ...locked,
+        contentMd: 'AI attempted overwrite',
+        status: 'draft',
+        revision: 3,
+      }),
+    ).toBe(false);
+    expect(host.textContent).toContain('Student locked paragraph');
+    expect(host.textContent).not.toContain('AI attempted overwrite');
+
+    expect(deleteBlockFromEditor(editor, 'b_lock')).toBe(false);
+    expect(host.textContent).toContain('Student locked paragraph');
+    editor.destroy();
+    host.remove();
+
+    // Also verify LivingEditor patch handlers ignore AI retract/replace/update on user_locked nodes
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={pendingPatch?.revision ?? 2}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([locked], null);
+    await renderWith([locked], {
+      lectureId: 'lec_1',
+      revision: 3,
+      mutations: [
+        {
+          type: 'update',
+          block: { ...locked, contentMd: 'AI overwrite', status: 'draft', revision: 3 },
+        },
+        { type: 'retract', blockId: 'b_lock', reason: 'AI retract' },
+        {
+          type: 'replace',
+          retractedBlockId: 'b_lock',
+          replacement: makeBlock({ id: 'b_rep', contentMd: 'AI replace', status: 'stable', revision: 3 }),
+        },
+      ],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+    });
+    expect(container.querySelector('[data-block-id="b_lock"]')?.textContent).toContain('Student locked paragraph');
+    expect(container.textContent).not.toContain('AI overwrite');
+    expect(container.textContent).not.toContain('AI replace');
+  });
+
+  it('opens MathBlockNode popover when clicking .katex in edit mode and blocks Done on invalid TeX in MathBlockNode & InlineMathNode', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const mathBlock = makeBlock({
+      id: 'blk_math',
+      type: 'math',
+      contentMd: 'O(n \\log n)',
+      status: 'stable',
+    });
+    const inlineBlock = makeBlock({
+      id: 'blk_inline',
+      sortKey: 'a1',
+      type: 'paragraph',
+      contentMd: 'Formula $x^2$ here',
+      status: 'stable',
+    });
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[mathBlock, inlineBlock]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // Clicking .katex inside MathBlockNode opens popover
+    const mathKatex = container.querySelector('[data-block-id="blk_math"] .katex') as HTMLElement | null;
+    expect(mathKatex).not.toBeNull();
+    await act(async () => {
+      mathKatex!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="Edit Math Formula"]') as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+
+    const textarea = dialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(textarea, '\\frac{a');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    expect(dialog!.textContent).toContain('Check formula syntax');
+    const doneBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    expect(doneBtn.disabled).toBe(true);
+    await act(async () => {
+      doneBtn.click();
+    });
+    expect(document.body.querySelector('[role="dialog"][aria-label="Edit Math Formula"]')).not.toBeNull();
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Close MathBlockNode popover via Cancel and verify InlineMathNode Done also disables on invalid TeX
+    const cancelBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    const inlineMathBtn = container.querySelector('[data-block-id="blk_inline"] button[aria-label="Edit math formula"]') as HTMLButtonElement | null;
+    expect(inlineMathBtn).not.toBeNull();
+    await act(async () => {
+      inlineMathBtn!.click();
+    });
+
+    const inlineDialog = document.body.querySelector('[role="dialog"][aria-label="Edit Math Formula"]') as HTMLElement | null;
+    expect(inlineDialog).not.toBeNull();
+    const inlineTextarea = inlineDialog!.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(inlineTextarea, '\\frac{a');
+      inlineTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const inlineDoneBtn = Array.from(inlineDialog!.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Done',
+    ) as HTMLButtonElement;
+    expect(inlineDoneBtn.disabled).toBe(true);
     expect(onEditBlock).not.toHaveBeenCalled();
   });
 });

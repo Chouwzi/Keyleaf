@@ -148,9 +148,16 @@ export function CourseSidebar({
     setLocalSearch(nextValue);
     if (searchDebounceRef.current) {
       clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    const trimmedNext = nextValue.trim();
+    const hadActiveSearch = searchQuery.trim().length > 0;
+    if (trimmedNext.length === 0 && !hadActiveSearch) {
+      return;
     }
     searchDebounceRef.current = setTimeout(() => {
-      onSearchChange(nextValue);
+      searchDebounceRef.current = null;
+      onSearchChange(trimmedNext.length === 0 ? '' : nextValue);
     }, 180);
   };
 

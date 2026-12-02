@@ -8,7 +8,7 @@ export function stopInteractiveNodeViewEvent({ event }: { event: Event }): boole
         : null;
   return Boolean(
     element?.closest(
-      'button, [role="dialog"], [role="listbox"], input, textarea, [data-vn-floating="true"]',
+      'button, [role="dialog"], [role="listbox"], input, textarea, [data-vn-floating="true"], [data-vn-interactive="true"]',
     ),
   );
 }

@@ -481,6 +481,9 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
   if (!existing) {
     return insertBlockIntoEditor(editor, block, null);
   }
+  if (existing.node.attrs.status === 'user_locked' && block.status !== 'user_locked') {
+    return false;
+  }
   if (editor.isEditable) {
     const { from, to } = editor.state.selection;
     const selectionInside = from >= existing.pos && to <= existing.end;
@@ -503,9 +506,16 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
   return true;
 }
 
-export function deleteBlockFromEditor(editor: Editor, blockId: string): boolean {
+export function deleteBlockFromEditor(
+  editor: Editor,
+  blockId: string,
+  options?: { force?: boolean },
+): boolean {
   const existing = findBlockRange(editor.state.doc, blockId);
   if (!existing) return false;
+  if (existing.node.attrs.status === 'user_locked' && !options?.force) {
+    return false;
+  }
   const tr = editor.state.tr
     .delete(existing.pos, existing.end)
     .setMeta('addToHistory', false);

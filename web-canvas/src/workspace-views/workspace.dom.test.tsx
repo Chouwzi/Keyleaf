@@ -269,6 +269,12 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     );
     expect(sanitizePlainError('Copied')).toBe('Copied');
     expect(sanitizePlainError('Connected (2.1s)')).toBe('Connected (2.1s)');
+    expect(sanitizePlainError('Could not save note file. Please try again.')).toBe(
+      'Could not save note file. Please try again.',
+    );
+    expect(sanitizePlainError('Disk permission error saving note file')).toBe(
+      'Could not save note file. Please try again.',
+    );
   });
 
   it('queues rapid consecutive ApplyPatchOps in FIFO order without dropping earlier patches', async () => {
@@ -1028,6 +1034,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       'Could not reach server. Check the address or Wi-Fi.',
       'Could not copy notes.',
       'Could not save file on this tablet.',
+      'Could not save note file. Please try again.',
     ];
 
     for (const message of approvedMessages) {
@@ -1123,5 +1130,217 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
     expect(document.activeElement).toBe(courseOptsBtn);
+  });
+
+  it('renders AudioPlayerBar and hides TranscriptStrip during PAUSED break-time playback', async () => {
+    const { el } = mountShell(false);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hook = (
+      window as unknown as {
+        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+      }
+    ).__voiceNoteMock;
+
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [
+            {
+              id: 'c_p',
+              title: 'Systems',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_p',
+          lectures: [
+            {
+              id: 'lec_paused',
+              courseId: 'c_p',
+              title: 'Paused Lecture',
+              startedAt: 1,
+              endedAt: null,
+              durationMs: 90_000,
+              audioPath: '/tmp/master.ogg',
+              status: 'PAUSED',
+            },
+          ],
+          activeLectureId: 'lec_paused',
+          blocks: [
+            {
+              id: 'b_p1',
+              lectureId: 'lec_paused',
+              sortKey: 'a0',
+              type: 'paragraph',
+              contentMd: 'Break review point',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 12_000,
+              audioEndMs: 18_000,
+              status: 'stable',
+              supersededBy: null,
+              revision: 1,
+              updatedAt: 1,
+            },
+          ],
+          revision: 1,
+          theme: 'light',
+          settings: {
+            baseUrl: 'http://127.0.0.1:8045/v1',
+            apiKey: 'sk-test',
+            liveModel: 'gemini-4-hydrogen-low',
+            consolidatorModel: 'gemini-4-hydrogen-medium',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+          },
+          audioStatus: {
+            lectureId: 'lec_paused',
+            captureState: 'PAUSED',
+            elapsedMs: 20_000,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    // Before playback starts, TranscriptStrip is visible and AudioPlayerBar is hidden
+    expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
+    expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
+
+    // PlaybackProgress opens AudioPlayerBar and hides TranscriptStrip so they never overlap
+    await act(async () => {
+      hook.pushKotlinMessage({
+        type: 'PlaybackProgress',
+        requestId: null,
+        payload: {
+          lectureId: 'lec_paused',
+          positionMs: 12_000,
+          durationMs: 90_000,
+          isPlaying: true,
+          speed: 1.0,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('[aria-label="Audio player"]')).not.toBeNull();
+    expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
+    expect(el.querySelector('[aria-label="Live audio text"]')).toBeNull();
+  });
+
+  it('does not emit SearchQuery on whitespace-only sidebar search input and renders failed file ExportResult message verbatim', async () => {
+    vi.useFakeTimers();
+    const sent: unknown[] = [];
+    const transport = {
+      send: (msg: unknown) => sent.push(msg),
+      subscribe: (listener: (msg: unknown) => void) => {
+        setTimeout(() => {
+          listener({
+            type: 'HydrateState',
+            payload: {
+              courses: [
+                {
+                  id: 'c_1',
+                  title: 'Algorithms',
+                  colorHex: '#2563EB',
+                  glossaryHint: '',
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ],
+              activeCourseId: 'c_1',
+              lectures: [
+                {
+                  id: 'l_1',
+                  courseId: 'c_1',
+                  title: 'Lec 1',
+                  startedAt: 1,
+                  endedAt: 2,
+                  durationMs: 1000,
+                  audioPath: '',
+                  status: 'COMPLETED',
+                },
+              ],
+              activeLectureId: 'l_1',
+              blocks: [],
+              revision: 1,
+              theme: 'light',
+              settings: {
+                baseUrl: 'http://127.0.0.1:8045/v1',
+                apiKey: 'sk-test',
+                liveModel: 'gemini-4-hydrogen-low',
+                consolidatorModel: 'gemini-4-hydrogen-medium',
+                cfAccessClientId: '',
+                cfAccessClientSecret: '',
+                theme: 'light',
+              },
+              audioStatus: {
+                lectureId: null,
+                captureState: 'IDLE',
+                elapsedMs: 0,
+                rmsDb: -60,
+                pendingChunks: 0,
+                isSilenced: false,
+              },
+              permissions: {
+                microphoneGranted: true,
+                notificationsGranted: true,
+                batteryUnrestricted: true,
+              },
+            },
+          });
+          listener({
+            type: 'ExportResult',
+            payload: {
+              ok: false,
+              mode: 'file',
+              message: 'Could not save note file. Please try again.',
+            },
+          });
+        }, 0);
+        return () => {};
+      },
+    };
+
+    const customBridge = new NativeBridge(transport as never);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<WorkspaceShell bridge={customBridge} />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+    });
+
+    expect(container.textContent).toContain('Could not save note file. Please try again.');
+    expect(container.textContent).not.toContain('Could not reach server');
+
+    const searchInput = container.querySelector('#sidebar-search') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, '   ');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(250);
+    });
+
+    expect(sent.some((m) => (m as { type?: string }).type === 'SearchQuery')).toBe(false);
+    customBridge.dispose();
   });
 });
