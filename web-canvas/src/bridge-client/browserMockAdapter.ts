@@ -390,6 +390,7 @@ export class BrowserMockAdapter implements TransportPort {
         };
         this.liveStep = 0;
         this.emitHydrate(message.requestId ?? null);
+        this.emitPlayback();
         this.emitAudioStatus();
         this.startLiveSimulation(lecture.id);
         break;

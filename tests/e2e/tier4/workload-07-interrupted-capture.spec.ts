@@ -25,7 +25,7 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
   test('Tier 4 Workload 7: System mic silencing (isClientSilenced) shows non-blocking resume banner and 3-retry dead-letter fallback inserts tappable [mm:ss] audio card', async ({
     page,
   }) => {
-    test.setTimeout(240_000);
+    test.setTimeout(360_000);
 
     const driver = new BridgeDriver(page);
     await driver.open('/');

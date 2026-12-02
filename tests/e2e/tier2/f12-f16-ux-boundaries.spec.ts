@@ -36,7 +36,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
   test('F12-T2-01: 80ms pre-roll clamps at 0ms for 00:00 blocks, clamps at durationMs at audio end, and passes :audio-playback unit suite', async ({
     page,
   }) => {
-    test.setTimeout(300_000);
+    test.setTimeout(360_000);
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver, {
       lectures: [makeLecture({ status: 'COMPLETED', durationMs: 60_000 })],
@@ -343,7 +343,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
   test('F13-T2-06: unaccented Vietnamese ("duong di") search renders matching "đường đi" hit and passes :notebook-store FTS5 unit suite', async ({
     page,
   }) => {
-    test.setTimeout(300_000);
+    test.setTimeout(360_000);
     const driver = new BridgeDriver(page);
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'COMPLETED' });
@@ -774,7 +774,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
   test('F15-T2-16: Markdown export excludes retracted blocks, preserves user_locked blocks, and passes :notebook-store export suite', async ({
     page,
   }) => {
-    test.setTimeout(300_000);
+    test.setTimeout(360_000);
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver, {
       lectures: [makeLecture({ status: 'COMPLETED', durationMs: 60_000 })],

@@ -6,6 +6,7 @@ import {
   WebMessagePortAdapter,
   type BridgeState,
 } from './index';
+import { readSavedAnchor, writeSavedAnchor } from './anchorStorage';
 import type { TransportPort } from './transport';
 import type { KotlinToWebMessage, NoteBlock, WebToKotlinMessage } from './types';
 
@@ -260,6 +261,50 @@ describe('BrowserMockAdapter', () => {
     expect(failedConn?.type).toBe('TestConnectionResult');
     if (failedConn?.type === 'TestConnectionResult') {
       expect(failedConn.payload.ok).toBe(false);
+    }
+
+    adapter.dispose();
+  });
+
+  it('emits PlaybackProgress with lectureId=null immediately on StartLecture when a previous lecture was playing back', () => {
+    const adapter = new BrowserMockAdapter({
+      targetWindow: window,
+      autoInstallHook: false,
+      seedDemo: true,
+    });
+    const events: KotlinToWebMessage[] = [];
+    adapter.subscribe((msg) => events.push(msg));
+
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    const initialHydrate = events.find((e) => e.type === 'HydrateState');
+    expect(initialHydrate?.type).toBe('HydrateState');
+    const courseId =
+      initialHydrate?.type === 'HydrateState' ? (initialHydrate.payload.activeCourseId ?? '') : '';
+    const prevLectureId =
+      initialHydrate?.type === 'HydrateState' ? (initialHydrate.payload.activeLectureId ?? '') : '';
+    expect(courseId).not.toBe('');
+    expect(prevLectureId).not.toBe('');
+
+    adapter.send({
+      type: 'SeekAudio',
+      payload: { lectureId: prevLectureId, positionMs: 14_000 },
+    });
+    const activePlayback = events.filter((e) => e.type === 'PlaybackProgress').at(-1);
+    expect(activePlayback?.type).toBe('PlaybackProgress');
+    if (activePlayback?.type === 'PlaybackProgress') {
+      expect(activePlayback.payload.lectureId).toBe(prevLectureId);
+      expect(activePlayback.payload.isPlaying).toBe(true);
+    }
+
+    events.length = 0;
+    adapter.send({ type: 'StartLecture', payload: { courseId, title: 'New Live Lecture' } });
+
+    const clearedPlayback = events.filter((e) => e.type === 'PlaybackProgress').at(-1);
+    expect(clearedPlayback).toBeDefined();
+    expect(clearedPlayback?.type).toBe('PlaybackProgress');
+    if (clearedPlayback?.type === 'PlaybackProgress') {
+      expect(clearedPlayback.payload.lectureId).toBeNull();
+      expect(clearedPlayback.payload.isPlaying).toBe(false);
     }
 
     adapter.dispose();
@@ -954,5 +999,187 @@ describe('NativeBridge', () => {
     bridge3.start();
     expect(transport3.sent[0]).toEqual({ type: 'Ready', payload: { anchorBlockId: null } });
     bridge3.dispose();
+  });
+
+  it('cancels pending debounced saveAnchor when stopLecture(lectureId) is called within 300ms', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    bridge.start();
+
+    bridge.saveAnchor('l1', 'b4');
+    vi.advanceTimersByTime(50);
+    bridge.stopLecture('l1');
+    vi.advanceTimersByTime(350);
+
+    expect(readSavedAnchor()).toBeNull();
+    expect(transport.sent.filter((m) => m.type === 'SaveAnchor')).toHaveLength(0);
+    bridge.dispose();
+  });
+
+  it('cancels pending debounced saveAnchor when deleteLecture(lectureId) is called within 300ms', () => {
+    const transport = new MemoryTransport();
+    const bridge = new NativeBridge(transport);
+    bridge.start();
+
+    bridge.saveAnchor('l1', 'b4');
+    vi.advanceTimersByTime(50);
+    bridge.deleteLecture('l1');
+    vi.advanceTimersByTime(350);
+
+    expect(readSavedAnchor()).toBeNull();
+    expect(transport.sent.filter((m) => m.type === 'SaveAnchor')).toHaveLength(0);
+    bridge.dispose();
+  });
+
+  it('clears pendingRestoreAnchor, pending anchor timer, and savedAnchor on deleteCourse and HydrateState with activeLectureId=null', () => {
+    const transport1 = new MemoryTransport();
+    const bridge1 = new NativeBridge(transport1);
+    bridge1.start();
+
+    transport1.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [
+          {
+            id: 'c_1',
+            title: 'Algorithms',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        activeCourseId: 'c_1',
+        lectures: [
+          {
+            id: 'l1',
+            courseId: 'c_1',
+            title: 'Lecture 1',
+            startedAt: 1,
+            endedAt: 2,
+            durationMs: 1000,
+            audioPath: '',
+            status: 'COMPLETED',
+          },
+        ],
+        activeLectureId: 'l1',
+        blocks: [makeBlock({ id: 'b4', lectureId: 'l1' })],
+        revision: 1,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: null,
+          captureState: 'IDLE',
+          elapsedMs: 0,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+
+    writeSavedAnchor('l1', 'b4');
+    bridge1.saveAnchor('l1', 'b4');
+    vi.advanceTimersByTime(50);
+    bridge1.deleteCourse('c_1');
+    vi.advanceTimersByTime(350);
+
+    expect(readSavedAnchor()).toBeNull();
+    expect(transport1.sent.filter((m) => m.type === 'SaveAnchor')).toHaveLength(0);
+    bridge1.dispose();
+
+    // HydrateState with activeLectureId === null clears pendingRestoreAnchor & savedAnchor
+    writeSavedAnchor('l1', 'b4');
+    const transport2 = new MemoryTransport();
+    const bridge2 = new NativeBridge(transport2);
+    bridge2.start();
+    expect(transport2.sent[0]).toEqual({ type: 'Ready', payload: { anchorBlockId: 'b4' } });
+
+    transport2.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: null,
+        blocks: [],
+        revision: 2,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: null,
+          captureState: 'IDLE',
+          elapsedMs: 0,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+    expect(readSavedAnchor()).toBeNull();
+
+    // Subsequent HydrateState for l1 must NOT restore the cleared anchor
+    transport2.emit({
+      type: 'HydrateState',
+      payload: {
+        courses: [],
+        activeCourseId: 'c_1',
+        lectures: [],
+        activeLectureId: 'l1',
+        blocks: [makeBlock({ id: 'b4', lectureId: 'l1' })],
+        revision: 3,
+        theme: 'light',
+        settings: {
+          baseUrl: 'http://127.0.0.1:8045/v1',
+          apiKey: 'sk-test',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: '',
+          cfAccessClientSecret: '',
+          theme: 'light',
+        },
+        audioStatus: {
+          lectureId: null,
+          captureState: 'IDLE',
+          elapsedMs: 0,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+    expect(bridge2.getSnapshot().restoreAnchorBlockId).toBeNull();
+    bridge2.dispose();
   });
 });

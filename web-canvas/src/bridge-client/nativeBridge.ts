@@ -215,6 +215,7 @@ export class NativeBridge {
   private readonly patchListeners = new Set<PatchListener>();
   private unsubTransport: (() => void) | null = null;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingAnchorLectureId: string | null = null;
   private pendingRestoreAnchor: { lectureId: string | null; blockId: string } | null = null;
   private started = false;
 
@@ -235,10 +236,7 @@ export class NativeBridge {
   }
 
   dispose(): void {
-    if (this.anchorTimer) {
-      clearTimeout(this.anchorTimer);
-      this.anchorTimer = null;
-    }
+    this.cancelPendingAnchor();
     this.pendingRestoreAnchor = null;
     this.unsubTransport?.();
     this.unsubTransport = null;
@@ -280,6 +278,24 @@ export class NativeBridge {
   }
 
   deleteCourse(courseId: string): void {
+    const courseLectureIds = new Set(
+      this.state.lectures.filter((l) => l.courseId === courseId).map((l) => l.id),
+    );
+    if (this.state.activeCourseId === courseId && this.state.activeLectureId) {
+      courseLectureIds.add(this.state.activeLectureId);
+    }
+    for (const lecId of courseLectureIds) {
+      this.cancelPendingAnchor(lecId);
+      clearSavedAnchor(lecId);
+      if (this.pendingRestoreAnchor?.lectureId === lecId) {
+        this.pendingRestoreAnchor = null;
+      }
+    }
+    if (this.state.activeCourseId === courseId) {
+      this.cancelPendingAnchor();
+      clearSavedAnchor();
+      this.pendingRestoreAnchor = null;
+    }
     this.transport.send({ type: 'DeleteCourse', payload: { courseId } });
   }
 
@@ -288,6 +304,7 @@ export class NativeBridge {
   }
 
   deleteLecture(lectureId: string): void {
+    this.cancelPendingAnchor(lectureId);
     clearSavedAnchor(lectureId);
     if (this.pendingRestoreAnchor?.lectureId === lectureId) {
       this.pendingRestoreAnchor = null;
@@ -308,6 +325,7 @@ export class NativeBridge {
   }
 
   stopLecture(lectureId: string): void {
+    this.cancelPendingAnchor(lectureId);
     clearSavedAnchor(lectureId);
     if (this.pendingRestoreAnchor?.lectureId === lectureId) {
       this.pendingRestoreAnchor = null;
@@ -429,11 +447,11 @@ export class NativeBridge {
   }
 
   saveAnchor(lectureId: string, blockId: string | null): void {
-    if (this.anchorTimer) {
-      clearTimeout(this.anchorTimer);
-    }
+    this.cancelPendingAnchor();
+    this.pendingAnchorLectureId = lectureId;
     this.anchorTimer = setTimeout(() => {
       this.anchorTimer = null;
+      this.pendingAnchorLectureId = null;
       if (blockId) {
         writeSavedAnchor(lectureId, blockId);
       } else {
@@ -441,6 +459,16 @@ export class NativeBridge {
       }
       this.transport.send({ type: 'SaveAnchor', payload: { lectureId, blockId } });
     }, 300);
+  }
+
+  private cancelPendingAnchor(lectureId?: string): void {
+    if (!this.anchorTimer) return;
+    if (lectureId !== undefined && this.pendingAnchorLectureId !== lectureId) {
+      return;
+    }
+    clearTimeout(this.anchorTimer);
+    this.anchorTimer = null;
+    this.pendingAnchorLectureId = null;
   }
 
   clearRestoreAnchor(): void {
@@ -477,6 +505,10 @@ export class NativeBridge {
             restoreAnchorBlockId = this.pendingRestoreAnchor.blockId;
           }
           this.pendingRestoreAnchor = null;
+        } else if (p.activeLectureId === null) {
+          this.cancelPendingAnchor();
+          this.pendingRestoreAnchor = null;
+          clearSavedAnchor();
         }
         this.setState({
           hydrated: true,

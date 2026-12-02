@@ -27,7 +27,7 @@ export default defineConfig({
     'tier4/**/*.spec.ts',
   ],
   fullyParallel: false,
-  workers: process.env.CI ? 2 : 4,
+  workers: process.env.E2E_WORKERS ? Math.max(1, Number(process.env.E2E_WORKERS)) : 2,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   timeout: 120_000,

@@ -1692,4 +1692,35 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
     expect(el.querySelector('[data-testid="live-transcript-text"]')).toBeNull();
   });
+
+  it('closes AudioPlayerBar and reveals TranscriptStrip immediately when StartLecture is triggered while playing back an existing lecture', async () => {
+    vi.useFakeTimers();
+    const { el, bridge: b } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const tsBtn = el.querySelector('button[aria-label="Play audio from 00:14"]') as HTMLButtonElement;
+    expect(tsBtn).not.toBeNull();
+    act(() => {
+      tsBtn.click();
+    });
+
+    expect(b.getSnapshot().playback.lectureId).toBe('lec_avl');
+    expect(el.querySelector('[aria-label="Audio player"]')).not.toBeNull();
+
+    const startBtn = Array.from(el.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    expect(startBtn).toBeDefined();
+
+    act(() => {
+      startBtn.click();
+    });
+
+    expect(b.getSnapshot().audioStatus.captureState).toBe('RECORDING');
+    expect(b.getSnapshot().playback.lectureId).toBeNull();
+    expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
+    expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
+  });
 });
