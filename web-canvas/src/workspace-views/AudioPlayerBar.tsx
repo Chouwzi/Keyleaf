@@ -1,9 +1,11 @@
-import type { PlaybackProgress } from '../bridge-client/types';
+import type { AppTheme, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, CustomSelect, CustomSlider, Icon } from '../ui-primitives';
+import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 
 export interface AudioPlayerBarProps {
   playback: PlaybackProgress;
+  theme?: AppTheme;
   onTogglePlayPause: (lectureId: string) => void;
   onSeek: (lectureId: string, positionMs: number) => void;
   onChangeSpeed: (speed: number) => void;
@@ -26,6 +28,7 @@ function spokenTime(ms: number): string {
 
 export function AudioPlayerBar({
   playback,
+  theme = 'light',
   onTogglePlayPause,
   onSeek,
   onChangeSpeed,
@@ -49,6 +52,13 @@ export function AudioPlayerBar({
         borderTop: '1px solid var(--border-hairline)',
       }}
     >
+      <FluidSoundVisualizer
+        active={playback.isPlaying}
+        rmsDb={playback.isPlaying ? -20 : -60}
+        theme={theme}
+        variant="inline"
+      />
+
       <CustomButton
         variant="icon"
         aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}

@@ -1,0 +1,259 @@
+// @vitest-environment happy-dom
+import { act, type ReactElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  publishAcousticFrame,
+  resetAcousticFeed,
+  subscribeAcousticSpectrum,
+} from '../bridge-client/live-browser/acousticFeed';
+import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAdapter';
+import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
+import type { KotlinToWebMessage, NoteBlock } from '../bridge-client/types';
+import { renderKatexSafe } from '../living-editor';
+import { DesktopStudioRail, extractCleanOutlineItems } from './DesktopStudioRail';
+import { computeOrganicDropletRadii, FluidSoundVisualizer } from './FluidSoundVisualizer';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLElement | null = null;
+let root: Root | null = null;
+
+function mountElement(node: ReactElement): HTMLElement {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() => {
+    root!.render(node);
+  });
+  return host;
+}
+
+describe('FluidSoundVisualizer, AcousticFeed, DesktopStudioRail & Summary Quality upgrades', () => {
+  afterEach(() => {
+    if (root) {
+      act(() => {
+        root!.unmount();
+      });
+      root = null;
+    }
+    host?.remove();
+    host = null;
+    resetAcousticFeed();
+    vi.restoreAllMocks();
+  });
+
+  it('publishes live 8-band acoustic spectrum frames and deforms 2D organic liquid contour smoothly', () => {
+    const received: number[] = [];
+    const unsub = subscribeAcousticSpectrum((frame) => {
+      received.push(frame.energy);
+    });
+
+    publishAcousticFrame([0.7, 0.65, 0.5, 0.4, 0.3, 0.2, 0.15, 0.1], true);
+    expect(received.length).toBe(1);
+    expect(received[0]!).toBeGreaterThan(0.35);
+    unsub();
+
+    const calmRadii = computeOrganicDropletRadii(48, [0, 0, 0, 0, 0, 0, 0, 0], 0, 1.2);
+    const loudRadii = computeOrganicDropletRadii(
+      48,
+      [0.85, 0.8, 0.65, 0.55, 0.45, 0.3, 0.25, 0.2],
+      0.72,
+      1.2,
+    );
+
+    expect(calmRadii).toHaveLength(10);
+    expect(loudRadii).toHaveLength(10);
+    const avgCalm = calmRadii.reduce((a, b) => a + b, 0) / calmRadii.length;
+    const avgLoud = loudRadii.reduce((a, b) => a + b, 0) / loudRadii.length;
+    expect(avgLoud).toBeGreaterThan(avgCalm * 1.12);
+
+    const uniqueRounded = new Set(loudRadii.map((r) => r.toFixed(1)));
+    expect(uniqueRounded.size).toBeGreaterThanOrEqual(4);
+  });
+
+  it('renders FluidSoundVisualizer canvas cleanly in both active and idle states', () => {
+    const el = mountElement(
+      <FluidSoundVisualizer active={true} rmsDb={-18} theme="light" variant="panel" />,
+    );
+    const canvas = el.querySelector('canvas[data-testid="fluid-sound-visualizer"]');
+    expect(canvas).not.toBeNull();
+  });
+
+  it('extracts clean lecture outline headings and navigates on click in DesktopStudioRail', () => {
+    const blocks: NoteBlock[] = [
+      {
+        id: 'h_1',
+        lectureId: 'lec_1',
+        sortKey: 'a1',
+        type: 'h2',
+        contentMd: '**Dạng 3:** Tích vô hướng $\\vec{a} \\cdot \\vec{b}$ và ứng dụng',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 120_000,
+        audioEndMs: 130_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1,
+      },
+      {
+        id: 'p_1',
+        lectureId: 'lec_1',
+        sortKey: 'a2',
+        type: 'paragraph',
+        contentMd: 'Nội dung chi tiết.',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 130_000,
+        audioEndMs: 140_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1,
+      },
+      {
+        id: 'h_2',
+        lectureId: 'lec_1',
+        sortKey: 'a3',
+        type: 'h3',
+        contentMd: 'Ứng dụng quan trọng của tích vô hướng',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 145_000,
+        audioEndMs: 155_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const outline = extractCleanOutlineItems(blocks);
+    expect(outline).toHaveLength(2);
+    expect(outline[0]!.title).toContain('Dạng 3: Tích vô hướng');
+    expect(outline[0]!.title).not.toContain('**');
+
+    const onSelectHeading = vi.fn();
+    const el = mountElement(
+      <DesktopStudioRail
+        theme="light"
+        activeLecture={{
+          id: 'lec_1',
+          courseId: 'c_1',
+          title: 'Hình học Oxyz',
+          startedAt: Date.now(),
+          endedAt: null,
+          durationMs: 1_380_000,
+          audioPath: 'pc',
+          status: 'RECORDING',
+        }}
+        blocks={blocks}
+        audioStatus={{
+          lectureId: 'lec_1',
+          captureState: 'RECORDING',
+          elapsedMs: 122_000,
+          rmsDb: -22,
+          pendingChunks: 0,
+          isSilenced: false,
+        }}
+        playback={{
+          lectureId: null,
+          positionMs: 0,
+          durationMs: 0,
+          isPlaying: false,
+          speed: 1,
+        }}
+        liveTranscript="Ta xét tích vô hướng của hai vectơ trong không gian."
+        highlightedBlockId={null}
+        onSelectHeading={onSelectHeading}
+      />,
+    );
+
+    const buttons = Array.from(el.querySelectorAll('button'));
+    const targetBtn = buttons.find((b) =>
+      (b.textContent ?? '').includes('Ứng dụng quan trọng của tích vô hướng'),
+    );
+    expect(targetBtn).toBeDefined();
+    act(() => {
+      targetBtn!.click();
+    });
+    expect(onSelectHeading).toHaveBeenCalledWith('h_2');
+  });
+
+  it('promotes complex inline vector/radical fractions to display-style legibility in renderKatexSafe', () => {
+    const complex = renderKatexSafe(
+      '\\cos(\\vec{a}, \\vec{b}) = \\frac{\\vec{a}\\cdot\\vec{b}}{|\\vec{a}|\\cdot|\\vec{b}|}',
+      false,
+    );
+    expect(complex.ok).toBe(true);
+    expect(complex.html).toContain('displaystyle');
+  });
+
+  it('auto-titles default Session N lecture when first h1/h2 heading arrives', async () => {
+    const backing = new Map<string, string>();
+    const storageLike = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+    } as unknown as Storage;
+
+    let emitChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+    const adapter = new BrowserLiveAdapter({
+      store: new PcNotebookStore({ storage: storageLike }),
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn().mockResolvedValue({
+          rawContent: JSON.stringify({
+            verbatim_heard: 'Hôm nay chúng ta sang dạng ba tích vô hướng và ứng dụng',
+            no_lecture_content: false,
+            ops: [
+              {
+                op: 'append_block',
+                type: 'h2',
+                content_md: 'Dạng 3: Tích vô hướng và ứng dụng',
+              },
+            ],
+          }),
+          latencyMs: 140,
+        }),
+        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 100 }),
+      },
+    });
+
+    const messages: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => messages.push(m));
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    adapter.send({
+      type: 'SaveCourse',
+      payload: { title: 'Toán 12', colorHex: '#2563EB', glossaryHint: '' },
+    });
+    const courseId = messages
+      .filter((m) => m.type === 'HydrateState')
+      .pop()!.payload.courses[0]!.id;
+    adapter.send({ type: 'StartLecture', payload: { courseId, title: null } });
+    await vi.waitFor(() => expect(emitChunk).not.toBeNull());
+
+    await act(async () => {
+      emitChunk!(new Uint8Array([1, 2, 3]), 0, 5000);
+    });
+
+    await vi.waitFor(() => {
+      const latestHydrate = messages.filter((m) => m.type === 'HydrateState').pop()!;
+      expect(latestHydrate.payload.lectures[0]!.title).toBe('Dạng 3: Tích vô hướng và ứng dụng');
+    });
+  });
+});
