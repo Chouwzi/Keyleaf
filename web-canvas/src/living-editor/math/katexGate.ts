@@ -39,6 +39,14 @@ function stripBalancedMathDelimiters(trimmed: string): string {
   return trimmed;
 }
 
+function promoteComplexInlineFractions(trimmed: string, displayMode: boolean): string {
+  if (displayMode) return trimmed;
+  if (!trimmed.includes('\\frac{')) return trimmed;
+  const hasNestedSymbols = /\\(?:vec|overrightarrow|sqrt|sum|int|lim|prod)\b|[|^_]/.test(trimmed);
+  if (!hasNestedSymbols) return trimmed;
+  return trimmed.replace(/(?<!\\[dt])\\frac\{/g, '\\dfrac{');
+}
+
 export function renderKatexSafe(tex: string, displayMode: boolean): KatexRenderResult {
   const trimmed = stripBalancedMathDelimiters(tex.trim());
   if (!trimmed) {
@@ -47,8 +55,9 @@ export function renderKatexSafe(tex: string, displayMode: boolean): KatexRenderR
       html: `<code class="vn-math-fallback"> </code>`,
     };
   }
+  const renderInput = promoteComplexInlineFractions(trimmed, displayMode);
   try {
-    const html = katex.renderToString(trimmed, {
+    const html = katex.renderToString(renderInput, {
       displayMode,
       throwOnError: true,
       strict: false,

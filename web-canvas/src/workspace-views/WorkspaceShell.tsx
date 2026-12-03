@@ -17,6 +17,7 @@ import { AudioPlayerBar } from './AudioPlayerBar';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
 import { CourseDialog } from './CourseDialog';
 import { CourseSidebar } from './CourseSidebar';
+import { DesktopStudioRail } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { LectureHeader } from './LectureHeader';
 import { SettingsDialog } from './SettingsDialog';
@@ -27,27 +28,31 @@ export interface WorkspaceShellProps {
   bridge: NativeBridge;
 }
 
-function useMediaMinWidth960(): boolean {
+function useMediaMinWidth(minWidthPx: number, ssrFallback: boolean): boolean {
+  const query = `(min-width: ${minWidthPx}px)`;
   const [matches, setMatches] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
-    return window.matchMedia('(min-width: 960px)').matches;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return ssrFallback;
+    }
+    return window.matchMedia(query).matches;
   });
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mql = window.matchMedia('(min-width: 960px)');
+    const mql = window.matchMedia(query);
     setMatches(mql.matches);
     const handler = (event: MediaQueryListEvent) => setMatches(event.matches);
     mql.addEventListener?.('change', handler);
     return () => mql.removeEventListener?.('change', handler);
-  }, []);
+  }, [query]);
 
   return matches;
 }
 
 export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const state = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
-  const isWide = useMediaMinWidth960();
+  const isWide = useMediaMinWidth(960, true);
+  const isDesktop = useMediaMinWidth(1280, false);
   const isCompact = !isWide;
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => isWide);
@@ -164,6 +169,18 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     },
     [bridge],
   );
+
+  const handleSelectHeading = useCallback((blockId: string) => {
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedBlockId(blockId);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedBlockId((curr) => (curr === blockId ? null : curr));
+    }, 1500);
+  }, []);
 
   const handleSaveAnchor = useCallback(
     (lectureId: string, blockId: string | null) => {
@@ -326,7 +343,16 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             />
           ) : (
             <>
-              {showListeningEmpty ? <EmptyWorkspaceState variant="listening-empty" /> : null}
+              {showListeningEmpty ? (
+                <EmptyWorkspaceState
+                  variant="listening-empty"
+                  theme={state.theme}
+                  rmsDb={state.audioStatus.rmsDb}
+                  isRecordingActive={
+                    state.audioStatus.captureState === 'RECORDING' && !state.audioStatus.isSilenced
+                  }
+                />
+              ) : null}
               <div
                 className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                 aria-hidden={showListeningEmpty ? 'true' : undefined}
@@ -357,11 +383,18 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           )}
         </main>
 
-        <TranscriptStrip visible={isCapturing && !showPlayer} text={state.liveTranscript} />
+        <TranscriptStrip
+          visible={isCapturing && !showPlayer}
+          text={state.liveTranscript}
+          active={state.audioStatus.captureState === 'RECORDING' && !state.audioStatus.isSilenced}
+          rmsDb={state.audioStatus.rmsDb}
+          theme={state.theme}
+        />
 
         {showPlayer ? (
           <AudioPlayerBar
             playback={state.playback}
+            theme={state.theme}
             onTogglePlayPause={(lectureId) => bridge.togglePlayPause(lectureId)}
             onSeek={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
             onChangeSpeed={(speed) => bridge.setPlaybackSpeed(speed)}
@@ -369,6 +402,19 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           />
         ) : null}
       </div>
+
+      {isDesktop && activeLecture ? (
+        <DesktopStudioRail
+          theme={state.theme}
+          activeLecture={activeLecture}
+          blocks={state.blocks}
+          audioStatus={state.audioStatus}
+          playback={state.playback}
+          liveTranscript={state.liveTranscript}
+          highlightedBlockId={highlightedBlockId}
+          onSelectHeading={handleSelectHeading}
+        />
+      ) : null}
 
       <CourseDialog
         open={courseDialogOpen}

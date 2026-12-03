@@ -1,4 +1,11 @@
 import { expect, test } from '@playwright/test';
+import {
+  assertCustomControlsOnly,
+  assertLightDarkContrast,
+  assertPageZeroEmojis,
+  assertPageZeroJargon,
+  assertTouchTargets,
+} from '../helpers/ui-audit';
 
 test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
   test('T5-05: Real PC browser mode captures WebAudio WAV chunks, calls AI via /__ai_proxy, renders live blocks, and persists across reload', async ({
@@ -151,5 +158,41 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     await expect(
       page.locator('.ProseMirror').getByText('Định lý Cơ bản của Giải tích'),
     ).toBeVisible({ timeout: 10_000 });
+  });
+
+  test('T5-06: Desktop 1920x1080 3-pane studio layout renders 2D liquid sound visualizer, interactive outline, and passes Light/Dark UX audits', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.goto('/?demo=1');
+
+    // Desktop right rail ("Lecture overview") and Section outline must be visible at 1920x1080
+    const overviewRail = page.locator('aside[aria-label="Lecture overview"]');
+    await expect(overviewRail).toBeVisible();
+    await expect(overviewRail.getByText('Outline')).toBeVisible();
+
+    // Verify 2D FluidSoundVisualizer canvas draws actual non-transparent pixels
+    const hasDrawnPixels = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>(
+        'canvas[data-testid="fluid-sound-visualizer"]',
+      );
+      if (!canvas) return false;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let nonZeroAlpha = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        if ((data[i] ?? 0) > 0) nonZeroAlpha += 1;
+      }
+      return nonZeroAlpha > 200;
+    });
+    expect(hasDrawnPixels).toBe(true);
+
+    // Run full UX-1..UX-6 audits at 1920x1080 across Light & Dark themes
+    await assertPageZeroJargon(page);
+    await assertPageZeroEmojis(page);
+    await assertCustomControlsOnly(page);
+    await assertTouchTargets(page);
+    await assertLightDarkContrast(page, { toggleThemes: true });
   });
 });
