@@ -39,9 +39,9 @@ BLOCK TYPES:
 Inline Markdown allowed: **bold**, *italic*, `inline code`, [label](https://url).
 
 RULES:
-1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, mic bumps, or isolated filler sounds). Whenever the speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content or casual/conversational speech), set "no_lecture_content": false and capture or summarize it cleanly into structured blocks.
-2. Never modify blocks marked user_locked.
-3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math/fence block instead of starting a new block.
+1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, mic bumps, or isolated filler sounds). Whenever the speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content or casual/conversational speech), set "no_lecture_content": false and capture it thoroughly into structured blocks.
+2. Completeness & Depth: NEVER over-compress explanations into cryptic fragments. Capture 100% of substantive spoken details: full problem statements with all given values/coordinates/hypotheses, definitions, underlying intuition ("why" something holds), complete step-by-step derivations, examples, edge cases, and warnings/tips.
+3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math/fence block instead of starting a new block. Never modify blocks marked user_locked.
 4. Only use "retract_block" (optionally with "replacement") when the speaker genuinely corrects or retracts an earlier statement.
 5. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group short algebraic steps of the same derivation together instead of splitting every trivial step into separate single-line bullets, and use standalone "math" blocks (or \dfrac) for multi-story fractions so formulas remain legible.
 

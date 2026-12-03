@@ -1,4 +1,9 @@
 import { setActiveAcousticAnalyser } from './acousticFeed';
+import {
+  buildStudioVoiceGraph,
+  ClassroomVadClassifier,
+  normalizeSpeechSamples,
+} from './pcAudioDsp';
 
 export function downsampleTo16kHz(
   samples: Float32Array,
@@ -116,18 +121,19 @@ export class VadChunkSegmenter {
   private readonly sampleRate: number;
   private readonly onChunk: (chunk: SegmentedAudioChunk) => void;
   private readonly onIdleSilence?: (silenceDurationMs: number) => void;
+  private readonly classifier = new ClassroomVadClassifier();
 
   private readonly preRollFrames: Float32Array[] = [];
-  private readonly maxPreRollFrames = 8; // ~256ms at 32ms/frame
+  private readonly maxPreRollFrames = 15; // ~480ms at 32ms/frame boundary overlap
   private activeBuffers: Float32Array[] = [];
   private activeSamplesCount = 0;
   private chunkStartMs = 0;
   private totalSamplesProcessed = 0;
   private inSpeech = false;
+  private voicedSpeechMs = 0;
   private trailingSilenceMs = 0;
   private continuousSilenceMs = 0;
   private idleSilenceFired = false;
-  private noiseFloorRms = 0.002;
 
   constructor(options: VadChunkSegmenterOptions) {
     this.sampleRate = options.sampleRate ?? 16_000;
@@ -146,18 +152,18 @@ export class VadChunkSegmenter {
     const frameStartMs = Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
     this.totalSamplesProcessed += frameCopy.length;
 
-    let sumSq = 0;
-    for (let i = 0; i < frameCopy.length; i += 1) {
-      sumSq += frameCopy[i]! * frameCopy[i]!;
-    }
-    const rms = Math.sqrt(sumSq / frameCopy.length);
-    const onsetThreshold = Math.max(0.011, this.noiseFloorRms * 2.4);
-    const sustainThreshold = Math.max(0.0065, this.noiseFloorRms * 1.65);
-    const isSpeech = this.inSpeech ? rms >= sustainThreshold : rms >= onsetThreshold;
+    const { isSpeech } = this.classifier.evaluateFrame(
+      frameCopy,
+      this.sampleRate,
+      this.inSpeech,
+      this.trailingSilenceMs,
+    );
 
     if (!this.inSpeech) {
       if (isSpeech) {
         this.inSpeech = true;
+        this.voicedSpeechMs =
+          frameMs * Math.max(1, this.classifier.getConsecutiveSpeechFrames());
         this.trailingSilenceMs = 0;
         this.continuousSilenceMs = 0;
         this.idleSilenceFired = false;
@@ -168,10 +174,6 @@ export class VadChunkSegmenter {
         this.activeSamplesCount = preRollSamples + frameCopy.length;
         this.preRollFrames.length = 0;
       } else {
-        this.noiseFloorRms = Math.max(
-          0.0005,
-          Math.min(0.025, this.noiseFloorRms * 0.85 + rms * 0.15),
-        );
         this.preRollFrames.push(frameCopy);
         if (this.preRollFrames.length > this.maxPreRollFrames) {
           this.preRollFrames.shift();
@@ -191,20 +193,29 @@ export class VadChunkSegmenter {
     const chunkDurationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
 
     if (isSpeech) {
+      this.voicedSpeechMs += frameMs;
       this.trailingSilenceMs = 0;
       this.continuousSilenceMs = 0;
       this.idleSilenceFired = false;
     } else {
       this.trailingSilenceMs += frameMs;
       this.continuousSilenceMs += frameMs;
+      if (this.voicedSpeechMs < 220 && this.trailingSilenceMs >= 320) {
+        this.activeBuffers = [];
+        this.activeSamplesCount = 0;
+        this.inSpeech = false;
+        this.voicedSpeechMs = 0;
+        this.trailingSilenceMs = 0;
+        return;
+      }
     }
 
-    const pauseThresholdMs = chunkDurationMs >= 8000 ? 220 : 380;
+    const pauseThresholdMs = chunkDurationMs >= 9000 ? 280 : 440;
     const shouldCutOnNaturalPause =
-      chunkDurationMs >= 3200 && this.trailingSilenceMs >= pauseThresholdMs;
+      chunkDurationMs >= 3600 && this.trailingSilenceMs >= pauseThresholdMs;
     const shouldFlushShortUtteranceOnLongPause =
-      chunkDurationMs >= 900 && this.trailingSilenceMs >= 950;
-    const shouldHardCut = chunkDurationMs >= 10_000;
+      chunkDurationMs >= 900 && this.voicedSpeechMs >= 320 && this.trailingSilenceMs >= 1100;
+    const shouldHardCut = chunkDurationMs >= 14_500;
 
     if (shouldCutOnNaturalPause || shouldFlushShortUtteranceOnLongPause || shouldHardCut) {
       this.flushCurrentChunk();
@@ -214,12 +225,13 @@ export class VadChunkSegmenter {
   flushRemaining(): void {
     if (!this.inSpeech || this.activeSamplesCount === 0) return;
     const durationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
-    if (durationMs >= 700) {
+    if (durationMs >= 700 && this.voicedSpeechMs >= 280) {
       this.flushCurrentChunk();
     } else {
       this.activeBuffers = [];
       this.activeSamplesCount = 0;
       this.inSpeech = false;
+      this.voicedSpeechMs = 0;
     }
   }
 
@@ -236,9 +248,15 @@ export class VadChunkSegmenter {
     );
     const startMs = this.chunkStartMs;
 
+    const overlapFrames = this.activeBuffers.slice(-this.maxPreRollFrames);
+    this.preRollFrames.length = 0;
+    this.preRollFrames.push(...overlapFrames);
+
     this.activeBuffers = [];
     this.activeSamplesCount = 0;
     this.inSpeech = false;
+    this.classifier.resetConsecutiveSpeech();
+    this.voicedSpeechMs = 0;
     this.trailingSilenceMs = 0;
 
     this.onChunk({
@@ -249,7 +267,10 @@ export class VadChunkSegmenter {
   }
 }
 
+export type AudioCaptureMode = 'mic' | 'meeting';
+
 export interface BrowserAudioSessionCallbacks {
+  captureMode?: AudioCaptureMode;
   onLevel: (rmsDb: number, elapsedMs: number) => void;
   onSpeechChunk: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
   onIdleSilence: (silenceDurationMs: number) => void;
@@ -268,10 +289,11 @@ export type BrowserAudioSessionFactory = (
 ) => BrowserAudioSession;
 
 export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callbacks) => {
-  let stream: MediaStream | null = null;
+  const managedStreams: MediaStream[] = [];
+  const sourceNodes: AudioNode[] = [];
+  let fallbackRecordStream: MediaStream | null = null;
   let audioCtx: AudioContext | null = null;
-  let sourceNode: MediaStreamAudioSourceNode | null = null;
-  let filterNode: BiquadFilterNode | null = null;
+  let voiceGraph: ReturnType<typeof buildStudioVoiceGraph> | null = null;
   let analyserNode: AnalyserNode | null = null;
   let processorNode: ScriptProcessorNode | null = null;
   let muteGainNode: GainNode | null = null;
@@ -282,10 +304,23 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   let lastLevelEmitMs = 0;
   let pcmRemainder = new Float32Array(0);
 
+  const stopManagedStreams = () => {
+    for (const activeStream of managedStreams) {
+      for (const track of activeStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track cleanup errors
+        }
+      }
+    }
+    managedStreams.length = 0;
+  };
+
   const segmenter = new VadChunkSegmenter({
     sampleRate: 16_000,
     onChunk: ({ samples, startMs, endMs }) => {
-      const wavBytes = encodePcm16Wav(samples, 16_000);
+      const wavBytes = encodePcm16Wav(normalizeSpeechSamples(samples), 16_000);
       callbacks.onSpeechChunk({ wavBytes, startMs, endMs });
     },
     onIdleSilence: (ms) => callbacks.onIdleSilence(ms),
@@ -309,23 +344,75 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
 
   return {
     async start(): Promise<void> {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        callbacks.onMicError('Microphone access is not available in this browser.');
-        throw new Error('getUserMedia unavailable');
-      }
+      const mode: AudioCaptureMode = callbacks.captureMode ?? 'mic';
+      let displayStream: MediaStream | null = null;
+      let micStream: MediaStream | null = null;
 
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: true,
-          },
-        });
-      } catch {
-        callbacks.onMicError('Allow microphone access in your browser to start recording.');
-        throw new Error('Microphone permission denied');
+      if (mode === 'meeting') {
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+          callbacks.onMicError('Screen and tab audio sharing is not available in this browser.');
+          throw new Error('getDisplayMedia unavailable');
+        }
+        try {
+          displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          });
+        } catch {
+          callbacks.onMicError('Share a browser tab with audio enabled to capture your meeting.');
+          throw new Error('Display capture permission denied');
+        }
+
+        const tabAudioTracks = displayStream.getAudioTracks();
+        if (tabAudioTracks.length === 0) {
+          for (const track of displayStream.getTracks()) {
+            try {
+              track.stop();
+            } catch {
+              // Ignore
+            }
+          }
+          callbacks.onMicError('Share a browser tab with audio enabled to capture your meeting.');
+          throw new Error('Shared display stream has no audio track');
+        }
+        managedStreams.push(displayStream);
+
+        if (typeof navigator.mediaDevices.getUserMedia === 'function') {
+          try {
+            const candidateMic = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (candidateMic.getAudioTracks().length > 0) {
+              micStream = candidateMic;
+              managedStreams.push(candidateMic);
+            } else {
+              for (const track of candidateMic.getTracks()) track.stop();
+            }
+          } catch {
+            micStream = null;
+          }
+        }
+      } else {
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+          callbacks.onMicError('Microphone access is not available in this browser.');
+          throw new Error('getUserMedia unavailable');
+        }
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: true,
+            },
+          });
+          managedStreams.push(micStream);
+        } catch {
+          callbacks.onMicError('Allow microphone access in your browser to start recording.');
+          throw new Error('Microphone permission denied');
+        }
       }
 
       const AudioContextCtor =
@@ -336,10 +423,43 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         await audioCtx.resume();
       }
 
-      sourceNode = audioCtx.createMediaStreamSource(stream);
-      filterNode = audioCtx.createBiquadFilter();
-      filterNode.type = 'highpass';
-      filterNode.frequency.value = 80;
+      let inputGraphNode: AudioNode;
+      if (mode === 'meeting' && displayStream) {
+        const tabAudioTracks = displayStream.getAudioTracks();
+        let tabAudioOnlyStream: MediaStream = displayStream;
+        if (typeof MediaStream !== 'undefined') {
+          try {
+            tabAudioOnlyStream = new MediaStream(tabAudioTracks as MediaStreamTrack[]);
+          } catch {
+            tabAudioOnlyStream = displayStream;
+          }
+        }
+        fallbackRecordStream = tabAudioOnlyStream;
+
+        const tabSource = audioCtx.createMediaStreamSource(tabAudioOnlyStream);
+        sourceNodes.push(tabSource);
+
+        if (micStream) {
+          const mixBus = audioCtx.createGain();
+          mixBus.gain.value = 1;
+          sourceNodes.push(mixBus);
+          tabSource.connect(mixBus);
+
+          const micSource = audioCtx.createMediaStreamSource(micStream);
+          sourceNodes.push(micSource);
+          micSource.connect(mixBus);
+          inputGraphNode = mixBus;
+        } else {
+          inputGraphNode = tabSource;
+        }
+      } else {
+        fallbackRecordStream = micStream;
+        const micSource = audioCtx.createMediaStreamSource(micStream!);
+        sourceNodes.push(micSource);
+        inputGraphNode = micSource;
+      }
+
+      voiceGraph = buildStudioVoiceGraph(audioCtx, inputGraphNode);
 
       processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
       muteGainNode = audioCtx.createGain();
@@ -369,30 +489,32 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         }
       };
 
-      sourceNode.connect(filterNode);
       if (typeof audioCtx.createAnalyser === 'function') {
         analyserNode = audioCtx.createAnalyser();
         analyserNode.fftSize = 128;
         analyserNode.smoothingTimeConstant = 0.74;
-        filterNode.connect(analyserNode);
+        voiceGraph.outputNode.connect(analyserNode);
         setActiveAcousticAnalyser(analyserNode);
       }
-      filterNode.connect(processorNode);
+      voiceGraph.outputNode.connect(processorNode);
       processorNode.connect(muteGainNode);
       muteGainNode.connect(audioCtx.destination);
 
       if (typeof MediaRecorder !== 'undefined') {
         try {
           recorderMime = pickSupportedMime();
-          mediaRecorder = recorderMime
-            ? new MediaRecorder(stream, { mimeType: recorderMime })
-            : new MediaRecorder(stream);
-          mediaRecorder.ondataavailable = (ev) => {
-            if (ev.data && ev.data.size > 0) {
-              recordedBlobs.push(ev.data);
-            }
-          };
-          mediaRecorder.start(1000);
+          const recordTargetStream = voiceGraph.processedStream ?? fallbackRecordStream;
+          if (recordTargetStream) {
+            mediaRecorder = recorderMime
+              ? new MediaRecorder(recordTargetStream, { mimeType: recorderMime })
+              : new MediaRecorder(recordTargetStream);
+            mediaRecorder.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) {
+                recordedBlobs.push(ev.data);
+              }
+            };
+            mediaRecorder.start(1000);
+          }
         } catch {
           mediaRecorder = null;
         }
@@ -460,17 +582,21 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
       try {
         analyserNode?.disconnect();
         processorNode?.disconnect();
-        filterNode?.disconnect();
-        sourceNode?.disconnect();
+        voiceGraph?.disconnectAll();
+        for (const node of sourceNodes) {
+          try {
+            node.disconnect();
+          } catch {
+            // Ignore
+          }
+        }
+        sourceNodes.length = 0;
         muteGainNode?.disconnect();
       } catch {
         // Ignore disconnect errors
       }
-      if (stream) {
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
-      }
+      stopManagedStreams();
+      fallbackRecordStream = null;
       if (audioCtx) {
         try {
           await audioCtx.close();
@@ -478,7 +604,6 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           // Ignore
         }
       }
-      stream = null;
       audioCtx = null;
       return archiveBlob;
     },

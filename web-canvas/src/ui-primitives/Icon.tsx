@@ -27,7 +27,10 @@ export type IconName =
   | 'eye'
   | 'eye-off'
   | 'pencil'
-  | 'trash';
+  | 'trash'
+  | 'send'
+  | 'message-square'
+  | 'monitor';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -206,17 +209,30 @@ function renderPaths(name: IconName) {
         </>
       );
     case 'pencil':
-      return (
-        <>
-          <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-        </>
-      );
+      return <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />;
     case 'trash':
       return (
         <>
           <path d="M3 6h18" />
           <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
           <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+        </>
+      );
+    case 'send':
+      return (
+        <>
+          <path d="M22 2 11 13" />
+          <polygon points="22 2 15 22 11 13 2 9 22 2" />
+        </>
+      );
+    case 'message-square':
+      return <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />;
+    case 'monitor':
+      return (
+        <>
+          <rect x="2" y="3" width="20" height="14" rx="2" />
+          <path d="M8 21h8" />
+          <path d="M12 17v4" />
         </>
       );
   }

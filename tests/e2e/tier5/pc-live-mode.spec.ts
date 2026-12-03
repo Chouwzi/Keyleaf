@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
   assertCustomControlsOnly,
@@ -5,6 +7,7 @@ import {
   assertPageZeroEmojis,
   assertPageZeroJargon,
   assertTouchTargets,
+  assertZeroLayoutAnimations,
 } from '../helpers/ui-audit';
 
 test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
@@ -194,5 +197,325 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     await assertCustomControlsOnly(page);
     await assertTouchTargets(page);
     await assertLightDarkContrast(page, { toggleThemes: true });
+  });
+
+  test('T5-07: Desktop 1920x1080 Online meeting dual-source capture and In-Session / Post-Session Ask Q&A panel render KaTeX answers, persist across reload, and pass Light/Dark UX audits', async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+
+    await page.addInitScript(() => {
+      const win = window as unknown as {
+        __e2eDisplayMediaCalls: number;
+        __e2eUserMediaCalls: number;
+      };
+      win.__e2eDisplayMediaCalls = 0;
+      win.__e2eUserMediaCalls = 0;
+
+      const mediaDevicesObj =
+        navigator.mediaDevices ?? ({} as MediaDevices);
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: mediaDevicesObj,
+      });
+
+      mediaDevicesObj.getDisplayMedia = async () => {
+        win.__e2eDisplayMediaCalls += 1;
+        const ctx = new AudioContext({ sampleRate: 16_000 });
+        const dest = ctx.createMediaStreamDestination();
+        const osc1 = ctx.createOscillator();
+        const osc2 = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc1.frequency.value = 240;
+        osc2.frequency.value = 480;
+
+        // 5.25s speech burst -> 600ms natural pause (flushes chunk 1) -> gentle live energy for visualizer
+        const now = ctx.currentTime;
+        gain.gain.setValueAtTime(0.22, now);
+        gain.gain.setValueAtTime(0.00001, now + 5.25);
+        gain.gain.setValueAtTime(0.14, now + 5.85);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(dest);
+        osc1.start();
+        osc2.start();
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 16;
+        canvas.height = 16;
+        const videoStream = canvas.captureStream(5);
+        for (const vTrack of videoStream.getVideoTracks()) {
+          dest.stream.addTrack(vTrack);
+        }
+        return dest.stream;
+      };
+
+      mediaDevicesObj.getUserMedia = async () => {
+        win.__e2eUserMediaCalls += 1;
+        const ctx = new AudioContext({ sampleRate: 16_000 });
+        const dest = ctx.createMediaStreamDestination();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 310;
+        gain.gain.setValueAtTime(0.05, ctx.currentTime);
+        gain.gain.setValueAtTime(0.00001, ctx.currentTime + 5.25);
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start();
+        return dest.stream;
+      };
+    });
+
+    let audioChunkCount = 0;
+    let qaSystemPromptCaptured = '';
+
+    await page.route('**/__ai_proxy', async (route) => {
+      const wrapper = JSON.parse(route.request().postData() ?? '{}') as {
+        body?: string;
+      };
+      const inner = JSON.parse(wrapper.body ?? '{}') as {
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+
+      const systemMsg = inner.messages?.find((m) => m.role === 'system');
+      const userMsg = inner.messages?.find((m) => m.role === 'user');
+      const systemText = typeof systemMsg?.content === 'string' ? systemMsg.content : '';
+
+      // 1. Live WebAudio WAV chunk -> structured lecture & meeting notes
+      if (Array.isArray(userMsg?.content)) {
+        audioChunkCount += 1;
+        const bodyPayload =
+          audioChunkCount === 1
+            ? {
+                verbatim_heard:
+                  'Quorum intersection guarantees any two majority quorums share at least one honest node.',
+                no_lecture_content: false,
+                ops: [
+                  {
+                    op: 'append_block',
+                    type: 'h1',
+                    content_md: 'Consensus Safety & Quorum Intersection',
+                  },
+                  {
+                    op: 'append_block',
+                    type: 'callout',
+                    callout_kind: 'definition',
+                    content_md:
+                      'A cluster of $N$ replicas tolerates $f$ crash faults whenever $N \\ge 2f + 1$.',
+                  },
+                  {
+                    op: 'append_block',
+                    type: 'bullet',
+                    content_md:
+                      'Leader proposes entry with monotonically increasing term number\nMajority quorum commits entry before acknowledging client request',
+                  },
+                  {
+                    op: 'append_block',
+                    type: 'math',
+                    content_md:
+                      '$$|Q_1 \\cap Q_2| = |Q_1| + |Q_2| - |Q_1 \\cup Q_2| \\ge (2f + 1) - N = 1$$',
+                  },
+                  {
+                    op: 'append_block',
+                    type: 'code',
+                    code_lang: 'typescript',
+                    content_md:
+                      'function quorumSize(nodes: number): number {\n  return Math.floor(nodes / 2) + 1;\n}',
+                  },
+                ],
+              }
+            : {
+                verbatim_heard: '',
+                no_lecture_content: true,
+                ops: [],
+              };
+
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          body: JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(bodyPayload) } }],
+          }),
+        });
+        return;
+      }
+
+      // 2. In-Session & Post-Session Q&A assistant turn
+      if (systemText.includes('study assistant')) {
+        qaSystemPromptCaptured = systemText;
+        const answerMd = [
+          'By **Pigeonhole Principle** at [00:00], any two majority quorums $Q_1, Q_2$ in a cluster of $N = 2f + 1$ nodes overlap in at least one honest replica:',
+          '',
+          '- Minimum quorum size is `Math.floor(N / 2) + 1`, which equals $f + 1$',
+          '- Even if $f$ nodes fail, one surviving member holds the latest committed entry',
+          '',
+          '$$|Q_1 \\cap Q_2| \\ge 2(f + 1) - N \\ge 1$$',
+        ].join('\n');
+
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          body: JSON.stringify({
+            choices: [{ message: { content: answerMd } }],
+          }),
+        });
+        return;
+      }
+
+      // 3. Windowed consolidation pass at session stop -> keep existing blocks clean
+      if (systemText.includes('consolidating')) {
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          body: JSON.stringify({
+            choices: [{ message: { content: '{"ops":[]}' } }],
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+        body: JSON.stringify({
+          choices: [{ message: { content: 'OK' } }],
+        }),
+      });
+    });
+
+    await page.goto('/?live=1&meet=1');
+
+    // Create course -> verify Meeting audio mode UI auto-selected from ?meet=1 and toggles cleanly
+    await page.getByRole('button', { name: 'New Course' }).first().click();
+    await page.getByLabel('Course Name').fill('Distributed Systems');
+    await page.getByRole('button', { name: 'Create Course' }).click();
+
+    const audioSourceGroup = page.getByRole('radiogroup', { name: 'Audio source' });
+    await expect(audioSourceGroup).toBeVisible();
+    await expect(
+      audioSourceGroup.getByRole('radio', { name: 'Online meeting' }),
+    ).toHaveAttribute('aria-checked', 'true');
+
+    await audioSourceGroup.getByRole('radio', { name: 'Microphone' }).click();
+    await expect(
+      audioSourceGroup.getByRole('radio', { name: 'Microphone' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    await audioSourceGroup.getByRole('radio', { name: 'Online meeting' }).click();
+    await expect(
+      audioSourceGroup.getByRole('radio', { name: 'Online meeting' }),
+    ).toHaveAttribute('aria-checked', 'true');
+
+    // Start Online meeting session -> mixes getDisplayMedia + getUserMedia & shows "Listening to meeting"
+    await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+
+    const overviewRail = page.locator('aside[aria-label="Lecture overview"]');
+    await expect(overviewRail).toBeVisible();
+    await expect(overviewRail.getByText('Listening to meeting')).toBeVisible();
+
+    const mediaCounts = await page.evaluate(() => {
+      const win = window as unknown as {
+        __e2eDisplayMediaCalls: number;
+        __e2eUserMediaCalls: number;
+      };
+      return { display: win.__e2eDisplayMediaCalls, mic: win.__e2eUserMediaCalls };
+    });
+    expect(mediaCounts).toEqual({ display: 1, mic: 1 });
+
+    await expect(
+      page.locator('.ProseMirror').getByText('Consensus Safety & Quorum Intersection'),
+    ).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('.ProseMirror .katex').first()).toBeVisible();
+
+    // Switch DesktopStudioRail to Ask WHILE recording is actively running (In-Session Q&A)
+    const studioViewGroup = overviewRail.getByRole('radiogroup', { name: 'Studio view' });
+    await studioViewGroup.getByRole('radio', { name: 'Ask' }).click();
+    await expect(overviewRail.getByText('Ask anything about this session')).toBeVisible();
+    await expect(
+      overviewRail.getByText('Recording continues uninterrupted while you ask.'),
+    ).toBeVisible();
+    await expect(overviewRail.getByRole('button', { name: 'Explain key points' })).toBeVisible();
+    await expect(overviewRail.getByRole('button', { name: 'Check formulas' })).toBeVisible();
+    await expect(overviewRail.getByRole('button', { name: 'Practice questions' })).toBeVisible();
+
+    await assertPageZeroJargon(page);
+    await assertPageZeroEmojis(page);
+    await assertCustomControlsOnly(page);
+    await assertTouchTargets(page);
+
+    // Trigger 1-click starter question during active recording -> renders KaTeX math + citation without pausing
+    await overviewRail.getByRole('button', { name: 'Check formulas' }).click();
+    await expect(overviewRail.locator('.katex').first()).toBeVisible({ timeout: 10_000 });
+    await expect(overviewRail.locator('.katex-error')).toHaveCount(0);
+    await expect(overviewRail.getByRole('button', { name: /Jump to 00:00/i })).toBeVisible();
+    await expect(overviewRail.getByRole('button', { name: 'Clear chat' })).toBeVisible();
+    await expect(overviewRail.getByText('Listening to meeting')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
+
+    expect(qaSystemPromptCaptured).toContain('Distributed Systems');
+    expect(qaSystemPromptCaptured).toContain('Quorum intersection guarantees');
+
+    const screenshotDir = process.env.E2E_SCREENSHOT_DIR?.trim();
+    if (screenshotDir) {
+      fs.mkdirSync(screenshotDir, { recursive: true });
+    }
+    const lightShotPath = screenshotDir
+      ? path.join(screenshotDir, 'desktop-ask-light.png')
+      : testInfo.outputPath('desktop-ask-light.png');
+    const darkShotPath = screenshotDir
+      ? path.join(screenshotDir, 'desktop-ask-dark.png')
+      : testInfo.outputPath('desktop-ask-dark.png');
+
+    // Audit Light mode at 1920x1080 and capture Light screenshot
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await assertPageZeroJargon(page);
+    await assertPageZeroEmojis(page);
+    await assertCustomControlsOnly(page);
+    await assertTouchTargets(page);
+    await assertZeroLayoutAnimations(page);
+    await assertLightDarkContrast(page);
+    await page.screenshot({ path: lightShotPath, fullPage: false });
+
+    // Switch to Dark mode at 1920x1080, audit Dark mode, and capture Dark screenshot
+    await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await assertPageZeroJargon(page);
+    await assertPageZeroEmojis(page);
+    await assertCustomControlsOnly(page);
+    await assertTouchTargets(page);
+    await assertZeroLayoutAnimations(page);
+    await assertLightDarkContrast(page);
+    await page.screenshot({ path: darkShotPath, fullPage: false });
+
+    // Restore Light mode and verify Post-Session Ask Q&A + Meeting mode UI + reload persistence
+    await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+    await page.getByRole('button', { name: 'End', exact: true }).click();
+    const alertDialog = page.getByRole('alertdialog');
+    if (await alertDialog.isVisible().catch(() => false)) {
+      await alertDialog.getByRole('button', { name: /End Lecture/i }).click();
+    }
+
+    await expect(page.getByRole('radiogroup', { name: 'Audio source' })).toBeVisible();
+    await overviewRail
+      .getByPlaceholder('Ask a question about this session...')
+      .fill('Why do two majority quorums always intersect?');
+    await overviewRail.getByRole('button', { name: 'Send question' }).click();
+    await expect(overviewRail.getByText('4 messages')).toBeVisible({ timeout: 10_000 });
+
+    await assertPageZeroJargon(page);
+    await assertPageZeroEmojis(page);
+    await assertCustomControlsOnly(page);
+    await assertTouchTargets(page);
+    await assertLightDarkContrast(page, { toggleThemes: true });
+
+    await page.reload();
+    const reloadedRail = page.locator('aside[aria-label="Lecture overview"]');
+    await reloadedRail
+      .getByRole('radiogroup', { name: 'Studio view' })
+      .getByRole('radio', { name: 'Ask' })
+      .click();
+    await expect(reloadedRail.getByText('4 messages')).toBeVisible({ timeout: 10_000 });
   });
 });

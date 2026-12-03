@@ -1,11 +1,7 @@
-import type {
-  BlockStatus,
-  BlockType,
-  CalloutKind,
-  NoteBlock,
-} from '../types';
+import type { BlockStatus, BlockType, CalloutKind, NoteBlock } from '../types';
 
 export { PcAiClient, type PcAiClientLike } from './pcAiClient';
+export { buildConsolidationSystemPrompt } from './pcLectureRefiner';
 
 export interface ParsedAiReplacement {
   tempId?: string;
@@ -37,36 +33,21 @@ export interface ParsedAiPatchResponse {
   ops: ParsedAiOp[];
 }
 
+interface NewBlockPayload {
+  tempId?: string;
+  type: BlockType;
+  contentMd: string;
+  codeLang: string | null;
+  calloutKind: CalloutKind | null;
+  audioStartMs: number;
+  audioEndMs: number;
+  status: BlockStatus;
+}
+
 export type SanitizedPcOp =
-  | {
-      kind: 'append';
-      tempId?: string;
-      type: BlockType;
-      contentMd: string;
-      codeLang: string | null;
-      calloutKind: CalloutKind | null;
-      audioStartMs: number;
-      audioEndMs: number;
-      status: BlockStatus;
-    }
-  | {
-      kind: 'insert_after';
-      afterBlockId: string;
-      tempId?: string;
-      type: BlockType;
-      contentMd: string;
-      codeLang: string | null;
-      calloutKind: CalloutKind | null;
-      audioStartMs: number;
-      audioEndMs: number;
-      status: BlockStatus;
-    }
-  | {
-      kind: 'append_lines';
-      targetBlockId: string;
-      appendedMd: string;
-      audioEndMs: number;
-    }
+  | ({ kind: 'append' } & NewBlockPayload)
+  | ({ kind: 'insert_after'; afterBlockId: string } & NewBlockPayload)
+  | { kind: 'append_lines'; targetBlockId: string; appendedMd: string; audioEndMs: number }
   | {
       kind: 'update';
       targetBlockId: string;
@@ -76,92 +57,69 @@ export type SanitizedPcOp =
       calloutKind?: CalloutKind | null;
       status?: BlockStatus;
     }
-  | {
-      kind: 'retract';
-      targetBlockId: string;
-      reason?: string | null;
+  | { kind: 'retract'; targetBlockId: string; reason?: string | null }
+  | { kind: 'replace'; targetBlockId: string; reason?: string | null; replacement: NewBlockPayload };
+
+function normalizeMatchWord(raw: string): string {
+  return raw.normalize('NFC').toLowerCase().replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '');
+}
+
+export function stitchOverlappingTranscript(
+  prevTranscript: string,
+  currentTranscript: string,
+): string {
+  const prevTrim = prevTranscript.trim();
+  const currTrim = currentTranscript.trim();
+  if (!prevTrim || !currTrim) return currTrim;
+
+  const prevWords = prevTrim.split(/\s+/).map(normalizeMatchWord).filter(Boolean);
+  const currTokens: Array<{ norm: string; endIndex: number }> = [];
+  const tokenRegex = /\S+/g;
+  let match: RegExpExecArray | null = tokenRegex.exec(currTrim);
+  while (match !== null) {
+    const norm = normalizeMatchWord(match[0]);
+    if (norm) currTokens.push({ norm, endIndex: match.index + match[0].length });
+    match = tokenRegex.exec(currTrim);
+  }
+  if (prevWords.length === 0 || currTokens.length === 0) return currTrim;
+
+  const maxOverlap = Math.min(12, prevWords.length, currTokens.length);
+  for (let k = maxOverlap; k >= 1; k -= 1) {
+    if (k === 1 && currTokens[0]!.norm.length < 6) continue;
+    let matchesAll = true;
+    for (let i = 0; i < k; i += 1) {
+      if (prevWords[prevWords.length - k + i] !== currTokens[i]!.norm) {
+        matchesAll = false;
+        break;
+      }
     }
-  | {
-      kind: 'replace';
-      targetBlockId: string;
-      reason?: string | null;
-      replacement: {
-        tempId?: string;
-        type: BlockType;
-        contentMd: string;
-        codeLang: string | null;
-        calloutKind: CalloutKind | null;
-        audioStartMs: number;
-        audioEndMs: number;
-        status: BlockStatus;
-      };
-    };
+    if (matchesAll) {
+      return currTrim.slice(currTokens[k - 1]!.endIndex).replace(/^[\s.,;:!?\-–—]+/, '').trim();
+    }
+  }
+  return currTrim;
+}
 
 export function buildLiveSystemPrompt(glossaryHint: string): string {
   const hint = glossaryHint.trim()
     ? `\nCOURSE VOCABULARY (preserve exact spelling/casing):\n${glossaryHint.trim()}\n`
     : '';
-  return `You are a real-time intelligent note-taker for lectures, classes, meetings, and spoken discussions. Listen to the audio clip and emit structured JSON patches for a Notion-style notebook.
-Support bilingual Vietnamese (with accurate diacritics) + English computer science, math, and technical terms seamlessly.
+  return `You are a real-time intelligent note-taker for university lectures, classes, online meetings, and spoken discussions. Listen to the audio clip and emit structured JSON patches for a Notion-style notebook.
+Support bilingual Vietnamese (with accurate diacritics) + English computer science, math, business, and technical terms seamlessly.
 
-BLOCK TYPES:
-- Headings: h1, h2, h3
-- Text: paragraph, bullet, numbered
-- Callout: callout with callout_kind in {definition, warning, exam_tip, note}
-- Code: code with code_lang (e.g. cpp, python, java, typescript, sql, bash)
-- Math: math (LaTeX using $...$ or $$...$$)
-- Divider: divider
+BLOCK TYPES: h1, h2, h3 | paragraph, bullet, numbered | callout (callout_kind: definition | warning | exam_tip | note) | code (with code_lang: cpp, python, java, typescript, sql, bash) | math (LaTeX $...$ or $$...$$) | divider.
 Inline Markdown allowed: **bold**, *italic*, \`inline code\`, [label](https://url).
 
 RULES:
-1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, mic bumps, or isolated filler sounds). Whenever the speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content or casual/conversational speech), set "no_lecture_content": false and capture or summarize it cleanly into structured blocks.
-2. Never modify blocks marked user_locked.
-3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math block instead of starting a new block.
-4. Only use "retract_block" (optionally with "replacement") when the speaker genuinely corrects or retracts an earlier statement.
-5. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group short algebraic steps of the same derivation together instead of splitting every trivial step into separate single-line bullets, and use standalone "math" blocks (or \\dfrac) for multi-story fractions so formulas remain legible.
+1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, chair scrapes, desk bumps, or isolated filler sounds). Whenever a speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content, meeting discussion, or casual/conversational speech), set "no_lecture_content": false and capture it thoroughly into structured blocks.
+2. Academic Lectures & Technical Classes: NEVER over-compress explanations into cryptic fragments. Capture 100% of substantive spoken details: full problem statements with all given values/coordinates/hypotheses, formal definitions, theorems, underlying intuition ("why" something holds), complete step-by-step derivations, runnable code examples, complexity bounds, edge cases, and exam traps using callout (definition, warning, exam_tip, note).
+3. Online Meetings & Multi-Speaker Discussions: Capture key arguments and speaker viewpoints, Q&A questions and clarifications (e.g. **Q:** ... / **A:** ...), explicit decisions (callout with note or warning), and concrete action items / next steps (preserving owners, deliverables, and deadlines when spoken).
+4. Boundary Overlap Continuity: Audio clips carry ~0.5s overlap with the end of the previous clip. Check LAST_BOUNDARY_TAIL, RECENT_TRANSCRIPTS, and RECENT_BLOCKS so you NEVER duplicate words or bullets already captured at the tail; if the previous block ended mid-sentence or mid-derivation, extend it cleanly with "update_block" or "append_lines".
+5. Never modify blocks marked user_locked. If open_construct: true is set, prefer "append_lines" targeting open_construct_target_id to continue unfinished code/math. Only use "retract_block" when a speaker genuinely corrects or retracts an earlier statement.
+6. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group closely related algebraic steps of the same derivation into a cohesive multi-line block rather than tiny separate bullets, and use standalone "math" blocks (or \\dfrac) for multi-story fractions.
 
 OUTPUT STRICT JSON ONLY:
-{
-  "verbatim_heard": "exact spoken transcript",
-  "no_lecture_content": false,
-  "ops": [
-    {
-      "op": "append_block | insert_after | append_lines | update_block | retract_block",
-      "temp_id": "optional string",
-      "target_id": "existing block id",
-      "after_id": "anchor block id",
-      "type": "h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider",
-      "content_md": "markdown string",
-      "code_lang": "optional language",
-      "callout_kind": "optional definition | warning | exam_tip | note",
-      "reason": "optional reason",
-      "replacement": {
-        "type": "block type",
-        "content_md": "corrected markdown",
-        "code_lang": "optional language"
-      }
-    }
-  ]
-}${hint}`;
-}
-
-export function buildConsolidationSystemPrompt(glossaryHint: string): string {
-  const hint = glossaryHint.trim() ? `\nCOURSE VOCABULARY:\n${glossaryHint.trim()}\n` : '';
-  return `You are consolidating draft lecture notes into clean, well-structured, accurate final notes.
-Only modify or replace the provided DRAFT blocks. Preserve all technical formulas, Big-O bounds, numbers, code, and bilingual Vietnamese/English terms.
-Unify inconsistent terminology spelling (e.g. standardize "vectơ" consistently instead of mixing "vector" and "vectơ"), merge overly fragmented single-line calculation bullets that belong to the same step, and promote cleaned blocks to "target_status": "stable".
-Return strictly JSON matching:
-{
-  "ops": [
-    {
-      "op": "update_block | retract_block | append_lines",
-      "target_id": "<exact id from draft_blocks>",
-      "type": "optional block type",
-      "content_md": "cleaned markdown",
-      "target_status": "stable"
-    }
-  ]
-}${hint}`;
+{"verbatim_heard":"exact spoken transcript","no_lecture_content":false,"ops":[{"op":"append_block | insert_after | append_lines | update_block | retract_block","temp_id":"optional","target_id":"existing block id","after_id":"anchor block id","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","content_md":"markdown string","code_lang":"optional","callout_kind":"definition | warning | exam_tip | note","reason":"optional","replacement":{"type":"block type","content_md":"corrected markdown","code_lang":"optional"}}]}${hint}`;
 }
 
 export function isOpenConstructBlock(block: NoteBlock): boolean {
@@ -176,16 +134,12 @@ export function isOpenConstructBlock(block: NoteBlock): boolean {
     for (let i = 0; i < text.length; i += 1) {
       const ch = text[i]!;
       if (inStr) {
-        if (ch === '\\') {
-          i += 1;
-        } else if (ch === inStr) {
-          inStr = null;
-        }
+        if (ch === '\\') i += 1;
+        else if (ch === inStr) inStr = null;
         continue;
       }
-      if (ch === '"' || ch === "'" || ch === '`') {
-        inStr = ch;
-      } else if (ch === '{') braces += 1;
+      if (ch === '"' || ch === "'" || ch === '`') inStr = ch;
+      else if (ch === '{') braces += 1;
       else if (ch === '}') braces -= 1;
       else if (ch === '(') parens += 1;
       else if (ch === ')') parens -= 1;
@@ -215,7 +169,6 @@ export function isOpenConstructBlock(block: NoteBlock): boolean {
     const ends = (text.match(/\\end\{[^}]+\}/g) ?? []).length;
     return braces > 0 || displayDollars % 2 !== 0 || begins > ends;
   }
-
   return false;
 }
 
@@ -224,11 +177,7 @@ export function buildLiveUserContext(
   recentTranscripts: string[],
   chunkStartMs: number,
   chunkEndMs: number,
-): {
-  userContext: string;
-  openConstruct: boolean;
-  openConstructTargetId: string | null;
-} {
+): { userContext: string; openConstruct: boolean; openConstructTargetId: string | null } {
   const active = blocks.filter((b) => b.status !== 'retracted');
   const last = active[active.length - 1];
   const openConstruct = Boolean(last && isOpenConstructBlock(last));
@@ -238,9 +187,7 @@ export function buildLiveUserContext(
     `CLIP_WINDOW_MS: ${Math.max(0, chunkStartMs)}..${Math.max(chunkStartMs, chunkEndMs)}`,
     `open_construct: ${openConstruct}`,
   ];
-  if (openConstructTargetId) {
-    lines.push(`open_construct_target_id: ${openConstructTargetId}`);
-  }
+  if (openConstructTargetId) lines.push(`open_construct_target_id: ${openConstructTargetId}`);
 
   const headings = active.filter((b) => b.type === 'h1' || b.type === 'h2' || b.type === 'h3');
   if (headings.length > 0) {
@@ -250,7 +197,7 @@ export function buildLiveUserContext(
     }
   }
 
-  const recentBlocks = active.slice(-15);
+  const recentBlocks = active.slice(-20);
   if (recentBlocks.length > 0) {
     lines.push('RECENT_BLOCKS:');
     for (const b of recentBlocks) {
@@ -260,53 +207,29 @@ export function buildLiveUserContext(
   }
 
   if (recentTranscripts.length > 0) {
+    const deduped: string[] = [];
+    for (const raw of recentTranscripts.slice(-5)) {
+      const prev = deduped[deduped.length - 1] ?? '';
+      const stitched = prev ? stitchOverlappingTranscript(prev, raw) : raw.trim();
+      if (stitched) deduped.push(stitched);
+    }
+    const lastTail = recentTranscripts[recentTranscripts.length - 1]!.replace(/\n/g, ' ').trim();
+    if (lastTail) lines.push(`LAST_BOUNDARY_TAIL: "${lastTail.slice(-90)}"`);
     lines.push('RECENT_TRANSCRIPTS:');
-    recentTranscripts.slice(-2).forEach((t, idx) => {
-      lines.push(`${idx + 1}. ${t.replace(/\n/g, ' ').slice(0, 300)}`);
-    });
+    deduped.forEach((t, idx) => lines.push(`${idx + 1}. ${t.replace(/\n/g, ' ').slice(0, 500)}`));
   }
 
-  return {
-    userContext: lines.join('\n').slice(0, 4500),
-    openConstruct,
-    openConstructTargetId,
-  };
+  return { userContext: lines.join('\n').slice(0, 7500), openConstruct, openConstructTargetId };
 }
 
 const LATEX_R_CMDS = new Set([
-  'right',
-  'rightarrow',
-  'Rightarrow',
-  'rceil',
-  'rfloor',
-  'rangle',
-  'rho',
-  'rm',
+  'right', 'rightarrow', 'Rightarrow', 'rceil', 'rfloor', 'rangle', 'rho', 'rm',
 ]);
 const LATEX_T_CMDS = new Set([
-  'text',
-  'textbf',
-  'textit',
-  'texttt',
-  'times',
-  'theta',
-  'tau',
-  'tilde',
-  'tfrac',
-  'tbinom',
-  'tan',
-  'top',
+  'text', 'textbf', 'textit', 'texttt', 'times', 'theta', 'tau', 'tilde', 'tfrac', 'tbinom', 'tan', 'top',
 ]);
 const LATEX_N_CMDS = new Set([
-  'nabla',
-  'neq',
-  'ne',
-  'notin',
-  'neg',
-  'nu',
-  'nleq',
-  'ngeq',
-  'newline',
+  'nabla', 'neq', 'ne', 'notin', 'neg', 'nu', 'nleq', 'ngeq', 'newline',
 ]);
 
 function repairJsonString(rawInput: string): string {
@@ -350,8 +273,7 @@ function repairJsonString(rawInput: string): string {
           continue;
         }
         if ('bfnrt'.includes(next)) {
-          const cmdMatch = cleaned.slice(i + 1).match(/^[a-zA-Z]+/);
-          const cmd = cmdMatch?.[0] ?? '';
+          const cmd = cleaned.slice(i + 1).match(/^[a-zA-Z]+/)?.[0] ?? '';
           const nextAfterCmd = cleaned[i + 1 + cmd.length];
           const followedByBrace = nextAfterCmd === '{' || nextAfterCmd === '[';
           const isLatex =
@@ -370,23 +292,16 @@ function repairJsonString(rawInput: string): string {
       if (ch === '"') {
         inString = false;
         out += ch;
-      } else if (ch === '\n') {
-        out += '\\n';
-      } else if (ch === '\r') {
-        out += '\\r';
-      } else if (ch === '\t') {
-        out += '\\t';
-      } else {
-        out += ch;
-      }
+      } else if (ch === '\n') out += '\\n';
+      else if (ch === '\r') out += '\\r';
+      else if (ch === '\t') out += '\\t';
+      else out += ch;
       continue;
     }
 
     if (ch === ',') {
       const rest = cleaned.slice(i + 1).trimStart();
-      if (rest.startsWith('}') || rest.startsWith(']') || rest.length === 0) {
-        continue;
-      }
+      if (rest.startsWith('}') || rest.startsWith(']') || rest.length === 0) continue;
     }
 
     if (ch === '"') {
@@ -399,114 +314,57 @@ function repairJsonString(rawInput: string): string {
       stack.push(']');
       out += ch;
     } else if (ch === '}' || ch === ']') {
-      if (stack[stack.length - 1] === ch) {
-        stack.pop();
-      }
+      if (stack[stack.length - 1] === ch) stack.pop();
       out += ch;
-      if (stack.length === 0) {
-        break;
-      }
+      if (stack.length === 0) break;
     } else {
       out += ch;
     }
   }
 
-  if (inString) {
-    out += '"';
-  }
+  if (inString) out += '"';
   out = out.trimEnd().replace(/,\s*$/, '');
-  while (stack.length > 0) {
-    out += stack.pop();
-  }
+  while (stack.length > 0) out += stack.pop();
   return out;
 }
 
+const BLOCK_TYPE_MAP: Record<string, BlockType> = {
+  h1: 'h1', heading1: 'h1', heading_1: 'h1',
+  h2: 'h2', heading2: 'h2', heading_2: 'h2',
+  h3: 'h3', heading3: 'h3', heading_3: 'h3',
+  paragraph: 'paragraph', text: 'paragraph', p: 'paragraph',
+  bullet: 'bullet', bullet_list: 'bullet', ul: 'bullet',
+  numbered: 'numbered', numbered_list: 'numbered', ol: 'numbered',
+  callout: 'callout', code: 'code', code_block: 'code',
+  math: 'math', latex: 'math', equation: 'math', divider: 'divider', hr: 'divider',
+};
+
+const CALLOUT_KIND_MAP: Record<string, CalloutKind> = {
+  definition: 'definition', def: 'definition', warning: 'warning', important: 'warning',
+  exam_tip: 'exam_tip', tip: 'exam_tip', note: 'note', info: 'note',
+};
+
+const CODE_LANG_ALIASES: Record<string, string> = {
+  'c++': 'cpp', cxx: 'cpp', cc: 'cpp', py: 'python',
+  js: 'javascript', ts: 'typescript', sh: 'bash', zsh: 'bash', shell: 'bash',
+};
+
 function normalizeBlockType(raw: unknown): BlockType | undefined {
-  if (typeof raw !== 'string') return undefined;
-  switch (raw.trim().toLowerCase()) {
-    case 'h1':
-    case 'heading1':
-    case 'heading_1':
-      return 'h1';
-    case 'h2':
-    case 'heading2':
-    case 'heading_2':
-      return 'h2';
-    case 'h3':
-    case 'heading3':
-    case 'heading_3':
-      return 'h3';
-    case 'paragraph':
-    case 'text':
-    case 'p':
-      return 'paragraph';
-    case 'bullet':
-    case 'bullet_list':
-    case 'ul':
-      return 'bullet';
-    case 'numbered':
-    case 'numbered_list':
-    case 'ol':
-      return 'numbered';
-    case 'callout':
-      return 'callout';
-    case 'code':
-    case 'code_block':
-      return 'code';
-    case 'math':
-    case 'latex':
-    case 'equation':
-      return 'math';
-    case 'divider':
-    case 'hr':
-      return 'divider';
-    default:
-      return undefined;
-  }
+  return typeof raw === 'string' ? BLOCK_TYPE_MAP[raw.trim().toLowerCase()] : undefined;
 }
 
 function normalizeCalloutKind(raw: unknown): CalloutKind | null {
-  if (typeof raw !== 'string') return null;
-  switch (raw.trim().toLowerCase()) {
-    case 'definition':
-    case 'def':
-      return 'definition';
-    case 'warning':
-    case 'important':
-      return 'warning';
-    case 'exam_tip':
-    case 'tip':
-      return 'exam_tip';
-    case 'note':
-    case 'info':
-      return 'note';
-    default:
-      return null;
-  }
+  return typeof raw === 'string' ? (CALLOUT_KIND_MAP[raw.trim().toLowerCase()] ?? null) : null;
 }
 
 function normalizeCodeLang(raw: string | null | undefined): string | null {
   const cleaned = raw?.trim().toLowerCase();
-  if (!cleaned) return null;
-  const aliases: Record<string, string> = {
-    'c++': 'cpp',
-    cxx: 'cpp',
-    cc: 'cpp',
-    py: 'python',
-    js: 'javascript',
-    ts: 'typescript',
-    sh: 'bash',
-    zsh: 'bash',
-    shell: 'bash',
-  };
-  return aliases[cleaned] ?? cleaned;
+  return cleaned ? (CODE_LANG_ALIASES[cleaned] ?? cleaned) : null;
 }
 
 export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
   const repaired = repairJsonString(rawText);
-  if (!repaired) {
-    return { verbatimHeard: '', noLectureContent: false, ops: [] };
-  }
+  if (!repaired) return { verbatimHeard: '', noLectureContent: false, ops: [] };
 
   let root: Record<string, unknown> | null = null;
   try {
@@ -543,7 +401,6 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
     if (!op) continue;
 
     const contentMd = String(obj.content_md ?? obj.md ?? obj.content ?? obj.text ?? '');
-    const appendedMd = String(obj.appended_md ?? contentMd);
     const repObj =
       obj.replacement && typeof obj.replacement === 'object'
         ? (obj.replacement as Record<string, unknown>)
@@ -551,20 +408,20 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
     const repMd = repObj
       ? String(repObj.content_md ?? repObj.md ?? repObj.content ?? repObj.text ?? '')
       : '';
+    const rawLang = obj.code_lang ?? obj.lang;
+    const repLang = repObj ? (repObj.code_lang ?? repObj.lang) : null;
 
     ops.push({
       op,
       tempId: typeof obj.temp_id === 'string' ? obj.temp_id : undefined,
-      targetId: String(
-        obj.target_id ?? obj.targetBlockId ?? obj.block_id ?? obj.blockId ?? obj.id ?? '',
-      ).trim() || undefined,
+      targetId:
+        String(obj.target_id ?? obj.targetBlockId ?? obj.block_id ?? obj.blockId ?? obj.id ?? '').trim() ||
+        undefined,
       afterId: String(obj.after_id ?? obj.afterBlockId ?? '').trim() || undefined,
       type: normalizeBlockType(obj.type ?? obj.block_type),
       contentMd,
-      appendedMd,
-      codeLang: typeof (obj.code_lang ?? obj.lang) === 'string'
-        ? normalizeCodeLang(String(obj.code_lang ?? obj.lang))
-        : null,
+      appendedMd: String(obj.appended_md ?? contentMd),
+      codeLang: typeof rawLang === 'string' ? normalizeCodeLang(rawLang) : null,
       calloutKind: normalizeCalloutKind(obj.callout_kind ?? obj.kind),
       targetStatus: obj.target_status === 'stable' ? 'stable' : 'draft',
       reason: typeof obj.reason === 'string' ? obj.reason : undefined,
@@ -574,10 +431,7 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
               tempId: typeof repObj.temp_id === 'string' ? repObj.temp_id : undefined,
               type: normalizeBlockType(repObj.type ?? repObj.block_type) ?? 'paragraph',
               contentMd: repMd,
-              codeLang:
-                typeof (repObj.code_lang ?? repObj.lang) === 'string'
-                  ? normalizeCodeLang(String(repObj.code_lang ?? repObj.lang))
-                  : null,
+              codeLang: typeof repLang === 'string' ? normalizeCodeLang(repLang) : null,
               calloutKind: normalizeCalloutKind(repObj.callout_kind ?? repObj.kind),
               targetStatus: repObj.target_status === 'draft' ? 'draft' : 'stable',
             }
@@ -588,37 +442,50 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
   return { verbatimHeard, noLectureContent, ops };
 }
 
-function extractCriticalSignature(text: string): string {
+function extractCriticalParts(text: string) {
   const norm = text.normalize('NFC').toLowerCase();
-  const numbers = norm.match(/\d+(?:\.\d+)?/g) ?? [];
-  const mathExprs = norm.match(/\$[^$]+\$|[a-z_]+\([^)]*\)|\\[a-z]+(?:\{[^}]*\})?/g) ?? [];
-  const negations =
-    norm.match(/\b(?:not|never|false|true|không|chưa|chẳng)\b/g) ?? [];
-  return JSON.stringify({ numbers, mathExprs, negations });
+  return {
+    numbers: norm.match(/\d+(?:\.\d+)?/g) ?? [],
+    mathExprs: norm.match(/\$[^$]+\$|[a-z_]+\([^)]*\)|\\[a-z]+(?:\{[^}]*\})?/g) ?? [],
+    negations: norm.match(/\b(?:not|never|false|true|không|chưa|chẳng)\b/g) ?? [],
+  };
+}
+
+function tokenizeContent(s: string): Set<string> {
+  return new Set(
+    s.normalize('NFC').toLowerCase().split(/[\s.,;:!?"'()[\]{}]+/).map((t) => t.trim()).filter(Boolean),
+  );
 }
 
 function shouldDowngradeRetractToUpdate(oldMd: string, newMd: string): boolean {
-  if (extractCriticalSignature(oldMd) !== extractCriticalSignature(newMd)) {
+  if (JSON.stringify(extractCriticalParts(oldMd)) !== JSON.stringify(extractCriticalParts(newMd))) {
     return false;
   }
-  const tokenize = (s: string) =>
-    new Set(
-      s
-        .normalize('NFC')
-        .toLowerCase()
-        .split(/[\s.,;:!?"'()[\]{}]+/)
-        .map((t) => t.trim())
-        .filter(Boolean),
-    );
-  const a = tokenize(oldMd);
-  const b = tokenize(newMd);
+  const a = tokenizeContent(oldMd);
+  const b = tokenizeContent(newMd);
   if (a.size === 0 && b.size === 0) return false;
   let inter = 0;
-  for (const tok of a) {
-    if (b.has(tok)) inter += 1;
-  }
+  for (const tok of a) if (b.has(tok)) inter += 1;
   const union = a.size + b.size - inter;
   return union > 0 && inter / union > 0.65;
+}
+
+function isBoundaryOverlapContinuation(oldMd: string, newMd: string): boolean {
+  const oldCrit = extractCriticalParts(oldMd);
+  const newCrit = extractCriticalParts(newMd);
+  if (JSON.stringify(oldCrit.negations) !== JSON.stringify(newCrit.negations)) return false;
+  const newNums = new Set(newCrit.numbers);
+  for (const n of oldCrit.numbers) if (!newNums.has(n)) return false;
+  const newMath = new Set(newCrit.mathExprs);
+  for (const m of oldCrit.mathExprs) if (!newMath.has(m)) return false;
+
+  const a = tokenizeContent(oldMd);
+  const b = tokenizeContent(newMd);
+  const minSize = Math.min(a.size, b.size);
+  if (minSize < 4) return false;
+  let inter = 0;
+  for (const tok of a) if (b.has(tok)) inter += 1;
+  return inter / minSize >= 0.9;
 }
 
 export function sanitizeAiOps(
@@ -631,12 +498,9 @@ export function sanitizeAiOps(
   const byId = new Map<string, NoteBlock>(existingBlocks.map((b) => [b.id, b]));
   let pendingOpenId = openConstructTargetId;
   const activeBlocks = existingBlocks.filter((b) => b.status !== 'retracted');
-  const lastTail = activeBlocks[activeBlocks.length - 1] ?? null;
+  let lastTail = activeBlocks[activeBlocks.length - 1] ?? null;
   let tailCodeId =
-    lastTail && lastTail.type === 'code' && lastTail.status !== 'user_locked'
-      ? lastTail.id
-      : null;
-
+    lastTail && lastTail.type === 'code' && lastTail.status !== 'user_locked' ? lastTail.id : null;
   const out: SanitizedPcOp[] = [];
 
   for (const op of ops) {
@@ -645,13 +509,8 @@ export function sanitizeAiOps(
       if (!target || target.status === 'user_locked' || target.status === 'retracted') continue;
       if (!op.contentMd?.trim()) continue;
       out.push({
-        kind: 'update',
-        targetBlockId: target.id,
-        type: op.type,
-        contentMd: op.contentMd,
-        codeLang: op.codeLang,
-        calloutKind: op.calloutKind,
-        status: op.targetStatus,
+        kind: 'update', targetBlockId: target.id, type: op.type, contentMd: op.contentMd,
+        codeLang: op.codeLang, calloutKind: op.calloutKind, status: op.targetStatus,
       });
       continue;
     }
@@ -662,9 +521,7 @@ export function sanitizeAiOps(
       const lines = op.appendedMd ?? op.contentMd ?? '';
       if (!lines.trim()) continue;
       out.push({
-        kind: 'append_lines',
-        targetBlockId: target.id,
-        appendedMd: lines,
+        kind: 'append_lines', targetBlockId: target.id, appendedMd: lines,
         audioEndMs: Math.max(target.audioEndMs, chunkEndMs),
       });
       if (pendingOpenId === target.id) pendingOpenId = null;
@@ -676,36 +533,24 @@ export function sanitizeAiOps(
       if (!target || target.status === 'user_locked' || target.status === 'retracted') continue;
       if (op.replacement && shouldDowngradeRetractToUpdate(target.contentMd, op.replacement.contentMd)) {
         out.push({
-          kind: 'update',
-          targetBlockId: target.id,
-          type: op.replacement.type,
-          contentMd: op.replacement.contentMd,
-          codeLang: op.replacement.codeLang ?? target.codeLang,
+          kind: 'update', targetBlockId: target.id, type: op.replacement.type,
+          contentMd: op.replacement.contentMd, codeLang: op.replacement.codeLang ?? target.codeLang,
           calloutKind: op.replacement.calloutKind ?? target.calloutKind,
           status: op.replacement.targetStatus ?? 'stable',
         });
       } else if (op.replacement) {
         out.push({
-          kind: 'replace',
-          targetBlockId: target.id,
-          reason: op.reason ?? null,
+          kind: 'replace', targetBlockId: target.id, reason: op.reason ?? null,
           replacement: {
-            tempId: op.replacement.tempId,
-            type: op.replacement.type,
-            contentMd: op.replacement.contentMd,
-            codeLang: op.replacement.codeLang ?? null,
+            tempId: op.replacement.tempId, type: op.replacement.type,
+            contentMd: op.replacement.contentMd, codeLang: op.replacement.codeLang ?? null,
             calloutKind: op.replacement.calloutKind ?? null,
-            audioStartMs: chunkStartMs,
-            audioEndMs: chunkEndMs,
+            audioStartMs: chunkStartMs, audioEndMs: chunkEndMs,
             status: op.replacement.targetStatus ?? 'stable',
           },
         });
       } else {
-        out.push({
-          kind: 'retract',
-          targetBlockId: target.id,
-          reason: op.reason ?? null,
-        });
+        out.push({ kind: 'retract', targetBlockId: target.id, reason: op.reason ?? null });
       }
       continue;
     }
@@ -719,39 +564,24 @@ export function sanitizeAiOps(
       const anchor = byId.get(op.afterId);
       if (anchor && anchor.status !== 'retracted') {
         out.push({
-          kind: 'insert_after',
-          afterBlockId: anchor.id,
-          tempId: op.tempId,
-          type,
-          contentMd,
-          codeLang: normLang,
-          calloutKind: op.calloutKind ?? null,
-          audioStartMs: chunkStartMs,
-          audioEndMs: chunkEndMs,
-          status: op.targetStatus ?? 'draft',
+          kind: 'insert_after', afterBlockId: anchor.id, tempId: op.tempId, type, contentMd,
+          codeLang: normLang, calloutKind: op.calloutKind ?? null,
+          audioStartMs: chunkStartMs, audioEndMs: chunkEndMs, status: op.targetStatus ?? 'draft',
         });
         continue;
       }
     }
 
-    // Coalesce open construct or adjacent (<15s) same-language code block
     if (pendingOpenId) {
       const openTarget = byId.get(pendingOpenId);
       const sameLang =
-        type !== 'code' ||
-        !normLang ||
-        normLang === normalizeCodeLang(openTarget?.codeLang);
+        type !== 'code' || !normLang || normLang === normalizeCodeLang(openTarget?.codeLang);
       if (
-        openTarget &&
-        openTarget.status !== 'user_locked' &&
-        openTarget.status !== 'retracted' &&
-        openTarget.type === type &&
-        sameLang
+        openTarget && openTarget.status !== 'user_locked' &&
+        openTarget.status !== 'retracted' && openTarget.type === type && sameLang
       ) {
         out.push({
-          kind: 'append_lines',
-          targetBlockId: openTarget.id,
-          appendedMd: contentMd,
+          kind: 'append_lines', targetBlockId: openTarget.id, appendedMd: contentMd,
           audioEndMs: Math.max(openTarget.audioEndMs, chunkEndMs),
         });
         pendingOpenId = null;
@@ -763,31 +593,38 @@ export function sanitizeAiOps(
     if (type === 'code' && tailCodeId && normLang) {
       const tailBlock = byId.get(tailCodeId);
       if (
-        tailBlock &&
-        normalizeCodeLang(tailBlock.codeLang) === normLang &&
+        tailBlock && normalizeCodeLang(tailBlock.codeLang) === normLang &&
         chunkStartMs - tailBlock.audioEndMs < 15_000
       ) {
         out.push({
-          kind: 'append_lines',
-          targetBlockId: tailBlock.id,
-          appendedMd: contentMd,
+          kind: 'append_lines', targetBlockId: tailBlock.id, appendedMd: contentMd,
           audioEndMs: Math.max(tailBlock.audioEndMs, chunkEndMs),
         });
         continue;
       }
     }
 
+    if (
+      lastTail && lastTail.status !== 'user_locked' && lastTail.type === type &&
+      contentMd.length >= 16 && chunkStartMs <= lastTail.audioEndMs + 800 &&
+      isBoundaryOverlapContinuation(lastTail.contentMd, contentMd)
+    ) {
+      out.push({
+        kind: 'update', targetBlockId: lastTail.id, type,
+        contentMd: contentMd.length >= lastTail.contentMd.length ? contentMd : lastTail.contentMd,
+        codeLang: normLang ?? lastTail.codeLang, calloutKind: op.calloutKind ?? lastTail.calloutKind,
+        status: op.targetStatus ?? lastTail.status,
+      });
+      lastTail = null;
+      continue;
+    }
+
     out.push({
-      kind: 'append',
-      tempId: op.tempId,
-      type,
-      contentMd,
-      codeLang: normLang,
-      calloutKind: op.calloutKind ?? null,
-      audioStartMs: chunkStartMs,
-      audioEndMs: chunkEndMs,
+      kind: 'append', tempId: op.tempId, type, contentMd, codeLang: normLang,
+      calloutKind: op.calloutKind ?? null, audioStartMs: chunkStartMs, audioEndMs: chunkEndMs,
       status: op.targetStatus ?? 'draft',
     });
+    lastTail = null;
     tailCodeId = null;
   }
 

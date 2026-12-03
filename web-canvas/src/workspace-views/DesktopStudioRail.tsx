@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import type { AudioCaptureMode, QaCitation, QaTurn } from '../bridge-client/transport';
 import type {
   AppTheme,
   AudioStatusPayload,
@@ -6,7 +8,9 @@ import type {
   PlaybackProgress,
 } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
+import { CustomButton, SegmentedControl } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
+import { LectureAssistantPanel } from './LectureAssistantPanel';
 
 export interface OutlineItem {
   id: string;
@@ -47,6 +51,13 @@ export interface DesktopStudioRailProps {
   liveTranscript: string;
   highlightedBlockId: string | null;
   onSelectHeading: (blockId: string) => void;
+  onPolishLecture?: (lectureId: string) => Promise<boolean>;
+  onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
+  captureMode?: AudioCaptureMode;
+  qaTurns?: readonly QaTurn[];
+  onAskQuestion?: (lectureId: string, question: string) => Promise<QaTurn[]>;
+  onClearQa?: (lectureId: string) => void;
+  onSelectCitation?: (citation: QaCitation) => void;
 }
 
 export function DesktopStudioRail({
@@ -58,7 +69,17 @@ export function DesktopStudioRail({
   liveTranscript,
   highlightedBlockId,
   onSelectHeading,
+  onPolishLecture,
+  onRebuildFromAudio,
+  captureMode = 'mic',
+  qaTurns = [],
+  onAskQuestion,
+  onClearQa,
+  onSelectCitation,
 }: DesktopStudioRailProps) {
+  const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
+  const [studioTab, setStudioTab] = useState<'outline' | 'ask'>('outline');
+
   if (!activeLecture) return null;
 
   const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
@@ -67,14 +88,12 @@ export function DesktopStudioRail({
   const isPlayingAudio = playback.lectureId === activeLecture.id && playback.isPlaying;
   const visualizerActive = isRecording || isPlayingAudio;
 
-  const activeRms = isRecording
-    ? audioStatus.rmsDb
-    : isPlayingAudio
-      ? -20
-      : -60;
+  const activeRms = isRecording ? audioStatus.rmsDb : isPlayingAudio ? -20 : -60;
 
   const statusLabel = isRecording
-    ? 'Listening live'
+    ? captureMode === 'meeting'
+      ? 'Listening to meeting'
+      : 'Listening live'
     : isPaused
       ? 'Recording paused'
       : isPlayingAudio
@@ -89,6 +108,7 @@ export function DesktopStudioRail({
 
   const outlineItems = extractCleanOutlineItems(blocks);
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
+  const hasQaPanel = Boolean(onAskQuestion && onClearQa);
 
   return (
     <aside
@@ -100,7 +120,7 @@ export function DesktopStudioRail({
       }}
     >
       <div
-        className="flex flex-col items-center px-5 py-5"
+        className="flex flex-col items-center px-5 py-4"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
       >
         <div
@@ -121,15 +141,10 @@ export function DesktopStudioRail({
             <span
               className="inline-block size-2 rounded-full"
               style={{
-                backgroundColor: visualizerActive
-                  ? 'var(--accent-text)'
-                  : 'var(--border-strong)',
+                backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
               }}
             />
-            <span
-              className="text-[13px] font-medium"
-              style={{ color: 'var(--text-primary)' }}
-            >
+            <span className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
               {statusLabel}
             </span>
           </div>
@@ -150,17 +165,67 @@ export function DesktopStudioRail({
               {liveTranscript.trim()}
             </p>
           ) : null}
+
+          {!isCapturing && (onPolishLecture || onRebuildFromAudio) ? (
+            <div className="mt-3.5 flex w-full flex-col gap-2">
+              {onPolishLecture ? (
+                <CustomButton
+                  variant="secondary"
+                  size="sm"
+                  className="w-full"
+                  loading={refiningKind === 'polish'}
+                  disabled={refiningKind !== null || activeBlockCount === 0}
+                  onClick={() => {
+                    setRefiningKind('polish');
+                    void onPolishLecture(activeLecture.id).finally(() => {
+                      setRefiningKind(null);
+                    });
+                  }}
+                >
+                  {refiningKind === 'polish' ? 'Polishing notes...' : 'Polish Notes'}
+                </CustomButton>
+              ) : null}
+
+              {onRebuildFromAudio ? (
+                <CustomButton
+                  variant="secondary"
+                  size="sm"
+                  className="w-full"
+                  loading={refiningKind === 'rebuild'}
+                  disabled={refiningKind !== null}
+                  onClick={() => {
+                    setRefiningKind('rebuild');
+                    void onRebuildFromAudio(activeLecture.id).finally(() => {
+                      setRefiningKind(null);
+                    });
+                  }}
+                >
+                  {refiningKind === 'rebuild'
+                    ? audioStatus.pendingChunks > 0
+                      ? `Rebuilding notes · ${audioStatus.pendingChunks} left`
+                      : 'Rebuilding notes...'
+                    : 'Rebuild from Audio'}
+                </CustomButton>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4">
-        <div className="mb-2 flex items-center justify-between px-2">
-          <span
-            className="text-[12px] font-semibold tracking-tight"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            Outline
-          </span>
+      {hasQaPanel ? (
+        <div
+          className="flex items-center justify-between gap-2 px-4 py-2.5"
+          style={{ borderBottom: '1px solid var(--border-hairline)' }}
+        >
+          <SegmentedControl<'outline' | 'ask'>
+            ariaLabel="Studio view"
+            value={studioTab}
+            onChange={setStudioTab}
+            options={[
+              { value: 'outline', label: 'Outline' },
+              { value: 'ask', label: 'Ask' },
+            ]}
+          />
           <span
             className="font-mono text-[11.5px] tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
@@ -168,53 +233,84 @@ export function DesktopStudioRail({
             {activeBlockCount} notes
           </span>
         </div>
+      ) : null}
 
-        {outlineItems.length === 0 ? (
-          <p
-            className="m-0 px-2 py-3 text-[13px] leading-[1.5]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            Section headings appear here automatically as topics unfold.
-          </p>
-        ) : (
-          <nav aria-label="Section outline" className="flex flex-col gap-0.5">
-            {outlineItems.map((item) => {
-              const isHighlighted = highlightedBlockId === item.id;
-              const indentClass =
-                item.level === 1 ? 'pl-2.5' : item.level === 2 ? 'pl-4' : 'pl-7';
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectHeading(item.id)}
-                  className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-lg py-1.5 pr-2.5 text-left hover:bg-[var(--bg-subtle)] ${indentClass}`}
-                  style={{
-                    backgroundColor: isHighlighted ? 'var(--accent-soft)' : 'transparent',
-                  }}
-                >
-                  <span
-                    data-lecture-content="true"
-                    className={`min-w-0 flex-1 line-clamp-2 text-[13px] leading-[1.38] ${
-                      item.level <= 2 ? 'font-medium' : 'font-normal'
-                    }`}
+      {hasQaPanel && studioTab === 'ask' ? (
+        <LectureAssistantPanel
+          lectureId={activeLecture.id}
+          isCapturing={isCapturing}
+          turns={qaTurns}
+          onAskQuestion={onAskQuestion!}
+          onClearChat={onClearQa!}
+          onSelectCitation={onSelectCitation}
+          className="px-4 py-3"
+        />
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-3">
+          {!hasQaPanel ? (
+            <div className="mb-2 flex items-center justify-between px-2">
+              <span
+                className="text-[12px] font-semibold tracking-tight"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                Outline
+              </span>
+              <span
+                className="font-mono text-[11.5px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {activeBlockCount} notes
+              </span>
+            </div>
+          ) : null}
+
+          {outlineItems.length === 0 ? (
+            <p
+              className="m-0 px-2 py-3 text-[13px] leading-[1.5]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              Section headings appear here automatically as topics unfold.
+            </p>
+          ) : (
+            <nav aria-label="Section outline" className="flex flex-col gap-0.5">
+              {outlineItems.map((item) => {
+                const isHighlighted = highlightedBlockId === item.id;
+                const indentClass =
+                  item.level === 1 ? 'pl-2.5' : item.level === 2 ? 'pl-4' : 'pl-7';
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onSelectHeading(item.id)}
+                    className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-lg py-1.5 pr-2.5 text-left hover:bg-[var(--bg-subtle)] ${indentClass}`}
                     style={{
-                      color: isHighlighted ? 'var(--accent-text)' : 'var(--text-primary)',
+                      backgroundColor: isHighlighted ? 'var(--accent-soft)' : 'transparent',
                     }}
                   >
-                    {item.title}
-                  </span>
-                  <span
-                    className="shrink-0 font-mono text-[11px] tabular-nums"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    {formatTimestampMs(item.audioStartMs)}
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-        )}
-      </div>
+                    <span
+                      data-lecture-content="true"
+                      className={`min-w-0 flex-1 line-clamp-2 text-[13px] leading-[1.38] ${
+                        item.level <= 2 ? 'font-medium' : 'font-normal'
+                      }`}
+                      style={{
+                        color: isHighlighted ? 'var(--accent-text)' : 'var(--text-primary)',
+                      }}
+                    >
+                      {item.title}
+                    </span>
+                    <span
+                      className="shrink-0 font-mono text-[11px] tabular-nums"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {formatTimestampMs(item.audioStartMs)}
+                    </span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

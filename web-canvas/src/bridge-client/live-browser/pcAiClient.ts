@@ -1,4 +1,5 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
+import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
@@ -53,6 +54,10 @@ export interface PcAiClientLike {
     systemPrompt: string,
     draftsJson: string,
   ): Promise<{ rawContent: string; latencyMs: number }>;
+  askLectureQuestion?(
+    settings: AppSettings,
+    messages: readonly TutorChatMessage[],
+  ): Promise<{ answerMd: string; latencyMs: number }>;
 }
 
 export class PcAiClient implements PcAiClientLike {
@@ -257,5 +262,36 @@ export class PcAiClient implements PcAiClientLike {
         { role: 'user', content: draftsJson },
       ],
     }));
+  }
+
+  async askLectureQuestion(
+    settings: AppSettings,
+    messages: readonly TutorChatMessage[],
+  ): Promise<{ answerMd: string; latencyMs: number }> {
+    const url = normalizeCompletionsUrl(settings.baseUrl);
+    if (!url) throw new Error('Enter a valid server address.');
+    const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
+    if (!model) throw new Error('Enter a fast note mode name.');
+
+    try {
+      const result = await this.executeWithFormatFallback(url, settings, () => ({
+        model,
+        temperature: 0.25,
+        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+      }));
+      const answerMd = cleanTutorAnswer(result.rawContent);
+      if (!answerMd) {
+        throw new Error('Server returned an unexpected response.');
+      }
+      return { answerMd, latencyMs: result.latencyMs };
+    } catch (err) {
+      const plain =
+        err instanceof Error &&
+        !err.message.includes('Failed to fetch') &&
+        !err.message.includes('Load failed')
+          ? err.message
+          : 'Could not reach server. Make sure your AI service is running.';
+      throw new Error(plain);
+    }
   }
 }
