@@ -5,6 +5,7 @@ import type {
   NoteBlock,
   PlaybackProgress,
 } from '../types';
+import { setActiveAcousticAnalyser } from './acousticFeed';
 import type { SanitizedPcOp } from './pcAiPipeline';
 import { betweenSortKey, loadPcAudioBlob, nextFractionalSortKey } from './pcStorage';
 
@@ -161,6 +162,8 @@ export function applySanitizedOpsToBlocks(
 export class PcAudioPlayerController {
   private audioEl: HTMLAudioElement | null = null;
   private audioObjectUrl: string | null = null;
+  private playbackCtx: AudioContext | null = null;
+  private playbackAnalyser: AnalyserNode | null = null;
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
   private state: PlaybackProgress = {
     lectureId: null,
@@ -200,7 +203,13 @@ export class PcAudioPlayerController {
     const el = await this.ensureElement(lectureId, fallbackDurationMs);
     if (!el) return;
     el.currentTime = Math.max(0, positionMs / 1000);
+    if (this.playbackCtx?.state === 'suspended') {
+      await this.playbackCtx.resume().catch(() => undefined);
+    }
     await el.play().catch(() => undefined);
+    if (!el.paused && this.playbackAnalyser) {
+      setActiveAcousticAnalyser(this.playbackAnalyser);
+    }
     this.state = {
       ...this.state,
       lectureId,
@@ -231,19 +240,36 @@ export class PcAudioPlayerController {
     const el = await this.ensureElement(targetId, fallbackDurationMs);
     if (!el) return;
     if (el.paused) {
+      if (this.playbackCtx?.state === 'suspended') {
+        await this.playbackCtx.resume().catch(() => undefined);
+      }
       await el.play().catch(() => undefined);
+      if (!el.paused && this.playbackAnalyser) {
+        setActiveAcousticAnalyser(this.playbackAnalyser);
+      }
       this.startProgressLoop();
     } else {
       el.pause();
+      setActiveAcousticAnalyser(null);
     }
     this.state = { ...this.state, lectureId: targetId, isPlaying: !el.paused };
     this.onProgress(this.state);
   }
 
   cleanup(): void {
+    setActiveAcousticAnalyser(null);
     if (this.playbackTimer) {
       clearInterval(this.playbackTimer);
       this.playbackTimer = null;
+    }
+    if (this.playbackCtx) {
+      try {
+        void this.playbackCtx.close();
+      } catch {
+        // Ignore
+      }
+      this.playbackCtx = null;
+      this.playbackAnalyser = null;
     }
     if (this.audioEl) {
       try {
@@ -280,9 +306,31 @@ export class PcAudioPlayerController {
     const el = new Audio(this.audioObjectUrl);
     el.playbackRate = this.state.speed;
     el.onended = () => {
+      setActiveAcousticAnalyser(null);
       this.state = { ...this.state, isPlaying: false };
       this.onProgress(this.state);
     };
+    if (typeof window !== 'undefined') {
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (Ctor) {
+        try {
+          const ctx = new Ctor();
+          const src = ctx.createMediaElementSource(el);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 128;
+          analyser.smoothingTimeConstant = 0.74;
+          src.connect(analyser);
+          analyser.connect(ctx.destination);
+          this.playbackCtx = ctx;
+          this.playbackAnalyser = analyser;
+        } catch {
+          this.playbackCtx = null;
+          this.playbackAnalyser = null;
+        }
+      }
+    }
     this.audioEl = el;
     this.state = {
       lectureId,

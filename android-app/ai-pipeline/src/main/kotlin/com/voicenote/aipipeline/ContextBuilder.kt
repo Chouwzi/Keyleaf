@@ -43,6 +43,7 @@ RULES:
 2. Never modify blocks marked user_locked.
 3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math/fence block instead of starting a new block.
 4. Only use "retract_block" (optionally with "replacement") when the speaker genuinely corrects or retracts an earlier statement.
+5. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group short algebraic steps of the same derivation together instead of splitting every trivial step into separate single-line bullets, and use standalone "math" blocks (or \dfrac) for multi-story fractions so formulas remain legible.
 
 CANONICAL OUTPUT JSON SCHEMA (strictly JSON, no extra prose):
 {

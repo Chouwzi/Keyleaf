@@ -1,3 +1,5 @@
+import { setActiveAcousticAnalyser } from './acousticFeed';
+
 export function downsampleTo16kHz(
   samples: Float32Array,
   inputSampleRate: number,
@@ -270,6 +272,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   let audioCtx: AudioContext | null = null;
   let sourceNode: MediaStreamAudioSourceNode | null = null;
   let filterNode: BiquadFilterNode | null = null;
+  let analyserNode: AnalyserNode | null = null;
   let processorNode: ScriptProcessorNode | null = null;
   let muteGainNode: GainNode | null = null;
   let mediaRecorder: MediaRecorder | null = null;
@@ -367,6 +370,13 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
       };
 
       sourceNode.connect(filterNode);
+      if (typeof audioCtx.createAnalyser === 'function') {
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 128;
+        analyserNode.smoothingTimeConstant = 0.74;
+        filterNode.connect(analyserNode);
+        setActiveAcousticAnalyser(analyserNode);
+      }
       filterNode.connect(processorNode);
       processorNode.connect(muteGainNode);
       muteGainNode.connect(audioCtx.destination);
@@ -392,6 +402,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     pause(): void {
       if (paused) return;
       paused = true;
+      setActiveAcousticAnalyser(null);
       segmenter.flushRemaining();
       if (mediaRecorder && mediaRecorder.state === 'recording') {
         try {
@@ -404,6 +415,9 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
 
     async resume(): Promise<void> {
       paused = false;
+      if (analyserNode) {
+        setActiveAcousticAnalyser(analyserNode);
+      }
       if (audioCtx && audioCtx.state === 'suspended') {
         await audioCtx.resume();
       }
@@ -442,7 +456,9 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         });
       }
 
+      setActiveAcousticAnalyser(null);
       try {
+        analyserNode?.disconnect();
         processorNode?.disconnect();
         filterNode?.disconnect();
         sourceNode?.disconnect();

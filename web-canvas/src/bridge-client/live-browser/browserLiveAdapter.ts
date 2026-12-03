@@ -556,10 +556,30 @@ export class BrowserLiveAdapter implements TransportPort {
   private commitSanitizedOps(lectureId: string, ops: SanitizedPcOp[]): void {
     if (ops.length === 0) return;
     const existing = this.store.getBlocks(lectureId);
+    const preview = applySanitizedOpsToBlocks(lectureId, existing, this.store.getRevision() + 1, ops);
+    if (preview.mutations.length === 0) return;
+
+    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
+    if (lecture && /^Session \d+$/i.test(lecture.title.trim())) {
+      const firstHeading = preview.blocks.find(
+        (b) => b.status !== 'retracted' && (b.type === 'h1' || b.type === 'h2'),
+      );
+      if (firstHeading) {
+        const cleanTitle = firstHeading.contentMd
+          .replace(/\$\$?([^$]+)\$\$?/g, '$1')
+          .replace(/[*_`~#]+/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 72);
+        if (cleanTitle.length >= 3) {
+          this.store.updateLecture(lectureId, { title: cleanTitle });
+          this.emitHydrate(null);
+        }
+      }
+    }
+
     const nextRev = this.store.getRevision() + 1;
     const { blocks, mutations } = applySanitizedOpsToBlocks(lectureId, existing, nextRev, ops);
-    if (mutations.length === 0) return;
-
     this.store.setBlocks(lectureId, blocks);
     this.emit({
       type: 'ApplyPatchOps',

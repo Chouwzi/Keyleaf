@@ -118,6 +118,7 @@ RULES:
 2. Never modify blocks marked user_locked.
 3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math block instead of starting a new block.
 4. Only use "retract_block" (optionally with "replacement") when the speaker genuinely corrects or retracts an earlier statement.
+5. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group short algebraic steps of the same derivation together instead of splitting every trivial step into separate single-line bullets, and use standalone "math" blocks (or \\dfrac) for multi-story fractions so formulas remain legible.
 
 OUTPUT STRICT JSON ONLY:
 {
@@ -148,7 +149,7 @@ export function buildConsolidationSystemPrompt(glossaryHint: string): string {
   const hint = glossaryHint.trim() ? `\nCOURSE VOCABULARY:\n${glossaryHint.trim()}\n` : '';
   return `You are consolidating draft lecture notes into clean, well-structured, accurate final notes.
 Only modify or replace the provided DRAFT blocks. Preserve all technical formulas, Big-O bounds, numbers, code, and bilingual Vietnamese/English terms.
-Promote cleaned blocks to "target_status": "stable".
+Unify inconsistent terminology spelling (e.g. standardize "vectơ" consistently instead of mixing "vector" and "vectơ"), merge overly fragmented single-line calculation bullets that belong to the same step, and promote cleaned blocks to "target_status": "stable".
 Return strictly JSON matching:
 {
   "ops": [
