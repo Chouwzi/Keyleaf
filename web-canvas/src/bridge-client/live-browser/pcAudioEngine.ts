@@ -125,6 +125,7 @@ export class VadChunkSegmenter {
   private trailingSilenceMs = 0;
   private continuousSilenceMs = 0;
   private idleSilenceFired = false;
+  private noiseFloorRms = 0.002;
 
   constructor(options: VadChunkSegmenterOptions) {
     this.sampleRate = options.sampleRate ?? 16_000;
@@ -148,7 +149,9 @@ export class VadChunkSegmenter {
       sumSq += frameCopy[i]! * frameCopy[i]!;
     }
     const rms = Math.sqrt(sumSq / frameCopy.length);
-    const isSpeech = this.inSpeech ? rms >= 0.007 : rms >= 0.012;
+    const onsetThreshold = Math.max(0.011, this.noiseFloorRms * 2.4);
+    const sustainThreshold = Math.max(0.0065, this.noiseFloorRms * 1.65);
+    const isSpeech = this.inSpeech ? rms >= sustainThreshold : rms >= onsetThreshold;
 
     if (!this.inSpeech) {
       if (isSpeech) {
@@ -163,6 +166,10 @@ export class VadChunkSegmenter {
         this.activeSamplesCount = preRollSamples + frameCopy.length;
         this.preRollFrames.length = 0;
       } else {
+        this.noiseFloorRms = Math.max(
+          0.0005,
+          Math.min(0.025, this.noiseFloorRms * 0.85 + rms * 0.15),
+        );
         this.preRollFrames.push(frameCopy);
         if (this.preRollFrames.length > this.maxPreRollFrames) {
           this.preRollFrames.shift();
@@ -190,12 +197,12 @@ export class VadChunkSegmenter {
       this.continuousSilenceMs += frameMs;
     }
 
-    const pauseThresholdMs = chunkDurationMs >= 12_000 ? 220 : 420;
+    const pauseThresholdMs = chunkDurationMs >= 8000 ? 220 : 380;
     const shouldCutOnNaturalPause =
-      chunkDurationMs >= 4800 && this.trailingSilenceMs >= pauseThresholdMs;
+      chunkDurationMs >= 3200 && this.trailingSilenceMs >= pauseThresholdMs;
     const shouldFlushShortUtteranceOnLongPause =
-      chunkDurationMs >= 1200 && this.trailingSilenceMs >= 1800;
-    const shouldHardCut = chunkDurationMs >= 18_000;
+      chunkDurationMs >= 900 && this.trailingSilenceMs >= 950;
+    const shouldHardCut = chunkDurationMs >= 10_000;
 
     if (shouldCutOnNaturalPause || shouldFlushShortUtteranceOnLongPause || shouldHardCut) {
       this.flushCurrentChunk();
