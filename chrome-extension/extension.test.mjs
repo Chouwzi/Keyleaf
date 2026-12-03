@@ -1,0 +1,584 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const UX_RULES_PATH = path.join(REPO_ROOT, 'tests', 'e2e', 'fixtures', 'lexicon', 'ux-rules.ts');
+
+let passed = 0;
+
+function runTest(name, fn) {
+  try {
+    const maybePromise = fn();
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      return maybePromise.then(() => {
+        passed += 1;
+        console.log(`  PASS  ${name}`);
+      });
+    }
+    passed += 1;
+    console.log(`  PASS  ${name}`);
+    return Promise.resolve();
+  } catch (err) {
+    console.error(`  FAIL  ${name}`);
+    throw err;
+  }
+}
+
+function loadUxRulesFromFixture() {
+  const src = fs.readFileSync(UX_RULES_PATH, 'utf8');
+  const rules = [];
+  const ruleMatches = src.matchAll(/\{\s*term:\s*'([^']+)',\s*pattern:\s*(\/(?:\\.|[^/])+\/[gimsuy]*)\s*\}/g);
+  for (const m of ruleMatches) {
+    const term = m[1];
+    const literal = m[2];
+    const lastSlash = literal.lastIndexOf('/');
+    const body = literal.slice(1, lastSlash);
+    const flags = literal.slice(lastSlash + 1);
+    rules.push({ term, pattern: new RegExp(body, flags) });
+  }
+
+  const emojiMatch = src.match(/BANNED_EMOJI_REGEX\s*=\s*(\/(?:\\.|[^/\n])+\/[gimsuy]*)/);
+  assert.ok(emojiMatch, 'Expected BANNED_EMOJI_REGEX in ux-rules.ts');
+  const eLit = emojiMatch[1];
+  const eSlash = eLit.lastIndexOf('/');
+  const emojiRegex = new RegExp(eLit.slice(1, eSlash), eLit.slice(eSlash + 1));
+
+  assert.ok(rules.length >= 90, `Expected >= 90 jargon rules from ux-rules.ts, got ${rules.length}`);
+  return { rules, emojiRegex };
+}
+
+function readPngInfo(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.ok(buf.length > 64, `${filePath} is unexpectedly small`);
+  assert.ok(buf.subarray(0, 8).equals(pngSig), `${filePath} missing valid PNG header`);
+  const chunkType = buf.subarray(12, 16).toString('ascii');
+  assert.equal(chunkType, 'IHDR', `${filePath} missing IHDR chunk`);
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const bitDepth = buf[24];
+  const colorType = buf[25];
+  return { width, height, bitDepth, colorType, byteLength: buf.length };
+}
+
+function extractHtmlVisibleTextAndAttrs(html) {
+  // Remove elements marked with data-lecture-content="true" before chrome jargon scan
+  const withoutLectureContent = html.replace(
+    /<([a-z0-9-]+)\b[^>]*\bdata-lecture-content="true"[^>]*>[\s\S]*?<\/\1>/gi,
+    '',
+  );
+  const withoutScripts = withoutLectureContent
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '');
+
+  const pieces = [];
+  for (const attrMatch of withoutScripts.matchAll(
+    /\b(?:aria-label|placeholder|title|alt)\s*=\s*"([^"]+)"/gi,
+  )) {
+    pieces.push(attrMatch[1].trim());
+  }
+  const textOnly = withoutScripts
+    .replace(/<[^>]+>/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  pieces.push(...textOnly);
+  return pieces;
+}
+
+function extractJsUiStrings(jsSource) {
+  const items = [];
+  for (const m of jsSource.matchAll(
+    /\.(?:textContent|title)\s*=\s*['"`]([^'"`${}]+)['"`]/g,
+  )) {
+    items.push(m[1].trim());
+  }
+  for (const m of jsSource.matchAll(
+    /\.setAttribute\(\s*['"](?:aria-label|title|placeholder|alt)['"]\s*,\s*['"`]([^'"`${}]+)['"`]\s*\)/g,
+  )) {
+    items.push(m[1].trim());
+  }
+  for (const m of jsSource.matchAll(/showTemporaryHint\(\s*['"`]([^'"`]+)['"`]\s*\)/g)) {
+    items.push(m[1].trim());
+  }
+  return items.filter(Boolean);
+}
+
+function createFakeElement(tagName, attrs = {}, children = [], text = '') {
+  const el = {
+    tagName: tagName.toUpperCase(),
+    attributes: { ...attrs },
+    children: [...children],
+    parentElement: null,
+    _text: text,
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, name)
+        ? this.attributes[name]
+        : null;
+    },
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return [this._text, ...this.children.map((c) => c.textContent)].filter(Boolean).join(' ');
+    },
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (matchesSimpleSelectorList(cur, selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(selector) {
+      const out = [];
+      function walk(node) {
+        for (const ch of node.children) {
+          if (matchesSimpleSelectorList(ch, selector)) out.push(ch);
+          walk(ch);
+        }
+      }
+      walk(this);
+      return out;
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    },
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    },
+    cloneNode(deep) {
+      const clonedChildren = deep ? this.children.map((c) => c.cloneNode(true)) : [];
+      const copy = createFakeElement(this.tagName, { ...this.attributes }, clonedChildren, this._text);
+      for (const ch of copy.children) ch.parentElement = copy;
+      return copy;
+    },
+  };
+  for (const ch of el.children) {
+    ch.parentElement = el;
+  }
+  return el;
+}
+
+function matchesSingleSelector(el, rawSel) {
+  const sel = rawSel.trim();
+  if (!sel) return false;
+  if (sel.startsWith('#')) {
+    return el.getAttribute('id') === sel.slice(1);
+  }
+  if (sel.startsWith('.')) {
+    const classes = (el.getAttribute('class') || '').split(/\s+/);
+    return classes.includes(sel.slice(1));
+  }
+  if (sel === '[role="region"][aria-label*="caption" i]') {
+    return (
+      el.getAttribute('role') === 'region' &&
+      /caption/i.test(el.getAttribute('aria-label') || '')
+    );
+  }
+  if (sel === '[role="region"][aria-label*="phụ đề" i]') {
+    return (
+      el.getAttribute('role') === 'region' &&
+      /phụ đề/i.test(el.getAttribute('aria-label') || '')
+    );
+  }
+  if (sel === '[role="region"][aria-label*="subtitles" i]') {
+    return (
+      el.getAttribute('role') === 'region' &&
+      /subtitles/i.test(el.getAttribute('aria-label') || '')
+    );
+  }
+  const attrEq = sel.match(/^\[([a-z0-9-]+)="([^"]+)"\]$/i);
+  if (attrEq) {
+    return el.getAttribute(attrEq[1]) === attrEq[2];
+  }
+  const attrExists = sel.match(/^\[([a-z0-9-]+)\]$/i);
+  if (attrExists) {
+    return el.getAttribute(attrExists[1]) !== null;
+  }
+  return el.tagName.toLowerCase() === sel.toLowerCase();
+}
+
+function matchesSimpleSelectorList(el, selectorList) {
+  return selectorList.split(',').some((part) => matchesSingleSelector(el, part));
+}
+
+async function main() {
+  console.log('Running VoiceNote Chrome Extension verification suite...');
+  const { rules: jargonRules, emojiRegex } = loadUxRulesFromFixture();
+
+  const manifestPath = path.join(__dirname, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+  await runTest('Manifest V3 schema, permissions, host permissions, and referenced assets', () => {
+    assert.equal(manifest.manifest_version, 3);
+    assert.equal(typeof manifest.name, 'string');
+    assert.ok(manifest.name.length > 0);
+
+    for (const perm of ['sidePanel', 'storage', 'activeTab', 'scripting']) {
+      assert.ok(
+        manifest.permissions.includes(perm),
+        `manifest.permissions missing "${perm}"`,
+      );
+    }
+
+    assert.ok(
+      manifest.host_permissions.includes('https://meet.google.com/*'),
+      'Missing Google Meet host permission',
+    );
+    assert.ok(
+      manifest.host_permissions.includes('http://127.0.0.1:5173/*'),
+      'Missing 127.0.0.1:5173 host permission',
+    );
+
+    assert.equal(manifest.background?.service_worker, 'background.js');
+    assert.ok(fs.existsSync(path.join(__dirname, manifest.background.service_worker)));
+
+    assert.equal(manifest.side_panel?.default_path, 'sidepanel.html');
+    assert.ok(fs.existsSync(path.join(__dirname, manifest.side_panel.default_path)));
+
+    assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 1);
+    const meetCs = manifest.content_scripts[0];
+    assert.ok(meetCs.matches.includes('https://meet.google.com/*'));
+    assert.ok(meetCs.js.includes('meet-content.js'));
+    assert.ok(meetCs.css.includes('meet-content.css'));
+    for (const rel of [...meetCs.js, ...meetCs.css]) {
+      assert.ok(fs.existsSync(path.join(__dirname, rel)), `Missing content script file: ${rel}`);
+    }
+
+    for (const size of [16, 48, 128]) {
+      const iconRel = manifest.icons?.[String(size)];
+      assert.equal(iconRel, `icons/icon-${size}.png`);
+      const iconFull = path.join(__dirname, iconRel);
+      assert.ok(fs.existsSync(iconFull), `Missing icon ${iconRel}`);
+      const info = readPngInfo(iconFull);
+      assert.equal(info.width, size);
+      assert.equal(info.height, size);
+      assert.equal(info.bitDepth, 8);
+      assert.equal(info.colorType, 6);
+    }
+  });
+
+  await runTest('JavaScript syntax passes `node --check` across all scripts', () => {
+    const scripts = [
+      'background.js',
+      'meet-content.js',
+      'sidepanel.js',
+      'scripts/generate-icons.mjs',
+      'extension.test.mjs',
+    ];
+    for (const rel of scripts) {
+      const full = path.join(__dirname, rel);
+      assert.ok(fs.existsSync(full), `Missing script ${rel}`);
+      execFileSync(process.execPath, ['--check', full], { stdio: 'pipe' });
+    }
+  });
+
+  await runTest('Zero emojis across all extension source and documentation files', () => {
+    const textFiles = [
+      'manifest.json',
+      'background.js',
+      'meet-content.js',
+      'meet-content.css',
+      'sidepanel.html',
+      'sidepanel.css',
+      'sidepanel.js',
+      'README.md',
+    ];
+    for (const rel of textFiles) {
+      const content = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+      const regex = new RegExp(emojiRegex.source, 'gu');
+      const hits = content.match(regex) || [];
+      assert.deepEqual(hits, [], `Banned emoji found in ${rel}: ${hits.join(', ')}`);
+    }
+  });
+
+  await runTest('Zero banned jargon in manifest, sidepanel.html, and JS UI strings', () => {
+    const manifestStrings = [
+      manifest.name,
+      manifest.short_name,
+      manifest.description,
+      manifest.action?.default_title || '',
+    ];
+    const sidepanelHtml = fs.readFileSync(path.join(__dirname, 'sidepanel.html'), 'utf8');
+    const htmlStrings = extractHtmlVisibleTextAndAttrs(sidepanelHtml);
+    const meetJsStrings = extractJsUiStrings(
+      fs.readFileSync(path.join(__dirname, 'meet-content.js'), 'utf8'),
+    );
+    const sidepanelJsStrings = extractJsUiStrings(
+      fs.readFileSync(path.join(__dirname, 'sidepanel.js'), 'utf8'),
+    );
+
+    const allUiStrings = [
+      ...manifestStrings.map((text) => ({ source: 'manifest.json', text })),
+      ...htmlStrings.map((text) => ({ source: 'sidepanel.html', text })),
+      ...meetJsStrings.map((text) => ({ source: 'meet-content.js', text })),
+      ...sidepanelJsStrings.map((text) => ({ source: 'sidepanel.js', text })),
+    ];
+
+    assert.ok(allUiStrings.length >= 20, 'Expected sufficient extracted UI strings');
+
+    for (const { source, text } of allUiStrings) {
+      for (const rule of jargonRules) {
+        assert.equal(
+          rule.pattern.test(text),
+          false,
+          `Banned jargon "${rule.term}" found in ${source}: "${text}"`,
+        );
+      }
+    }
+  });
+
+  await runTest('Flat design, >=44px interactive controls, iframe permissions, and reduced-motion CSS', () => {
+    const meetCss = fs.readFileSync(path.join(__dirname, 'meet-content.css'), 'utf8');
+    const sidepanelCss = fs.readFileSync(path.join(__dirname, 'sidepanel.css'), 'utf8');
+    const sidepanelHtml = fs.readFileSync(path.join(__dirname, 'sidepanel.html'), 'utf8');
+
+    for (const [name, css] of [
+      ['meet-content.css', meetCss],
+      ['sidepanel.css', sidepanelCss],
+    ]) {
+      assert.equal(/gradient\(/i.test(css), false, `CSS gradient forbidden in ${name}`);
+      assert.equal(/transition\s*:\s*all\b/i.test(css), false, `transition: all forbidden in ${name}`);
+      assert.match(css, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)/);
+      assert.match(css, /min-height:\s*4[48]px/);
+    }
+
+    assert.equal(/<select[\s>]/i.test(sidepanelHtml), false);
+    assert.equal(/type=["'](?:checkbox|range)["']/i.test(sidepanelHtml), false);
+    assert.match(
+      sidepanelHtml,
+      /allow="microphone;\s*display-capture;\s*clipboard-write"/,
+      'sidepanel.html iframe must grant microphone, display-capture, and clipboard-write',
+    );
+  });
+
+  await runTest('Background controller opens Side Panel synchronously and deduplicates/relays Meet captions', async () => {
+    const bgCode = fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8');
+    const sandbox = { globalThis: {}, console, Date, Promise, Math, Number, Array, Object, Boolean, String };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(bgCode, sandbox);
+
+    const createController = sandbox.__VoiceNoteCreateBackgroundController;
+    assert.equal(typeof createController, 'function');
+
+    const broadcasted = [];
+    const openedTargets = [];
+    let panelBehavior = null;
+    const sessionMem = {};
+
+    const fakeChrome = {
+      sidePanel: {
+        setPanelBehavior(opts) {
+          panelBehavior = opts;
+          return Promise.resolve();
+        },
+        open(target) {
+          openedTargets.push(target);
+          return Promise.resolve();
+        },
+      },
+      storage: {
+        session: {
+          get: async (key) => ({ [key]: sessionMem[key] }),
+          set: async (obj) => {
+            Object.assign(sessionMem, obj);
+          },
+        },
+      },
+      runtime: {
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onMessage: { addListener() {} },
+        sendMessage(msg) {
+          broadcasted.push(msg);
+          return Promise.resolve();
+        },
+      },
+    };
+
+    const controller = createController(fakeChrome);
+    controller.install();
+    assert.deepEqual(JSON.parse(JSON.stringify(panelBehavior)), { openPanelOnActionClick: true });
+
+    // 1. OPEN_SIDE_PANEL must call chrome.sidePanel.open synchronously in the turn
+    let openResp = null;
+    const asyncKeepChannel = controller.handleRuntimeMessage(
+      { type: 'OPEN_SIDE_PANEL', callCode: 'abc-defg-hij', callTitle: 'Linear Algebra' },
+      { tab: { id: 77, windowId: 5 } },
+      (res) => {
+        openResp = res;
+      },
+    );
+    assert.equal(asyncKeepChannel, true);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(openedTargets)),
+      [{ tabId: 77 }],
+      'sidePanel.open must run synchronously',
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(JSON.parse(JSON.stringify(openResp)), { ok: true, panelOpened: true });
+
+    // 2. Streaming MEET_CAPTION_LINE updates in-place on matching lineId and deduplicates repeats
+    await new Promise((resolve) => {
+      controller.handleRuntimeMessage(
+        {
+          type: 'MEET_CAPTION_LINE',
+          line: {
+            lineId: 'turn-1',
+            speaker: 'Prof. Tran',
+            text: 'Eigenvalues satisfy',
+            timestampMs: 1000,
+          },
+        },
+        { tab: { id: 77 } },
+        resolve,
+      );
+    });
+
+    await new Promise((resolve) => {
+      controller.handleRuntimeMessage(
+        {
+          type: 'MEET_CAPTION_LINE',
+          line: {
+            lineId: 'turn-1',
+            speaker: 'Prof. Tran',
+            text: 'Eigenvalues satisfy Av = lambda v.',
+            timestampMs: 1200,
+          },
+        },
+        { tab: { id: 77 } },
+        resolve,
+      );
+    });
+
+    // Identical repeat should be ignored
+    let dupResp = null;
+    await new Promise((resolve) => {
+      controller.handleRuntimeMessage(
+        {
+          type: 'MEET_CAPTION_LINE',
+          line: {
+            lineId: 'turn-1',
+            speaker: 'Prof. Tran',
+            text: 'Eigenvalues satisfy Av = lambda v.',
+            timestampMs: 1300,
+          },
+        },
+        { tab: { id: 77 } },
+        (res) => {
+          dupResp = res;
+          resolve();
+        },
+      );
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(dupResp)), { ok: true, stored: false });
+
+    const stateResp = await new Promise((resolve) => {
+      controller.handleRuntimeMessage({ type: 'GET_MEET_STATE' }, {}, resolve);
+    });
+    assert.equal(stateResp.captions.length, 1);
+    assert.equal(stateResp.captions[0].speaker, 'Prof. Tran');
+    assert.equal(stateResp.captions[0].text, 'Eigenvalues satisfy Av = lambda v.');
+    assert.ok(broadcasted.some((m) => m.type === 'MEET_CAPTION_LINE'));
+  });
+
+  await runTest('Meet content script detects active call routes and extracts live captions resiliently', () => {
+    const contentCode = fs.readFileSync(path.join(__dirname, 'meet-content.js'), 'utf8');
+    const sandbox = {
+      globalThis: { __VoiceNoteDisableAutoMount: true },
+      console,
+      Date,
+      Math,
+      WeakMap,
+      Map,
+      Set,
+      Array,
+      Object,
+      Boolean,
+      String,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.__VoiceNoteDisableAutoMount = true;
+    vm.runInNewContext(contentCode, sandbox);
+
+    const internals = sandbox.__VoiceNoteMeetContentInternals;
+    assert.ok(internals);
+
+    const emptyDoc = createFakeElement('html');
+    assert.equal(internals.extractMeetCallCode('/abc-defg-hij', emptyDoc), 'abc-defg-hij');
+    assert.equal(internals.extractMeetCallCode('/', emptyDoc), '');
+    assert.equal(internals.isActiveMeetSession({ pathname: '/' }, emptyDoc), false);
+    assert.equal(internals.isActiveMeetSession({ pathname: '/xyz-uvwx-rst' }, emptyDoc), true);
+
+    // Test semantic un-classed caption region with embedded UI button ignored
+    const speakerNode = createFakeElement('div', {}, [], 'Dr. Le');
+    const spokenNode = createFakeElement('div', {}, [], 'Let us check convergence on step two.');
+    const settingsBtn = createFakeElement('button', {}, [], 'Caption settings');
+    const turnBlock = createFakeElement('div', {}, [speakerNode, spokenNode, settingsBtn]);
+    const captionRegion = createFakeElement(
+      'div',
+      { role: 'region', 'aria-label': 'Captions' },
+      [turnBlock],
+    );
+    const docRoot = createFakeElement('body', {}, [captionRegion]);
+
+    const turnMap = new WeakMap();
+    const counter = { value: 0 };
+    const firstScan = internals.extractCaptionTurnsFromRoot(docRoot, turnMap, counter);
+    assert.equal(firstScan.regionsFound, true);
+    assert.equal(firstScan.turns.length, 1);
+    assert.equal(firstScan.turns[0].speaker, 'Dr. Le');
+    assert.equal(firstScan.turns[0].text, 'Let us check convergence on step two.');
+
+    // Mutating text in same turn node keeps identical lineId
+    spokenNode._text = 'Let us check convergence on step two and three.';
+    const secondScan = internals.extractCaptionTurnsFromRoot(docRoot, turnMap, counter);
+    assert.equal(secondScan.turns[0].lineId, firstScan.turns[0].lineId);
+    assert.equal(secondScan.turns[0].text, 'Let us check convergence on step two and three.');
+  });
+
+  await runTest('Side panel controller targets http://127.0.0.1:5173/?live=1&meet=1 and probes health safely', async () => {
+    const spCode = fs.readFileSync(path.join(__dirname, 'sidepanel.js'), 'utf8');
+    const sandbox = {
+      globalThis: {},
+      console,
+      Date,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Promise,
+      Array,
+      Object,
+      Boolean,
+      String,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.__VoiceNoteDisableAutoMount = true;
+    vm.runInNewContext(spCode, sandbox);
+
+    const sp = sandbox.__VoiceNoteSidePanelInternals;
+    assert.equal(sp.WORKSPACE_URL, 'http://127.0.0.1:5173/?live=1&meet=1');
+
+    const okResult = await sp.probeWorkspaceReachable(async () => ({ ok: true }));
+    assert.equal(okResult, true);
+
+    const offlineResult = await sp.probeWorkspaceReachable(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    assert.equal(offlineResult, false);
+  });
+
+  console.log(`\nAll ${passed} extension verification checks passed.`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
