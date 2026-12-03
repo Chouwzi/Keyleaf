@@ -3,9 +3,10 @@ import { createDefaultTransport } from '../nativeBridge';
 import type { KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import {
+  buildLiveSystemPrompt,
   buildLiveUserContext,
   parseAiPatchJson,
-   PcAiClient,
+  PcAiClient,
   sanitizeAiOps,
 } from './pcAiPipeline';
 import {
@@ -346,5 +347,114 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
     expect(createDefaultTransport(realPcWin).constructor.name).toBe('BrowserLiveAdapter');
     expect(createDefaultTransport(demoWin).constructor.name).toBe('BrowserMockAdapter');
     expect(createDefaultTransport(playwrightWin).constructor.name).toBe('BrowserMockAdapter');
+  });
+
+  it('prompts AI to capture conversational speech and falls back to draft block if AI returns empty ops on spoken sentences', async () => {
+    const prompt = buildLiveSystemPrompt('');
+    expect(prompt).not.toContain('non-lecture chatter');
+    expect(prompt).toContain('conversational');
+
+    const backing = new Map<string, string>();
+    const storageLike = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+    } as unknown as Storage;
+
+    let emitSimChunk:
+      | ((wavBytes: Uint8Array, startMs: number, endMs: number) => void)
+      | null = null;
+
+    const adapter = new BrowserLiveAdapter({
+      store: new PcNotebookStore({ storage: storageLike }),
+      audioSessionFactory: (cb) => {
+        emitSimChunk = (wavBytes, startMs, endMs) =>
+          cb.onSpeechChunk({ wavBytes, startMs, endMs });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi
+          .fn()
+          .mockResolvedValueOnce({
+            rawContent: JSON.stringify({
+              verbatim_heard: 'Ừm...',
+              no_lecture_content: true,
+              ops: [],
+            }),
+            latencyMs: 120,
+          })
+          .mockResolvedValueOnce({
+            rawContent: JSON.stringify({
+              verbatim_heard:
+                'Tiếng Anh giỏi ghê. Dạy nói chuyện hơi bị cuốn. Mà có điều là cô thích dạy mấy chương hồi...',
+              no_lecture_content: true,
+              ops: [],
+            }),
+            latencyMs: 180,
+          }),
+        consolidateDrafts: vi.fn().mockResolvedValue({
+          rawContent: JSON.stringify({ ops: [] }),
+          latencyMs: 200,
+        }),
+      },
+    });
+
+    const messages: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => messages.push(m));
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    adapter.send({
+      type: 'SaveCourse',
+      payload: { title: 'Học liệu', colorHex: '#2563EB', glossaryHint: '' },
+    });
+    const courseId = messages
+      .filter((m) => m.type === 'HydrateState')
+      .pop()!.payload.courses[0]!.id;
+    adapter.send({ type: 'StartLecture', payload: { courseId, title: 'Session 1' } });
+    await vi.waitFor(() => expect(emitSimChunk).not.toBeNull());
+
+    // 1-word filler "Ừm..." -> must NOT create a junk block
+    emitSimChunk!(new Uint8Array([1, 2]), 0, 1500);
+    await vi.waitFor(() =>
+      expect(messages.some((m) => m.type === 'LiveTranscript')).toBe(true),
+    );
+    expect(messages.filter((m) => m.type === 'ApplyPatchOps')).toHaveLength(0);
+
+    // Meaningful spoken sentence where AI mistakenly set no_lecture_content: true -> MUST still create a draft block!
+    emitSimChunk!(new Uint8Array([1, 2, 3, 4]), 1500, 6500);
+    await vi.waitFor(() => {
+      const patches = messages.filter((m) => m.type === 'ApplyPatchOps');
+      expect(patches.length).toBe(1);
+    });
+  });
+
+  it('adapts VAD noise floor so PC background fan hum does not block pause detection for 18s', () => {
+    const chunks: Array<{ startMs: number; endMs: number }> = [];
+    const vad = new VadChunkSegmenter({
+      sampleRate: 16_000,
+      onChunk: (c) => chunks.push({ startMs: c.startMs, endMs: c.endMs }),
+    });
+
+    const fanHumFrame = new Float32Array(512).fill(0.008); // steady laptop fan hum (> old 0.007 sustain!)
+    const speechFrame = new Float32Array(512).fill(0.045); // clear speech above fan hum
+
+    // 640ms of steady fan hum so adaptive noise floor calibrates
+    for (let i = 0; i < 20; i += 1) vad.pushFrame(fanHumFrame);
+    // 3.52s of speech (110 * 32ms)
+    for (let i = 0; i < 110; i += 1) vad.pushFrame(speechFrame);
+    expect(chunks).toHaveLength(0);
+
+    // 480ms pause returning to fan hum (15 * 32ms) -> flushes immediately at ~4s!
+    for (let i = 0; i < 15; i += 1) vad.pushFrame(fanHumFrame);
+    expect(chunks).toHaveLength(1);
   });
 });
