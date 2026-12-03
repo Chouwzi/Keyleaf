@@ -101,7 +101,7 @@ export function buildLiveSystemPrompt(glossaryHint: string): string {
   const hint = glossaryHint.trim()
     ? `\nCOURSE VOCABULARY (preserve exact spelling/casing):\n${glossaryHint.trim()}\n`
     : '';
-  return `You are a real-time university lecture note-taker. Listen to the audio clip and emit structured JSON patches for a Notion-style notebook.
+  return `You are a real-time intelligent note-taker for lectures, classes, meetings, and spoken discussions. Listen to the audio clip and emit structured JSON patches for a Notion-style notebook.
 Support bilingual Vietnamese (with accurate diacritics) + English computer science, math, and technical terms seamlessly.
 
 BLOCK TYPES:
@@ -114,7 +114,7 @@ BLOCK TYPES:
 Inline Markdown allowed: **bold**, *italic*, \`inline code\`, [label](https://url).
 
 RULES:
-1. Never invent facts not spoken in the audio. If audio is silence, noise, or non-lecture chatter, set "no_lecture_content": true and "ops": [].
+1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, mic bumps, or isolated filler sounds). Whenever the speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content or casual/conversational speech), set "no_lecture_content": false and capture or summarize it cleanly into structured blocks.
 2. Never modify blocks marked user_locked.
 3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math block instead of starting a new block.
 4. Only use "retract_block" (optionally with "replacement") when the speaker genuinely corrects or retracts an earlier statement.

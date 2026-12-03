@@ -460,6 +460,27 @@ export class BrowserLiveAdapter implements TransportPort {
               chunk.endMs,
             );
             this.commitSanitizedOps(chunk.lectureId, sanitized);
+          } else {
+            const cleanedSpeech = parsed.verbatimHeard
+              .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+              .trim();
+            const wordCount = cleanedSpeech
+              .split(/[\s.,;:!?"'…—–-]+/)
+              .filter((w) => w.length > 0).length;
+            if (wordCount >= 5) {
+              this.commitSanitizedOps(chunk.lectureId, [
+                {
+                  kind: 'append',
+                  type: 'paragraph',
+                  contentMd: cleanedSpeech,
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: chunk.startMs,
+                  audioEndMs: chunk.endMs,
+                  status: 'draft',
+                },
+              ]);
+            }
           }
 
           this.chunkQueue.shift();
