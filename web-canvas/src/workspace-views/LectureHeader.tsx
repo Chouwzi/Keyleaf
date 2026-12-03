@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { AudioCaptureMode } from '../bridge-client/transport';
 import type {
   AppTheme,
   AudioStatusPayload,
@@ -13,6 +14,7 @@ import { sanitizePlainError } from './plainErrors';
 
 export interface LectureHeaderProps {
   sidebarOpen: boolean;
+  isDesktop?: boolean;
   theme: AppTheme;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
@@ -20,6 +22,9 @@ export interface LectureHeaderProps {
   isOnline: boolean;
   editorMode: EditorMode;
   exportResult: ExportResultPayload | null;
+  supportsMeetingAudio?: boolean;
+  captureMode?: AudioCaptureMode;
+  supportsLectureQa?: boolean;
   onOpenSidebar: () => void;
   onToggleTheme: () => void;
   onStartLecture: (courseId: string) => void;
@@ -27,6 +32,8 @@ export interface LectureHeaderProps {
   onResumeLecture: (lectureId: string) => void;
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onChangeEditorMode: (mode: EditorMode) => void;
+  onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
+  onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onClearExportResult: () => void;
 }
@@ -57,6 +64,7 @@ function resolveSyncLabel(
 
 export function LectureHeader({
   sidebarOpen,
+  isDesktop = false,
   theme,
   activeCourse,
   activeLecture,
@@ -64,6 +72,9 @@ export function LectureHeader({
   isOnline,
   editorMode,
   exportResult,
+  supportsMeetingAudio = false,
+  captureMode = 'mic',
+  supportsLectureQa = false,
   onOpenSidebar,
   onToggleTheme,
   onStartLecture,
@@ -71,6 +82,8 @@ export function LectureHeader({
   onResumeLecture,
   onRequestStopLecture,
   onChangeEditorMode,
+  onChangeCaptureMode,
+  onOpenAsk,
   onExport,
   onClearExportResult,
 }: LectureHeaderProps) {
@@ -99,6 +112,10 @@ export function LectureHeader({
       ? activeCourse.title
       : 'Lecture Notes';
 
+  const showCompactAskButton = !isDesktop && activeLecture !== null && supportsLectureQa && Boolean(onOpenAsk);
+  const showAudioSourcePicker =
+    !isCapturing && activeCourse !== null && supportsMeetingAudio && Boolean(onChangeCaptureMode);
+
   return (
     <header
       className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1"
@@ -108,7 +125,7 @@ export function LectureHeader({
         borderBottom: '1px solid var(--border-hairline)',
       }}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-[140px] flex-1 items-center gap-2">
         {!sidebarOpen ? (
           <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
             <Icon name="sidebar-toggle" size={18} />
@@ -173,6 +190,25 @@ export function LectureHeader({
           </span>
         ) : null}
 
+        {showCompactAskButton ? (
+          <CustomButton variant="secondary" size="sm" onClick={onOpenAsk}>
+            <Icon name="sparkles" size={16} />
+            <span>Ask</span>
+          </CustomButton>
+        ) : null}
+
+        {showAudioSourcePicker ? (
+          <SegmentedControl<'mic' | 'meeting'>
+            ariaLabel="Audio source"
+            value={captureMode}
+            onChange={onChangeCaptureMode!}
+            options={[
+              { value: 'mic', label: 'Microphone' },
+              { value: 'meeting', label: 'Online meeting' },
+            ]}
+          />
+        ) : null}
+
         {isRecording && audioStatus.lectureId ? (
           <div className="flex items-center gap-3">
             <CustomButton
@@ -212,7 +248,7 @@ export function LectureHeader({
             </CustomButton>
           </div>
         ) : activeLecture?.status === 'COMPLETED' ? (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <SegmentedControl<'read' | 'edit'>
               ariaLabel="Note mode"
               value={editorMode === 'edit' ? 'edit' : 'read'}

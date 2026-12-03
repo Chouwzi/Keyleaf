@@ -1,26 +1,26 @@
 import { clearSavedAnchor, readSavedAnchor, writeSavedAnchor } from './anchorStorage';
 import { BrowserMockAdapter } from './browserMockAdapter';
 import { BrowserLiveAdapter } from './live-browser/browserLiveAdapter';
-import type { TransportPort } from './transport';
-import {
-  type AppSettings,
-  type AppTheme,
-  type ApplyPatchOpsPayload,
-  type AudioStatusPayload,
-  type BlockDelta,
-  type BlockType,
-  type CalloutKind,
-  type Course,
-  type ExportMode,
-  type ExportResultPayload,
-  type KotlinToWebMessage,
-  type Lecture,
-  type NoteBlock,
-  type PermissionKind,
-  type PermissionStatus,
-  type PlaybackProgress,
-  type SearchHit,
-  type TestConnectionResultPayload,
+import type { AudioCaptureMode, QaTurn, TransportPort } from './transport';
+import type {
+  AppSettings,
+  AppTheme,
+  ApplyPatchOpsPayload,
+  AudioStatusPayload,
+  BlockDelta,
+  BlockType,
+  CalloutKind,
+  Course,
+  ExportMode,
+  ExportResultPayload,
+  KotlinToWebMessage,
+  Lecture,
+  NoteBlock,
+  PermissionKind,
+  PermissionStatus,
+  PlaybackProgress,
+  SearchHit,
+  TestConnectionResultPayload,
 } from './types';
 import { WebMessagePortAdapter } from './webMessagePortAdapter';
 
@@ -45,6 +45,8 @@ export interface BridgeState {
   testConnectionResult: TestConnectionResultPayload | null;
   exportResult: ExportResultPayload | null;
   restoreAnchorBlockId: string | null;
+  captureMode: AudioCaptureMode;
+  qaTurns: QaTurn[];
 }
 
 const INITIAL_SETTINGS: AppSettings = {
@@ -76,18 +78,8 @@ const INITIAL_STATE: BridgeState = {
     pendingChunks: 0,
     isSilenced: false,
   },
-  permissions: {
-    microphoneGranted: true,
-    notificationsGranted: true,
-    batteryUnrestricted: true,
-  },
-  playback: {
-    lectureId: null,
-    positionMs: 0,
-    durationMs: 0,
-    isPlaying: false,
-    speed: 1.0,
-  },
+  permissions: { microphoneGranted: true, notificationsGranted: true, batteryUnrestricted: true },
+  playback: { lectureId: null, positionMs: 0, durationMs: 0, isPlaying: false, speed: 1.0 },
   liveTranscript: '',
   liveTranscriptLectureId: null,
   searchQuery: '',
@@ -95,22 +87,21 @@ const INITIAL_STATE: BridgeState = {
   testConnectionResult: null,
   exportResult: null,
   restoreAnchorBlockId: null,
+  captureMode: 'mic',
+  qaTurns: [],
 };
 
 export function createDefaultTransport(targetWindow?: Window): TransportPort {
   const win = targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
-  if (!win) {
-    return new BrowserMockAdapter({ autoInstallHook: false });
-  }
+  if (!win) return new BrowserMockAdapter({ autoInstallHook: false });
   const hasNativeBridge =
     typeof (win as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative !== 'undefined';
   const search = win.location?.search ?? '';
-  const hasAndroidQuery = search.includes('bridge=android');
-  if (hasNativeBridge || hasAndroidQuery) {
+  if (hasNativeBridge || search.includes('bridge=android')) {
     return new WebMessagePortAdapter({ targetWindow: win });
   }
   if (search.includes('live=1')) {
-    return new BrowserLiveAdapter();
+    return new BrowserLiveAdapter({ targetWindow: win });
   }
   const isDemoOrMock = search.includes('demo=1') || search.includes('mock=1');
   const isAutomatedBrowser = win.navigator?.webdriver === true;
@@ -121,57 +112,35 @@ export function createDefaultTransport(targetWindow?: Window): TransportPort {
   if (isDemoOrMock || isAutomatedBrowser || isUnitTestDom) {
     return new BrowserMockAdapter({ targetWindow: win });
   }
-  return new BrowserLiveAdapter();
+  return new BrowserLiveAdapter({ targetWindow: win });
 }
 
 function filterProtectedDeltas(current: NoteBlock[], deltas: BlockDelta[]): BlockDelta[] {
-  const lockedIds = new Set(
-    current.filter((b) => b.status === 'user_locked').map((b) => b.id),
-  );
+  const lockedIds = new Set(current.filter((b) => b.status === 'user_locked').map((b) => b.id));
   const safe: BlockDelta[] = [];
 
   for (const delta of deltas) {
     switch (delta.type) {
-      case 'insert': {
-        if (lockedIds.has(delta.block.id)) {
-          break;
-        }
-        if (delta.block.status === 'user_locked') {
-          lockedIds.add(delta.block.id);
-        }
+      case 'insert':
+        if (lockedIds.has(delta.block.id)) break;
+        if (delta.block.status === 'user_locked') lockedIds.add(delta.block.id);
         safe.push(delta);
         break;
-      }
-      case 'update': {
-        if (lockedIds.has(delta.block.id) && delta.block.status !== 'user_locked') {
-          break;
-        }
-        if (delta.block.status === 'user_locked') {
-          lockedIds.add(delta.block.id);
-        }
+      case 'update':
+        if (lockedIds.has(delta.block.id) && delta.block.status !== 'user_locked') break;
+        if (delta.block.status === 'user_locked') lockedIds.add(delta.block.id);
         safe.push(delta);
         break;
-      }
-      case 'retract': {
-        if (lockedIds.has(delta.blockId)) {
-          break;
-        }
+      case 'retract':
+        if (!lockedIds.has(delta.blockId)) safe.push(delta);
+        break;
+      case 'replace':
+        if (lockedIds.has(delta.retractedBlockId) || lockedIds.has(delta.replacement.id)) break;
+        if (delta.replacement.status === 'user_locked') lockedIds.add(delta.replacement.id);
         safe.push(delta);
         break;
-      }
-      case 'replace': {
-        if (lockedIds.has(delta.retractedBlockId) || lockedIds.has(delta.replacement.id)) {
-          break;
-        }
-        if (delta.replacement.status === 'user_locked') {
-          lockedIds.add(delta.replacement.id);
-        }
-        safe.push(delta);
-        break;
-      }
     }
   }
-
   return safe;
 }
 
@@ -202,10 +171,7 @@ function recordDeltaRevisions(
   blockRevisions: Map<string, number>,
 ): void {
   const bump = (id: string) => {
-    const prev = blockRevisions.get(id) ?? -1;
-    if (patchRevision > prev) {
-      blockRevisions.set(id, patchRevision);
-    }
+    if (patchRevision > (blockRevisions.get(id) ?? -1)) blockRevisions.set(id, patchRevision);
   };
   for (const delta of deltas) {
     switch (delta.type) {
@@ -230,39 +196,26 @@ function applyBlockDeltas(current: NoteBlock[], deltas: BlockDelta[]): NoteBlock
     switch (delta.type) {
       case 'insert': {
         if (next.some((b) => b.id === delta.block.id)) break;
-        if (delta.afterBlockId) {
-          const idx = next.findIndex((b) => b.id === delta.afterBlockId);
-          if (idx >= 0) {
-            next.splice(idx + 1, 0, delta.block);
-            break;
-          }
-        }
-        next.push(delta.block);
+        const idx = delta.afterBlockId ? next.findIndex((b) => b.id === delta.afterBlockId) : -1;
+        if (idx >= 0) next.splice(idx + 1, 0, delta.block);
+        else next.push(delta.block);
         break;
       }
       case 'update': {
         const idx = next.findIndex((b) => b.id === delta.block.id);
-        if (idx >= 0) {
-          next[idx] = delta.block;
-        } else {
-          next.push(delta.block);
-        }
+        if (idx >= 0) next[idx] = delta.block;
+        else next.push(delta.block);
         break;
       }
       case 'retract': {
         const idx = next.findIndex((b) => b.id === delta.blockId);
-        if (idx >= 0) {
-          next.splice(idx, 1);
-        }
+        if (idx >= 0) next.splice(idx, 1);
         break;
       }
       case 'replace': {
         const idx = next.findIndex((b) => b.id === delta.retractedBlockId);
-        if (idx >= 0) {
-          next.splice(idx, 1, delta.replacement);
-        } else {
-          next.push(delta.replacement);
-        }
+        if (idx >= 0) next.splice(idx, 1, delta.replacement);
+        else next.push(delta.replacement);
         break;
       }
     }
@@ -274,7 +227,7 @@ export type PatchListener = (patch: ApplyPatchOpsPayload) => void;
 
 export class NativeBridge {
   private readonly transport: TransportPort;
-  private state: BridgeState = INITIAL_STATE;
+  private state: BridgeState;
   private readonly stateListeners = new Set<() => void>();
   private readonly patchListeners = new Set<PatchListener>();
   private unsubTransport: (() => void) | null = null;
@@ -288,6 +241,7 @@ export class NativeBridge {
 
   constructor(transport: TransportPort = createDefaultTransport()) {
     this.transport = transport;
+    this.state = { ...INITIAL_STATE, captureMode: transport.getCaptureMode?.() ?? 'mic' };
   }
 
   start(anchorBlockId: string | null = null): void {
@@ -318,32 +272,21 @@ export class NativeBridge {
 
   subscribe = (listener: () => void): (() => void) => {
     this.stateListeners.add(listener);
-    return () => {
-      this.stateListeners.delete(listener);
-    };
+    return () => this.stateListeners.delete(listener);
   };
 
-  getSnapshot = (): BridgeState => {
-    return this.state;
-  };
+  getSnapshot = (): BridgeState => this.state;
 
   subscribePatches(listener: PatchListener): () => void {
     this.patchListeners.add(listener);
-    return () => {
-      this.patchListeners.delete(listener);
-    };
+    return () => this.patchListeners.delete(listener);
   }
 
   selectCourse(courseId: string): void {
     this.transport.send({ type: 'SelectCourse', payload: { courseId } });
   }
 
-  saveCourse(input: {
-    id?: string | null;
-    title: string;
-    colorHex: string;
-    glossaryHint?: string;
-  }): void {
+  saveCourse(input: { id?: string | null; title: string; colorHex: string; glossaryHint?: string }): void {
     this.transport.send({ type: 'SaveCourse', payload: input });
   }
 
@@ -357,9 +300,7 @@ export class NativeBridge {
     for (const lecId of courseLectureIds) {
       this.cancelPendingAnchor(lecId);
       clearSavedAnchor(lecId);
-      if (this.pendingRestoreAnchor?.lectureId === lecId) {
-        this.pendingRestoreAnchor = null;
-      }
+      if (this.pendingRestoreAnchor?.lectureId === lecId) this.pendingRestoreAnchor = null;
     }
     if (this.state.activeCourseId === courseId) {
       this.cancelPendingAnchor();
@@ -376,9 +317,7 @@ export class NativeBridge {
   deleteLecture(lectureId: string): void {
     this.cancelPendingAnchor(lectureId);
     clearSavedAnchor(lectureId);
-    if (this.pendingRestoreAnchor?.lectureId === lectureId) {
-      this.pendingRestoreAnchor = null;
-    }
+    if (this.pendingRestoreAnchor?.lectureId === lectureId) this.pendingRestoreAnchor = null;
     this.transport.send({ type: 'DeleteLecture', payload: { lectureId } });
   }
 
@@ -397,9 +336,7 @@ export class NativeBridge {
   stopLecture(lectureId: string): void {
     this.cancelPendingAnchor(lectureId);
     clearSavedAnchor(lectureId);
-    if (this.pendingRestoreAnchor?.lectureId === lectureId) {
-      this.pendingRestoreAnchor = null;
-    }
+    if (this.pendingRestoreAnchor?.lectureId === lectureId) this.pendingRestoreAnchor = null;
     this.transport.send({ type: 'StopLecture', payload: { lectureId } });
   }
 
@@ -408,9 +345,7 @@ export class NativeBridge {
     const target = this.state.blocks.find((b) => b.id === blockId);
     if (!target || target.status === 'user_locked') return;
     this.setState({
-      blocks: this.state.blocks.map((b) =>
-        b.id === blockId ? { ...b, status: 'user_locked' } : b,
-      ),
+      blocks: this.state.blocks.map((b) => (b.id === blockId ? { ...b, status: 'user_locked' } : b)),
     });
   }
 
@@ -463,13 +398,7 @@ export class NativeBridge {
 
   togglePlayPause(lectureId?: string | null): void {
     if (lectureId === null) {
-      this.setState({
-        playback: {
-          ...this.state.playback,
-          lectureId: null,
-          isPlaying: false,
-        },
-      });
+      this.setState({ playback: { ...this.state.playback, lectureId: null, isPlaying: false } });
     }
     this.transport.send({ type: 'TogglePlayPause', payload: { lectureId } });
   }
@@ -479,11 +408,8 @@ export class NativeBridge {
   }
 
   search(query: string): void {
-    const trimmed = query.trim();
-    if (trimmed.length === 0) {
-      if (this.state.searchQuery.trim().length === 0) {
-        return;
-      }
+    if (query.trim().length === 0) {
+      if (this.state.searchQuery.trim().length === 0) return;
       this.setState({ searchQuery: '', searchHits: [] });
       this.transport.send({ type: 'SearchQuery', payload: { query: '' } });
       return;
@@ -510,10 +436,47 @@ export class NativeBridge {
     this.transport.send({ type: 'ExportMarkdown', payload: { lectureId, mode } });
   }
 
-  clearExportResult(): void {
-    if (this.state.exportResult !== null) {
-      this.setState({ exportResult: null });
+  canRefineNotes(): boolean {
+    return typeof this.transport.polishLecture === 'function';
+  }
+
+  polishLecture(lectureId: string): Promise<boolean> {
+    return this.transport.polishLecture?.(lectureId) ?? Promise.resolve(false);
+  }
+
+  rebuildLectureFromAudio(lectureId: string): Promise<boolean> {
+    return this.transport.rebuildLectureFromAudio?.(lectureId) ?? Promise.resolve(false);
+  }
+
+  supportsLectureQa(): boolean {
+    return Boolean(this.transport.supportsLectureQa?.());
+  }
+
+  async askLectureQuestion(lectureId: string, question: string): Promise<QaTurn[]> {
+    if (!this.transport.askLectureQuestion) {
+      throw new Error('Session questions are not available right now.');
     }
+    const turns = await this.transport.askLectureQuestion(lectureId, question);
+    if (this.state.activeLectureId === lectureId) this.setState({ qaTurns: turns });
+    return turns;
+  }
+
+  clearLectureQa(lectureId: string): void {
+    this.transport.clearLectureQa?.(lectureId);
+    if (this.state.activeLectureId === lectureId) this.setState({ qaTurns: [] });
+  }
+
+  supportsMeetingAudio(): boolean {
+    return Boolean(this.transport.supportsMeetingAudio?.());
+  }
+
+  setCaptureMode(mode: AudioCaptureMode): void {
+    this.transport.setCaptureMode?.(mode);
+    if (this.state.captureMode !== mode) this.setState({ captureMode: mode });
+  }
+
+  clearExportResult(): void {
+    if (this.state.exportResult !== null) this.setState({ exportResult: null });
   }
 
   saveAnchor(lectureId: string, blockId: string | null): void {
@@ -522,29 +485,22 @@ export class NativeBridge {
     this.anchorTimer = setTimeout(() => {
       this.anchorTimer = null;
       this.pendingAnchorLectureId = null;
-      if (blockId) {
-        writeSavedAnchor(lectureId, blockId);
-      } else {
-        clearSavedAnchor(lectureId);
-      }
+      if (blockId) writeSavedAnchor(lectureId, blockId);
+      else clearSavedAnchor(lectureId);
       this.transport.send({ type: 'SaveAnchor', payload: { lectureId, blockId } });
     }, 300);
   }
 
   private cancelPendingAnchor(lectureId?: string): void {
     if (!this.anchorTimer) return;
-    if (lectureId !== undefined && this.pendingAnchorLectureId !== lectureId) {
-      return;
-    }
+    if (lectureId !== undefined && this.pendingAnchorLectureId !== lectureId) return;
     clearTimeout(this.anchorTimer);
     this.anchorTimer = null;
     this.pendingAnchorLectureId = null;
   }
 
   clearRestoreAnchor(): void {
-    if (this.state.restoreAnchorBlockId !== null) {
-      this.setState({ restoreAnchorBlockId: null });
-    }
+    if (this.state.restoreAnchorBlockId !== null) this.setState({ restoreAnchorBlockId: null });
   }
 
   requestPermissions(kind: PermissionKind): void {
@@ -553,9 +509,7 @@ export class NativeBridge {
 
   private setState(partial: Partial<BridgeState>): void {
     this.state = { ...this.state, ...partial };
-    for (const listener of this.stateListeners) {
-      listener();
-    }
+    for (const listener of this.stateListeners) listener();
   }
 
   private readonly handleKotlinMessage = (message: KotlinToWebMessage): void => {
@@ -568,10 +522,7 @@ export class NativeBridge {
           const matchesLecture =
             this.pendingRestoreAnchor.lectureId === null ||
             this.pendingRestoreAnchor.lectureId === p.activeLectureId;
-          if (
-            matchesLecture &&
-            activeBlocks.some((b) => b.id === this.pendingRestoreAnchor!.blockId)
-          ) {
+          if (matchesLecture && activeBlocks.some((b) => b.id === this.pendingRestoreAnchor!.blockId)) {
             restoreAnchorBlockId = this.pendingRestoreAnchor.blockId;
           }
           this.pendingRestoreAnchor = null;
@@ -583,9 +534,7 @@ export class NativeBridge {
         this.hydratedRevision = p.revision;
         this.appliedPatchRevisions.clear();
         this.blockRevisions.clear();
-        for (const b of activeBlocks) {
-          this.blockRevisions.set(b.id, b.revision);
-        }
+        for (const b of activeBlocks) this.blockRevisions.set(b.id, b.revision);
         this.setState({
           hydrated: true,
           hydrateGeneration: this.state.hydrateGeneration + 1,
@@ -600,19 +549,18 @@ export class NativeBridge {
           audioStatus: p.audioStatus,
           permissions: p.permissions,
           liveTranscript:
-            p.activeLectureId === this.state.liveTranscriptLectureId
-              ? this.state.liveTranscript
-              : '',
+            p.activeLectureId === this.state.liveTranscriptLectureId ? this.state.liveTranscript : '',
           liveTranscriptLectureId: p.activeLectureId,
           restoreAnchorBlockId,
+          captureMode: this.transport.getCaptureMode?.() ?? this.state.captureMode,
+          qaTurns: p.activeLectureId ? (this.transport.getLectureQaTurns?.(p.activeLectureId) ?? []) : [],
         });
         break;
       }
       case 'ApplyPatchOps': {
         const p = message.payload;
         if (p.lectureId !== this.state.activeLectureId) return;
-        if (p.revision <= this.hydratedRevision) return;
-        if (this.appliedPatchRevisions.has(p.revision)) return;
+        if (p.revision <= this.hydratedRevision || this.appliedPatchRevisions.has(p.revision)) return;
         this.appliedPatchRevisions.add(p.revision);
 
         const freshDeltas =
@@ -621,62 +569,41 @@ export class NativeBridge {
             : p.mutations;
         const safeMutations = filterProtectedDeltas(this.state.blocks, freshDeltas);
         recordDeltaRevisions(safeMutations, p.revision, this.blockRevisions);
-        const nextBlocks = applyBlockDeltas(this.state.blocks, safeMutations);
-        const nextRevision = Math.max(this.state.revision, p.revision);
         this.setState({
-          blocks: nextBlocks,
-          revision: nextRevision,
+          blocks: applyBlockDeltas(this.state.blocks, safeMutations),
+          revision: Math.max(this.state.revision, p.revision),
         });
         if (safeMutations.length > 0) {
           const safePatch: ApplyPatchOpsPayload =
             safeMutations.length === p.mutations.length ? p : { ...p, mutations: safeMutations };
-          for (const listener of this.patchListeners) {
-            listener(safePatch);
-          }
+          for (const listener of this.patchListeners) listener(safePatch);
         }
         break;
       }
-      case 'LiveTranscript': {
-        if (
-          this.state.activeLectureId &&
-          message.payload.lectureId !== this.state.activeLectureId
-        ) {
-          return;
-        }
+      case 'LiveTranscript':
+        if (this.state.activeLectureId && message.payload.lectureId !== this.state.activeLectureId) return;
         this.setState({
           liveTranscript: message.payload.text,
           liveTranscriptLectureId: message.payload.lectureId,
         });
         break;
-      }
-      case 'AudioStatus': {
+      case 'AudioStatus':
         this.setState({ audioStatus: message.payload });
         break;
-      }
-      case 'PlaybackProgress': {
+      case 'PlaybackProgress':
         this.setState({ playback: message.payload });
         break;
-      }
-      case 'SearchResults': {
-        if (message.payload.query.trim().length === 0) {
-          return;
-        }
-        if (message.payload.query !== this.state.searchQuery) {
-          return;
-        }
-        this.setState({
-          searchHits: message.payload.hits,
-        });
+      case 'SearchResults':
+        if (message.payload.query.trim().length === 0) return;
+        if (message.payload.query !== this.state.searchQuery) return;
+        this.setState({ searchHits: message.payload.hits });
         break;
-      }
-      case 'TestConnectionResult': {
+      case 'TestConnectionResult':
         this.setState({ testConnectionResult: message.payload });
         break;
-      }
-      case 'ExportResult': {
+      case 'ExportResult':
         this.setState({ exportResult: message.payload });
         break;
-      }
     }
   };
 }

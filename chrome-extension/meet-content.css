@@ -1,0 +1,253 @@
+#vn-meet-companion-root {
+  --vn-surface: #ffffff;
+  --vn-subtle: #f1f3f7;
+  --vn-subtle-hover: #e5e7eb;
+  --vn-text: #111827;
+  --vn-muted: #4b5563;
+  --vn-border: #d1d5db;
+  --vn-accent: #2563eb;
+  --vn-accent-hover: #1d4ed8;
+  --vn-on-accent: #ffffff;
+  --vn-focus: #2563eb;
+  --vn-live-dot: #047857;
+  --vn-live-text: #047857;
+  --vn-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 2147483640;
+  box-sizing: border-box;
+  font-family: "IBM Plex Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--vn-text);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  pointer-events: auto;
+}
+
+@media (prefers-color-scheme: dark) {
+  #vn-meet-companion-root:not([data-theme="light"]) {
+    --vn-surface: #161920;
+    --vn-subtle: #1d212a;
+    --vn-subtle-hover: #262c38;
+    --vn-text: #f3f4f6;
+    --vn-muted: #a1a9b8;
+    --vn-border: #2e3545;
+    --vn-accent: #2563eb;
+    --vn-accent-hover: #1d4ed8;
+    --vn-on-accent: #ffffff;
+    --vn-focus: #60a5fa;
+    --vn-live-dot: #34d399;
+    --vn-live-text: #6ee7b7;
+    --vn-shadow: 0 4px 18px rgba(0, 0, 0, 0.42);
+  }
+}
+
+#vn-meet-companion-root[data-theme="dark"] {
+  --vn-surface: #161920;
+  --vn-subtle: #1d212a;
+  --vn-subtle-hover: #262c38;
+  --vn-text: #f3f4f6;
+  --vn-muted: #a1a9b8;
+  --vn-border: #2e3545;
+  --vn-accent: #2563eb;
+  --vn-accent-hover: #1d4ed8;
+  --vn-on-accent: #ffffff;
+  --vn-focus: #60a5fa;
+  --vn-live-dot: #34d399;
+  --vn-live-text: #6ee7b7;
+  --vn-shadow: 0 4px 18px rgba(0, 0, 0, 0.42);
+}
+
+#vn-meet-companion-root *,
+#vn-meet-companion-root *::before,
+#vn-meet-companion-root *::after {
+  box-sizing: border-box;
+  background-image: none;
+}
+
+#vn-meet-companion-root[hidden] {
+  display: none !important;
+}
+
+.vn-meet-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 4px 6px;
+  background-color: var(--vn-surface);
+  border: 1px solid var(--vn-border);
+  border-radius: 12px;
+  box-shadow: var(--vn-shadow);
+  transition: opacity 140ms ease-out, border-color 140ms ease-out, background-color 140ms ease-out;
+}
+
+.vn-meet-pill[hidden],
+.vn-meet-launcher[hidden] {
+  display: none !important;
+}
+
+.vn-meet-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background-color: transparent;
+  color: var(--vn-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.vn-meet-icon-btn:hover {
+  background-color: var(--vn-subtle);
+  color: var(--vn-text);
+}
+
+.vn-meet-drag-btn {
+  cursor: grab;
+  touch-action: none;
+}
+
+.vn-meet-drag-btn:active {
+  cursor: grabbing;
+}
+
+.vn-meet-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 0 0;
+}
+
+.vn-meet-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background-color: var(--vn-accent);
+  color: var(--vn-on-accent);
+  flex-shrink: 0;
+}
+
+.vn-meet-status-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 92px;
+}
+
+.vn-meet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vn-text);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.vn-meet-substatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--vn-muted);
+  white-space: nowrap;
+}
+
+.vn-meet-substatus[data-captions="active"] {
+  color: var(--vn-live-text);
+}
+
+.vn-meet-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--vn-muted);
+  flex-shrink: 0;
+}
+
+.vn-meet-substatus[data-captions="active"] .vn-meet-dot {
+  background-color: var(--vn-live-dot);
+}
+
+.vn-meet-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 112px;
+  padding: 0 14px;
+  margin: 0;
+  border: 1px solid var(--vn-accent);
+  border-radius: 8px;
+  background-color: var(--vn-accent);
+  color: var(--vn-on-accent);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.vn-meet-primary-btn:hover {
+  background-color: var(--vn-accent-hover);
+  border-color: var(--vn-accent-hover);
+}
+
+.vn-meet-launcher {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0 12px;
+  margin: 0;
+  border: 1px solid var(--vn-border);
+  border-radius: 12px;
+  background-color: var(--vn-surface);
+  color: var(--vn-text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--vn-shadow);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.vn-meet-launcher:hover {
+  background-color: var(--vn-subtle);
+}
+
+#vn-meet-companion-root button:focus-visible {
+  outline: 2px solid var(--vn-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #vn-meet-companion-root,
+  #vn-meet-companion-root *,
+  #vn-meet-companion-root *::before,
+  #vn-meet-companion-root *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

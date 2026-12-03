@@ -1,5 +1,9 @@
+import type { QaTurn } from '../transport';
 import type {
   AppSettings,
+  BlockDelta,
+  BlockType,
+  CalloutKind,
   Course,
   Lecture,
   NoteBlock,
@@ -24,6 +28,7 @@ interface PersistedNotebookState {
   courses: Course[];
   lectures: Lecture[];
   blocksByLecture: Record<string, NoteBlock[]>;
+  qaByLecture: Record<string, QaTurn[]>;
   activeCourseId: string | null;
   activeLectureId: string | null;
   settings: AppSettings;
@@ -83,6 +88,7 @@ export class PcNotebookStore {
                 lec.status === 'RECORDING' ? { ...lec, status: 'PAUSED' } : lec,
               ),
               blocksByLecture: parsed.blocksByLecture ?? {},
+              qaByLecture: parsed.qaByLecture ?? {},
               activeCourseId: parsed.activeCourseId ?? parsed.courses[0]?.id ?? null,
               activeLectureId: parsed.activeLectureId ?? null,
               settings: { ...DEFAULT_PC_SETTINGS, ...(parsed.settings ?? {}) },
@@ -99,6 +105,7 @@ export class PcNotebookStore {
       courses: [],
       lectures: [],
       blocksByLecture: {},
+      qaByLecture: {},
       activeCourseId: null,
       activeLectureId: null,
       settings: { ...DEFAULT_PC_SETTINGS },
@@ -153,6 +160,106 @@ export class PcNotebookStore {
   setBlocks(lectureId: string, blocks: NoteBlock[]): void {
     this.state.blocksByLecture[lectureId] = blocks;
     this.state.revision += 1;
+    this.persist();
+  }
+
+  insertAudioBookmark(lectureId: string, startMs: number, endMs: number): BlockDelta[] {
+    const blocks = [...this.getBlocks(lectureId)];
+    const now = Date.now();
+    const bookmark: NoteBlock = {
+      id: `bm_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      lectureId,
+      sortKey: nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null),
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip (tap timestamp to listen)',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: startMs,
+      audioEndMs: endMs,
+      status: 'stable',
+      supersededBy: null,
+      revision: this.state.revision + 1,
+      updatedAt: now,
+    };
+    const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
+    blocks.push(bookmark);
+    this.setBlocks(lectureId, blocks);
+    return [{ type: 'insert', block: bookmark, afterBlockId: prevActive?.id ?? null }];
+  }
+
+  applyUserEditBlock(input: {
+    lectureId: string;
+    blockId: string;
+    type?: BlockType | null;
+    contentMd: string;
+    codeLang?: string | null;
+  }): BlockDelta[] {
+    const blocks = [...this.getBlocks(input.lectureId)];
+    const idx = blocks.findIndex((b) => b.id === input.blockId);
+    if (idx < 0) return [];
+    const prev = blocks[idx]!;
+    const updated: NoteBlock = {
+      ...prev,
+      type: input.type ?? prev.type,
+      contentMd: input.contentMd,
+      codeLang: input.codeLang !== undefined ? input.codeLang : prev.codeLang,
+      status: 'user_locked',
+      revision: this.state.revision + 1,
+      updatedAt: Date.now(),
+    };
+    blocks[idx] = updated;
+    this.setBlocks(input.lectureId, blocks);
+    return [{ type: 'update', block: updated }];
+  }
+
+  applyUserCreateBlock(input: {
+    lectureId: string;
+    afterBlockId?: string | null;
+    type: BlockType;
+    contentMd: string;
+    codeLang?: string | null;
+    calloutKind?: CalloutKind | null;
+  }): BlockDelta[] {
+    const blocks = [...this.getBlocks(input.lectureId)];
+    const now = Date.now();
+    const afterIdx = input.afterBlockId ? blocks.findIndex((b) => b.id === input.afterBlockId) : -1;
+    const sortKey =
+      afterIdx >= 0
+        ? betweenSortKey(blocks[afterIdx]!.sortKey, blocks[afterIdx + 1]?.sortKey ?? null)
+        : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
+    const created: NoteBlock = {
+      id: `user_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      lectureId: input.lectureId,
+      sortKey,
+      type: input.type,
+      contentMd: input.contentMd,
+      codeLang: input.codeLang ?? null,
+      calloutKind: input.calloutKind ?? null,
+      audioStartMs: 0,
+      audioEndMs: 0,
+      status: 'user_locked',
+      supersededBy: null,
+      revision: this.state.revision + 1,
+      updatedAt: now,
+    };
+    if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
+    else blocks.push(created);
+    this.setBlocks(input.lectureId, blocks);
+    return [{ type: 'insert', block: created, afterBlockId: afterIdx >= 0 ? blocks[afterIdx]!.id : null }];
+  }
+
+  getQaTurns(lectureId: string | null): QaTurn[] {
+    if (!lectureId) return [];
+    return this.state.qaByLecture[lectureId] ?? [];
+  }
+
+  setQaTurns(lectureId: string, turns: QaTurn[]): void {
+    this.state.qaByLecture[lectureId] = turns;
+    this.persist();
+  }
+
+  clearQaTurns(lectureId: string): void {
+    delete this.state.qaByLecture[lectureId];
     this.persist();
   }
 
@@ -217,6 +324,7 @@ export class PcNotebookStore {
       .map((l) => l.id);
     for (const id of removedLectureIds) {
       delete this.state.blocksByLecture[id];
+      delete this.state.qaByLecture[id];
     }
     this.state.lectures = this.state.lectures.filter((l) => l.courseId !== courseId);
     this.state.courses = this.state.courses.filter((c) => c.id !== courseId);
@@ -269,6 +377,7 @@ export class PcNotebookStore {
   deleteLecture(lectureId: string): void {
     this.state.lectures = this.state.lectures.filter((l) => l.id !== lectureId);
     delete this.state.blocksByLecture[lectureId];
+    delete this.state.qaByLecture[lectureId];
     if (this.state.activeLectureId === lectureId) {
       const fallback = this.state.lectures.find((l) => l.courseId === this.state.activeCourseId);
       this.state.activeLectureId = fallback?.id ?? null;

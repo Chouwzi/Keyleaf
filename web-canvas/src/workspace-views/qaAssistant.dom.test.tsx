@@ -1,0 +1,513 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
+import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAdapter';
+import { PcAiClient } from '../bridge-client/live-browser/pcAiClient';
+import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
+import {
+  buildTutorMessages,
+  extractAnswerCitations,
+  parseFormattedAnswerSegments,
+} from '../bridge-client/live-browser/pcTutorChat';
+import type { NoteBlock } from '../bridge-client/types';
+import { WorkspaceShell } from './WorkspaceShell';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+let activeBridge: NativeBridge | null = null;
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (key: string) => map.get(key) ?? null,
+    key: (index: number) => Array.from(map.keys())[index] ?? null,
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+    setItem: (key: string, val: string) => {
+      map.set(key, val);
+    },
+  };
+}
+
+function mockViewportWidth(widthPx: number): void {
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: vi.fn().mockImplementation((query: string) => {
+      const m = query.match(/min-width:\s*(\d+)px/);
+      const threshold = m ? Number(m[1]) : 0;
+      return {
+        matches: widthPx >= threshold,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      };
+    }),
+  });
+}
+
+function mountWithBridge(bridge: NativeBridge): HTMLElement {
+  activeBridge = bridge;
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(<WorkspaceShell bridge={bridge} />);
+  });
+  return container;
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  activeBridge?.dispose();
+  activeBridge = null;
+  container?.remove();
+  container = null;
+  document.body.innerHTML = '';
+  vi.restoreAllMocks();
+});
+
+describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
+  const sampleBlocks: NoteBlock[] = [
+    {
+      id: 'blk_1',
+      lectureId: 'lec_1',
+      sortKey: 'a0',
+      type: 'h2',
+      contentMd: 'AVL Tree Balance Factor',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 68_000,
+      audioEndMs: 95_000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    },
+    {
+      id: 'blk_2',
+      lectureId: 'lec_1',
+      sortKey: 'a1',
+      type: 'math',
+      contentMd: '$$T(n) = O(\\log n)$$',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 155_000,
+      audioEndMs: 190_000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    },
+  ];
+
+  it('builds grounded tutor messages with course glossary, timestamped blocks, live speech, and prior turns', () => {
+    const messages = buildTutorMessages({
+      courseTitle: 'Data Structures & Algorithms',
+      glossaryHint: 'AVL tree, rotation, balance factor',
+      lectureTitle: 'Balanced Search Trees',
+      lectureStatus: 'RECORDING',
+      blocks: sampleBlocks,
+      recentTranscripts: ['Right rotation restores height balance in constant time.'],
+      priorTurns: [
+        {
+          id: 'q1',
+          lectureId: 'lec_1',
+          role: 'user',
+          contentMd: 'What keeps an AVL tree balanced?',
+          createdAt: 10,
+        },
+        {
+          id: 'a1',
+          lectureId: 'lec_1',
+          role: 'assistant',
+          contentMd: 'Every node maintains balance factor in $\\{-1, 0, 1\\}$ [01:08].',
+          createdAt: 11,
+        },
+      ],
+      question: 'Why is search logarithmic?',
+    });
+
+    expect(messages[0]!.role).toBe('system');
+    expect(messages[0]!.content).toContain('Data Structures & Algorithms');
+    expect(messages[0]!.content).toContain('AVL tree, rotation, balance factor');
+    expect(messages[0]!.content).toContain('[01:08]');
+    expect(messages[0]!.content).toContain('Right rotation restores height balance');
+    expect(messages.at(-1)).toEqual({
+      role: 'user',
+      content: 'Why is search logarithmic?',
+    });
+  });
+
+  it('extracts timestamp citations matched to note blocks and parses math, code, and bullet segments', () => {
+    const answer = [
+      'Search takes $O(\\log n)$ time as noted at [02:35] because balance is bounded at [01:08]:',
+      '',
+      '- Height stays proportional to $\\log_2 n$ with `node->height`',
+      '- Rotations take $O(1)$ pointer updates',
+      '',
+      '$$h \\le 1.44 \\log_2(n + 2)$$',
+    ].join('\n');
+
+    const citations = extractAnswerCitations(answer, sampleBlocks);
+    expect(citations).toHaveLength(2);
+    expect(citations[0]).toMatchObject({
+      label: '02:35',
+      blockId: 'blk_2',
+      audioStartMs: 155_000,
+    });
+    expect(citations[1]).toMatchObject({
+      label: '01:08',
+      blockId: 'blk_1',
+      audioStartMs: 68_000,
+    });
+
+    const segments = parseFormattedAnswerSegments(answer);
+    expect(segments.some((s) => s.kind === 'paragraph')).toBe(true);
+    expect(segments.some((s) => s.kind === 'bullets')).toBe(true);
+    expect(segments.some((s) => s.kind === 'math')).toBe(true);
+  });
+
+  it('sends Q&A request via PcAiClient.askLectureQuestion using consolidatorModel fallback to liveModel', async () => {
+    let capturedBody = '';
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedBody = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Height is bounded by $O(\\log n)$ [02:35].' } }],
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+        },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new PcAiClient({ fetchImpl: fetchMock });
+    const res = await client.askLectureQuestion(
+      {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        apiKey: 'sk-test',
+        liveModel: 'fast-live-v1',
+        consolidatorModel: '',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+        theme: 'light',
+      },
+      [
+        { role: 'system', content: 'Context notes' },
+        { role: 'user', content: 'Explain height bound' },
+      ],
+    );
+
+    expect(res.answerMd).toContain('O(\\log n)');
+    expect(capturedBody).toContain('fast-live-v1');
+  });
+});
+
+describe('BrowserLiveAdapter — non-blocking live Q&A, chat persistence & meeting capture mode', () => {
+  it('answers Q&A while recording is actively running without pausing audio or blocking live block patches, and persists turns', async () => {
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    let capturedMode: string | undefined;
+    let pauseCalled = false;
+    let emitSpeechChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+
+    const adapter = new BrowserLiveAdapter({
+      store,
+      targetWindow: {
+        location: { search: '?live=1&meet=1' },
+      } as unknown as Window,
+      audioSessionFactory: (cb) => {
+        capturedMode = (cb as { captureMode?: string }).captureMode;
+        emitSpeechChunk = (wav, startMs, endMs) =>
+          cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(() => {
+            pauseCalled = true;
+          }),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn().mockResolvedValue({
+          rawContent: JSON.stringify({
+            verbatim_heard: 'Đạo hàm của hàm hợp bằng tích các đạo hàm.',
+            no_lecture_content: false,
+            ops: [
+              {
+                op: 'append_block',
+                type: 'math',
+                content_md: "$$(f \\circ g)'(x) = f'(g(x)) \\cdot g'(x)$$",
+              },
+            ],
+          }),
+          latencyMs: 80,
+        }),
+        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 80 }),
+        askLectureQuestion: vi.fn().mockResolvedValue({
+          answerMd: "Theo bài giảng tại [00:00], công thức đạo hàm hàm hợp là $(f \\circ g)'(x) = f'(g(x))g'(x)$.",
+          latencyMs: 110,
+        }),
+      },
+    });
+
+    const bridge = new NativeBridge(adapter);
+    bridge.start();
+
+    expect(bridge.supportsMeetingAudio()).toBe(true);
+    expect(bridge.supportsLectureQa()).toBe(true);
+    expect(bridge.getSnapshot().captureMode).toBe('meeting');
+
+    bridge.saveCourse({ title: 'Calculus', colorHex: '#2563EB', glossaryHint: 'chain rule' });
+    const courseId = bridge.getSnapshot().courses[0]!.id;
+    bridge.startLecture(courseId, 'Chain Rule Session');
+
+    await vi.waitFor(() => expect(emitSpeechChunk).not.toBeNull());
+    expect(capturedMode).toBe('meeting');
+    expect(bridge.getSnapshot().audioStatus.captureState).toBe('RECORDING');
+
+    emitSpeechChunk!(new Uint8Array([1, 2, 3, 4]), 0, 4500);
+    await vi.waitFor(() => expect(bridge.getSnapshot().blocks).toHaveLength(1));
+
+    const lectureId = bridge.getSnapshot().activeLectureId!;
+    const turns = await bridge.askLectureQuestion(lectureId, 'Nhắc lại quy tắc đạo hàm hàm hợp?');
+
+    expect(pauseCalled).toBe(false);
+    expect(bridge.getSnapshot().audioStatus.captureState).toBe('RECORDING');
+    expect(turns).toHaveLength(2);
+    expect(turns[1]!.role).toBe('assistant');
+    expect(turns[1]!.contentMd).toContain("f'(g(x))");
+    expect(bridge.getSnapshot().qaTurns).toHaveLength(2);
+
+    // Reload store from storage -> chat turns persist!
+    const reloadedStore = new PcNotebookStore({ storage });
+    expect(reloadedStore.getQaTurns(lectureId)).toHaveLength(2);
+
+    bridge.clearLectureQa(lectureId);
+    expect(bridge.getSnapshot().qaTurns).toHaveLength(0);
+    expect(new PcNotebookStore({ storage }).getQaTurns(lectureId)).toHaveLength(0);
+
+    bridge.dispose();
+  });
+});
+
+describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and Audio source selector', () => {
+  it('switches between Outline and Ask in DesktopStudioRail (>=1280px), renders KaTeX math answers, and jumps on citation click', async () => {
+    mockViewportWidth(1920);
+    const adapter = new BrowserMockAdapter({
+      targetWindow: window,
+      autoInstallHook: false,
+      seedDemo: true,
+    });
+    const bridge = new NativeBridge(adapter);
+    const el = mountWithBridge(bridge);
+
+    const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
+    expect(rail).not.toBeNull();
+    expect(rail.textContent).toContain('Outline');
+
+    // Audio source selector is visible in LectureHeader with Microphone | Online meeting
+    const audioSourceGroup = el.querySelector('[role="radiogroup"][aria-label="Audio source"]') as HTMLElement;
+    expect(audioSourceGroup).not.toBeNull();
+    const meetingRadio = Array.from(audioSourceGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (btn) => btn.textContent?.trim() === 'Online meeting',
+    );
+    expect(meetingRadio).toBeDefined();
+    act(() => {
+      meetingRadio!.click();
+    });
+    expect(bridge.getSnapshot().captureMode).toBe('meeting');
+
+    // Switch Studio view SegmentedControl to Ask
+    const studioGroup = rail.querySelector('[role="radiogroup"][aria-label="Studio view"]') as HTMLElement;
+    expect(studioGroup).not.toBeNull();
+    const askTab = Array.from(studioGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (btn) => btn.textContent?.trim() === 'Ask',
+    );
+    expect(askTab).toBeDefined();
+    act(() => {
+      askTab!.click();
+    });
+
+    expect(rail.textContent).toContain('Ask anything about this session');
+    expect(rail.textContent).toContain('Explain key points');
+    expect(rail.textContent).toContain('Check formulas');
+    expect(rail.textContent).toContain('Practice questions');
+
+    // Click 1-click starter question "Check formulas"
+    const checkFormulasBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Check formulas',
+    );
+    expect(checkFormulasBtn).toBeDefined();
+    await act(async () => {
+      checkFormulasBtn!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(rail.querySelector('.katex')).not.toBeNull();
+    });
+
+    // Answer & user turns must carry data-lecture-content="true"
+    const contentNodes = rail.querySelectorAll('[data-lecture-content="true"]');
+    expect(contentNodes.length).toBeGreaterThanOrEqual(2);
+
+    // Clicking a timestamp citation chip seeks audio when session is completed
+    const jumpBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Jump to 01:08'),
+    );
+    expect(jumpBtn).toBeDefined();
+    act(() => {
+      jumpBtn!.click();
+    });
+    expect(bridge.getSnapshot().playback.isPlaying).toBe(true);
+    expect(bridge.getSnapshot().playback.positionMs).toBe(68_000);
+
+    // Clear chat clears conversation
+    const clearBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear chat',
+    );
+    expect(clearBtn).toBeDefined();
+    act(() => {
+      clearBtn!.click();
+    });
+    expect(rail.textContent).toContain('Ask anything about this session');
+  });
+
+  it('shows Listening to meeting while recording in meeting mode and sanitizes errors while preserving input text', async () => {
+    mockViewportWidth(1920);
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      targetWindow: { location: { search: '?live=1&meet=1' } } as unknown as Window,
+      audioSessionFactory: () => ({
+        start: vi.fn().mockResolvedValue(undefined),
+        pause: vi.fn(),
+        resume: vi.fn().mockResolvedValue(undefined),
+        stop: vi.fn().mockResolvedValue(null),
+      }),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi
+          .fn()
+          .mockRejectedValueOnce(new Error('HTTP 401 Unauthorized: invalid bearer token')),
+      },
+    });
+    const bridge = new NativeBridge(adapter);
+    const el = mountWithBridge(bridge);
+
+    await act(async () => {
+      bridge.saveCourse({ title: 'Physics', colorHex: '#0F766E', glossaryHint: 'momentum' });
+      const courseId = bridge.getSnapshot().courses[0]!.id;
+      bridge.startLecture(courseId, 'Online Seminar');
+      await Promise.resolve();
+    });
+
+    const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
+    expect(rail.textContent).toContain('Listening to meeting');
+
+    const askTab = Array.from(rail.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (btn) => btn.textContent?.trim() === 'Ask',
+    );
+    act(() => {
+      askTab!.click();
+    });
+    expect(rail.textContent).toContain('Recording continues uninterrupted while you ask.');
+
+    const input = rail.querySelector(
+      'input[placeholder="Ask a question about this session..."]',
+    ) as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'Explain conservation of momentum');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const sendBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Send',
+    )!;
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    const alertEl = rail.querySelector('[role="alert"]') as HTMLElement;
+    expect(alertEl).not.toBeNull();
+    expect(alertEl.textContent).toBe('Invalid access key.');
+    expect(input.value).toBe('Explain conservation of momentum');
+  });
+
+  it('opens Ask CustomDialog from LectureHeader on compact/tablet (<1280px) and submits custom question', async () => {
+    mockViewportWidth(980);
+    const adapter = new BrowserMockAdapter({
+      targetWindow: window,
+      autoInstallHook: false,
+      seedDemo: true,
+    });
+    const bridge = new NativeBridge(adapter);
+    const el = mountWithBridge(bridge);
+
+    // Desktop rail is hidden < 1280px, Ask button is visible in LectureHeader
+    expect(el.querySelector('aside[aria-label="Lecture overview"]')).toBeNull();
+    const askHeaderBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('header button')).find(
+      (btn) => btn.textContent?.trim() === 'Ask',
+    );
+    expect(askHeaderBtn).toBeDefined();
+
+    act(() => {
+      askHeaderBtn!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('Ask about this session');
+
+    const input = dialog.querySelector(
+      'input[placeholder="Ask a question about this session..."]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'How do AVL rotations fix height imbalance?');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const sendBtn = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Send',
+    );
+    expect(sendBtn).toBeDefined();
+    expect(sendBtn!.disabled).toBe(false);
+
+    await act(async () => {
+      sendBtn!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(dialog.querySelector('.katex')).not.toBeNull();
+    });
+    expect(dialog.textContent).toContain('How do AVL rotations fix height imbalance?');
+  });
+});
