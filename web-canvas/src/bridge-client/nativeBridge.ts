@@ -1,5 +1,6 @@
 import { clearSavedAnchor, readSavedAnchor, writeSavedAnchor } from './anchorStorage';
 import { BrowserMockAdapter } from './browserMockAdapter';
+import { BrowserLiveAdapter } from './live-browser/browserLiveAdapter';
 import type { TransportPort } from './transport';
 import {
   type AppSettings,
@@ -96,17 +97,31 @@ const INITIAL_STATE: BridgeState = {
   restoreAnchorBlockId: null,
 };
 
-export function createDefaultTransport(): TransportPort {
-  if (typeof window === 'undefined') {
+export function createDefaultTransport(targetWindow?: Window): TransportPort {
+  const win = targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!win) {
     return new BrowserMockAdapter({ autoInstallHook: false });
   }
   const hasNativeBridge =
-    typeof (window as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative !== 'undefined';
-  const hasAndroidQuery = window.location?.search?.includes('bridge=android') ?? false;
+    typeof (win as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative !== 'undefined';
+  const search = win.location?.search ?? '';
+  const hasAndroidQuery = search.includes('bridge=android');
   if (hasNativeBridge || hasAndroidQuery) {
-    return new WebMessagePortAdapter({ targetWindow: window });
+    return new WebMessagePortAdapter({ targetWindow: win });
   }
-  return new BrowserMockAdapter({ targetWindow: window });
+  if (search.includes('live=1')) {
+    return new BrowserLiveAdapter();
+  }
+  const isDemoOrMock = search.includes('demo=1') || search.includes('mock=1');
+  const isAutomatedBrowser = win.navigator?.webdriver === true;
+  const isUnitTestDom =
+    targetWindow === undefined &&
+    (/HappyDOM|jsdom/i.test(win.navigator?.userAgent ?? '') ||
+      (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test');
+  if (isDemoOrMock || isAutomatedBrowser || isUnitTestDom) {
+    return new BrowserMockAdapter({ targetWindow: win });
+  }
+  return new BrowserLiveAdapter();
 }
 
 function filterProtectedDeltas(current: NoteBlock[], deltas: BlockDelta[]): BlockDelta[] {
