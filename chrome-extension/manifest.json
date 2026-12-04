@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "VoiceNote for Google Meet",
   "short_name": "VoiceNote",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Take structured lecture and meeting notes alongside Google Meet with live questions and dual audio capture.",
   "permissions": [
     "sidePanel",

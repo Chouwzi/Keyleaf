@@ -26,11 +26,21 @@ function mirrorDistBundle(): Plugin {
   };
 }
 
-function handleAiProxyRequest(req: IncomingMessage, res: ServerResponse, next: () => void): void {
+export function handleAiProxyRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  next: () => void,
+  fetchImpl: typeof fetch = fetch,
+): void {
   if (req.url !== '/__ai_proxy' || req.method !== 'POST') {
     next();
     return;
   }
+  const abortController = new AbortController();
+  req.on('close', () => {
+    if (!res.writableEnded) abortController.abort();
+  });
+
   const chunks: Buffer[] = [];
   req.on('data', (chunk: Buffer) => chunks.push(chunk));
   req.on('end', () => {
@@ -48,17 +58,43 @@ function handleAiProxyRequest(req: IncomingMessage, res: ServerResponse, next: (
           res.end(JSON.stringify({ error: 'Invalid target URL' }));
           return;
         }
-        const upstream = await fetch(parsed.targetUrl, {
+        const upstream = await fetchImpl(parsed.targetUrl, {
           method: 'POST',
           headers: parsed.headers ?? { 'Content-Type': 'application/json' },
           body: parsed.body ?? '{}',
+          signal: abortController.signal,
         });
+        const contentType = upstream.headers.get('content-type') ?? 'application/json';
+        if (/text\/event-stream/i.test(contentType) && upstream.body) {
+          res.statusCode = upstream.status;
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Cache-Control', 'no-cache, no-transform');
+          res.setHeader('Connection', 'keep-alive');
+          res.setHeader('X-Accel-Buffering', 'no');
+          res.setHeader('x-voicenote-proxy', '1');
+          res.flushHeaders?.();
+          try {
+            for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
+              if (res.writableEnded) break;
+              res.write(chunk);
+            }
+          } catch {
+            // Client disconnected or upstream SSE terminated mid-flight
+          } finally {
+            if (!res.writableEnded) res.end();
+          }
+          return;
+        }
         const text = await upstream.text();
         res.statusCode = upstream.status;
-        res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'application/json');
+        res.setHeader('Content-Type', contentType);
         res.setHeader('x-voicenote-proxy', '1');
         res.end(text);
       } catch (err) {
+        if (res.headersSent || res.writableEnded) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
         res.statusCode = 502;
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('x-voicenote-proxy', '1');
@@ -76,10 +112,10 @@ function pcAiProxyPlugin(): Plugin {
   return {
     name: 'voicenote-pc-ai-proxy',
     configureServer(server) {
-      server.middlewares.use(handleAiProxyRequest);
+      server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
     configurePreviewServer(server) {
-      server.middlewares.use(handleAiProxyRequest);
+      server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
   };
 }
