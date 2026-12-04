@@ -4,6 +4,12 @@ import {
   ClassroomVadClassifier,
   normalizeSpeechSamples,
 } from './pcAudioDsp';
+import {
+  attachAudioCaptureNode,
+  type AudioCaptureHandle,
+  type InstantSpeechPreviewHandle,
+  startInstantSpeechPreview,
+} from './pcAudioWorklet';
 
 export function downsampleTo16kHz(
   samples: Float32Array,
@@ -124,12 +130,13 @@ export class VadChunkSegmenter {
   private readonly classifier = new ClassroomVadClassifier();
 
   private readonly preRollFrames: Float32Array[] = [];
-  private readonly maxPreRollFrames = 15; // ~480ms at 32ms/frame boundary overlap
+  private readonly maxPreRollFrames = 20; // ~640ms (20 * 32ms) acoustic boundary overlap
   private activeBuffers: Float32Array[] = [];
   private activeSamplesCount = 0;
   private chunkStartMs = 0;
   private totalSamplesProcessed = 0;
   private inSpeech = false;
+  private fastHorizonArmed = true;
   private voicedSpeechMs = 0;
   private trailingSilenceMs = 0;
   private continuousSilenceMs = 0;
@@ -175,10 +182,11 @@ export class VadChunkSegmenter {
         this.preRollFrames.length = 0;
       } else {
         this.preRollFrames.push(frameCopy);
-        if (this.preRollFrames.length > this.maxPreRollFrames) {
-          this.preRollFrames.shift();
-        }
+        this.trimPreRoll();
         this.continuousSilenceMs += frameMs;
+        if (this.continuousSilenceMs >= 4000) {
+          this.fastHorizonArmed = true;
+        }
         if (!this.idleSilenceFired && this.continuousSilenceMs >= 5000) {
           this.idleSilenceFired = true;
           this.onIdleSilence?.(Math.round(this.continuousSilenceMs));
@@ -210,14 +218,25 @@ export class VadChunkSegmenter {
       }
     }
 
-    const pauseThresholdMs = chunkDurationMs >= 9000 ? 280 : 440;
+    const shouldCutFastFirstChunk =
+      this.fastHorizonArmed &&
+      chunkDurationMs >= 2400 &&
+      this.voicedSpeechMs >= 900 &&
+      this.trailingSilenceMs >= 320;
+    const steadyPauseThresholdMs =
+      chunkDurationMs >= 9000 ? 260 : chunkDurationMs >= 6000 ? 340 : 420;
     const shouldCutOnNaturalPause =
-      chunkDurationMs >= 3600 && this.trailingSilenceMs >= pauseThresholdMs;
+      chunkDurationMs >= 3600 && this.trailingSilenceMs >= steadyPauseThresholdMs;
     const shouldFlushShortUtteranceOnLongPause =
-      chunkDurationMs >= 900 && this.voicedSpeechMs >= 320 && this.trailingSilenceMs >= 1100;
-    const shouldHardCut = chunkDurationMs >= 14_500;
+      chunkDurationMs >= 900 && this.voicedSpeechMs >= 320 && this.trailingSilenceMs >= 1050;
+    const shouldHardCut = chunkDurationMs >= 12_500;
 
-    if (shouldCutOnNaturalPause || shouldFlushShortUtteranceOnLongPause || shouldHardCut) {
+    if (
+      shouldCutFastFirstChunk ||
+      shouldCutOnNaturalPause ||
+      shouldFlushShortUtteranceOnLongPause ||
+      shouldHardCut
+    ) {
       this.flushCurrentChunk();
     }
   }
@@ -232,6 +251,20 @@ export class VadChunkSegmenter {
       this.activeSamplesCount = 0;
       this.inSpeech = false;
       this.voicedSpeechMs = 0;
+    }
+  }
+
+  private trimPreRoll(): void {
+    const maxSamples = Math.round(this.sampleRate * 0.64);
+    let total = 0;
+    for (let i = 0; i < this.preRollFrames.length; i += 1) {
+      total += this.preRollFrames[i]!.length;
+    }
+    while (
+      this.preRollFrames.length > this.maxPreRollFrames ||
+      (this.preRollFrames.length > 1 && total > maxSamples)
+    ) {
+      total -= this.preRollFrames.shift()!.length;
     }
   }
 
@@ -251,10 +284,12 @@ export class VadChunkSegmenter {
     const overlapFrames = this.activeBuffers.slice(-this.maxPreRollFrames);
     this.preRollFrames.length = 0;
     this.preRollFrames.push(...overlapFrames);
+    this.trimPreRoll();
 
     this.activeBuffers = [];
     this.activeSamplesCount = 0;
     this.inSpeech = false;
+    this.fastHorizonArmed = false;
     this.classifier.resetConsecutiveSpeech();
     this.voicedSpeechMs = 0;
     this.trailingSilenceMs = 0;
@@ -275,6 +310,7 @@ export interface BrowserAudioSessionCallbacks {
   onSpeechChunk: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
   onIdleSilence: (silenceDurationMs: number) => void;
   onMicError: (message: string) => void;
+  onInterimSpeech?: (text: string) => void;
 }
 
 export interface BrowserAudioSession {
@@ -295,14 +331,13 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   let audioCtx: AudioContext | null = null;
   let voiceGraph: ReturnType<typeof buildStudioVoiceGraph> | null = null;
   let analyserNode: AnalyserNode | null = null;
-  let processorNode: ScriptProcessorNode | null = null;
-  let muteGainNode: GainNode | null = null;
+  let captureHandle: AudioCaptureHandle | null = null;
+  let speechPreview: InstantSpeechPreviewHandle | null = null;
   let mediaRecorder: MediaRecorder | null = null;
   const recordedBlobs: Blob[] = [];
   let recorderMime = 'audio/webm';
   let paused = false;
   let lastLevelEmitMs = 0;
-  let pcmRemainder = new Float32Array(0);
 
   const stopManagedStreams = () => {
     for (const activeStream of managedStreams) {
@@ -461,34 +496,6 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
 
       voiceGraph = buildStudioVoiceGraph(audioCtx, inputGraphNode);
 
-      processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
-      muteGainNode = audioCtx.createGain();
-      muteGainNode.gain.value = 0;
-
-      const inputRate = audioCtx.sampleRate;
-      processorNode.onaudioprocess = (event: AudioProcessingEvent) => {
-        if (paused) return;
-        const input = event.inputBuffer.getChannelData(0);
-        const down16k = downsampleTo16kHz(input, inputRate);
-
-        const combined = new Float32Array(pcmRemainder.length + down16k.length);
-        combined.set(pcmRemainder, 0);
-        combined.set(down16k, pcmRemainder.length);
-
-        let offset = 0;
-        while (offset + 512 <= combined.length) {
-          segmenter.pushFrame(combined.subarray(offset, offset + 512));
-          offset += 512;
-        }
-        pcmRemainder = combined.slice(offset);
-
-        const now = Date.now();
-        if (now - lastLevelEmitMs >= 180) {
-          lastLevelEmitMs = now;
-          callbacks.onLevel(computeRmsDb(down16k), segmenter.getElapsedMs());
-        }
-      };
-
       if (typeof audioCtx.createAnalyser === 'function') {
         analyserNode = audioCtx.createAnalyser();
         analyserNode.fftSize = 128;
@@ -496,9 +503,27 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         voiceGraph.outputNode.connect(analyserNode);
         setActiveAcousticAnalyser(analyserNode);
       }
-      voiceGraph.outputNode.connect(processorNode);
-      processorNode.connect(muteGainNode);
-      muteGainNode.connect(audioCtx.destination);
+
+      captureHandle = await attachAudioCaptureNode(audioCtx, voiceGraph.outputNode, (frame16k) => {
+        if (paused) return;
+        segmenter.pushFrame(frame16k);
+        const now = Date.now();
+        if (now - lastLevelEmitMs >= 180) {
+          lastLevelEmitMs = now;
+          callbacks.onLevel(computeRmsDb(frame16k), segmenter.getElapsedMs());
+        }
+      });
+
+      const sharedTrack =
+        voiceGraph.processedStream?.getAudioTracks()[0] ??
+        micStream?.getAudioTracks()[0] ??
+        displayStream?.getAudioTracks()[0] ??
+        null;
+      speechPreview = startInstantSpeechPreview({
+        captureMode: mode,
+        sharedTrack,
+        onInterimSpeech: callbacks.onInterimSpeech,
+      });
 
       if (typeof MediaRecorder !== 'undefined') {
         try {
@@ -524,40 +549,34 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     pause(): void {
       if (paused) return;
       paused = true;
+      captureHandle?.setPaused(true);
+      speechPreview?.pause();
       setActiveAcousticAnalyser(null);
       segmenter.flushRemaining();
       if (mediaRecorder && mediaRecorder.state === 'recording') {
-        try {
-          mediaRecorder.pause();
-        } catch {
-          // Ignore
-        }
+        try { mediaRecorder.pause(); } catch { /* ignore */ }
       }
     },
 
     async resume(): Promise<void> {
       paused = false;
-      if (analyserNode) {
-        setActiveAcousticAnalyser(analyserNode);
-      }
-      if (audioCtx && audioCtx.state === 'suspended') {
-        await audioCtx.resume();
-      }
+      captureHandle?.setPaused(false);
+      speechPreview?.resume();
+      if (analyserNode) setActiveAcousticAnalyser(analyserNode);
+      if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
       if (mediaRecorder && mediaRecorder.state === 'paused') {
-        try {
-          mediaRecorder.resume();
-        } catch {
-          // Ignore
-        }
+        try { mediaRecorder.resume(); } catch { /* ignore */ }
       }
     },
 
     async stop(): Promise<Blob | null> {
-      paused = true;
-      if (pcmRemainder.length > 0) {
-        segmenter.pushFrame(pcmRemainder);
-        pcmRemainder = new Float32Array(0);
+      speechPreview?.stop();
+      speechPreview = null;
+      if (captureHandle) {
+        captureHandle.setPaused(true);
+        await captureHandle.flush();
       }
+      paused = true;
       segmenter.flushRemaining();
 
       let archiveBlob: Blob | null = null;
@@ -565,11 +584,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         await new Promise<void>((resolve) => {
           const rec = mediaRecorder!;
           rec.onstop = () => resolve();
-          try {
-            rec.stop();
-          } catch {
-            resolve();
-          }
+          try { rec.stop(); } catch { resolve(); }
         });
       }
       if (recordedBlobs.length > 0) {
@@ -581,17 +596,13 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
       setActiveAcousticAnalyser(null);
       try {
         analyserNode?.disconnect();
-        processorNode?.disconnect();
+        captureHandle?.disconnect();
+        captureHandle = null;
         voiceGraph?.disconnectAll();
         for (const node of sourceNodes) {
-          try {
-            node.disconnect();
-          } catch {
-            // Ignore
-          }
+          try { node.disconnect(); } catch { /* ignore */ }
         }
         sourceNodes.length = 0;
-        muteGainNode?.disconnect();
       } catch {
         // Ignore disconnect errors
       }

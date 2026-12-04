@@ -9,24 +9,27 @@ import {
   stitchOverlappingTranscript,
 } from './pcAiPipeline';
 import { slicePcmIntoOverlappingSpeechChunks } from './pcAudioDsp';
+import type { FactCoverageLedger } from './pcCoverageLedger';
 import { loadPcAudioBlob, type PcNotebookStore } from './pcStorage';
 
 export function buildConsolidationSystemPrompt(glossaryHint: string): string {
   const hint = glossaryHint.trim() ? `\nCOURSE VOCABULARY:\n${glossaryHint.trim()}\n` : '';
-  return `You are consolidating lecture and meeting notes into comprehensive, crystal-clear, publication-grade Notion notes.
-Only modify or retract blocks listed in draft_blocks (use section_context purely as read-only structural context so you respect existing headings and user anchors without duplicating them).
-Preserve 100% of spoken facts, problem hypotheses, given numbers/coordinates, explanations, formulas, Big-O bounds, code, Q&A clarifications, meeting decisions, action items (with owners/deadlines), and bilingual Vietnamese/English terms — NEVER delete substantive details.
-HOW TO POLISH:
-1. Merge fragmented single-line bullets that belong to the same derivation, proof, code walkthrough, or Q&A exchange: use "update_block" on the first block with the complete, well-structured multi-line content, and use "retract_block" (without replacement) on the redundant fragments merged into it.
-2. Upgrade raw definitions, theorems, common exam traps, key decisions, or action item summaries into "type": "callout" with appropriate "callout_kind" (definition | warning | exam_tip | note).
-3. Unify inconsistent terminology spelling across blocks (e.g. standardize "vectơ" consistently instead of mixing "vector" and "vectơ").
-4. Promote cleaned blocks to "target_status": "stable".
-Return strictly JSON matching: {"ops": [{"op": "update_block | retract_block | append_lines", "target_id": "<exact id from draft_blocks>", "type": "optional block type", "callout_kind": "optional definition | warning | exam_tip | note", "content_md": "cleaned markdown", "target_status": "stable"}]}${hint}`;
+  return `You are consolidating lecture and meeting notes into comprehensive, crystal-clear, publication-grade Notion notes with Chain-of-Density Zero-Omission fidelity.
+Only modify, extend, or retract blocks listed in draft_blocks (or insert a missing block right after an anchor from draft_blocks via "insert_after"), using section_context purely as read-only structural context so you respect existing headings and user anchors without duplicating them.
+Preserve 100% of spoken facts, problem hypotheses, given numbers/coordinates, boundary inequalities (<= vs <), explanations, formulas, time and space Big-O bounds, code, Q&A clarifications, meeting decisions, action items (with owners/deadlines), and bilingual Vietnamese/English terms — NEVER delete substantive details.
+HOW TO POLISH & RECOVER OMITTED FACTS:
+1. ZERO-OMISSION COVERAGE AUDIT: When transcript_window or potentially_missed_facts are present in the input JSON, cross-check draft_blocks against transcript_window. Recover 100% of any skipped formula, boundary condition, number, complexity bound, proof step, speaker point, decision, or action item by weaving it into the temporally matching block via "update_block" or "append_lines" (or "insert_after" referencing an exact "after_id" from draft_blocks). Never invent facts absent from transcript_window and draft_blocks.
+2. Merge fragmented single-line bullets that belong to the same derivation, proof, code walkthrough, or Q&A exchange: use "update_block" on the first block with the complete, well-structured multi-line content, and use "retract_block" (without replacement) on the redundant fragments merged into it.
+3. Upgrade raw definitions, theorems, common exam traps, key decisions, or action item summaries into "type": "callout" with appropriate "callout_kind" (definition | warning | exam_tip | note).
+4. Unify inconsistent terminology spelling across blocks (e.g. standardize "vectơ" consistently instead of mixing "vector" and "vectơ").
+5. Promote cleaned blocks to "target_status": "stable".
+Return strictly JSON matching: {"ops": [{"op": "update_block | retract_block | append_lines | insert_after", "target_id": "<exact id from draft_blocks>", "after_id": "<exact anchor id from draft_blocks when op is insert_after>", "type": "optional block type", "callout_kind": "optional definition | warning | exam_tip | note", "content_md": "cleaned markdown", "target_status": "stable"}]}${hint}`;
 }
 
 export interface RefinerCallbacks {
   store: PcNotebookStore;
   aiClient: PcAiClientLike;
+  coverageLedger?: FactCoverageLedger;
   commitSanitizedOps: (lectureId: string, ops: SanitizedPcOp[]) => void;
   onStatusUpdate: (pendingCount: number) => void;
   onHydrate: () => void;
@@ -45,7 +48,6 @@ function buildReadOnlySectionContext(
   const cutoff = firstIdx >= 0 ? firstIdx : allNonRetracted.length;
   const contextBlocks: NoteBlock[] = [];
 
-  // Include preceding headings and user_locked anchor notes so consolidation respects human structure
   for (let i = 0; i < allNonRetracted.length; i += 1) {
     const b = allNonRetracted[i]!;
     if (candidateIds.has(b.id)) continue;
@@ -104,6 +106,7 @@ export async function runWindowedConsolidation(
       slice[0]!.id,
       candidateIds,
     );
+    const coverage = cb.coverageLedger?.buildWindowCoverage(lectureId, slice, allNonRetracted);
 
     const payloadJson = JSON.stringify({
       section_context: sectionContext,
@@ -116,6 +119,12 @@ export async function runWindowedConsolidation(
         audio_start_ms: b.audioStartMs,
         audio_end_ms: b.audioEndMs,
       })),
+      ...(coverage && coverage.transcriptWindow.length > 0
+        ? {
+            transcript_window: coverage.transcriptWindow,
+            potentially_missed_facts: coverage.potentiallyMissedFacts,
+          }
+        : {}),
     });
 
     const raw = await cb.aiClient.consolidateDrafts(
@@ -127,8 +136,16 @@ export async function runWindowedConsolidation(
     if (parsed.ops.length === 0) continue;
 
     const currentBlocks = cb.store.getBlocks(lectureId);
-    // Per-block Compare-And-Swap: filter out only ops whose specific target block mutated concurrently
+    // Per-block Compare-And-Swap: validate target/anchor revisions before applying
     const safeRawOps = parsed.ops.filter((op) => {
+      if (op.op === 'insert_after') {
+        const anchorId = op.afterId ?? op.targetId;
+        if (!anchorId) return false;
+        const expRev = expectedRevisions.get(anchorId);
+        if (expRev === undefined) return false;
+        const live = currentBlocks.find((b) => b.id === anchorId);
+        return Boolean(live && live.status !== 'retracted' && live.revision === expRev);
+      }
       if (!op.targetId) return false;
       const expRev = expectedRevisions.get(op.targetId);
       if (expRev === undefined) return false;
@@ -138,7 +155,9 @@ export async function runWindowedConsolidation(
     });
     if (safeRawOps.length === 0) continue;
 
-    const sanitized = sanitizeAiOps(safeRawOps, currentBlocks, null, 0, 0);
+    const winStartMs = slice[0]!.audioStartMs;
+    const winEndMs = slice[slice.length - 1]!.audioEndMs;
+    const sanitized = sanitizeAiOps(safeRawOps, currentBlocks, null, winStartMs, winEndMs);
     if (sanitized.length > 0) {
       cb.commitSanitizedOps(lectureId, sanitized);
       appliedWindows += 1;
@@ -210,6 +229,7 @@ export async function rebuildLectureFromSavedAudio(
   const lockedBlocks: NoteBlock[] = cb.store
     .getBlocks(lectureId)
     .filter((b) => b.status === 'user_locked');
+  cb.coverageLedger?.clearLecture(lectureId);
   cb.store.setBlocks(lectureId, lockedBlocks);
   cb.onHydrate();
 
@@ -233,6 +253,11 @@ export async function rebuildLectureFromSavedAudio(
       );
       const parsed = parseAiPatchJson(raw.rawContent);
       if (parsed.verbatimHeard.trim()) {
+        cb.coverageLedger?.recordSegment(lectureId, {
+          startMs: chunk.startMs,
+          endMs: chunk.endMs,
+          verbatimHeard: parsed.verbatimHeard,
+        });
         const prev = recentTranscripts[recentTranscripts.length - 1] ?? '';
         const deduped = prev
           ? stitchOverlappingTranscript(prev, parsed.verbatimHeard)
