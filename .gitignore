@@ -33,10 +33,11 @@ tests/e2e/playwright-report/
 tests/e2e/test-results/
 *.tsbuildinfo
 
-# IDE / OS / Secrets
+# IDE / OS / Secrets / Local Design Scratch
 .idea/
 *.iml
 .vscode/
+.stitch/
 .DS_Store
 Thumbs.db
 .env

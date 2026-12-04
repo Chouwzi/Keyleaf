@@ -1,4 +1,5 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
+import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 
 function uint8ToBase64(bytes: Uint8Array): string {
@@ -41,6 +42,79 @@ function mapStatusToPlainError(status: number): string {
   return 'Server returned an unexpected response.';
 }
 
+function extractMessageContentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((p) =>
+        p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string'
+          ? (p as { text: string }).text
+          : '',
+      )
+      .join('');
+  }
+  return '';
+}
+
+interface SseStreamState {
+  accumulated: string;
+  lastVerbatim: string;
+  verbatimClosed: boolean;
+  onPartialVerbatim?: (text: string) => void;
+}
+
+function processSseDataLine(rawLine: string, state: SseStreamState): void {
+  const trimmed = rawLine.trim();
+  if (!trimmed || !trimmed.startsWith('data:')) return;
+  const payloadStr = trimmed.slice(5).trim();
+  if (!payloadStr || payloadStr === '[DONE]') return;
+
+  let chunkJson: Record<string, unknown>;
+  try {
+    chunkJson = JSON.parse(payloadStr) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  if (chunkJson.error && !state.accumulated) {
+    throw new Error('Server had a temporary problem. Please try again.');
+  }
+
+  const choices = Array.isArray(chunkJson.choices) ? chunkJson.choices : [];
+  const first = (choices[0] ?? null) as Record<string, unknown> | null;
+  const delta = (first?.delta ?? first?.message ?? null) as Record<string, unknown> | null;
+  // Explicitly ignore delta.reasoning_content / delta.thinking
+  const piece = extractMessageContentText(delta?.content);
+  if (!piece) return;
+
+  state.accumulated += piece;
+  if (state.onPartialVerbatim && !state.verbatimClosed) {
+    const v = extractStreamingVerbatimHeard(state.accumulated);
+    if (v.text.trim().length > 0 && v.text !== state.lastVerbatim) {
+      state.lastVerbatim = v.text;
+      state.onPartialVerbatim(v.text);
+    }
+    if (v.complete) state.verbatimClosed = true;
+  }
+}
+
+function parseJsonCompletionBody(rawText: string): string {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    throw new Error('Server returned an unexpected response.');
+  }
+  const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+  const first = (choices[0] ?? null) as Record<string, unknown> | null;
+  const msg = (first?.message ?? null) as Record<string, unknown> | null;
+  const rawContent = extractMessageContentText(msg?.content);
+  if (!rawContent.trim()) {
+    throw new Error('Server returned an unexpected response.');
+  }
+  return rawContent;
+}
+
 export interface PcAiClientLike {
   testConnection(settings: AppSettings): Promise<TestConnectionResultPayload>;
   completeAudioChunk(
@@ -48,6 +122,7 @@ export interface PcAiClientLike {
     systemPrompt: string,
     userContext: string,
     wavBytes: Uint8Array,
+    onPartialVerbatim?: (text: string) => void,
   ): Promise<{ rawContent: string; latencyMs: number }>;
   consolidateDrafts(
     settings: AppSettings,
@@ -67,14 +142,15 @@ export class PcAiClient implements PcAiClientLike {
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   }
 
-  private async postJsonViaProxyOrDirect(
+  private async sendViaProxyOrDirect(
     targetUrl: string,
     settings: AppSettings,
     payload: Record<string, unknown>,
-  ): Promise<{ status: number; text: string }> {
+    acceptStream: boolean,
+  ): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      Accept: 'application/json',
+      Accept: acceptStream ? 'text/event-stream, application/json' : 'application/json',
     };
     if (settings.apiKey.trim()) {
       headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
@@ -89,32 +165,29 @@ export class PcAiClient implements PcAiClientLike {
     const bodyStr = JSON.stringify(payload);
 
     if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+      let proxyRes: Response | null = null;
       try {
-        const proxyRes = await this.fetchImpl('/__ai_proxy', {
+        proxyRes = await this.fetchImpl('/__ai_proxy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            targetUrl,
-            headers,
-            body: bodyStr,
-          }),
+          body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
         });
-        if (proxyRes.status !== 404 || proxyRes.headers.get('x-voicenote-proxy') === '1') {
-          const text = await proxyRes.text();
-          return { status: proxyRes.status, text };
-        }
       } catch {
-        // Fall through to direct fetch
+        proxyRes = null;
+      }
+      if (
+        proxyRes &&
+        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-voicenote-proxy') === '1')
+      ) {
+        return proxyRes;
       }
     }
 
-    const directRes = await this.fetchImpl(targetUrl, {
+    return this.fetchImpl(targetUrl, {
       method: 'POST',
       headers,
       body: bodyStr,
     });
-    const text = await directRes.text();
-    return { status: directRes.status, text };
   }
 
   private async executeWithFormatFallback(
@@ -123,39 +196,110 @@ export class PcAiClient implements PcAiClientLike {
     buildPayload: (withJsonFormat: boolean) => Record<string, unknown>,
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const t0 = performance.now();
-    let res = await this.postJsonViaProxyOrDirect(targetUrl, settings, buildPayload(true));
-    if (res.status === 400 && /response_format/i.test(res.text)) {
-      res = await this.postJsonViaProxyOrDirect(targetUrl, settings, buildPayload(false));
+    let res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(true), false);
+    let bodyText = await res.text();
+    if (res.status === 400 && /response_format/i.test(bodyText)) {
+      res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(false), false);
+      bodyText = await res.text();
     }
     const latencyMs = Math.max(1, Math.round(performance.now() - t0));
     if (res.status < 200 || res.status >= 300) {
       throw new Error(mapStatusToPlainError(res.status));
     }
+    return { rawContent: parseJsonCompletionBody(bodyText), latencyMs };
+  }
 
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(res.text) as Record<string, unknown>;
-    } catch {
-      throw new Error('Server returned an unexpected response.');
+  private async executeStreamingWithFallback(
+    targetUrl: string,
+    settings: AppSettings,
+    buildPayload: (withJsonFormat: boolean, withStream: boolean) => Record<string, unknown>,
+    onPartialVerbatim?: (text: string) => void,
+  ): Promise<{ rawContent: string; latencyMs: number }> {
+    const t0 = performance.now();
+    let withFormat = true;
+    let withStream = true;
+    let res = await this.sendViaProxyOrDirect(
+      targetUrl,
+      settings,
+      buildPayload(withFormat, withStream),
+      true,
+    );
+
+    if (res.status === 400) {
+      const errText = await res.text();
+      if (/response_format|stream/i.test(errText)) {
+        if (/response_format/i.test(errText)) withFormat = false;
+        if (/stream/i.test(errText)) withStream = false;
+        res = await this.sendViaProxyOrDirect(
+          targetUrl,
+          settings,
+          buildPayload(withFormat, withStream),
+          withStream,
+        );
+        if (res.status === 400 && (withFormat || withStream)) {
+          res = await this.sendViaProxyOrDirect(
+            targetUrl,
+            settings,
+            buildPayload(false, false),
+            false,
+          );
+        }
+      }
     }
-    const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
-    const first = (choices[0] ?? null) as Record<string, unknown> | null;
-    const msg = (first?.message ?? null) as Record<string, unknown> | null;
-    const content = msg?.content;
-    const rawContent =
-      typeof content === 'string'
-        ? content
-        : Array.isArray(content)
-          ? content
-              .map((p) =>
-                p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string'
-                  ? (p as { text: string }).text
-                  : '',
-              )
-              .join('')
-          : '';
-    if (!rawContent.trim()) {
-      throw new Error('Server returned an unexpected response.');
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(mapStatusToPlainError(res.status));
+    }
+
+    const contentType = res.headers?.get?.('content-type') ?? '';
+    const state: SseStreamState = {
+      accumulated: '',
+      lastVerbatim: '',
+      verbatimClosed: false,
+      onPartialVerbatim,
+    };
+
+    if (
+      /text\/event-stream/i.test(contentType) &&
+      res.body &&
+      typeof res.body.getReader === 'function'
+    ) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let lineBuf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        lineBuf += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = done ? '' : (lines.pop() ?? '');
+        for (const line of lines) {
+          processSseDataLine(line, state);
+        }
+        if (done) break;
+      }
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      if (!state.accumulated.trim()) {
+        throw new Error('Server returned an unexpected response.');
+      }
+      return { rawContent: state.accumulated, latencyMs };
+    }
+
+    const rawText = await res.text();
+    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+    if (/text\/event-stream/i.test(contentType) || /^\s*data:\s*(\{|\[DONE\])/m.test(rawText)) {
+      for (const line of rawText.split(/\r?\n/)) {
+        processSseDataLine(line, state);
+      }
+      if (!state.accumulated.trim()) {
+        throw new Error('Server returned an unexpected response.');
+      }
+      return { rawContent: state.accumulated, latencyMs };
+    }
+
+    const rawContent = parseJsonCompletionBody(rawText);
+    if (onPartialVerbatim) {
+      const v = extractStreamingVerbatimHeard(rawContent);
+      if (v.text.trim().length > 0) onPartialVerbatim(v.text);
     }
     return { rawContent, latencyMs };
   }
@@ -165,20 +309,10 @@ export class PcAiClient implements PcAiClientLike {
     const url = normalizeCompletionsUrl(settings.baseUrl);
     const model = settings.liveModel.trim();
     if (!url) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        model,
-        error: 'Enter a valid server address.',
-      };
+      return { ok: false, latencyMs: 0, model, error: 'Enter a valid server address.' };
     }
     if (!model) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        model: '',
-        error: 'Enter a fast note mode name.',
-      };
+      return { ok: false, latencyMs: 0, model: '', error: 'Enter a fast note mode name.' };
     }
 
     try {
@@ -186,12 +320,7 @@ export class PcAiClient implements PcAiClientLike {
         model,
         messages: [{ role: 'user', content: 'Reply with only the word OK' }],
       }));
-      return {
-        ok: true,
-        latencyMs: result.latencyMs,
-        model,
-        error: null,
-      };
+      return { ok: true, latencyMs: result.latencyMs, model, error: null };
     } catch (err) {
       const msg =
         err instanceof Error &&
@@ -213,6 +342,7 @@ export class PcAiClient implements PcAiClientLike {
     systemPrompt: string,
     userContext: string,
     wavBytes: Uint8Array,
+    onPartialVerbatim?: (text: string) => void,
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
     if (!url) throw new Error('Enter a valid server address.');
@@ -220,27 +350,33 @@ export class PcAiClient implements PcAiClientLike {
     if (!model) throw new Error('Enter a fast note mode name.');
     const b64 = uint8ToBase64(wavBytes);
 
-    return this.executeWithFormatFallback(url, settings, (withFormat) => ({
-      model,
-      temperature: 0.2,
-      ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        { role: 'system', content: systemPrompt },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: userContext },
-            {
-              type: 'input_audio',
-              input_audio: {
-                data: b64,
-                format: 'wav',
+    return this.executeStreamingWithFallback(
+      url,
+      settings,
+      (withFormat, withStream) => ({
+        model,
+        temperature: 0.2,
+        ...(withStream ? { stream: true } : {}),
+        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: userContext },
+              {
+                type: 'input_audio',
+                input_audio: {
+                  data: b64,
+                  format: 'wav',
+                },
               },
-            },
-          ],
-        },
-      ],
-    }));
+            ],
+          },
+        ],
+      }),
+      onPartialVerbatim,
+    );
   }
 
   async consolidateDrafts(

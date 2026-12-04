@@ -2,7 +2,6 @@ import { downsampleTo16kHz, encodePcm16Wav, VadChunkSegmenter } from './pcAudioE
 
 const FFT_SIZE = 512;
 const HALF_FFT = FFT_SIZE >> 1;
-
 const BIT_REV_512 = new Uint16Array(FFT_SIZE);
 const COS_TABLE_512 = new Float64Array(HALF_FFT);
 const SIN_TABLE_512 = new Float64Array(HALF_FFT);
@@ -10,65 +9,73 @@ const SINE_WINDOW_512 = new Float64Array(FFT_SIZE);
 
 for (let i = 0; i < FFT_SIZE; i += 1) {
   let rev = 0;
-  let x = i;
-  for (let b = 0; b < 9; b += 1) {
-    rev = (rev << 1) | (x & 1);
-    x >>= 1;
-  }
+  for (let b = 0, x = i; b < 9; b += 1, x >>= 1) rev = (rev << 1) | (x & 1);
   BIT_REV_512[i] = rev;
   SINE_WINDOW_512[i] = Math.sin((Math.PI * (i + 0.5)) / FFT_SIZE);
 }
-
 for (let k = 0; k < HALF_FFT; k += 1) {
   const angle = (2 * Math.PI * k) / FFT_SIZE;
   COS_TABLE_512[k] = Math.cos(angle);
   SIN_TABLE_512[k] = Math.sin(angle);
 }
 
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
 function fft512InPlace(re: Float64Array, im: Float64Array): void {
   for (let i = 0; i < FFT_SIZE; i += 1) {
     const j = BIT_REV_512[i]!;
     if (j > i) {
-      const tr = re[i]!;
-      const ti = im[i]!;
-      re[i] = re[j]!;
-      im[i] = im[j]!;
-      re[j] = tr;
-      im[j] = ti;
+      const tr = re[i]!; const ti = im[i]!;
+      re[i] = re[j]!; im[i] = im[j]!; re[j] = tr; im[j] = ti;
     }
   }
-
   for (let len = 2; len <= FFT_SIZE; len <<= 1) {
     const half = len >> 1;
     const step = FFT_SIZE / len;
     for (let i = 0; i < FFT_SIZE; i += len) {
       for (let j = 0; j < half; j += 1) {
         const tw = j * step;
-        const wr = COS_TABLE_512[tw]!;
-        const wi = -SIN_TABLE_512[tw]!;
-        const oddIdx = i + j + half;
-        const evenIdx = i + j;
+        const wr = COS_TABLE_512[tw]!; const wi = -SIN_TABLE_512[tw]!;
+        const evenIdx = i + j; const oddIdx = evenIdx + half;
         const tr = wr * re[oddIdx]! - wi * im[oddIdx]!;
         const ti = wr * im[oddIdx]! + wi * re[oddIdx]!;
-        re[oddIdx] = re[evenIdx]! - tr;
-        im[oddIdx] = im[evenIdx]! - ti;
-        re[evenIdx] = re[evenIdx]! + tr;
-        im[evenIdx] = im[evenIdx]! + ti;
+        re[oddIdx] = re[evenIdx]! - tr; im[oddIdx] = im[evenIdx]! - ti;
+        re[evenIdx] = re[evenIdx]! + tr; im[evenIdx] = im[evenIdx]! + ti;
       }
     }
   }
 }
 
 function ifft512InPlace(re: Float64Array, im: Float64Array): void {
-  for (let i = 0; i < FFT_SIZE; i += 1) {
-    im[i] = -im[i]!;
-  }
+  for (let i = 0; i < FFT_SIZE; i += 1) im[i] = -im[i]!;
   fft512InPlace(re, im);
   const invN = 1 / FFT_SIZE;
   for (let i = 0; i < FFT_SIZE; i += 1) {
     re[i] = re[i]! * invN;
     im[i] = -im[i]! * invN;
   }
+}
+
+function computeVoiceSubbandFlatness(
+  powers: Float64Array,
+  minVoiceBin: number,
+  maxVoiceBin: number,
+): number {
+  const voiceSpan = Math.max(1, maxVoiceBin - minVoiceBin + 1);
+  let bandArithSum = 0;
+  let bandLogSum = 0;
+  for (let b = 0; b < 16; b += 1) {
+    const startK = minVoiceBin + Math.floor((b * voiceSpan) / 16);
+    const endK = Math.max(startK, minVoiceBin + Math.floor(((b + 1) * voiceSpan) / 16) - 1);
+    let subSum = 0;
+    for (let j = startK; j <= endK; j += 1) subSum += powers[j]!;
+    const subMean = subSum / (endK - startK + 1);
+    bandArithSum += subMean;
+    bandLogSum += Math.log(subMean + 1e-18);
+  }
+  return bandArithSum <= 1e-16 ? 1 : Math.min(1, Math.exp(bandLogSum / 16) / (bandArithSum / 16));
 }
 
 export interface SpeechFrameFeatures {
@@ -83,10 +90,7 @@ export interface SpeechFrameFeatures {
   isSyntheticDc: boolean;
 }
 
-export function analyzeSpeechFrame(
-  frame: Float32Array,
-  sampleRate = 16_000,
-): SpeechFrameFeatures {
+export function analyzeSpeechFrame(frame: Float32Array, sampleRate = 16_000): SpeechFrameFeatures {
   const len = frame.length;
   if (len === 0) {
     return {
@@ -94,7 +98,6 @@ export function analyzeSpeechFrame(
       zeroCrossingRate: 0, spectralFlatness: 1, crestFactor: 1, isSyntheticDc: false,
     };
   }
-
   let sum = 0;
   let sumSq = 0;
   let peak = 0;
@@ -132,15 +135,12 @@ export function analyzeSpeechFrame(
   const re = new Float64Array(FFT_SIZE);
   const im = new Float64Array(FFT_SIZE);
   const copyLen = Math.min(len, FFT_SIZE);
-  for (let i = 0; i < copyLen; i += 1) {
-    re[i] = (frame[i]! - mean) * SINE_WINDOW_512[i]!;
-  }
+  for (let i = 0; i < copyLen; i += 1) re[i] = (frame[i]! - mean) * SINE_WINDOW_512[i]!;
   fft512InPlace(re, im);
 
   const binHz = sampleRate / FFT_SIZE;
   const minVoiceBin = Math.max(1, Math.ceil(180 / binHz));
   const maxVoiceBin = Math.min(HALF_FFT - 1, Math.floor(3800 / binHz));
-
   let totalPower = 0;
   let voicePower = 0;
   let highPower = 0;
@@ -149,55 +149,19 @@ export function analyzeSpeechFrame(
     const p = re[k]! * re[k]! + im[k]! * im[k]!;
     powers[k] = p;
     totalPower += p;
-    if (k >= minVoiceBin && k <= maxVoiceBin) {
-      voicePower += p;
-    } else if (k > maxVoiceBin) {
-      highPower += p;
-    }
+    if (k >= minVoiceBin && k <= maxVoiceBin) voicePower += p;
+    else if (k > maxVoiceBin) highPower += p;
   }
 
   const voiceBandRatio = totalPower > 1e-16 ? voicePower / totalPower : 0;
   const aboveRumblePower = voicePower + highPower;
   const voiceToHighRatio = aboveRumblePower > 1e-16 ? voicePower / aboveRumblePower : 0;
   const voiceBandRms = acRms * Math.sqrt(voiceBandRatio);
-
-  // 16-subband Daniell-smoothed Wiener spectral flatness across 180Hz-3800Hz
-  const numSubbands = 16;
-  const voiceSpan = Math.max(1, maxVoiceBin - minVoiceBin + 1);
-  let bandArithSum = 0;
-  let bandLogSum = 0;
-  for (let b = 0; b < numSubbands; b += 1) {
-    const startK = minVoiceBin + Math.floor((b * voiceSpan) / numSubbands);
-    const endK = Math.max(
-      startK,
-      minVoiceBin + Math.floor(((b + 1) * voiceSpan) / numSubbands) - 1,
-    );
-    let subSum = 0;
-    for (let j = startK; j <= endK; j += 1) {
-      subSum += powers[j]!;
-    }
-    const subMean = subSum / (endK - startK + 1);
-    bandArithSum += subMean;
-    bandLogSum += Math.log(subMean + 1e-18);
-  }
-
-  let spectralFlatness = 1;
-  if (bandArithSum > 1e-16) {
-    const arithMean = bandArithSum / numSubbands;
-    const geomMean = Math.exp(bandLogSum / numSubbands);
-    spectralFlatness = Math.min(1, geomMean / arithMean);
-  }
+  const spectralFlatness = computeVoiceSubbandFlatness(powers, minVoiceBin, maxVoiceBin);
 
   return {
-    rms,
-    acRms,
-    voiceBandRms,
-    voiceBandRatio,
-    voiceToHighRatio,
-    zeroCrossingRate,
-    spectralFlatness,
-    crestFactor,
-    isSyntheticDc: false,
+    rms, acRms, voiceBandRms, voiceBandRatio, voiceToHighRatio,
+    zeroCrossingRate, spectralFlatness, crestFactor, isSyntheticDc: false,
   };
 }
 
@@ -226,17 +190,13 @@ export class ClassroomVadClassifier {
     trailingSilenceMs: number,
   ): { isSpeech: boolean; rawSpeechCandidate: boolean; features: SpeechFrameFeatures } {
     const features = analyzeSpeechFrame(frame, sampleRate);
-
     if (this.framesProcessed === 0) {
       if (features.isSyntheticDc && features.rms <= 0.02) {
-        this.noiseFloorRms = Math.max(0.0005, Math.min(0.025, features.rms));
+        this.noiseFloorRms = clamp(features.rms, 0.0005, 0.025);
         this.voiceNoiseFloorRms = this.noiseFloorRms;
-      } else if (
-        !features.isSyntheticDc &&
-        (features.voiceBandRms < 0.0035 || features.spectralFlatness > 0.56)
-      ) {
-        this.noiseFloorRms = Math.max(0.0005, Math.min(0.025, features.rms));
-        this.voiceNoiseFloorRms = Math.max(0.0004, Math.min(0.02, features.voiceBandRms));
+      } else if (!features.isSyntheticDc && (features.voiceBandRms < 0.0035 || features.spectralFlatness > 0.56)) {
+        this.noiseFloorRms = clamp(features.rms, 0.0005, 0.025);
+        this.voiceNoiseFloorRms = clamp(features.voiceBandRms, 0.0004, 0.02);
       }
     }
     this.framesProcessed += 1;
@@ -254,65 +214,96 @@ export class ClassroomVadClassifier {
           slidingMin = Math.min(slidingMin, this.minStatBuckets[i]!);
         }
         if (slidingMin < 0.02) {
-          this.voiceNoiseFloorRms = Math.max(
-            0.0004,
-            Math.min(0.02, this.voiceNoiseFloorRms * 0.7 + slidingMin * 1.25 * 0.3),
-          );
+          this.voiceNoiseFloorRms = clamp(this.voiceNoiseFloorRms * 0.7 + slidingMin * 0.375, 0.0004, 0.02);
         }
       }
     }
 
     let rawSpeechCandidate = false;
     let isSpeech = false;
-
     if (features.isSyntheticDc) {
-      const onset = Math.max(0.0045, this.noiseFloorRms * 2.15);
-      const sustain = Math.max(0.003, this.noiseFloorRms * 1.45);
-      rawSpeechCandidate = inSpeech ? features.rms >= sustain : features.rms >= onset;
+      const threshold = inSpeech
+        ? Math.max(0.003, this.noiseFloorRms * 1.45)
+        : Math.max(0.0045, this.noiseFloorRms * 2.15);
+      rawSpeechCandidate = features.rms >= threshold;
       isSpeech = rawSpeechCandidate;
     } else {
-      const hasVoice =
-        features.voiceToHighRatio >= (inSpeech ? 0.28 : 0.36) && features.zeroCrossingRate <= 0.48;
+      const hasVoice = features.voiceToHighRatio >= (inSpeech ? 0.28 : 0.36) && features.zeroCrossingRate <= 0.48;
       const isFlatNoise = features.spectralFlatness >= (inSpeech ? 0.64 : 0.56);
       const isImpulse = features.crestFactor >= 4.2 && features.spectralFlatness >= 0.45;
       const isHarmonic = features.spectralFlatness <= 0.44 && features.voiceToHighRatio >= 0.5;
-      const onset = isHarmonic
-        ? Math.max(0.0032, this.voiceNoiseFloorRms * 1.55)
-        : Math.max(0.0045, this.voiceNoiseFloorRms * 2.1);
-      const sustain = isHarmonic
-        ? Math.max(0.0024, this.voiceNoiseFloorRms * 1.3)
-        : Math.max(0.0032, this.voiceNoiseFloorRms * 1.45);
-      const passesEnergy = inSpeech ? features.voiceBandRms >= sustain : features.voiceBandRms >= onset;
-
-      rawSpeechCandidate = hasVoice && !isFlatNoise && !isImpulse && passesEnergy;
+      const onset = isHarmonic ? Math.max(0.0032, this.voiceNoiseFloorRms * 1.55) : Math.max(0.0045, this.voiceNoiseFloorRms * 2.1);
+      const sustain = isHarmonic ? Math.max(0.0024, this.voiceNoiseFloorRms * 1.3) : Math.max(0.0032, this.voiceNoiseFloorRms * 1.45);
+      rawSpeechCandidate = hasVoice && !isFlatNoise && !isImpulse && features.voiceBandRms >= (inSpeech ? sustain : onset);
       this.consecutiveSpeechFrames = rawSpeechCandidate ? this.consecutiveSpeechFrames + 1 : 0;
-      isSpeech =
-        !inSpeech || trailingSilenceMs >= 60
-          ? this.consecutiveSpeechFrames >= 2
-          : rawSpeechCandidate;
+      isSpeech = !inSpeech || trailingSilenceMs >= 60 ? this.consecutiveSpeechFrames >= 2 : rawSpeechCandidate;
     }
 
     if (!inSpeech && !isSpeech && !rawSpeechCandidate && features.crestFactor < 4.2) {
       const aRms = features.rms < this.noiseFloorRms ? 0.25 : 0.15;
-      this.noiseFloorRms = Math.max(
-        0.0005,
-        Math.min(0.025, this.noiseFloorRms * (1 - aRms) + features.rms * aRms),
-      );
+      this.noiseFloorRms = clamp(this.noiseFloorRms * (1 - aRms) + features.rms * aRms, 0.0005, 0.025);
       const aVoice = features.voiceBandRms < this.voiceNoiseFloorRms ? 0.25 : 0.15;
-      this.voiceNoiseFloorRms = Math.max(
-        0.0004,
-        Math.min(0.02, this.voiceNoiseFloorRms * (1 - aVoice) + features.voiceBandRms * aVoice),
-      );
+      this.voiceNoiseFloorRms = clamp(this.voiceNoiseFloorRms * (1 - aVoice) + features.voiceBandRms * aVoice, 0.0004, 0.02);
     }
-
     return { isSpeech, rawSpeechCandidate, features };
   }
 }
 
-function enhanceSpeechWithWienerGate(samples: Float32Array, sampleRate = 16_000): Float32Array {
+function expIntegralE1(v: number): number {
+  if (v <= 1e-12) return 26.9;
+  if (v <= 1) {
+    return (
+      -Math.log(v) - 0.57721566 +
+      v * (0.99999193 + v * (-0.24991055 + v * (0.05519968 + v * (-0.00976004 + 0.00107857 * v))))
+    );
+  }
+  if (v <= 20) {
+    const num = (((v + 8.5733287401) * v + 18.059016973) * v + 8.6347608925) * v + 0.2677737343;
+    const den = (((v + 9.5733223454) * v + 25.6329561486) * v + 21.0996530827) * v + 3.9584969228;
+    return (Math.exp(-v) / v) * (num / den);
+  }
+  return 0;
+}
+
+function estimatePitchF0Hz(
+  powers: Float64Array,
+  voiceRefPower: number,
+  noiseFloor: number,
+  binHz: number,
+  minF0Bin: number,
+  maxVoiceBin: number,
+): number {
+  if (voiceRefPower <= Math.max(1e-13, noiseFloor * 1.35)) return 0;
+  let bestF0 = 0;
+  let bestScore = 0;
+  for (let f0 = 110; f0 <= 420; f0 += 6.25) {
+    let comb = 0;
+    let upperPower = 0;
+    for (let h = 1; h <= 8; h += 1) {
+      const freq = h * f0;
+      if (freq > 3800) break;
+      const center = Math.round(freq / binHz);
+      const lo = Math.max(minF0Bin, center - 1);
+      const hi = Math.min(maxVoiceBin, center + 1);
+      let peakP = 0;
+      for (let j = lo; j <= hi; j += 1) if (powers[j]! > peakP) peakP = powers[j]!;
+      comb += peakP / Math.sqrt(h);
+      if (h >= 2 && freq >= 200) upperPower += peakP;
+    }
+    if (upperPower >= 0.18 * voiceRefPower) {
+      const score = comb / (voiceRefPower + 1e-14);
+      if (score > bestScore) {
+        bestScore = score;
+        bestF0 = f0;
+      }
+    }
+  }
+  return bestScore >= 0.42 ? bestF0 : 0;
+}
+
+function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000): Float32Array {
   const len = samples.length;
   if (len < FFT_SIZE) return samples.slice();
-
   let mean = 0;
   for (let i = 0; i < len; i += 1) mean += samples[i]!;
   mean /= len;
@@ -322,129 +313,195 @@ function enhanceSpeechWithWienerGate(samples: Float32Array, sampleRate = 16_000)
     const d = samples[i]! - mean;
     acSq += d * d;
   }
-  if (Math.sqrt(acSq / len) <= 1e-6) {
-    return samples.slice();
-  }
+  if (Math.sqrt(acSq / len) <= 1e-6) return samples.slice();
 
   const hop = HALF_FFT;
   const padLeft = hop;
   const paddedLen = padLeft + len + FFT_SIZE;
   const numFrames = Math.floor((paddedLen - FFT_SIZE) / hop) + 1;
   const padded = new Float32Array(paddedLen);
-  for (let i = 0; i < len; i += 1) {
-    padded[padLeft + i] = samples[i]! - mean;
-  }
+  for (let i = 0; i < len; i += 1) padded[padLeft + i] = samples[i]! - mean;
 
   const binHz = sampleRate / FFT_SIZE;
   const rumbleCutoffBin = Math.max(1, Math.floor(85 / binHz));
-  const minVoiceBin = Math.max(rumbleCutoffBin + 1, Math.ceil(180 / binHz));
+  const minF0Bin = Math.max(rumbleCutoffBin + 1, Math.floor(110 / binHz));
+  const minVoiceBin = Math.max(minF0Bin + 1, Math.ceil(180 / binHz));
+  const minSibilantBin = Math.max(minVoiceBin + 1, Math.floor(2500 / binHz));
   const maxVoiceBin = Math.min(HALF_FFT - 1, Math.floor(3800 / binHz));
+  const maxSibilantBin = Math.min(HALF_FFT - 1, Math.floor(6500 / binHz));
   const hissCutoffBin = Math.min(HALF_FFT, Math.ceil(7000 / binHz));
 
   const reFrames: Float64Array[] = new Array(numFrames);
   const imFrames: Float64Array[] = new Array(numFrames);
   const framePowers: Float64Array[] = new Array(numFrames);
-  const voicePowers = new Float64Array(numFrames);
+  const speechBandPowers = new Float64Array(numFrames);
+  const voiceRefPowers = new Float64Array(numFrames);
+  const frameFlatness = new Float64Array(numFrames);
 
   for (let m = 0; m < numFrames; m += 1) {
     const re = new Float64Array(FFT_SIZE);
     const im = new Float64Array(FFT_SIZE);
     const base = m * hop;
-    for (let n = 0; n < FFT_SIZE; n += 1) {
-      re[n] = padded[base + n]! * SINE_WINDOW_512[n]!;
-    }
+    for (let n = 0; n < FFT_SIZE; n += 1) re[n] = padded[base + n]! * SINE_WINDOW_512[n]!;
     fft512InPlace(re, im);
     reFrames[m] = re;
     imFrames[m] = im;
 
     const pArr = new Float64Array(HALF_FFT + 1);
+    let sp = 0;
     let vp = 0;
     for (let k = 0; k <= HALF_FFT; k += 1) {
       const p = re[k]! * re[k]! + im[k]! * im[k]!;
       pArr[k] = p;
-      if (k >= minVoiceBin && k <= maxVoiceBin) {
-        vp += p;
-      }
+      if (k >= minF0Bin && k <= maxSibilantBin) sp += p;
+      if (k >= minF0Bin && k <= maxVoiceBin) vp += p;
     }
     framePowers[m] = pArr;
-    voicePowers[m] = vp;
+    speechBandPowers[m] = sp;
+    voiceRefPowers[m] = vp;
+    frameFlatness[m] = computeVoiceSubbandFlatness(pArr, minVoiceBin, maxVoiceBin);
   }
 
-  // Estimate stationary classroom noise spectrum from genuine quiet/inter-word frames
   const interiorStart = 1;
   const interiorEnd = Math.max(interiorStart + 1, numFrames - 2);
-  const sortedVoice: number[] = [];
+  const sortedSpeech: number[] = [];
+  let minFlat = 1;
   for (let m = interiorStart; m < interiorEnd; m += 1) {
-    sortedVoice.push(voicePowers[m]!);
+    sortedSpeech.push(speechBandPowers[m]!);
+    if (frameFlatness[m]! < minFlat) minFlat = frameFlatness[m]!;
   }
-  sortedVoice.sort((a, b) => a - b);
+  sortedSpeech.sort((a, b) => a - b);
 
-  const p20 = sortedVoice[Math.floor(sortedVoice.length * 0.2)] ?? 0;
-  const p90 = sortedVoice[Math.floor(sortedVoice.length * 0.9)] ?? 0;
-  const hasNoiseReference = p90 > 1e-12 && p20 < p90 * 0.45;
+  const p20 = sortedSpeech[Math.floor(sortedSpeech.length * 0.2)] ?? 0;
+  const p90 = sortedSpeech[Math.floor(sortedSpeech.length * 0.9)] ?? 0;
+  const hasNoiseReference = p90 > 1e-12 && (p20 < p90 * 0.48 || minFlat > 0.35);
 
-  const noiseProfile = new Float64Array(HALF_FFT + 1);
-  let noiseVoiceFloor = 0;
+  const baseNoisePsd = new Float64Array(HALF_FFT + 1);
+  let noiseSpeechFloor = 0;
   if (hasNoiseReference) {
-    const threshold = Math.max(p20 * 2.2, p90 * 0.22);
+    const threshold = p20 < p90 * 0.48 ? Math.max(p20 * 2.1, p90 * 0.2) : p90 * 1.05;
     let count = 0;
     for (let m = interiorStart; m < interiorEnd; m += 1) {
-      if (voicePowers[m]! <= threshold) {
+      if (speechBandPowers[m]! <= threshold) {
         const pArr = framePowers[m]!;
-        for (let k = 0; k <= HALF_FFT; k += 1) {
-          noiseProfile[k] = noiseProfile[k]! + pArr[k]!;
-        }
-        noiseVoiceFloor += voicePowers[m]!;
+        for (let k = 0; k <= HALF_FFT; k += 1) baseNoisePsd[k] = baseNoisePsd[k]! + pArr[k]!;
+        noiseSpeechFloor += speechBandPowers[m]!;
         count += 1;
       }
     }
     if (count > 0) {
-      const oversubtract = 1.8 / count;
-      for (let k = 0; k <= HALF_FFT; k += 1) {
-        noiseProfile[k] = noiseProfile[k]! * oversubtract;
-      }
-      noiseVoiceFloor /= count;
+      for (let k = 0; k <= HALF_FFT; k += 1) baseNoisePsd[k] = baseNoisePsd[k]! / count;
+      noiseSpeechFloor /= count;
     }
   }
 
-  const outPadded = new Float64Array(paddedLen);
+  const reverbDelay = 3;
+  const rhoRev = Math.exp((-6 * Math.LN10 * (hop / sampleRate)) / 0.55);
+  let kappaRev = 0;
+  if (hasNoiseReference && numFrames > reverbDelay + 4) {
+    const excess = new Float64Array(numFrames);
+    for (let m = 0; m < numFrames; m += 1) excess[m] = Math.max(0, speechBandPowers[m]! - noiseSpeechFloor * 1.25);
+    const ratios: number[] = [];
+    const floorGuard = Math.max(1e-14, noiseSpeechFloor * 3);
+    for (let m = interiorStart + reverbDelay; m < interiorEnd; m += 1) {
+      const prevEx = excess[m - reverbDelay]!;
+      const currEx = excess[m]!;
+      if (prevEx > floorGuard && currEx < 0.55 * prevEx) ratios.push(currEx / prevEx);
+    }
+    if (ratios.length >= 2) {
+      ratios.sort((a, b) => a - b);
+      kappaRev = clamp(1.15 * (ratios[Math.floor(ratios.length * 0.65)] ?? 0), 0, 0.28);
+    }
+  }
+
+  const noisePsd = new Float64Array(HALF_FFT + 1);
+  const smoothS = new Float64Array(HALF_FFT + 1);
+  const minS = new Float64Array(HALF_FFT + 1);
+  const lambdaRev = new Float64Array(HALF_FFT + 1);
   const prevCleanPower = new Float64Array(HALF_FFT + 1);
-  let smoothedFrameGate = 1;
+  const prevGain = new Float64Array(HALF_FFT + 1).fill(1);
+  for (let k = 0; k <= HALF_FFT; k += 1) {
+    noisePsd[k] = baseNoisePsd[k]! * 1.25;
+    smoothS[k] = noisePsd[k]!;
+    minS[k] = Math.max(1e-16, baseNoisePsd[k]! * 0.65);
+  }
+
+  const outPadded = new Float64Array(paddedLen);
+  let tonalHoldFrames = 0;
+  let lastF0Hz = 0;
 
   for (let m = 0; m < numFrames; m += 1) {
     const re = reFrames[m]!;
     const im = imFrames[m]!;
     const pArr = framePowers[m]!;
+    const delayedPowers = m >= reverbDelay ? framePowers[m - reverbDelay]! : null;
 
-    let targetFrameGate = 1;
-    if (hasNoiseReference && noiseVoiceFloor > 1e-14) {
-      const frameSnr = voicePowers[m]! / noiseVoiceFloor;
-      if (frameSnr <= 1.8) {
-        targetFrameGate = 0.08;
-      } else if (frameSnr < 4.8) {
-        targetFrameGate = 0.08 + ((frameSnr - 1.8) / 3.0) * 0.92;
+    let frameRevSpeech = 0;
+    if (hasNoiseReference && kappaRev > 0) {
+      for (let k = 0; k <= HALF_FFT; k += 1) {
+        const delayedEx = delayedPowers ? Math.max(0, delayedPowers[k]! - noisePsd[k]!) : 0;
+        lambdaRev[k] = rhoRev * lambdaRev[k]! + (1 - rhoRev) * kappaRev * delayedEx;
+        if (k >= minF0Bin && k <= maxSibilantBin) frameRevSpeech += lambdaRev[k]!;
       }
     }
-    smoothedFrameGate =
-      targetFrameGate > smoothedFrameGate
-        ? smoothedFrameGate * 0.3 + targetFrameGate * 0.7
-        : smoothedFrameGate * 0.55 + targetFrameGate * 0.45;
+
+    let hasDirectPitch = false;
+    if (hasNoiseReference) {
+      const f0 = estimatePitchF0Hz(pArr, voiceRefPowers[m]!, noiseSpeechFloor, binHz, minF0Bin, maxVoiceBin);
+      if (f0 > 0 && speechBandPowers[m]! > 2.2 * frameRevSpeech + noiseSpeechFloor * 1.35) {
+        hasDirectPitch = true;
+        lastF0Hz = f0;
+        tonalHoldFrames = 3;
+      } else if (tonalHoldFrames > 0) {
+        tonalHoldFrames -= 1;
+      }
+    }
+    const activeF0 = hasDirectPitch || tonalHoldFrames > 0 ? lastF0Hz : 0;
 
     for (let k = 0; k <= HALF_FFT; k += 1) {
       let gain = 1;
-      if (k <= rumbleCutoffBin) {
-        gain = 0.03;
-      } else if (k >= hissCutoffBin) {
-        gain = 0.1;
-      } else if (hasNoiseReference) {
-        const nk = noiseProfile[k]! + 1e-14;
-        const postSnr = Math.max(0, pArr[k]! / nk - 1);
-        const priorSnr = 0.6 * (prevCleanPower[k]! / nk) + 0.4 * postSnr;
-        const wiener = priorSnr / (priorSnr + 1);
-        gain = Math.max(0.08, wiener) * smoothedFrameGate;
-      }
-      prevCleanPower[k] = gain * gain * pArr[k]!;
+      if (k === 0) gain = 0;
+      else if (k <= rumbleCutoffBin) gain = 0.03;
+      else if (k >= hissCutoffBin) gain = 0.06;
+      else if (hasNoiseReference) {
+        const prevP = k > 0 ? pArr[k - 1]! : pArr[k]!;
+        const nextP = k < HALF_FFT ? pArr[k + 1]! : pArr[k]!;
+        smoothS[k] = 0.8 * smoothS[k]! + 0.2 * (0.25 * prevP + 0.5 * pArr[k]! + 0.25 * nextP);
+        minS[k] = Math.min(Math.max(1e-16, baseNoisePsd[k]! * 1.55), Math.min(minS[k]! * 1.0012, smoothS[k]!));
 
+        let isHarmonicBin = false;
+        if (activeF0 > 0 && k >= minF0Bin && k <= maxVoiceBin) {
+          const freq = k * binHz;
+          const h = Math.round(freq / activeF0);
+          isHarmonicBin = h >= 1 && h <= 10 && Math.abs(freq - h * activeF0) <= 0.75 * binHz;
+        }
+
+        const effRev = isHarmonicBin ? lambdaRev[k]! * 0.25 : lambdaRev[k]!;
+        const totalInt = noisePsd[k]! + effRev + 1e-14;
+        const gamma = pArr[k]! / totalInt;
+        const xi = Math.max(0.025, 0.92 * (prevCleanPower[k]! / totalInt) + 0.08 * Math.max(gamma - 1, 0));
+        const v = (xi / (1 + xi)) * gamma;
+        const gH1 = Math.min(1, (xi / (1 + xi)) * Math.exp(0.5 * expIntegralE1(v)));
+
+        const denomH0 = 1.66 * minS[k]! + effRev + 1e-16;
+        const gammaMin = pArr[k]! / denomH0;
+        const zeta = smoothS[k]! / denomH0;
+        const q =
+          gammaMin <= 1 && zeta < 1.67 ? 0.98 : gammaMin < 4.6 && zeta < 1.67 ? clamp((4.6 - gammaMin) / 3.6, 0.02, 0.98) : 0.02;
+
+        let spp = 1 / (1 + (q / (1 - q)) * (1 + xi) * Math.exp(-Math.min(20, v)));
+        if (isHarmonicBin) spp = Math.max(spp, hasDirectPitch ? 0.88 : 0.76);
+
+        const alphaNoise = 0.88 + 0.12 * spp;
+        noisePsd[k] = Math.min(Math.max(1e-16, baseNoisePsd[k]! * 2.4), alphaNoise * noisePsd[k]! + (1 - alphaNoise) * pArr[k]!);
+
+        const gMin = k >= minSibilantBin && k <= maxSibilantBin ? 0.12 : k >= minF0Bin && k < minSibilantBin ? 0.085 : 0.045;
+        gain = Math.pow(Math.max(gMin, gH1), spp) * Math.pow(gMin, 1 - spp);
+        if (isHarmonicBin) gain = Math.max(gain, (hasDirectPitch ? 0.78 : 0.65) * prevGain[k]!);
+      }
+
+      prevGain[k] = gain;
+      prevCleanPower[k] = gain * gain * pArr[k]!;
       re[k] = re[k]! * gain;
       im[k] = im[k]! * gain;
       if (k > 0 && k < HALF_FFT) {
@@ -456,21 +513,16 @@ function enhanceSpeechWithWienerGate(samples: Float32Array, sampleRate = 16_000)
 
     ifft512InPlace(re, im);
     const base = m * hop;
-    for (let n = 0; n < FFT_SIZE; n += 1) {
-      outPadded[base + n] = outPadded[base + n]! + re[n]! * SINE_WINDOW_512[n]!;
-    }
+    for (let n = 0; n < FFT_SIZE; n += 1) outPadded[base + n] = outPadded[base + n]! + re[n]! * SINE_WINDOW_512[n]!;
   }
 
   const enhanced = new Float32Array(len);
-  for (let i = 0; i < len; i += 1) {
-    enhanced[i] = outPadded[padLeft + i]!;
-  }
+  for (let i = 0; i < len; i += 1) enhanced[i] = outPadded[padLeft + i]!;
   return enhanced;
 }
 
 export function normalizeSpeechSamples(samples: Float32Array): Float32Array {
   if (samples.length === 0) return new Float32Array(0);
-
   let rawPeak = 0;
   let rawSumSq = 0;
   for (let i = 0; i < samples.length; i += 1) {
@@ -478,36 +530,22 @@ export function normalizeSpeechSamples(samples: Float32Array): Float32Array {
     if (abs > rawPeak) rawPeak = abs;
     rawSumSq += abs * abs;
   }
-  const rawRms = Math.sqrt(rawSumSq / samples.length);
+  if (Math.sqrt(rawSumSq / samples.length) < 0.0012 || rawPeak < 0.0025) return samples.slice();
 
-  // Do not amplify near-zero background hiss or digital silence
-  if (rawRms < 0.0012 || rawPeak < 0.0025) {
-    return samples.slice();
-  }
-
-  const cleaned = enhanceSpeechWithWienerGate(samples, 16_000);
+  const cleaned = enhanceSpeechOmLsaDereverb(samples, 16_000);
   let peak = 0;
   for (let i = 0; i < cleaned.length; i += 1) {
     const abs = Math.abs(cleaned[i]!);
     if (abs > peak) peak = abs;
   }
-  if (peak < 0.001) {
-    return cleaned;
-  }
+  if (peak < 0.001) return cleaned;
 
-  const targetPeak = 0.82;
-  const gain = Math.min(14.0, Math.max(1.0, targetPeak / peak));
+  const gain = clamp(0.82 / peak, 1.0, 14.0);
   const out = new Float32Array(cleaned.length);
-
   for (let i = 0; i < cleaned.length; i += 1) {
     const amplified = cleaned[i]! * gain;
     const abs = Math.abs(amplified);
-    if (abs <= 0.78) {
-      out[i] = amplified;
-    } else {
-      const sign = amplified < 0 ? -1 : 1;
-      out[i] = sign * (0.78 + 0.18 * Math.tanh((abs - 0.78) / 0.18));
-    }
+    out[i] = abs <= 0.78 ? amplified : (amplified < 0 ? -1 : 1) * (0.78 + 0.18 * Math.tanh((abs - 0.78) / 0.18));
   }
   return out;
 }
@@ -518,69 +556,41 @@ export interface StudioVoiceGraph {
   disconnectAll(): void;
 }
 
-export function buildStudioVoiceGraph(
-  audioCtx: AudioContext,
-  sourceNode: AudioNode,
-): StudioVoiceGraph {
+function appendBiquad(
+  audioCtx: AudioContext, prev: AudioNode, nodes: AudioNode[],
+  type: BiquadFilterType, freq: number, q: number, gainDb?: number,
+): AudioNode {
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = type; filter.frequency.value = freq; filter.Q.value = q;
+  if (gainDb !== undefined) filter.gain.value = gainDb;
+  prev.connect(filter); nodes.push(filter);
+  return filter;
+}
+
+export function buildStudioVoiceGraph(audioCtx: AudioContext, sourceNode: AudioNode): StudioVoiceGraph {
   const createdNodes: AudioNode[] = [];
-
-  const highpass = audioCtx.createBiquadFilter();
-  highpass.type = 'highpass';
-  highpass.frequency.value = 100;
-  highpass.Q.value = 0.707;
-  sourceNode.connect(highpass);
-  createdNodes.push(highpass);
-
-  let tail: AudioNode = highpass;
-
+  let tail = appendBiquad(audioCtx, sourceNode, createdNodes, 'highpass', 100, 0.707);
   if (typeof audioCtx.createBiquadFilter === 'function') {
-    const presence = audioCtx.createBiquadFilter();
-    presence.type = 'peaking';
-    presence.frequency.value = 2800;
-    presence.Q.value = 0.9;
-    presence.gain.value = 3.5;
-    tail.connect(presence);
-    tail = presence;
-    createdNodes.push(presence);
-
-    // Hardware anti-aliasing & ultrasonic fan hiss filter prior to 16 kHz downsampling
-    const lowpass = audioCtx.createBiquadFilter();
-    lowpass.type = 'lowpass';
-    lowpass.frequency.value = 7500;
-    lowpass.Q.value = 0.707;
-    tail.connect(lowpass);
-    tail = lowpass;
-    createdNodes.push(lowpass);
+    tail = appendBiquad(audioCtx, tail, createdNodes, 'peaking', 2800, 0.9, 3.5);
+    tail = appendBiquad(audioCtx, tail, createdNodes, 'lowpass', 7500, 0.707);
   }
-
-  // Level-stabilize distant lecturer vs close speaker
   if (typeof audioCtx.createDynamicsCompressor === 'function') {
     const comp = audioCtx.createDynamicsCompressor();
-    comp.threshold.value = -24;
-    comp.knee.value = 18;
-    comp.ratio.value = 4;
-    comp.attack.value = 0.004;
-    comp.release.value = 0.18;
-    tail.connect(comp);
-    tail = comp;
-    createdNodes.push(comp);
+    comp.threshold.value = -24; comp.knee.value = 18; comp.ratio.value = 4;
+    comp.attack.value = 0.004; comp.release.value = 0.18;
+    tail.connect(comp); tail = comp; createdNodes.push(comp);
   }
-
   if (typeof audioCtx.createGain === 'function') {
     const makeup = audioCtx.createGain();
     makeup.gain.value = 1.65;
-    tail.connect(makeup);
-    tail = makeup;
-    createdNodes.push(makeup);
+    tail.connect(makeup); tail = makeup; createdNodes.push(makeup);
   }
 
   let processedStream: MediaStream | null = null;
   if (typeof audioCtx.createMediaStreamDestination === 'function') {
     try {
       const dest = audioCtx.createMediaStreamDestination();
-      tail.connect(dest);
-      processedStream = dest.stream;
-      createdNodes.push(dest);
+      tail.connect(dest); processedStream = dest.stream; createdNodes.push(dest);
     } catch {
       processedStream = null;
     }
@@ -591,11 +601,7 @@ export function buildStudioVoiceGraph(
     processedStream,
     disconnectAll() {
       for (const n of createdNodes) {
-        try {
-          n.disconnect();
-        } catch {
-          // Ignore
-        }
+        try { n.disconnect(); } catch { /* ignore */ }
       }
     },
   };
@@ -605,19 +611,12 @@ export function slicePcmIntoOverlappingSpeechChunks(
   samples: Float32Array,
   inputSampleRate = 16_000,
 ): Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> {
-  const samples16k =
-    inputSampleRate === 16_000 ? samples : downsampleTo16kHz(samples, inputSampleRate);
+  const samples16k = inputSampleRate === 16_000 ? samples : downsampleTo16kHz(samples, inputSampleRate);
   const chunks: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> = [];
-
   const vad = new VadChunkSegmenter({
     sampleRate: 16_000,
     onChunk: ({ samples: segSamples, startMs, endMs }) => {
-      const normalized = normalizeSpeechSamples(segSamples);
-      chunks.push({
-        wavBytes: encodePcm16Wav(normalized, 16_000),
-        startMs,
-        endMs,
-      });
+      chunks.push({ wavBytes: encodePcm16Wav(normalizeSpeechSamples(segSamples), 16_000), startMs, endMs });
     },
   });
 
@@ -626,10 +625,7 @@ export function slicePcmIntoOverlappingSpeechChunks(
     vad.pushFrame(samples16k.subarray(offset, offset + 512));
     offset += 512;
   }
-  if (offset < samples16k.length) {
-    vad.pushFrame(samples16k.subarray(offset));
-  }
+  if (offset < samples16k.length) vad.pushFrame(samples16k.subarray(offset));
   vad.flushRemaining();
-
   return chunks;
 }
