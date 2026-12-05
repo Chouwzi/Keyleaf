@@ -7,7 +7,7 @@ const INLINE_SIMPLE_TOKEN_RE =
   /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
 const HIGHLIGHT_COLOR_PREFIX_RE =
-  /^\[(amber|blue|green|rose|purple)\](?!\([^)\n]+\))([\s\S]+)$/;
+  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
 
 const MAX_INLINE_NESTING_DEPTH = 6;
 
@@ -51,6 +51,25 @@ function buildLineMatchCache(
   return { start, end: lineEnd, matches };
 }
 
+function buildFullLineMatchCache(
+  raw: string,
+  anchorIdx: number,
+  openChar: string,
+  closeChar: string,
+  knownLineEnd?: number,
+): LineMatchCache {
+  const prevNl = anchorIdx > 0 ? raw.lastIndexOf('\n', anchorIdx - 1) : -1;
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  const lineEnd =
+    knownLineEnd !== undefined
+      ? knownLineEnd
+      : (() => {
+          const nextNl = raw.indexOf('\n', anchorIdx);
+          return nextNl === -1 ? raw.length : nextNl;
+        })();
+  return buildLineMatchCache(raw, lineStart, lineEnd, openChar, closeChar);
+}
+
 function ensureLineBracketCache(
   raw: string,
   startIdx: number,
@@ -59,9 +78,7 @@ function ensureLineBracketCache(
   if (existing && startIdx >= existing.start && startIdx < existing.end) {
     return existing;
   }
-  const nlIdx = raw.indexOf('\n', startIdx);
-  const lineEnd = nlIdx === -1 ? raw.length : nlIdx;
-  return buildLineMatchCache(raw, startIdx, lineEnd, '[', ']');
+  return buildFullLineMatchCache(raw, startIdx, '[', ']');
 }
 
 type MarkdownLinkAttempt =
@@ -130,7 +147,7 @@ function tryParseMarkdownLink(
           lineParenCache,
         };
       }
-      const nextBracketCache = buildLineMatchCache(raw, startIdx, lineEnd, '[', ']');
+      const nextBracketCache = buildFullLineMatchCache(raw, startIdx, '[', ']', lineEnd);
       const skipTo =
         nextBracketCache.matches.size === 0
           ? lineEnd < raw.length
@@ -225,7 +242,7 @@ function tryParseMarkdownLink(
     }
   }
 
-  return failAfterBracket(buildLineMatchCache(raw, openParenIdx, hrefLineEnd, '(', ')'));
+  return failAfterBracket(buildFullLineMatchCache(raw, openParenIdx, '(', ')', hrefLineEnd));
 }
 
 function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): void {

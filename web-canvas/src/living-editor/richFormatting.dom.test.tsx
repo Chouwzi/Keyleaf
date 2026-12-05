@@ -185,6 +185,13 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     const elapsedUnclosedNested = performance.now() - t4;
     expect(elapsedUnclosedNested).toBeLessThan(20);
     expect(unclosedNestedNodes.length).toBeGreaterThan(0);
+
+    const rightToLeftParenStress = '['.repeat(5_000) + 'a' + ']('.repeat(5_000);
+    const t5 = performance.now();
+    const rightToLeftNodes = parseInlineMarkdown(rightToLeftParenStress);
+    const elapsedRightToLeft = performance.now() - t5;
+    expect(elapsedRightToLeft).toBeLessThan(20);
+    expect(rightToLeftNodes).toEqual([{ type: 'text', text: rightToLeftParenStress }]);
   });
 
   it('round-trips all rich inline marks through TipTap DOM and extractBlockContentMd', () => {
@@ -243,6 +250,22 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     const docsMark = host.querySelector('mark.vn-hl[data-hl-color="blue"]');
     expect(docsMark?.textContent).toBe('Docs');
     expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(nestedMd);
+
+    // Colored highlights of parenthesized prose must NOT be misparsed as links
+    expect(parseInlineMarkdown('==[blue](n log n)==')).toEqual([
+      {
+        type: 'text',
+        text: '(n log n)',
+        marks: [{ type: 'highlight', attrs: { color: 'blue' } }],
+      },
+    ]);
+    expect(parseInlineMarkdown('==[rose](important)==')).toEqual([
+      {
+        type: 'text',
+        text: '(important)',
+        marks: [{ type: 'highlight', attrs: { color: 'rose' } }],
+      },
+    ]);
 
     // Amber-highlighted link whose link text is literally "blue": ==[blue](https://example.com)==
     const amberColorLinkNodes = parseInlineMarkdown('==[blue](https://example.com)==');
@@ -659,7 +682,8 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
         id: 'b2',
         type: 'callout',
         calloutKind: 'warning',
-        contentMd: 'Watch ==[rose]edge case== and ==[green]O(n)==.',
+        contentMd:
+          'Watch ==[rose]edge case==, ==[rose](important)==, ==[blue](n log n)==, and ==[green]O(n)==.',
       }),
       makeBlock({
         id: 'b3',
@@ -679,9 +703,13 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     expect(copiedText).toContain(
       'Key ==term==, [==Docs==](https://example.com/?t=YWJj==), ==[blue](https://example.com)==, and ==plain== with **bold**, ~~strike~~, <u>u</u>.',
     );
-    expect(copiedText).toContain('Watch ==edge case== and ==O(n)==.');
+    expect(copiedText).toContain(
+      'Watch ==edge case==, ==(important)==, ==(n log n)==, and ==O(n)==.',
+    );
     expect(copiedText).not.toContain('==[blue]term==');
     expect(copiedText).not.toContain('==[rose]edge case==');
+    expect(copiedText).not.toContain('==[rose](important)==');
+    expect(copiedText).not.toContain('==[blue](n log n)==');
     expect(copiedText).not.toContain('==[green]O(n)==');
     // Code block content stays untouched
     expect(copiedText).toContain('s = "==[blue]keep_literal=="');
