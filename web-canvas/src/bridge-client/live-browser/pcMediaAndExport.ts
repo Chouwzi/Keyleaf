@@ -519,7 +519,7 @@ export class PcAudioPlayerController {
 }
 
 const COLORED_HIGHLIGHT_EXPORT_RE =
-  /==\[(amber|blue|green|rose|purple)\]([^=\n](?:[^=\n]|=(?!=))*)==/g;
+  /==\[(amber|blue|green|rose|purple)\](?!\([^)\n]+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
 
 function normalizeHighlightsForExport(text: string): string {
   return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');

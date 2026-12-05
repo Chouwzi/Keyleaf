@@ -1,4 +1,8 @@
 // @vitest-environment happy-dom
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Editor } from '@tiptap/core';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +17,11 @@ import {
   parseInlineMarkdown,
 } from './index';
 import { RichInlineText } from './visual/RichInlineText';
+
+const EDITOR_CSS_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../styles/editor.css',
+);
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -162,6 +171,20 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     const elapsedU = performance.now() - t2;
     expect(elapsedU).toBeLessThan(20);
     expect(uNodes).toEqual([{ type: 'text', text: uInput }]);
+
+    const nestedBrackets = '['.repeat(5_000) + ']'.repeat(5_000);
+    const t3 = performance.now();
+    const nestedBracketNodes = parseInlineMarkdown(nestedBrackets);
+    const elapsedNestedBrackets = performance.now() - t3;
+    expect(elapsedNestedBrackets).toBeLessThan(20);
+    expect(nestedBracketNodes).toEqual([{ type: 'text', text: nestedBrackets }]);
+
+    const unclosedNestedLinkHighlights = '[==[blue]'.repeat(3_000);
+    const t4 = performance.now();
+    const unclosedNestedNodes = parseInlineMarkdown(unclosedNestedLinkHighlights);
+    const elapsedUnclosedNested = performance.now() - t4;
+    expect(elapsedUnclosedNested).toBeLessThan(20);
+    expect(unclosedNestedNodes.length).toBeGreaterThan(0);
   });
 
   it('round-trips all rich inline marks through TipTap DOM and extractBlockContentMd', () => {
@@ -202,8 +225,9 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     editor.destroy();
   });
 
-  it('round-trips nested marks and supports HighlightMark commands (set, toggle, unset) and HTML parsing', () => {
-    const nestedMd = '==**bold highlight**== and ==[blue][Docs](https://example.com/?a=1)== and ==[rose]<u>tricky</u>==';
+  it('round-trips nested marks (including link outside highlight, URLs with ==, color-named links, and literal [blue] amber highlights) and HighlightMark commands', () => {
+    const nestedMd =
+      '==**bold highlight**== and [==[blue]Docs==](https://example.com/?t=YWJj==) and ==[rose]<u>tricky</u>==';
     const host = document.createElement('div');
     document.body.appendChild(host);
     const editor = createLivingEditor({
@@ -213,7 +237,71 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       onSeekAudio: vi.fn(),
     });
 
+    const docsLink = host.querySelector('a[href="https://example.com/?t=YWJj=="]');
+    expect(docsLink).not.toBeNull();
+    expect(docsLink?.textContent).toBe('Docs');
+    const docsMark = host.querySelector('mark.vn-hl[data-hl-color="blue"]');
+    expect(docsMark?.textContent).toBe('Docs');
     expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(nestedMd);
+
+    // Amber-highlighted link whose link text is literally "blue": ==[blue](https://example.com)==
+    const amberColorLinkNodes = parseInlineMarkdown('==[blue](https://example.com)==');
+    expect(amberColorLinkNodes).toEqual([
+      {
+        type: 'text',
+        text: 'blue',
+        marks: [
+          { type: 'link', attrs: { href: 'https://example.com' } },
+          { type: 'highlight', attrs: { color: 'amber' } },
+        ],
+      },
+    ]);
+    const colorLinkHost = document.createElement('div');
+    document.body.appendChild(colorLinkHost);
+    const colorLinkEditor = createLivingEditor({
+      element: colorLinkHost,
+      blocks: [
+        makeBlock({
+          id: 'b_color_link',
+          type: 'paragraph',
+          contentMd: '==[blue](https://example.com)==',
+        }),
+      ],
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+    expect(colorLinkHost.querySelector('mark.vn-hl[data-hl-color="amber"]')?.textContent).toBe(
+      'blue',
+    );
+    expect(colorLinkHost.querySelector('a[href="https://example.com"]')?.textContent).toBe('blue');
+    expect(extractBlockContentMd(colorLinkEditor.state.doc.child(0)).contentMd).toBe(
+      '[==blue==](https://example.com)',
+    );
+    colorLinkEditor.destroy();
+    colorLinkHost.remove();
+
+    // Literal "[blue] text" highlighted in amber must emit explicit ==[amber][blue] text== and round-trip without turning blue
+    const literalHost = document.createElement('div');
+    document.body.appendChild(literalHost);
+    const literalEditor = createLivingEditor({
+      element: literalHost,
+      blocks: [makeBlock({ id: 'b_lit', type: 'paragraph', contentMd: '[blue] text' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    literalEditor.commands.setTextSelection({ from: 1, to: 12 });
+    literalEditor.commands.setHighlight({ color: 'amber' });
+    const serializedLiteral = extractBlockContentMd(literalEditor.state.doc.child(0)).contentMd;
+    expect(serializedLiteral).toBe('==[amber][blue] text==');
+    expect(parseInlineMarkdown(serializedLiteral)).toEqual([
+      {
+        type: 'text',
+        text: '[blue] text',
+        marks: [{ type: 'highlight', attrs: { color: 'amber' } }],
+      },
+    ]);
+    literalEditor.destroy();
+    literalHost.remove();
 
     // Commands: setHighlight, toggleHighlight, unsetHighlight
     editor.commands.setTextSelection({ from: 1, to: 5 });
@@ -373,6 +461,18 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     expect(editorHost.querySelector('mark.vn-hl[data-hl-color="amber"]')?.textContent).toBe(
       'Important',
     );
+    // Highlight button reflects active highlight color and is excluded from the generic [data-active] !important rule
+    expect(highlightBtn.getAttribute('data-hl-active')).toBe('true');
+    expect(highlightBtn.style.backgroundColor).toBe('var(--hl-amber-bg)');
+    expect(highlightBtn.style.color).toBe('var(--text-primary)');
+    expect(
+      highlightBtn.matches('.vn-edit-toolbar-btn[data-active="true"]:not([data-hl-active="true"])'),
+    ).toBe(false);
+    expect(
+      boldBtn.matches('.vn-edit-toolbar-btn[data-active="true"]:not([data-hl-active="true"])'),
+    ).toBe(true);
+    const editorCss = fs.readFileSync(EDITOR_CSS_PATH, 'utf8');
+    expect(editorCss).toContain('.vn-edit-toolbar-btn[data-active="true"]:not([data-hl-active="true"])');
 
     // Choose blue color from highlight color picker popover
     const colorTrigger = barHost.querySelector(
@@ -393,6 +493,9 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     expect(editorHost.querySelector('mark.vn-hl[data-hl-color="blue"]')?.textContent).toBe(
       'Important',
     );
+    expect(highlightBtn.getAttribute('data-hl-active')).toBe('true');
+    expect(highlightBtn.style.backgroundColor).toBe('var(--hl-blue-bg)');
+    expect(highlightBtn.style.color).toBe('var(--text-primary)');
 
     // Remove highlight via popover button
     act(() => {
@@ -406,6 +509,7 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       removeBtn.click();
     });
     expect(editor.isActive('highlight')).toBe(false);
+    expect(highlightBtn.getAttribute('data-hl-active')).toBeNull();
 
     act(() => {
       barRoot.unmount();
@@ -413,6 +517,113 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     barHost.remove();
     editor.destroy();
     editorHost.remove();
+  });
+
+  it('multi-block formatting via EditFormattingBar locks and persists edits for every touched block', async () => {
+    vi.useFakeTimers();
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      const onEditBlock = vi.fn();
+      const onLockBlock = vi.fn();
+      const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+      const blocks: NoteBlock[] = [
+        makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'First block text' }),
+        makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Second block text' }),
+      ];
+
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_multi"
+            revision={1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={null}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+
+      const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+      expect(capturedEditor).toBeDefined();
+
+      // Select spanning from inside b1 into b2
+      const b1Node = capturedEditor!.state.doc.child(0);
+      const b2Start = b1Node.nodeSize;
+      const spanFrom = 2;
+      const spanTo = b2Start + 7;
+
+      const highlightBtn = container.querySelector(
+        '.vn-edit-toolbar button[aria-label="Highlight"]',
+      ) as HTMLButtonElement;
+      const boldBtn = container.querySelector(
+        '.vn-edit-toolbar button[aria-label="Bold"]',
+      ) as HTMLButtonElement;
+      expect(highlightBtn).not.toBeNull();
+      expect(boldBtn).not.toBeNull();
+
+      await act(async () => {
+        capturedEditor!.commands.setTextSelection({ from: spanFrom, to: spanTo });
+        highlightBtn.click();
+        vi.advanceTimersByTime(350);
+      });
+
+      expect(onLockBlock).toHaveBeenCalledWith('lec_multi', 'b1');
+      expect(onLockBlock).toHaveBeenCalledWith('lec_multi', 'b2');
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lectureId: 'lec_multi',
+          blockId: 'b1',
+          contentMd: expect.stringContaining('=='),
+        }),
+      );
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lectureId: 'lec_multi',
+          blockId: 'b2',
+          contentMd: expect.stringContaining('=='),
+        }),
+      );
+
+      onLockBlock.mockClear();
+      onEditBlock.mockClear();
+
+      await act(async () => {
+        capturedEditor!.commands.setTextSelection({ from: spanFrom, to: spanTo });
+        boldBtn.click();
+        vi.advanceTimersByTime(350);
+      });
+
+      expect(onLockBlock).toHaveBeenCalledWith('lec_multi', 'b1');
+      expect(onLockBlock).toHaveBeenCalledWith('lec_multi', 'b2');
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lectureId: 'lec_multi',
+          blockId: 'b1',
+          contentMd: expect.stringContaining('**'),
+        }),
+      );
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lectureId: 'lec_multi',
+          blockId: 'b2',
+          contentMd: expect.stringContaining('**'),
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('exportPcLectureMarkdown normalizes colored highlights to standard ==term== while preserving other formatting and code/math blocks', async () => {
@@ -441,7 +652,8 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       makeBlock({
         id: 'b1',
         type: 'paragraph',
-        contentMd: 'Key ==[blue]term== and ==plain== with **bold**, ~~strike~~, <u>u</u>.',
+        contentMd:
+          'Key ==[blue]term==, [==[blue]Docs==](https://example.com/?t=YWJj==), ==[blue](https://example.com)==, and ==plain== with **bold**, ~~strike~~, <u>u</u>.',
       }),
       makeBlock({
         id: 'b2',
@@ -464,7 +676,9 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
 
     const res = await exportPcLectureMarkdown(lecture, blocks, 'clipboard');
     expect(res.ok).toBe(true);
-    expect(copiedText).toContain('Key ==term== and ==plain== with **bold**, ~~strike~~, <u>u</u>.');
+    expect(copiedText).toContain(
+      'Key ==term==, [==Docs==](https://example.com/?t=YWJj==), ==[blue](https://example.com)==, and ==plain== with **bold**, ~~strike~~, <u>u</u>.',
+    );
     expect(copiedText).toContain('Watch ==edge case== and ==O(n)==.');
     expect(copiedText).not.toContain('==[blue]term==');
     expect(copiedText).not.toContain('==[rose]edge case==');

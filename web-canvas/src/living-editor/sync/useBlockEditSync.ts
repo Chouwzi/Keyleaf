@@ -87,8 +87,16 @@ function resolveModifiedBlockIds(
     });
 
     if (!stepHadRange) {
-      const step = transaction.steps[i] as { pos?: number } | undefined;
-      if (step && typeof step.pos === 'number') {
+      const step = transaction.steps[i] as { pos?: number; from?: number; to?: number } | undefined;
+      if (step && typeof step.from === 'number' && typeof step.to === 'number') {
+        sawAnyMappedRange = true;
+        collectTopLevelBlocksInSpan(
+          doc,
+          restMapping.map(step.from),
+          restMapping.map(step.to),
+          blockIds,
+        );
+      } else if (step && typeof step.pos === 'number') {
         sawAnyMappedRange = true;
         const mappedPos = Math.max(0, Math.min(restMapping.map(step.pos), doc.content.size));
         const resolved = doc.resolve(mappedPos);

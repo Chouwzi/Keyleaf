@@ -392,7 +392,7 @@
   background-color: var(--border-hairline);
 }
 
-.vn-edit-toolbar-btn[data-active="true"] {
+.vn-edit-toolbar-btn[data-active="true"]:not([data-hl-active="true"]) {
   background-color: var(--accent-soft) !important;
   color: var(--accent-text) !important;
 }

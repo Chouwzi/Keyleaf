@@ -115,11 +115,13 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           title="Highlight"
           aria-pressed={isHighlight}
           data-active={isHighlight ? 'true' : undefined}
+          data-hl-active={isHighlight ? 'true' : undefined}
           className="vn-edit-toolbar-btn"
           style={
             isHighlight
               ? {
                   backgroundColor: `var(--hl-${activeHighlightColor}-bg)`,
+                  color: 'var(--text-primary)',
                 }
               : undefined
           }
