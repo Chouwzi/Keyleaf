@@ -311,3 +311,96 @@
   transform-origin: left center;
   will-change: transform;
 }
+
+/* Semantic Inline Highlights, Strikethrough & Underline */
+.vn-hl {
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: inherit;
+  background-color: var(--hl-amber-bg);
+  border-bottom: 1.5px solid var(--hl-amber-border);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.vn-hl[data-hl-color="amber"] {
+  background-color: var(--hl-amber-bg);
+  border-bottom-color: var(--hl-amber-border);
+}
+
+.vn-hl[data-hl-color="blue"] {
+  background-color: var(--hl-blue-bg);
+  border-bottom-color: var(--hl-blue-border);
+}
+
+.vn-hl[data-hl-color="green"] {
+  background-color: var(--hl-green-bg);
+  border-bottom-color: var(--hl-green-border);
+}
+
+.vn-hl[data-hl-color="rose"] {
+  background-color: var(--hl-rose-bg);
+  border-bottom-color: var(--hl-rose-border);
+}
+
+.vn-hl[data-hl-color="purple"] {
+  background-color: var(--hl-purple-bg);
+  border-bottom-color: var(--hl-purple-border);
+}
+
+.vn-editor-prose del,
+.vn-editor-prose s {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: var(--text-muted);
+  color: var(--text-secondary);
+}
+
+.vn-editor-prose u {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+/* Sticky Edit Mode Formatting Toolbar */
+.vn-edit-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  background-color: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.vn-edit-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.vn-edit-toolbar-sep {
+  width: 1px;
+  height: 22px;
+  margin: 0 4px;
+  background-color: var(--border-hairline);
+}
+
+.vn-edit-toolbar-btn[data-active="true"] {
+  background-color: var(--accent-soft) !important;
+  color: var(--accent-text) !important;
+}
+
+.vn-hl-swatch {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 2px solid transparent;
+}

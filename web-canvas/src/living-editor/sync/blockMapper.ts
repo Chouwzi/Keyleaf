@@ -1,11 +1,14 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
+import { normalizeHighlightColor, type HighlightColor } from '../extensions/HighlightMark';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$))/g;
+  /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
-const MAX_INLINE_NESTING_DEPTH = 4;
+const HIGHLIGHT_COLOR_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
+
+const MAX_INLINE_NESTING_DEPTH = 6;
 
 type InlineMark = { type: string; attrs?: Record<string, unknown> };
 
@@ -196,6 +199,39 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
       type: 'inlineMath',
       attrs: { latex: token.slice(1, -1) },
     });
+  } else if (token.startsWith('==') && token.endsWith('==') && token.length > 4) {
+    const rawInner = token.slice(2, -2);
+    const colorMatch = rawInner.match(HIGHLIGHT_COLOR_PREFIX_RE);
+    const color: HighlightColor = colorMatch ? (colorMatch[1] as HighlightColor) : 'amber';
+    const inner = colorMatch ? colorMatch[2]! : rawInner;
+    const mark: InlineMark = { type: 'highlight', attrs: { color } };
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), mark));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [mark] });
+    }
+  } else if (token.startsWith('<mark>') && token.endsWith('</mark>') && token.length > 13) {
+    const inner = token.slice(6, -7);
+    const mark: InlineMark = { type: 'highlight', attrs: { color: 'amber' } };
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), mark));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [mark] });
+    }
+  } else if (token.startsWith('~~') && token.endsWith('~~') && token.length > 4) {
+    const inner = token.slice(2, -2);
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), { type: 'strike' }));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [{ type: 'strike' }] });
+    }
+  } else if (token.startsWith('<u>') && token.endsWith('</u>') && token.length > 7) {
+    const inner = token.slice(3, -4);
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), { type: 'underline' }));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [{ type: 'underline' }] });
+    }
   } else {
     nodes.push({ type: 'text', text: token });
   }
@@ -231,7 +267,7 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
           nodes.push({ type: 'text', text: raw.slice(textStart, linkBracketIdx) });
         }
         const labelText = attempt.label || attempt.href;
-        if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$]/.test(attempt.label)) {
+        if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<]/.test(attempt.label)) {
           nodes.push(
             ...attachMarkToNodes(parseInlineMarkdown(attempt.label, depth + 1), {
               type: 'link',
@@ -397,12 +433,21 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
       let text = child.text ?? '';
       const hasBold = child.marks.some((m) => m.type.name === 'bold');
       const hasItalic = child.marks.some((m) => m.type.name === 'italic');
+      const hasStrike = child.marks.some((m) => m.type.name === 'strike');
+      const hasUnderline = child.marks.some((m) => m.type.name === 'underline');
       const hasCode = child.marks.some((m) => m.type.name === 'code');
+      const highlightMark = child.marks.find((m) => m.type.name === 'highlight');
       const linkMark = child.marks.find((m) => m.type.name === 'link');
       if (hasCode) text = `\`${text}\``;
       if (hasBold) text = `**${text}**`;
       if (hasItalic) text = `*${text}*`;
+      if (hasStrike) text = `~~${text}~~`;
+      if (hasUnderline) text = `<u>${text}</u>`;
       if (linkMark?.attrs?.href) text = `[${text}](${String(linkMark.attrs.href)})`;
+      if (highlightMark) {
+        const color = normalizeHighlightColor(highlightMark.attrs?.color);
+        text = color === 'amber' ? `==${text}==` : `==[${color}]${text}==`;
+      }
       out += text;
     } else if (child.type.name === 'inlineMath') {
       out += `$${String(child.attrs.latex ?? '')}$`;

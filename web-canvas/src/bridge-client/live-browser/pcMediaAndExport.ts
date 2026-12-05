@@ -518,6 +518,13 @@ export class PcAudioPlayerController {
   }
 }
 
+const COLORED_HIGHLIGHT_EXPORT_RE =
+  /==\[(amber|blue|green|rose|purple)\]([^=\n](?:[^=\n]|=(?!=))*)==/g;
+
+function normalizeHighlightsForExport(text: string): string {
+  return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
+}
+
 export async function exportPcLectureMarkdown(
   lecture: Lecture | undefined,
   blocks: NoteBlock[],
@@ -529,30 +536,35 @@ export async function exportPcLectureMarkdown(
   }
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
-    if (b.type === 'h1') lines.push(`# ${b.contentMd}`, '');
-    else if (b.type === 'h2') lines.push(`## ${b.contentMd}`, '');
-    else if (b.type === 'h3') lines.push(`### ${b.contentMd}`, '');
+    if (b.type === 'code') {
+      lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
+      continue;
+    }
+    if (b.type === 'math') {
+      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      lines.push('$$', inner, '$$', '');
+      continue;
+    }
+    const normalizedMd = normalizeHighlightsForExport(b.contentMd);
+    if (b.type === 'h1') lines.push(`# ${normalizedMd}`, '');
+    else if (b.type === 'h2') lines.push(`## ${normalizedMd}`, '');
+    else if (b.type === 'h3') lines.push(`### ${normalizedMd}`, '');
     else if (b.type === 'bullet') {
       lines.push(
-        ...b.contentMd.split('\n').map((l) => (l.startsWith('- ') ? l : `- ${l}`)),
+        ...normalizedMd.split('\n').map((l) => (l.startsWith('- ') ? l : `- ${l}`)),
         '',
       );
     } else if (b.type === 'numbered') {
       lines.push(
-        ...b.contentMd.split('\n').map((l, idx) => `${idx + 1}. ${l.replace(/^\d+\.\s*/, '')}`),
+        ...normalizedMd.split('\n').map((l, idx) => `${idx + 1}. ${l.replace(/^\d+\.\s*/, '')}`),
         '',
       );
-    } else if (b.type === 'code') {
-      lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
-    } else if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
-      lines.push('$$', inner, '$$', '');
     } else if (b.type === 'callout') {
-      lines.push(`> **${b.calloutKind ?? 'Note'}:** ${b.contentMd}`, '');
+      lines.push(`> **${b.calloutKind ?? 'Note'}:** ${normalizedMd}`, '');
     } else if (b.type === 'divider') {
       lines.push('---', '');
     } else {
-      lines.push(b.contentMd, '');
+      lines.push(normalizedMd, '');
     }
   }
   const markdown = `${lines.join('\n').trim()}\n`;

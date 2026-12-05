@@ -1,0 +1,477 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { exportPcLectureMarkdown } from '../bridge-client/live-browser/pcMediaAndExport';
+import type { Lecture, NoteBlock } from '../bridge-client/types';
+import { EditFormattingBar } from './EditFormattingBar';
+import { HighlightMark, HIGHLIGHT_COLORS } from './extensions/HighlightMark';
+import {
+  createLivingEditor,
+  extractBlockContentMd,
+  LivingEditor,
+  parseInlineMarkdown,
+} from './index';
+import { RichInlineText } from './visual/RichInlineText';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+
+function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
+  return {
+    id: 'blk_1',
+    lectureId: 'lec_1',
+    sortKey: 'a0',
+    type: 'paragraph',
+    contentMd: 'Hello world',
+    codeLang: null,
+    calloutKind: null,
+    audioStartMs: 1000,
+    audioEndMs: 3000,
+    status: 'stable',
+    supersededBy: null,
+    revision: 1,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  if (container) {
+    container.remove();
+    container = null;
+  }
+  document.body.innerHTML = '';
+  vi.restoreAllMocks();
+});
+
+describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFormattingBar & export', () => {
+  it('exports HighlightMark and all 5 semantic highlight colors', () => {
+    expect(HighlightMark.name).toBe('highlight');
+    expect(HIGHLIGHT_COLORS).toEqual(['amber', 'blue', 'green', 'rose', 'purple']);
+  });
+
+  it('parseInlineMarkdown parses semantic highlights, legacy <mark>, strike, underline, and nested bold highlight', () => {
+    expect(parseInlineMarkdown('==key term==')).toEqual([
+      {
+        type: 'text',
+        text: 'key term',
+        marks: [{ type: 'highlight', attrs: { color: 'amber' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('==[blue]important==')).toEqual([
+      {
+        type: 'text',
+        text: 'important',
+        marks: [{ type: 'highlight', attrs: { color: 'blue' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('==[green]formula==')).toEqual([
+      {
+        type: 'text',
+        text: 'formula',
+        marks: [{ type: 'highlight', attrs: { color: 'green' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('==[rose]trap==')).toEqual([
+      {
+        type: 'text',
+        text: 'trap',
+        marks: [{ type: 'highlight', attrs: { color: 'rose' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('==[purple]concept==')).toEqual([
+      {
+        type: 'text',
+        text: 'concept',
+        marks: [{ type: 'highlight', attrs: { color: 'purple' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('<mark>legacy mark</mark>')).toEqual([
+      {
+        type: 'text',
+        text: 'legacy mark',
+        marks: [{ type: 'highlight', attrs: { color: 'amber' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('~~old~~')).toEqual([
+      {
+        type: 'text',
+        text: 'old',
+        marks: [{ type: 'strike' }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('<u>note</u>')).toEqual([
+      {
+        type: 'text',
+        text: 'note',
+        marks: [{ type: 'underline' }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('==**bold highlight**==')).toEqual([
+      {
+        type: 'text',
+        text: 'bold highlight',
+        marks: [{ type: 'bold' }, { type: 'highlight', attrs: { color: 'amber' } }],
+      },
+    ]);
+
+    expect(parseInlineMarkdown('==[green]E = mc^2==')).toEqual([
+      {
+        type: 'text',
+        text: 'E = mc^2',
+        marks: [{ type: 'highlight', attrs: { color: 'green' } }],
+      },
+    ]);
+  });
+
+  it('parseInlineMarkdown runs in < 20ms on adversarial == and ~~ inputs', () => {
+    const equalsInput = '=='.repeat(10_000);
+    const t0 = performance.now();
+    const equalsNodes = parseInlineMarkdown(equalsInput);
+    const elapsedEquals = performance.now() - t0;
+    expect(elapsedEquals).toBeLessThan(20);
+    expect(equalsNodes).toEqual([{ type: 'text', text: equalsInput }]);
+
+    const tildesInput = '~~'.repeat(10_000);
+    const t1 = performance.now();
+    const tildeNodes = parseInlineMarkdown(tildesInput);
+    const elapsedTildes = performance.now() - t1;
+    expect(elapsedTildes).toBeLessThan(20);
+    expect(tildeNodes).toEqual([{ type: 'text', text: tildesInput }]);
+
+    const uInput = '<u>'.repeat(10_000);
+    const t2 = performance.now();
+    const uNodes = parseInlineMarkdown(uInput);
+    const elapsedU = performance.now() - t2;
+    expect(elapsedU).toBeLessThan(20);
+    expect(uNodes).toEqual([{ type: 'text', text: uInput }]);
+  });
+
+  it('round-trips all rich inline marks through TipTap DOM and extractBlockContentMd', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const originalMd =
+      'Text **bold** *italic* ==highlight== ==[blue]blue== ~~strike~~ <u>under</u> `code` $x^2$ [Docs](https://example.com)';
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [makeBlock({ id: 'b_rich', type: 'paragraph', contentMd: originalMd })],
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    const amberMark = host.querySelector('mark.vn-hl[data-hl-color="amber"]');
+    expect(amberMark).not.toBeNull();
+    expect(amberMark?.textContent).toBe('highlight');
+
+    const blueMark = host.querySelector('mark.vn-hl[data-hl-color="blue"]');
+    expect(blueMark).not.toBeNull();
+    expect(blueMark?.textContent).toBe('blue');
+
+    expect(host.querySelector('strong')?.textContent).toBe('bold');
+    expect(host.querySelector('em')?.textContent).toBe('italic');
+    expect(host.querySelector('s')?.textContent).toBe('strike');
+    expect(host.querySelector('u')?.textContent).toBe('under');
+    expect(host.querySelector('code')?.textContent).toBe('code');
+    expect(host.querySelector('a[href="https://example.com"]')?.textContent).toBe('Docs');
+
+    const extracted = extractBlockContentMd(editor.state.doc.child(0));
+    expect(extracted.type).toBe('paragraph');
+    expect(extracted.contentMd).toBe(originalMd);
+
+    editor.destroy();
+  });
+
+  it('round-trips nested marks and supports HighlightMark commands (set, toggle, unset) and HTML parsing', () => {
+    const nestedMd = '==**bold highlight**== and ==[blue][Docs](https://example.com/?a=1)== and ==[rose]<u>tricky</u>==';
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [makeBlock({ id: 'b_nested', type: 'paragraph', contentMd: nestedMd })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(nestedMd);
+
+    // Commands: setHighlight, toggleHighlight, unsetHighlight
+    editor.commands.setTextSelection({ from: 1, to: 5 });
+    expect(editor.commands.setHighlight({ color: 'purple' })).toBe(true);
+    expect(editor.isActive('highlight', { color: 'purple' })).toBe(true);
+    expect(editor.commands.unsetHighlight()).toBe(true);
+    expect(editor.isActive('highlight')).toBe(false);
+    expect(editor.commands.toggleHighlight({ color: 'green' })).toBe(true);
+    expect(editor.isActive('highlight', { color: 'green' })).toBe(true);
+    expect(editor.commands.toggleHighlight({ color: 'green' })).toBe(true);
+    expect(editor.isActive('highlight')).toBe(false);
+
+    // HTML parsing of legacy <mark> and <mark data-hl-color="rose">
+    editor.commands.setContent('<p><mark>legacy</mark> <mark data-hl-color="rose">warn</mark></p>');
+    expect(host.querySelector('mark.vn-hl[data-hl-color="amber"]')?.textContent).toBe('legacy');
+    expect(host.querySelector('mark.vn-hl[data-hl-color="rose"]')?.textContent).toBe('warn');
+
+    editor.destroy();
+  });
+
+  it('RichInlineText renders rich inline marks, KaTeX math, safe links, and blocks javascript: links', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <RichInlineText
+          className="cell-inline"
+          text="==[green]O(n)== ~~wrong~~ <u>key</u> *em* **strong** `fn()` $f(n)$ [Safe](https://example.com) [HttpOk](http://example.org/a) [Bad](javascript:alert(1)) [BadUpper](JAVASCRIPT:void(0)) [BadData](data:text/html,hi)"
+        />,
+      );
+    });
+
+    const wrapper = container.querySelector('.cell-inline');
+    expect(wrapper).not.toBeNull();
+
+    const greenMark = container.querySelector('mark.vn-hl[data-hl-color="green"]');
+    expect(greenMark?.textContent).toBe('O(n)');
+    expect(container.querySelector('s')?.textContent).toBe('wrong');
+    expect(container.querySelector('u')?.textContent).toBe('key');
+    expect(container.querySelector('em')?.textContent).toBe('em');
+    expect(container.querySelector('strong')?.textContent).toBe('strong');
+    expect(container.querySelector('code')?.textContent).toBe('fn()');
+    expect(container.querySelector('.katex')).not.toBeNull();
+
+    const links = Array.from(container.querySelectorAll('a'));
+    expect(links).toHaveLength(2);
+    expect(links[0]?.getAttribute('href')).toBe('https://example.com');
+    expect(links[0]?.textContent).toBe('Safe');
+    expect(links[1]?.getAttribute('href')).toBe('http://example.org/a');
+    expect(links[1]?.textContent).toBe('HttpOk');
+
+    // Unsafe javascript:/data: links render as plain text, never as <a href="...">
+    expect(container.innerHTML).not.toContain('javascript:');
+    expect(container.innerHTML).not.toContain('data:text/html');
+    expect(container.textContent).toContain('Bad');
+    expect(container.textContent).toContain('BadUpper');
+    expect(container.textContent).toContain('BadData');
+  });
+
+  it('LivingEditor shows EditFormattingBar in edit mode, hides it in live mode, and toggles marks without error', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const blocks = [makeBlock({ id: 'b_edit', contentMd: 'Select this word' })];
+
+    // Live mode: EditFormattingBar hidden
+    act(() => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />,
+      );
+    });
+    expect(container.querySelector('.vn-edit-toolbar')).toBeNull();
+
+    // Edit mode: EditFormattingBar visible
+    act(() => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+        />,
+      );
+    });
+    const toolbar = container.querySelector('.vn-edit-toolbar');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="Bold"]')).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="Italic"]')).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="Underline"]')).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="Strikethrough"]')).not.toBeNull();
+    expect(toolbar?.querySelector('button[aria-label="Highlight"]')).not.toBeNull();
+
+    // Test direct EditFormattingBar mark toggling on an editor selection
+    const editorHost = document.createElement('div');
+    document.body.appendChild(editorHost);
+    const editor = createLivingEditor({
+      element: editorHost,
+      blocks: [makeBlock({ id: 'b_sel', contentMd: 'Important concept here' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    // Select "Important" (positions 1..10 in doc > paragraph > text)
+    editor.commands.setTextSelection({ from: 1, to: 10 });
+
+    const barHost = document.createElement('div');
+    document.body.appendChild(barHost);
+    const barRoot = createRoot(barHost);
+    act(() => {
+      barRoot.render(<EditFormattingBar editor={editor} />);
+    });
+
+    const boldBtn = barHost.querySelector('button[aria-label="Bold"]') as HTMLButtonElement;
+    const italicBtn = barHost.querySelector('button[aria-label="Italic"]') as HTMLButtonElement;
+    const underlineBtn = barHost.querySelector('button[aria-label="Underline"]') as HTMLButtonElement;
+    const strikeBtn = barHost.querySelector('button[aria-label="Strikethrough"]') as HTMLButtonElement;
+    const highlightBtn = barHost.querySelector('button[aria-label="Highlight"]') as HTMLButtonElement;
+
+    act(() => {
+      boldBtn.click();
+      italicBtn.click();
+      underlineBtn.click();
+      strikeBtn.click();
+    });
+    expect(editor.isActive('bold')).toBe(true);
+    expect(editor.isActive('italic')).toBe(true);
+    expect(editor.isActive('underline')).toBe(true);
+    expect(editor.isActive('strike')).toBe(true);
+    expect(editorHost.querySelector('strong')?.textContent).toBe('Important');
+    expect(editorHost.querySelector('em')?.textContent).toBe('Important');
+    expect(editorHost.querySelector('u')?.textContent).toBe('Important');
+    expect(editorHost.querySelector('s')?.textContent).toBe('Important');
+
+    act(() => {
+      highlightBtn.click();
+    });
+    expect(editor.isActive('highlight')).toBe(true);
+    expect(editorHost.querySelector('mark.vn-hl[data-hl-color="amber"]')?.textContent).toBe(
+      'Important',
+    );
+
+    // Choose blue color from highlight color picker popover
+    const colorTrigger = barHost.querySelector(
+      'button[aria-label="Highlight color"]',
+    ) as HTMLButtonElement;
+    expect(colorTrigger).not.toBeNull();
+    act(() => {
+      colorTrigger.click();
+    });
+    const blueSwatch = document.body.querySelector(
+      'button[aria-label="Blue highlight"]',
+    ) as HTMLButtonElement;
+    expect(blueSwatch).not.toBeNull();
+    act(() => {
+      blueSwatch.click();
+    });
+    expect(editor.isActive('highlight', { color: 'blue' })).toBe(true);
+    expect(editorHost.querySelector('mark.vn-hl[data-hl-color="blue"]')?.textContent).toBe(
+      'Important',
+    );
+
+    // Remove highlight via popover button
+    act(() => {
+      colorTrigger.click();
+    });
+    const removeBtn = document.body.querySelector(
+      'button[aria-label="Remove highlight"]',
+    ) as HTMLButtonElement;
+    expect(removeBtn).not.toBeNull();
+    act(() => {
+      removeBtn.click();
+    });
+    expect(editor.isActive('highlight')).toBe(false);
+
+    act(() => {
+      barRoot.unmount();
+    });
+    barHost.remove();
+    editor.destroy();
+    editorHost.remove();
+  });
+
+  it('exportPcLectureMarkdown normalizes colored highlights to standard ==term== while preserving other formatting and code/math blocks', async () => {
+    let copiedText = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          copiedText = text;
+        }),
+      },
+    });
+
+    const lecture: Lecture = {
+      id: 'lec_1',
+      courseId: 'crs_1',
+      title: 'Algorithms 101',
+      startedAt: 1000,
+      endedAt: 61_000,
+      durationMs: 60_000,
+      audioPath: '',
+      status: 'COMPLETED',
+    };
+
+    const blocks: NoteBlock[] = [
+      makeBlock({
+        id: 'b1',
+        type: 'paragraph',
+        contentMd: 'Key ==[blue]term== and ==plain== with **bold**, ~~strike~~, <u>u</u>.',
+      }),
+      makeBlock({
+        id: 'b2',
+        type: 'callout',
+        calloutKind: 'warning',
+        contentMd: 'Watch ==[rose]edge case== and ==[green]O(n)==.',
+      }),
+      makeBlock({
+        id: 'b3',
+        type: 'code',
+        codeLang: 'python',
+        contentMd: 's = "==[blue]keep_literal=="',
+      }),
+      makeBlock({
+        id: 'b4',
+        type: 'math',
+        contentMd: 'x == [blue]y == z',
+      }),
+    ];
+
+    const res = await exportPcLectureMarkdown(lecture, blocks, 'clipboard');
+    expect(res.ok).toBe(true);
+    expect(copiedText).toContain('Key ==term== and ==plain== with **bold**, ~~strike~~, <u>u</u>.');
+    expect(copiedText).toContain('Watch ==edge case== and ==O(n)==.');
+    expect(copiedText).not.toContain('==[blue]term==');
+    expect(copiedText).not.toContain('==[rose]edge case==');
+    expect(copiedText).not.toContain('==[green]O(n)==');
+    // Code block content stays untouched
+    expect(copiedText).toContain('s = "==[blue]keep_literal=="');
+    // Math block content stays untouched
+    expect(copiedText).toContain('x == [blue]y == z');
+  });
+});
