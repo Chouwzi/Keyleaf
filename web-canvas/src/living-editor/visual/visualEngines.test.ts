@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildStandaloneSvgExport, sanitizeSvg } from './svgSanitizer';
 import {
   extractVisualTitle,
@@ -195,6 +195,69 @@ describe('svgSanitizer', () => {
     expect(sanitizeSvg('<svg viewBox="0 0 100 100"><g><rect x="0" y="0" width="10" height="10"></svg>', 'bad_5').ok).toBe(false);
     expect(sanitizeSvg('<svg viewBox="0 0 100 100"><rect x="10', 'bad_6').ok).toBe(false);
   });
+
+  it('blocks CSS image-set/position:fixed overlays, strips class and non-root xmlns, injects xmlns:xlink before DOMParser, and sets color on standalone exports', () => {
+    const cssAttackSvg = `
+      <svg viewBox="0 0 200 100" class="fixed inset-0" style="position:fixed;inset:0;z-index:9999">
+        <g xmlns="http://www.w3.org/1999/xhtml" class="overlay-hijack">
+          <rect x="10" y="10" width="50" height="30" style="background-image:image-set('https://evil.example/a.png' 1x)" fill="#2563eb" />
+          <circle cx="120" cy="50" r="20" style="position:fixed;fill:#000;stroke-width:2" />
+        </g>
+      </svg>
+    `;
+
+    const sec = sanitizeSvg(cssAttackSvg, 'css_1');
+    expect(sec.ok).toBe(true);
+    if (sec.ok) {
+      expect(sec.svgHtml).not.toMatch(/image-set/i);
+      expect(sec.svgHtml).not.toContain('evil.example');
+      expect(sec.svgHtml).not.toMatch(/position\s*:/i);
+      expect(sec.svgHtml).not.toMatch(/z-index\s*:/i);
+      expect(sec.svgHtml).not.toMatch(/\bclass=/i);
+      expect(sec.svgHtml).not.toContain('http://www.w3.org/1999/xhtml');
+      // Only root <svg> retains xmlns
+      expect(sec.svgHtml.match(/\bxmlns=/g)?.length).toBe(1);
+      // Safe presentation declarations in style are preserved & black normalized
+      expect(sec.svgHtml).toContain('fill:var(--text-primary);stroke-width:2');
+    }
+
+    // Injects xmlns:xlink on <svg> before DOMParser.parseFromString when xlink: is used without declaration
+    const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString');
+    try {
+      const xlinkSvg =
+        '<svg viewBox="0 0 100 100"><defs><g id="n"><circle cx="10" cy="10" r="5" /></g></defs><use xlink:href="#n" /></svg>';
+      const xlRes = sanitizeSvg(xlinkSvg, 'xl_1');
+      expect(xlRes.ok).toBe(true);
+      if (xlRes.ok) {
+        expect(xlRes.svgHtml).toContain('href="#vn_xl_1_n"');
+      }
+      const passedXml = parseSpy.mock.calls[0]?.[0] ?? '';
+      expect(passedXml).toContain('xmlns:xlink="http://www.w3.org/1999/xlink"');
+
+      // Does not duplicate xmlns:xlink when already declared
+      parseSpy.mockClear();
+      const declaredXlinkSvg =
+        '<svg xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100"><defs><g id="n"><circle cx="10" cy="10" r="5" /></g></defs><use xlink:href="#n" /></svg>';
+      expect(sanitizeSvg(declaredXlinkSvg, 'xl_2').ok).toBe(true);
+      const passedDeclaredXml = parseSpy.mock.calls[0]?.[0] ?? '';
+      expect(passedDeclaredXml.match(/xmlns:xlink=/g)?.length).toBe(1);
+    } finally {
+      parseSpy.mockRestore();
+    }
+
+    // Standalone dark-mode export adds explicit root color so currentColor stays legible
+    const currentColorSvg = sanitizeSvg(
+      '<svg viewBox="0 0 120 60"><path d="M10,30 L110,30" stroke="currentColor" stroke-width="2" /></svg>',
+      'cc_1',
+    );
+    expect(currentColorSvg.ok).toBe(true);
+    if (currentColorSvg.ok) {
+      const darkExport = buildStandaloneSvgExport(currentColorSvg.svgHtml, 'dark');
+      const lightExport = buildStandaloneSvgExport(currentColorSvg.svgHtml, 'light');
+      expect(darkExport).toMatch(/<svg[^>]*\scolor="#f1f5f9"/);
+      expect(lightExport).toMatch(/<svg[^>]*\scolor="#0f172a"/);
+    }
+  });
 });
 
 describe('chartRenderer', () => {
@@ -303,6 +366,9 @@ describe('chartRenderer', () => {
       expect(res.svgHtml).toContain('width="100%"');
       expect(res.svgHtml).toContain('height="auto"');
       expect(res.svgHtml).toContain('role="img"');
+      expect(res.svgHtml).toMatch(/<svg[^>]*font-family="/);
+      // font-family is inherited from root <svg> rather than repeated on every <text>
+      expect(res.svgHtml.match(/font-family=/g)?.length).toBe(1);
       expect(res.svgHtml).not.toContain('NaN');
       expect(res.svgHtml).not.toContain('Infinity');
 
@@ -377,11 +443,127 @@ describe('chartRenderer', () => {
         'err_4',
       ).ok,
     ).toBe(false);
+    // Rejects non-null non-numeric values rather than silently shifting indices
+    expect(
+      renderChartSpecToSvg(
+        JSON.stringify({
+          chartType: 'bar',
+          labels: ['Q1', 'Q2', 'Q3'],
+          series: [{ name: 'S', values: [10, 'bad', 30] }],
+        }),
+        'err_5',
+      ).ok,
+    ).toBe(false);
   });
 
-  it('extracts visual titles for both svg and chart sources cleanly', () => {
+  it('preserves positional null gaps, formats small decimals distinctly, and keeps horizontal bar labels within plot bounds', () => {
+    // Positional null gap in bar chart keeps third bar aligned with Q3 (not shifted to Q2)
+    const barGap = renderChartSpecToSvg(
+      JSON.stringify({
+        chartType: 'bar',
+        labels: ['Q1', 'Q2', 'Q3'],
+        series: [{ name: 'Rev', values: [10, null, 30] }],
+      }),
+      'gap_bar',
+      'light',
+    );
+    expect(barGap.ok).toBe(true);
+    if (barGap.ok) {
+      const doc = new DOMParser().parseFromString(barGap.svgHtml, 'image/svg+xml');
+      const rects = Array.from(doc.querySelectorAll('g rect'));
+      expect(rects.length).toBe(2);
+      const xFirst = Number(rects[0]?.getAttribute('x'));
+      const xSecond = Number(rects[1]?.getAttribute('x'));
+      // Gap spans more than one full category slot width (> 250px across a ~598px plot)
+      expect(xSecond - xFirst).toBeGreaterThan(250);
+    }
+
+    // Positional null gap in area/line breaks polyline & area paths cleanly without bridging
+    const areaGap = renderChartSpecToSvg(
+      JSON.stringify({
+        chartType: 'area',
+        labels: ['T1', 'T2', 'T3', 'T4', 'T5'],
+        series: [{ name: 'Loss', values: [10, 20, null, 30, 40] }],
+      }),
+      'gap_area',
+      'light',
+    );
+    expect(areaGap.ok).toBe(true);
+    if (areaGap.ok) {
+      const doc = new DOMParser().parseFromString(areaGap.svgHtml, 'image/svg+xml');
+      expect(doc.querySelectorAll('polyline').length).toBe(2);
+      expect(doc.querySelectorAll('g path').length).toBe(2);
+      expect(doc.querySelectorAll('circle').length).toBe(4);
+    }
+
+    // Small positive decimals (< 0.005) format with distinct tick labels instead of collapsing to "0"
+    const lrChart = renderChartSpecToSvg(
+      JSON.stringify({
+        chartType: 'line',
+        title: 'Learning Rate Schedule',
+        labels: ['E1', 'E2', 'E3', 'E4'],
+        series: [{ name: 'LR', values: [0.001, 0.002, 0.003, 0.004] }],
+      }),
+      'lr_1',
+      'light',
+    );
+    expect(lrChart.ok).toBe(true);
+    if (lrChart.ok) {
+      expect(lrChart.svgHtml).toContain('>0.001<');
+      expect(lrChart.svgHtml).toContain('>0.002<');
+      expect(lrChart.svgHtml).toContain('>0.003<');
+      expect(lrChart.svgHtml).toContain('>0.004<');
+    }
+
+    // Horizontal bar negative & positive value labels stay strictly within [left, 680]
+    const hbar = renderChartSpecToSvg(
+      JSON.stringify({
+        chartType: 'horizontal_bar',
+        yLabel: 'Thuật toán',
+        xLabel: 'Độ lệch',
+        unit: 'ms',
+        labels: ['Algo A', 'Algo B', 'Algo C', 'Algo D'],
+        series: [{ name: 'Delta', values: [-50, -5, 10, 200] }],
+      }),
+      'hbar_bounds',
+      'light',
+    );
+    expect(hbar.ok).toBe(true);
+    if (hbar.ok) {
+      expect(hbar.svgHtml).toContain('Thuật toán');
+      const doc = new DOMParser().parseFromString(hbar.svgHtml, 'image/svg+xml');
+      const clipRect = doc.querySelector('clipPath rect');
+      const plotLeft = Number(clipRect?.getAttribute('x'));
+      const valueLabels = Array.from(doc.querySelectorAll('text[data-bar-value="true"]'));
+      expect(valueLabels.length).toBe(4);
+      for (const lbl of valueLabels) {
+        const x = Number(lbl.getAttribute('x'));
+        const anchor = lbl.getAttribute('text-anchor');
+        const textLen = (lbl.textContent ?? '').length;
+        const approxW = textLen * 6.4;
+        expect(x).toBeGreaterThanOrEqual(plotLeft);
+        expect(x).toBeLessThanOrEqual(680);
+        if (anchor === 'end') {
+          expect(x - approxW).toBeGreaterThanOrEqual(plotLeft);
+        } else {
+          expect(x + approxW).toBeLessThanOrEqual(680);
+        }
+      }
+    }
+  });
+
+  it('extracts visual titles for both svg and chart sources cleanly and strips nested tags', () => {
     expect(extractVisualTitle('svg', '<svg><title>  TCP Handshake  </title><rect/></svg>')).toBe(
       'TCP Handshake',
+    );
+    expect(
+      extractVisualTitle(
+        'svg',
+        '<svg><title><script>alert(1)</script><style>.x{color:red}</style><span>Net</span> &amp; Flow</title></svg>',
+      ),
+    ).toBe('Net & Flow');
+    expect(extractVisualTitle('svg', '<svg><title>A &lt; B &amp; C</title></svg>')).toBe(
+      'A < B & C',
     );
     expect(extractVisualTitle('svg', '<svg><rect/></svg>')).toBeNull();
     expect(
@@ -399,6 +581,10 @@ describe('tableParser', () => {
       '| Distance | $|x - y|$ | `a | b` |',
       '| Norm & Pipe | $\\|v\\|_2$ | left \\| right |',
       '| Pricing | $10 | $20 |',
+      '| Widget | $10 | ($|x|$) |',
+      '| Bracketed | $10 | [$|x|$] |',
+      '|Tight|$10|$x$|',
+      '|TightAbs|$10|$|x|$|',
       '| Backslash Code | `path\\` | ok |',
     ].join('\n');
 
@@ -413,6 +599,10 @@ describe('tableParser', () => {
       ['Distance', '$|x - y|$', '`a | b`'],
       ['Norm & Pipe', '$\\|v\\|_2$', 'left | right'],
       ['Pricing', '$10', '$20'],
+      ['Widget', '$10', '($|x|$)'],
+      ['Bracketed', '$10', '[$|x|$]'],
+      ['Tight', '$10', '$x$'],
+      ['TightAbs', '$10', '$|x|$'],
       ['Backslash Code', '`path\\`', 'ok'],
     ]);
 

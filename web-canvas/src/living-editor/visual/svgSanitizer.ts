@@ -68,10 +68,8 @@ const METADATA_OR_DEFS_ELEMENTS: ReadonlySet<string> = new Set([
 
 const ALLOWED_ATTRIBUTES: ReadonlyMap<string, string> = new Map([
   ['id', 'id'],
-  ['class', 'class'],
   ['style', 'style'],
   ['role', 'role'],
-  ['xmlns', 'xmlns'],
   ['viewbox', 'viewBox'],
   ['preserveaspectratio', 'preserveAspectRatio'],
   ['width', 'width'],
@@ -188,11 +186,46 @@ const COLOR_NORMALIZE_ATTRIBUTES: ReadonlySet<string> = new Set([
   'color',
 ]);
 
+const ALLOWED_STYLE_PROPERTIES: ReadonlySet<string> = new Set([
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'opacity',
+  'color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'font-style',
+  'font-variant',
+  'text-anchor',
+  'text-decoration',
+  'dominant-baseline',
+  'alignment-baseline',
+  'letter-spacing',
+  'word-spacing',
+  'stop-color',
+  'stop-opacity',
+  'paint-order',
+  'vector-effect',
+  'shape-rendering',
+  'text-rendering',
+  'visibility',
+  'display',
+]);
+
 const VALID_ID_RE = /^[A-Za-z_][\w-]*$/;
 const INTERNAL_HREF_RE = /^#([A-Za-z_][\w-]*)$/;
 const INTERNAL_URL_RE = /^url\(#([A-Za-z_][\w-]*)\)$/;
 const UNSAFE_STYLE_RE =
-  /(?:url\s*\(|@import|expression\s*\(|javascript\s*:|vbscript\s*:|data\s*:|-moz-binding|behavior\s*:|\/\*|\\)/i;
+  /(?:url\s*\(|image-set\s*\(|image\s*\(|cross-fade\s*\(|src\s*\(|https?:|@import|expression\s*\(|javascript\s*:|vbscript\s*:|data\s*:|-moz-binding|behavior\s*:|\/\*|\\)/i;
 const UNSAFE_ATTR_VALUE_RE = /(?:javascript\s*:|vbscript\s*:|data\s*:|expression\s*\()/i;
 
 const THEME_TOKENS: Record<AppTheme, Readonly<Record<string, string>>> = {
@@ -331,6 +364,17 @@ function escapeBareAmpersands(xml: string): string {
   return xml
     .replace(/&nbsp;/gi, '&#160;')
     .replace(/&(?!(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos);)/g, '&amp;');
+}
+
+function ensureXlinkNamespace(svgXml: string): string {
+  if (!/\bxlink:[A-Za-z_]/.test(svgXml)) {
+    return svgXml;
+  }
+  const openTagMatch = svgXml.match(/^<svg\b[^>]*>/i);
+  if (!openTagMatch || /\bxmlns:xlink\s*=/i.test(openTagMatch[0])) {
+    return svgXml;
+  }
+  return svgXml.replace(/^<svg\b/i, '$& xmlns:xlink="http://www.w3.org/1999/xlink"');
 }
 
 /**
@@ -478,7 +522,7 @@ function sanitizeStyleAttribute(rawStyle: string): string | null {
     const prop = decl.slice(0, colonIdx).trim().toLowerCase();
     let val = decl.slice(colonIdx + 1).trim();
     if (!prop || !val) continue;
-    if (!/^[a-z-]+$/.test(prop)) continue;
+    if (!ALLOWED_STYLE_PROPERTIES.has(prop)) continue;
     if (UNSAFE_STYLE_RE.test(val)) return null;
     if ((prop === 'fill' || prop === 'stroke' || prop === 'color') && isPureBlack(val)) {
       val = 'var(--text-primary)';
@@ -794,7 +838,7 @@ export function sanitizeSvg(
     return { ok: false, error: 'No <svg> root element found' };
   }
 
-  const escaped = escapeBareAmpersands(extracted);
+  const escaped = ensureXlinkNamespace(escapeBareAmpersands(extracted));
   if (!isWellFormedSvgXml(escaped)) {
     return { ok: false, error: 'Malformed SVG XML syntax' };
   }
@@ -874,8 +918,11 @@ export function buildStandaloneSvgExport(
 
   resolved = resolved.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
     let nextAttrs = attrs;
-    if (!/\bxmlns=/.test(nextAttrs)) {
+    if (!/(?:^|\s)xmlns\s*=/i.test(nextAttrs)) {
       nextAttrs = ` xmlns="http://www.w3.org/2000/svg"${nextAttrs}`;
+    }
+    if (!/(?:^|\s)color\s*=/i.test(nextAttrs)) {
+      nextAttrs = `${nextAttrs} color="${defaultColor}"`;
     }
     nextAttrs = nextAttrs
       .replace(/\bwidth="100%"/i, `width="${vbW}"`)

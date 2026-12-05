@@ -127,7 +127,11 @@ function findProtectedSpans(line: string): TextSpan[] {
       const prev = i > 0 ? (line[i - 1] ?? '') : '';
       const next = i + 1 < n ? (line[i + 1] ?? '') : '';
       const canOpen = next.length > 0 && !/\s/.test(next);
-      const canClose = prev.length > 0 && !/\s/.test(prev) && !/[0-9]/.test(next);
+      const canClose =
+        prev.length > 0 &&
+        !/[\s([{]/.test(prev) &&
+        !(prev === '|' && /[A-Za-z\\]/.test(next)) &&
+        !/[0-9]/.test(next);
 
       dollarTokens.push({
         pos: i,
@@ -156,9 +160,14 @@ function findProtectedSpans(line: string): TextSpan[] {
     ) {
       const delimLen = open.kind === 'double' ? 2 : 1;
       if (next.pos > open.pos + delimLen) {
-        mathSpans.push({ start: open.pos, end: next.pos + delimLen });
-        t += 2;
-        continue;
+        const inner = line.slice(open.pos + delimLen, next.pos);
+        const isCurrencyPipeBoundary =
+          open.kind === 'single' && /^\d[\d,.]*\s*\|[\s|]*$/.test(inner);
+        if (!isCurrencyPipeBoundary) {
+          mathSpans.push({ start: open.pos, end: next.pos + delimLen });
+          t += 2;
+          continue;
+        }
       }
     }
     t += 1;
