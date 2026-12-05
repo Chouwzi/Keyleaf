@@ -11,6 +11,7 @@ export interface CustomSliderProps {
   ariaValueText: string;
   onChange: (value: number) => void;
   onCommit?: (value: number) => void;
+  onCancel?: () => void;
   disabled?: boolean;
   className?: string;
 }
@@ -25,6 +26,7 @@ export function CustomSlider({
   ariaValueText,
   onChange,
   onCommit,
+  onCancel,
   disabled = false,
   className,
 }: CustomSliderProps) {
@@ -112,6 +114,7 @@ export function CustomSlider({
       onPointerUp={handlePointerUp}
       onPointerCancel={() => {
         draggingRef.current = false;
+        onCancel?.();
       }}
       onKeyDown={handleKeyDown}
       className={cn(

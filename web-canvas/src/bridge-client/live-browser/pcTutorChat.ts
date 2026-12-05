@@ -1,7 +1,14 @@
-import type { QaCitation, QaTurn } from '../transport';
+import type { QaAppliedEditSummary, QaCitation, QaTurn } from '../transport';
 import type { AppSettings, LectureStatus, NoteBlock } from '../types';
-import type { PcAiClientLike } from './pcAiClient';
+import {
+  parseAiPatchJson,
+  type PcAiClientLike,
+  sanitizeAiOps,
+} from './pcAiPipeline';
+import { applySanitizedOpsToBlocks } from './pcMediaAndExport';
 import type { PcNotebookStore } from './pcStorage';
+
+type RawTutorOp = ReturnType<typeof parseAiPatchJson>['ops'][number];
 
 export interface TutorChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -64,11 +71,18 @@ export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] 
     (b) => b.status !== 'retracted' && b.contentMd.trim().length > 0,
   );
   const formattedBlocks: string[] = [];
-  let charBudget = 16_000;
+  let charBudget = 64_000;
 
   for (const block of activeBlocks) {
     const stamp = formatCitationTimestamp(block.audioStartMs);
-    const entry = `[${stamp}] (${block.type}) ${block.contentMd.trim()}`;
+    const serialized = JSON.stringify({
+      id: block.id,
+      type: block.type,
+      ...(block.calloutKind ? { callout_kind: block.calloutKind } : {}),
+      ...(block.codeLang ? { code_lang: block.codeLang } : {}),
+      content_md: block.contentMd.trim(),
+    });
+    const entry = `[${stamp}] ${serialized}`;
     if (charBudget - entry.length < 0 && formattedBlocks.length > 0) break;
     formattedBlocks.push(entry);
     charBudget -= entry.length;
@@ -85,14 +99,16 @@ export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] 
       : '(No recent live spoken lines.)';
 
   const systemPrompt = [
-    'You are an academic and meeting study assistant embedded inside VoiceNote.',
-    'Answer questions accurately using the current session notes and recent spoken lines.',
+    'You are an academic and meeting study assistant AND interactive note co-editor embedded inside VoiceNote.',
+    'You can BOTH answer questions about the session AND directly edit, translate, rewrite, reorganize, add, or delete blocks in the session notes whenever the user asks.',
     'Rules:',
-    '1. Reply in the same language as the user question (Vietnamese or English).',
+    '1. Reply in the same language requested by the user (Vietnamese or English).',
     '2. Cite relevant note timestamps in [MM:SS] format whenever referencing captured points.',
     '3. Write inline formulas inside $...$ and standalone formulas inside $$...$$.',
-    '4. Use clear paragraphs, concise bullet points, and short code blocks when helpful.',
-    '5. If a detail was not mentioned in the session yet, state that briefly before giving helpful background.',
+    '4. WHEN ANSWERING A QUESTION ONLY (no request to modify the notes): reply directly in clear Markdown (paragraphs, bullets, formulas, short code blocks), or JSON {"reply_md":"...","ops":[]}.',
+    '5. WHEN THE USER ASKS TO INTERACT WITH OR MODIFY THE NOTES (e.g. translate to Vietnamese/English, shorten, expand, reformat, fix wording, add examples/headings/callouts, merge or delete items): output strict JSON ONLY with no surrounding prose:',
+    '{"reply_md":"brief confirmation in the user language","edit_summary":"short status e.g. Translated notes to Vietnamese","ops":[{"op":"update_block | insert_after | append_block | append_lines | retract_block","target_id":"exact block id","after_id":"exact anchor id for insert_after","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","callout_kind":"definition | warning | exam_tip | note","code_lang":"optional","content_md":"complete updated markdown"}]}',
+    '6. CRITICAL FOR TRANSLATION & WHOLE-NOTE EDITS: Emit update_block for EVERY block that contains text needing changes. Even if a block already has some lines in the target language (e.g. a Vietnamese question/label on top and English bullets/sentences below), you MUST translate EVERY remaining foreign sentence, bullet, and label inside its entire multi-line content_md — never skip mixed-language blocks and never truncate lines.',
     '',
     `Course: ${ctx.courseTitle || 'General Study'}`,
     ctx.glossaryHint.trim() ? `Key terms: ${ctx.glossaryHint.trim()}` : '',
@@ -109,6 +125,7 @@ export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] 
 
   const messages: TutorChatMessage[] = [{ role: 'system', content: systemPrompt }];
   for (const turn of ctx.priorTurns.slice(-6)) {
+    if (turn.appliedEdit) continue;
     const turnBody = turn.contentMd.trim();
     if (turnBody) messages.push({ role: turn.role, content: turnBody });
   }
@@ -330,12 +347,186 @@ export function synthesizeMockTutorAnswer(
   ].join('\n');
 }
 
+export interface ParsedTutorTurnPayload {
+  answerMd: string;
+  editSummary: string | null;
+  ops: RawTutorOp[];
+}
+
+function cleanBlockIdRef(rawId: string | undefined): string | undefined {
+  if (!rawId) return undefined;
+  const cleaned = rawId.replace(/^\[?(?:id=)?\s*|\s*\]$/gi, '').trim();
+  return cleaned || undefined;
+}
+
+function normalizeTutorOpIds(ops: RawTutorOp[]): RawTutorOp[] {
+  return ops.map((op) => ({
+    ...op,
+    targetId: cleanBlockIdRef(op.targetId),
+    afterId: cleanBlockIdRef(op.afterId),
+  }));
+}
+
+export function parseTutorResponseWithOps(rawAnswerMd: string): ParsedTutorTurnPayload {
+  const cleaned = cleanTutorAnswer(rawAnswerMd);
+  if (!cleaned) return { answerMd: '', editSummary: null, ops: [] };
+
+  let jsonCandidate: string | null = null;
+  let proseFallback = '';
+
+  const tagMatch = cleaned.match(/<note_ops>([\s\S]*?)<\/note_ops>/i);
+  if (tagMatch) {
+    jsonCandidate = tagMatch[1]!.trim();
+    proseFallback = cleaned.replace(tagMatch[0], '').trim();
+  } else {
+    const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch && /"(?:ops|reply_md)"\s*:/.test(fenceMatch[1]!)) {
+      jsonCandidate = fenceMatch[1]!.trim();
+      proseFallback = cleaned.replace(fenceMatch[0], '').trim();
+    } else if (cleaned.startsWith('{') && /"(?:ops|reply_md)"\s*:/.test(cleaned)) {
+      jsonCandidate = cleaned;
+    }
+  }
+
+  if (!jsonCandidate) {
+    return { answerMd: cleaned, editSummary: null, ops: [] };
+  }
+
+  const patch = parseAiPatchJson(jsonCandidate);
+  const normalizedOps = normalizeTutorOpIds(patch.ops);
+  let replyFromJson = '';
+  let summaryFromJson: string | null = null;
+  try {
+    const parsedObj = JSON.parse(jsonCandidate) as Record<string, unknown>;
+    if (typeof parsedObj.reply_md === 'string') replyFromJson = parsedObj.reply_md.trim();
+    else if (typeof parsedObj.answer_md === 'string') replyFromJson = parsedObj.answer_md.trim();
+    if (typeof parsedObj.edit_summary === 'string' && parsedObj.edit_summary.trim()) {
+      summaryFromJson = parsedObj.edit_summary.trim().slice(0, 96);
+    }
+  } catch {
+    const replyMatch = jsonCandidate.match(/"reply_md"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (replyMatch?.[1]) replyFromJson = replyMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim();
+    const sumMatch = jsonCandidate.match(/"edit_summary"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (sumMatch?.[1]) summaryFromJson = sumMatch[1].trim().slice(0, 96);
+  }
+
+  if (normalizedOps.length === 0 && !replyFromJson) {
+    return { answerMd: proseFallback || cleaned, editSummary: null, ops: [] };
+  }
+
+  return {
+    answerMd:
+      replyFromJson ||
+      proseFallback ||
+      (normalizedOps.length > 0 ? 'Updated your session notes.' : cleaned),
+    editSummary: summaryFromJson,
+    ops: normalizedOps,
+  };
+}
+
+function applyExplicitAskOps(
+  lectureId: string,
+  existingBlocks: NoteBlock[],
+  nextRevision: number,
+  rawOps: RawTutorOp[],
+): { blocks: NoteBlock[]; changedCount: number } {
+  const normalizedOps = normalizeTutorOpIds(rawOps);
+  const byOriginalId = new Map(existingBlocks.map((b) => [b.id, b]));
+  const unlockedView = existingBlocks.map((b) =>
+    b.status === 'user_locked' ? { ...b, status: 'stable' as const } : b,
+  );
+  const lastActive = [...existingBlocks].reverse().find((b) => b.status !== 'retracted');
+  const defaultMs = lastActive?.audioEndMs ?? 0;
+  const sanitized = sanitizeAiOps(normalizedOps, unlockedView, null, defaultMs, defaultMs).map(
+    (op) => {
+      if (op.kind === 'insert_after') {
+        const anchor = byOriginalId.get(op.afterBlockId);
+        if (anchor) {
+          return {
+            ...op,
+            audioStartMs: anchor.audioStartMs,
+            audioEndMs: anchor.audioEndMs,
+            status: 'stable' as const,
+          };
+        }
+      }
+      if (op.kind === 'update') {
+        const orig = byOriginalId.get(op.targetBlockId);
+        return {
+          ...op,
+          status: orig?.status === 'user_locked' ? ('user_locked' as const) : ('stable' as const),
+        };
+      }
+      if (op.kind === 'append') {
+        return { ...op, status: 'stable' as const };
+      }
+      return op;
+    },
+  );
+  if (sanitized.length === 0) return { blocks: existingBlocks, changedCount: 0 };
+  const { blocks, mutations } = applySanitizedOpsToBlocks(
+    lectureId,
+    existingBlocks,
+    nextRevision,
+    sanitized,
+    { allowUserLocked: true },
+  );
+  return { blocks, changedCount: mutations.length };
+}
+
+const WHOLE_NOTE_TRANSFORM_RE =
+  /(?:dịch|translate|viết\s*lại|rewrite|rút\s*gọn|tóm\s*gọn|concise|shorten|chỉnh\s*sửa|sửa\s*lại|chuẩn\s*hóa|reformat|reorganize)/i;
+
+const SINGLE_SECTION_TARGET_RE =
+  /(?:^|\s)(?:mục|câu|đoạn|block|phần|dòng)\s+\d+/i;
+
+const TRANSLATE_OTHER_LANG_RE =
+  /(?:sang|ra|to|into)\s*(?:tiếng\s*)?(?:anh|english|nhật|japanese|hàn|korean|trung|chinese|pháp|french)/i;
+
+function isWholeNoteTransformRequest(question: string): boolean {
+  return WHOLE_NOTE_TRANSFORM_RE.test(question) && !SINGLE_SECTION_TARGET_RE.test(question);
+}
+
+function isWholeNoteTranslateToVi(question: string): boolean {
+  if (SINGLE_SECTION_TARGET_RE.test(question) || TRANSLATE_OTHER_LANG_RE.test(question)) {
+    return false;
+  }
+  return (
+    /(?:^|[\s,.;:!?()[\]"'])dịch(?=$|[\s,.;:!?()[\]"'])/i.test(question) ||
+    /(?:sang|ra)\s*tiếng\s*việt|translate.*vietnamese/i.test(question)
+  );
+}
+
+const ENGLISH_FUNCTION_WORD_RE =
+  /\b(?:the|and|for|with|that|this|from|into|over|still|are|is|was|were|will|would|should|could|how|what|why|when|where|before|after|people|because|about|between|through|however|currently|biggest|entire|trying|think|consider|to|of|in|on|at|by|as|or|an|be|has|have|had|can|may|must|not|more|most|some|any|all|their|they|your|our|its|than|then|without|within|during|while|since|until|whether|both|each|other|such|many|much)\b/i;
+
+export function hasUntranslatedEnglishProse(contentMd: string): boolean {
+  const stripped = contentMd
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
+    .replace(/\$[^$\n]*\$/g, ' ');
+  for (const rawLine of stripped.split(/\r?\n/)) {
+    const line = rawLine.replace(/[*_#>[\]()0-9.,:;!?'"/\\+-]+/g, ' ').trim();
+    if (!line) continue;
+    const words = line.split(/\s+/).filter(Boolean);
+    if (words.length < 4) continue;
+    const asciiWords = words.filter((w) => /^[A-Za-z]+$/.test(w));
+    if (asciiWords.length >= 4 && asciiWords.length / words.length >= 0.65 && ENGLISH_FUNCTION_WORD_RE.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function runLiveLectureQaTurn(params: {
   store: PcNotebookStore;
   aiClient: PcAiClientLike;
   lectureId: string;
   question: string;
   recentTranscripts: readonly string[];
+  undoSnapshots?: Map<string, NoteBlock[]>;
+  onBlocksMutated?: (lectureId: string) => void;
 }): Promise<QaTurn[]> {
   const cleanQuestion = params.question.trim();
   if (!cleanQuestion) return params.store.getQaTurns(params.lectureId);
@@ -347,20 +538,127 @@ export async function runLiveLectureQaTurn(params: {
 
   const course = params.store.getCourses().find((c) => c.id === lecture.courseId);
   const settings: AppSettings = params.store.getSettings();
-  const promptMessages = buildTutorMessages({
-    courseTitle: course?.title ?? '',
-    glossaryHint: course?.glossaryHint ?? '',
-    lectureTitle: lecture.title,
-    lectureStatus: lecture.status,
-    blocks: params.store.getBlocks(params.lectureId),
-    recentTranscripts: params.recentTranscripts,
-    priorTurns: params.store.getQaTurns(params.lectureId),
-    question: cleanQuestion,
-  });
+  const currentBlocks = params.store.getBlocks(params.lectureId);
+  const activeBlocks = currentBlocks.filter(
+    (b) => b.status !== 'retracted' && b.type !== 'divider' && b.type !== 'audio_bookmark' && b.contentMd.trim().length > 0,
+  );
+  const EDIT_BATCH_SIZE = 10;
+  const shouldBatchTransform =
+    activeBlocks.length > EDIT_BATCH_SIZE && isWholeNoteTransformRequest(cleanQuestion);
 
-  const response = await params.aiClient.askLectureQuestion(settings, promptMessages);
+  let workingBlocks = currentBlocks.map((b) => ({ ...b }));
+  let totalChangedCount = 0;
+  let finalAnswerMd = '';
+  let finalEditSummary: string | null = null;
+  let nextRev = params.store.getRevision() + 1;
+
+  if (shouldBatchTransform) {
+    for (let start = 0; start < activeBlocks.length; start += EDIT_BATCH_SIZE) {
+      const batchSlice = activeBlocks.slice(start, start + EDIT_BATCH_SIZE);
+      const batchMessages = buildTutorMessages({
+        courseTitle: course?.title ?? '',
+        glossaryHint: course?.glossaryHint ?? '',
+        lectureTitle: lecture.title,
+        lectureStatus: lecture.status,
+        blocks: batchSlice,
+        recentTranscripts: [],
+        priorTurns: [],
+        question: cleanQuestion,
+      });
+      const res = await params.aiClient.askLectureQuestion(settings, batchMessages);
+      const parsed = parseTutorResponseWithOps(res.answerMd);
+      if (!finalAnswerMd && parsed.answerMd) finalAnswerMd = parsed.answerMd;
+      if (!finalEditSummary && parsed.editSummary) finalEditSummary = parsed.editSummary;
+      if (parsed.ops.length > 0) {
+        const applied = applyExplicitAskOps(params.lectureId, workingBlocks, nextRev++, parsed.ops);
+        workingBlocks = applied.blocks;
+        totalChangedCount += applied.changedCount;
+      }
+    }
+  } else {
+    const promptMessages = buildTutorMessages({
+      courseTitle: course?.title ?? '',
+      glossaryHint: course?.glossaryHint ?? '',
+      lectureTitle: lecture.title,
+      lectureStatus: lecture.status,
+      blocks: currentBlocks,
+      recentTranscripts: params.recentTranscripts,
+      priorTurns: params.store.getQaTurns(params.lectureId),
+      question: cleanQuestion,
+    });
+    const response = await params.aiClient.askLectureQuestion(settings, promptMessages);
+    const parsed = parseTutorResponseWithOps(response.answerMd);
+    finalAnswerMd = parsed.answerMd;
+    finalEditSummary = parsed.editSummary;
+    if (parsed.ops.length > 0) {
+      const applied = applyExplicitAskOps(params.lectureId, workingBlocks, nextRev++, parsed.ops);
+      workingBlocks = applied.blocks;
+      totalChangedCount += applied.changedCount;
+    }
+  }
+
+  // Residual pass: if user asked to translate to Vietnamese and any non-code/non-math block still has untranslated English sentences, translate those remaining blocks even if pass 1 emitted 0 ops!
+  if (isWholeNoteTranslateToVi(cleanQuestion)) {
+    const hadPriorChanges = totalChangedCount > 0;
+    const residual = workingBlocks.filter(
+      (b) =>
+        b.status !== 'retracted' &&
+        b.type !== 'code' &&
+        b.type !== 'math' &&
+        b.type !== 'divider' &&
+        b.type !== 'audio_bookmark' &&
+        hasUntranslatedEnglishProse(b.contentMd),
+    );
+    for (let start = 0; start < residual.length; start += 8) {
+      const slice = residual.slice(start, start + 8);
+      const retryMsgs = buildTutorMessages({
+        courseTitle: course?.title ?? '',
+        glossaryHint: course?.glossaryHint ?? '',
+        lectureTitle: lecture.title,
+        lectureStatus: lecture.status,
+        blocks: slice,
+        recentTranscripts: [],
+        priorTurns: [],
+        question: `${cleanQuestion}\nIMPORTANT: Translate EVERY remaining untranslated English sentence, bullet, label, and sub-section inside each block's content_md completely into natural Vietnamese (even when part of the block is already in Vietnamese). Emit update_block for every listed block id.`,
+      });
+      const retryRes = await params.aiClient.askLectureQuestion(settings, retryMsgs);
+      const retryParsed = parseTutorResponseWithOps(retryRes.answerMd);
+      if (retryParsed.ops.length > 0) {
+        const applied = applyExplicitAskOps(
+          params.lectureId,
+          workingBlocks,
+          nextRev++,
+          retryParsed.ops,
+        );
+        if (applied.changedCount > 0 && !hadPriorChanges && totalChangedCount === 0) {
+          if (retryParsed.answerMd) finalAnswerMd = retryParsed.answerMd;
+          if (retryParsed.editSummary) finalEditSummary = retryParsed.editSummary;
+        }
+        workingBlocks = applied.blocks;
+        totalChangedCount += applied.changedCount;
+      }
+    }
+  }
+
+  let appliedEdit: QaAppliedEditSummary | null = null;
+  if (totalChangedCount > 0) {
+    const snapshot = currentBlocks.map((b) => ({ ...b }));
+    const actionId = `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    params.undoSnapshots?.set(`${params.lectureId}:${actionId}`, snapshot);
+    params.store.setBlocks(params.lectureId, workingBlocks);
+    params.onBlocksMutated?.(params.lectureId);
+    appliedEdit = {
+      actionId,
+      summary:
+        finalEditSummary ??
+        `Updated ${totalChangedCount} ${totalChangedCount === 1 ? 'note' : 'notes'}`,
+      changedCount: totalChangedCount,
+      undone: false,
+    };
+  }
+
   const citations = extractAnswerCitations(
-    response.answerMd,
+    finalAnswerMd,
     params.store.getBlocks(params.lectureId),
   );
   const now = Date.now();
@@ -377,13 +675,39 @@ export async function runLiveLectureQaTurn(params: {
       id: `qa_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
       lectureId: params.lectureId,
       role: 'assistant',
-      contentMd: response.answerMd,
+      contentMd: finalAnswerMd || 'Updated your session notes.',
       createdAt: now + 1,
       citations,
+      ...(appliedEdit ? { appliedEdit } : {}),
     },
   ];
   params.store.setQaTurns(params.lectureId, nextTurns);
   return nextTurns;
+}
+
+export function undoLiveLectureQaEdit(params: {
+  store: PcNotebookStore;
+  undoSnapshots: Map<string, NoteBlock[]>;
+  lectureId: string;
+  actionId: string;
+  onBlocksMutated?: (lectureId: string) => void;
+}): boolean {
+  const key = `${params.lectureId}:${params.actionId}`;
+  const snapshot = params.undoSnapshots.get(key);
+  if (!snapshot) return false;
+  params.undoSnapshots.delete(key);
+  params.store.setBlocks(
+    params.lectureId,
+    snapshot.map((b) => ({ ...b, revision: params.store.getRevision() + 1 })),
+  );
+  const updatedTurns = params.store.getQaTurns(params.lectureId).map((t) =>
+    t.appliedEdit?.actionId === params.actionId
+      ? { ...t, appliedEdit: { ...t.appliedEdit, undone: true } }
+      : t,
+  );
+  params.store.setQaTurns(params.lectureId, updatedTurns);
+  params.onBlocksMutated?.(params.lectureId);
+  return true;
 }
 
 export function appendMockLectureQaTurn(
@@ -392,10 +716,59 @@ export function appendMockLectureQaTurn(
   lectureTitle: string,
   blocks: readonly NoteBlock[],
   question: string,
+  options?: {
+    onApplyBlocks?: (nextBlocks: NoteBlock[]) => void;
+    undoSnapshots?: Map<string, NoteBlock[]>;
+  },
 ): QaTurn[] {
   const cleanQuestion = question.trim();
   if (!cleanQuestion) return [...existing];
-  const answerMd = synthesizeMockTutorAnswer(cleanQuestion, lectureTitle, blocks);
+  const lower = cleanQuestion.toLowerCase();
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  let answerMd: string;
+  let appliedEdit: QaAppliedEditSummary | null = null;
+
+  const isTranslateVi =
+    /(?:dịch|translate).*(?:tiếng việt|vietnamese)/i.test(cleanQuestion) ||
+    lower.includes('sang tiếng việt');
+  const isConciseEdit =
+    /(?:concise|shorten|tighter|rút gọn|tóm gọn)/i.test(cleanQuestion) && active.length > 0;
+
+  if ((isTranslateVi || isConciseEdit) && active.length > 0 && options?.onApplyBlocks) {
+    const snapshot = blocks.map((b) => ({ ...b }));
+    const nextBlocks = blocks.map((b) => {
+      if (b.status === 'retracted') return b;
+      const transformed = isTranslateVi
+        ? b.type === 'h1' || b.type === 'h2' || b.type === 'h3'
+          ? `Bản dịch tiếng Việt — ${b.contentMd}`
+          : `[Tiếng Việt] ${b.contentMd}`
+        : b.contentMd.split('\n')[0]!.slice(0, 140);
+      return {
+        ...b,
+        contentMd: transformed,
+        status: b.status === 'user_locked' ? ('user_locked' as const) : ('stable' as const),
+        revision: b.revision + 1,
+        updatedAt: Date.now(),
+      };
+    });
+    const actionId = `mock_act_${Date.now()}_${existing.length}`;
+    options.undoSnapshots?.set(`${lectureId}:${actionId}`, snapshot);
+    options.onApplyBlocks(nextBlocks);
+    appliedEdit = {
+      actionId,
+      summary: isTranslateVi
+        ? `Translated ${active.length} notes to Vietnamese`
+        : `Condensed ${active.length} notes`,
+      changedCount: active.length,
+      undone: false,
+    };
+    answerMd = isTranslateVi
+      ? `Đã dịch trực tiếp **${active.length} mục ghi chú** trong bài **${lectureTitle}** sang tiếng Việt.`
+      : `Updated **${active.length} notes** in **${lectureTitle}** to be concise and clear.`;
+  } else {
+    answerMd = synthesizeMockTutorAnswer(cleanQuestion, lectureTitle, blocks);
+  }
+
   const citations = extractAnswerCitations(answerMd, blocks);
   const now = Date.now();
   return [
@@ -414,6 +787,7 @@ export function appendMockLectureQaTurn(
       contentMd: answerMd,
       createdAt: now + 1,
       citations,
+      ...(appliedEdit ? { appliedEdit } : {}),
     },
   ];
 }

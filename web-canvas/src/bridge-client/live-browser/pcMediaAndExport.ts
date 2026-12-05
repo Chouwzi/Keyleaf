@@ -14,7 +14,9 @@ export function applySanitizedOpsToBlocks(
   existingBlocks: NoteBlock[],
   nextRev: number,
   ops: SanitizedPcOp[],
+  options?: { allowUserLocked?: boolean },
 ): { blocks: NoteBlock[]; mutations: BlockDelta[] } {
+  const skipLocked = !options?.allowUserLocked;
   const blocks = [...existingBlocks];
   const now = Date.now();
   const mutations: BlockDelta[] = [];
@@ -80,7 +82,7 @@ export function applySanitizedOpsToBlocks(
       const idx = blocks.findIndex((b) => b.id === op.targetBlockId);
       if (idx < 0) continue;
       const prev = blocks[idx]!;
-      if (prev.status === 'user_locked' || prev.status === 'retracted') continue;
+      if ((skipLocked && prev.status === 'user_locked') || prev.status === 'retracted') continue;
       const updated: NoteBlock = {
         ...prev,
         contentMd: `${prev.contentMd}\n${op.appendedMd}`,
@@ -94,7 +96,7 @@ export function applySanitizedOpsToBlocks(
       const idx = blocks.findIndex((b) => b.id === op.targetBlockId);
       if (idx < 0) continue;
       const prev = blocks[idx]!;
-      if (prev.status === 'user_locked' || prev.status === 'retracted') continue;
+      if ((skipLocked && prev.status === 'user_locked') || prev.status === 'retracted') continue;
       const updated: NoteBlock = {
         ...prev,
         type: op.type ?? prev.type,
@@ -111,7 +113,7 @@ export function applySanitizedOpsToBlocks(
       const idx = blocks.findIndex((b) => b.id === op.targetBlockId);
       if (idx < 0) continue;
       const prev = blocks[idx]!;
-      if (prev.status === 'user_locked' || prev.status === 'retracted') continue;
+      if ((skipLocked && prev.status === 'user_locked') || prev.status === 'retracted') continue;
       blocks[idx] = { ...prev, status: 'retracted', revision: nextRev, updatedAt: now };
       mutations.push({
         type: 'retract',
@@ -123,7 +125,7 @@ export function applySanitizedOpsToBlocks(
       const idx = blocks.findIndex((b) => b.id === op.targetBlockId);
       if (idx < 0) continue;
       const prev = blocks[idx]!;
-      if (prev.status === 'user_locked' || prev.status === 'retracted') continue;
+      if ((skipLocked && prev.status === 'user_locked') || prev.status === 'retracted') continue;
       const replacement: NoteBlock = {
         id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
         lectureId,
@@ -164,6 +166,12 @@ export class PcAudioPlayerController {
   private audioObjectUrl: string | null = null;
   private playbackCtx: AudioContext | null = null;
   private playbackAnalyser: AnalyserNode | null = null;
+  private decodedBuffer: AudioBuffer | null = null;
+  private bufferSource: AudioBufferSourceNode | null = null;
+  private bufferStartedCtxSec = 0;
+  private bufferOffsetMs = 0;
+  private bufferGen = 0;
+  private opSeq = 0;
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
   private state: PlaybackProgress = {
     lectureId: null,
@@ -180,7 +188,12 @@ export class PcAudioPlayerController {
   }
 
   setSpeed(speed: number): void {
-    this.state = { ...this.state, speed };
+    if (this.decodedBuffer && this.playbackCtx && this.bufferSource && this.state.isPlaying) {
+      this.bufferOffsetMs = this.computeBufferPositionMs();
+      this.bufferStartedCtxSec = this.playbackCtx.currentTime;
+      this.bufferSource.playbackRate.value = speed;
+    }
+    this.state = { ...this.state, speed, positionMs: this.decodedBuffer ? this.bufferOffsetMs : this.state.positionMs };
     if (this.audioEl) {
       this.audioEl.playbackRate = speed;
     }
@@ -200,9 +213,19 @@ export class PcAudioPlayerController {
   }
 
   async seek(lectureId: string, positionMs: number, fallbackDurationMs: number): Promise<void> {
-    const el = await this.ensureElement(lectureId, fallbackDurationMs);
+    const seq = ++this.opSeq;
+    const ready = await this.ensureMediaLoaded(lectureId, fallbackDurationMs);
+    if (!ready || seq !== this.opSeq) return;
+
+    if (this.decodedBuffer && this.playbackCtx) {
+      await this.startBufferPlaybackAt(lectureId, positionMs);
+      return;
+    }
+
+    const el = this.audioEl;
     if (!el) return;
-    el.currentTime = Math.max(0, positionMs / 1000);
+    const safeSec = Math.max(0, positionMs / 1000);
+    el.currentTime = safeSec;
     if (this.playbackCtx?.state === 'suspended') {
       await this.playbackCtx.resume().catch(() => undefined);
     }
@@ -213,7 +236,7 @@ export class PcAudioPlayerController {
     this.state = {
       ...this.state,
       lectureId,
-      positionMs,
+      positionMs: Math.round(safeSec * 1000),
       durationMs:
         Number.isFinite(el.duration) && el.duration > 0
           ? Math.round(el.duration * 1000)
@@ -237,7 +260,27 @@ export class PcAudioPlayerController {
     }
     const targetId = lectureId || this.state.lectureId || fallbackLectureId;
     if (!targetId) return;
-    const el = await this.ensureElement(targetId, fallbackDurationMs);
+    const seq = ++this.opSeq;
+    const ready = await this.ensureMediaLoaded(targetId, fallbackDurationMs);
+    if (!ready || seq !== this.opSeq) return;
+
+    if (this.decodedBuffer && this.playbackCtx) {
+      if (this.state.isPlaying) {
+        const pausedAt = this.computeBufferPositionMs();
+        this.stopBufferSource();
+        this.bufferOffsetMs = pausedAt;
+        setActiveAcousticAnalyser(null);
+        this.state = { ...this.state, lectureId: targetId, positionMs: pausedAt, isPlaying: false };
+        this.onProgress(this.state);
+      } else {
+        const resumeMs =
+          this.bufferOffsetMs >= this.state.durationMs - 150 ? 0 : this.bufferOffsetMs;
+        await this.startBufferPlaybackAt(targetId, resumeMs);
+      }
+      return;
+    }
+
+    const el = this.audioEl;
     if (!el) return;
     if (el.paused) {
       if (this.playbackCtx?.state === 'suspended') {
@@ -257,7 +300,15 @@ export class PcAudioPlayerController {
   }
 
   cleanup(): void {
+    this.opSeq += 1;
+    this.releaseMediaResources();
+  }
+
+  private releaseMediaResources(): void {
     setActiveAcousticAnalyser(null);
+    this.stopBufferSource();
+    this.decodedBuffer = null;
+    this.bufferOffsetMs = 0;
     if (this.playbackTimer) {
       clearInterval(this.playbackTimer);
       this.playbackTimer = null;
@@ -290,18 +341,129 @@ export class PcAudioPlayerController {
     }
   }
 
-  private async ensureElement(
+  private stopBufferSource(): void {
+    this.bufferGen += 1;
+    if (!this.bufferSource) return;
+    try {
+      this.bufferSource.onended = null;
+      this.bufferSource.stop();
+      this.bufferSource.disconnect();
+    } catch {
+      // Ignore
+    }
+    this.bufferSource = null;
+  }
+
+  private computeBufferPositionMs(): number {
+    if (!this.decodedBuffer || !this.playbackCtx) return this.bufferOffsetMs;
+    const totalMs = Math.max(1, Math.round(this.decodedBuffer.duration * 1000));
+    if (!this.state.isPlaying || !this.bufferSource) {
+      return Math.min(totalMs, Math.max(0, this.bufferOffsetMs));
+    }
+    const elapsedSec = Math.max(0, this.playbackCtx.currentTime - this.bufferStartedCtxSec);
+    return Math.min(totalMs, Math.round(this.bufferOffsetMs + elapsedSec * 1000 * this.state.speed));
+  }
+
+  private async startBufferPlaybackAt(lectureId: string, requestedMs: number): Promise<void> {
+    if (!this.decodedBuffer || !this.playbackCtx) return;
+    this.stopBufferSource();
+    if (this.playbackCtx.state === 'suspended') {
+      await this.playbackCtx.resume().catch(() => undefined);
+    }
+    const totalMs = Math.max(1, Math.round(this.decodedBuffer.duration * 1000));
+    const clampedMs = Math.min(Math.max(0, Math.round(requestedMs)), Math.max(0, totalMs - 10));
+    const gen = this.bufferGen;
+    const src = this.playbackCtx.createBufferSource();
+    src.buffer = this.decodedBuffer;
+    src.playbackRate.value = this.state.speed;
+    if (this.playbackAnalyser) {
+      src.connect(this.playbackAnalyser);
+    } else {
+      src.connect(this.playbackCtx.destination);
+    }
+    src.onended = () => {
+      if (gen !== this.bufferGen) return;
+      this.bufferSource = null;
+      this.bufferOffsetMs = totalMs;
+      setActiveAcousticAnalyser(null);
+      this.state = { ...this.state, positionMs: totalMs, durationMs: totalMs, isPlaying: false };
+      this.onProgress(this.state);
+    };
+    this.bufferOffsetMs = clampedMs;
+    this.bufferStartedCtxSec = this.playbackCtx.currentTime;
+    this.bufferSource = src;
+    src.start(0, clampedMs / 1000);
+    if (this.playbackAnalyser) {
+      setActiveAcousticAnalyser(this.playbackAnalyser);
+    }
+    this.state = {
+      ...this.state,
+      lectureId,
+      positionMs: clampedMs,
+      durationMs: totalMs,
+      isPlaying: true,
+    };
+    this.startProgressLoop();
+    this.onProgress(this.state);
+  }
+
+  private async ensureMediaLoaded(
     lectureId: string,
     fallbackDurationMs: number,
-  ): Promise<HTMLAudioElement | null> {
-    if (typeof Audio === 'undefined') return null;
-    if (this.audioEl && this.state.lectureId === lectureId) {
-      return this.audioEl;
+  ): Promise<boolean> {
+    if (this.state.lectureId === lectureId && (this.decodedBuffer || this.audioEl)) {
+      return true;
     }
-    this.cleanup();
+    this.releaseMediaResources();
     const blob = await loadPcAudioBlob(lectureId);
-    if (!blob) return null;
+    if (!blob) return false;
 
+    const Ctor =
+      (typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined) ??
+      (typeof AudioContext !== 'undefined' ? AudioContext : undefined);
+
+    if (Ctor) {
+      try {
+        const ctx = new Ctor();
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 128;
+        analyser.smoothingTimeConstant = 0.74;
+        analyser.connect(ctx.destination);
+        this.playbackCtx = ctx;
+        this.playbackAnalyser = analyser;
+
+        if (typeof ctx.decodeAudioData === 'function' && typeof ctx.createBufferSource === 'function') {
+          const rawBuf =
+            typeof blob.arrayBuffer === 'function'
+              ? await blob.arrayBuffer()
+              : await new Response(blob).arrayBuffer();
+          const copyBuf =
+            rawBuf && typeof (rawBuf as ArrayBuffer).slice === 'function'
+              ? rawBuf.slice(0)
+              : new ArrayBuffer(0);
+          const decoded = await ctx.decodeAudioData(copyBuf);
+          if (decoded && decoded.duration > 0) {
+            this.decodedBuffer = decoded;
+            const totalMs = Math.max(1000, Math.round(decoded.duration * 1000));
+            this.state = {
+              lectureId,
+              positionMs: 0,
+              durationMs: totalMs,
+              isPlaying: false,
+              speed: this.state.speed,
+            };
+            return true;
+          }
+        }
+      } catch {
+        // Fall through to HTMLAudioElement fallback
+      }
+    }
+
+    if (typeof Audio === 'undefined') return false;
     this.audioObjectUrl = URL.createObjectURL(blob);
     const el = new Audio(this.audioObjectUrl);
     el.playbackRate = this.state.speed;
@@ -310,25 +472,12 @@ export class PcAudioPlayerController {
       this.state = { ...this.state, isPlaying: false };
       this.onProgress(this.state);
     };
-    if (typeof window !== 'undefined') {
-      const Ctor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (Ctor) {
-        try {
-          const ctx = new Ctor();
-          const src = ctx.createMediaElementSource(el);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 128;
-          analyser.smoothingTimeConstant = 0.74;
-          src.connect(analyser);
-          analyser.connect(ctx.destination);
-          this.playbackCtx = ctx;
-          this.playbackAnalyser = analyser;
-        } catch {
-          this.playbackCtx = null;
-          this.playbackAnalyser = null;
-        }
+    if (this.playbackCtx && this.playbackAnalyser) {
+      try {
+        const mediaSrc = this.playbackCtx.createMediaElementSource(el);
+        mediaSrc.connect(this.playbackAnalyser);
+      } catch {
+        // Ignore
       }
     }
     this.audioEl = el;
@@ -339,13 +488,21 @@ export class PcAudioPlayerController {
       isPlaying: false,
       speed: this.state.speed,
     };
-    return el;
+    return true;
   }
 
   private startProgressLoop(): void {
     if (this.playbackTimer) clearInterval(this.playbackTimer);
     this.playbackTimer = setInterval(() => {
-      if (!this.audioEl || this.audioEl.paused) return;
+      if (this.decodedBuffer && this.playbackCtx) {
+        if (!this.state.isPlaying || !this.bufferSource) return;
+        const pos = this.computeBufferPositionMs();
+        const dur = Math.max(1000, Math.round(this.decodedBuffer.duration * 1000));
+        this.state = { ...this.state, positionMs: pos, durationMs: dur, isPlaying: true };
+        this.onProgress(this.state);
+        return;
+      }
+      if (!this.audioEl || this.audioEl.paused || (this.audioEl as { seeking?: boolean }).seeking) return;
       const dur =
         Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
           ? Math.round(this.audioEl.duration * 1000)

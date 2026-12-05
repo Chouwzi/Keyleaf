@@ -2,10 +2,31 @@ import type { KotlinToWebMessage, WebToKotlinMessage } from './types';
 
 export type AudioCaptureMode = 'mic' | 'meeting';
 
+export type RefinementPhase =
+  | 'idle'
+  | 'refining_window'
+  | 'finishing_audio'
+  | 'deep_review'
+  | 'completed';
+
+export interface RefinementStatus {
+  lectureId: string | null;
+  phase: RefinementPhase;
+  label: string;
+  progress: number;
+}
+
 export interface QaCitation {
   label: string;
   blockId?: string | null;
   audioStartMs?: number | null;
+}
+
+export interface QaAppliedEditSummary {
+  actionId: string;
+  summary: string;
+  changedCount: number;
+  undone?: boolean;
 }
 
 export interface QaTurn {
@@ -15,6 +36,7 @@ export interface QaTurn {
   contentMd: string;
   createdAt: number;
   citations?: readonly QaCitation[];
+  appliedEdit?: QaAppliedEditSummary | null;
 }
 
 export interface TransportPort {
@@ -27,8 +49,11 @@ export interface TransportPort {
   supportsLectureQa?(): boolean;
   getLectureQaTurns?(lectureId: string): QaTurn[];
   askLectureQuestion?(lectureId: string, question: string): Promise<QaTurn[]>;
+  undoLectureQaEdit?(lectureId: string, actionId: string): boolean;
   clearLectureQa?(lectureId: string): void;
   supportsMeetingAudio?(): boolean;
   getCaptureMode?(): AudioCaptureMode;
   setCaptureMode?(mode: AudioCaptureMode): void;
+  getRefinementStatus?(): RefinementStatus;
+  subscribeRefinementStatus?(listener: (status: RefinementStatus) => void): () => void;
 }

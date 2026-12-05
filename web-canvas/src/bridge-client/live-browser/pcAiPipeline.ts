@@ -1,7 +1,16 @@
 import type { BlockStatus, BlockType, CalloutKind, NoteBlock } from '../types';
 
 export { PcAiClient, type PcAiClientLike } from './pcAiClient';
-export { buildConsolidationSystemPrompt } from './pcLectureRefiner';
+export {
+  buildConsolidationSystemPrompt,
+  buildLiveSystemPrompt,
+  buildMasterReviewSystemPrompt,
+  type FinalReviewDepth,
+  type NoteCapturePreferences,
+  type NoteSummaryStyle,
+  readStoredNotePreferences,
+  resolveMasterReviewModel,
+} from './pcPromptRecipes';
 
 export const ACOUSTIC_OVERLAP_MS = 640;
 
@@ -75,28 +84,6 @@ export function stitchOverlappingTranscript(
     }
   }
   return currTrim;
-}
-
-export function buildLiveSystemPrompt(glossaryHint: string): string {
-  const hint = glossaryHint.trim()
-    ? `\nCOURSE VOCABULARY (preserve exact spelling/casing):\n${glossaryHint.trim()}\n`
-    : '';
-  return `You are a real-time intelligent note-taker for university lectures, classes, online meetings, and spoken discussions. Listen to the audio clip and emit structured JSON patches for a Notion-style notebook.
-Support bilingual Vietnamese (with accurate diacritics) + English computer science, math, business, and technical terms seamlessly.
-
-BLOCK TYPES: h1, h2, h3 | paragraph, bullet, numbered | callout (callout_kind: definition | warning | exam_tip | note) | code (with code_lang: cpp, python, java, typescript, sql, bash) | math (LaTeX $...$ or $$...$$) | divider.
-Inline Markdown allowed: **bold**, *italic*, \`inline code\`, [label](https://url).
-
-RULES:
-1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, chair scrapes, desk bumps, or isolated filler sounds). Whenever a speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content, meeting discussion, or casual/conversational speech), set "no_lecture_content": false and capture it thoroughly into structured blocks.
-2. Academic Lectures & Technical Classes (Chain-of-Density Zero-Omission Fidelity): NEVER over-compress explanations into vague topic labels or cryptic fragments. Identify every concrete entity, numeric value, coordinate, boundary inequality (e.g. <= vs <), formula, hypothesis, theorem, underlying intuition ("why" something holds), complete step-by-step derivation, runnable code condition, time AND space complexity bound, edge case, and exam trap spoken in "verbatim_heard" and pack 100% of them into structured blocks using callout (definition, warning, exam_tip, note), math, or code.
-3. Online Meetings & Multi-Speaker Discussions: Capture every substantive speaker argument and viewpoint, Q&A question and clarification (e.g. **Q:** ... / **A:** ...), explicit decision (callout with note or warning), and concrete action item / next step (preserving exact owners, numeric targets, deliverables, and deadlines when spoken).
-4. Boundary Overlap Continuity (ACOUSTIC_OVERLAP_MS = 640): Audio clips carry ~0.64s (640ms) acoustic overlap with the end of the previous clip. Check LAST_BOUNDARY_TAIL, RECENT_TRANSCRIPTS, and RECENT_BLOCKS so you NEVER duplicate words, equations, or bullets already captured at the tail; if the previous block ended mid-sentence or mid-derivation, extend it cleanly with "update_block" or "append_lines".
-5. Never modify blocks marked user_locked. If open_construct: true is set, prefer "append_lines" targeting open_construct_target_id to continue unfinished code/math. Only use "retract_block" when a speaker genuinely corrects or retracts an earlier statement.
-6. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group closely related algebraic steps of the same derivation into a cohesive multi-line block rather than tiny separate bullets, and use standalone "math" blocks (or \\dfrac) for multi-story fractions.
-
-OUTPUT STRICT JSON ONLY:
-{"verbatim_heard":"exact spoken transcript","no_lecture_content":false,"ops":[{"op":"append_block | insert_after | append_lines | update_block | retract_block","temp_id":"optional","target_id":"existing block id","after_id":"anchor block id","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","content_md":"markdown string","code_lang":"optional","callout_kind":"definition | warning | exam_tip | note","reason":"optional","replacement":{"type":"block type","content_md":"corrected markdown","code_lang":"optional"}}]}${hint}`;
 }
 
 export function isOpenConstructBlock(block: NoteBlock): boolean {
@@ -481,6 +468,26 @@ function isBoundaryOverlapContinuation(oldMd: string, newMd: string): boolean {
   return inter / minSize >= 0.9;
 }
 
+function mergeDanglingEllipsisContinuation(oldMd: string, newMd: string): string | null {
+  const lines = oldMd.split('\n');
+  const lastLine = (lines[lines.length - 1] ?? '').trim();
+  if (!/(?:\.{2,}|…)\s*["')*\]]*$/.test(lastLine)) return null;
+  const stem = lastLine.replace(/(?:\.{2,}|…)\s*["')*\]]*$/, '').trim();
+  const stemTokens = Array.from(tokenizeContent(stem));
+  const newTokens = tokenizeContent(newMd);
+  if (stemTokens.length < 4 || newTokens.size <= stemTokens.length) return null;
+  let shared = 0;
+  for (const tok of stemTokens) if (newTokens.has(tok)) shared += 1;
+  if (shared / stemTokens.length < 0.75) return null;
+
+  const cleanedNew = newMd.replace(
+    /^(\s*(?:\*\*[^*]+:\*\*|[^:\n]{1,28}:)\s*)(?:tiếp lời(?:,\s*nhận xét)?|tiếp tục)[:\s,]*/iu,
+    '$1',
+  );
+  lines[lines.length - 1] = cleanedNew.trim();
+  return lines.join('\n');
+}
+
 export function sanitizeAiOps(
   ops: ParsedAiOp[],
   existingBlocks: NoteBlock[],
@@ -599,17 +606,19 @@ export function sanitizeAiOps(
 
     if (
       lastTail && lastTail.status !== 'user_locked' && lastTail.type === type &&
-      contentMd.length >= 16 && chunkStartMs <= lastTail.audioEndMs + 800 &&
-      isBoundaryOverlapContinuation(lastTail.contentMd, contentMd)
+      contentMd.length >= 16 && chunkStartMs <= lastTail.audioEndMs + 1500
     ) {
-      out.push({
-        kind: 'update', targetBlockId: lastTail.id, type,
-        contentMd: contentMd.length >= lastTail.contentMd.length ? contentMd : lastTail.contentMd,
-        codeLang: normLang ?? lastTail.codeLang, calloutKind: op.calloutKind ?? lastTail.calloutKind,
-        status: op.targetStatus ?? lastTail.status,
-      });
-      lastTail = null;
-      continue;
+      const ellipsisMerged = mergeDanglingEllipsisContinuation(lastTail.contentMd, contentMd);
+      if (ellipsisMerged || (chunkStartMs <= lastTail.audioEndMs + 800 && isBoundaryOverlapContinuation(lastTail.contentMd, contentMd))) {
+        out.push({
+          kind: 'update', targetBlockId: lastTail.id, type,
+          contentMd: ellipsisMerged ?? (contentMd.length >= lastTail.contentMd.length ? contentMd : lastTail.contentMd),
+          codeLang: normLang ?? lastTail.codeLang, calloutKind: op.calloutKind ?? lastTail.calloutKind,
+          status: op.targetStatus ?? lastTail.status,
+        });
+        lastTail = null;
+        continue;
+      }
     }
 
     out.push({

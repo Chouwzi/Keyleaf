@@ -1,0 +1,232 @@
+import { useRef, useState } from 'react';
+import type {
+  AudioStatusPayload,
+  Course,
+  ExportMode,
+  ExportResultPayload,
+  Lecture,
+} from '../bridge-client/types';
+import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { sanitizePlainError } from './plainErrors';
+
+export type MobileFloatingDockProps = Readonly<{
+  activeCourse: Course | null;
+  activeLecture: Lecture;
+  audioStatus: AudioStatusPayload;
+  exportResult: ExportResultPayload | null;
+  supportsLectureQa: boolean;
+  onOpenOutline: () => void;
+  onOpenAsk: () => void;
+  onStartLecture: (courseId: string) => void;
+  onPauseLecture: (lectureId: string) => void;
+  onResumeLecture: (lectureId: string) => void;
+  onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
+  onExport: (lectureId: string, mode: ExportMode) => void;
+}>;
+
+export function MobileFloatingDock({
+  activeCourse,
+  activeLecture,
+  audioStatus,
+  exportResult,
+  supportsLectureQa,
+  onOpenOutline,
+  onOpenAsk,
+  onStartLecture,
+  onPauseLecture,
+  onResumeLecture,
+  onRequestStopLecture,
+  onExport,
+}: MobileFloatingDockProps) {
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isRecording = audioStatus.captureState === 'RECORDING';
+  const isPaused = audioStatus.captureState === 'PAUSED';
+
+  const exportStatusText = exportResult
+    ? exportResult.ok
+      ? exportResult.message
+      : sanitizePlainError(
+          exportResult.message,
+          exportResult.mode === 'clipboard'
+            ? 'Could not copy notes.'
+            : 'Could not save note file. Please try again.',
+        )
+    : null;
+
+  return (
+    <div
+      className="shrink-0 px-3 pb-2.5 pt-1.5"
+      style={{
+        backgroundColor: 'var(--bg-canvas)',
+        borderTop: '1px solid var(--border-hairline)',
+      }}
+    >
+      <nav
+        aria-label="Lecture quick actions"
+        className="mx-auto flex w-full max-w-[396px] items-center justify-between gap-2 rounded-full p-1.5"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          border: '1px solid var(--border-hairline)',
+          boxShadow: 'var(--shadow-popover)',
+        }}
+      >
+        <button
+          type="button"
+          aria-label="Lecture outline"
+          onClick={onOpenOutline}
+          className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          <Icon name="list" size={18} />
+        </button>
+
+        {supportsLectureQa ? (
+          <button
+            type="button"
+            onClick={onOpenAsk}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13.5px] font-medium transition-colors duration-150"
+            style={{
+              backgroundColor: 'var(--bg-subtle)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <Icon name="sparkles" size={15} />
+            <span>Ask</span>
+          </button>
+        ) : null}
+
+        {isRecording && audioStatus.lectureId ? (
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onPauseLecture(audioStatus.lectureId!)}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <Icon name="pause" size={15} />
+              <span>Pause</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onRequestStopLecture(audioStatus.lectureId!, true)}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <Icon name="stop" size={15} />
+              <span>End</span>
+            </button>
+          </div>
+        ) : isPaused && audioStatus.lectureId ? (
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onResumeLecture(audioStatus.lectureId!)}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-4 text-[13px] font-semibold transition-colors duration-150"
+              style={{
+                backgroundColor: 'var(--accent)',
+                color: 'var(--on-accent)',
+              }}
+            >
+              <Icon name="play" size={15} />
+              <span>Resume</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onRequestStopLecture(audioStatus.lectureId!, false)}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <Icon name="stop" size={15} />
+              <span>End</span>
+            </button>
+          </div>
+        ) : activeCourse ? (
+          <button
+            type="button"
+            onClick={() => onStartLecture(activeCourse.id)}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-colors duration-150"
+            style={{
+              backgroundColor: 'var(--accent)',
+              color: 'var(--on-accent)',
+            }}
+          >
+            <Icon name="play" size={15} />
+            <span>Start Lecture</span>
+          </button>
+        ) : null}
+
+        {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+          <button
+            ref={exportBtnRef}
+            type="button"
+            aria-label={exportStatusText ? undefined : 'Export'}
+            onClick={() => setExportOpen((prev) => !prev)}
+            className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full transition-colors duration-150 hover:bg-[var(--bg-subtle)] ${
+              exportStatusText ? 'px-3 text-[12.5px] font-medium' : 'size-11'
+            }`}
+            style={{
+              color:
+                exportResult && !exportResult.ok
+                  ? 'var(--danger-text)'
+                  : exportResult?.ok
+                    ? 'var(--success-text)'
+                    : 'var(--text-secondary)',
+            }}
+          >
+            <Icon name="export" size={18} />
+            {exportStatusText ? <span className="max-w-[140px] truncate">{exportStatusText}</span> : null}
+          </button>
+        ) : null}
+      </nav>
+
+      <Popover
+        open={exportOpen && !isCapturing}
+        onClose={() => setExportOpen(false)}
+        anchorRef={exportBtnRef}
+        ariaLabel="Export options"
+        align="end"
+        className="w-[200px]"
+      >
+        <div className="flex flex-col gap-1">
+          <CustomButton
+            variant="ghost"
+            className="w-full justify-start"
+            onClick={() => {
+              setExportOpen(false);
+              onExport(activeLecture.id, 'clipboard');
+            }}
+          >
+            <Icon name="copy" size={16} />
+            <span>Copy Notes</span>
+          </CustomButton>
+          <CustomButton
+            variant="ghost"
+            className="w-full justify-start"
+            onClick={() => {
+              setExportOpen(false);
+              onExport(activeLecture.id, 'file');
+            }}
+          >
+            <Icon name="export" size={16} />
+            <span>Save Note File</span>
+          </CustomButton>
+        </div>
+      </Popover>
+    </div>
+  );
+}

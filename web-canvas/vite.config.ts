@@ -37,13 +37,20 @@ export function handleAiProxyRequest(
     return;
   }
   const abortController = new AbortController();
-  req.on('close', () => {
+  let requestEnded = false;
+  res.on?.('close', () => {
     if (!res.writableEnded) abortController.abort();
+  });
+  req.on('close', () => {
+    if (!res.writableEnded && (!requestEnded || !req.socket || req.socket.destroyed)) {
+      abortController.abort();
+    }
   });
 
   const chunks: Buffer[] = [];
   req.on('data', (chunk: Buffer) => chunks.push(chunk));
   req.on('end', () => {
+    requestEnded = true;
     void (async () => {
       try {
         const raw = Buffer.concat(chunks).toString('utf8');

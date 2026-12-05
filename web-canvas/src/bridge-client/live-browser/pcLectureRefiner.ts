@@ -9,22 +9,17 @@ import {
   stitchOverlappingTranscript,
 } from './pcAiPipeline';
 import { slicePcmIntoOverlappingSpeechChunks } from './pcAudioDsp';
-import type { FactCoverageLedger } from './pcCoverageLedger';
+import { extractSalientFacts, type FactCoverageLedger } from './pcCoverageLedger';
+import {
+  buildConsolidationSystemPrompt,
+  buildMasterReviewSystemPrompt,
+  type NoteCapturePreferences,
+  readStoredNotePreferences,
+  resolveMasterReviewModel,
+} from './pcPromptRecipes';
 import { loadPcAudioBlob, type PcNotebookStore } from './pcStorage';
 
-export function buildConsolidationSystemPrompt(glossaryHint: string): string {
-  const hint = glossaryHint.trim() ? `\nCOURSE VOCABULARY:\n${glossaryHint.trim()}\n` : '';
-  return `You are consolidating lecture and meeting notes into comprehensive, crystal-clear, publication-grade Notion notes with Chain-of-Density Zero-Omission fidelity.
-Only modify, extend, or retract blocks listed in draft_blocks (or insert a missing block right after an anchor from draft_blocks via "insert_after"), using section_context purely as read-only structural context so you respect existing headings and user anchors without duplicating them.
-Preserve 100% of spoken facts, problem hypotheses, given numbers/coordinates, boundary inequalities (<= vs <), explanations, formulas, time and space Big-O bounds, code, Q&A clarifications, meeting decisions, action items (with owners/deadlines), and bilingual Vietnamese/English terms — NEVER delete substantive details.
-HOW TO POLISH & RECOVER OMITTED FACTS:
-1. ZERO-OMISSION COVERAGE AUDIT: When transcript_window or potentially_missed_facts are present in the input JSON, cross-check draft_blocks against transcript_window. Recover 100% of any skipped formula, boundary condition, number, complexity bound, proof step, speaker point, decision, or action item by weaving it into the temporally matching block via "update_block" or "append_lines" (or "insert_after" referencing an exact "after_id" from draft_blocks). Never invent facts absent from transcript_window and draft_blocks.
-2. Merge fragmented single-line bullets that belong to the same derivation, proof, code walkthrough, or Q&A exchange: use "update_block" on the first block with the complete, well-structured multi-line content, and use "retract_block" (without replacement) on the redundant fragments merged into it.
-3. Upgrade raw definitions, theorems, common exam traps, key decisions, or action item summaries into "type": "callout" with appropriate "callout_kind" (definition | warning | exam_tip | note).
-4. Unify inconsistent terminology spelling across blocks (e.g. standardize "vectơ" consistently instead of mixing "vector" and "vectơ").
-5. Promote cleaned blocks to "target_status": "stable".
-Return strictly JSON matching: {"ops": [{"op": "update_block | retract_block | append_lines | insert_after", "target_id": "<exact id from draft_blocks>", "after_id": "<exact anchor id from draft_blocks when op is insert_after>", "type": "optional block type", "callout_kind": "optional definition | warning | exam_tip | note", "content_md": "cleaned markdown", "target_status": "stable"}]}${hint}`;
-}
+export { buildConsolidationSystemPrompt } from './pcPromptRecipes';
 
 export interface RefinerCallbacks {
   store: PcNotebookStore;
@@ -67,6 +62,68 @@ function buildReadOnlySectionContext(
   }));
 }
 
+function filterCasSafeOps(
+  ops: ReturnType<typeof parseAiPatchJson>['ops'],
+  expectedRevisions: Map<string, number>,
+  currentBlocks: NoteBlock[],
+) {
+  return ops.filter((op) => {
+    if (op.op === 'insert_after') {
+      const anchorId = op.afterId ?? op.targetId;
+      if (!anchorId) return false;
+      const expRev = expectedRevisions.get(anchorId);
+      const live = expRev !== undefined ? currentBlocks.find((b) => b.id === anchorId) : undefined;
+      return Boolean(live && live.status !== 'retracted' && live.revision === expRev);
+    }
+    if (!op.targetId) return false;
+    const expRev = expectedRevisions.get(op.targetId);
+    const live = expRev !== undefined ? currentBlocks.find((b) => b.id === op.targetId) : undefined;
+    return Boolean(live && live.status !== 'user_locked' && live.status !== 'retracted' && live.revision === expRev);
+  });
+}
+
+async function consolidateSlice(
+  lectureId: string,
+  slice: NoteBlock[],
+  cb: RefinerCallbacks,
+  systemPrompt: string,
+  extraPayload?: Record<string, unknown>,
+  modelOverride?: { primary: string; fallback: string },
+): Promise<boolean> {
+  if (slice.length === 0) return false;
+  const expectedRevisions = new Map<string, number>(slice.map((b) => [b.id, b.revision]));
+  const candidateIds = new Set<string>(slice.map((b) => b.id));
+  const latestActive = cb.store.getBlocks(lectureId).filter((b) => b.status !== 'retracted');
+  const sectionContext = buildReadOnlySectionContext(latestActive, slice[0]!.id, candidateIds);
+  const coverage = cb.coverageLedger?.buildWindowCoverage(lectureId, slice, latestActive);
+
+  const payloadJson = JSON.stringify({
+    ...extraPayload,
+    section_context: sectionContext,
+    draft_blocks: slice.map((b) => ({
+      id: b.id, type: b.type, status: b.status, content_md: b.contentMd,
+      code_lang: b.codeLang, callout_kind: b.calloutKind,
+      audio_start_ms: b.audioStartMs, audio_end_ms: b.audioEndMs,
+    })),
+    ...(coverage && coverage.transcriptWindow.length > 0
+      ? { transcript_window: coverage.transcriptWindow, potentially_missed_facts: coverage.potentiallyMissedFacts }
+      : {}),
+  });
+
+  const raw = await cb.aiClient.consolidateDrafts(cb.store.getSettings(), systemPrompt, payloadJson, modelOverride);
+  const parsed = parseAiPatchJson(raw.rawContent);
+  if (parsed.ops.length === 0) return false;
+
+  const currentBlocks = cb.store.getBlocks(lectureId);
+  const safeRawOps = filterCasSafeOps(parsed.ops, expectedRevisions, currentBlocks);
+  if (safeRawOps.length === 0) return false;
+
+  const sanitized = sanitizeAiOps(safeRawOps, currentBlocks, null, slice[0]!.audioStartMs, slice[slice.length - 1]!.audioEndMs);
+  if (sanitized.length === 0) return false;
+  cb.commitSanitizedOps(lectureId, sanitized);
+  return true;
+}
+
 export async function runWindowedConsolidation(
   lectureId: string,
   cb: RefinerCallbacks,
@@ -74,18 +131,18 @@ export async function runWindowedConsolidation(
     onlyDrafts: boolean;
     minCandidates: number;
     excludeTrailingCount?: number;
+    lookbackStableCount?: number;
+    prefs?: Partial<NoteCapturePreferences>;
   },
 ): Promise<number> {
   const lecture = cb.store.getLectures().find((l) => l.id === lectureId);
   if (!lecture) return 0;
   const course = cb.store.getCourses().find((c) => c.id === lecture.courseId);
-  const settings = cb.store.getSettings();
+  const prefs = options.prefs ?? readStoredNotePreferences();
 
-  const allNonRetracted = cb.store
+  const allMutable = cb.store
     .getBlocks(lectureId)
-    .filter((b) => b.status !== 'retracted');
-  const allMutable = allNonRetracted.filter((b) => b.status !== 'user_locked');
-
+    .filter((b) => b.status !== 'retracted' && b.status !== 'user_locked');
   const pool =
     options.excludeTrailingCount && options.excludeTrailingCount > 0
       ? allMutable.slice(0, Math.max(0, allMutable.length - options.excludeTrailingCount))
@@ -93,77 +150,84 @@ export async function runWindowedConsolidation(
 
   const candidates = options.onlyDrafts ? pool.filter((b) => b.status === 'draft') : pool;
   if (candidates.length < options.minCandidates) return 0;
+  const lookbackCount = options.lookbackStableCount ?? (options.onlyDrafts ? 6 : 0);
+  const systemPrompt = buildConsolidationSystemPrompt(course?.glossaryHint ?? '', prefs);
 
   let appliedWindows = 0;
   for (let start = 0; start < candidates.length && !cb.isDisposed(); start += WINDOW_SIZE) {
-    const slice = candidates.slice(start, start + WINDOW_SIZE);
-    if (slice.length === 0) break;
-
-    const expectedRevisions = new Map<string, number>(slice.map((b) => [b.id, b.revision]));
-    const candidateIds = new Set<string>(slice.map((b) => b.id));
-    const sectionContext = buildReadOnlySectionContext(
-      allNonRetracted,
-      slice[0]!.id,
-      candidateIds,
-    );
-    const coverage = cb.coverageLedger?.buildWindowCoverage(lectureId, slice, allNonRetracted);
-
-    const payloadJson = JSON.stringify({
-      section_context: sectionContext,
-      draft_blocks: slice.map((b) => ({
-        id: b.id,
-        type: b.type,
-        content_md: b.contentMd,
-        code_lang: b.codeLang,
-        callout_kind: b.calloutKind,
-        audio_start_ms: b.audioStartMs,
-        audio_end_ms: b.audioEndMs,
-      })),
-      ...(coverage && coverage.transcriptWindow.length > 0
-        ? {
-            transcript_window: coverage.transcriptWindow,
-            potentially_missed_facts: coverage.potentiallyMissedFacts,
-          }
-        : {}),
-    });
-
-    const raw = await cb.aiClient.consolidateDrafts(
-      settings,
-      buildConsolidationSystemPrompt(course?.glossaryHint ?? ''),
-      payloadJson,
-    );
-    const parsed = parseAiPatchJson(raw.rawContent);
-    if (parsed.ops.length === 0) continue;
-
-    const currentBlocks = cb.store.getBlocks(lectureId);
-    // Per-block Compare-And-Swap: validate target/anchor revisions before applying
-    const safeRawOps = parsed.ops.filter((op) => {
-      if (op.op === 'insert_after') {
-        const anchorId = op.afterId ?? op.targetId;
-        if (!anchorId) return false;
-        const expRev = expectedRevisions.get(anchorId);
-        if (expRev === undefined) return false;
-        const live = currentBlocks.find((b) => b.id === anchorId);
-        return Boolean(live && live.status !== 'retracted' && live.revision === expRev);
-      }
-      if (!op.targetId) return false;
-      const expRev = expectedRevisions.get(op.targetId);
-      if (expRev === undefined) return false;
-      const live = currentBlocks.find((b) => b.id === op.targetId);
-      if (!live || live.status === 'user_locked' || live.status === 'retracted') return false;
-      return live.revision === expRev;
-    });
-    if (safeRawOps.length === 0) continue;
-
-    const winStartMs = slice[0]!.audioStartMs;
-    const winEndMs = slice[slice.length - 1]!.audioEndMs;
-    const sanitized = sanitizeAiOps(safeRawOps, currentBlocks, null, winStartMs, winEndMs);
-    if (sanitized.length > 0) {
-      cb.commitSanitizedOps(lectureId, sanitized);
+    const draftSlice = candidates.slice(start, start + WINDOW_SIZE);
+    if (draftSlice.length === 0) break;
+    const liveMutable = cb.store
+      .getBlocks(lectureId)
+      .filter((b) => b.status !== 'retracted' && b.status !== 'user_locked');
+    const firstIdx = lookbackCount > 0 ? liveMutable.findIndex((b) => b.id === draftSlice[0]!.id) : -1;
+    const lookbackStable =
+      firstIdx > 0
+        ? liveMutable
+            .slice(Math.max(0, firstIdx - lookbackCount), firstIdx)
+            .filter((b) => b.status === 'stable')
+        : [];
+    if (await consolidateSlice(lectureId, [...lookbackStable, ...draftSlice], cb, systemPrompt)) {
       appliedWindows += 1;
     }
   }
+  return appliedWindows;
+}
 
+export async function runFullSessionMasterReview(
+  lectureId: string,
+  cb: RefinerCallbacks,
+  options?: {
+    prefs?: Partial<NoteCapturePreferences>;
+    onProgress?: (progress: number) => void;
+  },
+): Promise<number> {
+  const lecture = cb.store.getLectures().find((l) => l.id === lectureId);
+  if (!lecture) return 0;
+  const course = cb.store.getCourses().find((c) => c.id === lecture.courseId);
+  const prefs = { ...readStoredNotePreferences(), ...options?.prefs };
+
+  const allNonRetracted = cb.store.getBlocks(lectureId).filter((b) => b.status !== 'retracted');
+  const allMutable = allNonRetracted.filter((b) => b.status !== 'user_locked');
+  if (allMutable.length === 0) return 0;
+
+  const transcriptCorpus = (cb.coverageLedger?.getSegments(lectureId) ?? [])
+    .map((s) => s.verbatimHeard)
+    .join(' ');
+  const globalOverview = {
+    lecture_title: lecture.title,
+    headings: allNonRetracted
+      .filter((b) => b.type === 'h1' || b.type === 'h2' || b.type === 'h3')
+      .map((b) => b.contentMd.slice(0, 140))
+      .slice(0, 20),
+    salient_session_entities: extractSalientFacts(
+      `${transcriptCorpus}\n${allNonRetracted.map((b) => b.contentMd).join('\n')}`,
+    ).slice(0, 32),
+  };
+
+  const MASTER_WINDOW = 24;
+  const totalWindows = Math.max(1, Math.ceil(allMutable.length / MASTER_WINDOW));
+  const modelOverride = resolveMasterReviewModel(cb.store.getSettings(), prefs.finalReviewDepth);
+  const systemPrompt = buildMasterReviewSystemPrompt(course?.glossaryHint ?? '', prefs);
+  let appliedWindows = 0;
+
+  for (let w = 0; w < totalWindows && !cb.isDisposed(); w += 1) {
+    options?.onProgress?.(Math.min(92, 15 + Math.round((w / totalWindows) * 75)));
+    const slice = allMutable.slice(w * MASTER_WINDOW, (w + 1) * MASTER_WINDOW);
+    if (
+      await consolidateSlice(
+        lectureId,
+        slice,
+        cb,
+        systemPrompt,
+        { global_session_overview: globalOverview },
+        modelOverride,
+      )
+    ) {
+      appliedWindows += 1;
+    }
+  }
+  options?.onProgress?.(100);
   return appliedWindows;
 }
 
@@ -235,7 +299,8 @@ export async function rebuildLectureFromSavedAudio(
 
   const course = cb.store.getCourses().find((c) => c.id === lecture.courseId);
   const settings = cb.store.getSettings();
-  const systemPrompt = buildLiveSystemPrompt(course?.glossaryHint ?? '');
+  const prefs = readStoredNotePreferences();
+  const systemPrompt = buildLiveSystemPrompt(course?.glossaryHint ?? '', prefs);
   const recentTranscripts: string[] = [];
 
   for (let i = 0; i < speechChunks.length && !cb.isDisposed(); i += 1) {
@@ -285,10 +350,11 @@ export async function rebuildLectureFromSavedAudio(
 
   cb.onStatusUpdate(1);
   try {
-    await runWindowedConsolidation(lectureId, cb, {
-      onlyDrafts: true,
-      minCandidates: 2,
-    });
+    if (prefs.finalReviewDepth !== 'off') {
+      await runFullSessionMasterReview(lectureId, cb, { prefs });
+    } else {
+      await runWindowedConsolidation(lectureId, cb, { onlyDrafts: true, minCandidates: 2, prefs });
+    }
   } catch {
     // Keep extracted blocks on consolidation error
   }

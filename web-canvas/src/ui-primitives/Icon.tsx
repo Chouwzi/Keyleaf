@@ -30,7 +30,9 @@ export type IconName =
   | 'trash'
   | 'send'
   | 'message-square'
-  | 'monitor';
+  | 'monitor'
+  | 'list'
+  | 'sliders';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -233,6 +235,31 @@ function renderPaths(name: IconName) {
           <rect x="2" y="3" width="20" height="14" rx="2" />
           <path d="M8 21h8" />
           <path d="M12 17v4" />
+        </>
+      );
+    case 'list':
+      return (
+        <>
+          <path d="M8 6h13" />
+          <path d="M8 12h13" />
+          <path d="M8 18h13" />
+          <path d="M3 6h.01" />
+          <path d="M3 12h.01" />
+          <path d="M3 18h.01" />
+        </>
+      );
+    case 'sliders':
+      return (
+        <>
+          <path d="M4 21v-7" />
+          <path d="M4 10V3" />
+          <path d="M12 21v-9" />
+          <path d="M12 8V3" />
+          <path d="M20 21v-5" />
+          <path d="M20 12V3" />
+          <path d="M1 14h6" />
+          <path d="M9 8h6" />
+          <path d="M17 16h6" />
         </>
       );
   }

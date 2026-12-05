@@ -208,7 +208,7 @@ export class VadChunkSegmenter {
     } else {
       this.trailingSilenceMs += frameMs;
       this.continuousSilenceMs += frameMs;
-      if (this.voicedSpeechMs < 220 && this.trailingSilenceMs >= 320) {
+      if (this.voicedSpeechMs < 110 && this.trailingSilenceMs >= 380) {
         this.activeBuffers = [];
         this.activeSamplesCount = 0;
         this.inSpeech = false;
@@ -224,11 +224,11 @@ export class VadChunkSegmenter {
       this.voicedSpeechMs >= 900 &&
       this.trailingSilenceMs >= 320;
     const steadyPauseThresholdMs =
-      chunkDurationMs >= 9000 ? 260 : chunkDurationMs >= 6000 ? 340 : 420;
+      chunkDurationMs >= 9000 ? 280 : chunkDurationMs >= 6000 ? 360 : 420;
     const shouldCutOnNaturalPause =
       chunkDurationMs >= 3600 && this.trailingSilenceMs >= steadyPauseThresholdMs;
     const shouldFlushShortUtteranceOnLongPause =
-      chunkDurationMs >= 900 && this.voicedSpeechMs >= 320 && this.trailingSilenceMs >= 1050;
+      chunkDurationMs >= 520 && this.voicedSpeechMs >= 140 && this.trailingSilenceMs >= 780;
     const shouldHardCut = chunkDurationMs >= 12_500;
 
     if (
@@ -244,7 +244,7 @@ export class VadChunkSegmenter {
   flushRemaining(): void {
     if (!this.inSpeech || this.activeSamplesCount === 0) return;
     const durationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
-    if (durationMs >= 700 && this.voicedSpeechMs >= 280) {
+    if (durationMs >= 360 && this.voicedSpeechMs >= 120) {
       this.flushCurrentChunk();
     } else {
       this.activeBuffers = [];
@@ -306,6 +306,7 @@ export type AudioCaptureMode = 'mic' | 'meeting';
 
 export interface BrowserAudioSessionCallbacks {
   captureMode?: AudioCaptureMode;
+  useBrowserSpeechPreview?: boolean;
   onLevel: (rmsDb: number, elapsedMs: number) => void;
   onSpeechChunk: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
   onIdleSilence: (silenceDurationMs: number) => void;
@@ -352,10 +353,17 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     managedStreams.length = 0;
   };
 
+  const isDenoiseEnabled = (): boolean => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage?.getItem('voicenote_studio_preferences_v1') : null;
+      return raw ? (JSON.parse(raw) as { noiseSuppression?: boolean }).noiseSuppression !== false : true;
+    } catch { return true; }
+  };
+
   const segmenter = new VadChunkSegmenter({
     sampleRate: 16_000,
     onChunk: ({ samples, startMs, endMs }) => {
-      const wavBytes = encodePcm16Wav(normalizeSpeechSamples(samples), 16_000);
+      const wavBytes = encodePcm16Wav(normalizeSpeechSamples(samples, { enableDenoise: isDenoiseEnabled() }), 16_000);
       callbacks.onSpeechChunk({ wavBytes, startMs, endMs });
     },
     onIdleSilence: (ms) => callbacks.onIdleSilence(ms),
@@ -514,16 +522,19 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         }
       });
 
-      const sharedTrack =
-        voiceGraph.processedStream?.getAudioTracks()[0] ??
-        micStream?.getAudioTracks()[0] ??
-        displayStream?.getAudioTracks()[0] ??
-        null;
-      speechPreview = startInstantSpeechPreview({
-        captureMode: mode,
-        sharedTrack,
-        onInterimSpeech: callbacks.onInterimSpeech,
-      });
+      if (callbacks.useBrowserSpeechPreview !== false && callbacks.onInterimSpeech) {
+        const sharedTrack =
+          (mode === 'mic' ? micStream?.getAudioTracks()[0] : null) ??
+          voiceGraph.processedStream?.getAudioTracks()[0] ??
+          micStream?.getAudioTracks()[0] ??
+          displayStream?.getAudioTracks()[0] ??
+          null;
+        speechPreview = startInstantSpeechPreview({
+          captureMode: mode,
+          sharedTrack,
+          onInterimSpeech: callbacks.onInterimSpeech,
+        });
+      }
 
       if (typeof MediaRecorder !== 'undefined') {
         try {

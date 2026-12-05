@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { AppTheme, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, CustomSelect, CustomSlider, Icon } from '../ui-primitives';
@@ -34,11 +35,19 @@ export function AudioPlayerBar({
   onChangeSpeed,
   onClose,
 }: AudioPlayerBarProps) {
+  const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    setScrubPositionMs(null);
+  }, [playback.lectureId]);
+
   if (!playback.lectureId) return null;
 
   const lectureId = playback.lectureId;
   const duration = Math.max(1000, playback.durationMs);
-  const position = Math.min(duration, Math.max(0, playback.positionMs));
+  const livePosition = Math.min(duration, Math.max(0, playback.positionMs));
+  const position =
+    scrubPositionMs !== null ? Math.min(duration, Math.max(0, scrubPositionMs)) : livePosition;
   const valueText = `${spokenTime(position)} of ${spokenTime(duration)}`;
 
   return (
@@ -74,8 +83,12 @@ export function AudioPlayerBar({
           max={duration}
           ariaLabel="Audio position"
           ariaValueText={valueText}
-          onChange={(nextMs) => onSeek(lectureId, nextMs)}
-          onCommit={(nextMs) => onSeek(lectureId, nextMs)}
+          onChange={(nextMs) => setScrubPositionMs(nextMs)}
+          onCommit={(nextMs) => {
+            setScrubPositionMs(null);
+            onSeek(lectureId, nextMs);
+          }}
+          onCancel={() => setScrubPositionMs(null)}
         />
       </div>
 

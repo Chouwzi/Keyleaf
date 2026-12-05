@@ -5,7 +5,7 @@ import {
 } from '../bridge-client/live-browser/pcTutorChat';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
 import { renderKatexSafe } from '../living-editor';
-import { cn, CustomButton, CustomInput } from '../ui-primitives';
+import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 
 const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }> = [
@@ -21,6 +21,16 @@ const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }>
     label: 'Practice questions',
     questionValue: 'Create 3 short practice questions with answers based on this session.',
   },
+  {
+    label: 'Translate to Vietnamese',
+    questionValue:
+      'Dịch toàn bộ bài ghi chú sang tiếng Việt tự nhiên, giữ nguyên công thức và thuật ngữ chuyên ngành.',
+  },
+  {
+    label: 'Make notes concise',
+    questionValue:
+      'Rewrite the session notes to be tighter and clearer while keeping every key fact and formula.',
+  },
 ];
 
 export interface LectureAssistantPanelProps {
@@ -28,6 +38,7 @@ export interface LectureAssistantPanelProps {
   isCapturing: boolean;
   turns: readonly QaTurn[];
   onAskQuestion: (lectureId: string, question: string) => Promise<QaTurn[]>;
+  onUndoEdit?: (lectureId: string, actionId: string) => boolean;
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
   className?: string;
@@ -162,6 +173,7 @@ export function LectureAssistantPanel({
   isCapturing,
   turns,
   onAskQuestion,
+  onUndoEdit,
   onClearChat,
   onSelectCitation,
   className,
@@ -247,7 +259,7 @@ export function LectureAssistantPanel({
               >
                 {isCapturing
                   ? 'Recording continues uninterrupted while you ask.'
-                  : 'Ask for explanations, formula checks, or study questions.'}
+                  : 'Ask questions, translate, rewrite, or edit your notes directly.'}
               </p>
             </div>
 
@@ -295,6 +307,40 @@ export function LectureAssistantPanel({
                   }}
                 >
                   <FormattedAnswerBody answerMd={turn.contentMd} />
+                  {turn.appliedEdit ? (
+                    <div
+                      className="mt-2.5 flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        border: '1px solid var(--border-hairline)',
+                      }}
+                    >
+                      <span
+                        className="inline-flex min-w-0 items-center gap-1.5 truncate text-[12.5px] font-medium"
+                        style={{
+                          color: turn.appliedEdit.undone
+                            ? 'var(--text-secondary)'
+                            : 'var(--success-text)',
+                        }}
+                      >
+                        <Icon name="check" size={14} />
+                        <span className="truncate">
+                          {turn.appliedEdit.undone
+                            ? 'Restored previous notes'
+                            : turn.appliedEdit.summary}
+                        </span>
+                      </span>
+                      {!turn.appliedEdit.undone && onUndoEdit ? (
+                        <CustomButton
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onUndoEdit(lectureId, turn.appliedEdit!.actionId)}
+                        >
+                          <span>Undo</span>
+                        </CustomButton>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {turn.citations && turn.citations.length > 0 && onSelectCitation ? (
                     <div className="mt-2.5 flex flex-wrap gap-2">
                       {turn.citations.map((cit) => (
