@@ -46,6 +46,10 @@ class SessionStateStore(private val storage: KeyValueStorage) {
             if (value == AppTheme.DARK) THEME_DARK else THEME_LIGHT,
         )
 
+    var lastAcknowledgedExitTimestampMs: Long
+        get() = storage.getString(KEY_LAST_ACK_EXIT_TS)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        set(value) = storage.putString(KEY_LAST_ACK_EXIT_TS, value.coerceAtLeast(0L).toString())
+
     fun saveAnchor(lectureId: String, blockId: String?) {
         if (lectureId.isBlank()) return
         if (blockId.isNullOrBlank()) {
@@ -75,6 +79,7 @@ class SessionStateStore(private val storage: KeyValueStorage) {
         private const val KEY_ANCHOR_LECTURE_ID = "anchor_lecture_id"
         private const val KEY_ANCHOR_BLOCK_ID = "anchor_block_id"
         private const val KEY_LAST_THEME = "last_theme"
+        private const val KEY_LAST_ACK_EXIT_TS = "last_ack_exit_timestamp_ms"
         private const val THEME_LIGHT = "light"
         private const val THEME_DARK = "dark"
     }

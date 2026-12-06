@@ -8,8 +8,11 @@ import com.voicenote.aipipeline.OggCoalescer
 import com.voicenote.aipipeline.OkHttpAiAdapter
 import com.voicenote.app.bridge.SessionStateStore
 import com.voicenote.app.bridge.SharedPrefsKeyValueStorage
+import com.voicenote.app.capture.AndroidAbnormalExitProvider
 import com.voicenote.app.capture.CaptureServiceHook
+import com.voicenote.app.capture.InterruptedLectureReconciler
 import com.voicenote.app.capture.LectureCaptureCoordinator
+import com.voicenote.app.service.CaptureNotificationFactory
 import com.voicenote.app.service.LectureCaptureService
 import com.voicenote.app.worker.OutboxDrainCoordinator
 import com.voicenote.app.worker.OutboxDrainScheduler
@@ -141,10 +144,24 @@ class AppGraph(context: Context) {
         )
     }
 
+    val interruptedLectureReconciler: InterruptedLectureReconciler by lazy {
+        InterruptedLectureReconciler(
+            repository = repository,
+            isActivelyCapturing = { lectureId -> captureCoordinator.isActivelyCapturing(lectureId) },
+            outboxDrainScheduler = outboxDrainScheduler,
+            sessionStateStore = sessionStateStore,
+            abnormalExitProvider = AndroidAbnormalExitProvider(appContext),
+        )
+    }
+
     fun warmUpAsync() {
         appScope.launch(Dispatchers.IO) {
             runCatching { settingsRepository.getSettings() }
             runCatching { repository.listCourses() }
+            val report = runCatching { interruptedLectureReconciler.reconcile() }.getOrNull()
+            if (report?.shouldShowOemRecoveryGuidance == true) {
+                runCatching { CaptureNotificationFactory.postOemRecoveryNotification(appContext) }
+            }
         }
     }
 }

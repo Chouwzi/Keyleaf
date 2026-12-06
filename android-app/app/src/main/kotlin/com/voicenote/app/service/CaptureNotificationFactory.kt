@@ -1,17 +1,21 @@
 package com.voicenote.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.ForegroundInfo
 import com.voicenote.app.MainActivity
 import com.voicenote.app.R
+import com.voicenote.app.ui.PermissionHelper
 import com.voicenote.core.model.CaptureState
 
 data class CaptureNotificationSpec(
@@ -26,6 +30,8 @@ object CaptureNotificationCopy {
     const val CHANNEL_SYNC_NAME = "Note Updates"
     const val SYNC_TITLE = "Lecture Notes"
     const val SYNC_TEXT = "Finishing notes..."
+    const val OEM_RECOVERY_TITLE = "Recording paused unexpectedly"
+    const val OEM_RECOVERY_TEXT = "Tap to keep recording active while the screen is off."
 
     fun formatElapsed(elapsedMs: Long): String {
         val totalSeconds = (elapsedMs.coerceAtLeast(0L) / 1_000L)
@@ -80,6 +86,7 @@ object CaptureNotificationFactory {
     const val SYNC_CHANNEL_ID = "voicenote_sync_channel"
     const val CAPTURE_NOTIFICATION_ID = 1001
     const val SYNC_NOTIFICATION_ID = 1002
+    const val OEM_RECOVERY_NOTIFICATION_ID = 1003
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -181,6 +188,38 @@ object CaptureNotificationFactory {
         } else {
             ForegroundInfo(SYNC_NOTIFICATION_ID, notification)
         }
+    }
+
+    fun postOemRecoveryNotification(context: Context) {
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        ensureChannels(context)
+        val settingsIntent = PermissionHelper.buildBatterySettingsIntent().apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            context,
+            40,
+            settingsIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(context, SYNC_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_lecture)
+            .setContentTitle(CaptureNotificationCopy.OEM_RECOVERY_TITLE)
+            .setContentText(CaptureNotificationCopy.OEM_RECOVERY_TEXT)
+            .setContentIntent(contentPendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        manager.notify(OEM_RECOVERY_NOTIFICATION_ID, notification)
     }
 
     private fun serviceActionPendingIntent(
