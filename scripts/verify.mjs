@@ -1275,68 +1275,71 @@ function runAndroidPreflight(reporter) {
   return true;
 }
 
+function recordSurfaceStatus(reporter, name, status, message) {
+  if (status === 'fail') {
+    reporter.error(`[FAIL] ${message}`);
+    reporter.record({ name, status: 'fail', durationMs: 0, exitCode: 1, message });
+    return false;
+  }
+  reporter.warn(`[WARN] ${message}`);
+  reporter.record({ name, status: 'warn', durationMs: 0, message });
+  return true;
+}
+
+function resolveCargoCommand() {
+  const cargoExe = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const homeCargo = path.join(os.homedir(), '.cargo', 'bin', cargoExe);
+  if (fs.existsSync(homeCargo)) return homeCargo;
+  return 'cargo';
+}
+
 export function runDesktopChecks(reporter, repoRoot = REPO_ROOT) {
   const desktopDir = path.join(repoRoot, 'desktop-app');
   if (!fs.existsSync(desktopDir)) {
-    const msg = 'desktop-app/ directory not present yet; skipping Desktop Rust checks.';
-    reporter.warn(`[WARN] ${msg}`);
-    reporter.record({
-      name: 'desktop:rust',
-      status: 'warn',
-      durationMs: 0,
-      message: msg,
-    });
-    return true;
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'warn',
+      'desktop-app/ directory not present yet; skipping Desktop Rust checks.',
+    );
   }
 
-  const cargoToml = path.join(desktopDir, 'Cargo.toml');
-  if (!fs.existsSync(cargoToml)) {
-    const msg = 'desktop-app/ exists but desktop-app/Cargo.toml is missing.';
-    reporter.error(`[FAIL] ${msg}`);
-    reporter.record({
-      name: 'desktop:rust',
-      status: 'fail',
-      durationMs: 0,
-      exitCode: 1,
-      message: msg,
-    });
-    return false;
+  if (!fs.existsSync(path.join(desktopDir, 'Cargo.toml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'fail',
+      'desktop-app/ exists but desktop-app/Cargo.toml is missing.',
+    );
   }
 
   const desktopShellDir = path.join(desktopDir, 'crates', 'desktop-shell');
   if (fs.existsSync(desktopShellDir) && !fs.existsSync(path.join(desktopShellDir, 'Cargo.toml'))) {
-    const msg = 'desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing.';
-    reporter.error(`[FAIL] ${msg}`);
-    reporter.record({
-      name: 'desktop:rust',
-      status: 'fail',
-      durationMs: 0,
-      exitCode: 1,
-      message: msg,
-    });
-    return false;
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'fail',
+      'desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing.',
+    );
   }
 
   const macosTapDir = path.join(desktopDir, 'macos-audio-tap');
   if (fs.existsSync(macosTapDir) && !fs.existsSync(path.join(macosTapDir, 'Package.swift'))) {
-    const msg = 'desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing.';
-    reporter.error(`[FAIL] ${msg}`);
-    reporter.record({
-      name: 'desktop:macos-tap',
-      status: 'fail',
-      durationMs: 0,
-      exitCode: 1,
-      message: msg,
-    });
-    return false;
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:macos-tap',
+      'fail',
+      'desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing.',
+    );
   }
 
+  const cargoCmd = resolveCargoCommand();
   let ok = true;
   ok =
     runStep(
       'Desktop Rust: Cargo Test',
       'desktop:cargo-test',
-      'cargo',
+      cargoCmd,
       ['test', '--manifest-path', 'desktop-app/Cargo.toml', '--workspace'],
       repoRoot,
       reporter,
@@ -1345,7 +1348,7 @@ export function runDesktopChecks(reporter, repoRoot = REPO_ROOT) {
     runStep(
       'Desktop Rust: Cargo Clippy',
       'desktop:cargo-clippy',
-      'cargo',
+      cargoCmd,
       ['clippy', '--manifest-path', 'desktop-app/Cargo.toml', '--all-targets', '--', '-D', 'warnings'],
       repoRoot,
       reporter,
@@ -1356,74 +1359,64 @@ export function runDesktopChecks(reporter, repoRoot = REPO_ROOT) {
 export function runAppleChecks(reporter, repoRoot = REPO_ROOT, platform = process.platform) {
   const appleDir = path.join(repoRoot, 'apple-app');
   if (!fs.existsSync(appleDir)) {
-    const msg = 'apple-app/ directory not present yet; skipping Apple Swift checks.';
-    reporter.warn(`[WARN] ${msg}`);
-    reporter.record({
-      name: 'apple:swift-test',
-      status: 'warn',
-      durationMs: 0,
-      message: msg,
-    });
-    return true;
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'apple-app/ directory not present yet; skipping Apple Swift checks.',
+    );
   }
 
-  const packageSwift = path.join(appleDir, 'KeyleafCore', 'Package.swift');
-  if (!fs.existsSync(packageSwift)) {
-    const msg = 'apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing.';
-    reporter.error(`[FAIL] ${msg}`);
-    reporter.record({
-      name: 'apple:swift-test',
-      status: 'fail',
-      durationMs: 0,
-      exitCode: 1,
-      message: msg,
-    });
-    return false;
+  if (!fs.existsSync(path.join(appleDir, 'KeyleafCore', 'Package.swift'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'fail',
+      'apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing.',
+    );
   }
 
-  const iosAppDir = path.join(appleDir, 'KeyleafIOS');
-  if (fs.existsSync(iosAppDir) && !fs.existsSync(path.join(appleDir, 'project.yml'))) {
-    const msg = 'apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing.';
-    reporter.error(`[FAIL] ${msg}`);
-    reporter.record({
-      name: 'apple:project-spec',
-      status: 'fail',
-      durationMs: 0,
-      exitCode: 1,
-      message: msg,
-    });
-    return false;
+  if (fs.existsSync(path.join(appleDir, 'KeyleafIOS')) && !fs.existsSync(path.join(appleDir, 'project.yml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:project-spec',
+      'fail',
+      'apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing.',
+    );
   }
 
   if (platform !== 'darwin') {
-    const msg = `Apple Swift checks require macOS (current host: ${platform}); skipping local swift test (verified on macos-15 CI).`;
-    reporter.warn(`[WARN] ${msg}`);
-    reporter.record({
-      name: 'apple:swift-test',
-      status: 'warn',
-      durationMs: 0,
-      message: msg,
-    });
-    return true;
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      `Apple Swift checks require macOS (current host: ${platform}); skipping local swift test (verified on macos-15 CI).`,
+    );
   }
 
-  const probe = spawnSync('swift', ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  if (!fs.existsSync('/usr/bin/swift')) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'Swift toolchain is not installed on this host; skipping local swift test.',
+    );
+  }
+
+  const probe = spawnSync('/usr/bin/swift', ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
   if (probe.error || probe.status !== 0) {
-    const msg = 'Swift toolchain is not installed on this host; skipping local swift test.';
-    reporter.warn(`[WARN] ${msg}`);
-    reporter.record({
-      name: 'apple:swift-test',
-      status: 'warn',
-      durationMs: 0,
-      message: msg,
-    });
-    return true;
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'Swift toolchain is not installed on this host; skipping local swift test.',
+    );
   }
 
   return runStep(
     'Apple iOS Core: Swift Test',
     'apple:swift-test',
-    'swift',
+    '/usr/bin/swift',
     ['test', '--package-path', 'apple-app/KeyleafCore'],
     repoRoot,
     reporter,
