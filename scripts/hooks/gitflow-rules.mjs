@@ -49,12 +49,16 @@ export const MAX_ROOT_AGENTS_LINES = 220;
 export const MAX_ROOT_AGENTS_BYTES = 14_000;
 export const MAX_STAGED_FILE_BYTES = 5 * 1024 * 1024;
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function findTomlVersionLineIndex(lines, field = 'version', targetSection = null) {
   let currentSection = '';
   const allowedSections = targetSection
     ? new Set([targetSection])
     : new Set(['', 'package', 'workspace.package']);
-  const fieldRegex = new RegExp(`^(\\s*${field}\\s*=\\s*")([^"]+)(".*)$`);
+  const fieldRegex = new RegExp(`^(\\s*${escapeRegex(field)}\\s*=\\s*")([^"]+)(".*)$`);
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
@@ -75,7 +79,7 @@ function findTomlVersionLineIndex(lines, field = 'version', targetSection = null
 }
 
 function findXcconfigKeyLineIndex(lines, key) {
-  const keyRegex = new RegExp(`^(\\s*${key}\\s*=\\s*)([^\\r\\n/]*?)(\\s*(?:\\/\\/.*)?)$`);
+  const keyRegex = new RegExp(`^(\\s*${escapeRegex(key)}\\s*=\\s*)([^\\r\\n/]*?)(\\s*(?:\\/\\/.*)?)$`);
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
     const trimmed = raw.trim();
@@ -136,7 +140,7 @@ export function updateVersionInContent(content, spec, nextVersion) {
     const parsed = JSON.parse(content);
     const prev = parsed[field];
     const replaced = content.replace(
-      new RegExp(`("${field}"\\s*:\\s*")([^"]+)(")`),
+      new RegExp(`("${escapeRegex(field)}"\\s*:\\s*")([^"]+)(")`),
       `$1${nextVersion}$3`,
     );
     if (replaced === content && prev !== nextVersion) {

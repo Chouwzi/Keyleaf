@@ -219,7 +219,7 @@ test('verify.mjs --contracts passes on repository and hard-fails on wire-contrac
     0,
   );
 
-  // Malformed JSON inside contracts/ fails audit cleanly
+  // Malformed JSON and manifest path traversal inside contracts/ fail audit cleanly
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'voicenote-contracts-audit-'));
   try {
     fs.mkdirSync(path.join(tmpRepo, 'contracts'), { recursive: true });
@@ -227,6 +227,21 @@ test('verify.mjs --contracts passes on repository and hard-fails on wire-contrac
     const badReport = runContractsAudit(tmpRepo, []);
     assert.equal(badReport.ok, false);
     assert.ok(badReport.failures.some((f) => f.includes('Invalid JSON syntax')));
+
+    fs.writeFileSync(
+      path.join(tmpRepo, 'contracts', 'manifest.json'),
+      JSON.stringify({
+        version: '1.5.0',
+        protocolVersion: 2,
+        frames: ['intent_req', 'intent_res', 'state_patch', 'telemetry'],
+        domains: ['notebook', 'capture', 'playback', 'vault'],
+        lexicon: '../package.json',
+      }),
+      'utf8',
+    );
+    const traversalReport = runContractsAudit(tmpRepo, []);
+    assert.equal(traversalReport.ok, false);
+    assert.ok(traversalReport.failures.some((f) => f.includes('escapes contracts/')));
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }

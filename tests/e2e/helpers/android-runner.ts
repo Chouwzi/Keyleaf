@@ -260,14 +260,15 @@ export function resolveGradleCommand(options: {
           : null;
 
     if (envSetup) {
-      const quotedTasks = tasks.map((t) => `"${t.replace(/"/g, '`"')}"`).join(' ');
+      const psSingleQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+      const quotedTasks = tasks.map(psSingleQuote).join(' ');
       return {
         command: 'pwsh',
         args: [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `. "${envSetup}" | Out-Null; & ".\\gradlew.bat" ${quotedTasks}`,
+          `. ${psSingleQuote(envSetup)} | Out-Null; & '.\\gradlew.bat' ${quotedTasks}`,
         ],
         usesShellWrapper: true,
       };
@@ -389,7 +390,11 @@ function resolveJsonPointer(doc: JsonSchemaNode, pointer: string): JsonSchemaNod
   const parts = pointer.replace(/^#\/?/, '').split('/').filter(Boolean);
   let curr: unknown = doc;
   for (const part of parts) {
-    if (typeof curr !== 'object' || curr === null || !(part in (curr as Record<string, unknown>))) {
+    if (
+      typeof curr !== 'object' ||
+      curr === null ||
+      !Object.prototype.hasOwnProperty.call(curr, part)
+    ) {
       return undefined;
     }
     curr = (curr as Record<string, unknown>)[part];
@@ -414,7 +419,12 @@ function validateNodeAgainstSchema(
   schemaMap: ReadonlyMap<string, JsonSchemaNode>,
   currentFile: string,
   instancePath: string,
+  depth = 0,
 ): string[] {
+  if (depth > 64) {
+    return [`${instancePath}: maximum schema recursion depth exceeded`];
+  }
+
   if (typeof schema.$ref === 'string') {
     const [refFilePart, refPointerPart] = schema.$ref.split('#');
     const targetFile = refFilePart ? path.basename(refFilePart) : currentFile;
@@ -426,7 +436,7 @@ function validateNodeAgainstSchema(
     if (!targetNode) {
       return [`${instancePath}: unresolved schema pointer "${schema.$ref}"`];
     }
-    return validateNodeAgainstSchema(value, targetNode, schemaMap, targetFile, instancePath);
+    return validateNodeAgainstSchema(value, targetNode, schemaMap, targetFile, instancePath, depth + 1);
   }
 
   const errors: string[] = [];
@@ -477,7 +487,7 @@ function validateNodeAgainstSchema(
     const itemSchema = schema.items as JsonSchemaNode;
     value.forEach((item, idx) => {
       errors.push(
-        ...validateNodeAgainstSchema(item, itemSchema, schemaMap, currentFile, `${instancePath}[${idx}]`),
+        ...validateNodeAgainstSchema(item, itemSchema, schemaMap, currentFile, `${instancePath}[${idx}]`, depth + 1),
       );
     });
   }
@@ -495,7 +505,7 @@ function validateNodeAgainstSchema(
     for (const [k, v] of Object.entries(obj)) {
       if (Object.prototype.hasOwnProperty.call(props, k)) {
         errors.push(
-          ...validateNodeAgainstSchema(v, props[k]!, schemaMap, currentFile, `${instancePath}.${k}`),
+          ...validateNodeAgainstSchema(v, props[k]!, schemaMap, currentFile, `${instancePath}.${k}`, depth + 1),
         );
       } else if (schema.additionalProperties === false) {
         errors.push(`${instancePath}: unexpected additional property "${k}"`);
@@ -507,7 +517,7 @@ function validateNodeAgainstSchema(
     const variants = schema.oneOf as JsonSchemaNode[];
     let passCount = 0;
     for (const variant of variants) {
-      const subErrs = validateNodeAgainstSchema(value, variant, schemaMap, currentFile, instancePath);
+      const subErrs = validateNodeAgainstSchema(value, variant, schemaMap, currentFile, instancePath, depth + 1);
       if (subErrs.length === 0) passCount += 1;
     }
     if (passCount !== 1) {
@@ -519,7 +529,7 @@ function validateNodeAgainstSchema(
     const variants = schema.anyOf as JsonSchemaNode[];
     const anyPassed = variants.some(
       (variant) =>
-        validateNodeAgainstSchema(value, variant, schemaMap, currentFile, instancePath).length === 0,
+        validateNodeAgainstSchema(value, variant, schemaMap, currentFile, instancePath, depth + 1).length === 0,
     );
     if (!anyPassed) {
       errors.push(`${instancePath}: failed all anyOf variants`);

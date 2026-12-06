@@ -294,9 +294,12 @@ export function runContractsAudit(repoRoot = REPO_ROOT, changedFiles = null) {
     if (manifest.goldenVectors && typeof manifest.goldenVectors === 'object') {
       referenced.push(...Object.values(manifest.goldenVectors).filter((v) => typeof v === 'string'));
     }
+    const contractsPrefix = contractsDir.endsWith(path.sep) ? contractsDir : `${contractsDir}${path.sep}`;
     for (const relToContracts of referenced) {
-      const target = path.join(contractsDir, relToContracts);
-      if (!fs.existsSync(target)) {
+      const target = path.resolve(contractsDir, relToContracts);
+      if (!target.startsWith(contractsPrefix)) {
+        failures.push(`contracts/manifest.json path escapes contracts/ directory: ${relToContracts}`);
+      } else if (!fs.existsSync(target)) {
         failures.push(`contracts/manifest.json references missing file: contracts/${relToContracts}`);
       }
     }
