@@ -1,0 +1,134 @@
+import { describe, expect, test } from 'bun:test';
+
+const EXPECTED_TABLES = [
+  'courses',
+  'lectures',
+  'note_blocks',
+  'sync_ops',
+  'audio_objects',
+  'studio_preferences',
+] as const;
+
+const EXPECTED_STUDIO_PREF_COLUMNS = [
+  'summary_style',
+  'custom_summary_prompt',
+  'final_review_depth',
+  'capture_pace',
+  'mic_sensitivity',
+  'noise_suppression',
+  'auto_record_meetings',
+  'save_local_audio_backup',
+] as const;
+
+const SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
+  { name: 'Google API key', regex: /AIza[0-9A-Za-z\-_]{35}/ },
+  { name: 'GitHub PAT', regex: /gh[pousr]_[A-Za-z0-9_]{30,}/ },
+  { name: 'AWS Access Key', regex: /AKIA[0-9A-Z]{16}/ },
+  { name: 'Private Key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+  { name: 'OpenAI/Anthropic sk key', regex: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{28,}\b/ },
+];
+
+async function readRelativeText(relPath: string): Promise<string> {
+  const url = new URL(relPath, import.meta.url);
+  return Bun.file(url).text();
+}
+
+describe('Supabase Migrations & Cloudflare Config Static Security Verification', () => {
+  test('0001_keyleaf_core_schema.sql enforces ENABLE + FORCE RLS and all 4 auth.uid() policies on EVERY table', async () => {
+    const sql = await readRelativeText('../../supabase/migrations/0001_keyleaf_core_schema.sql');
+
+    // Discover every CREATE TABLE in the migration dynamically so no table can skip RLS.
+    const tableMatches = [...sql.matchAll(/CREATE\s+TABLE\s+public\.([a-z0-9_]+)/gi)];
+    const createdTables = tableMatches.map((m) => m[1]!.toLowerCase());
+    expect(createdTables.sort()).toEqual([...EXPECTED_TABLES].sort());
+
+    for (const table of createdTables) {
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+
+      for (const operation of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+        const policyPattern = new RegExp(
+          `CREATE\\s+POLICY\\s+[a-z0-9_]+\\s+ON\\s+public\\.${table}[\\s\\S]{0,160}?FOR\\s+${operation}\\s+TO\\s+authenticated[\\s\\S]{0,200}?auth\\.uid\\(\\)\\s*=\\s*user_id`,
+          'i',
+        );
+        expect(sql).toMatch(policyPattern);
+      }
+    }
+
+    // note_blocks invariants: status enum, base-62 sort_key CHECK + COLLATE "C", revision >= 1
+    expect(sql).toMatch(/sort_key\s+text\s+COLLATE\s+"C"\s+NOT\s+NULL/i);
+    expect(sql).toContain("sort_key ~ '^[0-9A-Za-z]{1,128}$' AND right(sort_key, 1) <> '0'");
+    expect(sql).toContain("status IN ('draft', 'stable', 'retracted', 'user_locked')");
+    expect(sql).toContain('revision integer NOT NULL DEFAULT 1 CHECK (revision >= 1)');
+
+    // sync_ops invariants: UNIQUE (user_id, client_op_id) + append-only GRANTs
+    expect(sql).toMatch(/UNIQUE\s*\(\s*user_id\s*,\s*client_op_id\s*\)/i);
+    expect(sql).toMatch(/GRANT\s+SELECT,\s+INSERT\s+ON\s+public\.sync_ops\s+TO\s+authenticated;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.sync_ops/i);
+
+    // audio_objects invariants: tenant-scoped r2_key, size_bytes, sha256_hex, duration_ms
+    expect(sql).toContain("r2_key = 'audio/' || user_id::text || '/' || lecture_id || '.ogg'");
+    expect(sql).toContain('sha256_hex');
+    expect(sql).toContain('size_bytes');
+    expect(sql).toContain('duration_ms');
+
+    // studio_preferences invariants: all 8 non-secret fields + zero secret columns
+    for (const column of EXPECTED_STUDIO_PREF_COLUMNS) {
+      expect(sql).toContain(column);
+    }
+    expect(sql).toContain('mic_sensitivity >= 0 AND mic_sensitivity <= 100');
+    expect(sql).toContain('char_length(custom_summary_prompt) <= 600');
+    expect(sql).not.toMatch(/\bapi_key\b|\bcf_access_client_secret\b/i);
+
+    // Deny anon access explicitly
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
+  });
+
+  test('0002_op_log_cas_and_rebalance.sql uses SECURITY INVOKER only, pg_advisory_xact_lock, user_locked CAS, and server rebalance', async () => {
+    const rawSql = await readRelativeText('../../supabase/migrations/0002_op_log_cas_and_rebalance.sql');
+    // Strip SQL line comments so assertions check executable DDL/PLpgSQL only.
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    // Zero SECURITY DEFINER functions anywhere in the migration!
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+
+    // All functions MUST declare SECURITY INVOKER and explicit search_path
+    const fnCount = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION/gi)].length;
+    const invokerCount = [...sql.matchAll(/SECURITY\s+INVOKER/gi)].length;
+    const searchPathCount = [...sql.matchAll(/SET\s+search_path\s*=\s*pg_catalog,\s*public/gi)].length;
+    expect(fnCount).toBe(4);
+    expect(invokerCount).toBe(fnCount);
+    expect(searchPathCount).toBe(fnCount);
+
+    // Required RPCs & invariants
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION public.apply_sync_op');
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION public.rebalance_lecture_sort_keys');
+    expect(sql).toContain('pg_advisory_xact_lock');
+    expect(sql).toContain("v_block.status = 'user_locked'");
+    expect(sql).toContain("'CONFLICT'::text");
+    expect(sql).toContain("'USER_LOCKED'::text");
+    expect(sql).toContain('rebalance_epoch');
+    expect(sql).toContain("'rebalance_lecture_keys'");
+    expect(sql).toContain("'system_rebalance'");
+  });
+
+  test('wrangler.jsonc & .dev.vars.example configure Workers Paid R2 cleanly with zero committed secrets', async () => {
+    const wrangler = await readRelativeText('../wrangler.jsonc');
+    const devVarsExample = await readRelativeText('../.dev.vars.example');
+
+    expect(wrangler).toContain('"R2_AUDIO"');
+    expect(wrangler).toContain('"cpu_ms": 30000');
+    expect(wrangler).not.toContain('GEMINI_API_KEY');
+    expect(wrangler).not.toContain('OPENAI_API_KEY');
+
+    for (const content of [wrangler, devVarsExample]) {
+      for (const pattern of SECRET_PATTERNS) {
+        expect(pattern.regex.test(content)).toBe(false);
+      }
+    }
+  });
+});

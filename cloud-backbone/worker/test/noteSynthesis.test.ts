@@ -1,0 +1,657 @@
+import { describe, expect, test } from 'bun:test';
+import { encodeBytesToBase64Url, type PublicJwk } from '../src/auth';
+import { createCloudBackboneWorker } from '../src/index';
+import {
+  NoteSynthesisModule,
+  type SynthesisContextBlock,
+} from '../src/noteSynthesis';
+import { InMemorySyncStorageBackend, OpLogSyncEngine } from '../src/opLogSync';
+import { InMemoryR2Bucket } from '../src/r2Audio';
+import {
+  CloudApiError,
+  USER_ERROR_MESSAGES,
+  validateUpstreamUrl,
+  type WorkerEnv,
+} from '../src/types';
+
+function buildValidOggOpusFixture(extraPayloadBytes: number = 128): Uint8Array<ArrayBuffer> {
+  const opusHead = new Uint8Array([
+    0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64,
+    0x01, 0x01, 0x38, 0x01, 0x80, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  const total = 28 + opusHead.byteLength + extraPayloadBytes;
+  const out = new Uint8Array(new ArrayBuffer(total));
+  out.set([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02], 0);
+  out[26] = 0x01;
+  out[27] = opusHead.byteLength;
+  out.set(opusHead, 28);
+  for (let i = 0; i < extraPayloadBytes; i += 1) {
+    out[28 + opusHead.byteLength + i] = i & 0xff;
+  }
+  return out;
+}
+
+const USER_A = '11111111-1111-4111-8111-111111111111';
+const TEST_ISSUER = 'https://keyleaf-test.supabase.co/auth/v1';
+const FIXED_NOW_MS = 1_796_000_000_000;
+const FIXED_NOW_SEC = Math.floor(FIXED_NOW_MS / 1000);
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+function buildMinimalWavFixture(): Uint8Array {
+  const wav = new Uint8Array(64);
+  // "RIFF"
+  wav.set([0x52, 0x49, 0x46, 0x46], 0);
+  // "WAVE"
+  wav.set([0x57, 0x41, 0x56, 0x45], 8);
+  // "fmt "
+  wav.set([0x66, 0x6d, 0x74, 0x20], 12);
+  // "data"
+  wav.set([0x64, 0x61, 0x74, 0x61], 36);
+  return wav;
+}
+
+async function createSignedTestAuth(): Promise<{
+  token: string;
+  publicJwk: PublicJwk;
+}> {
+  const pair = (await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  )) as CryptoKeyPair;
+  const pub = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey;
+  const publicJwk: PublicJwk = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: pub.x,
+    y: pub.y,
+    kid: 'router-test-key',
+    alg: 'ES256',
+    use: 'sig',
+  };
+  const h = encodeBytesToBase64Url(
+    new TextEncoder().encode(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: 'router-test-key' })),
+  );
+  const p = encodeBytesToBase64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        iss: TEST_ISSUER,
+        aud: 'authenticated',
+        sub: USER_A,
+        exp: FIXED_NOW_SEC + 3600,
+      }),
+    ),
+  );
+  const sig = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    pair.privateKey,
+    new TextEncoder().encode(`${h}.${p}`),
+  );
+  return {
+    token: `${h}.${p}.${encodeBytesToBase64Url(new Uint8Array(sig))}`,
+    publicJwk,
+  };
+}
+
+describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection & SSRF Defense', () => {
+  const sampleBlocks: SynthesisContextBlock[] = [
+    {
+      id: 'blk-locked',
+      sortKey: '0001V',
+      type: 'paragraph',
+      contentMd: 'User hand-edited formula: $T(n) = 2T(n/2) + O(n)$.',
+      status: 'user_locked',
+    },
+    {
+      id: 'blk-draft',
+      sortKey: '0002V',
+      type: 'paragraph',
+      contentMd: 'Initial draft summary.',
+      status: 'draft',
+    },
+  ];
+
+  test('routes audio/ogg natively to Gemini (zero transcode) and excludes user_locked blocks from AI mutations', async () => {
+    let transcoderCalled = false;
+    let observedMime = '';
+    let observedRedirect: RequestRedirect | undefined;
+
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      oggToWavTranscoder: async () => {
+        transcoderCalled = true;
+        return buildMinimalWavFixture();
+      },
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        observedRedirect = init?.redirect;
+        const payload = JSON.parse(String(init?.body)) as {
+          contents: Array<{ parts: Array<{ inline_data?: { mime_type: string } }> }>;
+        };
+        observedMime = payload.contents[0]?.parts[1]?.inline_data?.mime_type ?? '';
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Merge sort runs in O(n log n).',
+                        mutations: [
+                          {
+                            type: 'update',
+                            block: {
+                              id: 'blk-locked',
+                              type: 'paragraph',
+                              contentMd: 'AI attempted overwrite',
+                              status: 'stable',
+                            },
+                          },
+                          {
+                            type: 'retract',
+                            blockId: 'blk-locked',
+                            reason: 'duplicate',
+                          },
+                          {
+                            type: 'update',
+                            block: {
+                              id: 'blk-draft',
+                              type: 'paragraph',
+                              contentMd: 'Merge sort runs in $O(n \\log n)$ time.',
+                              status: 'stable',
+                            },
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const ogg = buildValidOggOpusFixture(80);
+    const result = await module.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-1',
+      provider: 'gemini',
+      audioOggBase64: bytesToBase64(ogg),
+      existingBlocks: sampleBlocks,
+    });
+
+    expect(transcoderCalled).toBe(false);
+    expect(observedMime).toBe('audio/ogg');
+    expect(observedRedirect).toBe('error');
+    expect(result.audioDeliveryMode).toBe('ogg_passthrough');
+    expect(result.verbatimTranscript).toBe('Merge sort runs in O(n log n).');
+    expect(result.skippedLockedBlockIds).toEqual(['blk-locked']);
+    expect(result.mutations).toHaveLength(1);
+    expect(result.mutations[0]?.type).toBe('update');
+    if (result.mutations[0]?.type === 'update') {
+      expect(result.mutations[0].block.id).toBe('blk-draft');
+    }
+  });
+
+  test('routes audio/ogg directly to OpenAI /v1/audio/transcriptions without transcoding', async () => {
+    let transcoderCalled = false;
+    let observedUrl = '';
+    let observedIsFormData = false;
+
+    const module = new NoteSynthesisModule({
+      openaiApiKey: 'test-openai-placeholder',
+      oggToWavTranscoder: async () => {
+        transcoderCalled = true;
+        return buildMinimalWavFixture();
+      },
+      fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        observedUrl = String(input);
+        observedIsFormData = init?.body instanceof FormData;
+        return new Response(
+          JSON.stringify({ text: 'Direct Ogg transcription without WAV transcode.' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const result = await module.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-1',
+      provider: 'openai_transcriptions',
+      audioOggBase64: bytesToBase64(buildValidOggOpusFixture(64)),
+      existingBlocks: sampleBlocks,
+    });
+
+    expect(transcoderCalled).toBe(false);
+    expect(observedUrl).toBe('https://api.openai.com/v1/audio/transcriptions');
+    expect(observedIsFormData).toBe(true);
+    expect(result.audioDeliveryMode).toBe('ogg_passthrough');
+    expect(result.verbatimTranscript).toBe('Direct Ogg transcription without WAV transcode.');
+  });
+
+  test('uses WAV transcode adapter ONLY for OpenAI Chat Completions input_audio and fails closed without adapter', async () => {
+    const oggBase64 = bytesToBase64(buildValidOggOpusFixture(64));
+
+    // Fails closed if no transcoder configured
+    const noTranscoderModule = new NoteSynthesisModule({
+      openaiApiKey: 'test-openai-placeholder',
+      fetchFn: (async () => {
+        throw new Error('fetch must not be called without WAV transcoder');
+      }) as typeof fetch,
+    });
+    await expect(
+      noTranscoderModule.synthesize({
+        action: 'chunk_synthesis',
+        lectureId: 'lec-1',
+        provider: 'openai_chat_input_audio',
+        audioOggBase64: oggBase64,
+        existingBlocks: sampleBlocks,
+      }),
+    ).rejects.toThrow(CloudApiError);
+
+    // Succeeds with transcoder -> sends format: 'wav'
+    let transcoderCalls = 0;
+    let observedFormat = '';
+    const withTranscoderModule = new NoteSynthesisModule({
+      openaiApiKey: 'test-openai-placeholder',
+      oggToWavTranscoder: async () => {
+        transcoderCalls += 1;
+        return buildMinimalWavFixture();
+      },
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          messages: Array<{ content: unknown }>;
+        };
+        const userParts = body.messages[1]?.content as Array<{
+          type: string;
+          input_audio?: { format: string };
+        }>;
+        observedFormat = userParts[1]?.input_audio?.format ?? '';
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verbatimTranscript: 'WAV transcoded segment.',
+                    mutations: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const result = await withTranscoderModule.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-1',
+      provider: 'openai_chat_input_audio',
+      audioOggBase64: oggBase64,
+      existingBlocks: sampleBlocks,
+    });
+
+    expect(transcoderCalls).toBe(1);
+    expect(observedFormat).toBe('wav');
+    expect(result.audioDeliveryMode).toBe('wav_transcode');
+  });
+
+  test('supports ask, polish, and rebuild actions while protecting user_locked blocks', async () => {
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: '',
+                        answerMd: 'The recurrence resolves to $O(n \\log n)$ by the Master Theorem.',
+                        citations: [{ label: 'Master Theorem', blockId: 'blk-locked', audioStartMs: 12000 }],
+                        mutations: [
+                          {
+                            type: 'replace',
+                            retractedBlockId: 'blk-locked',
+                            replacement: { id: 'blk-new', type: 'paragraph', contentMd: 'Illegal replace' },
+                          },
+                          {
+                            type: 'insert',
+                            afterBlockId: 'blk-draft',
+                            block: { id: 'blk-added', type: 'callout', calloutKind: 'exam_tip', contentMd: 'Check base case.' },
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+
+    const askRes = await module.synthesize({
+      action: 'ask',
+      lectureId: 'lec-1',
+      question: 'What is the complexity?',
+      existingBlocks: sampleBlocks,
+    });
+    expect(askRes.audioDeliveryMode).toBe('text_only');
+    expect(askRes.answerMd).toContain('Master Theorem');
+    expect(askRes.citations).toHaveLength(1);
+    expect(askRes.skippedLockedBlockIds).toEqual(['blk-locked']);
+    expect(askRes.mutations).toHaveLength(1);
+
+    const polishRes = await module.synthesize({
+      action: 'polish',
+      lectureId: 'lec-1',
+      existingBlocks: sampleBlocks,
+    });
+    expect(polishRes.skippedLockedBlockIds).toEqual(['blk-locked']);
+
+    const rebuildRes = await module.synthesize({
+      action: 'rebuild',
+      lectureId: 'lec-1',
+      fullTranscript: 'Full lecture transcript.',
+      existingBlocks: sampleBlocks,
+    });
+    expect(rebuildRes.skippedLockedBlockIds).toEqual(['blk-locked']);
+  });
+
+  test('blocks SSRF targets (non-HTTPS, private/loopback/metadata IPs, creds, unlisted hosts, path pivoting)', async () => {
+    const blockedUrls = [
+      'http://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      'file:///etc/passwd',
+      'https://127.0.0.1/v1/chat/completions',
+      'https://localhost/v1/chat/completions',
+      'https://10.0.0.1/v1/chat/completions',
+      'https://172.16.0.5/v1/chat/completions',
+      'https://192.168.1.1/v1/chat/completions',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://metadata.google.internal/computeMetadata/v1/',
+      'https://[::1]/v1/chat/completions',
+      'https://[::ffff:127.0.0.1]/v1/chat/completions',
+      'https://2130706433/v1/chat/completions',
+      'https://0x7f000001/v1/chat/completions',
+      'https://0177.0.0.1/v1/chat/completions',
+      'https://user:pass@api.openai.com/v1/chat/completions',
+      'https://api.openai.com:8443/v1/chat/completions',
+      'https://evil.example.com/v1/chat/completions',
+    ];
+
+    let fetchCalls = 0;
+    const module = new NoteSynthesisModule({
+      fetchFn: (async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+
+    for (const badUrl of blockedUrls) {
+      expect(() => validateUpstreamUrl(badUrl, ['generativelanguage.googleapis.com', 'api.openai.com'])).toThrow();
+      await expect(
+        module.synthesize({
+          action: 'polish',
+          lectureId: 'lec-1',
+          provider: 'openai_chat_input_audio',
+          upstreamUrl: badUrl,
+          existingBlocks: [],
+        }),
+      ).rejects.toThrow(CloudApiError);
+    }
+
+    // Even if someone passes a same-host non-synthesis path, NoteSynthesisModule blocks it!
+    await expect(
+      module.synthesize({
+        action: 'polish',
+        lectureId: 'lec-1',
+        provider: 'openai_chat_input_audio',
+        upstreamUrl: 'https://api.openai.com/v1/files',
+        existingBlocks: [],
+      }),
+    ).rejects.toThrow(CloudApiError);
+
+    expect(fetchCalls).toBe(0);
+  });
+});
+
+describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
+  test('enforces auth, strict CORS allowlist, body cap, sync/audio/synthesis routes, and blocks client upstreamUrl', async () => {
+    const auth = await createSignedTestAuth();
+    const backend = new InMemorySyncStorageBackend(() => FIXED_NOW_MS);
+    backend.seedLecture({ userId: USER_A, id: 'lec-router-1' });
+    const syncEngine = new OpLogSyncEngine(backend);
+    const bucket = new InMemoryR2Bucket();
+
+    const worker = createCloudBackboneWorker({
+      syncEngine,
+      jwksResolver: async () => ({ keys: [auth.publicJwk] }),
+      clock: () => FIXED_NOW_MS,
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Streamed note line.',
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+
+    const env: WorkerEnv = {
+      R2_AUDIO: bucket,
+      SUPABASE_ISSUER: TEST_ISSUER,
+      SUPABASE_AUDIENCE: 'authenticated',
+      ALLOWED_ORIGINS: 'https://app.keyleaf.dev,*',
+      MAX_JSON_BODY_BYTES: '4096',
+      MAX_AUDIO_UPLOAD_BYTES: '4096',
+      GEMINI_API_KEY: 'test-gemini-placeholder',
+    };
+
+    // 1. Public health check
+    const health = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/health', {
+        headers: { Origin: 'https://app.keyleaf.dev' },
+      }),
+      env,
+    );
+    expect(health.status).toBe(200);
+    expect(health.headers.get('access-control-allow-origin')).toBe('https://app.keyleaf.dev');
+    expect(health.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // 2. Disallowed CORS origin rejected (even though '*' was in ALLOWED_ORIGINS, wildcard is ignored!)
+    const badCors = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/health', {
+        headers: { Origin: 'https://evil.example.com' },
+      }),
+      env,
+    );
+    expect(badCors.status).toBe(403);
+    expect(badCors.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 3. Unauthenticated protected route -> 401
+    const unauth = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/sync/ops', { method: 'GET' }),
+      env,
+    );
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get('www-authenticate')).toBe('Bearer');
+
+    // 4. Authenticated sync push + pull + rebalance
+    const pushRes = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/sync/ops', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ops: [
+            {
+              clientOpId: 'router-op-1',
+              lectureId: 'lec-router-1',
+              entityId: 'blk-r1',
+              opKind: 'insert_block',
+              actor: 'user',
+              payload: { sortKey: 'V', contentMd: 'Router note' },
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(pushRes.status).toBe(200);
+
+    const rebalanceRes = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/sync/rebalance', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ lectureId: 'lec-router-1' }),
+      }),
+      env,
+    );
+    expect(rebalanceRes.status).toBe(200);
+
+    // 5. Authenticated R2 upload + 206 Range download
+    const ogg = buildValidOggOpusFixture(100);
+    const putAudio = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/audio/lec-router-1', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'audio/ogg',
+        },
+        body: ogg,
+      }),
+      env,
+    );
+    expect(putAudio.status).toBe(201);
+
+    const getRange = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/audio/lec-router-1', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          Range: 'bytes=0-15',
+        },
+      }),
+      env,
+    );
+    expect(getRange.status).toBe(206);
+    expect(getRange.headers.get('content-range')).toBe(`bytes 0-15/${ogg.byteLength}`);
+
+    // 6. Encoded path traversal on /v1/audio/:lectureId rejected with 400
+    const traversal = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/audio/%2e%2e%2fsecret', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${auth.token}` },
+      }),
+      env,
+    );
+    expect(traversal.status).toBe(400);
+
+    // 7. Authenticated synthesis SSE stream
+    const sseRes = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({ lectureId: 'lec-router-1', existingBlocks: [] }),
+      }),
+      env,
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+    const sseText = await sseRes.text();
+    expect(sseText).toContain('event: mutations');
+    expect(sseText).toContain('event: done');
+
+    // 8. Client attempting to inject upstreamUrl is rejected immediately with 400
+    const ssrfAttempt = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          lectureId: 'lec-router-1',
+          upstreamUrl: 'https://169.254.169.254/latest/meta-data/',
+          existingBlocks: [],
+        }),
+      }),
+      env,
+    );
+    expect(ssrfAttempt.status).toBe(400);
+
+    // 9. Oversized JSON body rejected with 413
+    const hugeRes = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/sync/ops', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ops: [], pad: 'x'.repeat(5000) }),
+      }),
+      env,
+    );
+    expect(hugeRes.status).toBe(413);
+  });
+
+  test('all USER_ERROR_MESSAGES contain zero banned jargon and zero emojis per contracts/lexicon/ux-rules.json', async () => {
+    const lexiconUrl = new URL('../../../contracts/lexicon/ux-rules.json', import.meta.url);
+    const lexicon = (await Bun.file(lexiconUrl).json()) as {
+      bannedJargon: Array<{ term: string; source: string; flags: string }>;
+      bannedEmoji: { source: string; flags: string };
+    };
+
+    const emojiRegex = new RegExp(lexicon.bannedEmoji.source, lexicon.bannedEmoji.flags);
+    const jargonRules = lexicon.bannedJargon.map((rule) => ({
+      term: rule.term,
+      regex: new RegExp(rule.source, rule.flags),
+    }));
+
+    for (const [code, message] of Object.entries(USER_ERROR_MESSAGES)) {
+      expect(emojiRegex.test(message)).toBe(false);
+      for (const rule of jargonRules) {
+        if (rule.regex.test(message)) {
+          throw new Error(`USER_ERROR_MESSAGES.${code} leaked banned jargon "${rule.term}": ${message}`);
+        }
+      }
+    }
+  });
+});
