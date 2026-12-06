@@ -1,0 +1,4 @@
+// Keyleaf Apple Release Version Config (SemVer Lockstep)
+// Update via `node scripts/bump-version.mjs <X.Y.Z>` — never hand-edit independently.
+MARKETING_VERSION = 1.5.0
+CURRENT_PROJECT_VERSION = 1
