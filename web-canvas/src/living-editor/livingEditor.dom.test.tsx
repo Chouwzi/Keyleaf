@@ -5845,4 +5845,236 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       }),
     );
   });
+
+  it('defers AI update targeting the composing block during compositionstart..compositionend and flushes atomically right after compositionend', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_telex_1', sortKey: 'V', contentMd: 'Draft intro', status: 'draft' });
+    const b2 = makeBlock({ id: 'b2', lectureId: 'lec_telex_1', sortKey: 'W', contentMd: 'Sibling draft', status: 'draft' });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_telex_1"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1, b2], null);
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    // Cursor inside b1 and IME composition starts (before any text transaction fires)
+    await act(async () => {
+      capturedEditor!.commands.setTextSelection(3);
+      view.dom.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    });
+
+    const b1Updated = { ...b1, contentMd: 'AI updated intro', revision: 2 };
+    const b2Updated = { ...b2, contentMd: 'AI updated sibling', revision: 2 };
+
+    await renderWith([b1Updated, b2Updated], {
+      lectureId: 'lec_telex_1',
+      revision: 2,
+      mutations: [
+        { type: 'update', block: b1Updated },
+        { type: 'update', block: b2Updated },
+      ],
+    });
+
+    // Sibling block b2 updates immediately, while composing block b1 is strictly deferred!
+    expect(container.querySelector('[data-block-id="b2"]')?.textContent).toContain('AI updated sibling');
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('Draft intro');
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).not.toContain('AI updated intro');
+
+    // Once compositionend fires (with no user edit committed), deferred patch flushes atomically
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    });
+
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('AI updated intro');
+  });
+
+  it('preserves Vietnamese Telex diacritics and user_locked when AI patches arrive during compositionstart..compositionend', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onEditBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_telex_2', sortKey: 'V', contentMd: 'Học ', status: 'draft' });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_telex_2"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1], null);
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    // Start Vietnamese Telex composition at end of b1 BEFORE any text is inserted
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      capturedEditor!.commands.setTextSelection(b1End);
+      view.dom.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    });
+
+    // Competing AI update + retract arrive BEFORE user commits Telex diacritic
+    await renderWith([b1], {
+      lectureId: 'lec_telex_2',
+      revision: 2,
+      mutations: [
+        { type: 'update', block: { ...b1, contentMd: 'AI overwrite before diacritic', revision: 2 } },
+      ],
+    });
+    await renderWith([b1], {
+      lectureId: 'lec_telex_2',
+      revision: 3,
+      mutations: [{ type: 'retract', blockId: 'b1', reason: 'AI retract' }],
+    });
+
+    // User's composing block was untouched during composition
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('Học ');
+    expect(container.querySelector('[data-block-id="b1"]')?.textContent).not.toContain('AI overwrite');
+
+    // User finishes Telex composition with Vietnamese diacritics
+    await act(async () => {
+      const b1End = capturedEditor!.state.doc.child(0).nodeSize - 1;
+      view.dispatch(capturedEditor!.state.tr.insertText('tiếng Việt', b1End));
+    });
+
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      vi.advanceTimersByTime(320);
+    });
+
+    const b1El = container.querySelector('[data-block-id="b1"]');
+    expect(b1El).not.toBeNull();
+    expect(b1El?.getAttribute('data-block-status')).toBe('user_locked');
+    expect(extractBlockContentMd(capturedEditor!.state.doc.child(0)).contentMd).toBe('Học tiếng Việt');
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_telex_2',
+        blockId: 'b1',
+        contentMd: 'Học tiếng Việt',
+      }),
+    );
+  });
+
+  it('flushes causally dependent deferred replace and insert atomically once view.composing clears after compositionend', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    const b1 = makeBlock({ id: 'b1', lectureId: 'lec_telex_3', sortKey: 'V', contentMd: 'Original', status: 'draft' });
+    const b1V2 = makeBlock({ id: 'b1_v2', lectureId: 'lec_telex_3', sortKey: 'V', contentMd: 'Replaced', status: 'stable', revision: 2 });
+    const bAfter = makeBlock({ id: 'b_after', lectureId: 'lec_telex_3', sortKey: 'W', contentMd: 'Follow up', status: 'stable', revision: 2 });
+
+    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_telex_3"
+            revision={pendingPatch?.revision ?? 1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={pendingPatch}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onPatchConsumed={() => {
+              void renderWith(blocks, null);
+            }}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith([b1], null);
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+    expect(capturedEditor).toBeDefined();
+    const view = capturedEditor!.view;
+
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    await act(async () => {
+      capturedEditor!.commands.setTextSelection(2);
+      view.dom.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    });
+
+    await renderWith([b1V2, bAfter], {
+      lectureId: 'lec_telex_3',
+      revision: 2,
+      mutations: [
+        { type: 'replace', retractedBlockId: 'b1', replacement: b1V2 },
+        { type: 'insert', block: bAfter, afterBlockId: 'b1_v2' },
+      ],
+    });
+
+    // Neither mutation applies while composing
+    expect(container.querySelector('[data-block-id="b1"]')).not.toBeNull();
+    expect(container.querySelector('[data-block-id="b1_v2"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_after"]')).toBeNull();
+
+    // WebKit/Chromium quirk: compositionend fires 1 tick before view.composing flips false
+    await act(async () => {
+      view.dom.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-block-id="b1_v2"]')).toBeNull();
+
+    Object.defineProperty(view, 'composing', { value: false, configurable: true });
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+    });
+
+    const ids = Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+      el.getAttribute('data-block-id'),
+    );
+    expect(ids).toEqual(['b1_v2', 'b_after']);
+  });
 });
