@@ -1,0 +1,60 @@
+name: Weekly Agent & Repo Hygiene
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Harness Freshness & Stale Branch Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run harness lint and hook self-tests
+        run: |
+          node scripts/verify.mjs --harness
+          node scripts/harness.test.mjs
+
+      - name: Audit stale remote branches (>14 days old)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CUTOFF="$(date -d '14 days ago' +%s)"
+          {
+            echo "### Weekly VoiceNote Harness & Branch Hygiene"
+            echo ""
+            echo "Harness lint and hook tests passed on \`develop\`."
+            echo ""
+            echo "#### Stale Branches (>14 days without commits)"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          STALE_FOUND="0"
+          while read -r ref ts date_str; do
+            short="${ref#refs/remotes/origin/}"
+            case "$short" in
+              HEAD|main|develop) continue ;;
+            esac
+            if [ "$ts" -lt "$CUTOFF" ]; then
+              echo "- \`$short\` (last commit: $date_str)" >> "$GITHUB_STEP_SUMMARY"
+              STALE_FOUND="1"
+            fi
+          done < <(git for-each-ref --format='%(refname) %(committerdate:unix) %(committerdate:short)' refs/remotes/origin)
+
+          if [ "$STALE_FOUND" = "0" ]; then
+            echo "No stale branches found." >> "$GITHUB_STEP_SUMMARY"
+          fi

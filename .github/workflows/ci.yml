@@ -1,0 +1,478 @@
+name: VoiceNote CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+    branches:
+      - main
+      - develop
+      - 'release/**'
+  push:
+    branches:
+      - main
+      - develop
+      - 'release/**'
+      - 'hotfix/**'
+  workflow_dispatch:
+    inputs:
+      run_all:
+        description: 'Run full polyglot verification matrix across all surfaces'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: '1.3.14'
+  NODE_VERSION: '22'
+  OPUS_TAG: 'v1.5.2'
+
+jobs:
+  gitflow-policy:
+    name: Gitflow & PR Policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Enforce Gitflow branch matrix, Conventional PR title, and scope advisory
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const head = pr.head.ref;
+            const base = pr.base.ref;
+            const title = (pr.title || '').trim();
+
+            core.info(`PR #${pr.number}: ${head} -> ${base}`);
+            core.info(`Title: ${title}`);
+
+            // 1. Gitflow source -> target matrix
+            let flowValid = false;
+            let flowError = '';
+
+            if (base === 'main') {
+              if (/^(release|hotfix)\/[a-zA-Z0-9._-]+$/.test(head)) {
+                flowValid = true;
+              } else {
+                flowError = `PRs targeting 'main' MUST come from 'release/*' or 'hotfix/*' (got '${head}').`;
+              }
+            } else if (base === 'develop') {
+              if (/^(feature|fix|bugfix|chore|docs|refactor|test|release|hotfix|backmerge|dependabot)\/[a-zA-Z0-9._/-]+$/.test(head)) {
+                flowValid = true;
+              } else {
+                flowError = `PRs targeting 'develop' MUST come from a Gitflow branch (feature/*, fix/*, bugfix/*, chore/*, docs/*, refactor/*, test/*, release/*, hotfix/*, backmerge/*; got '${head}').`;
+              }
+            } else if (/^release\//.test(base)) {
+              if (/^(fix|bugfix|hotfix|chore|docs)\/[a-zA-Z0-9._/-]+$/.test(head)) {
+                flowValid = true;
+              } else {
+                flowError = `PRs targeting '${base}' MUST come from fix/*, bugfix/*, hotfix/*, chore/*, or docs/* (got '${head}').`;
+              }
+            } else {
+              flowValid = true;
+            }
+
+            // 2. Conventional Commit PR title
+            const titleRegex = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?(!)?: .{3,}$/;
+            const mergeTitleRegex = /^Merge\b/;
+            const titleValid = titleRegex.test(title) || mergeTitleRegex.test(title);
+
+            // 3. Scope & hot-file advisory
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const fileNames = files.map((f) => f.filename);
+            const hotFilesTouched = fileNames.filter((f) =>
+              f === 'web-canvas/src/bridge-client/types.ts' ||
+              f.startsWith('android-app/core-model/') ||
+              f === 'web-canvas/src/workspace-views/WorkspaceShell.tsx' ||
+              f === 'web-canvas/src/styles/tokens.css' ||
+              f === 'web-canvas/src/styles/editor.css' ||
+              f === 'tests/e2e/fixtures/lexicon/ux-rules.ts'
+            );
+
+            await core.summary
+              .addHeading('Gitflow & PR Policy Check', 3)
+              .addTable([
+                [{ data: 'Check', header: true }, { data: 'Status', header: true }, { data: 'Details', header: true }],
+                ['Branch Direction', flowValid ? 'PASS' : 'FAIL', `\`${head}\` -> \`${base}\``],
+                ['PR Title (Conventional)', titleValid ? 'PASS' : 'FAIL', `\`${title}\``],
+                ['PR File Count', fileNames.length <= 25 ? 'OK' : 'LARGE (>25)', `${fileNames.length} files changed`],
+                ['Hot/Contract Files', hotFilesTouched.length === 0 ? 'None' : 'REVIEW CAREFULLY', hotFilesTouched.join(', ') || 'None'],
+              ])
+              .write();
+
+            const failures = [];
+            if (!flowValid) failures.push(flowError);
+            if (!titleValid) {
+              failures.push(
+                `PR title "${title}" does not match Conventional Commits: <type>(<scope>): <summary> (types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert).`
+              );
+            }
+            if (failures.length > 0) {
+              core.setFailed(failures.join('\n'));
+            }
+
+  changes:
+    name: Detect Changed Surfaces
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.detect.outputs.web }}
+      extension: ${{ steps.detect.outputs.extension }}
+      e2e: ${{ steps.detect.outputs.e2e }}
+      android: ${{ steps.detect.outputs.android }}
+      force_all: ${{ steps.detect.outputs.force_all }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine affected surfaces
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          FORCE_ALL="false"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.run_all }}" = "true" ]; then
+            FORCE_ALL="true"
+          elif [ "${{ github.base_ref }}" = "main" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            FORCE_ALL="true"
+          elif [[ "${{ github.ref }}" == refs/heads/release/* ]] || [[ "${{ github.ref }}" == refs/heads/hotfix/* ]]; then
+            FORCE_ALL="true"
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+            CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA")"
+            else
+              FORCE_ALL="true"
+              CHANGED=""
+            fi
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          if echo "$CHANGED" | grep -Eq '^\.github/workflows/ci\.yml$'; then
+            FORCE_ALL="true"
+          fi
+
+          WEB="false"
+          EXT="false"
+          E2E="false"
+          ANDROID="false"
+
+          if [ "$FORCE_ALL" = "true" ]; then
+            WEB="true"
+            EXT="true"
+            E2E="true"
+            ANDROID="true"
+          else
+            echo "$CHANGED" | grep -Eq '^web-canvas/' && WEB="true" || true
+            echo "$CHANGED" | grep -Eq '^(chrome-extension/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
+            echo "$CHANGED" | grep -Eq '^(tests/e2e/|web-canvas/)' && E2E="true" || true
+            echo "$CHANGED" | grep -Eq '^android-app/' && ANDROID="true" || true
+          fi
+
+          echo "web=$WEB" >> "$GITHUB_OUTPUT"
+          echo "extension=$EXT" >> "$GITHUB_OUTPUT"
+          echo "e2e=$E2E" >> "$GITHUB_OUTPUT"
+          echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
+          echo "force_all=$FORCE_ALL" >> "$GITHUB_OUTPUT"
+
+  harness:
+    name: Harness & Agent-Repo Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run architectural, doc-freshness, version-sync & security lint
+        run: node scripts/verify.mjs --harness
+
+      - name: Run harness & hook unit tests
+        run: node scripts/harness.test.mjs
+
+  web-canvas:
+    name: Web Canvas (Typecheck, Vitest, Build)
+    needs: changes
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
+
+      - name: Install dependencies
+        working-directory: web-canvas
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: web-canvas
+        run: bun run typecheck
+
+      - name: Run Vitest unit, UX audit & line-ceiling suite
+        working-directory: web-canvas
+        run: bun run test
+
+      - name: Build production bundle
+        working-directory: web-canvas
+        run: bun run build
+
+  chrome-extension:
+    name: Chrome Extension (MV3 Checks)
+    needs: changes
+    if: needs.changes.outputs.extension == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run MV3 extension verification suite
+        run: node chrome-extension/extension.test.mjs
+
+      - name: Verify clean extension zip packaging
+        run: |
+          set -euo pipefail
+          cd chrome-extension
+          zip -r "$RUNNER_TEMP/voicenote-chrome-extension-ci.zip" . \
+            -x "extension.test.mjs" "README.md" "*.DS_Store"
+          unzip -l "$RUNNER_TEMP/voicenote-chrome-extension-ci.zip"
+
+  web-e2e:
+    name: Web E2E & E2E Typecheck
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-e2e-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock', 'tests/e2e/bun.lock') }}
+          restore-keys: |
+            bun-e2e-${{ runner.os }}-
+
+      - name: Install web-canvas and tests/e2e dependencies
+        run: |
+          bun install --cwd web-canvas --frozen-lockfile
+          bun install --cwd tests/e2e --frozen-lockfile
+
+      - name: Typecheck tests/e2e suite
+        working-directory: tests/e2e
+        run: bun run typecheck
+
+      - name: Build web-canvas for Playwright preview server
+        working-directory: web-canvas
+        run: bun run build
+
+      - name: Cache Playwright Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+
+      - name: Install Playwright Chromium
+        working-directory: web-canvas
+        run: bunx playwright install chromium --with-deps
+
+      - name: Run web-canvas Playwright browser suite
+        working-directory: web-canvas
+        run: bunx playwright test --project=tablet-landscape
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-e2e-report
+          path: |
+            web-canvas/test-results
+            web-canvas/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
+
+  android:
+    name: Android (Kotlin Tests & NDK/Opus APK)
+    needs: changes
+    if: needs.changes.outputs.android == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun (build WebView assets for APK)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Build web-canvas into Android WebView assets
+        working-directory: web-canvas
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install pinned Android SDK, NDK 27 & CMake 3.22.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_MANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDK_MANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
+            "cmake;3.22.1"
+
+      - name: Cache xiph/opus v1.5.2 source
+        id: opus-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/opus
+          key: xiph-opus-${{ env.OPUS_TAG }}
+
+      - name: Fetch xiph/opus v1.5.2 source if cache miss
+        if: steps.opus-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ env.OPUS_TAG }}" https://github.com/xiph/opus.git "${{ runner.temp }}/opus"
+
+      - name: Run Android unit tests and assemble Debug APK
+        working-directory: android-app
+        env:
+          OPUS_SOURCE_DIR: ${{ runner.temp }}/opus
+        run: |
+          chmod +x gradlew
+          ./gradlew \
+            :core-model:test \
+            :notebook-store:testDebugUnitTest \
+            :ai-pipeline:testDebugUnitTest \
+            :audio-playback:testDebugUnitTest \
+            :audio-capture:testDebugUnitTest \
+            :app:testDebugUnitTest \
+            :app:assembleDebug \
+            --no-daemon --stacktrace
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - gitflow-policy
+      - changes
+      - harness
+      - web-canvas
+      - chrome-extension
+      - web-e2e
+      - android
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate all CI job statuses
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RES_GITFLOW: ${{ needs.gitflow-policy.result }}
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_HARNESS: ${{ needs.harness.result }}
+          RES_WEB: ${{ needs.web-canvas.result }}
+          RES_EXT: ${{ needs.chrome-extension.result }}
+          RES_E2E: ${{ needs.web-e2e.result }}
+          RES_ANDROID: ${{ needs.android.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### VoiceNote CI Gate Summary"
+            echo ""
+            echo "| Job | Result |"
+            echo "| :--- | :--- |"
+            echo "| Gitflow & PR Policy | \`$RES_GITFLOW\` |"
+            echo "| Detect Changed Surfaces | \`$RES_CHANGES\` |"
+            echo "| Harness & Agent-Repo Lint | \`$RES_HARNESS\` |"
+            echo "| Web Canvas | \`$RES_WEB\` |"
+            echo "| Chrome Extension | \`$RES_EXT\` |"
+            echo "| Web E2E & Typecheck | \`$RES_E2E\` |"
+            echo "| Android (Unit + APK) | \`$RES_ANDROID\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$RES_CHANGES" != "success" ] || [ "$RES_HARNESS" != "success" ]; then
+            echo "Mandatory core checks (changes / harness) did not succeed."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RES_GITFLOW" != "success" ]; then
+            echo "Gitflow & PR Policy check failed."
+            exit 1
+          fi
+
+          for pair in \
+            "web-canvas:$RES_WEB" \
+            "chrome-extension:$RES_EXT" \
+            "web-e2e:$RES_E2E" \
+            "android:$RES_ANDROID"; do
+            name="${pair%%:*}"
+            res="${pair##*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "Surface check '$name' failed with status '$res'."
+              exit 1
+            fi
+          done
+
+          echo "CI Gate PASSED."

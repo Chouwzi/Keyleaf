@@ -1,0 +1,25 @@
+# VoiceNote Code Ownership (4-Developer Vibe-Coding Team)
+# Collaborators currently on repo: @Chouwzi, @ThienNguyen0210, @Baong123 (+4th teammate when added).
+# Update surface lines below as the team splits feature ownership.
+
+# Default owner for governance, CI/CD, and agent harness
+* @Chouwzi
+
+# Core architecture, Gitflow governance, CI/CD, and Agent-First rules
+/AGENTS.md @Chouwzi
+/CLAUDE.md @Chouwzi
+/.agents/ @Chouwzi
+/.githooks/ @Chouwzi
+/.github/ @Chouwzi
+/scripts/ @Chouwzi
+
+# Shared wire contract (requires cross-surface review)
+/web-canvas/src/bridge-client/types.ts @Chouwzi
+/android-app/core-model/ @Chouwzi
+/tests/e2e/fixtures/lexicon/ux-rules.ts @Chouwzi
+
+# Surface review pools (add/refine per teammate specialization)
+/web-canvas/ @Chouwzi @ThienNguyen0210 @Baong123
+/android-app/ @Chouwzi @ThienNguyen0210 @Baong123
+/chrome-extension/ @Chouwzi @ThienNguyen0210 @Baong123
+/tests/e2e/ @Chouwzi @ThienNguyen0210 @Baong123

@@ -1,0 +1,27 @@
+---
+description: Scoped Agent Rules for chrome-extension (Manifest V3 Google Meet Companion)
+---
+
+# `chrome-extension/` — Agent Guide
+
+Read root `AGENTS.md` first. These rules apply to every change inside `chrome-extension/`.
+
+## Toolchain & Verification
+- **Zero npm dependencies:** Pure vanilla JS + CSS + HTML targeting Chrome **Manifest V3**.
+- Verification command (runs in <1s):
+  ```bash
+  node chrome-extension/extension.test.mjs
+  ```
+
+## Architecture & Files
+- `manifest.json` — MV3 manifest (`sidePanel`, `storage`, `activeTab`, `scripting`; host permissions scoped to Google Meet and `127.0.0.1:5173` / `localhost:5173`).
+- `background.js` — Service worker opening the Side Panel synchronously and deduplicating/relaying Meet captions.
+- `meet-content.js` & `meet-content.css` — Content script on `https://meet.google.com/*` for live caption extraction.
+- `sidepanel.html`, `sidepanel.js`, `sidepanel.css` — Companion UI connecting to the local VoiceNote web canvas.
+- `extension.test.mjs` — 8 deterministic verification checks (manifest schema, `node --check`, zero emojis, zero banned jargon cross-checked against `tests/e2e/fixtures/lexicon/ux-rules.ts`, touch targets `>= 44px`, reduced motion, relay logic).
+
+## Hard Invariants
+1. **Minimal Permissions:** Never add broad host permissions (`<all_urls>`, `https://*/*`) or unnecessary Chrome APIs without explicit security review.
+2. **Shared UX Lexicon:** All strings in `manifest.json`, `sidepanel.html`, `sidepanel.js`, and `meet-content.js` must pass the shared zero-emoji and zero-jargon rules from `tests/e2e/fixtures/lexicon/ux-rules.ts`.
+3. **Version Sync:** `manifest.json` `version` must stay identical to `web-canvas/package.json`, `tests/e2e/package.json`, and `android-app/app/build.gradle.kts`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
+4. **Clean Packaging:** Keep test files (`extension.test.mjs`) and dev notes excluded from release zip packages (handled by `.github/workflows/release.yml`).

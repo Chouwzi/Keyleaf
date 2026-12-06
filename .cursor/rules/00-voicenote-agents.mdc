@@ -1,0 +1,17 @@
+---
+description: VoiceNote Agent-First Constitution pointer for Cursor (Single Source of Truth in AGENTS.md)
+globs:
+alwaysApply: true
+---
+
+# VoiceNote Cursor Rule Pointer
+
+Read and follow `AGENTS.md` at the repository root before editing code, running git commands, or opening pull requests.
+
+When working inside a specific surface, also read its scoped guide:
+- `web-canvas/AGENTS.md`
+- `android-app/AGENTS.md`
+- `chrome-extension/AGENTS.md`
+- `tests/e2e/AGENTS.md`
+
+Always run `node scripts/verify.mjs` and inspect fresh output before claiming completion or pushing a branch.

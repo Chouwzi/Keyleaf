@@ -1,0 +1,192 @@
+name: VoiceNote Release CD
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (e.g. v1.6.0) to package and publish'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: '1.3.14'
+  NODE_VERSION: '22'
+  OPUS_TAG: 'v1.5.2'
+
+jobs:
+  verify-release:
+    name: Verify Release Tag & Version Parity
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Validate tag is an ancestor of origin/main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --depth=50 || git fetch origin main
+          TAG_COMMIT="$(git rev-parse "${{ steps.meta.outputs.tag }}^{commit}")"
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" origin/main; then
+            echo "ERROR: Tag ${{ steps.meta.outputs.tag }} ($TAG_COMMIT) is NOT on main. Releases must be tagged on main."
+            exit 1
+          fi
+
+      - name: Verify 4-file SemVer lockstep and harness lint
+        run: node scripts/verify.mjs --release "${{ steps.meta.outputs.tag }}"
+
+  package-release:
+    name: Build Release Artifacts (Web, Extension, Android APK)
+    needs: verify-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-release.outputs.tag }}
+
+      - name: Set up Node.js & Bun
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Verify & build Web Canvas bundle
+        working-directory: web-canvas
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test
+          bun run build
+
+      - name: Verify & package Chrome Extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.verify-release.outputs.tag }}"
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          node chrome-extension/extension.test.mjs
+          (cd web-canvas/dist && zip -r "$RUNNER_TEMP/release-assets/voicenote-web-${TAG}.zip" .)
+          (cd chrome-extension && zip -r "$RUNNER_TEMP/release-assets/voicenote-chrome-extension-${TAG}.zip" . \
+            -x "extension.test.mjs" "README.md" "*.DS_Store")
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK, NDK 27 & CMake 3.22.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_MANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDK_MANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
+            "cmake;3.22.1"
+
+      - name: Cache xiph/opus v1.5.2 source
+        id: opus-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/opus
+          key: xiph-opus-${{ env.OPUS_TAG }}
+
+      - name: Fetch xiph/opus v1.5.2 source
+        if: steps.opus-cache.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch "${{ env.OPUS_TAG }}" https://github.com/xiph/opus.git "${{ runner.temp }}/opus"
+
+      - name: Build Android APK
+        working-directory: android-app
+        env:
+          OPUS_SOURCE_DIR: ${{ runner.temp }}/opus
+          TAG: ${{ needs.verify-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :core-model:test testDebugUnitTest :app:assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/release-assets/voicenote-android-${TAG}-debug.apk"
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ needs.verify-release.outputs.tag }}
+          path: ${{ runner.temp }}/release-assets/*
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify-release, package-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-release.outputs.tag }}
+
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-${{ needs.verify-release.outputs.tag }}
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "VoiceNote $TAG" \
+              --generate-notes
+          fi
