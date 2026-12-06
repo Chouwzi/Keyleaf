@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.ForegroundInfo
 import com.voicenote.app.MainActivity
@@ -157,6 +159,13 @@ object CaptureNotificationFactory {
         return builder.build()
     }
 
+    internal fun syncForegroundServiceType(sdkInt: Int = Build.VERSION.SDK_INT): Int =
+        if (sdkInt >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+
     fun buildSyncForegroundInfo(context: Context): ForegroundInfo {
         ensureChannels(context)
         val notification = NotificationCompat.Builder(context, SYNC_CHANNEL_ID)
@@ -166,7 +175,12 @@ object CaptureNotificationFactory {
             .setOngoing(true)
             .setSilent(true)
             .build()
-        return ForegroundInfo(SYNC_NOTIFICATION_ID, notification)
+        val serviceType = syncForegroundServiceType()
+        return if (serviceType != 0) {
+            ForegroundInfo(SYNC_NOTIFICATION_ID, notification, serviceType)
+        } else {
+            ForegroundInfo(SYNC_NOTIFICATION_ID, notification)
+        }
     }
 
     private fun serviceActionPendingIntent(

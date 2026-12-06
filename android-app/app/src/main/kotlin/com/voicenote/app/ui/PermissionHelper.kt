@@ -13,7 +13,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import androidx.core.net.toUri
 import com.voicenote.app.bridge.PermissionKind
 import com.voicenote.core.model.AppTheme
 import com.voicenote.core.model.PermissionStatus
@@ -98,13 +97,7 @@ class PermissionHelper(
     }
 
     private fun requestUnrestrictedBattery() {
-        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-            data = "package:${activity.packageName}".toUri()
-        }
-        val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-        if (!launchSafeSettings(directIntent)) {
-            launchSafeSettings(fallbackIntent)
-        }
+        launchSafeSettings(buildBatterySettingsIntent())
     }
 
     private fun requestAllMissing() {
@@ -165,5 +158,13 @@ class PermissionHelper(
             settingsActivityLauncher.launch(intent)
             true
         }.getOrDefault(false)
+    }
+
+    companion object {
+        internal fun batterySettingsAction(): String =
+            Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+
+        internal fun buildBatterySettingsIntent(): Intent =
+            Intent(batterySettingsAction())
     }
 }

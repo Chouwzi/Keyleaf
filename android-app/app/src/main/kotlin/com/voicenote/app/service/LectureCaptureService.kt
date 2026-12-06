@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
-import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -15,7 +14,6 @@ import kotlinx.coroutines.launch
 
 class LectureCaptureService : LifecycleService() {
 
-    private var wakeLock: PowerManager.WakeLock? = null
     private var statusObserverJob: Job? = null
     private var activeCourseName: String = "Lecture"
     private var lastElapsedSecond: Long = -1L
@@ -34,7 +32,6 @@ class LectureCaptureService : LifecycleService() {
                     activeCourseName = courseName
                 }
                 observedActiveCapture = false
-                acquireWakeLock()
                 val initialNotification = CaptureNotificationFactory.buildCaptureNotification(
                     context = this,
                     courseName = activeCourseName,
@@ -137,31 +134,13 @@ class LectureCaptureService : LifecycleService() {
         }
     }
 
-    private fun acquireWakeLock() {
-        val powerManager = getSystemService(PowerManager::class.java) ?: return
-        val current = wakeLock
-        if (current != null && current.isHeld) return
-        val lock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
-            setReferenceCounted(false)
-            acquire(WAKE_LOCK_TIMEOUT_MS)
-        }
-        wakeLock = lock
-    }
-
-    private fun releaseWakeLock() {
-        val lock = wakeLock ?: return
-        runCatching {
-            if (lock.isHeld) {
-                lock.release()
-            }
-        }
-        wakeLock = null
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForegroundAndSelf()
     }
 
     private fun stopForegroundAndSelf() {
         statusObserverJob?.cancel()
         statusObserverJob = null
-        releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -169,7 +148,6 @@ class LectureCaptureService : LifecycleService() {
     override fun onDestroy() {
         statusObserverJob?.cancel()
         statusObserverJob = null
-        releaseWakeLock()
         super.onDestroy()
     }
 
@@ -179,9 +157,6 @@ class LectureCaptureService : LifecycleService() {
         const val ACTION_RESUME = "com.voicenote.app.action.RESUME_CAPTURE"
         const val ACTION_STOP = "com.voicenote.app.action.STOP_CAPTURE"
         const val EXTRA_COURSE_NAME = "com.voicenote.app.extra.COURSE_NAME"
-
-        private const val WAKE_LOCK_TAG = "VoiceNote:LectureCapture"
-        private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1_000L
 
         fun startIntent(context: Context, courseName: String): Intent =
             Intent(context, LectureCaptureService::class.java).apply {
