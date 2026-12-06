@@ -5,7 +5,22 @@ import {
   hasAndroidHostLink,
 } from './androidHostLink';
 import { BrowserMockAdapter } from './browserMockAdapter';
+import {
+  DEFAULT_STUDIO_PREFERENCES,
+  type CaptureProjection,
+  type CaptureSourceOption,
+  type HostCapabilities,
+  type HostDomain,
+  type HostLink,
+  type HostToWebFrame,
+  type IntentRequest,
+  type PlaybackProjection,
+  type StudioPreferences,
+  type VaultProjection,
+} from './hostLink';
+import { createHostRuntime, type HostRuntime } from './hostRuntime';
 import { BrowserLiveAdapter } from './live-browser/browserLiveAdapter';
+import { normalizeStudioPreferences } from './notebookStore';
 import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from './transport';
 import type {
   AppSettings,
@@ -640,4 +655,613 @@ export class NativeBridge {
         break;
     }
   };
+}
+
+const STUDIO_PREFS_STORAGE_KEY = 'keyleaf_studio_preferences_v1';
+const LEGACY_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
+
+function readLegacyBridgeStudioPreferences(
+  fromSettings?: StudioPreferences,
+): StudioPreferences {
+  if (fromSettings) {
+    return normalizeStudioPreferences(fromSettings, DEFAULT_STUDIO_PREFERENCES);
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      let raw = window.localStorage.getItem(STUDIO_PREFS_STORAGE_KEY);
+      let fromLegacy = false;
+      if (!raw) {
+        raw = window.localStorage.getItem(LEGACY_PREFS_STORAGE_KEY);
+        fromLegacy = Boolean(raw);
+      }
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<StudioPreferences>;
+        if (fromLegacy) {
+          try {
+            window.localStorage.setItem(STUDIO_PREFS_STORAGE_KEY, raw);
+            window.localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
+        return normalizeStudioPreferences(parsed, DEFAULT_STUDIO_PREFERENCES);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return { ...DEFAULT_STUDIO_PREFERENCES };
+}
+
+function normalizeLegacyRefinementProgress(progress: number): number {
+  if (!Number.isFinite(progress)) return 0;
+  if (progress > 1) return Math.min(1, Math.max(0, progress / 100));
+  return Math.min(1, Math.max(0, progress));
+}
+
+/**
+ * Temporary adapter allowing untouched legacy DOM tests (`<WorkspaceShell bridge={bridge} />`)
+ * to execute through the 4-frame HostRuntime + 4 narrow facets until PR 1A.3d retires NativeBridge.
+ */
+class LegacyNativeBridgeHostLink implements HostLink {
+  private readonly bridge: NativeBridge;
+  private readonly listeners = new Set<(frame: HostToWebFrame) => void>();
+  private readonly generations: Record<HostDomain, number> = {
+    notebook: 0,
+    capture: 0,
+    playback: 0,
+    vault: 0,
+  };
+  private unsubState: (() => void) | null = null;
+  private unsubPatches: (() => void) | null = null;
+  private preferences: StudioPreferences;
+  private prevState: BridgeState | null = null;
+  private lastTestIntentId: string | null = null;
+  private lastExportIntentId: string | null = null;
+  private started = false;
+  private disposed = false;
+
+  constructor(bridge: NativeBridge) {
+    this.bridge = bridge;
+    this.preferences = readLegacyBridgeStudioPreferences(bridge.getSnapshot().settings.preferences);
+  }
+
+  start(): void {
+    if (this.disposed) return;
+    if (!this.started) {
+      this.started = true;
+      this.unsubState = this.bridge.subscribe(() => {
+        this.syncFromBridgeState(this.bridge.getSnapshot());
+      });
+      this.unsubPatches = this.bridge.subscribePatches((patch) => {
+        this.emit({
+          frame: 'state_patch',
+          kind: 'delta',
+          generation: this.generations.notebook,
+          domain: 'notebook',
+          revision: patch.revision,
+          patch: {
+            lectureId: patch.lectureId,
+            revision: patch.revision,
+            mutations: patch.mutations,
+          },
+        });
+      });
+    }
+    this.bridge.start();
+    if (!this.prevState) {
+      this.syncFromBridgeState(this.bridge.getSnapshot(), true);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.unsubState?.();
+    this.unsubState = null;
+    this.unsubPatches?.();
+    this.unsubPatches = null;
+    this.listeners.clear();
+  }
+
+  subscribe(listener: (frame: HostToWebFrame) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  send(frame: IntentRequest): void {
+    if (this.disposed) return;
+    switch (frame.op) {
+      case 'notebook.ready':
+        this.bridge.start(frame.payload.anchorBlockId ?? null);
+        this.syncFromBridgeState(this.bridge.getSnapshot(), true);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.selectCourse':
+        this.bridge.selectCourse(frame.payload.courseId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.saveCourse':
+        this.bridge.saveCourse(frame.payload);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.deleteCourse':
+        this.bridge.deleteCourse(frame.payload.courseId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.selectLecture':
+        this.bridge.selectLecture(frame.payload.lectureId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.deleteLecture':
+        this.bridge.deleteLecture(frame.payload.lectureId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.editBlock':
+        this.bridge.editBlock(frame.payload);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.createBlock':
+        this.bridge.createBlock(frame.payload);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.deleteBlock':
+        this.bridge.deleteBlock(frame.payload.lectureId, frame.payload.blockId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.search':
+        this.bridge.search(frame.payload.query);
+        this.replyOk(frame.intentId, {
+          query: frame.payload.query,
+          hits: this.bridge.getSnapshot().searchHits,
+        });
+        return;
+      case 'notebook.exportMarkdown':
+        this.lastExportIntentId = frame.intentId;
+        this.bridge.exportMarkdown(frame.payload.lectureId, frame.payload.mode);
+        return;
+      case 'notebook.saveAnchor':
+        this.bridge.saveAnchor(frame.payload.lectureId, frame.payload.blockId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'notebook.runAssistant': {
+        const p = frame.payload;
+        if (p.action === 'ask') {
+          void this.bridge
+            .askLectureQuestion(p.lectureId, p.question)
+            .then((qaTurns) => {
+              this.replyOk(frame.intentId, { qaTurns });
+            })
+            .catch((err) => {
+              this.emit({
+                frame: 'intent_res',
+                intentId: frame.intentId,
+                ok: false,
+                error: {
+                  code: 'NETWORK_ERROR',
+                  userMessage:
+                    err instanceof Error ? err.message : 'Session questions are not available right now.',
+                },
+              });
+            });
+          return;
+        }
+        if (p.action === 'undoQa') {
+          const undone = this.bridge.undoLectureQaEdit(p.lectureId, p.actionId);
+          this.replyOk(frame.intentId, { undone, qaTurns: this.bridge.getSnapshot().qaTurns });
+          return;
+        }
+        if (p.action === 'clearQa') {
+          this.bridge.clearLectureQa(p.lectureId);
+          this.replyOk(frame.intentId);
+          return;
+        }
+        if (p.action === 'polish') {
+          void this.bridge.polishLecture(p.lectureId).then((updated) => {
+            this.replyOk(frame.intentId, { ok: true, updated });
+          });
+          return;
+        }
+        void this.bridge.rebuildLectureFromAudio(p.lectureId).then((ok) => {
+          this.replyOk(frame.intentId, { ok });
+        });
+        return;
+      }
+      case 'capture.start':
+        if (frame.payload.sourceId === 'meeting_tab') {
+          this.bridge.setCaptureMode('meeting');
+        } else if (frame.payload.sourceId === 'mic_default') {
+          this.bridge.setCaptureMode('mic');
+        }
+        this.bridge.startLecture(frame.payload.courseId, frame.payload.title);
+        this.replyOk(frame.intentId);
+        return;
+      case 'capture.pause':
+        this.bridge.pauseLecture(frame.payload.lectureId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'capture.resume':
+        this.bridge.resumeLecture(frame.payload.lectureId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'capture.stop':
+        this.bridge.stopLecture(frame.payload.lectureId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'capture.selectSource':
+        this.bridge.setCaptureMode(frame.payload.sourceId === 'meeting_tab' ? 'meeting' : 'mic');
+        this.replyOk(frame.intentId);
+        return;
+      case 'capture.requestPermissions':
+        this.bridge.requestPermissions(frame.payload.kind);
+        this.replyOk(frame.intentId);
+        return;
+      case 'playback.seek':
+        this.bridge.seekAudio(frame.payload.lectureId, frame.payload.positionMs);
+        this.replyOk(frame.intentId);
+        return;
+      case 'playback.togglePlayPause':
+        this.bridge.togglePlayPause(frame.payload.lectureId);
+        this.replyOk(frame.intentId);
+        return;
+      case 'playback.setSpeed':
+        this.bridge.setPlaybackSpeed(frame.payload.speed);
+        this.replyOk(frame.intentId);
+        return;
+      case 'vault.setTheme':
+        this.bridge.setTheme(frame.payload.theme);
+        this.replyOk(frame.intentId);
+        return;
+      case 'vault.updatePreferences': {
+        this.preferences = normalizeStudioPreferences(frame.payload, this.preferences);
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(STUDIO_PREFS_STORAGE_KEY, JSON.stringify(this.preferences));
+            window.localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        this.emit({
+          frame: 'state_patch',
+          kind: 'delta',
+          generation: this.generations.vault,
+          domain: 'vault',
+          patch: { preferences: { ...this.preferences } },
+        });
+        this.replyOk(frame.intentId);
+        return;
+      }
+      case 'vault.updateEndpoint': {
+        const cur = this.bridge.getSnapshot().settings;
+        const sec = frame.payload.writeOnlySecrets;
+        const next: AppSettings = {
+          ...cur,
+          baseUrl: frame.payload.config.baseUrl ?? cur.baseUrl,
+          liveModel: frame.payload.config.liveModel ?? cur.liveModel,
+          consolidatorModel: frame.payload.config.consolidatorModel ?? cur.consolidatorModel,
+          cfAccessClientId: frame.payload.config.cfAccessClientId ?? cur.cfAccessClientId,
+          apiKey:
+            sec?.apiKey === null
+              ? ''
+              : typeof sec?.apiKey === 'string'
+                ? sec.apiKey
+                : cur.apiKey,
+          cfAccessClientSecret:
+            sec?.cfAccessClientSecret === null
+              ? ''
+              : typeof sec?.cfAccessClientSecret === 'string'
+                ? sec.cfAccessClientSecret
+                : cur.cfAccessClientSecret,
+          ...(sec?.apiKey === null ? { clearApiKey: true } : {}),
+          ...(sec?.cfAccessClientSecret === null ? { clearCfAccessSecret: true } : {}),
+          theme: this.bridge.getSnapshot().theme,
+        };
+        this.bridge.saveSettings(next);
+        this.replyOk(frame.intentId);
+        return;
+      }
+      case 'vault.testEndpoint': {
+        this.lastTestIntentId = frame.intentId;
+        const cur = this.bridge.getSnapshot().settings;
+        const sec = frame.payload.writeOnlySecrets;
+        const candidate: AppSettings = {
+          ...cur,
+          baseUrl: frame.payload.config?.baseUrl ?? cur.baseUrl,
+          liveModel: frame.payload.config?.liveModel ?? cur.liveModel,
+          consolidatorModel: frame.payload.config?.consolidatorModel ?? cur.consolidatorModel,
+          cfAccessClientId: frame.payload.config?.cfAccessClientId ?? cur.cfAccessClientId,
+          apiKey:
+            sec?.apiKey === null
+              ? ''
+              : typeof sec?.apiKey === 'string'
+                ? sec.apiKey
+                : cur.apiKey,
+          cfAccessClientSecret:
+            sec?.cfAccessClientSecret === null
+              ? ''
+              : typeof sec?.cfAccessClientSecret === 'string'
+                ? sec.cfAccessClientSecret
+                : cur.cfAccessClientSecret,
+          ...(sec?.apiKey === null ? { clearApiKey: true } : {}),
+          ...(sec?.cfAccessClientSecret === null ? { clearCfAccessSecret: true } : {}),
+          theme: this.bridge.getSnapshot().theme,
+        };
+        this.bridge.testConnection(candidate);
+        return;
+      }
+      case 'vault.reset': {
+        const cur = this.bridge.getSnapshot().settings;
+        this.bridge.saveSettings({
+          ...cur,
+          apiKey: '',
+          cfAccessClientSecret: '',
+          hasApiKey: false,
+          hasCfAccess: false,
+          vaultStatus: 'ok',
+          clearApiKey: true,
+          clearCfAccessSecret: true,
+        });
+        this.replyOk(frame.intentId);
+        return;
+      }
+    }
+  }
+
+  private buildCaptureSources(): CaptureSourceOption[] {
+    return this.bridge.supportsMeetingAudio()
+      ? [
+          { id: 'mic_default', label: 'Microphone', kind: 'mic' },
+          { id: 'meeting_tab', label: 'Online meeting', kind: 'meeting' },
+        ]
+      : [{ id: 'mic_default', label: 'Microphone', kind: 'mic' }];
+  }
+
+  private buildVaultProjection(s: BridgeState): VaultProjection {
+    const capabilities: HostCapabilities = {
+      cloudSync: false,
+      byokMode: true,
+      assistantAvailable: this.bridge.supportsLectureQa() || this.bridge.canRefineNotes(),
+    };
+    const vaultStatus = s.settings.vaultStatus ?? 'ok';
+    const hasApiKey =
+      vaultStatus !== 'corrupted' &&
+      (s.settings.hasApiKey === true || s.settings.apiKey.trim().length > 0);
+    const hasCfAccess =
+      vaultStatus !== 'corrupted' &&
+      (s.settings.hasCfAccess === true || s.settings.cfAccessClientSecret.trim().length > 0);
+    return {
+      theme: s.theme,
+      endpoint: {
+        baseUrl: s.settings.baseUrl,
+        liveModel: s.settings.liveModel,
+        consolidatorModel: s.settings.consolidatorModel,
+        cfAccessClientId: s.settings.cfAccessClientId,
+      },
+      hasApiKey,
+      hasCfAccess,
+      vaultStatus,
+      preferences: { ...this.preferences },
+      capabilities,
+    };
+  }
+
+  private buildCaptureProjection(s: BridgeState): CaptureProjection {
+    return {
+      lectureId: s.audioStatus.lectureId,
+      captureState: s.audioStatus.captureState,
+      activeSourceId: s.captureMode === 'meeting' ? 'meeting_tab' : 'mic_default',
+      captureSources: this.buildCaptureSources(),
+      pendingChunks: s.audioStatus.pendingChunks,
+      isSilenced: s.audioStatus.isSilenced,
+      permissions: { ...s.permissions },
+      lastAbnormalTermination: null,
+    };
+  }
+
+  private buildPlaybackProjection(s: BridgeState): PlaybackProjection {
+    return {
+      lectureId: s.playback.lectureId,
+      durationMs: s.playback.durationMs,
+      isPlaying: s.playback.isPlaying,
+      speed: s.playback.speed,
+      available: Boolean(s.playback.lectureId || s.activeLectureId),
+    };
+  }
+
+  private syncFromBridgeState(next: BridgeState, forceReset = false): void {
+    if (this.disposed) return;
+    const prev = this.prevState;
+    this.prevState = next;
+
+    if (next.settings.preferences && next.settings.preferences !== prev?.settings.preferences) {
+      this.preferences = normalizeStudioPreferences(next.settings.preferences, this.preferences);
+    }
+
+    const vaultChanged =
+      forceReset ||
+      !prev ||
+      prev.theme !== next.theme ||
+      prev.settings !== next.settings;
+    if (vaultChanged) {
+      this.generations.vault += 1;
+      this.emit({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: this.generations.vault,
+        domain: 'vault',
+        patch: this.buildVaultProjection(next),
+      });
+    }
+
+    const captureColdChanged =
+      forceReset ||
+      !prev ||
+      prev.audioStatus.lectureId !== next.audioStatus.lectureId ||
+      prev.audioStatus.captureState !== next.audioStatus.captureState ||
+      prev.audioStatus.pendingChunks !== next.audioStatus.pendingChunks ||
+      prev.audioStatus.isSilenced !== next.audioStatus.isSilenced ||
+      prev.permissions !== next.permissions ||
+      prev.captureMode !== next.captureMode;
+    if (captureColdChanged) {
+      this.generations.capture += 1;
+      this.emit({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: this.generations.capture,
+        domain: 'capture',
+        patch: this.buildCaptureProjection(next),
+      });
+    }
+    if (forceReset || !prev || prev.audioStatus !== next.audioStatus) {
+      this.emit({
+        frame: 'telemetry',
+        kind: 'capture',
+        payload: {
+          lectureId: next.audioStatus.lectureId,
+          captureState: next.audioStatus.captureState,
+          elapsedMs: next.audioStatus.elapsedMs,
+          rmsDb: next.audioStatus.rmsDb,
+          pendingChunks: next.audioStatus.pendingChunks,
+          isSilenced: next.audioStatus.isSilenced,
+        },
+      });
+    }
+
+    const playbackColdChanged =
+      forceReset ||
+      !prev ||
+      prev.playback.lectureId !== next.playback.lectureId ||
+      prev.playback.durationMs !== next.playback.durationMs ||
+      prev.playback.isPlaying !== next.playback.isPlaying ||
+      prev.playback.speed !== next.playback.speed;
+    if (playbackColdChanged) {
+      this.generations.playback += 1;
+      this.emit({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: this.generations.playback,
+        domain: 'playback',
+        patch: this.buildPlaybackProjection(next),
+      });
+    }
+    if (forceReset || !prev || prev.playback !== next.playback) {
+      this.emit({
+        frame: 'telemetry',
+        kind: 'playback',
+        payload: {
+          lectureId: next.playback.lectureId,
+          positionMs: next.playback.positionMs,
+          durationMs: next.playback.durationMs,
+          isPlaying: next.playback.isPlaying,
+          speed: next.playback.speed,
+        },
+      });
+    }
+
+    if (
+      prev &&
+      (prev.liveTranscript !== next.liveTranscript ||
+        prev.liveTranscriptLectureId !== next.liveTranscriptLectureId)
+    ) {
+      this.emit({
+        frame: 'telemetry',
+        kind: 'caption',
+        payload: {
+          lectureId: next.liveTranscriptLectureId,
+          text: next.liveTranscript,
+          timestampMs: next.audioStatus.elapsedMs,
+          source: 'live_audio',
+        },
+      });
+    }
+
+    const hydratedChanged =
+      forceReset ||
+      !prev ||
+      prev.hydrateGeneration !== next.hydrateGeneration ||
+      prev.courses !== next.courses ||
+      prev.activeCourseId !== next.activeCourseId ||
+      prev.lectures !== next.lectures ||
+      prev.activeLectureId !== next.activeLectureId;
+    if (hydratedChanged && next.hydrated) {
+      this.generations.notebook += 1;
+      this.emit({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: this.generations.notebook,
+        domain: 'notebook',
+        revision: next.revision,
+        patch: {
+          courses: next.courses,
+          activeCourseId: next.activeCourseId,
+          lectures: next.lectures,
+          activeLectureId: next.activeLectureId,
+          blocks: next.blocks,
+          revision: next.revision,
+          qaTurns: next.qaTurns,
+          refinement: {
+            ...next.refinementStatus,
+            progress: normalizeLegacyRefinementProgress(next.refinementStatus.progress),
+          },
+          searchQuery: next.searchQuery,
+          searchHits: next.searchHits,
+        },
+      });
+    } else if (
+      prev &&
+      (prev.qaTurns !== next.qaTurns ||
+        prev.refinementStatus !== next.refinementStatus ||
+        prev.searchQuery !== next.searchQuery ||
+        prev.searchHits !== next.searchHits)
+    ) {
+      this.emit({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: this.generations.notebook,
+        domain: 'notebook',
+        patch: {
+          qaTurns: next.qaTurns,
+          refinement: {
+            ...next.refinementStatus,
+            progress: normalizeLegacyRefinementProgress(next.refinementStatus.progress),
+          },
+          searchQuery: next.searchQuery,
+          searchHits: next.searchHits,
+        },
+      });
+    }
+
+    if (next.testConnectionResult && next.testConnectionResult !== prev?.testConnectionResult) {
+      const intentId = this.lastTestIntentId ?? 'legacy_test_endpoint';
+      this.lastTestIntentId = null;
+      this.replyOk(intentId, next.testConnectionResult);
+    }
+
+    if (next.exportResult && next.exportResult !== prev?.exportResult) {
+      const intentId = this.lastExportIntentId ?? 'legacy_export_markdown';
+      this.lastExportIntentId = null;
+      this.replyOk(intentId, next.exportResult);
+    }
+  }
+
+  private replyOk(intentId: string, data?: unknown): void {
+    this.emit(
+      data !== undefined
+        ? { frame: 'intent_res', intentId, ok: true, data }
+        : { frame: 'intent_res', intentId, ok: true },
+    );
+  }
+
+  private emit(frame: HostToWebFrame): void {
+    if (this.disposed) return;
+    for (const listener of this.listeners) {
+      listener(frame);
+    }
+  }
+}
+
+export function createHostRuntimeFromLegacyBridge(bridge: NativeBridge): HostRuntime {
+  return createHostRuntime(new LegacyNativeBridgeHostLink(bridge));
 }
