@@ -26,6 +26,81 @@ function mirrorDistBundle(): Plugin {
   };
 }
 
+const BLOCKED_METADATA_HOSTS = new Set([
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  '192.0.0.192',
+  'fd00:ec2::254',
+]);
+
+function extractMappedIpv4FromIpv6(host: string): string | null {
+  if (!host.startsWith('::ffff:')) return null;
+  const tail = host.slice(7);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) {
+    return tail;
+  }
+  const hexMatch = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (!hexMatch) return null;
+  const hi = Number.parseInt(hexMatch[1]!, 16);
+  const lo = Number.parseInt(hexMatch[2]!, 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function isBlockedIpv4Host(ipv4: string): boolean {
+  if (BLOCKED_METADATA_HOSTS.has(ipv4)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(ipv4)) return true;
+  if (/^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ipv4)) return true;
+  return false;
+}
+
+function isBlockedMetadataOrLinkLocalHost(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  if (host === '::' || /^0(?::0){1,7}$/.test(host)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return isBlockedIpv4Host(host);
+  }
+  const mappedIpv4 = extractMappedIpv4FromIpv6(host);
+  if (mappedIpv4) {
+    return isBlockedIpv4Host(mappedIpv4);
+  }
+  return false;
+}
+
+export type ProxyUrlValidationResult =
+  | { ok: true; url: string }
+  | { ok: false; status: 400 | 403; error: string };
+
+export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationResult {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (isBlockedMetadataOrLinkLocalHost(parsed.hostname)) {
+    return { ok: false, status: 403, error: 'Target host is not allowed' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
 export function handleAiProxyRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -59,16 +134,19 @@ export function handleAiProxyRequest(
           headers?: Record<string, string>;
           body?: string;
         };
-        if (!parsed.targetUrl || !/^https?:\/\//i.test(parsed.targetUrl)) {
-          res.statusCode = 400;
+        const validation = validateAiProxyTargetUrl(parsed.targetUrl);
+        if (!validation.ok) {
+          res.statusCode = validation.status;
+          res.setHeader('Content-Type', 'application/json');
           res.setHeader('x-voicenote-proxy', '1');
-          res.end(JSON.stringify({ error: 'Invalid target URL' }));
+          res.end(JSON.stringify({ error: validation.error }));
           return;
         }
-        const upstream = await fetchImpl(parsed.targetUrl, {
+        const upstream = await fetchImpl(validation.url, {
           method: 'POST',
           headers: parsed.headers ?? { 'Content-Type': 'application/json' },
           body: parsed.body ?? '{}',
+          redirect: 'manual',
           signal: abortController.signal,
         });
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
@@ -115,13 +193,20 @@ export function handleAiProxyRequest(
   });
 }
 
-function pcAiProxyPlugin(): Plugin {
+export function isPreviewAiProxyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.E2E_ALLOW_LOCAL_AI_PROXY === '1';
+}
+
+export function pcAiProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
   return {
     name: 'voicenote-pc-ai-proxy',
     configureServer(server) {
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
     configurePreviewServer(server) {
+      if (!isPreviewAiProxyEnabled(env)) {
+        return;
+      }
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
   };
