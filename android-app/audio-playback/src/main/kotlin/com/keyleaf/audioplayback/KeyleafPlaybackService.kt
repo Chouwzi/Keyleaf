@@ -14,6 +14,7 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommands
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import java.io.File
 import java.util.Locale
 
 enum class ControllerAccessTier {
@@ -97,6 +98,41 @@ object PlaybackSessionPolicy {
         return scheme.trim().lowercase(Locale.ROOT) in ALLOWED_MEDIA_URI_SCHEMES
     }
 
+    /**
+     * Enforces URI scheme allowlist AND strict canonical path containment within app-owned
+     * directories (`filesDir` / `cacheDir`) for `file://` URIs, rejecting `..` traversal,
+     * null bytes, and sibling-prefix escapes.
+     */
+    fun isAllowedMediaUri(
+        scheme: String?,
+        rawPath: String?,
+        allowedRootDirs: List<File>,
+    ): Boolean {
+        if (!isAllowedMediaUriScheme(scheme)) return false
+        val normalizedScheme = scheme!!.trim().lowercase(Locale.ROOT)
+        if (normalizedScheme != "file") {
+            return true
+        }
+        if (rawPath.isNullOrBlank() || rawPath.contains('\u0000')) {
+            return false
+        }
+        val segments = rawPath.split('/', '\\')
+        if (segments.any { it == ".." }) {
+            return false
+        }
+        val canonicalTarget = runCatching { File(rawPath).canonicalFile }.getOrNull() ?: return false
+        val targetPath = canonicalTarget.path
+        return allowedRootDirs.any { root ->
+            val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
+            val rootPrefix = if (canonicalRoot.path.endsWith(File.separator)) {
+                canonicalRoot.path
+            } else {
+                canonicalRoot.path + File.separator
+            }
+            targetPath.startsWith(rootPrefix)
+        }
+    }
+
     fun trustedExternalPlayerCommands(): Player.Commands {
         val builder = Player.Commands.Builder()
         for (command in TRUSTED_EXTERNAL_COMMAND_IDS) {
@@ -160,9 +196,10 @@ class KeyleafPlaybackService : MediaSessionService() {
             if (tier != ControllerAccessTier.SELF_FULL) {
                 return Futures.immediateFailedFuture(SecurityException("Media mutation requires self controller"))
             }
+            val allowedRoots = listOfNotNull(filesDir, cacheDir)
             val safeItems = mediaItems.filter { item ->
                 val uri = item.localConfiguration?.uri ?: return@filter false
-                PlaybackSessionPolicy.isAllowedMediaUriScheme(uri.scheme)
+                PlaybackSessionPolicy.isAllowedMediaUri(uri.scheme, uri.path, allowedRoots)
             }.toMutableList()
             return Futures.immediateFuture(safeItems)
         }

@@ -2,6 +2,8 @@ package com.keyleaf.audioplayback
 
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.test.Test
@@ -11,6 +13,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class KeyleafPlaybackServicePolicyTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun configuresSpeechMediaAudioFocusAndBecomingNoisyHandling() {
@@ -138,6 +143,27 @@ class KeyleafPlaybackServicePolicyTest {
         assertFalse(PlaybackSessionPolicy.isAllowedMediaUriScheme("javascript"))
         assertFalse(PlaybackSessionPolicy.isAllowedMediaUriScheme("data"))
         assertFalse(PlaybackSessionPolicy.isAllowedMediaUriScheme(null))
+
+        // Strict file:// path containment inside app filesDir / cacheDir
+        val filesDir = tempFolder.newFolder("files")
+        val cacheDir = tempFolder.newFolder("cache")
+        val siblingEvilDir = tempFolder.newFolder("files_evil")
+        val lectureFile = File(filesDir, "lectures/lec1.ogg").apply { parentFile?.mkdirs(); writeBytes(byteArrayOf(1)) }
+        val cachedFile = File(cacheDir, "chunk.ogg").apply { writeBytes(byteArrayOf(1)) }
+        val siblingFile = File(siblingEvilDir, "steal.ogg").apply { writeBytes(byteArrayOf(1)) }
+        val allowedRoots = listOf(filesDir, cacheDir)
+
+        assertTrue(PlaybackSessionPolicy.isAllowedMediaUri("file", lectureFile.absolutePath, allowedRoots))
+        assertTrue(PlaybackSessionPolicy.isAllowedMediaUri("file", cachedFile.absolutePath, allowedRoots))
+        assertTrue(PlaybackSessionPolicy.isAllowedMediaUri("https", "/v1/audio/lec1", allowedRoots))
+        assertTrue(PlaybackSessionPolicy.isAllowedMediaUri("content", "/media/1", allowedRoots))
+
+        assertFalse(PlaybackSessionPolicy.isAllowedMediaUri("file", siblingFile.absolutePath, allowedRoots))
+        assertFalse(PlaybackSessionPolicy.isAllowedMediaUri("file", "${filesDir.absolutePath}/lectures/../../etc/passwd", allowedRoots))
+        assertFalse(PlaybackSessionPolicy.isAllowedMediaUri("file", filesDir.absolutePath, allowedRoots))
+        assertFalse(PlaybackSessionPolicy.isAllowedMediaUri("file", "${lectureFile.absolutePath}\u0000.ogg", allowedRoots))
+        assertFalse(PlaybackSessionPolicy.isAllowedMediaUri("file", "", allowedRoots))
+        assertFalse(PlaybackSessionPolicy.isAllowedMediaUri("http", "http://evil.example/a.ogg", allowedRoots))
     }
 
     @Test
@@ -150,10 +176,22 @@ class KeyleafPlaybackServicePolicyTest {
         assertFalse(xml.contains("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"))
         assertFalse(xml.contains("android.permission.WAKE_LOCK"))
 
-        // Required foreground media playback permission
+        // Required foreground media playback + Bluetooth audio permissions
         assertTrue(
             xml.contains("android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"),
             "AndroidManifest.xml must declare FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        )
+        assertTrue(
+            xml.contains("android.permission.MODIFY_AUDIO_SETTINGS"),
+            "AndroidManifest.xml must declare MODIFY_AUDIO_SETTINGS for Bluetooth communication routing",
+        )
+        assertTrue(
+            xml.contains("android.permission.BLUETOOTH_CONNECT"),
+            "AndroidManifest.xml must declare BLUETOOTH_CONNECT for API 31+ opt-in headset capture",
+        )
+        assertTrue(
+            xml.contains("android.permission.BLUETOOTH") && xml.contains("maxSdkVersion=\"30\""),
+            "AndroidManifest.xml must declare legacy BLUETOOTH permission capped at maxSdkVersion=30",
         )
 
         // Parse XML structurally to verify <service> attributes & intent-filter

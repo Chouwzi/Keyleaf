@@ -28,6 +28,9 @@ class AndroidMicSource(
     private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
     private val deviceProvider = AndroidAudioInputDeviceProvider(context.applicationContext)
     private val deviceSelector = AudioInputDeviceSelector(deviceProvider)
+    private val bluetoothRouteController = BluetoothAudioRouteController(
+        AndroidAudioCommunicationRoutePort(context.applicationContext, deviceProvider),
+    )
     private var audioRecord: AudioRecord? = null
     private var agc: AutomaticGainControl? = null
     private var ns: NoiseSuppressor? = null
@@ -53,15 +56,29 @@ class AndroidMicSource(
         ).coerceAtLeast(3200)
         val bufferBytes = minBufBytes * 4
 
-        val record = createAudioRecord(bufferBytes)
-        applyPreferredInputDevice(record)
-        audioRecord = record
+        val selected = deviceSelector.resolveSource(preferredSourceIdProvider())
+        val isBluetoothTransport = selected.transport == AudioInputTransport.BLE_HEADSET ||
+            selected.transport == AudioInputTransport.BLUETOOTH_SCO
+        val bluetoothRouteOpened = if (isBluetoothTransport) {
+            bluetoothRouteController.activateForSelection(selected)
+        } else {
+            false
+        }
 
-        val sessionId = record.audioSessionId
-        disableHardwareEffects(sessionId)
-        registerSilencedCallback(sessionId, onSilencedChanged)
+        try {
+            val record = createAudioRecord(bufferBytes)
+            applyPreferredInputDevice(record, selected, bluetoothRouteOpened)
+            audioRecord = record
 
-        record.startRecording()
+            val sessionId = record.audioSessionId
+            disableHardwareEffects(sessionId)
+            registerSilencedCallback(sessionId, onSilencedChanged)
+
+            record.startRecording()
+        } catch (t: Throwable) {
+            stop()
+            throw t
+        }
     }
 
     override fun read(buffer: ShortArray, offset: Int, size: Int): Int {
@@ -125,6 +142,7 @@ class AndroidMicSource(
             runCatching { record.release() }
         }
         audioRecord = null
+        runCatching { bluetoothRouteController.deactivate() }
     }
 
     override fun close() {
@@ -160,9 +178,18 @@ class AndroidMicSource(
         error("Unable to initialize AudioRecord with VOICE_RECOGNITION or UNPROCESSED at $sampleRateHz Hz")
     }
 
-    private fun applyPreferredInputDevice(record: AudioRecord) {
-        val selected = deviceSelector.resolveSource(preferredSourceIdProvider())
+    private fun applyPreferredInputDevice(
+        record: AudioRecord,
+        selected: SelectedAudioInput,
+        bluetoothRouteOpened: Boolean,
+    ) {
         val targetDeviceId = selected.deviceId ?: return
+        val isBluetoothTransport = selected.transport == AudioInputTransport.BLE_HEADSET ||
+            selected.transport == AudioInputTransport.BLUETOOTH_SCO
+        if (isBluetoothTransport && !bluetoothRouteOpened) {
+            // Communication channel failed to open; stay cleanly on built-in mic
+            return
+        }
         val deviceInfo = deviceProvider.findAndroidInputDevice(targetDeviceId, selected.transport) ?: return
         runCatching { record.setPreferredDevice(deviceInfo) }
     }

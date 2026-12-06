@@ -273,6 +273,18 @@ class AudioInputDeviceSelector(
             Regex("""\bBridge\b""", RegexOption.IGNORE_CASE),
             Regex("""\bSQLite\b""", RegexOption.IGNORE_CASE),
             Regex("""\bFTS5\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bLoopback\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bWebRTC\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bPipeline\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bWorker\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bDaemon\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bTelemetry\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bFallback\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bLatency\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bRPC\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bWebSocket\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bSubframe\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bWASM\b""", RegexOption.IGNORE_CASE),
             Regex("""\bBLE\b""", RegexOption.IGNORE_CASE),
             Regex("""\bSCO\b""", RegexOption.IGNORE_CASE),
         )
@@ -324,11 +336,14 @@ class AudioInputDeviceSelector(
                 }
             }
             val collapsed = sb.toString().trim().replace(Regex("""\s+"""), " ")
-            return if (collapsed.length > MAX_LABEL_LENGTH) {
-                collapsed.substring(0, MAX_LABEL_LENGTH).trim()
-            } else {
-                collapsed
+            if (collapsed.length <= MAX_LABEL_LENGTH) {
+                return collapsed
             }
+            var end = MAX_LABEL_LENGTH
+            if (end > 0 && Character.isHighSurrogate(collapsed[end - 1])) {
+                end -= 1
+            }
+            return collapsed.substring(0, end).trim()
         }
 
         private fun isDisallowedCodePoint(cp: Int): Boolean =
@@ -350,5 +365,154 @@ class AudioInputDeviceSelector(
                 cp in 0x1F1E6..0x1F1FF ||
                 cp in 0x1F300..0x1FAFF ||
                 cp in 0xE0000..0xE007F
+    }
+}
+
+/**
+ * JVM-testable seam abstracting Android [AudioManager] communication mode and Bluetooth
+ * SCO/BLE voice-link lifecycle (`setCommunicationDevice` on API 31+ / `startBluetoothSco` on API 29-30).
+ */
+interface AudioCommunicationRoutePort {
+    fun sdkInt(): Int = Build.VERSION.SDK_INT
+    fun setAudioMode(mode: Int)
+    fun setCommunicationDevice(deviceId: Int, transport: AudioInputTransport): Boolean
+    fun clearCommunicationDevice()
+    fun startBluetoothSco()
+    fun stopBluetoothSco()
+}
+
+class AndroidAudioCommunicationRoutePort(
+    context: Context,
+    private val deviceProvider: AndroidAudioInputDeviceProvider,
+) : AudioCommunicationRoutePort {
+
+    private val audioManager: AudioManager? =
+        context.applicationContext.getSystemService(AudioManager::class.java)
+
+    override fun sdkInt(): Int = Build.VERSION.SDK_INT
+
+    override fun setAudioMode(mode: Int) {
+        val manager = audioManager ?: return
+        runCatching { manager.mode = mode }
+    }
+
+    override fun setCommunicationDevice(deviceId: Int, transport: AudioInputTransport): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        if (!deviceProvider.isBluetoothConnectPermissionGranted()) return false
+        val manager = audioManager ?: return false
+        val targetType = when (transport) {
+            AudioInputTransport.BLE_HEADSET -> AudioDeviceInfo.TYPE_BLE_HEADSET
+            AudioInputTransport.BLUETOOTH_SCO -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            else -> return false
+        }
+        val inputDevice = deviceProvider.findAndroidInputDevice(deviceId, transport)
+        val inputName = inputDevice?.productName?.toString()
+        val commDevice = runCatching {
+            val available = manager.availableCommunicationDevices.filter { it.type == targetType }
+            available.firstOrNull { it.id == deviceId }
+                ?: inputName?.let { name -> available.firstOrNull { it.productName?.toString() == name } }
+                ?: available.firstOrNull()
+        }.getOrNull() ?: return false
+        return runCatching { manager.setCommunicationDevice(commDevice) }.getOrDefault(false)
+    }
+
+    override fun clearCommunicationDevice() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val manager = audioManager ?: return
+        runCatching { manager.clearCommunicationDevice() }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun startBluetoothSco() {
+        val manager = audioManager ?: return
+        manager.startBluetoothSco()
+        manager.isBluetoothScoOn = true
+    }
+
+    @Suppress("DEPRECATION")
+    override fun stopBluetoothSco() {
+        val manager = audioManager ?: return
+        runCatching { manager.isBluetoothScoOn = false }
+        runCatching { manager.stopBluetoothSco() }
+    }
+}
+
+/**
+ * Coordinates Android Bluetooth SCO / LE Audio communication channel setup and guaranteed
+ * teardown back to [AudioManager.MODE_NORMAL].
+ */
+class BluetoothAudioRouteController(
+    private val port: AudioCommunicationRoutePort,
+) {
+    private val routeLock = Any()
+    private var activeBluetoothTransport: AudioInputTransport? = null
+
+    val isBluetoothRouteActive: Boolean
+        get() = synchronized(routeLock) { activeBluetoothTransport != null }
+
+    fun activateForSelection(selected: SelectedAudioInput): Boolean = synchronized(routeLock) {
+        if (activeBluetoothTransport != null) {
+            deactivateLocked()
+        }
+        val deviceId = selected.deviceId ?: return@synchronized false
+        val transport = selected.transport
+        if (transport != AudioInputTransport.BLE_HEADSET && transport != AudioInputTransport.BLUETOOTH_SCO) {
+            return@synchronized false
+        }
+
+        val sdk = runCatching { port.sdkInt() }.getOrDefault(Build.VERSION.SDK_INT)
+        if (sdk < API_31_S && transport == AudioInputTransport.BLE_HEADSET) {
+            return@synchronized false
+        }
+
+        val modeSet = runCatching {
+            port.setAudioMode(AudioManager.MODE_IN_COMMUNICATION)
+            true
+        }.getOrDefault(false)
+        if (!modeSet) {
+            return@synchronized false
+        }
+
+        val activated = if (sdk >= API_31_S) {
+            runCatching { port.setCommunicationDevice(deviceId, transport) }.getOrDefault(false)
+        } else {
+            runCatching {
+                port.startBluetoothSco()
+                true
+            }.getOrDefault(false)
+        }
+
+        if (!activated) {
+            if (sdk >= API_31_S) {
+                runCatching { port.clearCommunicationDevice() }
+            } else {
+                runCatching { port.stopBluetoothSco() }
+            }
+            runCatching { port.setAudioMode(AudioManager.MODE_NORMAL) }
+            return@synchronized false
+        }
+
+        activeBluetoothTransport = transport
+        true
+    }
+
+    fun deactivate() = synchronized(routeLock) {
+        if (activeBluetoothTransport == null) return@synchronized
+        deactivateLocked()
+    }
+
+    private fun deactivateLocked() {
+        activeBluetoothTransport = null
+        val sdk = runCatching { port.sdkInt() }.getOrDefault(Build.VERSION.SDK_INT)
+        if (sdk >= API_31_S) {
+            runCatching { port.clearCommunicationDevice() }
+        } else {
+            runCatching { port.stopBluetoothSco() }
+        }
+        runCatching { port.setAudioMode(AudioManager.MODE_NORMAL) }
+    }
+
+    companion object {
+        private const val API_31_S: Int = 31
     }
 }

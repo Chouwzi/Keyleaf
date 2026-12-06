@@ -17,6 +17,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType
@@ -385,6 +386,9 @@ class CloudBackboneClient(
         .followRedirects(false)
         .followSslRedirects(false)
         .authenticator(Authenticator.NONE)
+        .proxyAuthenticator(Authenticator.NONE)
+        .cache(null)
+        .cookieJar(CookieJar.NO_COOKIES)
         .connectTimeout(config.connectTimeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(config.writeTimeoutMs, TimeUnit.MILLISECONDS)
@@ -585,15 +589,30 @@ class CloudBackboneClient(
         }
 
         val targetClientOpId = (errorObj?.get("clientOpId") ?: root?.get("clientOpId"))
-            ?.jsonPrimitive?.contentOrNull
+            ?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         val reportedRevision = (errorObj?.get("revision") ?: root?.get("revision"))
             ?.jsonPrimitive?.intOrNull
 
-        val synthesized = if (targetClientOpId != null) {
-            requestedOps.filter { it.clientOpId == targetClientOpId }.ifEmpty { requestedOps }
-        } else {
-            requestedOps
-        }.map { op ->
+        val matchingOps = when {
+            targetClientOpId != null -> requestedOps.filter { it.clientOpId == targetClientOpId }
+            requestedOps.size == 1 -> requestedOps
+            else -> emptyList()
+        }
+        if (matchingOps.isEmpty()) {
+            val code = if (reason == CloudSyncConflictReason.USER_LOCKED) {
+                CloudErrorCode.SYNC_ITEM_LOCKED
+            } else {
+                CloudErrorCode.SYNC_STALE_CHANGE
+            }
+            val msg = if (reason == CloudSyncConflictReason.USER_LOCKED) {
+                USER_MSG_SYNC_ITEM_LOCKED
+            } else {
+                USER_MSG_SYNC_STALE_CHANGE
+            }
+            throw CloudBackboneException(errorCode = code, userMessage = msg, httpStatus = 409)
+        }
+
+        val synthesized = matchingOps.map { op ->
             CloudSyncOpResult(
                 clientOpId = op.clientOpId,
                 outcome = CloudSyncOutcome.CONFLICT,
@@ -718,7 +737,7 @@ class CloudBackboneClient(
             throw CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED)
         }
         val token = raw.trim()
-        if (token.isEmpty() || containsControlChar(token)) {
+        if (token.isEmpty() || token.any { ch -> ch.code !in 0x21..0x7E }) {
             throw CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED)
         }
         return token

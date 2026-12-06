@@ -7,9 +7,16 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Authenticator
+import okhttp3.Cache
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -18,6 +25,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.regex.Pattern
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -211,9 +219,30 @@ class CloudBackboneClientTest {
                                 """.trimIndent(),
                             )
                         }
-                        else -> {
+                        4 -> {
                             // Unrecognized non-JSON 409 from an upstream proxy must throw SYNC_STALE_CHANGE
                             HttpResp(409, "<html>Conflict</html>".toByteArray())
+                        }
+                        5 -> {
+                            // Multi-op batch 409 WITHOUT clientOpId must NOT mark all ops USER_LOCKED
+                            jsonResp(
+                                409,
+                                """{"error":{"code":"SYNC_ITEM_LOCKED","conflictReason":"USER_LOCKED"}}""",
+                            )
+                        }
+                        6 -> {
+                            // Multi-op batch 409 with MISMATCHED clientOpId must NOT mark unrelated ops USER_LOCKED
+                            jsonResp(
+                                409,
+                                """{"error":{"code":"SYNC_ITEM_LOCKED","conflictReason":"USER_LOCKED","clientOpId":"op-unknown-999"}}""",
+                            )
+                        }
+                        else -> {
+                            // Multi-op batch 409 with EXACT matching clientOpId scopes result strictly to that op
+                            jsonResp(
+                                409,
+                                """{"error":{"code":"SYNC_ITEM_LOCKED","conflictReason":"USER_LOCKED","clientOpId":"op-locked-1","revision":8}}""",
+                            )
                         }
                     }
                 }
@@ -316,6 +345,28 @@ class CloudBackboneClientTest {
         assertEquals(409, proxy409.httpStatus)
         assertPlainLanguageZeroJargon(proxy409.userMessage)
 
+        // 3d. Multi-op batch HTTP 409 with missing or mismatched clientOpId throws instead of dropping unrelated ops
+        val batchMissingId409 = assertFailsWith<CloudBackboneException> {
+            client.pushOps(listOf(insertOp, lockedAiOp))
+        }
+        assertEquals(CloudErrorCode.SYNC_ITEM_LOCKED, batchMissingId409.errorCode)
+        assertEquals(409, batchMissingId409.httpStatus)
+        assertPlainLanguageZeroJargon(batchMissingId409.userMessage)
+
+        val batchMismatchId409 = assertFailsWith<CloudBackboneException> {
+            client.pushOps(listOf(insertOp, lockedAiOp))
+        }
+        assertEquals(CloudErrorCode.SYNC_ITEM_LOCKED, batchMismatchId409.errorCode)
+        assertEquals(409, batchMismatchId409.httpStatus)
+
+        // 3e. Multi-op batch HTTP 409 with exact matching clientOpId scopes conflict strictly to that op only
+        val batchScoped409 = client.pushOps(listOf(insertOp, lockedAiOp))
+        assertEquals(409, batchScoped409.httpStatus)
+        assertEquals(1, batchScoped409.results.size)
+        assertEquals("op-locked-1", batchScoped409.results.single().clientOpId)
+        assertEquals(8, batchScoped409.results.single().revision)
+        assertTrue(batchScoped409.hasUserLockedConflict)
+
         // 4. pullOps query params and parsing
         val pulled = client.pullOps(sinceSeq = 11L, limit = 50)
         assertEquals(listOf("afterSeq=11&limit=50"), capturedQueries)
@@ -325,7 +376,7 @@ class CloudBackboneClientTest {
         assertEquals(CloudSyncOpKind.USER_EDIT_BLOCK, pulled.ops.single().opKind)
 
         // Every request carried the exact Authorization: Bearer header
-        assertEquals(5, capturedAuth.size)
+        assertEquals(8, capturedAuth.size)
         assertTrue(capturedAuth.all { it == "Bearer $token" })
     }
 
@@ -596,12 +647,19 @@ class CloudBackboneClientTest {
             assertPlainLanguageZeroJargon(ex.userMessage)
         }
 
-        // Blank or CRLF-injected tokens rejected fail-closed without network call
-        val badTokenClient = createLoopbackClient(srv.port, token = "tok\r\nX-Injected: 1")
-        assertEquals(
-            CloudErrorCode.AUTH_REQUIRED,
-            assertFailsWith<CloudBackboneException> { badTokenClient.pullOps(0L) }.errorCode,
-        )
+        // Blank, whitespace, non-ASCII, and CRLF-injected tokens rejected fail-closed without network call
+        for (badToken in listOf("", "   ", "tok bad", "tok\tbad", "tok\u201Cbad", "tok\u00A0bad", "tok\r\nX-Injected: 1")) {
+            val badTokenClient = createLoopbackClient(srv.port, token = badToken)
+            val tokenEx = assertFailsWith<CloudBackboneException>("Expected AUTH_REQUIRED for token '$badToken'") {
+                badTokenClient.pullOps(0L)
+            }
+            assertEquals(CloudErrorCode.AUTH_REQUIRED, tokenEx.errorCode)
+            assertPlainLanguageZeroJargon(tokenEx.userMessage)
+            if (badToken.isNotBlank()) {
+                assertFalse(tokenEx.userMessage.contains(badToken))
+                assertFalse(tokenEx.toString().contains(badToken))
+            }
+        }
 
         // Direct redaction helper strips tokens, Bearer headers, API keys, and JWTs
         val leaked = "Authorization: Bearer $secretJwt x-goog-api-key: AIzaTest12345 sk-liveSecret987654321"
@@ -609,6 +667,97 @@ class CloudBackboneClientTest {
         assertFalse(redacted.contains(secretJwt))
         assertFalse(redacted.contains("sk-liveSecret987654321"))
         assertFalse(redacted.contains("AIzaTest12345"))
+
+        // Verify ALL declared USER_MSG_* constants against canonical contracts/lexicon/ux-rules.json
+        val allUserMessages = listOf(
+            CloudBackboneClient.USER_MSG_AUTH_REQUIRED,
+            CloudBackboneClient.USER_MSG_FORBIDDEN,
+            CloudBackboneClient.USER_MSG_INVALID_REQUEST,
+            CloudBackboneClient.USER_MSG_QUESTION_REQUIRED,
+            CloudBackboneClient.USER_MSG_BODY_TOO_LARGE,
+            CloudBackboneClient.USER_MSG_NOT_FOUND,
+            CloudBackboneClient.USER_MSG_INVALID_LECTURE_ID,
+            CloudBackboneClient.USER_MSG_INVALID_AUDIO_FORMAT,
+            CloudBackboneClient.USER_MSG_AUDIO_TOO_LARGE,
+            CloudBackboneClient.USER_MSG_SYNC_ITEM_LOCKED,
+            CloudBackboneClient.USER_MSG_SYNC_STALE_CHANGE,
+            CloudBackboneClient.USER_MSG_SYNTHESIS_UNAVAILABLE,
+            CloudBackboneClient.USER_MSG_SYNTHESIS_AUDIO_UNSUPPORTED,
+            CloudBackboneClient.USER_MSG_RATE_LIMITED,
+            CloudBackboneClient.USER_MSG_RESPONSE_TOO_LARGE,
+            CloudBackboneClient.USER_MSG_NETWORK_UNREACHABLE,
+            CloudBackboneClient.USER_MSG_REQUEST_SLOW,
+            CloudBackboneClient.USER_MSG_SECURE_CONNECTION_REQUIRED,
+            CloudBackboneClient.USER_MSG_SECURE_CONNECTION_FAILED,
+            CloudBackboneClient.USER_MSG_INTERNAL_ERROR,
+        )
+        allUserMessages.forEach { assertPlainLanguageZeroJargon(it) }
+    }
+
+    @Test
+    fun stripsCallerCookieJarDiskCacheAndProxyAuthenticatorFromSharedOkHttpClient() = runTest {
+        val cookieLoadCount = AtomicInteger(0)
+        val cookieSaveCount = AtomicInteger(0)
+        val proxyAuthCount = AtomicInteger(0)
+        val seenCookieHeaders = CopyOnWriteArrayList<String?>()
+
+        val srv = startServer { req ->
+            seenCookieHeaders.add(req.headers["cookie"])
+            HttpResp(
+                statusCode = 200,
+                body = """{"ops":[],"latestSeq":5,"hasMore":false}""".toByteArray(),
+                extraHeaders = mapOf(
+                    "Set-Cookie" to "session=should_not_persist; Path=/",
+                    "Cache-Control" to "public, max-age=3600",
+                ),
+            )
+        }
+
+        val recordingCookieJar = object : CookieJar {
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                cookieSaveCount.incrementAndGet()
+            }
+
+            override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                cookieLoadCount.incrementAndGet()
+                return listOf(
+                    Cookie.Builder()
+                        .name("leaked_cookie")
+                        .value("secret_cookie_val")
+                        .domain(url.host)
+                        .build(),
+                )
+            }
+        }
+
+        val cacheDir = tempFolder.newFolder("okhttp_cache")
+        val sharedClient = OkHttpClient.Builder()
+            .cookieJar(recordingCookieJar)
+            .cache(Cache(cacheDir, 1024L * 1024L))
+            .proxyAuthenticator(
+                Authenticator { _, _ ->
+                    proxyAuthCount.incrementAndGet()
+                    null
+                },
+            )
+            .build()
+
+        val client = CloudBackboneClient(
+            config = CloudBackboneConfig(
+                baseUrl = "http://127.0.0.1:${srv.port}",
+                accessTokenProvider = { "tok-isolated-client" },
+                allowInsecureLoopback = true,
+            ),
+            baseClient = sharedClient,
+        )
+
+        val pulled = client.pullOps(0L)
+        assertEquals(5L, pulled.latestSeq)
+        assertEquals(0, cookieLoadCount.get(), "Caller CookieJar must never be queried")
+        assertEquals(0, cookieSaveCount.get(), "Caller CookieJar must never persist Set-Cookie")
+        assertEquals(0, proxyAuthCount.get(), "Caller ProxyAuthenticator must never run")
+        assertEquals(listOf<String?>(null), seenCookieHeaders, "No Cookie header may be sent")
+        assertTrue(cacheDir.listFiles().isNullOrEmpty(), "Authenticated responses must never be disk-cached")
     }
 
     @Test
@@ -674,43 +823,48 @@ class CloudBackboneClientTest {
         return bytes
     }
 
+    private val canonicalUxLexicon: Pair<List<Pair<String, Pattern>>, Pattern> by lazy {
+        val uxFile = locateCanonicalUxRulesFile()
+        assertTrue(uxFile.exists(), "Expected canonical contracts/lexicon/ux-rules.json at ${uxFile.absolutePath}")
+        val root = json.parseToJsonElement(uxFile.readText(Charsets.UTF_8)).jsonObject
+        val jargonEntries = root["bannedJargon"]!!.jsonArray
+        assertTrue(jargonEntries.size >= 90, "Expected >= 90 bannedJargon rules, got ${jargonEntries.size}")
+        val jargonPatterns = jargonEntries.map { entry ->
+            val obj = entry.jsonObject
+            val term = obj["term"]!!.jsonPrimitive.content
+            val source = obj["source"]!!.jsonPrimitive.content
+            val flagsRaw = obj["flags"]!!.jsonPrimitive.content
+            val flags = if (flagsRaw.contains('i')) Pattern.CASE_INSENSITIVE else 0
+            term to Pattern.compile(source, flags)
+        }
+        val emojiSource = root["bannedEmoji"]!!.jsonObject["source"]!!.jsonPrimitive.content
+            .replace(Regex("""\\u\{([0-9A-Fa-f]+)\}""")) { "\\x{${it.groupValues[1]}}" }
+        val emojiPattern = Pattern.compile(emojiSource)
+        jargonPatterns to emojiPattern
+    }
+
+    private fun locateCanonicalUxRulesFile(): File {
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val candidates = listOf(
+            File(cwd, "../../contracts/lexicon/ux-rules.json"),
+            File(cwd, "../contracts/lexicon/ux-rules.json"),
+            File(cwd, "contracts/lexicon/ux-rules.json"),
+        )
+        return candidates.firstOrNull { it.exists() } ?: candidates.first()
+    }
+
     private fun assertPlainLanguageZeroJargon(message: String) {
         assertTrue(message.isNotBlank(), "User message must not be blank")
-        val bannedPatterns = listOf(
-            Regex("""\bVAD\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bOpus\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bOgg\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bPCM\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bCodec\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bToken\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bBearer\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bEndpoint\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bBase\s+URL\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bAPI\s+Key\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bJSON\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bSchema\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bPayload\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bHTTP\s*\d{3}\b""", RegexOption.IGNORE_CASE),
-            Regex("""\b401\b"""),
-            Regex("""\bException\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bTimeout\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bTLS\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bSSL\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bCertificate\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bConflict\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bUser\s+Locked\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bOutbox\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bChunk\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bCAS\b"""),
-        )
-        for (pattern in bannedPatterns) {
-            assertFalse(pattern.containsMatchIn(message), "Banned jargon $pattern found in: '$message'")
+        val (jargonPatterns, emojiPattern) = canonicalUxLexicon
+        for ((term, pattern) in jargonPatterns) {
+            assertFalse(
+                pattern.matcher(message).find(),
+                "Canonical UX banned jargon '$term' found in: '$message'",
+            )
         }
         assertFalse(
-            message.codePoints().anyMatch { cp ->
-                cp in 0x1F300..0x1FAFF || cp in 0x2600..0x27BF || cp == 0xFE0F || cp == 0x200D
-            },
-            "Emoji found in user message: '$message'",
+            emojiPattern.matcher(message).find(),
+            "Canonical UX banned emoji found in user message: '$message'",
         )
     }
 
