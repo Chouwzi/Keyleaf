@@ -1,15 +1,29 @@
-import { useEffect, useState } from 'react';
-import { NativeBridge } from './bridge-client';
+import { useEffect, useRef, useState } from 'react';
+import {
+  createDefaultHostRuntime,
+  HostRuntimeProvider,
+  type HostRuntime,
+} from './bridge-client';
 import { WorkspaceShell } from './workspace-views';
 
 export function App() {
-  const [bridge] = useState(() => new NativeBridge());
+  const [runtime, setRuntime] = useState<HostRuntime>(() => createDefaultHostRuntime());
+  const disposedRuntimesRef = useRef<WeakSet<HostRuntime>>(new WeakSet());
 
   useEffect(() => {
+    if (disposedRuntimesRef.current.has(runtime)) {
+      setRuntime(createDefaultHostRuntime());
+      return;
+    }
     return () => {
-      bridge.dispose();
+      disposedRuntimesRef.current.add(runtime);
+      runtime.dispose();
     };
-  }, [bridge]);
+  }, [runtime]);
 
-  return <WorkspaceShell bridge={bridge} />;
+  return (
+    <HostRuntimeProvider runtime={runtime}>
+      <WorkspaceShell />
+    </HostRuntimeProvider>
+  );
 }

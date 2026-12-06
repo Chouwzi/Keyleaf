@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -649,6 +650,46 @@ async function main() {
       throw new Error('ECONNREFUSED');
     });
     assert.equal(offlineResult, false);
+  });
+
+  await runTest('Pinned RSA SPKI manifest key derives deterministic Chrome extension ID matching web-canvas', () => {
+    const EXPECTED_EXT_ID = 'cpdncineeejjkjfdemcaedklicmohkcl';
+    assert.equal(typeof manifest.key, 'string', 'manifest.json must declare a pinned public SPKI "key"');
+    assert.ok(manifest.key.length > 200, 'manifest.key must be a full base64 DER SPKI public key');
+    assert.ok(!/PRIVATE KEY/i.test(manifest.key), 'manifest.key must never contain private key material');
+
+    const derBytes = Buffer.from(manifest.key, 'base64');
+    assert.equal(derBytes.toString('base64'), manifest.key, 'manifest.key must be canonical base64');
+
+    const pubKey = crypto.createPublicKey({ key: derBytes, format: 'der', type: 'spki' });
+    assert.equal(pubKey.type, 'public');
+    assert.equal(pubKey.asymmetricKeyType, 'rsa');
+
+    const digest = crypto.createHash('sha256').update(derBytes).digest();
+    let derivedId = '';
+    for (let i = 0; i < 16; i += 1) {
+      const byte = digest[i];
+      derivedId += String.fromCharCode(97 + ((byte >> 4) & 0x0f));
+      derivedId += String.fromCharCode(97 + (byte & 0x0f));
+    }
+    assert.equal(derivedId.length, 32);
+    assert.match(derivedId, /^[a-p]{32}$/);
+    assert.equal(
+      derivedId,
+      EXPECTED_EXT_ID,
+      `Derived Chrome extension ID ${derivedId} does not match pinned ${EXPECTED_EXT_ID}`,
+    );
+
+    const hostLinkPath = path.join(REPO_ROOT, 'web-canvas', 'src', 'bridge-client', 'browserLiveHostLink.ts');
+    assert.ok(fs.existsSync(hostLinkPath), 'Expected web-canvas browserLiveHostLink.ts to exist');
+    const hostLinkSrc = fs.readFileSync(hostLinkPath, 'utf8');
+    const idMatch = hostLinkSrc.match(/PINNED_MEET_EXTENSION_ID\s*=\s*['"]([a-p]{32})['"]/);
+    assert.ok(idMatch, 'Expected PINNED_MEET_EXTENSION_ID constant in browserLiveHostLink.ts');
+    assert.equal(
+      idMatch[1],
+      derivedId,
+      `web-canvas PINNED_MEET_EXTENSION_ID (${idMatch[1]}) drifted from manifest.json key ID (${derivedId})`,
+    );
   });
 
   console.log(`\nAll ${passed} extension verification checks passed.`);
