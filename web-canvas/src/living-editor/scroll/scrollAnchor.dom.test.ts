@@ -539,4 +539,56 @@ describe('ScrollAnchorController smooth scroll & followingBottom', () => {
       }
     }
   });
+
+  it('keeps bottom-follow pinned when browser scroll-anchoring nudges scrollTop downward during async portal expansion, while upward user scroll still unpins', () => {
+    let resizeCb: ResizeObserverCallback = () => {};
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+
+    const fixture = createScrollFixture(648, 624);
+    const onPinnedChange = vi.fn();
+    const ctrl = new ScrollAnchorController({
+      scrollElement: fixture.scrollEl,
+      contentElement: fixture.contentEl,
+      liveMode: true,
+      onPinnedChange,
+    });
+
+    // Initial auto-snap after cross-lecture content swap sets programmatic target = 24
+    ctrl.scrollToBottom('auto');
+    expect(fixture.getScrollTop()).toBe(24);
+    expect(ctrl.isPinned()).toBe(true);
+    onPinnedChange.mockClear();
+
+    // Async React NodeView portals expand content height and CSS scroll-anchoring nudges scrollTop downward (24 -> 40)
+    fixture.setScrollHeight(2053);
+    fixture.setScrollTop(40);
+    fixture.scrollEl.dispatchEvent(new Event('scroll'));
+
+    expect(ctrl.isPinned()).toBe(true);
+    expect(onPinnedChange).not.toHaveBeenCalledWith(false);
+
+    // ResizeObserver callback completes the snap to the expanded bottom
+    resizeCb([], {} as ResizeObserver);
+    expect(fixture.getScrollTop()).toBe(2053 - 624);
+    expect(ctrl.isPinned()).toBe(true);
+
+    // An upward user scroll during a programmatic bottom-follow window must still unpin immediately
+    ctrl.scrollToBottom('auto');
+    fixture.setScrollHeight(2600);
+    fixture.setScrollTop(100);
+    fixture.scrollEl.dispatchEvent(new Event('scroll'));
+
+    expect(ctrl.isPinned()).toBe(false);
+    expect(onPinnedChange).toHaveBeenCalledWith(false);
+
+    ctrl.dispose();
+    vi.unstubAllGlobals();
+  });
 });

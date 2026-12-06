@@ -7,9 +7,7 @@ import {
 } from 'react';
 import {
   createDefaultHostRuntime,
-  createHostRuntimeFromLegacyBridge,
   HostRuntimeProvider,
-  NativeBridge,
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
@@ -35,12 +33,6 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import {
-  clearSavedAnchor,
-  readSavedAnchor,
-  writeSavedAnchor,
-  type SavedAnchor,
-} from '../bridge-client/anchorStorage';
 import { formatTimestampMs, LivingEditor, type EditorMode } from '../living-editor';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import { CustomDialog, SegmentedControl } from '../ui-primitives';
@@ -59,11 +51,10 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 
-export type WorkspaceShellProps = Readonly<{
-  bridge?: NativeBridge;
-}>;
+export type WorkspaceShellProps = Readonly<Record<string, never>>;
 
 function useMediaMinWidth(minWidthPx: number, ssrFallback: boolean): boolean {
   const query = `(min-width: ${minWidthPx}px)`;
@@ -211,7 +202,6 @@ function WorkspaceShellInner() {
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
-  const [restoreAnchorBlockId, setRestoreAnchorBlockId] = useState<string | null>(null);
   const [exportResult, setExportResult] = useState<ExportResultPayload | null>(null);
   const [testConnectionResult, setTestConnectionResult] =
     useState<TestConnectionResultPayload | null>(null);
@@ -223,22 +213,26 @@ function WorkspaceShellInner() {
   const shellRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const anchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingAnchorLectureRef = useRef<string | null>(null);
-  const pendingRestoreAnchorRef = useRef<SavedAnchor | null>(null);
 
-  const cancelPendingAnchor = useCallback((lectureId?: string) => {
-    if (!anchorTimerRef.current) return;
-    if (lectureId !== undefined && pendingAnchorLectureRef.current !== lectureId) return;
-    clearTimeout(anchorTimerRef.current);
-    anchorTimerRef.current = null;
-    pendingAnchorLectureRef.current = null;
-  }, []);
+  const {
+    restoreAnchorBlockId,
+    prepareStartAnchor,
+    cancelPendingAnchor,
+    handleSaveAnchor,
+    handleAnchorRestored,
+    clearAnchorForLecture,
+    clearAnchorsForCourse,
+  } = useScrollAnchorSession({
+    runtime,
+    hydrated: doc.hydrated,
+    generation: doc.generation,
+    activeLectureId: doc.state.activeLectureId,
+    blocks: doc.state.blocks,
+  });
 
   useEffect(() => {
-    const savedAnchor = readSavedAnchor();
-    pendingRestoreAnchorRef.current = savedAnchor;
-    runtime.start(savedAnchor?.blockId ?? null);
+    const initialAnchorBlockId = prepareStartAnchor();
+    runtime.start(initialAnchorBlockId);
 
     const unsubReply = runtime.observeIntentReply((reply: IntentReply) => {
       if (reply.ok && isTestConnectionResultData(reply.data)) {
@@ -256,26 +250,7 @@ function WorkspaceShellInner() {
         highlightTimerRef.current = null;
       }
     };
-  }, [runtime, cancelPendingAnchor]);
-
-  useEffect(() => {
-    if (!doc.hydrated) return;
-    const pending = pendingRestoreAnchorRef.current;
-    if (!pending) return;
-
-    if (doc.state.activeLectureId !== null) {
-      const matchesLecture =
-        pending.lectureId.length === 0 || pending.lectureId === doc.state.activeLectureId;
-      if (matchesLecture && doc.state.blocks.some((b) => b.id === pending.blockId)) {
-        setRestoreAnchorBlockId(pending.blockId);
-      }
-      pendingRestoreAnchorRef.current = null;
-    } else {
-      cancelPendingAnchor();
-      pendingRestoreAnchorRef.current = null;
-      clearSavedAnchor();
-    }
-  }, [doc.hydrated, doc.generation, doc.state.activeLectureId, doc.state.blocks, cancelPendingAnchor]);
+  }, [runtime, prepareStartAnchor, cancelPendingAnchor]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', vault.state.theme);
@@ -478,33 +453,26 @@ function WorkspaceShellInner() {
 
   const handleStopLecture = useCallback(
     (lectureId: string) => {
-      cancelPendingAnchor(lectureId);
-      clearSavedAnchor(lectureId);
+      clearAnchorForLecture(lectureId);
       void capture.stop(lectureId);
     },
-    [cancelPendingAnchor, capture],
+    [clearAnchorForLecture, capture],
   );
 
   const handleDeleteLecture = useCallback(
     (lectureId: string) => {
-      cancelPendingAnchor(lectureId);
-      clearSavedAnchor(lectureId);
+      clearAnchorForLecture(lectureId);
       void doc.deleteLecture(lectureId);
     },
-    [cancelPendingAnchor, doc],
+    [clearAnchorForLecture, doc],
   );
 
   const handleDeleteCourse = useCallback(
     (courseId: string) => {
-      for (const lecture of doc.state.lectures) {
-        if (lecture.courseId === courseId) {
-          cancelPendingAnchor(lecture.id);
-          clearSavedAnchor(lecture.id);
-        }
-      }
+      clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
       void doc.deleteCourse(courseId);
     },
-    [cancelPendingAnchor, doc],
+    [clearAnchorsForCourse, doc],
   );
 
   const handleSelectHeading = useCallback((blockId: string) => {
@@ -551,28 +519,6 @@ function WorkspaceShellInner() {
       playback,
     ],
   );
-
-  const handleSaveAnchor = useCallback(
-    (lectureId: string, blockId: string | null) => {
-      cancelPendingAnchor();
-      pendingAnchorLectureRef.current = lectureId;
-      anchorTimerRef.current = setTimeout(() => {
-        anchorTimerRef.current = null;
-        pendingAnchorLectureRef.current = null;
-        if (blockId) {
-          writeSavedAnchor(lectureId, blockId);
-        } else {
-          clearSavedAnchor(lectureId);
-        }
-        void runtime.submit('notebook.saveAnchor', { lectureId, blockId });
-      }, 300);
-    },
-    [cancelPendingAnchor, runtime],
-  );
-
-  const handleAnchorRestored = useCallback(() => {
-    setRestoreAnchorBlockId(null);
-  }, []);
 
   const handleSearchChange = useCallback(
     (query: string) => {
@@ -1111,29 +1057,13 @@ function WorkspaceShellInner() {
   );
 }
 
-/**
- * Legacy compatibility wrapper for DOM unit tests that pass `<WorkspaceShell bridge={bridge} />`.
- * Scheduled for removal in PR 1A.3d once legacy DOM tests migrate to `<HostRuntimeProvider>`.
- */
-function LegacyBridgeWorkspaceShell({ bridge }: Readonly<{ bridge?: NativeBridge }>) {
+function StandaloneWorkspaceShell() {
   const disposedRef = useRef<WeakSet<HostRuntime>>(new WeakSet());
-  const [runtime, setRuntime] = useState<HostRuntime>(() =>
-    bridge ? createHostRuntimeFromLegacyBridge(bridge) : createDefaultHostRuntime(),
-  );
-  const bridgeRef = useRef<NativeBridge | undefined>(bridge);
+  const [runtime, setRuntime] = useState<HostRuntime>(() => createDefaultHostRuntime());
 
   useEffect(() => {
-    if (bridgeRef.current !== bridge) {
-      bridgeRef.current = bridge;
-      setRuntime(
-        bridge ? createHostRuntimeFromLegacyBridge(bridge) : createDefaultHostRuntime(),
-      );
-      return;
-    }
     if (disposedRef.current.has(runtime)) {
-      setRuntime(
-        bridge ? createHostRuntimeFromLegacyBridge(bridge) : createDefaultHostRuntime(),
-      );
+      setRuntime(createDefaultHostRuntime());
       return;
     }
     const activeRuntime = runtime;
@@ -1141,7 +1071,7 @@ function LegacyBridgeWorkspaceShell({ bridge }: Readonly<{ bridge?: NativeBridge
       disposedRef.current.add(activeRuntime);
       activeRuntime.dispose();
     };
-  }, [bridge, runtime]);
+  }, [runtime]);
 
   return (
     <HostRuntimeProvider runtime={runtime}>
@@ -1150,10 +1080,10 @@ function LegacyBridgeWorkspaceShell({ bridge }: Readonly<{ bridge?: NativeBridge
   );
 }
 
-export function WorkspaceShell({ bridge }: WorkspaceShellProps = {}) {
+export function WorkspaceShell(_props: WorkspaceShellProps = {}) {
   const existingRuntime = useOptionalHostRuntime();
   if (existingRuntime) {
     return <WorkspaceShellInner />;
   }
-  return <LegacyBridgeWorkspaceShell bridge={bridge} />;
+  return <StandaloneWorkspaceShell />;
 }
