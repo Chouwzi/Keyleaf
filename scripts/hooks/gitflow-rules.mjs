@@ -20,6 +20,7 @@ export const VERSION_FILES = [
   { path: 'tests/e2e/package.json', type: 'json', field: 'version' },
   { path: 'chrome-extension/manifest.json', type: 'json', field: 'version' },
   { path: 'android-app/app/build.gradle.kts', type: 'gradle', field: 'versionName' },
+  { path: 'desktop-app/Cargo.toml', type: 'toml', field: 'version', section: 'workspace.package' },
 ];
 
 export const FORBIDDEN_COMMITTED_FILE_PATTERNS = [
