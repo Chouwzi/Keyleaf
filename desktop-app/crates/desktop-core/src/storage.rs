@@ -942,6 +942,12 @@ impl StorageSyncEngine {
                             block.id, block.lecture_id
                         )));
                     }
+                    if !FractionalIndex::is_valid_key(&block.sort_key) {
+                        return Err(StorageError::Validation(format!(
+                            "delta block '{}' has invalid base-62 sortKey '{}'",
+                            block.id, block.sort_key
+                        )));
+                    }
                     match check_existing_block_owner(&tx, &block.id, lecture_id)? {
                         ExistingBlockState::ForeignLecture => {
                             return Err(StorageError::Conflict(format!(
@@ -999,6 +1005,12 @@ impl StorageSyncEngine {
                         return Err(StorageError::Validation(format!(
                             "replacement block '{}' belongs to lecture '{}', expected '{lecture_id}'",
                             replacement.id, replacement.lecture_id
+                        )));
+                    }
+                    if !FractionalIndex::is_valid_key(&replacement.sort_key) {
+                        return Err(StorageError::Validation(format!(
+                            "replacement block '{}' has invalid base-62 sortKey '{}'",
+                            replacement.id, replacement.sort_key
                         )));
                     }
                     match check_existing_block_owner(&tx, retracted_block_id, lecture_id)? {
@@ -1759,5 +1771,85 @@ mod tests {
                 .is_empty()
         );
         assert!(engine.list_lectures(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconcile_remote_rejects_invalid_sort_keys_so_local_inserts_cannot_be_poisoned() {
+        let mut engine = StorageSyncEngine::open_in_memory().expect("open");
+        seed_course_and_lecture(&mut engine);
+
+        let make_block = |id: &str, sort_key: &str| NoteBlock {
+            id: id.to_string(),
+            lecture_id: "l_1".to_string(),
+            sort_key: sort_key.to_string(),
+            block_type: BlockType::Paragraph,
+            content_md: "Poison attempt".to_string(),
+            code_lang: None,
+            callout_kind: None,
+            audio_start_ms: 0,
+            audio_end_ms: 1_000,
+            status: BlockStatus::Draft,
+            superseded_by: None,
+            revision: 1,
+            updated_at: 1_700_000_200_000,
+        };
+
+        for bad_key in ["V-1", "0", "A0", "bad key"] {
+            let ins_err = engine.reconcile_remote(
+                "l_1",
+                &[BlockDelta::Insert {
+                    block: make_block("b_bad_ins", bad_key),
+                    after_block_id: None,
+                }],
+                1_700_000_210_000,
+            );
+            assert!(
+                matches!(ins_err, Err(StorageError::Validation(_))),
+                "Insert should reject bad sort_key '{bad_key}'"
+            );
+
+            let upd_err = engine.reconcile_remote(
+                "l_1",
+                &[BlockDelta::Update {
+                    block: make_block("b_bad_upd", bad_key),
+                }],
+                1_700_000_211_000,
+            );
+            assert!(
+                matches!(upd_err, Err(StorageError::Validation(_))),
+                "Update should reject bad sort_key '{bad_key}'"
+            );
+
+            let rep_err = engine.reconcile_remote(
+                "l_1",
+                &[BlockDelta::Replace {
+                    retracted_block_id: "b_old".to_string(),
+                    reason: None,
+                    replacement: make_block("b_bad_rep", bad_key),
+                }],
+                1_700_000_212_000,
+            );
+            assert!(
+                matches!(rep_err, Err(StorageError::Validation(_))),
+                "Replace should reject bad sort_key '{bad_key}'"
+            );
+        }
+
+        // Lecture remains clean and local insertion succeeds without SortKeyExhausted
+        let (created, _) = engine
+            .create_block_local(
+                "l_1",
+                "b_clean".to_string(),
+                None,
+                BlockType::Paragraph,
+                "Clean local note".to_string(),
+                None,
+                None,
+                0,
+                500,
+                1_700_000_220_000,
+            )
+            .expect("local insert succeeds after rejected poison deltas");
+        assert_eq!(created.sort_key, "V");
     }
 }

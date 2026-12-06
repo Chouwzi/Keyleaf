@@ -599,15 +599,16 @@ fn find_next_valid_audio_page<R: Read + Seek>(
     serial: u32,
 ) -> Result<Option<PageMarker>, AudioError> {
     const WINDOW: usize = 65_536;
+    const MAX_OGG_HEADER_BYTES: usize = 27 + 255;
     const MAX_FORWARD_SCAN_BYTES: u64 = 256 * 1024;
     let bounded_stop = stop_offset
         .min(file_len)
         .min(start_offset.saturating_add(MAX_FORWARD_SCAN_BYTES));
     let mut cursor = start_offset;
-    while cursor < bounded_stop && file_len.saturating_sub(cursor) >= 27 {
+    'outer: while cursor < bounded_stop && file_len.saturating_sub(cursor) >= 27 {
         let max_read = ((file_len - cursor) as usize).min(WINDOW);
         let buf = read_range(reader, cursor, max_read)?;
-        if buf.len() < 27 {
+        if buf.len() < 4 {
             break;
         }
         let scan_end = buf.len().saturating_sub(3);
@@ -617,37 +618,52 @@ fn find_next_valid_audio_page<R: Read + Seek>(
             if abs_pos >= bounded_stop {
                 return Ok(None);
             }
-            if buf[i..i + 4] == OGG_CAPTURE_PATTERN
-                && let Ok(header) = OggPageHeader::parse(&buf[i..])
-            {
-                let page_end = abs_pos.checked_add(header.total_page_len as u64);
-                if header.serial_number == serial && page_end.is_some_and(|end| end <= file_len) {
-                    let verified = if i + header.total_page_len <= buf.len() {
-                        OggPage::parse_verified(&buf[i..i + header.total_page_len], abs_pos)
+            if buf[i..i + 4] == OGG_CAPTURE_PATTERN {
+                let verified = if buf.len() - i < MAX_OGG_HEADER_BYTES {
+                    read_exact_page_at(reader, abs_pos, file_len)
+                        .ok()
+                        .filter(|p| p.header.serial_number == serial)
+                } else if let Ok(header) = OggPageHeader::parse(&buf[i..])
+                    && header.serial_number == serial
+                    && abs_pos
+                        .checked_add(header.total_page_len as u64)
+                        .is_some_and(|end| end <= file_len)
+                {
+                    if i + header.total_page_len <= buf.len() {
+                        OggPage::parse_verified(&buf[i..i + header.total_page_len], abs_pos).ok()
                     } else {
-                        read_exact_page_at(reader, abs_pos, file_len)
-                    };
-                    if let Ok(page) = verified {
-                        if page.header.granule_position >= 0 {
-                            return Ok(Some(PageMarker {
-                                offset: abs_pos,
-                                total_len: page.header.total_page_len as u64,
-                                granule: page.header.granule_position as u64,
-                                is_eos: page.header.is_eos(),
-                            }));
-                        }
-                        // Valid page with granule == -1 (continuation): advance past it
-                        i += page.header.total_page_len;
+                        read_exact_page_at(reader, abs_pos, file_len).ok()
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(page) = verified {
+                    if page.header.granule_position >= 0 {
+                        return Ok(Some(PageMarker {
+                            offset: abs_pos,
+                            total_len: page.header.total_page_len as u64,
+                            granule: page.header.granule_position as u64,
+                            is_eos: page.header.is_eos(),
+                        }));
+                    }
+                    // Valid page with granule == -1 (continuation): skip full page cleanly
+                    let page_len = page.header.total_page_len;
+                    if i + page_len <= buf.len() {
+                        i += page_len;
                         continue;
                     }
+                    cursor = abs_pos.saturating_add(page_len as u64);
+                    continue 'outer;
                 }
             }
             i += 1;
         }
-        // Advance window with 3-byte overlap so an OggS pattern straddling chunk boundary isn't missed
-        if buf.len() <= 3 {
+        // Reached EOF without finding a page
+        if buf.len() < WINDOW {
             break;
         }
+        // Advance window with 3-byte overlap so an OggS pattern straddling chunk boundary isn't missed
         cursor = cursor.saturating_add((buf.len() - 3) as u64);
     }
     Ok(None)
@@ -661,6 +677,7 @@ fn find_last_valid_audio_page<R: Read + Seek>(
     file_len: u64,
     serial: u32,
 ) -> Result<Option<PageMarker>, AudioError> {
+    const MAX_OGG_HEADER_BYTES: usize = 27 + 255;
     const MAX_TAIL_SCAN_BYTES: u64 = 512 * 1024;
     let floor_offset = min_offset.max(file_len.saturating_sub(MAX_TAIL_SCAN_BYTES));
     let mut window_size = 65_536u64;
@@ -670,31 +687,43 @@ fn find_last_valid_audio_page<R: Read + Seek>(
         let read_len = ((file_len - window_start) as usize).min(window_size as usize + 65_536);
         let buf = read_range(reader, window_start, read_len)?;
         let search_limit = (window_end - window_start) as usize;
-        if buf.len() >= 27 && search_limit >= 4 {
-            let max_i = search_limit.min(buf.len()).saturating_sub(27);
+        if buf.len() >= 4 && search_limit >= 4 {
+            let max_i = search_limit.min(buf.len()).saturating_sub(4);
             for i in (0..=max_i).rev() {
                 if buf[i..i + 4] == OGG_CAPTURE_PATTERN {
                     let abs_pos = window_start.saturating_add(i as u64);
-                    if let Ok(header) = OggPageHeader::parse(&buf[i..])
+                    if file_len.saturating_sub(abs_pos) < 27 {
+                        continue;
+                    }
+                    let verified = if buf.len() - i < MAX_OGG_HEADER_BYTES {
+                        read_exact_page_at(reader, abs_pos, file_len)
+                            .ok()
+                            .filter(|p| {
+                                p.header.serial_number == serial && p.header.granule_position >= 0
+                            })
+                    } else if let Ok(header) = OggPageHeader::parse(&buf[i..])
                         && header.serial_number == serial
                         && header.granule_position >= 0
                         && abs_pos
                             .checked_add(header.total_page_len as u64)
                             .is_some_and(|end| end <= file_len)
                     {
-                        let verified = if i + header.total_page_len <= buf.len() {
+                        if i + header.total_page_len <= buf.len() {
                             OggPage::parse_verified(&buf[i..i + header.total_page_len], abs_pos)
+                                .ok()
                         } else {
-                            read_exact_page_at(reader, abs_pos, file_len)
-                        };
-                        if let Ok(page) = verified {
-                            return Ok(Some(PageMarker {
-                                offset: abs_pos,
-                                total_len: page.header.total_page_len as u64,
-                                granule: page.header.granule_position as u64,
-                                is_eos: page.header.is_eos(),
-                            }));
+                            read_exact_page_at(reader, abs_pos, file_len).ok()
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(page) = verified {
+                        return Ok(Some(PageMarker {
+                            offset: abs_pos,
+                            total_len: page.header.total_page_len as u64,
+                            granule: page.header.granule_position as u64,
+                            is_eos: page.header.is_eos(),
+                        }));
                     }
                 }
             }
@@ -702,7 +731,7 @@ fn find_last_valid_audio_page<R: Read + Seek>(
         if window_start == floor_offset {
             break;
         }
-        window_end = window_start.saturating_add(27).min(file_len);
+        window_end = window_start.saturating_add(3).min(file_len);
         window_size = (window_size * 2).min(MAX_TAIL_SCAN_BYTES);
     }
     Ok(None)
@@ -735,15 +764,35 @@ pub fn seek_ogg_opus<R: Read + Seek>(
     let serial = bos_page.header.serial_number;
     let tags_offset = bos_page.header.total_page_len as u64;
 
-    // 2. Parse OpusTags header page
+    // 2. Parse OpusTags header (supporting bounded RFC 7845 multi-page continuation <= 256 KiB)
+    const MAX_OPUS_TAGS_BYTES: usize = 256 * 1024;
     let tags_page = read_exact_page_at(reader, tags_offset, file_len)?;
     if tags_page.header.serial_number != serial {
         return Err(AudioError::InvalidOggStream(
             "OpusTags page serial mismatch".to_string(),
         ));
     }
-    let _opus_tags = OpusTags::parse(&tags_page.payload)?;
-    let audio_start_offset = tags_offset + (tags_page.header.total_page_len as u64);
+    let mut tags_payload = tags_page.payload;
+    let mut audio_start_offset = tags_offset.saturating_add(tags_page.header.total_page_len as u64);
+    let mut tags_continues = tags_page.header.segment_table.last() == Some(&255);
+    while tags_continues {
+        let cont_page = read_exact_page_at(reader, audio_start_offset, file_len)?;
+        if cont_page.header.serial_number != serial || !cont_page.header.is_continuation() {
+            return Err(AudioError::InvalidOggStream(
+                "invalid OpusTags continuation page".to_string(),
+            ));
+        }
+        if tags_payload.len().saturating_add(cont_page.payload.len()) > MAX_OPUS_TAGS_BYTES {
+            return Err(AudioError::InvalidOggStream(
+                "OpusTags exceeds 256 KiB limit".to_string(),
+            ));
+        }
+        tags_payload.extend_from_slice(&cont_page.payload);
+        audio_start_offset =
+            audio_start_offset.saturating_add(cont_page.header.total_page_len as u64);
+        tags_continues = cont_page.header.segment_table.last() == Some(&255);
+    }
+    let _opus_tags = OpusTags::parse(&tags_payload)?;
 
     // 3. Locate first and last complete CRC-verified audio pages
     let first_audio =
@@ -1200,6 +1249,47 @@ mod tests {
             seek_ogg_opus(&mut Cursor::new(single_stream), 5_000).expect("single page");
         assert_eq!(single_res.byte_offset, single_idx[0].0);
         assert_eq!(single_res.iterations, 0);
+    }
+
+    #[test]
+    fn seek_ogg_opus_finds_valid_audio_page_straddling_64kib_window_boundary() {
+        let serial = 0x4B45_594C_u32;
+        let pre_skip = 312u16;
+        let head = OpusHead {
+            version: 1,
+            channels: 1,
+            pre_skip,
+            input_sample_rate_hz: 16_000,
+            output_gain: 0,
+            mapping_family: 0,
+        };
+        let tags = OpusTags {
+            vendor: "Keyleaf".to_string(),
+            comments: Vec::new(),
+        };
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(
+            &encode_ogg_page(serial, 0, 0, OGG_FLAG_BOS, &[&head.encode()]).unwrap(),
+        );
+        stream.extend_from_slice(&encode_ogg_page(serial, 1, 0, 0, &[&tags.encode()]).unwrap());
+
+        // Pad between OpusTags and the first audio page so the audio page starts at exact offset 65_520
+        // (only 16 bytes before the 65_536-byte chunk boundary, well below the 27..282 byte header span)
+        const TARGET_OFFSET: usize = 65_520;
+        assert!(stream.len() < TARGET_OFFSET);
+        stream.resize(TARGET_OFFSET, 0x00);
+
+        let pkt = vec![0xFC_u8; 96];
+        let g1 = i64::from(pre_skip) + 9_600; // 200 ms
+        let g2 = i64::from(pre_skip) + 19_200; // 400 ms
+        stream.extend_from_slice(&encode_ogg_page(serial, 2, g1, 0, &[&pkt]).unwrap());
+        stream.extend_from_slice(&encode_ogg_page(serial, 3, g2, OGG_FLAG_EOS, &[&pkt]).unwrap());
+
+        let mut cursor = Cursor::new(stream);
+        let res = seek_ogg_opus(&mut cursor, 50).expect("find page at 65_520");
+        assert_eq!(res.byte_offset, TARGET_OFFSET as u64);
+        assert_eq!(res.page_granule_position, g1 as u64);
     }
 
     #[test]
