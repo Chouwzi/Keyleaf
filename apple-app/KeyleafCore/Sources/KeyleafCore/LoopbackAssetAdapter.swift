@@ -34,7 +34,7 @@ public enum LoopbackValidationResult: Sendable, Equatable {
 
 public enum LoopbackSecurityHeaders: Sendable {
     public static let contentSecurityPolicy: String =
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
     public static let standardHeaders: [(String, String)] = [
         ("Content-Security-Policy", contentSecurityPolicy),
@@ -74,6 +74,8 @@ public enum LoopbackTokenGenerator: Sendable {
 /// - Strict UTF-8 percent-decoding BEFORE path normalization
 /// - Canonicalized `standardizedFileURL` + symlink resolution containment inside `rootURL`
 public enum LoopbackRequestValidator: Sendable {
+    public static let maxStaticAssetBytes: Int = 64 * 1024 * 1024 // 64 MiB ceiling for bundled static assets
+
     /// Constant-time UTF-8 byte comparison with zero early return on content mismatch.
     public static func constantTimeEquals(_ candidate: String, _ expected: String) -> Bool {
         let a = Array(candidate.utf8)
@@ -93,7 +95,8 @@ public enum LoopbackRequestValidator: Sendable {
         headers: [String: String],
         expectedToken: String,
         expectedPort: UInt16,
-        rootURL: URL
+        rootURL: URL,
+        maxAssetBytes: Int = maxStaticAssetBytes
     ) -> LoopbackValidationResult {
         let headerPairs = headers.map { ($0.key, $0.value) }
         return validate(
@@ -101,7 +104,8 @@ public enum LoopbackRequestValidator: Sendable {
             headerPairs: headerPairs,
             expectedToken: expectedToken,
             expectedPort: expectedPort,
-            rootURL: rootURL
+            rootURL: rootURL,
+            maxAssetBytes: maxAssetBytes
         )
     }
 
@@ -110,7 +114,8 @@ public enum LoopbackRequestValidator: Sendable {
         headerPairs: [(name: String, value: String)],
         expectedToken: String,
         expectedPort: UInt16,
-        rootURL: URL
+        rootURL: URL,
+        maxAssetBytes: Int = maxStaticAssetBytes
     ) -> LoopbackValidationResult {
         guard !expectedToken.isEmpty else {
             return .rejected(statusCode: 403, reason: "Forbidden")
@@ -235,9 +240,12 @@ public enum LoopbackRequestValidator: Sendable {
               !isDirectory.boolValue else {
             return .rejected(statusCode: 404, reason: "Not Found")
         }
-        let resourceValues = try? resolvedCandidate.resourceValues(forKeys: [.isRegularFileKey])
+        let resourceValues = try? resolvedCandidate.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard resourceValues?.isRegularFile == true else {
             return .rejected(statusCode: 403, reason: "Forbidden")
+        }
+        if let fileSize = resourceValues?.fileSize, fileSize > maxAssetBytes {
+            return .rejected(statusCode: 413, reason: "Payload Too Large")
         }
 
         let mimeType = mimeTypeForExtension(resolvedCandidate.pathExtension)
@@ -259,6 +267,7 @@ public enum LoopbackRequestValidator: Sendable {
         case "woff2": return "font/woff2"
         case "ttf": return "font/ttf"
         case "wasm": return "application/wasm"
+        case "ogg", "oga", "opus": return "audio/ogg"
         case "txt": return "text/plain; charset=utf-8"
         default: return "application/octet-stream"
         }

@@ -211,6 +211,31 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
             }
         }
 
+        // Overlong remote sortKey (> 128 bytes) rejected cleanly to prevent sortKeyExhausted poisoning
+        let overlongSortBlock = NoteBlock(
+            id: "b_overlong_sort",
+            lectureId: "l_1",
+            sortKey: String(repeating: "z", count: FractionalIndex.softMaxKeyLength + 1),
+            type: .paragraph,
+            contentMd: "Overlong key",
+            codeLang: nil,
+            calloutKind: nil,
+            audioStartMs: 0,
+            audioEndMs: 0,
+            status: .stable,
+            supersededBy: nil,
+            revision: 1,
+            updatedAt: 1_700_000_410_000
+        )
+        XCTAssertThrowsError(
+            try store.reconcileRemote(lectureId: "l_1", deltas: [.insert(block: overlongSortBlock)], nowMs: 1_700_000_410_000)
+        ) { err in
+            guard case SQLiteStoreError.validation = err else {
+                XCTFail("Expected validation error for >128-byte sortKey, got \(err)")
+                return
+            }
+        }
+
         // Cross-lecture ownership hijack rejected cleanly
         let hijackBlock = NoteBlock(
             id: "b_ai",

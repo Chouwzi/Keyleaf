@@ -167,7 +167,21 @@ final class LoopbackAssetAdapterTests: XCTestCase {
         )
         XCTAssertEqual(missingRes, .rejected(statusCode: 404, reason: "Not Found"))
 
-        // 7. Custom adapter tokens must be non-empty ASCII [A-Za-z0-9_-]
+        // 7. Oversized static asset -> 413 Payload Too Large; audio/ogg MIME types mapped
+        let oversizedRes = LoopbackRequestValidator.validate(
+            rawRequestLine: "GET /\(token)/index.html HTTP/1.1",
+            headers: validHost,
+            expectedToken: token,
+            expectedPort: port,
+            rootURL: root,
+            maxAssetBytes: 8
+        )
+        XCTAssertEqual(oversizedRes, .rejected(statusCode: 413, reason: "Payload Too Large"))
+        XCTAssertEqual(LoopbackRequestValidator.mimeTypeForExtension("ogg"), "audio/ogg")
+        XCTAssertEqual(LoopbackRequestValidator.mimeTypeForExtension("oga"), "audio/ogg")
+        XCTAssertEqual(LoopbackRequestValidator.mimeTypeForExtension("opus"), "audio/ogg")
+
+        // 8. Custom adapter tokens must be non-empty ASCII [A-Za-z0-9_-]
         for badToken in ["", "bad/token", "bad?query", "bad#frag", "bad token", "bad%20token", "đtoken"] {
             XCTAssertThrowsError(
                 try LoopbackAssetAdapter(rootURL: root, token: badToken),
@@ -205,6 +219,8 @@ final class LoopbackAssetAdapterTests: XCTestCase {
         XCTAssertTrue(csp.contains("script-src 'self';"))
         XCTAssertTrue(csp.contains("media-src 'self' blob:;"))
         XCTAssertTrue(csp.contains("connect-src 'self';"))
+        XCTAssertTrue(csp.contains("base-uri 'none';"))
+        XCTAssertTrue(csp.contains("form-action 'none';"))
         XCTAssertFalse(csp.contains("https:"))
 
         // 2. Live valid HEAD fetch returns headers with empty body

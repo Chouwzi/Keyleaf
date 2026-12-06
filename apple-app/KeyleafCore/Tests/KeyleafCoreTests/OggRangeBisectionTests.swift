@@ -496,5 +496,142 @@ final class OggRangeBisectionTests: XCTestCase {
         let allowedSource = URLSessionOggRangeDataSource(url: fileURL, maxUnrangedFallbackBytes: 1_024)
         let slice = try await allowedSource.fetchRange(start: 10, endInclusive: 25)
         XCTAssertEqual(slice.count, 16)
+
+        // 3. Deterministic URLProtocol tests: chunked unknown-length 200 OK abort,
+        // https -> cleartext remote http redirect downgrade rejection, and 206 byte cap.
+        defer { MockOggStubStore.shared.removeAll() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockOggURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        // 3a. Chunked / unknown-Content-Length 200 OK body exceeding cap aborts while streaming
+        let chunkedURL = try XCTUnwrap(URL(string: "https://r2.example.com/chunked-200.ogg"))
+        MockOggStubStore.shared.set(
+            url: chunkedURL.absoluteString,
+            stub: MockOggStub(
+                responseURL: chunkedURL,
+                statusCode: 200,
+                headers: nil,
+                body: Data(repeating: 0xAA, count: 256)
+            )
+        )
+        let chunkedDS = URLSessionOggRangeDataSource(
+            url: chunkedURL,
+            session: mockSession,
+            maxUnrangedFallbackBytes: 64
+        )
+        do {
+            _ = try await chunkedDS.contentLength()
+            XCTFail("Expected chunked oversized 200 OK contentLength() to fail")
+        } catch let err as OggError {
+            guard case .dataSourceError = err else {
+                XCTFail("Expected dataSourceError, got \(err)")
+                return
+            }
+        }
+        do {
+            _ = try await chunkedDS.fetchRange(start: 0, endInclusive: 15)
+            XCTFail("Expected chunked oversized 200 OK fetchRange() to fail")
+        } catch let err as OggError {
+            guard case .dataSourceError = err else {
+                XCTFail("Expected dataSourceError, got \(err)")
+                return
+            }
+        }
+
+        // 3b. Redirect downgrade from https:// to cleartext remote http:// is rejected
+        let downgradeStartURL = try XCTUnwrap(URL(string: "https://r2.example.com/downgrade.ogg"))
+        let downgradeFinalURL = try XCTUnwrap(URL(string: "http://evil.example.com/downgrade.ogg"))
+        MockOggStubStore.shared.set(
+            url: downgradeStartURL.absoluteString,
+            stub: MockOggStub(
+                responseURL: downgradeFinalURL,
+                statusCode: 206,
+                headers: ["Content-Range": "bytes 0-15/1024"],
+                body: Data(repeating: 0x55, count: 16)
+            )
+        )
+        let downgradeDS = URLSessionOggRangeDataSource(url: downgradeStartURL, session: mockSession)
+        do {
+            _ = try await downgradeDS.fetchRange(start: 0, endInclusive: 15)
+            XCTFail("Expected https -> cleartext remote http downgrade to fail")
+        } catch let err as OggError {
+            guard case .dataSourceError = err else {
+                XCTFail("Expected dataSourceError on downgrade redirect, got \(err)")
+                return
+            }
+        }
+
+        // 3c. Oversized 206 Partial Content response is bounded strictly to requested range length
+        let capped206URL = try XCTUnwrap(URL(string: "https://r2.example.com/capped-206.ogg"))
+        MockOggStubStore.shared.set(
+            url: capped206URL.absoluteString,
+            stub: MockOggStub(
+                responseURL: capped206URL,
+                statusCode: 206,
+                headers: ["Content-Range": "bytes 0-15/4096"],
+                body: Data(repeating: 0x77, count: 128)
+            )
+        )
+        let capped206DS = URLSessionOggRangeDataSource(url: capped206URL, session: mockSession)
+        let bounded206 = try await capped206DS.fetchRange(start: 0, endInclusive: 15)
+        XCTAssertEqual(bounded206.count, 16)
     }
+}
+
+private struct MockOggStub: Sendable {
+    let responseURL: URL
+    let statusCode: Int
+    let headers: [String: String]?
+    let body: Data
+}
+
+private final class MockOggStubStore: @unchecked Sendable {
+    static let shared = MockOggStubStore()
+
+    private let lock = NSLock()
+    private var stubs: [String: MockOggStub] = [:]
+
+    func set(url: String, stub: MockOggStub) {
+        lock.withLock { stubs[url] = stub }
+    }
+
+    func get(url: String) -> MockOggStub? {
+        lock.withLock { stubs[url] }
+    }
+
+    func removeAll() {
+        lock.withLock { stubs.removeAll() }
+    }
+}
+
+private final class MockOggURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let urlStr = request.url?.absoluteString,
+              let stub = MockOggStubStore.shared.get(url: urlStr),
+              let response = HTTPURLResponse(
+                  url: stub.responseURL,
+                  statusCode: stub.statusCode,
+                  httpVersion: "HTTP/1.1",
+                  headerFields: stub.headers
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !stub.body.isEmpty && request.httpMethod?.uppercased() != "HEAD" {
+            client?.urlProtocol(self, didLoad: stub.body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

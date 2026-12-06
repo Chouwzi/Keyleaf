@@ -210,6 +210,8 @@ final class HostLinkContractTests: XCTestCase {
         XCTAssertTrue(FractionalIndex.isValidKey("V"))
         XCTAssertTrue(FractionalIndex.isValidKey("0V"))
         XCTAssertTrue(FractionalIndex.isValidKey("zV"))
+        XCTAssertTrue(FractionalIndex.isValidKey(String(repeating: "z", count: FractionalIndex.softMaxKeyLength)))
+        XCTAssertFalse(FractionalIndex.isValidKey(String(repeating: "z", count: FractionalIndex.softMaxKeyLength + 1)))
         XCTAssertFalse(FractionalIndex.isValidKey(""))
         XCTAssertFalse(FractionalIndex.isValidKey("0"))
         XCTAssertFalse(FractionalIndex.isValidKey("A0"))

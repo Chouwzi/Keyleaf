@@ -39,11 +39,11 @@ public enum FractionalIndex: Sendable {
         String(midChar)
     }
 
-    /// Returns `true` iff `key` is non-empty, contains only base-62 ASCII characters,
-    /// and does not end with `'0'`.
+    /// Returns `true` iff `key` is non-empty, `<= softMaxKeyLength` (128) ASCII bytes,
+    /// contains only base-62 ASCII characters, and does not end with `'0'`.
     public static func isValidKey(_ key: String) -> Bool {
         let bytes = Array(key.utf8)
-        guard let last = bytes.last, last != zeroByte else {
+        guard bytes.count <= softMaxKeyLength, let last = bytes.last, last != zeroByte else {
             return false
         }
         for b in bytes {
