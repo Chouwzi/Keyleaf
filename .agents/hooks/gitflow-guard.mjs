@@ -67,6 +67,9 @@ function stripQuotedArgs(segment) {
 }
 
 function currentGitBranch(cwd) {
+  if (process.env.VOICENOTE_GUARD_BRANCH) {
+    return process.env.VOICENOTE_GUARD_BRANCH.trim();
+  }
   try {
     return execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
       cwd,
