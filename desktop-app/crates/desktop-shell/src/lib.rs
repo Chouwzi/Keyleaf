@@ -19,8 +19,9 @@ pub mod windows_wasapi;
 
 pub use commands::{
     DesktopAppRuntime, EmitterError, MAIN_WINDOW_LABEL, MAX_INBOUND_FRAME_BYTES,
-    MSG_DELIVERY_FAILED, MSG_WINDOW_ACCESS_DENIED, MainWindowEmitter, RecordingMainWindowEmitter,
-    ShellCaptureError, TAURI_HOST_FRAME_EVENT, TAURI_HOST_INTENT_COMMAND, handle_host_intent,
+    MSG_AUDIO_CAPTURE_FAILED, MSG_DELIVERY_FAILED, MSG_WINDOW_ACCESS_DENIED, MainWindowEmitter,
+    RecordingMainWindowEmitter, ShellCaptureError, TAURI_HOST_FRAME_EVENT,
+    TAURI_HOST_INTENT_COMMAND, handle_host_intent,
 };
 pub use keychain::{
     CredentialTarget, InMemoryOsSecretStore, KEYCHAIN_SERVICE_NAMESPACE, KeychainError,
@@ -46,9 +47,10 @@ pub use windows_wasapi::{
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
     AUDCLNT_E_SERVICE_NOT_RUNNING, AppLoopbackTarget, BoundedPcmRingBuffer,
     DEFAULT_RING_CAPACITY_FRAMES, E_ACCESSDENIED, E_INVALIDARG, MAX_FRAME_SAMPLES,
-    MAX_RING_CAPACITY_FRAMES, MSG_WINDOWS_AUDIO_DENIED, MSG_WINDOWS_DEVICE_REMOVED,
-    MockWasapiBackend, SOURCE_ID_SYSTEM_LOOPBACK, TARGET_SAMPLE_RATE_HZ, WasapiBackend,
-    WasapiError, WindowsWasapiPort, normalize_to_16khz_mono, parse_app_loopback_pid,
+    MAX_RING_CAPACITY_FRAMES, MSG_WINDOWS_AUDIO_DENIED, MSG_WINDOWS_AUDIO_UNAVAILABLE,
+    MSG_WINDOWS_DEVICE_REMOVED, MockWasapiBackend, SOURCE_ID_SYSTEM_LOOPBACK,
+    TARGET_SAMPLE_RATE_HZ, WasapiBackend, WasapiError, WindowsWasapiPort, normalize_to_16khz_mono,
+    parse_app_loopback_pid,
 };
 
 /// Exhaustive catalog of user-facing strings introduced by `desktop-shell`,
@@ -56,7 +58,9 @@ pub use windows_wasapi::{
 pub const ALL_SHELL_USER_MESSAGES: &[&str] = &[
     MSG_WINDOW_ACCESS_DENIED,
     MSG_DELIVERY_FAILED,
+    MSG_AUDIO_CAPTURE_FAILED,
     MSG_MACOS_AUDIO_CAPTURE_DENIED,
     MSG_WINDOWS_AUDIO_DENIED,
+    MSG_WINDOWS_AUDIO_UNAVAILABLE,
     MSG_WINDOWS_DEVICE_REMOVED,
 ];

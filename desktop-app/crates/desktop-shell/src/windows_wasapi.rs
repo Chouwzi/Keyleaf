@@ -37,6 +37,8 @@ pub const MSG_WINDOWS_AUDIO_DENIED: &str =
     "Allow microphone and audio access in Windows Privacy settings, then try again.";
 pub const MSG_WINDOWS_DEVICE_REMOVED: &str =
     "The selected audio device was disconnected. Choose another audio source and try again.";
+pub const MSG_WINDOWS_AUDIO_UNAVAILABLE: &str =
+    "Audio capture is currently unavailable on this device. Choose another source or try again.";
 
 /// Running desktop application eligible for Windows per-process WASAPI loopback capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,15 +128,13 @@ impl WasapiError {
             }
             Self::AudioServiceStopped => AudioError::Io(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "Windows audio service is unavailable",
+                MSG_WINDOWS_AUDIO_UNAVAILABLE,
             )),
             Self::UnsupportedWindowsBuild => AudioError::Io(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "per-process application capture requires Windows 10 build 20348 or newer",
+                "Per-process application capture requires a newer version of Windows.",
             )),
-            Self::Hresult(hr) => AudioError::Io(io::Error::other(format!(
-                "Windows audio capture error (0x{hr:08X})"
-            ))),
+            Self::Hresult(_) => AudioError::Io(io::Error::other(MSG_WINDOWS_AUDIO_UNAVAILABLE)),
         }
     }
 }
@@ -285,6 +285,7 @@ pub struct MockWasapiBackend {
     queued_frames: VecDeque<PcmFrame>,
     next_start_error: Option<WasapiError>,
     next_poll_error: Option<WasapiError>,
+    close_error: Option<WasapiError>,
     active_target: Option<String>,
 }
 
@@ -295,6 +296,7 @@ impl MockWasapiBackend {
             queued_frames: VecDeque::new(),
             next_start_error: None,
             next_poll_error: None,
+            close_error: None,
             active_target: None,
         }
     }
@@ -309,6 +311,10 @@ impl MockWasapiBackend {
 
     pub fn set_poll_error(&mut self, err: Option<WasapiError>) {
         self.next_poll_error = err;
+    }
+
+    pub fn set_close_error(&mut self, err: Option<WasapiError>) {
+        self.close_error = err;
     }
 
     pub fn active_target(&self) -> Option<&str> {
@@ -357,6 +363,9 @@ impl WasapiBackend for MockWasapiBackend {
 
     fn close(&mut self) -> Result<(), WasapiError> {
         self.active_target = None;
+        if let Some(err) = &self.close_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 }
@@ -422,9 +431,12 @@ impl<B: WasapiBackend> WindowsWasapiPort<B> {
                 Err(err) => {
                     if matches!(
                         err,
-                        WasapiError::AccessDenied | WasapiError::DeviceInvalidated
+                        WasapiError::AccessDenied
+                            | WasapiError::DeviceInvalidated
+                            | WasapiError::AudioServiceStopped
                     ) {
                         self.active_source = None;
+                        self.ring.clear();
                         let _ = self.backend.close();
                     }
                     return Err(err.into_audio_error());
@@ -499,9 +511,12 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
             Err(err) => {
                 if matches!(
                     err,
-                    WasapiError::AccessDenied | WasapiError::DeviceInvalidated
+                    WasapiError::AccessDenied
+                        | WasapiError::DeviceInvalidated
+                        | WasapiError::AudioServiceStopped
                 ) {
                     self.active_source = None;
+                    self.ring.clear();
                     let _ = self.backend.close();
                 }
                 Err(err.into_audio_error())
@@ -512,7 +527,8 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
     fn stop(&mut self) -> Result<(), AudioError> {
         self.active_source = None;
         self.ring.clear();
-        self.backend.close().map_err(WasapiError::into_audio_error)
+        let _ = self.backend.close();
+        Ok(())
     }
 }
 
@@ -614,5 +630,26 @@ mod tests {
             port.start(SOURCE_ID_MIC_DEFAULT),
             Err(AudioError::PermissionDenied)
         ));
+
+        // AudioServiceStopped tears down active capture and best-effort stop() succeeds even if close fails
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("restart mic");
+        port.backend_mut()
+            .set_poll_error(Some(WasapiError::from_hresult(
+                AUDCLNT_E_SERVICE_NOT_RUNNING,
+            )));
+        port.backend_mut()
+            .set_close_error(Some(WasapiError::from_hresult(
+                AUDCLNT_E_DEVICE_INVALIDATED,
+            )));
+        let svc_err = port.poll_frame().expect_err("audio service stopped");
+        assert!(matches!(svc_err, AudioError::Io(_)));
+        assert!(port.active_source().is_none());
+        assert!(port.stop().is_ok());
+
+        // Unknown HRESULT maps cleanly without exposing raw hex codes in user-reachable AudioError
+        let raw_hr_err = WasapiError::from_hresult(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)
+            .into_audio_error()
+            .to_string();
+        assert!(!raw_hr_err.contains("0x8889"));
     }
 }

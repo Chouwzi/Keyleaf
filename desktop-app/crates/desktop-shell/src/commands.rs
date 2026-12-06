@@ -20,8 +20,8 @@ use thiserror::Error;
 use crate::macos_tap::{MSG_MACOS_AUDIO_CAPTURE_DENIED, SOURCE_ID_MACOS_PROCESS_TAP};
 use crate::tray::TrayMenuModel;
 use crate::windows_wasapi::{
-    APP_LOOPBACK_PREFIX, MSG_WINDOWS_AUDIO_DENIED, MSG_WINDOWS_DEVICE_REMOVED,
-    SOURCE_ID_SYSTEM_LOOPBACK,
+    APP_LOOPBACK_PREFIX, MSG_WINDOWS_AUDIO_DENIED, MSG_WINDOWS_AUDIO_UNAVAILABLE,
+    MSG_WINDOWS_DEVICE_REMOVED, SOURCE_ID_SYSTEM_LOOPBACK,
 };
 
 /// Canonical Tauri window label permitted to invoke `host_intent` and receive `HostToWebFrame`s.
@@ -36,6 +36,8 @@ pub const MAX_INBOUND_FRAME_BYTES: usize = 1024 * 1024;
 pub const MSG_WINDOW_ACCESS_DENIED: &str =
     "This action is only available in the main Keyleaf window.";
 pub const MSG_DELIVERY_FAILED: &str = "Could not deliver the latest update to the app view.";
+pub const MSG_AUDIO_CAPTURE_FAILED: &str =
+    "Could not capture audio from the selected source. Please try again.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EmitterError {
@@ -49,8 +51,8 @@ pub enum EmitterError {
 pub enum ShellCaptureError {
     #[error("{0}")]
     PermissionDenied(&'static str),
-    #[error("audio capture failed: {0}")]
-    Audio(String),
+    #[error("{0}")]
+    Audio(&'static str),
     #[error("telemetry delivery failed: {0}")]
     Delivery(#[from] EmitterError),
 }
@@ -292,14 +294,16 @@ impl<S: SecretStore, P: PcmInputPort, E: MainWindowEmitter> DesktopAppRuntime<S,
                         let _ = self.router.pcm_input_mut().stop();
                     }
                 }
-                let msg = if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-                    MSG_WINDOWS_DEVICE_REMOVED.to_string()
-                } else {
-                    io_err.to_string()
+                let msg = match io_err.kind() {
+                    std::io::ErrorKind::BrokenPipe => MSG_WINDOWS_DEVICE_REMOVED,
+                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::NotFound => {
+                        MSG_WINDOWS_AUDIO_UNAVAILABLE
+                    }
+                    _ => MSG_AUDIO_CAPTURE_FAILED,
                 };
                 Err(ShellCaptureError::Audio(msg))
             }
-            Err(err) => Err(ShellCaptureError::Audio(err.to_string())),
+            Err(_) => Err(ShellCaptureError::Audio(MSG_AUDIO_CAPTURE_FAILED)),
         }
     }
 

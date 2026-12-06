@@ -150,6 +150,14 @@ fn tauri_config_capability_and_entitlements_enforce_hard_security_invariants() {
         .expect("security.csp string");
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("media-src 'self' blob: http://127.0.0.1:*"));
+    assert!(csp.contains("ipc:"));
+    assert!(csp.contains("http://ipc.localhost"));
+    assert!(csp.contains("http://127.0.0.1:*"));
+    assert!(
+        !csp.contains("https:"),
+        "WebView CSP must not permit arbitrary remote https: egress"
+    );
     assert!(!csp.contains("unsafe-eval"));
 
     let cap_raw =
@@ -428,23 +436,24 @@ fn windows_wasapi_app_loopback_end_to_end_and_window_isolation() {
         MAIN_WINDOW_LABEL
     );
 
-    // Mid-capture AUDCLNT_E_DEVICE_INVALIDATED must stop the active lecture, resync tray to Idle,
-    // emit CaptureReset strictly to "main", and allow starting a fresh lecture afterwards.
-    runtime
-        .router_mut()
-        .pcm_input_mut()
-        .backend_mut()
-        .set_poll_error(Some(WasapiError::from_hresult(
+    // Mid-capture AUDCLNT_E_DEVICE_INVALIDATED (even when backend.close() ALSO fails on the
+    // invalidated device) must stop the active lecture, resync tray to Idle, emit CaptureReset
+    // strictly to "main", and allow starting a fresh lecture afterwards.
+    {
+        let backend = runtime.router_mut().pcm_input_mut().backend_mut();
+        backend.set_poll_error(Some(WasapiError::from_hresult(
             AUDCLNT_E_DEVICE_INVALIDATED,
         )));
+        backend.set_close_error(Some(WasapiError::from_hresult(
+            AUDCLNT_E_DEVICE_INVALIDATED,
+        )));
+    }
     runtime.emitter_mut().drain();
     let err = runtime
         .poll_and_emit_capture_telemetry()
         .expect_err("device removal must return error");
-    assert_eq!(
-        err,
-        ShellCaptureError::Audio(MSG_WINDOWS_DEVICE_REMOVED.to_string())
-    );
+    assert_eq!(err, ShellCaptureError::Audio(MSG_WINDOWS_DEVICE_REMOVED));
+    assert!(!err.to_string().contains("0x8889"));
     assert_eq!(runtime.tray_menu().state, TrayState::Idle);
     assert_eq!(
         runtime.router().build_capture_projection().capture_state,
@@ -467,7 +476,12 @@ fn windows_wasapi_app_loopback_end_to_end_and_window_isolation() {
         "expected CaptureReset transitioning router to Idle after AUDCLNT_E_DEVICE_INVALIDATED"
     );
 
-    // Subsequent capture starts cleanly (router is not stuck in Recording)
+    // Subsequent capture starts cleanly after device recovers (router is not stuck in Recording)
+    runtime
+        .router_mut()
+        .pcm_input_mut()
+        .backend_mut()
+        .set_close_error(None);
     let restart_json = serde_json::to_string(&IntentRequest::new(
         "op_win_restart",
         IntentOp::CaptureStart(CaptureStartPayload {
