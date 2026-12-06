@@ -1,21 +1,45 @@
 package com.voicenote.app.bridge
 
+import android.app.ApplicationExitInfo
+import android.webkit.JavascriptInterface
+import com.voicenote.aipipeline.LecturePatchPipeline
 import com.voicenote.aipipeline.PipelineEvent
+import com.voicenote.app.capture.AbnormalExitProvider
+import com.voicenote.app.capture.AbnormalProcessExit
+import com.voicenote.app.capture.InterruptedLectureReconciler
+import com.voicenote.app.worker.OutboxDrainScheduler
+import com.voicenote.core.model.AbnormalTerminationInfo
+import com.voicenote.core.model.AiRawResponse
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
 import com.voicenote.core.model.AudioStatusPayload
 import com.voicenote.core.model.BlockDelta
 import com.voicenote.core.model.BlockStatus
 import com.voicenote.core.model.BlockType
-import com.voicenote.core.model.BridgeEnvelope
-import com.voicenote.core.model.BridgeMessageType
+import com.voicenote.core.model.CapturePace
+import com.voicenote.core.model.CaptureProjection
 import com.voicenote.core.model.CaptureState
+import com.voicenote.core.model.DocumentProjection
 import com.voicenote.core.model.EndpointHealth
-import com.voicenote.core.model.ExportMode
+import com.voicenote.core.model.FinalReviewDepth
+import com.voicenote.core.model.HostCapabilities
+import com.voicenote.core.model.HostDomain
+import com.voicenote.core.model.HostErrorCode
+import com.voicenote.core.model.HostIntentOp
+import com.voicenote.core.model.HostLinkCodec
+import com.voicenote.core.model.HostLinkFrame
+import com.voicenote.core.model.IntentReplyFrame
+import com.voicenote.core.model.IntentRequestFrame
 import com.voicenote.core.model.Lecture
 import com.voicenote.core.model.LectureStatus
+import com.voicenote.core.model.NoteSummaryStyle
 import com.voicenote.core.model.PermissionStatus
 import com.voicenote.core.model.SanitizedBlockMutation
+import com.voicenote.core.model.StatePatchFrame
+import com.voicenote.core.model.StatePatchKind
+import com.voicenote.core.model.TelemetryFrame
+import com.voicenote.core.model.TelemetryKind
+import com.voicenote.core.model.VaultProjection
 import com.voicenote.core.model.VaultStatus
 import com.voicenote.core.port.NotebookRepository
 import com.voicenote.core.testutil.FakeAiCompletionPort
@@ -23,8 +47,10 @@ import com.voicenote.core.testutil.FakeLecturePlayer
 import com.voicenote.core.testutil.FakeSettingsRepository
 import com.voicenote.core.testutil.InMemoryNotebookRepository
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,12 +60,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -47,19 +72,27 @@ import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WebBridgeTest {
 
-    private val wireJson = Json {
-        encodeDefaults = true
-        ignoreUnknownKeys = true
-    }
+    private val strictJson = HostLinkCodec.strictJson
+
+    private fun encodeIntent(
+        intentId: String,
+        domain: HostDomain,
+        op: String,
+        payload: JsonObject = buildJsonObject {},
+    ): String = HostLinkCodec.encodeFrame(
+        IntentRequestFrame(intentId = intentId, domain = domain, op = op, payload = payload),
+    )
 
     @Test
-    fun handlesAll23WebToKotlinMessagesAnd8KotlinToWebMessagesWithEncodeDefaults() = runTest {
+    fun handlesAllFourDomainHandlersOverStrictHostLinkFrames() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val repo = InMemoryNotebookRepository()
         val settingsRepo = FakeSettingsRepository(AppSettings())
@@ -76,10 +109,11 @@ class WebBridgeTest {
         val capture = FakeCaptureController(repo)
         val stateStore = SessionStateStore(InMemoryStorage())
         val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
+        val outbound = mutableListOf<HostLinkFrame>()
+        val rawOutbound = mutableListOf<String>()
         val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
 
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
         val bridge = WebBridge(
             repository = repo,
             settingsRepository = settingsRepo,
@@ -88,65 +122,78 @@ class WebBridgeTest {
             captureController = capture,
             sessionStateStore = stateStore,
             platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            transport = BridgeTransport { raw ->
+                rawOutbound.add(raw)
+                // Every single frame sent by Android MUST validate strictly against HostLink v2 schema models!
+                outbound.add(HostLinkCodec.decodeAndValidate(raw))
+            },
             pipelineEvents = pipelineEvents,
             scope = workScope,
             ioDispatcher = dispatcher,
         )
         bridge.startObserving()
 
-        fun send(type: String, requestId: String? = null, payload: kotlinx.serialization.json.JsonObject = buildJsonObject {}) {
-            bridge.onRawMessage(
-                wireJson.encodeToString(BridgeEnvelope(type = type, requestId = requestId, payload = payload)),
-            )
+        fun send(
+            id: String,
+            domain: HostDomain,
+            op: String,
+            payload: JsonObject = buildJsonObject {},
+        ) {
+            bridge.onRawMessage(encodeIntent(id, domain, op, payload))
         }
 
-        // 1. SaveCourse + SelectCourse + Ready
+        // 1. notebook.saveCourse + notebook.ready
         send(
-            BridgeMessageType.SAVE_COURSE,
-            requestId = "req-1",
-            payload = buildJsonObject {
+            "op_save_c",
+            HostDomain.NOTEBOOK,
+            HostIntentOp.NOTEBOOK_SAVE_COURSE,
+            buildJsonObject {
                 put("title", "Data Structures")
                 put("colorHex", "#2563EB")
                 put("glossaryHint", "AVL, BST")
             },
         )
         advanceUntilIdle()
-        val hydrate1 = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }
-        assertEquals("req-1", hydrate1.requestId)
-        val coursesArr = hydrate1.payload["courses"]!!.jsonArray
-        assertEquals(1, coursesArr.size)
-        val courseId = coursesArr[0].jsonObject["id"]!!.jsonPrimitive.content
-        // Verify encodeDefaults = true keeps defaults on wire
-        assertTrue(hydrate1.payload["settings"]!!.jsonObject.containsKey("cfAccessClientId"))
-        assertTrue(hydrate1.payload["audioStatus"]!!.jsonObject.containsKey("pendingChunks"))
+        val saveReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_save_c" }
+        assertTrue(saveReply.ok)
+        val nbReset1 = outbound.filterIsInstance<StatePatchFrame>().last {
+            it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.RESET
+        }
+        val doc1 = strictJson.decodeFromJsonElement<DocumentProjection>(nbReset1.patch)
+        assertEquals(1, doc1.courses.size)
+        val courseId = doc1.courses.single().id
 
-        // 2. StartLecture blocked when microphone permission missing
+        // 2. capture.start blocked when microphone permission missing -> PERMISSION_DENIED
         platform.permissions = PermissionStatus(microphoneGranted = false, notificationsGranted = true, batteryUnrestricted = true)
-        send(BridgeMessageType.START_LECTURE, payload = buildJsonObject { put("courseId", courseId) })
+        send("op_cap_denied", HostDomain.CAPTURE, HostIntentOp.CAPTURE_START, buildJsonObject { put("courseId", courseId) })
         advanceUntilIdle()
         assertEquals(listOf(PermissionKind.MICROPHONE), platform.requestedPermissions)
         assertEquals(0, capture.startedCourses.size)
+        val deniedReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_cap_denied" }
+        assertFalse(deniedReply.ok)
+        assertEquals(HostErrorCode.PERMISSION_DENIED, deniedReply.error?.code)
 
-        // 3. RequestPermissions -> grants mic, then StartLecture succeeds
+        // 3. capture.requestPermissions + capture.selectSource + capture.start
         platform.permissions = PermissionStatus(microphoneGranted = true, notificationsGranted = true, batteryUnrestricted = false)
-        send(BridgeMessageType.REQUEST_PERMISSIONS, payload = buildJsonObject { put("kind", "microphone") })
-        send(BridgeMessageType.START_LECTURE, payload = buildJsonObject { put("courseId", courseId); put("title", "Trees") })
+        send("op_perm", HostDomain.CAPTURE, HostIntentOp.CAPTURE_REQUEST_PERMISSIONS, buildJsonObject { put("kind", "microphone") })
+        send("op_src_ok", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "mic_default") })
+        send("op_src_bad", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "nonexistent") })
+        send("op_cap_start", HostDomain.CAPTURE, HostIntentOp.CAPTURE_START, buildJsonObject { put("courseId", courseId); put("title", "Trees") })
         advanceUntilIdle()
+        assertFalse(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_src_bad" }.ok)
         val lectureId = capture.activeLectureId()!!
         assertEquals<List<Pair<String, String?>>>(listOf(courseId to "Trees"), capture.startedCourses)
         assertTrue(player.stopCalls >= 1)
 
-        // 4. PauseLecture, ResumeLecture, StopLecture
-        send(BridgeMessageType.PAUSE_LECTURE, payload = buildJsonObject { put("lectureId", lectureId) })
+        // 4. capture.pause + capture.resume
+        send("op_pause", HostDomain.CAPTURE, HostIntentOp.CAPTURE_PAUSE, buildJsonObject { put("lectureId", lectureId) })
         advanceUntilIdle()
         assertEquals(CaptureState.PAUSED, capture.audioStatusFlow.value.captureState)
-
-        send(BridgeMessageType.RESUME_LECTURE, payload = buildJsonObject { put("lectureId", lectureId) })
+        send("op_resume", HostDomain.CAPTURE, HostIntentOp.CAPTURE_RESUME, buildJsonObject { put("lectureId", lectureId) })
         advanceUntilIdle()
         assertEquals(CaptureState.RECORDING, capture.audioStatusFlow.value.captureState)
 
-        // 5. Pipeline events -> LiveTranscript + ApplyPatchOps
+        // 5. Pipeline events -> TelemetryFrame(caption) + StatePatchFrame(DELTA, NOTEBOOK)
         pipelineEvents.emit(PipelineEvent.TranscriptUpdated(lectureId, "Binary search runs in O(log n)", 1_200L))
         val commit = repo.commitLivePatchBatch(
             lectureId,
@@ -155,14 +202,16 @@ class WebBridgeTest {
         )
         pipelineEvents.emit(PipelineEvent.PatchCommitted(lectureId, commit))
         advanceUntilIdle()
-        assertTrue(outbound.any { it.type == BridgeMessageType.LIVE_TRANSCRIPT && it.requestId == null })
-        assertTrue(outbound.any { it.type == BridgeMessageType.APPLY_PATCH_OPS && it.requestId == null })
+        assertTrue(outbound.filterIsInstance<TelemetryFrame>().any { it.kind == TelemetryKind.CAPTION })
+        assertTrue(outbound.filterIsInstance<StatePatchFrame>().any { it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.DELTA })
 
-        // 6. UserCreateBlock -> commitLivePatchBatch(USER_LOCKED)
+        // 6. notebook.createBlock -> USER_LOCKED
         val firstBlockId = repo.getLectureSnapshot(lectureId).blocks.first().id
         send(
-            BridgeMessageType.USER_CREATE_BLOCK,
-            payload = buildJsonObject {
+            "op_create_b",
+            HostDomain.NOTEBOOK,
+            HostIntentOp.NOTEBOOK_CREATE_BLOCK,
+            buildJsonObject {
                 put("lectureId", lectureId)
                 put("afterBlockId", firstBlockId)
                 put("type", "callout")
@@ -175,10 +224,12 @@ class WebBridgeTest {
         assertEquals(BlockStatus.USER_LOCKED, createdBlock.status)
         assertEquals(BlockType.CALLOUT, createdBlock.type)
 
-        // 7. UserEditBlock -> ApplyPatchOps(Update)
+        // 7. notebook.editBlock + notebook.deleteBlock
         send(
-            BridgeMessageType.USER_EDIT_BLOCK,
-            payload = buildJsonObject {
+            "op_edit_b",
+            HostDomain.NOTEBOOK,
+            HostIntentOp.NOTEBOOK_EDIT_BLOCK,
+            buildJsonObject {
                 put("lectureId", lectureId)
                 put("blockId", createdBlock.id)
                 put("contentMd", "Updated Exam Tip")
@@ -187,861 +238,266 @@ class WebBridgeTest {
         advanceUntilIdle()
         assertEquals("Updated Exam Tip", repo.getLectureSnapshot(lectureId).blocks.last().contentMd)
 
-        // 8. UserDeleteBlock -> ApplyPatchOps(Retract)
         send(
-            BridgeMessageType.USER_DELETE_BLOCK,
-            payload = buildJsonObject {
+            "op_del_b",
+            HostDomain.NOTEBOOK,
+            HostIntentOp.NOTEBOOK_DELETE_BLOCK,
+            buildJsonObject {
                 put("lectureId", lectureId)
                 put("blockId", createdBlock.id)
             },
         )
         advanceUntilIdle()
-        val lastPatch = outbound.last { it.type == BridgeMessageType.APPLY_PATCH_OPS }
-        assertTrue(lastPatch.payload["mutations"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content == "retract")
+        val lastNbDelta = outbound.filterIsInstance<StatePatchFrame>().last {
+            it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.DELTA
+        }
+        assertEquals("retract", lastNbDelta.patch["mutations"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content)
 
-        // 9. SaveAnchor + Ready restores anchor
+        // 8. notebook.saveAnchor + notebook.ready restores anchor & emits all 4 domain resets
         send(
-            BridgeMessageType.SAVE_ANCHOR,
-            payload = buildJsonObject {
+            "op_anchor",
+            HostDomain.NOTEBOOK,
+            HostIntentOp.NOTEBOOK_SAVE_ANCHOR,
+            buildJsonObject {
                 put("lectureId", lectureId)
                 put("blockId", firstBlockId)
             },
         )
         advanceUntilIdle()
-        send(BridgeMessageType.READY, requestId = "ready-after-crash", payload = buildJsonObject { put("anchorBlockId", JsonNull) })
+        outbound.clear()
+        send("op_ready", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_READY, buildJsonObject { put("anchorBlockId", JsonNull) })
         advanceUntilIdle()
         assertEquals(listOf(firstBlockId), platform.restoredAnchors)
+        val resetDomains = outbound.filterIsInstance<StatePatchFrame>()
+            .filter { it.kind == StatePatchKind.RESET }
+            .map { it.domain }
+            .toSet()
+        assertEquals(HostDomain.entries.toSet(), resetDomains)
 
-        // 10. StopLecture
-        send(BridgeMessageType.STOP_LECTURE, payload = buildJsonObject { put("lectureId", lectureId) })
+        // 9. capture.stop
+        send("op_stop", HostDomain.CAPTURE, HostIntentOp.CAPTURE_STOP, buildJsonObject { put("lectureId", lectureId) })
         advanceUntilIdle()
         assertNull(capture.activeLectureId())
 
-        // 11. SeekAudio, TogglePlayPause(non-null), SetPlaybackSpeed, TogglePlayPause(null -> stop!)
-        send(BridgeMessageType.SEEK_AUDIO, payload = buildJsonObject { put("lectureId", lectureId); put("positionMs", 4_200L) })
+        // 10. playback.seek, playback.setSpeed, playback.togglePlayPause(id), playback.togglePlayPause(null -> stop)
+        send("op_seek", HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_SEEK, buildJsonObject { put("lectureId", lectureId); put("positionMs", 4_200L) })
         advanceUntilIdle()
         assertEquals(1, player.playAtCalls.size)
         assertEquals(lectureId, player.playAtCalls[0].first)
         assertEquals(4_200L, player.playAtCalls[0].third)
 
-        send(BridgeMessageType.SET_PLAYBACK_SPEED, payload = buildJsonObject { put("speed", 1.5f) })
+        send("op_spd", HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_SET_SPEED, buildJsonObject { put("speed", 1.5f) })
         advanceUntilIdle()
         assertEquals(1.5f, player.progressFlow.value.speed)
 
-        send(BridgeMessageType.TOGGLE_PLAY_PAUSE, payload = buildJsonObject { put("lectureId", lectureId) })
+        send("op_tpp", HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_TOGGLE_PLAY_PAUSE, buildJsonObject { put("lectureId", lectureId) })
         advanceUntilIdle()
         assertEquals(1, player.toggleCalls)
 
-        val stopsBeforeNullToggle = player.stopCalls
-        send(BridgeMessageType.TOGGLE_PLAY_PAUSE, payload = buildJsonObject { put("lectureId", JsonNull) })
+        val stopsBefore = player.stopCalls
+        send("op_tpp_null", HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_TOGGLE_PLAY_PAUSE, buildJsonObject { put("lectureId", JsonNull) })
         advanceUntilIdle()
-        assertEquals(stopsBeforeNullToggle + 1, player.stopCalls)
+        assertEquals(stopsBefore + 1, player.stopCalls)
 
-        // 12. SearchQuery -> SearchResults
-        send(BridgeMessageType.SEARCH_QUERY, requestId = "search-1", payload = buildJsonObject { put("query", "Intro") })
+        // 11. notebook.search -> IntentReply + StatePatch(DELTA, NOTEBOOK)
+        send("op_search", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SEARCH, buildJsonObject { put("query", "Intro") })
         advanceUntilIdle()
-        val searchEnv = outbound.last { it.type == BridgeMessageType.SEARCH_RESULTS }
-        assertEquals("search-1", searchEnv.requestId)
-        assertEquals("Intro", searchEnv.payload["query"]!!.jsonPrimitive.content)
+        val searchReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_search" }
+        assertTrue(searchReply.ok)
+        assertEquals("Intro", searchReply.data!!.jsonObject["query"]!!.jsonPrimitive.content)
 
-        // 13. SetTheme & SaveSettings -> syncs system bars
-        send(BridgeMessageType.SET_THEME, payload = buildJsonObject { put("theme", "dark") })
+        // 12. vault.setTheme + vault.testEndpoint sanitizes technical errors
+        send("op_theme", HostDomain.VAULT, HostIntentOp.VAULT_SET_THEME, buildJsonObject { put("theme", "dark") })
         advanceUntilIdle()
         assertEquals(AppTheme.DARK, platform.lastTheme)
         assertEquals(AppTheme.DARK, settingsRepo.getSettings().theme)
 
         send(
-            BridgeMessageType.SAVE_SETTINGS,
-            payload = buildJsonObject {
-                put(
-                    "settings",
-                    buildJsonObject {
-                        put("baseUrl", "http://127.0.0.1:8045/v1")
-                        put("apiKey", "sk-custom")
-                        put("liveModel", "gemini-4-hydrogen-low")
-                        put("consolidatorModel", "gemini-4-hydrogen-medium")
-                        put("cfAccessClientId", "")
-                        put("cfAccessClientSecret", "")
-                        put("theme", "light")
-                    },
-                )
+            "op_test_bad",
+            HostDomain.VAULT,
+            HostIntentOp.VAULT_TEST_ENDPOINT,
+            buildJsonObject {
+                put("config", buildJsonObject { put("baseUrl", "http://bad.local/v1") })
             },
         )
         advanceUntilIdle()
-        assertEquals(AppTheme.LIGHT, platform.lastTheme)
-        assertEquals("sk-custom", settingsRepo.getSettings().apiKey)
+        val testBadReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_test_bad" }
+        assertTrue(testBadReply.ok)
+        assertFalse(testBadReply.data!!.jsonObject["error"]!!.jsonPrimitive.content.contains("HTTP 500"))
 
-        // 14. TestConnection sanitizes technical errors
-        send(
-            BridgeMessageType.TEST_CONNECTION,
-            requestId = "tc-bad",
-            payload = buildJsonObject {
-                put(
-                    "settings",
-                    buildJsonObject {
-                        put("baseUrl", "http://bad.local/v1")
-                        put("apiKey", "sk-test")
-                        put("liveModel", "gemini-4-hydrogen-low")
-                        put("consolidatorModel", "gemini-4-hydrogen-medium")
-                        put("cfAccessClientId", "")
-                        put("cfAccessClientSecret", "")
-                        put("theme", "light")
-                    },
-                )
-            },
-        )
+        // 13. notebook.exportMarkdown (clipboard + async file export completion)
+        send("op_exp_clip", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_EXPORT_MARKDOWN, buildJsonObject { put("lectureId", lectureId); put("mode", "clipboard") })
         advanceUntilIdle()
-        val tcRes = outbound.last { it.type == BridgeMessageType.TEST_CONNECTION_RESULT }
-        assertEquals("tc-bad", tcRes.requestId)
-        assertFalse(tcRes.payload["error"]!!.jsonPrimitive.content.contains("HTTP 500"))
+        val clipReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_exp_clip" }
+        assertTrue(clipReply.ok)
+        assertEquals("Copied", clipReply.data!!.jsonObject["message"]!!.jsonPrimitive.content)
 
-        // 15. ExportMarkdown (clipboard & file)
-        send(BridgeMessageType.EXPORT_MARKDOWN, requestId = "exp-clip", payload = buildJsonObject { put("lectureId", lectureId); put("mode", "clipboard") })
-        advanceUntilIdle()
-        val clipRes = outbound.last { it.type == BridgeMessageType.EXPORT_RESULT }
-        assertEquals("exp-clip", clipRes.requestId)
-        assertEquals("Copied", clipRes.payload["message"]!!.jsonPrimitive.content)
-
-        send(BridgeMessageType.EXPORT_MARKDOWN, requestId = "exp-file", payload = buildJsonObject { put("lectureId", lectureId); put("mode", "file") })
+        send("op_exp_file", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_EXPORT_MARKDOWN, buildJsonObject { put("lectureId", lectureId); put("mode", "file") })
         advanceUntilIdle()
         assertEquals(1, platform.exportedFiles.size)
         bridge.onFileExportCompleted(ok = true)
-        advanceUntilIdle()
-        val fileRes = outbound.last { it.type == BridgeMessageType.EXPORT_RESULT }
-        assertEquals("Saved", fileRes.payload["message"]!!.jsonPrimitive.content)
+        val fileReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_exp_file" }
+        assertTrue(fileReply.ok)
+        assertEquals("Saved", fileReply.data!!.jsonObject["message"]!!.jsonPrimitive.content)
 
-        // 16. SelectCourse, SelectLecture, DeleteLecture, DeleteCourse
-        send(BridgeMessageType.SELECT_COURSE, payload = buildJsonObject { put("courseId", courseId) })
-        send(BridgeMessageType.SELECT_LECTURE, payload = buildJsonObject { put("lectureId", lectureId) })
-        send(BridgeMessageType.DELETE_LECTURE, payload = buildJsonObject { put("lectureId", lectureId) })
-        send(BridgeMessageType.DELETE_COURSE, payload = buildJsonObject { put("courseId", courseId) })
+        // 14. notebook.selectCourse, selectLecture, deleteLecture, deleteCourse
+        send("op_sel_c", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SELECT_COURSE, buildJsonObject { put("courseId", courseId) })
+        send("op_sel_l", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SELECT_LECTURE, buildJsonObject { put("lectureId", lectureId) })
+        send("op_del_l", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_DELETE_LECTURE, buildJsonObject { put("lectureId", lectureId) })
+        send("op_del_c", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_DELETE_COURSE, buildJsonObject { put("courseId", courseId) })
         advanceUntilIdle()
         assertTrue(repo.listCourses().isEmpty())
         bridge.stopObserving()
     }
 
     @Test
-    fun activeRecordingGuardsPreventDeleteAndUserCreateAppendWorks() = runTest {
+    fun runAssistantReturnsUnsupportedCapabilityAcrossAllFiveActions() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val player = FakeLecturePlayer()
-        val capture = FakeCaptureController(repo)
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 8)
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val outbound = mutableListOf<HostLinkFrame>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
         val bridge = WebBridge(
             repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = player,
-            captureController = capture,
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = pipelineEvents,
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        val course = repo.createCourse("OS", "#2563EB", "")
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    type = BridgeMessageType.START_LECTURE,
-                    payload = buildJsonObject { put("courseId", course.id); put("title", "Concurrency") },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        val activeLectureId = capture.activeLectureId()!!
-
-        // Guard prevents deleting active lecture or its course
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    type = BridgeMessageType.DELETE_LECTURE,
-                    payload = buildJsonObject { put("lectureId", activeLectureId) },
-                ),
-            ),
-        )
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    type = BridgeMessageType.DELETE_COURSE,
-                    payload = buildJsonObject { put("courseId", course.id) },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        assertEquals(1, repo.listCourses().size)
-        assertEquals(1, repo.listLectures(course.id).size)
-
-        // UserCreateBlock with null afterBlockId appends USER_LOCKED block
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    type = BridgeMessageType.USER_CREATE_BLOCK,
-                    payload = buildJsonObject {
-                        put("lectureId", activeLectureId)
-                        put("afterBlockId", JsonNull)
-                        put("type", "paragraph")
-                        put("contentMd", "Mutex note")
-                    },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        val blocks = repo.getLectureSnapshot(activeLectureId).blocks
-        assertEquals(1, blocks.size)
-        assertEquals(BlockStatus.USER_LOCKED, blocks.single().status)
-        assertEquals("Mutex note", blocks.single().contentMd)
-
-        // TogglePlayPause with non-matching lectureId starts playback from 0
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    type = BridgeMessageType.TOGGLE_PLAY_PAUSE,
-                    payload = buildJsonObject { put("lectureId", activeLectureId) },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        assertEquals(1, player.playAtCalls.size)
-        assertEquals(activeLectureId, player.playAtCalls[0].first)
-        assertEquals(0L, player.playAtCalls[0].third)
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun serializesSelectCourseSoSlowThenFastNeverInterleavesCourseAndLecture() = runBlocking {
-        val baseRepo = InMemoryNotebookRepository()
-        val cSlow = baseRepo.createCourse("Slow Course", "#2563EB", "")
-        val cFast = baseRepo.createCourse("Fast Course", "#059669", "")
-        val lecSlow = baseRepo.createLecture(cSlow.id, "Slow Lec", "/tmp/s.ogg")
-        val lecFast = baseRepo.createLecture(cFast.id, "Fast Lec", "/tmp/f.ogg")
-
-        val delayedRepo = object : NotebookRepository by baseRepo {
-            override suspend fun listLectures(courseId: String): List<Lecture> {
-                if (courseId == cSlow.id) {
-                    delay(150L)
-                }
-                return baseRepo.listLectures(courseId)
-            }
-        }
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val fastHydrated = CompletableDeferred<Unit>()
-        val bridge = WebBridge(
-            repository = delayedRepo,
             settingsRepository = FakeSettingsRepository(AppSettings()),
             aiPort = FakeAiCompletionPort(),
             player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(baseRepo),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val payloads = listOf(
+            "ask" to buildJsonObject { put("action", "ask"); put("lectureId", "l_1"); put("question", "Explain Big-O") },
+            "undo" to buildJsonObject { put("action", "undoQa"); put("lectureId", "l_1"); put("actionId", "a_1") },
+            "clear" to buildJsonObject { put("action", "clearQa"); put("lectureId", "l_1") },
+            "polish" to buildJsonObject { put("action", "polish"); put("lectureId", "l_1") },
+            "rebuild" to buildJsonObject { put("action", "rebuild"); put("lectureId", "l_1") },
+        )
+        for ((id, payload) in payloads) {
+            bridge.onRawMessage(encodeIntent("op_$id", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_RUN_ASSISTANT, payload))
+        }
+        advanceUntilIdle()
+
+        for ((id, _) in payloads) {
+            val reply = outbound.filterIsInstance<IntentReplyFrame>().single { it.intentId == "op_$id" }
+            assertFalse(reply.ok)
+            assertEquals(HostErrorCode.UNSUPPORTED_CAPABILITY, reply.error?.code)
+            assertEquals(NotebookHostHandler.UNSUPPORTED_ASSISTANT_MESSAGE, reply.error?.userMessage)
+        }
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun captureProjectionExposesDataDrivenMicSourceAndLastAbnormalTerminationFromReconciler() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val course = repo.createCourse("Systems", "#2563EB", "")
+        val interrupted = repo.createLecture(course.id, "Crashed Session", "/tmp/crashed.ogg")
+        val stateStore = SessionStateStore(InMemoryStorage())
+
+        val reconciler = InterruptedLectureReconciler(
+            repository = repo,
+            isActivelyCapturing = { false },
+            outboxDrainScheduler = OutboxDrainScheduler {},
+            sessionStateStore = stateStore,
+            abnormalExitProvider = AbnormalExitProvider {
+                AbnormalProcessExit(
+                    timestampMs = 1_700_000_123_000L,
+                    reasonCode = ApplicationExitInfo.REASON_LOW_MEMORY,
+                    description = "lmkd",
+                )
+            },
+        )
+        val report = reconciler.reconcile()
+        assertNotNull(report.abnormalTermination)
+        assertEquals(interrupted.id, report.abnormalTermination.lectureId)
+        assertEquals(1_700_000_123_000L, report.abnormalTermination.occurredAtMs)
+        assertTrue(report.abnormalTermination.oemGuidanceAvailable)
+
+        val abnormalFlow = MutableStateFlow<AbnormalTerminationInfo?>(null)
+        val outbound = mutableListOf<HostLinkFrame>()
+        val rawOutbound = mutableListOf<String>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
             sessionStateStore = stateStore,
             platformActions = FakePlatformActions(),
             transport = BridgeTransport { raw ->
-                val env = wireJson.decodeFromString<BridgeEnvelope>(raw)
-                outbound.add(env)
-                if (env.requestId == "sel-fast") {
-                    fastHydrated.complete(Unit)
-                }
+                rawOutbound.add(raw)
+                outbound.add(HostLinkCodec.decodeAndValidate(raw))
             },
             pipelineEvents = MutableSharedFlow(),
-            scope = this,
-            ioDispatcher = Dispatchers.IO,
-        )
-        bridge.startObserving()
-
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.SELECT_COURSE, "sel-slow", buildJsonObject { put("courseId", cSlow.id) }),
-            ),
-        )
-        delay(20L)
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.SELECT_COURSE, "sel-fast", buildJsonObject { put("courseId", cFast.id) }),
-            ),
-        )
-        fastHydrated.await()
-
-        assertEquals(cFast.id, stateStore.activeCourseId)
-        assertEquals(lecFast.id, stateStore.activeLectureId)
-        assertTrue(lecSlow.id != stateStore.activeLectureId)
-        val lastHydrate = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }
-        assertEquals("sel-fast", lastHydrate.requestId)
-        assertEquals(cFast.id, lastHydrate.payload["activeCourseId"]!!.jsonPrimitive.content)
-        assertEquals(lecFast.id, lastHydrate.payload["activeLectureId"]!!.jsonPrimitive.content)
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun startLectureGuardsActiveCaptureBeforeStoppingPlaybackAndRequestsNotificationsNonBlockingly() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val player = FakeLecturePlayer()
-        val capture = FakeCaptureController(repo)
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = player,
-            captureController = capture,
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = MutableSharedFlow(),
             scope = workScope,
             ioDispatcher = dispatcher,
+            lastAbnormalTerminationFlow = abnormalFlow,
         )
         bridge.startObserving()
 
-        val course = repo.createCourse("Databases", "#2563EB", "")
-
-        // Case 1: mic=false, notifications=false -> requests ALL, does not start capture
-        platform.permissions = PermissionStatus(microphoneGranted = false, notificationsGranted = false, batteryUnrestricted = true)
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.START_LECTURE, "s1", buildJsonObject { put("courseId", course.id) }),
-            ),
-        )
+        // Ready before async warmUp finishes -> captureSources present, lastAbnormalTermination null
+        bridge.onRawMessage(encodeIntent("op_r1", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_READY))
         advanceUntilIdle()
-        assertEquals(listOf(PermissionKind.ALL), platform.requestedPermissions)
-        assertEquals(0, capture.startedCourses.size)
+        val capReset1 = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.CAPTURE }
+        val capProj1 = strictJson.decodeFromJsonElement<CaptureProjection>(capReset1.patch)
+        assertEquals(CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES, capProj1.captureSources)
+        assertEquals("mic_default", capProj1.activeSourceId)
+        assertNull(capProj1.lastAbnormalTermination)
+        assertFalse(rawOutbound.last().contains("backgroundCapture"))
 
-        // Case 2: mic=true, notifications=false -> requests NOTIFICATIONS non-blockingly AND starts capture
-        platform.requestedPermissions.clear()
-        platform.permissions = PermissionStatus(microphoneGranted = true, notificationsGranted = false, batteryUnrestricted = true)
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.START_LECTURE, "s2", buildJsonObject { put("courseId", course.id); put("title", "SQL") }),
-            ),
-        )
+        // Async warmUp completes and updates flow -> WebBridge emits CaptureProjection with lastAbnormalTermination!
+        abnormalFlow.value = report.abnormalTermination
         advanceUntilIdle()
-        assertEquals(listOf(PermissionKind.NOTIFICATIONS), platform.requestedPermissions)
-        assertEquals(1, capture.startedCourses.size)
-        val activeId = capture.activeLectureId()!!
-
-        // Case 3: StartLecture while already capturing must NOT stop active playback
-        player.playAt("other-lecture", "/tmp/other.ogg", 1_000L)
-        val stopsBeforeRejectedStart = player.stopCalls
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.START_LECTURE, "s3", buildJsonObject { put("courseId", course.id) }),
-            ),
-        )
-        advanceUntilIdle()
-        assertEquals(stopsBeforeRejectedStart, player.stopCalls)
-        assertEquals(activeId, capture.activeLectureId())
+        val capReset2 = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.CAPTURE }
+        val capProj2 = strictJson.decodeFromJsonElement<CaptureProjection>(capReset2.patch)
+        assertEquals(report.abnormalTermination, capProj2.lastAbnormalTermination)
         bridge.stopObserving()
     }
 
     @Test
-    fun handlesJsonNullTestConnectionAndMissingLectureExportWithPlainError() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = MutableSharedFlow(),
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        // TestConnection with { settings: null } must fall back to stored settings
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.TEST_CONNECTION,
-                    "tc-null",
-                    buildJsonObject { put("settings", JsonNull) },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        val tcRes = outbound.last { it.type == BridgeMessageType.TEST_CONNECTION_RESULT }
-        assertEquals("tc-null", tcRes.requestId)
-        assertEquals(true, tcRes.payload["ok"]!!.jsonPrimitive.booleanOrNull)
-
-        // ExportMarkdown on missing lecture emits plain ExportResult(ok = false)
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.EXPORT_MARKDOWN,
-                    "exp-missing-clip",
-                    buildJsonObject { put("lectureId", "no-such-lec"); put("mode", "clipboard") },
-                ),
-            ),
-        )
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.EXPORT_MARKDOWN,
-                    "exp-missing-file",
-                    buildJsonObject { put("lectureId", "no-such-lec"); put("mode", "file") },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        val clipFail = outbound.first { it.requestId == "exp-missing-clip" }
-        assertEquals(false, clipFail.payload["ok"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals("Could not copy notes.", clipFail.payload["message"]!!.jsonPrimitive.content)
-
-        val fileFail = outbound.first { it.requestId == "exp-missing-file" }
-        assertEquals(false, fileFail.payload["ok"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals("Could not save file on this tablet.", fileFail.payload["message"]!!.jsonPrimitive.content)
-
-        // SetTheme caches lastTheme synchronously in SessionStateStore
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.SET_THEME, null, buildJsonObject { put("theme", "dark") }),
-            ),
-        )
-        advanceUntilIdle()
-        assertEquals(AppTheme.DARK, stateStore.lastTheme)
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun userEditOnConcurrentlyRetractedOrDeletedBlockEmitsHydrateStateToConvergeWebView() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 8)
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = pipelineEvents,
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        val course = repo.createCourse("Math", "#2563EB", "")
-        val lecture = repo.createLecture(course.id, "Calculus", "/tmp/calc.ogg")
-        val commit = repo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Draft", audioStartMs = 0L, audioEndMs = 1000L)),
-            "Draft",
-        )
-        val blockId = (commit.deltas.single() as BlockDelta.Insert).block.id
-        stateStore.activeCourseId = course.id
-        stateStore.activeLectureId = lecture.id
-
-        // Concurrently retract the block in SQLite before WebView UserEditBlock arrives
-        repo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.RetractBlock(targetBlockId = blockId, reason = "superseded")),
-            "",
-        )
-        outbound.clear()
-
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.USER_EDIT_BLOCK,
-                    null,
-                    buildJsonObject {
-                        put("lectureId", lecture.id)
-                        put("blockId", blockId)
-                        put("contentMd", "Stale optimistic edit")
-                    },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-
-        val resyncHydrate = outbound.lastOrNull { it.type == BridgeMessageType.HYDRATE_STATE }
-        assertTrue(resyncHydrate != null, "Expected HydrateState resync after UserEditBlock on retracted block")
-        assertTrue(resyncHydrate.payload["blocks"]!!.jsonArray.isEmpty())
-
-        // Also test missing/deleted block
-        outbound.clear()
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.USER_EDIT_BLOCK,
-                    null,
-                    buildJsonObject {
-                        put("lectureId", lecture.id)
-                        put("blockId", "non-existent-id")
-                        put("contentMd", "Ghost edit")
-                    },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        assertTrue(outbound.any { it.type == BridgeMessageType.HYDRATE_STATE })
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun deleteLectureDuringInFlightFinalizeLectureCompletesCleanlyWithConsistentState() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 8)
-
-        val aiStarted = CompletableDeferred<Unit>()
-        val allowAiFinish = CompletableDeferred<Unit>()
-        val aiPort = FakeAiCompletionPort(
-            onConsolidate = { _, _ ->
-                aiStarted.complete(Unit)
-                allowAiFinish.await()
-                com.voicenote.core.model.AiRawResponse("""{"ops":[]}""", "m", 10L)
-            },
-        )
-        val pipeline = com.voicenote.aipipeline.LecturePatchPipeline(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = aiPort,
-            oggCoalescer = { ByteArray(0) },
-        )
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = aiPort,
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = pipeline.events,
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        val course = repo.createCourse("OS", "#2563EB", "")
-        val lecture = repo.createLecture(course.id, "Scheduling", "/tmp/lec_sched/master.ogg")
-        repo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Draft 1", audioStartMs = 0L, audioEndMs = 1000L)),
-            "Draft 1",
-        )
-        stateStore.activeCourseId = course.id
-        stateStore.activeLectureId = lecture.id
-
-        val finalizeJob = kotlinx.coroutines.CoroutineScope(dispatcher).launch {
-            pipeline.finalizeLecture(lecture.id)
-        }
-        aiStarted.await()
-
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.DELETE_LECTURE,
-                    "del-1",
-                    buildJsonObject { put("lectureId", lecture.id) },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-        allowAiFinish.complete(Unit)
-        finalizeJob.join()
-        advanceUntilIdle()
-
-        assertTrue(repo.listLectures(course.id).isEmpty())
-        assertNull(stateStore.activeLectureId)
-        val lastHydrate = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }
-        assertTrue(lastHydrate.payload["lectures"]!!.jsonArray.isEmpty())
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun serializesPipelinePatchEventsAfterNewerUserEditByResyncingWithHydrateState() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = pipelineEvents,
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        val course = repo.createCourse("CS", "#2563EB", "")
-        val lecture = repo.createLecture(course.id, "Graphs", "/tmp/graphs.ogg")
-        stateStore.activeCourseId = course.id
-        stateStore.activeLectureId = lecture.id
-
-        // Commit rev 1 (AI block) and rev 2 (User block), then emit UserEditBlock (rev 3) BEFORE stale PipelineEvent(rev 1) arrives
-        val commitRev1 = repo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "AI rev 1", audioStartMs = 0L, audioEndMs = 1000L)),
-            "AI rev 1",
-        )
-        val commitRev2 = repo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Editable block", audioStartMs = 1000L, audioEndMs = 2000L)),
-            "Editable",
-        )
-        val blk2Id = (commitRev2.deltas.single() as BlockDelta.Insert).block.id
-
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.USER_EDIT_BLOCK,
-                    null,
-                    buildJsonObject {
-                        put("lectureId", lecture.id)
-                        put("blockId", blk2Id)
-                        put("contentMd", "User rev 3")
-                    },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-
-        outbound.clear()
-        // Now delayed PatchCommitted(rev 1) arrives from pipelineEvents AFTER rev 3 was already emitted
-        pipelineEvents.emit(PipelineEvent.PatchCommitted(lecture.id, commitRev1))
-        advanceUntilIdle()
-
-        // WebBridge must NOT emit out-of-order rev 1 ApplyPatchOps after rev 3; instead it resyncs via HydrateState (or guarantees order)
-        val sentOutOfOrderPatch = outbound.any {
-            it.type == BridgeMessageType.APPLY_PATCH_OPS &&
-                it.payload["revision"]!!.jsonPrimitive.content.toLong() <= 1L
-        }
-        assertFalse(sentOutOfOrderPatch, "Must not emit out-of-order rev 1 ApplyPatchOps after rev 3")
-        assertTrue(outbound.any { it.type == BridgeMessageType.HYDRATE_STATE })
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun refreshPermissionsHydrateNeverEmitsStaleRevisionAfterConcurrentPatchCommitted() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val baseRepo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
-
-        val course = baseRepo.createCourse("Algorithms", "#2563EB", "")
-        val lecture = baseRepo.createLecture(course.id, "DP", "/tmp/dp.ogg")
-        baseRepo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Rev 1 block", audioStartMs = 0L, audioEndMs = 1000L)),
-            "Rev 1 block",
-        )
-        stateStore.activeCourseId = course.id
-        stateStore.activeLectureId = lecture.id
-
-        val firstSnapshotStarted = CompletableDeferred<Unit>()
-        val allowFirstSnapshotReturn = CompletableDeferred<Unit>()
-        var snapshotCalls = 0
-        val racingRepo = object : NotebookRepository by baseRepo {
-            override suspend fun getLectureSnapshot(lectureId: String) =
-                baseRepo.getLectureSnapshot(lectureId).also { snapshot ->
-                    snapshotCalls++
-                    if (snapshotCalls == 1) {
-                        firstSnapshotStarted.complete(Unit)
-                        allowFirstSnapshotReturn.await()
-                    }
-                }
-        }
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = racingRepo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(baseRepo),
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = pipelineEvents,
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        // Start refreshPermissions() -> buildHydratePayload() reads rev 1 and suspends before sendHydrate
-        bridge.refreshPermissions()
-        dispatcher.scheduler.runCurrent()
-        firstSnapshotStarted.await()
-
-        // Concurrently commit rev 2 and deliver PatchCommitted(rev 2) before first buildHydratePayload() finishes
-        val commitRev2 = baseRepo.commitLivePatchBatch(
-            lecture.id,
-            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Rev 2 block", audioStartMs = 1000L, audioEndMs = 2000L)),
-            "Rev 2 block",
-        )
-        pipelineEvents.emit(PipelineEvent.PatchCommitted(lecture.id, commitRev2))
-        dispatcher.scheduler.runCurrent()
-
-        // Release stale rev 1 snapshot
-        allowFirstSnapshotReturn.complete(Unit)
-        advanceUntilIdle()
-
-        val applyIdx = outbound.indexOfFirst { it.type == BridgeMessageType.APPLY_PATCH_OPS }
-        assertTrue(applyIdx >= 0, "Expected ApplyPatchOps(rev=2) to be sent")
-        val staleHydrateAfterApply = outbound.drop(applyIdx + 1).any {
-            it.type == BridgeMessageType.HYDRATE_STATE &&
-                (it.payload["revision"]!!.jsonPrimitive.content.toLong()) < 2L
-        }
-        assertFalse(staleHydrateAfterApply, "Must never emit stale HydrateState(rev=1) after ApplyPatchOps(rev=2)")
-        val finalHydrate = outbound.lastOrNull { it.type == BridgeMessageType.HYDRATE_STATE }
-        assertTrue(finalHydrate != null && finalHydrate.payload["revision"]!!.jsonPrimitive.content.toLong() >= 2L)
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun userEditCodeBlockWithExplicitNullCodeLangClearsExistingLanguageToPlainText() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(AppSettings())
-        val stateStore = SessionStateStore(InMemoryStorage())
-        val platform = FakePlatformActions()
-        val outbound = mutableListOf<BridgeEnvelope>()
-
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = stateStore,
-            platformActions = platform,
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = MutableSharedFlow(),
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        val course = repo.createCourse("Compilers", "#2563EB", "")
-        val lecture = repo.createLecture(course.id, "Lexing", "/tmp/lex.ogg")
-        val init = repo.commitLivePatchBatch(
-            lecture.id,
-            listOf(
-                SanitizedBlockMutation.AppendBlock(
-                    type = BlockType.CODE,
-                    contentMd = "print(1)",
-                    codeLang = "python",
-                    audioStartMs = 0L,
-                    audioEndMs = 1000L,
-                ),
-            ),
-            "print(1)",
-        )
-        val codeBlockId = (init.deltas.single() as BlockDelta.Insert).block.id
-        stateStore.activeCourseId = course.id
-        stateStore.activeLectureId = lecture.id
-
-        // Switch from python to Plain Text (codeLang: null)
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.USER_EDIT_BLOCK,
-                    null,
-                    buildJsonObject {
-                        put("lectureId", lecture.id)
-                        put("blockId", codeBlockId)
-                        put("type", "code")
-                        put("contentMd", "plain text snippet")
-                        put("codeLang", JsonNull)
-                    },
-                ),
-            ),
-        )
-        advanceUntilIdle()
-
-        val stored = repo.getLectureSnapshot(lecture.id).blocks.single()
-        assertNull(stored.codeLang, "Expected codeLang cleared to null in repository")
-        val patch = outbound.last { it.type == BridgeMessageType.APPLY_PATCH_OPS }
-        val blockPayload = patch.payload["mutations"]!!.jsonArray[0].jsonObject["block"]!!.jsonObject
-        assertEquals(JsonNull, blockPayload["codeLang"], "Expected echoed ApplyPatchOps codeLang to be null")
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun hydrateStateRedactsRawSecretsAndEmitsVaultFlags() = runTest {
+    fun vaultHandlerRedactsSecretsPersistsStudioPreferencesMergesPartialSecretsAndResetsCorruptedVault() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val repo = InMemoryNotebookRepository()
         val settingsRepo = FakeSettingsRepository(
             AppSettings(
-                baseUrl = "https://notes.example.edu/v1",
-                apiKey = "sk-top-secret-key",
+                baseUrl = "https://initial.example.edu/v1",
+                apiKey = "sk-top-secret-vaulted",
                 liveModel = "gemini-4-hydrogen-low",
                 consolidatorModel = "gemini-4-hydrogen-medium",
-                cfAccessClientId = "cf-client-123",
-                cfAccessClientSecret = "cf-top-secret-value",
+                cfAccessClientId = "cf-client-id",
+                cfAccessClientSecret = "cf-top-secret-vaulted",
                 theme = AppTheme.DARK,
                 vaultStatus = VaultStatus.OK,
             ),
         )
+        val capturedTestSettings = mutableListOf<AppSettings>()
+        val aiPort = FakeAiCompletionPort(
+            onTest = { settings ->
+                capturedTestSettings.add(settings)
+                EndpointHealth(ok = true, latencyMs = 20L, model = settings.liveModel)
+            },
+        )
         val rawOutbound = mutableListOf<String>()
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val outbound = mutableListOf<HostLinkFrame>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
         val bridge = WebBridge(
             repository = repo,
             settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
+            aiPort = aiPort,
             player = FakeLecturePlayer(),
             captureController = FakeCaptureController(repo),
             sessionStateStore = SessionStateStore(InMemoryStorage()),
             platformActions = FakePlatformActions(),
             transport = BridgeTransport { raw ->
                 rawOutbound.add(raw)
-                outbound.add(wireJson.decodeFromString(raw))
+                outbound.add(HostLinkCodec.decodeAndValidate(raw))
             },
             pipelineEvents = MutableSharedFlow(),
             scope = workScope,
@@ -1049,123 +505,97 @@ class WebBridgeTest {
         )
         bridge.startObserving()
 
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(BridgeMessageType.READY, "r-redact", buildJsonObject { put("anchorBlockId", JsonNull) }),
-            ),
-        )
+        // 1. Initial VaultProjection MUST redact raw secrets and expose lean capabilities
+        bridge.onRawMessage(encodeIntent("op_ready", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_READY))
         advanceUntilIdle()
-
-        val rawHydrate = rawOutbound.last()
-        assertFalse(rawHydrate.contains("sk-top-secret-key"), "HydrateState wire JSON must never leak apiKey")
-        assertFalse(rawHydrate.contains("cf-top-secret-value"), "HydrateState wire JSON must never leak cfAccessClientSecret")
-
-        val hydrateSettings = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }
-            .payload["settings"]!!.jsonObject
-        assertEquals("", hydrateSettings["apiKey"]!!.jsonPrimitive.content)
-        assertEquals("", hydrateSettings["cfAccessClientSecret"]!!.jsonPrimitive.content)
-        assertEquals(true, hydrateSettings["hasApiKey"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals(true, hydrateSettings["hasCfAccess"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals("ok", hydrateSettings["vaultStatus"]!!.jsonPrimitive.content)
-        assertEquals("cf-client-123", hydrateSettings["cfAccessClientId"]!!.jsonPrimitive.content)
-        bridge.stopObserving()
-    }
-
-    @Test
-    fun saveSettingsPartialSecretMergePreservesClearsOverwritesAndRecoversCorruptedVault() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(
-            AppSettings(
-                baseUrl = "https://initial.example.edu/v1",
-                apiKey = "sk-keep-me",
-                cfAccessClientId = "cf-id",
-                cfAccessClientSecret = "cf-keep-me",
-                theme = AppTheme.LIGHT,
-                vaultStatus = VaultStatus.OK,
-            ),
-        )
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(),
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = SessionStateStore(InMemoryStorage()),
-            platformActions = FakePlatformActions(),
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = MutableSharedFlow(),
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
-
-        fun saveSettingsPayload(
-            baseUrl: String,
-            apiKey: String = "",
-            cfSecret: String = "",
-            clearApiKey: Boolean? = null,
-            clearCfSecret: Boolean? = null,
-        ) {
-            bridge.onRawMessage(
-                wireJson.encodeToString(
-                    BridgeEnvelope(
-                        BridgeMessageType.SAVE_SETTINGS,
-                        null,
-                        buildJsonObject {
-                            put(
-                                "settings",
-                                buildJsonObject {
-                                    put("baseUrl", baseUrl)
-                                    put("apiKey", apiKey)
-                                    put("liveModel", AppSettings.DEFAULT_LIVE_MODEL)
-                                    put("consolidatorModel", AppSettings.DEFAULT_CONSOLIDATOR_MODEL)
-                                    put("cfAccessClientId", "cf-id")
-                                    put("cfAccessClientSecret", cfSecret)
-                                    put("theme", "dark")
-                                    if (clearApiKey != null) put("clearApiKey", clearApiKey)
-                                    if (clearCfSecret != null) put("clearCfAccessSecret", clearCfSecret)
-                                },
-                            )
-                        },
-                    ),
-                ),
-            )
+        for (raw in rawOutbound) {
+            assertFalse(raw.contains("sk-top-secret-vaulted"), "Wire JSON must never leak apiKey")
+            assertFalse(raw.contains("cf-top-secret-vaulted"), "Wire JSON must never leak cfAccessClientSecret")
+            assertFalse(raw.contains("nativePlayback"), "Wire JSON must never expose nativePlayback")
+            assertFalse(raw.contains("backgroundCapture"), "Wire JSON must never expose backgroundCapture")
         }
+        val vaultReset = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.VAULT }
+        val vaultProj = strictJson.decodeFromJsonElement<VaultProjection>(vaultReset.patch)
+        assertTrue(vaultProj.hasApiKey)
+        assertTrue(vaultProj.hasCfAccess)
+        assertEquals(VaultStatus.OK, vaultProj.vaultStatus)
+        assertEquals(HostCapabilities(cloudSync = false, byokMode = true, assistantAvailable = false), vaultProj.capabilities)
 
-        // 1. Blank incoming secrets without clear flags preserve vaulted secrets
-        saveSettingsPayload(baseUrl = "https://updated.example.edu/v1")
-        advanceUntilIdle()
-        assertEquals("https://updated.example.edu/v1", settingsRepo.getSettings().baseUrl)
-        assertEquals("sk-keep-me", settingsRepo.getSettings().apiKey)
-        assertEquals("cf-keep-me", settingsRepo.getSettings().cfAccessClientSecret)
-        val afterKeep = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }.payload["settings"]!!.jsonObject
-        assertEquals("", afterKeep["apiKey"]!!.jsonPrimitive.content)
-        assertEquals(true, afterKeep["hasApiKey"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals(true, afterKeep["hasCfAccess"]!!.jsonPrimitive.booleanOrNull)
-
-        // 2. Explicit clearApiKey clears only apiKey while keeping cfAccessClientSecret
-        saveSettingsPayload(baseUrl = "https://updated.example.edu/v1", clearApiKey = true)
-        advanceUntilIdle()
-        assertEquals("", settingsRepo.getSettings().apiKey)
-        assertEquals("cf-keep-me", settingsRepo.getSettings().cfAccessClientSecret)
-        val afterClearApi = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }.payload["settings"]!!.jsonObject
-        assertEquals(false, afterClearApi["hasApiKey"]!!.jsonPrimitive.booleanOrNull)
-        assertEquals(true, afterClearApi["hasCfAccess"]!!.jsonPrimitive.booleanOrNull)
-
-        // 3. Overwrite apiKey and clear cfAccessClientSecret
-        saveSettingsPayload(
-            baseUrl = "https://updated.example.edu/v1",
-            apiKey = "sk-rotated",
-            clearCfSecret = true,
+        // 2. vault.updatePreferences persists all 8 fields and rejects out-of-bounds values
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_prefs",
+                HostDomain.VAULT,
+                HostIntentOp.VAULT_UPDATE_PREFERENCES,
+                buildJsonObject {
+                    put("summaryStyle", "study")
+                    put("customSummaryPrompt", "Include definitions.")
+                    put("finalReviewDepth", "standard")
+                    put("capturePace", "fast")
+                    put("micSensitivity", 88)
+                    put("noiseSuppression", false)
+                    put("autoRecordMeetings", false)
+                    put("saveLocalAudioBackup", true)
+                },
+            ),
         )
         advanceUntilIdle()
-        assertEquals("sk-rotated", settingsRepo.getSettings().apiKey)
-        assertEquals("", settingsRepo.getSettings().cfAccessClientSecret)
+        val storedPrefs = settingsRepo.getSettings().preferences
+        assertEquals(NoteSummaryStyle.STUDY, storedPrefs.summaryStyle)
+        assertEquals("Include definitions.", storedPrefs.customSummaryPrompt)
+        assertEquals(FinalReviewDepth.STANDARD, storedPrefs.finalReviewDepth)
+        assertEquals(CapturePace.FAST, storedPrefs.capturePace)
+        assertEquals(88, storedPrefs.micSensitivity)
+        assertFalse(storedPrefs.noiseSuppression)
+        assertFalse(storedPrefs.autoRecordMeetings)
+        assertTrue(storedPrefs.saveLocalAudioBackup)
 
-        // 4. Corrupted vault recovery via full reset (clearApiKey=true && clearCfAccessSecret=true)
+        // Invalid micSensitivity (150) returns structured VALIDATION_ERROR
+        bridge.onRawMessage(
+            """{"frame":"intent_req","intentId":"op_bad_pref","domain":"vault","op":"vault.updatePreferences","payload":{"micSensitivity":150}}""",
+        )
+        advanceUntilIdle()
+        val badPrefReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_bad_pref" }
+        assertFalse(badPrefReply.ok)
+        assertEquals(HostErrorCode.VALIDATION_ERROR, badPrefReply.error?.code)
+
+        // 3. vault.updateEndpoint partial-secret merge: omitted apiKey preserves, explicit null clears cfAccessClientSecret
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_ep_partial",
+                HostDomain.VAULT,
+                HostIntentOp.VAULT_UPDATE_ENDPOINT,
+                buildJsonObject {
+                    put("config", buildJsonObject { put("baseUrl", "https://gateway.example.edu/v1") })
+                    put("writeOnlySecrets", buildJsonObject { put("cfAccessClientSecret", JsonNull) })
+                },
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals("https://gateway.example.edu/v1", settingsRepo.getSettings().baseUrl)
+        assertEquals("sk-top-secret-vaulted", settingsRepo.getSettings().apiKey)
+        assertEquals("", settingsRepo.getSettings().cfAccessClientSecret)
+        assertEquals(88, settingsRepo.getSettings().preferences.micSensitivity)
+
+        // 4. vault.testEndpoint merges overrides transiently without mutating vault
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_ep_test",
+                HostDomain.VAULT,
+                HostIntentOp.VAULT_TEST_ENDPOINT,
+                buildJsonObject {
+                    put("config", buildJsonObject { put("liveModel", "gemini-4-hydrogen-fast") })
+                },
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(1, capturedTestSettings.size)
+        assertEquals("https://gateway.example.edu/v1", capturedTestSettings[0].baseUrl)
+        assertEquals("sk-top-secret-vaulted", capturedTestSettings[0].apiKey)
+        assertEquals("gemini-4-hydrogen-fast", capturedTestSettings[0].liveModel)
+        assertEquals("gemini-4-hydrogen-low", settingsRepo.getSettings().liveModel)
+
+        // 5. vault.reset heals corrupted vault while preserving preferences & endpoint
         settingsRepo.saveSettings(
             settingsRepo.getSettings().copy(
                 apiKey = "",
@@ -1175,211 +605,312 @@ class WebBridgeTest {
                 vaultStatus = VaultStatus.CORRUPTED,
             ),
         )
-        saveSettingsPayload(
-            baseUrl = "https://updated.example.edu/v1",
-            clearApiKey = true,
-            clearCfSecret = true,
-        )
+        bridge.onRawMessage(encodeIntent("op_reset", HostDomain.VAULT, HostIntentOp.VAULT_RESET))
         advanceUntilIdle()
         assertEquals(1, settingsRepo.resetVaultCalls)
         assertEquals(VaultStatus.OK, settingsRepo.getSettings().vaultStatus)
-        assertEquals("https://updated.example.edu/v1", settingsRepo.getSettings().baseUrl)
-        val afterReset = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }.payload["settings"]!!.jsonObject
-        assertEquals("ok", afterReset["vaultStatus"]!!.jsonPrimitive.content)
+        assertEquals(88, settingsRepo.getSettings().preferences.micSensitivity)
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_reset" }.ok)
         bridge.stopObserving()
     }
 
     @Test
-    fun testConnectionMergesTransientNonSecretEditsWithVaultedSecrets() = runTest {
+    fun enforcesMutationOrderingResyncActiveCaptureGuardsAndCodeLangClear() = runBlocking {
+        val baseRepo = InMemoryNotebookRepository()
+        val cSlow = baseRepo.createCourse("Slow Course", "#2563EB", "")
+        val cFast = baseRepo.createCourse("Fast Course", "#059669", "")
+        val lecSlow = baseRepo.createLecture(cSlow.id, "Slow Lec", "/tmp/s.ogg")
+        val lecFast = baseRepo.createLecture(cFast.id, "Fast Lec", "/tmp/f.ogg")
+
+        val delayedRepo = object : NotebookRepository by baseRepo {
+            override suspend fun listLectures(courseId: String): List<Lecture> {
+                if (courseId == cSlow.id) delay(100L)
+                return baseRepo.listLectures(courseId)
+            }
+        }
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val outbound = mutableListOf<HostLinkFrame>()
+        val fastDone = CompletableDeferred<Unit>()
+        val bridge = WebBridge(
+            repository = delayedRepo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(baseRepo),
+            sessionStateStore = stateStore,
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw ->
+                val frame = HostLinkCodec.decodeAndValidate(raw)
+                outbound.add(frame)
+                if (frame is IntentReplyFrame && frame.intentId == "sel-fast") {
+                    fastDone.complete(Unit)
+                }
+            },
+            pipelineEvents = MutableSharedFlow(),
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+        )
+        bridge.startObserving()
+
+        bridge.onRawMessage(encodeIntent("sel-slow", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SELECT_COURSE, buildJsonObject { put("courseId", cSlow.id) }))
+        delay(15L)
+        bridge.onRawMessage(encodeIntent("sel-fast", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SELECT_COURSE, buildJsonObject { put("courseId", cFast.id) }))
+        fastDone.await()
+
+        assertEquals(cFast.id, stateStore.activeCourseId)
+        assertEquals(lecFast.id, stateStore.activeLectureId)
+        assertTrue(lecSlow.id != stateStore.activeLectureId)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun resyncsOnOutOfOrderPipelinePatchAndRetractedBlockEditAndClearsCodeLang() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(
-            AppSettings(
-                baseUrl = "https://prod.example.edu/v1",
-                apiKey = "sk-vaulted-auth",
-                cfAccessClientId = "cf-prod",
-                cfAccessClientSecret = "cf-vaulted-secret",
-                theme = AppTheme.LIGHT,
-                vaultStatus = VaultStatus.OK,
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val capture = FakeCaptureController(repo)
+        val outbound = mutableListOf<HostLinkFrame>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = capture,
+            sessionStateStore = stateStore,
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = pipelineEvents,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = repo.createCourse("Compilers", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Lexing", "/tmp/lex.ogg")
+        val commit1 = repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.CODE, contentMd = "print(1)", codeLang = "python", audioStartMs = 0L, audioEndMs = 1000L)),
+            "print(1)",
+        )
+        val codeBlockId = (commit1.deltas.single() as BlockDelta.Insert).block.id
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
+
+        // Clear codeLang explicitly to null
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_clear_lang",
+                HostDomain.NOTEBOOK,
+                HostIntentOp.NOTEBOOK_EDIT_BLOCK,
+                buildJsonObject {
+                    put("lectureId", lecture.id)
+                    put("blockId", codeBlockId)
+                    put("type", "code")
+                    put("contentMd", "plain snippet")
+                    put("codeLang", JsonNull)
+                },
             ),
         )
-        val capturedSettings = mutableListOf<AppSettings>()
-        val aiPort = FakeAiCompletionPort(
-            onTest = { settings ->
-                capturedSettings.add(settings)
-                EndpointHealth(ok = true, latencyMs = 25L, model = settings.liveModel)
+        advanceUntilIdle()
+        assertNull(repo.getLectureSnapshot(lecture.id).blocks.single().codeLang)
+
+        // Delayed PatchCommitted(rev 1) arriving AFTER rev 2 must resync via RESET, never out-of-order DELTA
+        outbound.clear()
+        pipelineEvents.emit(PipelineEvent.PatchCommitted(lecture.id, commit1))
+        advanceUntilIdle()
+        assertFalse(
+            outbound.filterIsInstance<StatePatchFrame>().any {
+                it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.DELTA && (it.revision ?: 0L) <= 1L
             },
         )
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        assertTrue(
+            outbound.filterIsInstance<StatePatchFrame>().any {
+                it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.RESET
+            },
+        )
+
+        // Editing concurrently retracted block emits RESET + CONFLICT reply
+        repo.deleteUserBlock(lecture.id, codeBlockId)
+        outbound.clear()
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_stale_edit",
+                HostDomain.NOTEBOOK,
+                HostIntentOp.NOTEBOOK_EDIT_BLOCK,
+                buildJsonObject {
+                    put("lectureId", lecture.id)
+                    put("blockId", codeBlockId)
+                    put("contentMd", "Stale edit")
+                },
+            ),
+        )
+        advanceUntilIdle()
+        val staleReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_stale_edit" }
+        assertFalse(staleReply.ok)
+        assertEquals(HostErrorCode.CONFLICT, staleReply.error?.code)
+        assertTrue(
+            outbound.filterIsInstance<StatePatchFrame>().any {
+                it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.RESET
+            },
+        )
+
+        // Active capture guards deleteLecture & deleteCourse with CONFLICT
+        bridge.onRawMessage(
+            encodeIntent("op_start", HostDomain.CAPTURE, HostIntentOp.CAPTURE_START, buildJsonObject { put("courseId", course.id) }),
+        )
+        advanceUntilIdle()
+        val activeLecId = capture.activeLectureId()!!
+        bridge.onRawMessage(
+            encodeIntent("op_del_active_l", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_DELETE_LECTURE, buildJsonObject { put("lectureId", activeLecId) }),
+        )
+        bridge.onRawMessage(
+            encodeIntent("op_del_active_c", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_DELETE_COURSE, buildJsonObject { put("courseId", course.id) }),
+        )
+        advanceUntilIdle()
+        assertEquals(HostErrorCode.CONFLICT, outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_del_active_l" }.error?.code)
+        assertEquals(HostErrorCode.CONFLICT, outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_del_active_c" }.error?.code)
+        assertEquals(1, repo.listCourses().size)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun deleteLectureDuringInFlightFinalizeCompletesCleanly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val outbound = mutableListOf<HostLinkFrame>()
+        val aiStarted = CompletableDeferred<Unit>()
+        val allowFinish = CompletableDeferred<Unit>()
+        val aiPort = FakeAiCompletionPort(
+            onConsolidate = { _, _ ->
+                aiStarted.complete(Unit)
+                allowFinish.await()
+                AiRawResponse("""{"ops":[]}""", "m", 10L)
+            },
+        )
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            oggCoalescer = { ByteArray(0) },
+        )
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
         val bridge = WebBridge(
             repository = repo,
             settingsRepository = settingsRepo,
             aiPort = aiPort,
             player = FakeLecturePlayer(),
             captureController = FakeCaptureController(repo),
-            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            sessionStateStore = stateStore,
             platformActions = FakePlatformActions(),
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = MutableSharedFlow(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = pipeline.events,
             scope = workScope,
             ioDispatcher = dispatcher,
         )
         bridge.startObserving()
 
-        // 1. Transient baseUrl edit with blank apiKey merges with vaulted secrets
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.TEST_CONNECTION,
-                    "tc-merge",
-                    buildJsonObject {
-                        put(
-                            "settings",
-                            buildJsonObject {
-                                put("baseUrl", "https://staging.example.edu/v1")
-                                put("apiKey", "")
-                                put("liveModel", "gemini-4-hydrogen-fast")
-                                put("consolidatorModel", AppSettings.DEFAULT_CONSOLIDATOR_MODEL)
-                                put("cfAccessClientId", "cf-staging")
-                                put("cfAccessClientSecret", "")
-                                put("theme", "light")
-                            },
-                        )
-                    },
-                ),
-            ),
+        val course = repo.createCourse("OS", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Scheduling", "/tmp/lec/master.ogg")
+        repo.commitLivePatchBatch(
+            lecture.id,
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "Draft 1", audioStartMs = 0L, audioEndMs = 1000L)),
+            "Draft 1",
         )
-        advanceUntilIdle()
-        assertEquals(1, capturedSettings.size)
-        assertEquals("https://staging.example.edu/v1", capturedSettings[0].baseUrl)
-        assertEquals("sk-vaulted-auth", capturedSettings[0].apiKey)
-        assertEquals("cf-staging", capturedSettings[0].cfAccessClientId)
-        assertEquals("cf-vaulted-secret", capturedSettings[0].cfAccessClientSecret)
-        // Stored settings must remain untouched by transient TestConnection
-        assertEquals("https://prod.example.edu/v1", settingsRepo.getSettings().baseUrl)
+        stateStore.activeCourseId = course.id
+        stateStore.activeLectureId = lecture.id
 
-        // 2. TestConnection with clearApiKey=true tests with empty apiKey while keeping vaulted cfSecret
+        val finalizeJob = CoroutineScope(dispatcher).launch { pipeline.finalizeLecture(lecture.id) }
+        aiStarted.await()
+
         bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.TEST_CONNECTION,
-                    "tc-clear",
-                    buildJsonObject {
-                        put(
-                            "settings",
-                            buildJsonObject {
-                                put("baseUrl", "https://staging.example.edu/v1")
-                                put("apiKey", "")
-                                put("liveModel", AppSettings.DEFAULT_LIVE_MODEL)
-                                put("consolidatorModel", AppSettings.DEFAULT_CONSOLIDATOR_MODEL)
-                                put("cfAccessClientId", "cf-staging")
-                                put("cfAccessClientSecret", "")
-                                put("theme", "light")
-                                put("clearApiKey", true)
-                            },
-                        )
-                    },
-                ),
-            ),
+            encodeIntent("del-1", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_DELETE_LECTURE, buildJsonObject { put("lectureId", lecture.id) }),
         )
         advanceUntilIdle()
-        assertEquals(2, capturedSettings.size)
-        assertEquals("", capturedSettings[1].apiKey)
-        assertEquals("cf-vaulted-secret", capturedSettings[1].cfAccessClientSecret)
+        allowFinish.complete(Unit)
+        finalizeJob.join()
+        advanceUntilIdle()
+
+        assertTrue(repo.listLectures(course.id).isEmpty())
+        assertNull(stateStore.activeLectureId)
         bridge.stopObserving()
     }
 
     @Test
-    fun saveSettingsAndTestConnectionWithOmittedSecretFieldsPreserveVaultedSecrets() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val repo = InMemoryNotebookRepository()
-        val settingsRepo = FakeSettingsRepository(
-            AppSettings(
-                baseUrl = "https://vaulted.example.edu/v1",
-                apiKey = "sk-real-vaulted",
-                liveModel = "gemini-4-hydrogen-low",
-                consolidatorModel = "gemini-4-hydrogen-medium",
-                cfAccessClientId = "cf-id-vaulted",
-                cfAccessClientSecret = "cf-real-vaulted",
-                theme = AppTheme.LIGHT,
-                vaultStatus = VaultStatus.OK,
-            ),
-        )
-        val capturedTestSettings = mutableListOf<AppSettings>()
-        val aiPort = FakeAiCompletionPort(
-            onTest = { settings ->
-                capturedTestSettings.add(settings)
-                EndpointHealth(ok = true, latencyMs = 15L, model = settings.liveModel)
-            },
-        )
-        val outbound = mutableListOf<BridgeEnvelope>()
-        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
-        val bridge = WebBridge(
-            repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = aiPort,
-            player = FakeLecturePlayer(),
-            captureController = FakeCaptureController(repo),
-            sessionStateStore = SessionStateStore(InMemoryStorage()),
-            platformActions = FakePlatformActions(),
-            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
-            pipelineEvents = MutableSharedFlow(),
-            scope = workScope,
-            ioDispatcher = dispatcher,
-        )
-        bridge.startObserving()
+    fun webMessageBridgeTransportEnforcesStrictOriginPinningMainFrameOnlyBoundedQueueAndZeroJsInterface() {
+        // Zero @JavascriptInterface methods may remain on WebMessageBridgeTransport
+        val jsInterfaceMethods = WebMessageBridgeTransport::class.java.declaredMethods.filter { method ->
+            method.isAnnotationPresent(JavascriptInterface::class.java)
+        }
+        assertTrue(jsInterfaceMethods.isEmpty(), "WebMessageBridgeTransport must have ZERO @JavascriptInterface methods")
 
-        // 1. SaveSettings JSON omitting apiKey & cfAccessClientSecret must NOT inject AppSettings.DEFAULT_API_KEY ("sk-test")
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.SAVE_SETTINGS,
-                    "save-omitted",
-                    buildJsonObject {
-                        put(
-                            "settings",
-                            buildJsonObject {
-                                put("baseUrl", "https://updated.example.edu/v1")
-                                put("theme", "dark")
-                            },
-                        )
-                    },
-                ),
-            ),
+        // Strict origin pinning for release vs debug
+        assertEquals(
+            setOf("https://appassets.androidplatform.net"),
+            WebMessageBridgeTransport.allowedOriginRules(isDebugBuild = false),
         )
-        advanceUntilIdle()
-        val storedAfterSave = settingsRepo.getSettings()
-        assertEquals("https://updated.example.edu/v1", storedAfterSave.baseUrl)
-        assertEquals("sk-real-vaulted", storedAfterSave.apiKey)
-        assertEquals("cf-real-vaulted", storedAfterSave.cfAccessClientSecret)
-        assertEquals("cf-id-vaulted", storedAfterSave.cfAccessClientId)
-        assertEquals(AppTheme.DARK, storedAfterSave.theme)
+        assertEquals(
+            setOf("https://appassets.androidplatform.net", "http://127.0.0.1:5173"),
+            WebMessageBridgeTransport.allowedOriginRules(isDebugBuild = true),
+        )
 
-        // 2. TestConnection JSON omitting baseUrl & apiKey must merge with vaulted settings, never "sk-test" / loopback
-        bridge.onRawMessage(
-            wireJson.encodeToString(
-                BridgeEnvelope(
-                    BridgeMessageType.TEST_CONNECTION,
-                    "tc-omitted",
-                    buildJsonObject {
-                        put(
-                            "settings",
-                            buildJsonObject {
-                                put("liveModel", "gemini-4-hydrogen-fast")
-                            },
-                        )
-                    },
-                ),
+        // Release transport rejects dev origin, evil origin, and non-main-frame messages
+        val inbound = mutableListOf<String>()
+        val postedToWeb = mutableListOf<String>()
+        val transport = WebMessageBridgeTransport(
+            isDebugBuild = false,
+            mainThreadPoster = { it() },
+        ) { raw -> inbound.add(raw) }
+
+        val sender = WebMessageBridgeTransport.OutboundReplySender { payload -> postedToWeb.add(payload) }
+
+        // Queue > MAX_PENDING_OUTBOUND (256) frames before handshake -> bounded ring drops oldest
+        for (i in 1..260) {
+            transport.sendToWeb("""{"seq":$i}""")
+        }
+
+        assertFalse(transport.handleVerifiedInbound("""{"bad":1}""", "http://127.0.0.1:5173", true, sender))
+        assertFalse(transport.handleVerifiedInbound("""{"bad":2}""", "https://evil.example", true, sender))
+        assertFalse(transport.handleVerifiedInbound("""{"bad":3}""", "https://appassets.androidplatform.net", false, sender))
+        assertFalse(transport.handleVerifiedInbound("""{"bad":4}""", null, true, sender))
+        assertTrue(inbound.isEmpty())
+        assertTrue(postedToWeb.isEmpty())
+
+        // Verified main-frame message from production origin captures replyProxy, flushes 256 queued frames, and forwards inbound
+        assertTrue(
+            transport.handleVerifiedInbound(
+                rawData = """{"frame":"intent_req","intentId":"r1"}""",
+                sourceOrigin = "https://appassets.androidplatform.net",
+                isMainFrame = true,
+                sender = sender,
             ),
         )
-        advanceUntilIdle()
-        assertEquals(1, capturedTestSettings.size)
-        assertEquals("https://updated.example.edu/v1", capturedTestSettings[0].baseUrl)
-        assertEquals("sk-real-vaulted", capturedTestSettings[0].apiKey)
-        assertEquals("cf-real-vaulted", capturedTestSettings[0].cfAccessClientSecret)
-        assertEquals("gemini-4-hydrogen-fast", capturedTestSettings[0].liveModel)
-        bridge.stopObserving()
+        assertEquals(WebMessageBridgeTransport.MAX_PENDING_OUTBOUND, postedToWeb.size)
+        assertEquals("""{"seq":5}""", postedToWeb.first())
+        assertEquals("""{"seq":260}""", postedToWeb.last())
+        assertEquals(listOf("""{"frame":"intent_req","intentId":"r1"}"""), inbound)
+
+        // Subsequent sendToWeb delivers immediately via captured replyProxy
+        transport.sendToWeb("""{"live":true}""")
+        assertEquals("""{"live":true}""", postedToWeb.last())
+
+        // Debug transport accepts http://127.0.0.1:5173 on main frame, still rejects subframes and arbitrary hosts
+        val debugInbound = mutableListOf<String>()
+        val debugTransport = WebMessageBridgeTransport(
+            isDebugBuild = true,
+            mainThreadPoster = { it() },
+        ) { raw -> debugInbound.add(raw) }
+        assertTrue(debugTransport.handleVerifiedInbound("""{"ok":1}""", "http://127.0.0.1:5173", true, sender))
+        assertFalse(debugTransport.handleVerifiedInbound("""{"no":1}""", "http://127.0.0.1:5173", false, sender))
+        assertFalse(debugTransport.handleVerifiedInbound("""{"no":2}""", "http://localhost:5173", true, sender))
+        assertEquals(listOf("""{"ok":1}"""), debugInbound)
+
+        transport.detach()
+        debugTransport.detach()
     }
 
     private class InMemoryStorage : KeyValueStorage {

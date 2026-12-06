@@ -1,4 +1,9 @@
 import { clearSavedAnchor, readSavedAnchor, writeSavedAnchor } from './anchorStorage';
+import {
+  AndroidHostLink,
+  HostLinkLegacyTransportAdapter,
+  hasAndroidHostLink,
+} from './androidHostLink';
 import { BrowserMockAdapter } from './browserMockAdapter';
 import { BrowserLiveAdapter } from './live-browser/browserLiveAdapter';
 import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from './transport';
@@ -99,6 +104,11 @@ const INITIAL_STATE: BridgeState = {
 export function createDefaultTransport(targetWindow?: Window): TransportPort {
   const win = targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
   if (!win) return new BrowserMockAdapter({ autoInstallHook: false });
+  if (hasAndroidHostLink(win)) {
+    return new HostLinkLegacyTransportAdapter(
+      new AndroidHostLink({ targetWindow: win, autoSendReady: false }),
+    );
+  }
   const hasNativeBridge =
     typeof (win as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative !== 'undefined';
   const search = win.location?.search ?? '';

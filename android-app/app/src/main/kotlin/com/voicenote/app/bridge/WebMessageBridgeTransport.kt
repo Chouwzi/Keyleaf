@@ -1,138 +1,155 @@
 package com.voicenote.app.bridge
 
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.webkit.JavascriptInterface
 import android.webkit.WebView
-import androidx.webkit.WebMessageCompat
-import androidx.webkit.WebMessagePortCompat
+import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.voicenote.app.BuildConfig
 
 class WebMessageBridgeTransport(
+    private val isDebugBuild: Boolean = BuildConfig.DEBUG,
+    private val mainThreadPoster: ((() -> Unit) -> Unit)? = null,
     private val onInboundFromWeb: (String) -> Unit,
 ) : BridgeTransport {
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    internal fun interface OutboundReplySender {
+        fun postMessage(rawJson: String)
+    }
+
+    private val allowedOriginRules: Set<String> = allowedOriginRules(isDebugBuild)
     private val lock = Any()
     private val pendingOutbound = ArrayDeque<String>()
 
     private var webView: WebView? = null
-    private var portToWeb: WebMessagePortCompat? = null
+    private var replySender: OutboundReplySender? = null
 
     fun attachToWebView(view: WebView) {
+        detach()
         synchronized(lock) {
             webView = view
-            portToWeb = null
+            replySender = null
         }
-        view.addJavascriptInterface(this, NATIVE_INTERFACE_NAME)
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            return
+        }
+        WebViewCompat.addWebMessageListener(
+            view,
+            HOST_LINK_OBJECT_NAME,
+            allowedOriginRules,
+        ) { _, message, sourceOrigin, isMainFrame, replyProxy: JavaScriptReplyProxy ->
+            handleVerifiedInbound(
+                rawData = message.data,
+                sourceOrigin = sourceOrigin.toString(),
+                isMainFrame = isMainFrame,
+                sender = OutboundReplySender { payload ->
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                        replyProxy.postMessage(payload)
+                    }
+                },
+            )
+        }
     }
 
+    /**
+     * Kept for WebViewHost lifecycle compatibility. With WebViewCompat.addWebMessageListener,
+     * the WebView initiates the handshake by sending `notebook.ready` on load, which may run
+     * before onPageFinished completes — so this callback must never clear an active replySender.
+     */
     fun onPageFinished(view: WebView) {
-        mainHandler.post {
-            ensurePortChannel(view)
-        }
-    }
-
-    @JavascriptInterface
-    fun postMessage(rawJson: String) {
-        mainHandler.post {
-            val view = synchronized(lock) { webView }
-            if (view != null && synchronized(lock) { portToWeb == null }) {
-                ensurePortChannel(view)
-            }
-        }
-        onInboundFromWeb(rawJson)
+        // Intentional no-op: replySender is replaced atomically on each verified inbound frame
+        // and cleared on detach().
     }
 
     override fun sendToWeb(rawJson: String) {
-        mainHandler.post {
-            val port = synchronized(lock) {
-                val activePort = portToWeb
-                if (activePort == null) {
+        postOnMainThread {
+            val activeSender = synchronized(lock) {
+                val sender = replySender
+                if (sender == null) {
                     if (pendingOutbound.size >= MAX_PENDING_OUTBOUND) {
                         pendingOutbound.removeFirst()
                     }
                     pendingOutbound.addLast(rawJson)
                 }
-                activePort
+                sender
             }
-            if (
-                port != null &&
-                WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_PORT_POST_MESSAGE)
-            ) {
-                runCatching {
-                    port.postMessage(WebMessageCompat(rawJson))
-                }
+            if (activeSender != null) {
+                runCatching { activeSender.postMessage(rawJson) }
             }
         }
     }
 
     fun detach() {
-        val port = synchronized(lock) {
-            val existing = portToWeb
-            portToWeb = null
+        val previousView = synchronized(lock) {
+            val view = webView
             webView = null
+            replySender = null
             pendingOutbound.clear()
-            existing
+            view
         }
-        if (port != null && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_PORT_CLOSE)) {
-            runCatching { port.close() }
-        }
-    }
-
-    private fun ensurePortChannel(view: WebView) {
-        val alreadyAttached = synchronized(lock) { portToWeb != null || webView !== view }
-        if (alreadyAttached) return
-
-        if (
-            !WebViewFeature.isFeatureSupported(WebViewFeature.CREATE_WEB_MESSAGE_CHANNEL) ||
-            !WebViewFeature.isFeatureSupported(WebViewFeature.POST_WEB_MESSAGE) ||
-            !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_PORT_SET_MESSAGE_CALLBACK) ||
-            !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_PORT_POST_MESSAGE)
-        ) {
-            return
-        }
-
-        val channel = WebViewCompat.createWebMessageChannel(view)
-        if (channel.size < 2) return
-        val localPort = channel[0]
-        val remotePort = channel[1]
-
-        localPort.setWebMessageCallback(
-            object : WebMessagePortCompat.WebMessageCallbackCompat() {
-                override fun onMessage(port: WebMessagePortCompat, message: WebMessageCompat?) {
-                    val data = message?.data ?: return
-                    onInboundFromWeb(data)
-                }
-            },
-        )
-
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.POST_WEB_MESSAGE)) return
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.POST_WEB_MESSAGE)) {
-            WebViewCompat.postWebMessage(
-                view,
-                WebMessageCompat("voicenote-port", arrayOf(remotePort)),
-                Uri.EMPTY,
-            )
-        }
-
-        val toFlush: List<String> = synchronized(lock) {
-            portToWeb = localPort
-            val drained = pendingOutbound.toList()
-            pendingOutbound.clear()
-            drained
-        }
-        for (raw in toFlush) {
+        if (previousView != null && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             runCatching {
-                localPort.postMessage(WebMessageCompat(raw))
+                WebViewCompat.removeWebMessageListener(previousView, HOST_LINK_OBJECT_NAME)
             }
         }
     }
 
+    internal fun handleVerifiedInbound(
+        rawData: String?,
+        sourceOrigin: String?,
+        isMainFrame: Boolean,
+        sender: OutboundReplySender,
+    ): Boolean {
+        if (!shouldAcceptInboundMessage(sourceOrigin, isMainFrame, allowedOriginRules)) {
+            return false
+        }
+        val toFlush: List<String> = synchronized(lock) {
+            replySender = sender
+            val drained = pendingOutbound.toList()
+            pendingOutbound.clear()
+            drained
+        }
+        for (queued in toFlush) {
+            runCatching { sender.postMessage(queued) }
+        }
+        if (rawData != null) {
+            onInboundFromWeb(rawData)
+        }
+        return true
+    }
+
+    private fun postOnMainThread(block: () -> Unit) {
+        val customPoster = mainThreadPoster
+        if (customPoster != null) {
+            customPoster(block)
+            return
+        }
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper != null) {
+            Handler(mainLooper).post(block)
+        } else {
+            block()
+        }
+    }
+
     companion object {
-        private const val NATIVE_INTERFACE_NAME = "__voiceNoteNative"
-        private const val MAX_PENDING_OUTBOUND = 256
+        const val HOST_LINK_OBJECT_NAME = "__voiceNoteHostLink"
+        const val MAX_PENDING_OUTBOUND = 256
+        const val PRODUCTION_ORIGIN = "https://appassets.androidplatform.net"
+        const val DEBUG_DEV_ORIGIN = "http://127.0.0.1:5173"
+
+        internal fun allowedOriginRules(isDebugBuild: Boolean): Set<String> =
+            if (isDebugBuild) {
+                setOf(PRODUCTION_ORIGIN, DEBUG_DEV_ORIGIN)
+            } else {
+                setOf(PRODUCTION_ORIGIN)
+            }
+
+        internal fun shouldAcceptInboundMessage(
+            sourceOrigin: String?,
+            isMainFrame: Boolean,
+            allowedOrigins: Set<String>,
+        ): Boolean = isMainFrame && sourceOrigin != null && sourceOrigin in allowedOrigins
     }
 }

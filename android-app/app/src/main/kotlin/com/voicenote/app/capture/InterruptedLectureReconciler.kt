@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import com.voicenote.app.bridge.SessionStateStore
 import com.voicenote.app.worker.OutboxDrainScheduler
+import com.voicenote.core.model.AbnormalTerminationInfo
 import com.voicenote.core.model.BlockStatus
 import com.voicenote.core.model.LectureStatus
 import com.voicenote.core.port.NotebookRepository
@@ -22,6 +23,7 @@ data class ReconciliationReport(
     val reconciledLectureIds: List<String>,
     val enqueuedOutboxDrain: Boolean,
     val shouldShowOemRecoveryGuidance: Boolean,
+    val abnormalTermination: AbnormalTerminationInfo? = null,
 )
 
 fun interface AbnormalExitProvider {
@@ -134,11 +136,18 @@ class InterruptedLectureReconciler(
         }
 
         var shouldShowOemRecovery = false
+        var abnormalTermination: AbnormalTerminationInfo? = null
         if (reconciledIds.isNotEmpty()) {
             val abnormalExit = runCatching { abnormalExitProvider.latestAbnormalExit() }.getOrNull()
             if (abnormalExit != null && abnormalExit.timestampMs > sessionStateStore.lastAcknowledgedExitTimestampMs) {
                 sessionStateStore.lastAcknowledgedExitTimestampMs = abnormalExit.timestampMs
                 shouldShowOemRecovery = true
+                abnormalTermination = AbnormalTerminationInfo(
+                    occurredAtMs = abnormalExit.timestampMs.coerceAtLeast(0L),
+                    lectureId = reconciledIds.lastOrNull(),
+                    reason = "Interrupted in background",
+                    oemGuidanceAvailable = true,
+                )
             }
         }
 
@@ -146,6 +155,7 @@ class InterruptedLectureReconciler(
             reconciledLectureIds = reconciledIds,
             enqueuedOutboxDrain = needsOutboxDrain,
             shouldShowOemRecoveryGuidance = shouldShowOemRecovery,
+            abnormalTermination = abnormalTermination,
         )
     }
 }
