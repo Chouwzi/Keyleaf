@@ -1,4 +1,5 @@
 import { downsampleTo16kHz } from './pcAudioEngine';
+import { debugLog } from './pcDebugLog';
 
 export interface AudioCaptureHandle {
   readonly kind: 'worklet' | 'script-processor';
@@ -14,6 +15,7 @@ export interface InstantSpeechPreviewOptions {
   captureMode: 'mic' | 'meeting';
   sharedTrack: MediaStreamTrack | null;
   onInterimSpeech?: (text: string) => void;
+  onSpeechText?: (text: string, resultIndex: number, isFinal: boolean) => void;
   lang?: string;
 }
 
@@ -139,7 +141,7 @@ export async function attachAudioCaptureNode(
 }
 
 const NOOP_PREVIEW: InstantSpeechPreviewHandle = { pause() {}, resume() {}, stop() {} };
-const FATAL_SPEECH_ERRORS = new Set(['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported', 'network']);
+const FATAL_SPEECH_ERRORS = new Set(['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported']);
 
 export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions): InstantSpeechPreviewHandle {
   type SpeechGlobal = {
@@ -149,7 +151,7 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
     __enableSpeechPreviewInWebdriver?: boolean;
   };
   const g = globalThis as unknown as SpeechGlobal;
-  if (!options.onInterimSpeech) return NOOP_PREVIEW;
+  if (!options.onInterimSpeech && !options.onSpeechText) return NOOP_PREVIEW;
   if (typeof navigator !== 'undefined' && navigator.webdriver === true && !g.__enableSpeechPreviewInWebdriver) return NOOP_PREVIEW;
   const Ctor = g.SpeechRecognition ?? g.webkitSpeechRecognition ?? g.window?.SpeechRecognition ?? g.window?.webkitSpeechRecognition;
   if (typeof Ctor !== 'function') return NOOP_PREVIEW;
@@ -183,16 +185,23 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
     emptyRestarts = 0;
     let text = '';
     for (let i = ev.resultIndex ?? 0; i < ev.results.length; i += 1) text += `${ev.results[i]?.[0]?.transcript ?? ''} `;
+    options.onSpeechText?.(text.replace(/\s+/g, ' ').trim(), ev.resultIndex ?? 0, Boolean(ev.results[ev.results.length - 1]?.isFinal));
     const cleaned = text.replace(/\s+/g, ' ').trim().slice(-140).trim();
     if (cleaned && cleaned !== lastEmitted) { lastEmitted = cleaned; options.onInterimSpeech?.(cleaned); }
   };
-  recognition.onerror = (ev) => { if (FATAL_SPEECH_ERRORS.has(String(ev?.error ?? ''))) permanentlyDisabled = true; };
+  recognition.onerror = (ev) => {
+    const code = String(ev?.error ?? '');
+    if (code !== 'no-speech' && code !== 'aborted') debugLog('speech.error', { code, fatal: FATAL_SPEECH_ERRORS.has(code) });
+    if (FATAL_SPEECH_ERRORS.has(code)) { permanentlyDisabled = true; debugLog('speech.disabled', { code }); }
+  };
   recognition.onend = () => {
     running = false;
     if (permanentlyDisabled || paused || stopped) return;
     emptyRestarts += 1;
-    if (emptyRestarts > 4) { permanentlyDisabled = true; return; }
-    restartTimer = setTimeout(tryStart, 600 * emptyRestarts);
+    // Long sessions have silent stretches and short network errors: keep restarting (backoff up to 5 s).
+    const delay = Math.min(600 * emptyRestarts, 5000);
+    if (emptyRestarts === 1 || emptyRestarts % 20 === 0) debugLog('speech.restart', { emptyRestarts, delay });
+    restartTimer = setTimeout(tryStart, delay);
   };
 
   tryStart();

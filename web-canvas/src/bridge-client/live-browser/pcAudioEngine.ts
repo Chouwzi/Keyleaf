@@ -311,6 +311,7 @@ export interface BrowserAudioSessionCallbacks {
   onIdleSilence: (silenceDurationMs: number) => void;
   onMicError: (message: string) => void;
   onInterimSpeech?: (text: string) => void;
+  onSpeechText?: (text: string, resultIndex: number, isFinal: boolean) => void;
 }
 
 export interface BrowserAudioSession {
@@ -523,6 +524,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         captureMode: mode,
         sharedTrack,
         onInterimSpeech: callbacks.onInterimSpeech,
+        onSpeechText: callbacks.onSpeechText,
       });
 
       if (typeof MediaRecorder !== 'undefined') {

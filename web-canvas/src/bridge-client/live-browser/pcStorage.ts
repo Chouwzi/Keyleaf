@@ -15,10 +15,10 @@ const AUDIO_DB_NAME = 'voicenote_pc_audio';
 const AUDIO_STORE_NAME = 'lecture_audio';
 
 export const DEFAULT_PC_SETTINGS: AppSettings = {
-  baseUrl: 'http://127.0.0.1:8045/v1',
-  apiKey: 'sk-test',
-  liveModel: 'gemini-4-hydrogen-low',
-  consolidatorModel: 'gemini-4-hydrogen-medium',
+  baseUrl: 'https://api.vilao.ai/v1',
+  apiKey: '',
+  liveModel: 'cy/deepseek-v4-1-flash-1017',
+  consolidatorModel: 'cy/deepseek-v4-1-flash-1017',
   cfAccessClientId: '',
   cfAccessClientSecret: '',
   theme: 'light',

@@ -1,5 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
+import { noteReasoning } from './pcDebugLog';
+import { sendWithThinkingOff } from './pcAiRequestOptions';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 
 function uint8ToBase64(bytes: Uint8Array): string {
@@ -83,7 +85,8 @@ function processSseDataLine(rawLine: string, state: SseStreamState): void {
   const choices = Array.isArray(chunkJson.choices) ? chunkJson.choices : [];
   const first = (choices[0] ?? null) as Record<string, unknown> | null;
   const delta = (first?.delta ?? first?.message ?? null) as Record<string, unknown> | null;
-  // Explicitly ignore delta.reasoning_content / delta.thinking
+  // Reasoning text is ignored, only noted for debugging
+  const reasoning = delta?.reasoning_content ?? delta?.reasoning; if (typeof reasoning === 'string') noteReasoning(reasoning.length);
   const piece = extractMessageContentText(delta?.content);
   if (!piece) return;
 
@@ -124,6 +127,12 @@ export interface PcAiClientLike {
     wavBytes: Uint8Array,
     onPartialVerbatim?: (text: string) => void,
   ): Promise<{ rawContent: string; latencyMs: number }>;
+  completeTranscriptChunk?(
+    settings: AppSettings,
+    systemPrompt: string,
+    userContext: string,
+    onPartialVerbatim?: (text: string) => void,
+  ): Promise<{ rawContent: string; latencyMs: number }>;
   consolidateDrafts(
     settings: AppSettings,
     systemPrompt: string,
@@ -142,7 +151,13 @@ export class PcAiClient implements PcAiClientLike {
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   }
 
-  private async sendViaProxyOrDirect(
+  private sendViaProxyOrDirect(
+    targetUrl: string, settings: AppSettings, payload: Record<string, unknown>, acceptStream: boolean,
+  ): Promise<Response> {
+    return sendWithThinkingOff((p) => this.postJson(targetUrl, settings, p, acceptStream), payload);
+  }
+
+  private async postJson(
     targetUrl: string,
     settings: AppSettings,
     payload: Record<string, unknown>,
@@ -198,7 +213,7 @@ export class PcAiClient implements PcAiClientLike {
     const t0 = performance.now();
     let res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(true), false);
     let bodyText = await res.text();
-    if (res.status === 400 && /response_format/i.test(bodyText)) {
+    if ((res.status === 400 && /response_format/i.test(bodyText)) || res.status >= 500) {
       res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(false), false);
       bodyText = await res.text();
     }
@@ -247,6 +262,7 @@ export class PcAiClient implements PcAiClientLike {
       }
     }
 
+    if (res.status >= 500) res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(false, false), false);
     if (res.status < 200 || res.status >= 300) {
       throw new Error(mapStatusToPlainError(res.status));
     }
@@ -379,6 +395,33 @@ export class PcAiClient implements PcAiClientLike {
     );
   }
 
+  async completeTranscriptChunk(
+    settings: AppSettings,
+    systemPrompt: string,
+    userContext: string,
+    onPartialVerbatim?: (text: string) => void,
+  ): Promise<{ rawContent: string; latencyMs: number }> {
+    const url = normalizeCompletionsUrl(settings.baseUrl);
+    if (!url) throw new Error('Enter a valid server address.');
+    const model = settings.liveModel.trim();
+    if (!model) throw new Error('Enter a fast note mode name.');
+    return this.executeStreamingWithFallback(
+      url,
+      settings,
+      (withFormat, withStream) => ({
+        model,
+        temperature: 0.2,
+        ...(withStream ? { stream: true } : {}),
+        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContext },
+        ],
+      }),
+      onPartialVerbatim,
+    );
+  }
+
   async consolidateDrafts(
     settings: AppSettings,
     systemPrompt: string,
@@ -389,9 +432,10 @@ export class PcAiClient implements PcAiClientLike {
     const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
     if (!model) throw new Error('Enter a deep summary mode name.');
 
-    return this.executeWithFormatFallback(url, settings, (withFormat) => ({
+    return this.executeStreamingWithFallback(url, settings, (withFormat, withStream) => ({
       model,
       temperature: 0.2,
+      ...(withStream ? { stream: true } : {}),
       ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
       messages: [
         { role: 'system', content: systemPrompt },
@@ -410,9 +454,10 @@ export class PcAiClient implements PcAiClientLike {
     if (!model) throw new Error('Enter a fast note mode name.');
 
     try {
-      const result = await this.executeWithFormatFallback(url, settings, () => ({
+      const result = await this.executeStreamingWithFallback(url, settings, (_withFormat, withStream) => ({
         model,
         temperature: 0.25,
+        ...(withStream ? { stream: true } : {}),
         messages: messages.map((m) => ({ role: m.role, content: m.content })),
       }));
       const answerMd = cleanTutorAnswer(result.rawContent);

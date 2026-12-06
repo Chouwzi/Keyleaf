@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+import { handleDebugLogRequest, serverLog } from './vite-debug-log';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const androidWebAssetsDir = path.resolve(
@@ -37,7 +38,12 @@ export function handleAiProxyRequest(
     return;
   }
   const abortController = new AbortController();
+  // Node >= 16 emits req 'close' once the body is fully read, so only treat it as a
+  // client disconnect while the body is incomplete; afterwards watch the response.
   req.on('close', () => {
+    if (!req.complete && !res.writableEnded) abortController.abort();
+  });
+  res.on?.('close', () => {
     if (!res.writableEnded) abortController.abort();
   });
 
@@ -51,6 +57,7 @@ export function handleAiProxyRequest(
           targetUrl?: string;
           headers?: Record<string, string>;
           body?: string;
+          bodyBase64?: string;
         };
         if (!parsed.targetUrl || !/^https?:\/\//i.test(parsed.targetUrl)) {
           res.statusCode = 400;
@@ -61,7 +68,7 @@ export function handleAiProxyRequest(
         const upstream = await fetchImpl(parsed.targetUrl, {
           method: 'POST',
           headers: parsed.headers ?? { 'Content-Type': 'application/json' },
-          body: parsed.body ?? '{}',
+          body: parsed.bodyBase64 ? Buffer.from(parsed.bodyBase64, 'base64') : (parsed.body ?? '{}'),
           signal: abortController.signal,
         });
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
@@ -95,6 +102,7 @@ export function handleAiProxyRequest(
           if (!res.writableEnded) res.end();
           return;
         }
+        serverLog('ai_proxy.error', err);
         res.statusCode = 502;
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('x-voicenote-proxy', '1');
@@ -112,9 +120,11 @@ function pcAiProxyPlugin(): Plugin {
   return {
     name: 'voicenote-pc-ai-proxy',
     configureServer(server) {
+      server.middlewares.use(handleDebugLogRequest);
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
     configurePreviewServer(server) {
+      server.middlewares.use(handleDebugLogRequest);
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
   };
