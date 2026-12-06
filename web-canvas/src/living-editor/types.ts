@@ -11,6 +11,7 @@ export interface LivingEditorProps {
   mode: EditorMode;
   theme: AppTheme;
   activePlaybackMs: number | null;
+  lectureDurationMs?: number;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
   onAnchorRestored?: () => void;

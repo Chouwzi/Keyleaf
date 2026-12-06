@@ -147,6 +147,7 @@ export interface CreateLivingEditorOptions {
   blocks: NoteBlock[];
   editable: boolean;
   theme?: AppTheme;
+  lectureDurationMs?: number;
   onSeekAudio: (audioStartMs: number) => void;
   onEditBlock?: (input: {
     blockId: string;
@@ -159,6 +160,7 @@ export interface CreateLivingEditorOptions {
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
   getTheme: () => AppTheme;
+  lectureDurationMs?: number;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
 }) {
   return [
@@ -183,6 +185,7 @@ export function buildLivingEditorExtensions(options: {
     }),
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
+      lectureDurationMs: options.lectureDurationMs ?? 0,
     }),
     TableBlockNode.configure({
       onSeekAudio: options.onSeekAudio,
@@ -204,6 +207,7 @@ export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
     extensions: buildLivingEditorExtensions({
       onSeekAudio: options.onSeekAudio,
       getTheme: () => options.theme ?? 'light',
+      lectureDurationMs: options.lectureDurationMs,
       onEditBlock: options.onEditBlock,
     }),
   });
@@ -217,6 +221,7 @@ export function LivingEditor({
   mode,
   theme,
   activePlaybackMs,
+  lectureDurationMs = 0,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   onAnchorRestored,
@@ -338,6 +343,7 @@ export function LivingEditor({
         }
       },
       getTheme: () => themeRef.current,
+      lectureDurationMs,
       onEditBlock: (input) => {
         editSync.handleNodeViewEdit(editorRef.current, input);
       },
@@ -1043,7 +1049,6 @@ export function LivingEditor({
       const isPlaybackMatch =
         activePlaybackMs !== null &&
         block !== undefined &&
-        block.type !== 'audio_bookmark' &&
         activePlaybackMs >= block.audioStartMs &&
         activePlaybackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
       if (isPlaybackMatch) {
@@ -1058,7 +1063,7 @@ export function LivingEditor({
         el.removeAttribute('data-search-highlight');
       }
     }
-  }, [blocks, activePlaybackMs, highlightedBlockId]);
+  }, [editor, blocks, activePlaybackMs, highlightedBlockId]);
 
   useEffect(() => {
     if (!highlightedBlockId) {

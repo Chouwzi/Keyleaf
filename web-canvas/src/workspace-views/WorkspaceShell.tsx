@@ -590,6 +590,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 >
                   <LivingEditor
                     lectureId={state.activeLectureId}
+                    lectureDurationMs={activeLecture?.durationMs ?? 0}
                     revision={state.revision}
                     hydrateGeneration={state.hydrateGeneration}
                     blocks={state.blocks}

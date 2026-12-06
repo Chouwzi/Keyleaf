@@ -60,6 +60,35 @@ function mockClipboard(): { getCopied: () => string[] } {
   return { getCopied: () => copied };
 }
 
+async function renderAudioBookmark(bookmark: NoteBlock): Promise<HTMLElement> {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(
+      <LivingEditor
+        lectureId="lec_1"
+        revision={1}
+        hydrateGeneration={1}
+        blocks={[bookmark]}
+        pendingPatch={null}
+        mode="live"
+        theme="light"
+        activePlaybackMs={null}
+        lectureDurationMs={52_000}
+        highlightedBlockId={null}
+        onSeekAudio={vi.fn()}
+        onEditBlock={vi.fn()}
+      />,
+    );
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  return container;
+}
+
 afterEach(() => {
   if (root) {
     act(() => {
@@ -75,78 +104,26 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & charts)', () => {
-  it('shows recording duration inside a saved audio card and keeps the seek timestamp beside it', async () => {
+describe('AudioBookmarkNode', () => {
+  it('shows lecture duration inside a saved audio card and keeps the chunk timestamp beside it', async () => {
     const bookmark = makeBlock({
       id: 'audio-bookmark-duration',
       type: 'audio_bookmark',
       contentMd: 'Saved audio clip',
       audioStartMs: 40_000,
-      audioEndMs: 52_000,
+      audioEndMs: 41_000,
     });
 
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root!.render(
-        <LivingEditor
-          lectureId="lec_1"
-          revision={1}
-          hydrateGeneration={1}
-          blocks={[bookmark]}
-          pendingPatch={null}
-          mode="live"
-          theme="light"
-          activePlaybackMs={null}
-          highlightedBlockId={null}
-          onSeekAudio={vi.fn()}
-          onEditBlock={vi.fn()}
-        />,
-      );
-      await Promise.resolve();
-    });
+    await renderAudioBookmark(bookmark);
 
     const block = container!.querySelector('[data-block-id="audio-bookmark-duration"]')!;
     expect(block.querySelector('.vn-block-content')?.textContent).toContain('00:52');
     expect(block.querySelector('.vn-ts-chip')?.textContent?.trim()).toBe('00:40');
   });
 
-  it('does not keep a saved-audio bookmark highlighted while its timestamp is playing', async () => {
-    const bookmark = makeBlock({
-      id: 'audio-bookmark-playing',
-      type: 'audio_bookmark',
-      contentMd: 'Saved audio clip',
-      audioStartMs: 40_000,
-      audioEndMs: 52_000,
-    });
+});
 
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root!.render(
-        <LivingEditor
-          lectureId="lec_1"
-          revision={1}
-          hydrateGeneration={1}
-          blocks={[bookmark]}
-          pendingPatch={null}
-          mode="live"
-          theme="light"
-          activePlaybackMs={40_500}
-          highlightedBlockId={null}
-          onSeekAudio={vi.fn()}
-          onEditBlock={vi.fn()}
-        />,
-      );
-      await Promise.resolve();
-    });
-
-    expect(container!.querySelector('[data-block-id="audio-bookmark-playing"]')?.getAttribute('data-active-playback'))
-      .toBeNull();
-  });
-
+describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & charts)', () => {
   it('exports TableBlockNode and VisualBlockNode extensions and highlights xml/svg/json/chart synchronously', () => {
     expect(TableBlockNode.name).toBe('tableBlock');
     expect(VisualBlockNode.name).toBe('visualBlock');
