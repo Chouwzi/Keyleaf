@@ -23,6 +23,8 @@ export type CaptureState = 'IDLE' | 'RECORDING' | 'PAUSED';
 
 export type AppTheme = 'light' | 'dark';
 
+export type VaultStatus = 'ok' | 'corrupted';
+
 export type ExportMode = 'clipboard' | 'file';
 
 export type PermissionKind = 'microphone' | 'notifications' | 'battery' | 'all';
@@ -85,6 +87,11 @@ export interface AppSettings {
   cfAccessClientId: string;
   cfAccessClientSecret: string;
   theme: AppTheme;
+  hasApiKey?: boolean;
+  hasCfAccess?: boolean;
+  vaultStatus?: VaultStatus;
+  clearApiKey?: boolean;
+  clearCfAccessSecret?: boolean;
 }
 
 export interface PermissionStatus {
@@ -338,6 +345,7 @@ const CAPTURE_STATE_SET: ReadonlySet<string> = new Set([
   'PAUSED',
 ]);
 const APP_THEME_SET: ReadonlySet<string> = new Set(['light', 'dark']);
+const VAULT_STATUS_SET: ReadonlySet<string> = new Set(['ok', 'corrupted']);
 const EXPORT_MODE_SET: ReadonlySet<string> = new Set(['clipboard', 'file']);
 
 function isString(value: unknown): value is string {
@@ -350,6 +358,10 @@ function isNonBlankString(value: unknown): value is string {
 
 function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean';
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === 'boolean';
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -442,7 +454,12 @@ function isAppSettings(value: unknown): value is AppSettings {
     isString(value.consolidatorModel) &&
     isString(value.cfAccessClientId) &&
     isString(value.cfAccessClientSecret) &&
-    isOneOf<AppTheme>(value.theme, APP_THEME_SET)
+    isOneOf<AppTheme>(value.theme, APP_THEME_SET) &&
+    isOptionalBoolean(value.hasApiKey) &&
+    isOptionalBoolean(value.hasCfAccess) &&
+    (value.vaultStatus === undefined || isOneOf<VaultStatus>(value.vaultStatus, VAULT_STATUS_SET)) &&
+    isOptionalBoolean(value.clearApiKey) &&
+    isOptionalBoolean(value.clearCfAccessSecret)
   );
 }
 

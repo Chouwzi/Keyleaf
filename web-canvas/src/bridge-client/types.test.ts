@@ -557,6 +557,92 @@ describe('bridge-client types contract', () => {
     }
   });
 
+  it('validates optional AppSettings vault redaction and clear-intent fields strictly', () => {
+    const validRedacted = parseKotlinMessage({
+      type: 'HydrateState',
+      requestId: null,
+      payload: {
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: null,
+        blocks: [],
+        revision: 0,
+        theme: 'dark',
+        settings: {
+          baseUrl: 'https://notes.example.com/v1',
+          apiKey: '',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: 'svc-id',
+          cfAccessClientSecret: '',
+          theme: 'dark',
+          hasApiKey: true,
+          hasCfAccess: false,
+          vaultStatus: 'ok',
+        },
+        audioStatus: {
+          lectureId: null,
+          captureState: 'IDLE',
+          elapsedMs: 0,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        permissions: {
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        },
+      },
+    });
+    expect(validRedacted?.type).toBe('HydrateState');
+    if (validRedacted?.type === 'HydrateState') {
+      expect(validRedacted.payload.settings.hasApiKey).toBe(true);
+      expect(validRedacted.payload.settings.vaultStatus).toBe('ok');
+    }
+
+    expect(
+      parseKotlinMessage({
+        type: 'HydrateState',
+        requestId: null,
+        payload: {
+          courses: [],
+          activeCourseId: null,
+          lectures: [],
+          activeLectureId: null,
+          blocks: [],
+          revision: 0,
+          theme: 'light',
+          settings: {
+            baseUrl: '',
+            apiKey: '',
+            liveModel: 'm',
+            consolidatorModel: 'm',
+            cfAccessClientId: '',
+            cfAccessClientSecret: '',
+            theme: 'light',
+            hasApiKey: 'yes',
+            vaultStatus: 'ok',
+          },
+          audioStatus: {
+            lectureId: null,
+            captureState: 'IDLE',
+            elapsedMs: 0,
+            rmsDb: -60,
+            pendingChunks: 0,
+            isSilenced: false,
+          },
+          permissions: {
+            microphoneGranted: false,
+            notificationsGranted: false,
+            batteryUnrestricted: false,
+          },
+        },
+      }),
+    ).toBeNull();
+  });
+
   it('ships complete 4-frame HostLink v2 golden vectors across all 4 domains', () => {
     expect(contractsManifest.protocolVersion).toBe(2);
     expect(contractsManifest.frames).toEqual(['intent_req', 'intent_res', 'state_patch', 'telemetry']);
