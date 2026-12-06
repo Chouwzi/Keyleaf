@@ -1,0 +1,749 @@
+{
+  "schemaVersion": 1,
+  "description": "Canonical v1 bridge envelopes, enum registries, and SanitizedBlockMutation golden vectors executed identically by Kotlin kotlinx.serialization (:core-model) and TypeScript parseKotlinMessage (web-canvas).",
+  "registries": {
+    "kotlinMessageTypes": [
+      "HydrateState",
+      "ApplyPatchOps",
+      "LiveTranscript",
+      "AudioStatus",
+      "PlaybackProgress",
+      "SearchResults",
+      "TestConnectionResult",
+      "ExportResult"
+    ],
+    "webMessageTypes": [
+      "Ready",
+      "SelectCourse",
+      "SaveCourse",
+      "DeleteCourse",
+      "SelectLecture",
+      "DeleteLecture",
+      "StartLecture",
+      "PauseLecture",
+      "ResumeLecture",
+      "StopLecture",
+      "UserEditBlock",
+      "UserCreateBlock",
+      "UserDeleteBlock",
+      "SeekAudio",
+      "TogglePlayPause",
+      "SetPlaybackSpeed",
+      "SearchQuery",
+      "SaveSettings",
+      "TestConnection",
+      "SetTheme",
+      "ExportMarkdown",
+      "SaveAnchor",
+      "RequestPermissions"
+    ],
+    "blockTypes": [
+      "h1",
+      "h2",
+      "h3",
+      "paragraph",
+      "bullet",
+      "numbered",
+      "callout",
+      "code",
+      "math",
+      "divider",
+      "audio_bookmark"
+    ],
+    "blockStatuses": [
+      "draft",
+      "stable",
+      "retracted",
+      "user_locked"
+    ],
+    "calloutKinds": [
+      "definition",
+      "warning",
+      "exam_tip",
+      "note"
+    ],
+    "lectureStatuses": [
+      "RECORDING",
+      "PAUSED",
+      "COMPLETED"
+    ],
+    "captureStates": [
+      "IDLE",
+      "RECORDING",
+      "PAUSED"
+    ],
+    "appThemes": [
+      "light",
+      "dark"
+    ],
+    "exportModes": [
+      "clipboard",
+      "file"
+    ],
+    "blockDeltaVariants": [
+      "insert",
+      "update",
+      "retract",
+      "replace"
+    ],
+    "sanitizedMutationOps": [
+      "append_block",
+      "insert_after",
+      "append_lines",
+      "update_block",
+      "retract_block"
+    ],
+    "wireModels": [
+      "Course",
+      "Lecture",
+      "NoteBlock",
+      "SearchHit",
+      "AppSettings",
+      "PermissionStatus",
+      "AudioStatusPayload",
+      "PlaybackProgress",
+      "EndpointHealth",
+      "HydrateStatePayload",
+      "ApplyPatchOpsPayload",
+      "LiveTranscriptPayload",
+      "SearchResultsPayload",
+      "ExportResultPayload"
+    ]
+  },
+  "kotlinToWeb": [
+    {
+      "id": "hydrate_state_populated",
+      "payloadModel": "HydrateStatePayload",
+      "envelope": {
+        "type": "HydrateState",
+        "requestId": "req_hydrate_1",
+        "payload": {
+          "courses": [
+            {
+              "id": "c_alg",
+              "title": "Algorithms & Data Structures",
+              "colorHex": "#2563EB",
+              "glossaryHint": "BST, AVL, Big-O",
+              "createdAt": 1700000000000,
+              "updatedAt": 1700000100000
+            }
+          ],
+          "activeCourseId": "c_alg",
+          "lectures": [
+            {
+              "id": "l_1",
+              "courseId": "c_alg",
+              "title": "Lecture 1 - Binary Search",
+              "startedAt": 1700000200000,
+              "endedAt": null,
+              "durationMs": 45000,
+              "audioPath": "/files/l_1.ogg",
+              "status": "RECORDING"
+            },
+            {
+              "id": "l_2",
+              "courseId": "c_alg",
+              "title": "Lecture 2 - AVL Rotations",
+              "startedAt": 1700001000000,
+              "endedAt": null,
+              "durationMs": 12000,
+              "audioPath": "/files/l_2.ogg",
+              "status": "PAUSED"
+            },
+            {
+              "id": "l_3",
+              "courseId": "c_alg",
+              "title": "Lecture 3 - Heaps",
+              "startedAt": 1700002000000,
+              "endedAt": 1700005600000,
+              "durationMs": 3600000,
+              "audioPath": "/files/l_3.ogg",
+              "status": "COMPLETED"
+            }
+          ],
+          "activeLectureId": "l_1",
+          "blocks": [
+            {
+              "id": "b_h1",
+              "lectureId": "l_1",
+              "sortKey": "V",
+              "type": "h1",
+              "contentMd": "Binary Search",
+              "codeLang": null,
+              "calloutKind": null,
+              "audioStartMs": 0,
+              "audioEndMs": 3000,
+              "status": "stable",
+              "supersededBy": null,
+              "revision": 1,
+              "updatedAt": 1700000203000
+            },
+            {
+              "id": "b_callout",
+              "lectureId": "l_1",
+              "sortKey": "W",
+              "type": "callout",
+              "contentMd": "Requires sorted input array.",
+              "codeLang": null,
+              "calloutKind": "exam_tip",
+              "audioStartMs": 3000,
+              "audioEndMs": 7500,
+              "status": "user_locked",
+              "supersededBy": null,
+              "revision": 2,
+              "updatedAt": 1700000207500
+            },
+            {
+              "id": "b_code",
+              "lectureId": "l_1",
+              "sortKey": "X",
+              "type": "code",
+              "contentMd": "int mid = lo + (hi - lo) / 2;",
+              "codeLang": "cpp",
+              "calloutKind": null,
+              "audioStartMs": 7500,
+              "audioEndMs": 12000,
+              "status": "draft",
+              "supersededBy": null,
+              "revision": 1,
+              "updatedAt": 1700000212000
+            }
+          ],
+          "revision": 4,
+          "theme": "dark",
+          "settings": {
+            "baseUrl": "http://127.0.0.1:8045/v1",
+            "apiKey": "test-placeholder",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "svc-client-id",
+            "cfAccessClientSecret": "",
+            "theme": "dark"
+          },
+          "audioStatus": {
+            "lectureId": "l_1",
+            "captureState": "RECORDING",
+            "elapsedMs": 45000,
+            "rmsDb": -18.5,
+            "pendingChunks": 1,
+            "isSilenced": false
+          },
+          "permissions": {
+            "microphoneGranted": true,
+            "notificationsGranted": true,
+            "batteryUnrestricted": false
+          }
+        }
+      }
+    },
+    {
+      "id": "hydrate_state_push_null_request_id",
+      "payloadModel": "HydrateStatePayload",
+      "envelope": {
+        "type": "HydrateState",
+        "requestId": null,
+        "payload": {
+          "courses": [],
+          "activeCourseId": null,
+          "lectures": [],
+          "activeLectureId": null,
+          "blocks": [],
+          "revision": 0,
+          "theme": "light",
+          "settings": {
+            "baseUrl": "",
+            "apiKey": "",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "",
+            "cfAccessClientSecret": "",
+            "theme": "light"
+          },
+          "audioStatus": {
+            "lectureId": null,
+            "captureState": "IDLE",
+            "elapsedMs": 0,
+            "rmsDb": -60.5,
+            "pendingChunks": 0,
+            "isSilenced": false
+          },
+          "permissions": {
+            "microphoneGranted": false,
+            "notificationsGranted": false,
+            "batteryUnrestricted": false
+          }
+        }
+      }
+    },
+    {
+      "id": "apply_patch_ops_all_four_deltas",
+      "payloadModel": "ApplyPatchOpsPayload",
+      "envelope": {
+        "type": "ApplyPatchOps",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "revision": 5,
+          "mutations": [
+            {
+              "type": "insert",
+              "block": {
+                "id": "b_math",
+                "lectureId": "l_1",
+                "sortKey": "Y",
+                "type": "math",
+                "contentMd": "T(n) = T(n/2) + O(1) = O(\\log n)",
+                "codeLang": null,
+                "calloutKind": null,
+                "audioStartMs": 12000,
+                "audioEndMs": 16000,
+                "status": "stable",
+                "supersededBy": null,
+                "revision": 1,
+                "updatedAt": 1700000216000
+              },
+              "afterBlockId": "b_code"
+            },
+            {
+              "type": "update",
+              "block": {
+                "id": "b_code",
+                "lectureId": "l_1",
+                "sortKey": "X",
+                "type": "code",
+                "contentMd": "int mid = lo + ((hi - lo) >> 1);",
+                "codeLang": "cpp",
+                "calloutKind": null,
+                "audioStartMs": 7500,
+                "audioEndMs": 12500,
+                "status": "stable",
+                "supersededBy": null,
+                "revision": 2,
+                "updatedAt": 1700000216500
+              }
+            },
+            {
+              "type": "retract",
+              "blockId": "b_draft_old",
+              "reason": "Lecturer corrected complexity bound",
+              "supersededBy": "b_math"
+            },
+            {
+              "type": "replace",
+              "retractedBlockId": "b_draft_2",
+              "reason": "Consolidated bullet summary",
+              "replacement": {
+                "id": "b_bullet",
+                "lectureId": "l_1",
+                "sortKey": "Z",
+                "type": "bullet",
+                "contentMd": "Halves search interval on each comparison.",
+                "codeLang": null,
+                "calloutKind": null,
+                "audioStartMs": 16000,
+                "audioEndMs": 19500,
+                "status": "stable",
+                "supersededBy": null,
+                "revision": 1,
+                "updatedAt": 1700000219500
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "live_transcript_bilingual",
+      "payloadModel": "LiveTranscriptPayload",
+      "envelope": {
+        "type": "LiveTranscript",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "text": "Độ phức tạp của binary search là O(log n).",
+          "timestampMs": 14200
+        }
+      }
+    },
+    {
+      "id": "audio_status_paused",
+      "payloadModel": "AudioStatusPayload",
+      "envelope": {
+        "type": "AudioStatus",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "captureState": "PAUSED",
+          "elapsedMs": 45200,
+          "rmsDb": -42.25,
+          "pendingChunks": 0,
+          "isSilenced": true
+        }
+      }
+    },
+    {
+      "id": "playback_progress_active",
+      "payloadModel": "PlaybackProgress",
+      "envelope": {
+        "type": "PlaybackProgress",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "positionMs": 12400,
+          "durationMs": 45000,
+          "isPlaying": true,
+          "speed": 1.25
+        }
+      }
+    },
+    {
+      "id": "search_results_hits",
+      "payloadModel": "SearchResultsPayload",
+      "envelope": {
+        "type": "SearchResults",
+        "requestId": "req_search_7",
+        "payload": {
+          "query": "binary search",
+          "hits": [
+            {
+              "blockId": "b_h1",
+              "lectureId": "l_1",
+              "courseId": "c_alg",
+              "lectureTitle": "Lecture 1 - Binary Search",
+              "courseTitle": "Algorithms & Data Structures",
+              "blockType": "h1",
+              "snippet": "Binary Search",
+              "audioStartMs": 0,
+              "rank": -1.5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "test_connection_result_ok",
+      "payloadModel": "EndpointHealth",
+      "envelope": {
+        "type": "TestConnectionResult",
+        "requestId": "req_ping_1",
+        "payload": {
+          "ok": true,
+          "latencyMs": 320,
+          "model": "gemini-4-hydrogen-low",
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "export_result_clipboard",
+      "payloadModel": "ExportResultPayload",
+      "envelope": {
+        "type": "ExportResult",
+        "requestId": "req_exp_1",
+        "payload": {
+          "ok": true,
+          "mode": "clipboard",
+          "message": "Copied to clipboard"
+        }
+      }
+    },
+    {
+      "id": "export_result_file",
+      "payloadModel": "ExportResultPayload",
+      "envelope": {
+        "type": "ExportResult",
+        "requestId": "req_exp_2",
+        "payload": {
+          "ok": true,
+          "mode": "file",
+          "message": "Saved note file"
+        }
+      }
+    }
+  ],
+  "webToKotlin": [
+    {
+      "id": "web_ready",
+      "envelope": {
+        "type": "Ready",
+        "requestId": null,
+        "payload": {
+          "anchorBlockId": null
+        }
+      }
+    },
+    {
+      "id": "web_save_course",
+      "envelope": {
+        "type": "SaveCourse",
+        "requestId": "req_c1",
+        "payload": {
+          "id": null,
+          "title": "Operating Systems",
+          "colorHex": "#0F766E",
+          "glossaryHint": "POSIX, mutex, deadlock"
+        }
+      }
+    },
+    {
+      "id": "web_start_lecture",
+      "envelope": {
+        "type": "StartLecture",
+        "requestId": "req_l1",
+        "payload": {
+          "courseId": "c_alg",
+          "title": "Week 3"
+        }
+      }
+    },
+    {
+      "id": "web_user_edit_block",
+      "envelope": {
+        "type": "UserEditBlock",
+        "requestId": "req_edit_1",
+        "payload": {
+          "lectureId": "l_1",
+          "blockId": "b_callout",
+          "type": "callout",
+          "contentMd": "Sorted precondition is mandatory.",
+          "codeLang": null
+        }
+      }
+    },
+    {
+      "id": "web_user_create_block",
+      "envelope": {
+        "type": "UserCreateBlock",
+        "requestId": "req_create_1",
+        "payload": {
+          "lectureId": "l_1",
+          "afterBlockId": "b_callout",
+          "type": "audio_bookmark",
+          "contentMd": "Audio saved",
+          "codeLang": null,
+          "calloutKind": null
+        }
+      }
+    },
+    {
+      "id": "web_seek_audio",
+      "envelope": {
+        "type": "SeekAudio",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "positionMs": 9500
+        }
+      }
+    },
+    {
+      "id": "web_set_playback_speed",
+      "envelope": {
+        "type": "SetPlaybackSpeed",
+        "requestId": null,
+        "payload": {
+          "speed": 1.5
+        }
+      }
+    },
+    {
+      "id": "web_search_query",
+      "envelope": {
+        "type": "SearchQuery",
+        "requestId": "req_s1",
+        "payload": {
+          "query": "AVL tree"
+        }
+      }
+    },
+    {
+      "id": "web_export_markdown",
+      "envelope": {
+        "type": "ExportMarkdown",
+        "requestId": "req_e1",
+        "payload": {
+          "lectureId": "l_1",
+          "mode": "file"
+        }
+      }
+    },
+    {
+      "id": "web_request_permissions",
+      "envelope": {
+        "type": "RequestPermissions",
+        "requestId": "req_p1",
+        "payload": {
+          "kind": "microphone"
+        }
+      }
+    }
+  ],
+  "sanitizedMutations": [
+    {
+      "op": "append_block",
+      "tempId": "tmp_1",
+      "type": "h2",
+      "contentMd": "Red-Black Trees",
+      "codeLang": null,
+      "calloutKind": null,
+      "audioStartMs": 0,
+      "audioEndMs": 4000,
+      "targetStatus": "draft"
+    },
+    {
+      "op": "insert_after",
+      "afterBlockId": "b_1",
+      "tempId": "tmp_2",
+      "type": "code",
+      "contentMd": "void rotateLeft(Node* x);",
+      "codeLang": "cpp",
+      "calloutKind": null,
+      "audioStartMs": 4000,
+      "audioEndMs": 8500,
+      "targetStatus": "stable"
+    },
+    {
+      "op": "append_lines",
+      "targetBlockId": "b_2",
+      "appendedMd": "Black-height remains invariant.",
+      "audioEndMs": 11000
+    },
+    {
+      "op": "update_block",
+      "targetBlockId": "b_1",
+      "type": "h2",
+      "contentMd": "Balanced Red-Black Trees",
+      "codeLang": null,
+      "calloutKind": null,
+      "targetStatus": "stable"
+    },
+    {
+      "op": "retract_block",
+      "targetBlockId": "b_3",
+      "reason": "Lecturer corrected recurrence",
+      "replacement": {
+        "tempId": "tmp_3",
+        "type": "math",
+        "contentMd": "O(\\log n)",
+        "codeLang": null,
+        "calloutKind": null,
+        "audioStartMs": 11000,
+        "audioEndMs": 15000,
+        "targetStatus": "stable"
+      }
+    }
+  ],
+  "invalidKotlinToWeb": [
+    {
+      "id": "invalid_capture_state_enum",
+      "reason": "Unknown CaptureState enum value must be rejected by both TS and Kotlin",
+      "kotlinPayloadModel": "AudioStatusPayload",
+      "envelope": {
+        "type": "AudioStatus",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "captureState": "BOGUS",
+          "elapsedMs": 1000,
+          "rmsDb": -20.5,
+          "pendingChunks": 0,
+          "isSilenced": false
+        }
+      }
+    },
+    {
+      "id": "invalid_export_mode_enum",
+      "reason": "Unsupported ExportMode must be rejected by both TS and Kotlin",
+      "kotlinPayloadModel": "ExportResultPayload",
+      "envelope": {
+        "type": "ExportResult",
+        "requestId": "req_bad_exp",
+        "payload": {
+          "ok": true,
+          "mode": "pdf",
+          "message": "Invalid mode"
+        }
+      }
+    },
+    {
+      "id": "invalid_playback_non_positive_speed",
+      "reason": "Non-positive playback speed violates invariant in both TS and Kotlin",
+      "kotlinPayloadModel": "PlaybackProgress",
+      "envelope": {
+        "type": "PlaybackProgress",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "positionMs": 0,
+          "durationMs": 1000,
+          "isPlaying": false,
+          "speed": 0
+        }
+      }
+    },
+    {
+      "id": "invalid_block_delta_discriminator",
+      "reason": "Unknown BlockDelta variant must fail in both TS and Kotlin",
+      "kotlinPayloadModel": "ApplyPatchOpsPayload",
+      "envelope": {
+        "type": "ApplyPatchOps",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "revision": 2,
+          "mutations": [
+            {
+              "type": "bogus_delta",
+              "blockId": "b_1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid_note_block_audio_range",
+      "reason": "audioEndMs < audioStartMs violates NoteBlock invariant in both TS and Kotlin",
+      "kotlinPayloadModel": "ApplyPatchOpsPayload",
+      "envelope": {
+        "type": "ApplyPatchOps",
+        "requestId": null,
+        "payload": {
+          "lectureId": "l_1",
+          "revision": 3,
+          "mutations": [
+            {
+              "type": "update",
+              "block": {
+                "id": "b_bad",
+                "lectureId": "l_1",
+                "sortKey": "V",
+                "type": "paragraph",
+                "contentMd": "Bad timestamps",
+                "codeLang": null,
+                "calloutKind": null,
+                "audioStartMs": 5000,
+                "audioEndMs": 2000,
+                "status": "draft",
+                "supersededBy": null,
+                "revision": 1,
+                "updatedAt": 1700000220000
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid_direction_web_type_from_kotlin",
+      "reason": "Web->Kotlin message type cannot be parsed as Kotlin->Web envelope",
+      "kotlinPayloadModel": null,
+      "envelope": {
+        "type": "StartLecture",
+        "requestId": "req_wrong_dir",
+        "payload": {
+          "courseId": "c_alg"
+        }
+      }
+    }
+  ]
+}

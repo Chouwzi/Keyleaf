@@ -1,0 +1,272 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voicenote.local/contracts/seam/vault.schema.json",
+  "title": "VoiceNote Vault & Preferences Domain Schema",
+  "description": "Redacted VaultProjection (zero raw secrets), vaultStatus health, partial-merge writeOnlySecrets, lean HostCapabilities, and all 8 host-owned StudioPreferences.",
+  "$defs": {
+    "AppTheme": {
+      "type": "string",
+      "enum": ["light", "dark"]
+    },
+    "VaultStatus": {
+      "type": "string",
+      "enum": ["ok", "corrupted"]
+    },
+    "NoteSummaryStyle": {
+      "type": "string",
+      "enum": ["auto", "study", "meeting", "concise", "custom"]
+    },
+    "FinalReviewDepth": {
+      "type": "string",
+      "enum": ["thorough", "standard", "off"]
+    },
+    "CapturePace": {
+      "type": "string",
+      "enum": ["balanced", "fast"]
+    },
+    "StudioPreferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summaryStyle",
+        "customSummaryPrompt",
+        "finalReviewDepth",
+        "capturePace",
+        "micSensitivity",
+        "noiseSuppression",
+        "autoRecordMeetings",
+        "saveLocalAudioBackup"
+      ],
+      "properties": {
+        "summaryStyle": { "$ref": "#/$defs/NoteSummaryStyle" },
+        "customSummaryPrompt": { "type": "string", "maxLength": 600 },
+        "finalReviewDepth": { "$ref": "#/$defs/FinalReviewDepth" },
+        "capturePace": { "$ref": "#/$defs/CapturePace" },
+        "micSensitivity": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "noiseSuppression": { "type": "boolean" },
+        "autoRecordMeetings": { "type": "boolean" },
+        "saveLocalAudioBackup": { "type": "boolean" }
+      }
+    },
+    "StudioPreferencesPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "summaryStyle": { "$ref": "#/$defs/NoteSummaryStyle" },
+        "customSummaryPrompt": { "type": "string", "maxLength": 600 },
+        "finalReviewDepth": { "$ref": "#/$defs/FinalReviewDepth" },
+        "capturePace": { "$ref": "#/$defs/CapturePace" },
+        "micSensitivity": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "noiseSuppression": { "type": "boolean" },
+        "autoRecordMeetings": { "type": "boolean" },
+        "saveLocalAudioBackup": { "type": "boolean" }
+      }
+    },
+    "EndpointConfig": {
+      "description": "Non-secret endpoint configuration persisted separately from encrypted credentials.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseUrl", "liveModel", "consolidatorModel", "cfAccessClientId"],
+      "properties": {
+        "baseUrl": { "type": "string" },
+        "liveModel": { "type": "string" },
+        "consolidatorModel": { "type": "string" },
+        "cfAccessClientId": { "type": "string" }
+      }
+    },
+    "EndpointConfigPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseUrl": { "type": "string" },
+        "liveModel": { "type": "string" },
+        "consolidatorModel": { "type": "string" },
+        "cfAccessClientId": { "type": "string" }
+      }
+    },
+    "WriteOnlySecrets": {
+      "description": "Partial-merge write-only secret payload: omitted preserves vaulted value, null clears, non-empty string overwrites.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "apiKey": { "type": ["string", "null"] },
+        "cfAccessClientSecret": { "type": ["string", "null"] }
+      }
+    },
+    "HostCapabilities": {
+      "description": "Lean capability surface (never exposes nativePlayback or backgroundCapture).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cloudSync", "byokMode", "assistantAvailable"],
+      "properties": {
+        "cloudSync": { "type": "boolean" },
+        "byokMode": { "type": "boolean" },
+        "assistantAvailable": { "type": "boolean" }
+      }
+    },
+    "VaultProjection": {
+      "description": "Redacted vault projection emitted to WebView: emits boolean flags only, zero raw secrets.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "theme",
+        "endpoint",
+        "hasApiKey",
+        "hasCfAccess",
+        "vaultStatus",
+        "preferences",
+        "capabilities"
+      ],
+      "properties": {
+        "theme": { "$ref": "#/$defs/AppTheme" },
+        "endpoint": { "$ref": "#/$defs/EndpointConfig" },
+        "hasApiKey": { "type": "boolean" },
+        "hasCfAccess": { "type": "boolean" },
+        "vaultStatus": { "$ref": "#/$defs/VaultStatus" },
+        "preferences": { "$ref": "#/$defs/StudioPreferences" },
+        "capabilities": { "$ref": "#/$defs/HostCapabilities" }
+      }
+    },
+    "VaultDeltaPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "theme": { "$ref": "#/$defs/AppTheme" },
+        "endpoint": { "$ref": "#/$defs/EndpointConfig" },
+        "hasApiKey": { "type": "boolean" },
+        "hasCfAccess": { "type": "boolean" },
+        "vaultStatus": { "$ref": "#/$defs/VaultStatus" },
+        "preferences": { "$ref": "#/$defs/StudioPreferences" },
+        "capabilities": { "$ref": "#/$defs/HostCapabilities" }
+      }
+    },
+    "EndpointHealthResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "latencyMs", "model"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "latencyMs": { "type": "number", "minimum": 0 },
+        "model": { "type": "string" },
+        "error": { "type": ["string", "null"] }
+      }
+    },
+    "VaultStatePatchFrame": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "reset" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "vault" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/VaultProjection" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "delta" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "vault" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/VaultDeltaPatch" }
+          }
+        }
+      ]
+    },
+    "VaultIntentRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "vault" },
+            "op": { "const": "vault.setTheme" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["theme"],
+              "properties": { "theme": { "$ref": "#/$defs/AppTheme" } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "vault" },
+            "op": { "const": "vault.updatePreferences" },
+            "payload": { "$ref": "#/$defs/StudioPreferencesPatch" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "vault" },
+            "op": { "const": "vault.updateEndpoint" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["config"],
+              "properties": {
+                "config": { "$ref": "#/$defs/EndpointConfigPatch" },
+                "writeOnlySecrets": { "$ref": "#/$defs/WriteOnlySecrets" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "vault" },
+            "op": { "const": "vault.testEndpoint" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "config": { "$ref": "#/$defs/EndpointConfigPatch" },
+                "writeOnlySecrets": { "$ref": "#/$defs/WriteOnlySecrets" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "vault" },
+            "op": { "const": "vault.reset" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    }
+  }
+}

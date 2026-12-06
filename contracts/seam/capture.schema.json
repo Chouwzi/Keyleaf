@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voicenote.local/contracts/seam/capture.schema.json",
+  "title": "VoiceNote Capture Domain Schema",
+  "description": "Transient capture lifecycle, data-driven captureSources, permissions, abnormal OEM termination signal, capture/caption telemetry, and capture intents.",
+  "$defs": {
+    "CaptureState": {
+      "type": "string",
+      "enum": ["IDLE", "RECORDING", "PAUSED", "FINALIZING"]
+    },
+    "PermissionKind": {
+      "type": "string",
+      "enum": ["microphone", "notifications", "battery", "all"]
+    },
+    "PermissionStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["microphoneGranted", "notificationsGranted", "batteryUnrestricted"],
+      "properties": {
+        "microphoneGranted": { "type": "boolean" },
+        "notificationsGranted": { "type": "boolean" },
+        "batteryUnrestricted": { "type": "boolean" }
+      }
+    },
+    "CaptureSourceOption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["mic", "meeting", "system", "app"] }
+      }
+    },
+    "AbnormalTerminationInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["occurredAtMs", "reason", "oemGuidanceAvailable"],
+      "properties": {
+        "occurredAtMs": { "type": "number", "minimum": 0 },
+        "lectureId": { "type": ["string", "null"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "oemGuidanceAvailable": { "type": "boolean" }
+      }
+    },
+    "CaptureProjection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lectureId",
+        "captureState",
+        "activeSourceId",
+        "captureSources",
+        "pendingChunks",
+        "isSilenced",
+        "permissions"
+      ],
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "captureState": { "$ref": "#/$defs/CaptureState" },
+        "activeSourceId": { "type": "string", "minLength": 1 },
+        "captureSources": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CaptureSourceOption" }
+        },
+        "pendingChunks": { "type": "integer", "minimum": 0 },
+        "isSilenced": { "type": "boolean" },
+        "permissions": { "$ref": "#/$defs/PermissionStatus" },
+        "lastAbnormalTermination": {
+          "oneOf": [
+            { "$ref": "#/$defs/AbnormalTerminationInfo" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "CaptureDeltaPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "captureState": { "$ref": "#/$defs/CaptureState" },
+        "activeSourceId": { "type": "string", "minLength": 1 },
+        "captureSources": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CaptureSourceOption" }
+        },
+        "pendingChunks": { "type": "integer", "minimum": 0 },
+        "isSilenced": { "type": "boolean" },
+        "permissions": { "$ref": "#/$defs/PermissionStatus" },
+        "lastAbnormalTermination": {
+          "oneOf": [
+            { "$ref": "#/$defs/AbnormalTerminationInfo" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "CaptureStatePatchFrame": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "reset" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "capture" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/CaptureProjection" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "delta" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "capture" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/CaptureDeltaPatch" }
+          }
+        }
+      ]
+    },
+    "CaptureTelemetryPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lectureId", "captureState", "elapsedMs", "rmsDb", "pendingChunks", "isSilenced"],
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "captureState": { "$ref": "#/$defs/CaptureState" },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "rmsDb": { "type": "number" },
+        "pendingChunks": { "type": "integer", "minimum": 0 },
+        "isSilenced": { "type": "boolean" },
+        "isSpeechActive": { "type": "boolean" }
+      }
+    },
+    "CaptionTelemetryPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lectureId", "text", "timestampMs", "source"],
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "lineId": { "type": ["string", "null"] },
+        "speaker": { "type": ["string", "null"] },
+        "text": { "type": "string" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "source": { "type": "string", "enum": ["live_audio", "meet_caption"] }
+      }
+    },
+    "CaptureIntentRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "capture" },
+            "op": { "const": "capture.start" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["courseId"],
+              "properties": {
+                "courseId": { "type": "string", "minLength": 1 },
+                "title": { "type": ["string", "null"] },
+                "sourceId": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "capture" },
+            "op": { "const": "capture.pause" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId"],
+              "properties": { "lectureId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "capture" },
+            "op": { "const": "capture.resume" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId"],
+              "properties": { "lectureId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "capture" },
+            "op": { "const": "capture.stop" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId"],
+              "properties": { "lectureId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "capture" },
+            "op": { "const": "capture.selectSource" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["sourceId"],
+              "properties": { "sourceId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "capture" },
+            "op": { "const": "capture.requestPermissions" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": { "kind": { "$ref": "#/$defs/PermissionKind" } }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

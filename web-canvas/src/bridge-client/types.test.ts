@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import bridgeRoundtripVectors from '../../../contracts/golden-vectors/bridge-roundtrip.json';
+import hostLinkV2Vectors from '../../../contracts/golden-vectors/host-link-v2.json';
+import contractsManifest from '../../../contracts/manifest.json';
 import {
   KOTLIN_MESSAGE_TYPES,
   WEB_MESSAGE_TYPES,
@@ -10,6 +13,8 @@ import {
   type ApplyPatchOpsPayload,
   type BlockDelta,
   type HydrateStatePayload,
+  type WebMessageType,
+  type WebPayloadMap,
 } from './types';
 
 describe('bridge-client types contract', () => {
@@ -506,5 +511,61 @@ describe('bridge-client types contract', () => {
         },
       }),
     ).toBeNull();
+  });
+
+  it('round-trips all canonical golden bridge vectors identically to Kotlin :core-model', () => {
+    expect([...KOTLIN_MESSAGE_TYPES]).toEqual(bridgeRoundtripVectors.registries.kotlinMessageTypes);
+    expect([...WEB_MESSAGE_TYPES]).toEqual(bridgeRoundtripVectors.registries.webMessageTypes);
+
+    expect(bridgeRoundtripVectors.kotlinToWeb.length).toBeGreaterThanOrEqual(8);
+    const coveredKotlinTypes = new Set<string>();
+    for (const vector of bridgeRoundtripVectors.kotlinToWeb) {
+      const serialized = JSON.stringify(vector.envelope);
+      const parsed = parseKotlinMessage(serialized);
+      expect(parsed, `Golden vector "${vector.id}" failed parseKotlinMessage`).not.toBeNull();
+      expect(parsed?.type).toBe(vector.envelope.type);
+      expect(JSON.parse(JSON.stringify(parsed))).toEqual(vector.envelope);
+      coveredKotlinTypes.add(vector.envelope.type);
+    }
+    expect(coveredKotlinTypes).toEqual(new Set(KOTLIN_MESSAGE_TYPES));
+
+    expect(bridgeRoundtripVectors.webToKotlin.length).toBeGreaterThanOrEqual(8);
+    for (const vector of bridgeRoundtripVectors.webToKotlin) {
+      const env = vector.envelope;
+      expect(isBridgeEnvelope(env), `Web golden vector "${vector.id}" invalid envelope`).toBe(true);
+      expect(isWebMessageType(env.type), `Web golden vector "${vector.id}" unknown type`).toBe(true);
+      expect(
+        parseKotlinMessage(env),
+        `Web golden vector "${vector.id}" must not parse as Kotlin->Web`,
+      ).toBeNull();
+
+      const rebuilt = createWebEnvelope(
+        env.type as WebMessageType,
+        env.payload as WebPayloadMap[WebMessageType],
+        env.requestId ?? undefined,
+      );
+      expect(rebuilt.type).toBe(env.type);
+      expect(rebuilt.payload).toEqual(env.payload);
+    }
+
+    expect(bridgeRoundtripVectors.invalidKotlinToWeb.length).toBeGreaterThanOrEqual(5);
+    for (const invalid of bridgeRoundtripVectors.invalidKotlinToWeb) {
+      expect(
+        parseKotlinMessage(JSON.stringify(invalid.envelope)),
+        `Invalid golden vector "${invalid.id}" (${invalid.reason}) must be rejected`,
+      ).toBeNull();
+    }
+  });
+
+  it('ships complete 4-frame HostLink v2 golden vectors across all 4 domains', () => {
+    expect(contractsManifest.protocolVersion).toBe(2);
+    expect(contractsManifest.frames).toEqual(['intent_req', 'intent_res', 'state_patch', 'telemetry']);
+    expect(contractsManifest.domains).toEqual(['notebook', 'capture', 'playback', 'vault']);
+
+    const seenFrames = new Set(hostLinkV2Vectors.validFrames.map((v) => v.frameType));
+    const seenDomains = new Set(hostLinkV2Vectors.validFrames.map((v) => v.domain));
+    expect(seenFrames).toEqual(new Set(contractsManifest.frames));
+    expect(seenDomains).toEqual(new Set(contractsManifest.domains));
+    expect(hostLinkV2Vectors.invalidFrames.length).toBeGreaterThanOrEqual(6);
   });
 });

@@ -1,0 +1,28 @@
+{
+  "version": "1.5.0",
+  "protocolVersion": 2,
+  "frames": [
+    "intent_req",
+    "intent_res",
+    "state_patch",
+    "telemetry"
+  ],
+  "domains": [
+    "notebook",
+    "capture",
+    "playback",
+    "vault"
+  ],
+  "lexicon": "lexicon/ux-rules.json",
+  "schemas": {
+    "hostLink": "seam/host-link.schema.json",
+    "notebook": "seam/notebook.schema.json",
+    "capture": "seam/capture.schema.json",
+    "playback": "seam/playback.schema.json",
+    "vault": "seam/vault.schema.json"
+  },
+  "goldenVectors": {
+    "bridgeRoundtrip": "golden-vectors/bridge-roundtrip.json",
+    "hostLinkV2": "golden-vectors/host-link-v2.json"
+  }
+}

@@ -1,0 +1,610 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voicenote.local/contracts/seam/notebook.schema.json",
+  "title": "VoiceNote Notebook Domain Schema",
+  "description": "Courses, lectures, note blocks, deltas, search, export, Q&A and refinement assistant intents, and DocumentProjection.",
+  "$defs": {
+    "LectureStatus": {
+      "type": "string",
+      "enum": ["RECORDING", "PAUSED", "COMPLETED"]
+    },
+    "BlockType": {
+      "type": "string",
+      "enum": [
+        "h1",
+        "h2",
+        "h3",
+        "paragraph",
+        "bullet",
+        "numbered",
+        "callout",
+        "code",
+        "math",
+        "divider",
+        "audio_bookmark"
+      ]
+    },
+    "BlockStatus": {
+      "type": "string",
+      "enum": ["draft", "stable", "retracted", "user_locked"]
+    },
+    "CalloutKind": {
+      "type": "string",
+      "enum": ["definition", "warning", "exam_tip", "note"]
+    },
+    "ExportMode": {
+      "type": "string",
+      "enum": ["clipboard", "file"]
+    },
+    "RefinementPhase": {
+      "type": "string",
+      "enum": ["idle", "refining_window", "finishing_audio", "deep_review", "completed"]
+    },
+    "Course": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "colorHex", "glossaryHint", "createdAt", "updatedAt"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "colorHex": { "type": "string", "minLength": 1 },
+        "glossaryHint": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "Lecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "courseId", "title", "startedAt", "endedAt", "durationMs", "audioPath", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "courseId": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "startedAt": { "type": "number" },
+        "endedAt": { "type": ["number", "null"] },
+        "durationMs": { "type": "number", "minimum": 0 },
+        "audioPath": { "type": "string" },
+        "status": { "$ref": "#/$defs/LectureStatus" }
+      }
+    },
+    "NoteBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "lectureId",
+        "sortKey",
+        "type",
+        "contentMd",
+        "codeLang",
+        "calloutKind",
+        "audioStartMs",
+        "audioEndMs",
+        "status",
+        "supersededBy",
+        "revision",
+        "updatedAt"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "lectureId": { "type": "string", "minLength": 1 },
+        "sortKey": { "type": "string", "minLength": 1 },
+        "type": { "$ref": "#/$defs/BlockType" },
+        "contentMd": { "type": "string" },
+        "codeLang": { "type": ["string", "null"] },
+        "calloutKind": {
+          "oneOf": [
+            { "$ref": "#/$defs/CalloutKind" },
+            { "type": "null" }
+          ]
+        },
+        "audioStartMs": { "type": "number", "minimum": 0 },
+        "audioEndMs": { "type": "number", "minimum": 0 },
+        "status": { "$ref": "#/$defs/BlockStatus" },
+        "supersededBy": { "type": ["string", "null"] },
+        "revision": { "type": "integer", "minimum": 1 },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "SearchHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "blockId",
+        "lectureId",
+        "courseId",
+        "lectureTitle",
+        "courseTitle",
+        "blockType",
+        "snippet",
+        "audioStartMs",
+        "rank"
+      ],
+      "properties": {
+        "blockId": { "type": "string", "minLength": 1 },
+        "lectureId": { "type": "string", "minLength": 1 },
+        "courseId": { "type": "string", "minLength": 1 },
+        "lectureTitle": { "type": "string" },
+        "courseTitle": { "type": "string" },
+        "blockType": { "$ref": "#/$defs/BlockType" },
+        "snippet": { "type": "string" },
+        "audioStartMs": { "type": "number", "minimum": 0 },
+        "rank": { "type": "number" }
+      }
+    },
+    "BlockDelta": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "block"],
+          "properties": {
+            "type": { "const": "insert" },
+            "block": { "$ref": "#/$defs/NoteBlock" },
+            "afterBlockId": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "block"],
+          "properties": {
+            "type": { "const": "update" },
+            "block": { "$ref": "#/$defs/NoteBlock" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "blockId"],
+          "properties": {
+            "type": { "const": "retract" },
+            "blockId": { "type": "string", "minLength": 1 },
+            "reason": { "type": ["string", "null"] },
+            "supersededBy": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "retractedBlockId", "replacement"],
+          "properties": {
+            "type": { "const": "replace" },
+            "retractedBlockId": { "type": "string", "minLength": 1 },
+            "reason": { "type": ["string", "null"] },
+            "replacement": { "$ref": "#/$defs/NoteBlock" }
+          }
+        }
+      ]
+    },
+    "QaCitation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "blockId": { "type": ["string", "null"] },
+        "audioStartMs": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "QaAppliedEditSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "summary", "changedCount"],
+      "properties": {
+        "actionId": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 },
+        "changedCount": { "type": "integer", "minimum": 0 },
+        "undone": { "type": "boolean" }
+      }
+    },
+    "QaTurn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "lectureId", "role", "contentMd", "createdAt"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "lectureId": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "contentMd": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "citations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/QaCitation" }
+        },
+        "appliedEdit": {
+          "oneOf": [
+            { "$ref": "#/$defs/QaAppliedEditSummary" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "RefinementStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lectureId", "phase", "label", "progress"],
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "phase": { "$ref": "#/$defs/RefinementPhase" },
+        "label": { "type": "string" },
+        "progress": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "RunAssistantPayload": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "lectureId", "question"],
+          "properties": {
+            "action": { "const": "ask" },
+            "lectureId": { "type": "string", "minLength": 1 },
+            "question": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "lectureId", "actionId"],
+          "properties": {
+            "action": { "const": "undoQa" },
+            "lectureId": { "type": "string", "minLength": 1 },
+            "actionId": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "lectureId"],
+          "properties": {
+            "action": { "const": "clearQa" },
+            "lectureId": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "lectureId"],
+          "properties": {
+            "action": { "const": "polish" },
+            "lectureId": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "lectureId"],
+          "properties": {
+            "action": { "const": "rebuild" },
+            "lectureId": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "DocumentProjection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "courses",
+        "activeCourseId",
+        "lectures",
+        "activeLectureId",
+        "blocks",
+        "revision",
+        "qaTurns",
+        "refinement"
+      ],
+      "properties": {
+        "courses": { "type": "array", "items": { "$ref": "#/$defs/Course" } },
+        "activeCourseId": { "type": ["string", "null"] },
+        "lectures": { "type": "array", "items": { "$ref": "#/$defs/Lecture" } },
+        "activeLectureId": { "type": ["string", "null"] },
+        "blocks": { "type": "array", "items": { "$ref": "#/$defs/NoteBlock" } },
+        "revision": { "type": "integer", "minimum": 0 },
+        "qaTurns": { "type": "array", "items": { "$ref": "#/$defs/QaTurn" } },
+        "refinement": { "$ref": "#/$defs/RefinementStatus" },
+        "searchQuery": { "type": "string" },
+        "searchHits": { "type": "array", "items": { "$ref": "#/$defs/SearchHit" } }
+      }
+    },
+    "NotebookDeltaPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lectureId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "mutations": { "type": "array", "items": { "$ref": "#/$defs/BlockDelta" } },
+        "courses": { "type": "array", "items": { "$ref": "#/$defs/Course" } },
+        "activeCourseId": { "type": ["string", "null"] },
+        "lectures": { "type": "array", "items": { "$ref": "#/$defs/Lecture" } },
+        "activeLectureId": { "type": ["string", "null"] },
+        "qaTurns": { "type": "array", "items": { "$ref": "#/$defs/QaTurn" } },
+        "refinement": { "$ref": "#/$defs/RefinementStatus" },
+        "searchQuery": { "type": "string" },
+        "searchHits": { "type": "array", "items": { "$ref": "#/$defs/SearchHit" } }
+      }
+    },
+    "NotebookStatePatchFrame": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "reset" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "notebook" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/DocumentProjection" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "delta" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "notebook" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/NotebookDeltaPatch" }
+          }
+        }
+      ]
+    },
+    "NotebookIntentRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.ready" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "anchorBlockId": { "type": ["string", "null"] } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.selectCourse" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["courseId"],
+              "properties": { "courseId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.saveCourse" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title", "colorHex"],
+              "properties": {
+                "id": { "type": ["string", "null"] },
+                "title": { "type": "string", "minLength": 1 },
+                "colorHex": { "type": "string", "minLength": 1 },
+                "glossaryHint": { "type": "string" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.deleteCourse" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["courseId"],
+              "properties": { "courseId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.selectLecture" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId"],
+              "properties": { "lectureId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.deleteLecture" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId"],
+              "properties": { "lectureId": { "type": "string", "minLength": 1 } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.editBlock" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "blockId", "contentMd"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "blockId": { "type": "string", "minLength": 1 },
+                "type": {
+                  "oneOf": [{ "$ref": "#/$defs/BlockType" }, { "type": "null" }]
+                },
+                "contentMd": { "type": "string" },
+                "codeLang": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.createBlock" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "type", "contentMd"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "afterBlockId": { "type": ["string", "null"] },
+                "type": { "$ref": "#/$defs/BlockType" },
+                "contentMd": { "type": "string" },
+                "codeLang": { "type": ["string", "null"] },
+                "calloutKind": {
+                  "oneOf": [{ "$ref": "#/$defs/CalloutKind" }, { "type": "null" }]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.deleteBlock" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "blockId"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "blockId": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.search" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["query"],
+              "properties": { "query": { "type": "string" } }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.exportMarkdown" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "mode"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "mode": { "$ref": "#/$defs/ExportMode" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.saveAnchor" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "blockId"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "blockId": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "const": "notebook.runAssistant" },
+            "payload": { "$ref": "#/$defs/RunAssistantPayload" }
+          }
+        }
+      ]
+    }
+  }
+}
