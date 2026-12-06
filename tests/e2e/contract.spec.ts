@@ -27,10 +27,11 @@ import {
   validateG4Payload,
 } from './helpers/ai-client';
 import {
-  extractKotlinDataClassFields,
   inspectApkArtifacts,
+  resolveGradleCommand,
   runGradleTask,
   scanAndroidStringsForUx,
+  validateHostLinkFrame,
   verifyBridgeSchemaParity,
 } from './helpers/android-runner';
 import { BridgeDriver } from './helpers/bridge-driver';
@@ -515,13 +516,45 @@ class FakeSvc {
     expect(report.checkedCounts.blockDeltaVariants).toBe(4);
     expect(report.checkedCounts.sanitizedMutations).toBe(5);
     expect(report.checkedCounts.modelsChecked).toBe(14);
+    expect(report.checkedCounts.hostLinkValidFrames).toBeGreaterThanOrEqual(12);
+    expect(report.checkedCounts.hostLinkInvalidFrames).toBeGreaterThanOrEqual(6);
 
-    expect(
-      extractKotlinDataClassFields(
-        'data class Sample(val items: List<String> = emptyList(), val count: Int = 0)',
-        'Sample',
-      ),
-    ).toEqual(['items', 'count']);
+    // Cross-platform GradleRunner invocation checks (POSIX ./gradlew vs Windows gradlew.bat)
+    const linuxSpec = resolveGradleCommand({
+      androidRoot: '/workspace/android-app',
+      tasks: [':core-model:test', '--no-daemon'],
+      platform: 'linux',
+    });
+    expect(linuxSpec.command).toBe('/workspace/android-app/gradlew');
+    expect(linuxSpec.args).toEqual([':core-model:test', '--no-daemon']);
+    expect(linuxSpec.usesShellWrapper).toBe(false);
+
+    const darwinSpec = resolveGradleCommand({
+      androidRoot: '/Users/dev/VoiceNote/android-app',
+      tasks: ['--stop'],
+      platform: 'darwin',
+    });
+    expect(darwinSpec.command).toBe('/Users/dev/VoiceNote/android-app/gradlew');
+    expect(darwinSpec.usesShellWrapper).toBe(false);
+
+    const winDirectSpec = resolveGradleCommand({
+      androidRoot: 'C:\\repo\\android-app',
+      tasks: [':core-model:test', '--no-daemon'],
+      platform: 'win32',
+      envSetupPath: null,
+    });
+    expect(winDirectSpec.command).toBe('cmd.exe');
+    expect(winDirectSpec.args).toContain('C:\\repo\\android-app\\gradlew.bat');
+
+    // Direct HostLink v2 JSON schema validator rejects raw secret leaks
+    const leakedSecretCheck = validateHostLinkFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'vault',
+      patch: { apiKey: 'raw-secret-must-fail', hasApiKey: true },
+    });
+    expect(leakedSecretCheck.ok).toBe(false);
 
     // Verify sample-envelopes builders produce structurally valid envelopes
     const course = makeCourse();
