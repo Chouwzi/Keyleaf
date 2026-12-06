@@ -12,7 +12,14 @@ import {
 import type { SanitizedPcOp } from './pcAiPipeline';
 
 const FAILURE_MESSAGE = 'Could not summarize this file. Please try again.';
-const STAGES: FileSummaryProgress['stage'][] = ['uploading', 'preparing', 'extracting', 'summarizing', 'saving'];
+const STAGE_ORDER: Record<FileSummaryProgress['stage'], number> = {
+  uploading: 0,
+  preparing: 1,
+  extracting: 2,
+  summarizing: 3,
+  switchingModel: 4,
+  saving: 5,
+};
 
 function requestSummary(
   file: File,
@@ -27,7 +34,7 @@ function requestSummary(
     let error: string | undefined;
     let currentStage = 0;
     const report = (progress: FileSummaryProgress) => {
-      const stage = STAGES.indexOf(progress.stage);
+      const stage = STAGE_ORDER[progress.stage];
       if (signal.aborted || stage < currentStage) return;
       currentStage = stage;
       onProgress?.(progress);

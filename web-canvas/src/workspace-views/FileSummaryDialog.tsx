@@ -25,6 +25,7 @@ const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
   preparing: 'Preparing file',
   extracting: 'Extracting audio',
   summarizing: 'Gemini is summarizing',
+  switchingModel: 'Trying another Gemini model',
   saving: 'Saving notes',
 };
 

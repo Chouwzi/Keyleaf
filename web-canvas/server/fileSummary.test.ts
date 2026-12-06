@@ -46,6 +46,14 @@ describe('file summary middleware', () => {
     ['docx', 'document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
     ['pdf', 'document', 'application/pdf'],
     ['wav', 'audio', 'audio/wav'],
+    ['mp3', 'audio', 'audio/mp3'],
+    ['m4a', 'audio', 'audio/m4a'],
+    ['aac', 'audio', 'audio/aac'],
+    ['ogg', 'audio', 'audio/ogg'],
+    ['opus', 'audio', 'audio/opus'],
+    ['flac', 'audio', 'audio/flac'],
+    ['aiff', 'audio', 'audio/aiff'],
+    ['webm', 'audio', 'audio/webm'],
   ])('sends %s to Gemini as %s and returns only the summary', async (extension, type, mime) => {
     const upstream = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
       status: 'completed',
@@ -57,7 +65,10 @@ describe('file summary middleware', () => {
     const url = await listen(upstream);
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': extension },
+      headers: {
+        'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': extension,
+        'X-Keyleaf-File-Kind': type,
+      },
       body: Uint8Array.from([1, 2, 3]),
     });
     expect(response.status).toBe(200);
@@ -67,9 +78,75 @@ describe('file summary middleware', () => {
     expect(new Headers(request?.headers).get('x-goog-api-key')).toBe('test-key');
     expect(request?.redirect).toBe('error');
     expect(JSON.parse(String(request?.body))).toMatchObject({
+      model: 'gemini-3.1-flash-lite',
       store: false,
       input: [expect.objectContaining({ type: 'text' }), { type, mime_type: mime, data: 'AQID' }],
     });
+  });
+
+  it('switches models when Gemini returns a rate limit and skips that model until allowed', async () => {
+    const completed = () => Response.json({
+      status: 'completed',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(summary) }] }],
+    });
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: { message: 'quota exhausted' } }, {
+        status: 429, headers: { 'Retry-After': '3600' },
+      }))
+      .mockImplementation(async () => completed());
+    const url = await listen(upstream);
+    for (const extension of ['pdf', 'docx']) {
+      const result = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Accept: FILE_SUMMARY_STREAM,
+          'Content-Type': 'application/octet-stream',
+          'X-Keyleaf-File-Extension': extension,
+        },
+        body: 'sample',
+      });
+      const events = (await result.text()).trim().split('\n').map((line) => JSON.parse(line));
+      expect(events).toEqual([
+        { type: 'progress', progress: { stage: 'summarizing' } },
+        { type: 'progress', progress: { stage: 'switchingModel' } },
+        { type: 'result', summary },
+      ]);
+    }
+    const requests = upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(requests.map(({ model }) => model)).toEqual(['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.8-flash']);
+    expect(requests[0].input).toEqual(requests[1].input);
+  });
+
+  it('distinguishes all models reaching quota from an unreadable file', async () => {
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response('private provider details', {
+      status: 429, headers: { 'Retry-After': '1800' },
+    }));
+    const url = await listen(upstream);
+    for (const extension of ['pdf', 'mp3']) {
+      const result = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': extension },
+        body: 'sample',
+      });
+      expect(result.status).toBe(429);
+      expect(await result.json()).toEqual({
+        error: expect.stringMatching(/^Gemini has reached its usage limit for file summaries\. Try again in about 30 min\.$/),
+      });
+    }
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry an upstream rejection of the file itself', async () => {
+    const upstream = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 400 }));
+    const url = await listen(upstream);
+    const result = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' },
+      body: 'bad file',
+    });
+    expect(result.status).toBe(422);
+    expect(await result.json()).toEqual({ error: 'Gemini could not read this file. Try another copy or format.' });
+    expect(upstream).toHaveBeenCalledTimes(1);
   });
 
   it('streams a summarizing phase before Gemini finishes, followed by the validated result', async () => {

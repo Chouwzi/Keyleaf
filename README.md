@@ -47,8 +47,9 @@ without audio or with more than 50 MB of extracted audio needs a different
 or shorter source.
 
 **Summarize** shows upload, audio extraction when applicable, and summary
-stages for each file. Gemini's stage stays active until it responds. The
-Vietnamese summaries are added to the session's notes and saved locally.
+stages for each file. Keyleaf tries a second Gemini model if the first one is
+unavailable or reaches its usage limit. The Vietnamese summaries are added to
+the session's notes and saved locally.
 
 To enable uploads, copy .env.example to .env at the repository root, set
 GEMINI_API_KEY to your Google AI Studio key, and restart the local web server.

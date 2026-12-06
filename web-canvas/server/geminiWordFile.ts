@@ -38,8 +38,11 @@ async function checkResponse(response: Response): Promise<void> {
   if (response.status === 400 || response.status === 415) {
     throw new GeminiWordFileError(422, 'Gemini could not read this Word file. Try another copy.');
   }
-  if (response.status === 429 || response.status === 503) {
-    throw new GeminiWordFileError(503, 'Gemini is busy or has reached its usage limit. Try again later.');
+  if (response.status === 429) {
+    throw new GeminiWordFileError(429, 'Gemini has reached its file upload limit. Try again later.');
+  }
+  if (response.status === 503) {
+    throw new GeminiWordFileError(503, 'Gemini file uploads are temporarily unavailable. Try again shortly.');
   }
   throw new GeminiWordFileError(502, 'Could not send the Word file to Gemini. Please try again.');
 }

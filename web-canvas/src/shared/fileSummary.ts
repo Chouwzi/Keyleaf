@@ -10,7 +10,7 @@ export const SUMMARY_VIDEO_SIZE_MESSAGE = 'Choose a video that is 2 GB or smalle
 
 export type FileSummaryProgress =
   | { stage: 'uploading' | 'extracting'; percent: number | null }
-  | { stage: 'preparing' | 'summarizing' | 'saving' };
+  | { stage: 'preparing' | 'summarizing' | 'switchingModel' | 'saving' };
 
 export type FileSummaryEvent =
   | { type: 'progress'; progress: FileSummaryProgress }
@@ -27,6 +27,7 @@ export function readFileSummaryProgress(value: unknown): FileSummaryProgress | n
         percent >= 0 && percent <= 100) ? { stage, percent } : null;
     case 'preparing':
     case 'summarizing':
+    case 'switchingModel':
     case 'saving':
       return { stage };
     default:

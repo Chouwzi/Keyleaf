@@ -90,12 +90,14 @@ test('imports files from Export, retries failures, and preserves the existing no
   expect(canceledUploads).toEqual(['pdf']);
 });
 
-test('shows live PDF and video progress before the summaries finish', async ({ page, baseURL }) => {
+test('shows PDF model fallback and video extraction progress before the summaries finish', async ({ page, baseURL }) => {
   test.setTimeout(45_000);
   if (!baseURL) throw new Error('Expected a local web URL.');
   const appOrigin = new URL(baseURL).origin;
+  let switchPdfModel!: () => void;
   let finishPdf!: () => void;
   let finishVideo!: () => void;
+  const pdfFallback = new Promise<void>((resolve) => { switchPdfModel = resolve; });
   const pdfReady = new Promise<void>((resolve) => { finishPdf = resolve; });
   const videoReady = new Promise<void>((resolve) => { finishVideo = resolve; });
   const proxy = createServer((req, res) => {
@@ -121,6 +123,10 @@ test('shows live PDF and video progress before the summaries finish', async ({ p
         : { type: 'progress', progress: { stage: 'summarizing' } };
       res.writeHead(200, { 'Content-Type': FILE_SUMMARY_STREAM, 'X-Content-Type-Options': 'nosniff' });
       res.write(JSON.stringify(event) + '\n');
+      if (!video) void pdfFallback.then(() => {
+        const fallback: FileSummaryEvent = { type: 'progress', progress: { stage: 'switchingModel' } };
+        if (!res.destroyed) res.write(JSON.stringify(fallback) + '\n');
+      });
       void (video ? videoReady : pdfReady).then(() => {
         const summary: FileSummaryEvent = {
           type: 'result', summary: { overview: video ? 'Video audio summary' : 'PDF summary', points: [] },
@@ -147,6 +153,8 @@ test('shows live PDF and video progress before the summaries finish', async ({ p
     await expect(pdfProgress).toBeVisible();
     await expect(pdfProgress).not.toHaveAttribute('value');
     await expect(dialog.getByText('Queued', { exact: true })).toBeVisible();
+    switchPdfModel();
+    await expect(dialog.getByRole('progressbar', { name: 'Trying another Gemini model: lecture.pdf' })).toBeVisible();
     finishPdf();
     const videoProgress = dialog.getByRole('progressbar', { name: 'Extracting audio: lecture.mp4' });
     await expect(videoProgress).toHaveAttribute('value', '38');
@@ -154,6 +162,7 @@ test('shows live PDF and video progress before the summaries finish', async ({ p
     finishVideo();
     await expect(dialog.getByText('Added to notes', { exact: true })).toHaveCount(2);
   } finally {
+    switchPdfModel();
     finishPdf();
     finishVideo();
     await new Promise<void>((resolve) => {
