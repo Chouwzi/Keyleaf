@@ -18,6 +18,8 @@ import com.keyleaf.core.model.BlockStatus
 import com.keyleaf.core.model.BlockType
 import com.keyleaf.core.model.CapturePace
 import com.keyleaf.core.model.CaptureProjection
+import com.keyleaf.core.model.CaptureSourceKind
+import com.keyleaf.core.model.CaptureSourceOption
 import com.keyleaf.core.model.CaptureState
 import com.keyleaf.core.model.DocumentProjection
 import com.keyleaf.core.model.EndpointHealth
@@ -984,6 +986,74 @@ class WebBridgeTest {
         val highestGenReset = playbackResets.maxBy { it.generation }
         assertEquals(true, highestGenReset.patch["isPlaying"]!!.jsonPrimitive.booleanOrNull)
         assertEquals(lecture.id, highestGenReset.patch["lectureId"]!!.jsonPrimitive.content)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun captureHandlerEnumeratesDynamicHeadsetSourcesAndFallsBackToBuiltInOnDisconnect() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val course = repo.createCourse("Networks", "#2563EB", "")
+        var availableSources = listOf(
+            CaptureSourceOption("mic_default", "Built-in microphone", CaptureSourceKind.MIC),
+            CaptureSourceOption("ble_42", "Pixel Buds Pro", CaptureSourceKind.MIC),
+        )
+        val selectedCallbackLog = mutableListOf<String>()
+        val outbound = mutableListOf<HostLinkFrame>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+            captureSourcesProvider = { availableSources },
+            onSourceSelected = { selectedCallbackLog.add(it) },
+        )
+        bridge.startObserving()
+
+        // Select connected BLE headset
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_sel_ble",
+                HostDomain.CAPTURE,
+                HostIntentOp.CAPTURE_SELECT_SOURCE,
+                buildJsonObject { put("sourceId", "ble_42") },
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_sel_ble" }.ok)
+        assertEquals(listOf("ble_42"), selectedCallbackLog)
+
+        // Headset disconnects -> refresh falls back cleanly to mic_default
+        availableSources = listOf(
+            CaptureSourceOption("mic_default", "Built-in microphone", CaptureSourceKind.MIC),
+        )
+        bridge.refreshPermissions()
+        advanceUntilIdle()
+        val capReset = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.CAPTURE }
+        val proj = strictJson.decodeFromJsonElement<CaptureProjection>(capReset.patch)
+        assertEquals("mic_default", proj.activeSourceId)
+        assertEquals(listOf("mic_default"), proj.captureSources.map { it.id })
+        assertEquals(listOf("ble_42", "mic_default"), selectedCallbackLog)
+
+        // Starting capture without explicit sourceId succeeds cleanly after fallback
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_start_fallback",
+                HostDomain.CAPTURE,
+                HostIntentOp.CAPTURE_START,
+                buildJsonObject { put("courseId", course.id) },
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_start_fallback" }.ok)
         bridge.stopObserving()
     }
 

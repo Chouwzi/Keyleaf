@@ -5,6 +5,7 @@ import com.keyleaf.core.model.CaptureDeltaPatch
 import com.keyleaf.core.model.CaptureProjection
 import com.keyleaf.core.model.CaptureRequestPermissionsPayload
 import com.keyleaf.core.model.CaptureSelectSourcePayload
+import com.keyleaf.core.model.CaptureSourceOption
 import com.keyleaf.core.model.CaptureStartPayload
 import com.keyleaf.core.model.CaptureTelemetryPayload
 import com.keyleaf.core.model.HostDomain
@@ -33,6 +34,10 @@ internal class CaptureHostHandler(
     private val platformActions: PlatformActions,
     private val lastAbnormalTerminationProvider: () -> AbnormalTerminationInfo?,
     private val emitter: HostBridgeEmitter,
+    private val captureSourcesProvider: () -> List<CaptureSourceOption> = {
+        CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES
+    },
+    private val onSourceSelected: (String) -> Unit = {},
 ) {
     private val json = HostLinkCodec.strictJson
     private val notificationPromptedInSession = AtomicBoolean(false)
@@ -40,13 +45,24 @@ internal class CaptureHostHandler(
     @Volatile
     private var activeSourceId: String = CaptureProjection.DEFAULT_MIC_SOURCE_ID
 
+    private fun availableCaptureSources(): List<CaptureSourceOption> =
+        captureSourcesProvider().ifEmpty { CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES }
+
     fun buildProjection(): CaptureProjection {
         val status = captureController.audioStatusFlow.value
+        val sources = availableCaptureSources()
+        val resolvedActiveSourceId = if (sources.any { it.id == activeSourceId }) {
+            activeSourceId
+        } else {
+            activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+            onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
+            CaptureProjection.DEFAULT_MIC_SOURCE_ID
+        }
         return CaptureProjection(
             lectureId = status.lectureId,
             captureState = status.captureState.toHostCaptureState(),
-            activeSourceId = activeSourceId,
-            captureSources = CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES,
+            activeSourceId = resolvedActiveSourceId,
+            captureSources = sources,
             pendingChunks = status.pendingChunks,
             isSilenced = status.isSilenced,
             permissions = platformActions.currentPermissions(),
@@ -116,8 +132,9 @@ internal class CaptureHostHandler(
             )
             return
         }
+        val availableSources = availableCaptureSources()
         val requestedSource = payload.sourceId?.takeIf { it.isNotBlank() }
-        if (requestedSource != null && CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES.none { it.id == requestedSource }) {
+        if (requestedSource != null && availableSources.none { it.id == requestedSource }) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
                     request.intentId,
@@ -129,6 +146,10 @@ internal class CaptureHostHandler(
         }
         if (requestedSource != null) {
             activeSourceId = requestedSource
+            onSourceSelected(requestedSource)
+        } else if (availableSources.none { it.id == activeSourceId }) {
+            activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+            onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
         }
 
         val perms = platformActions.currentPermissions()
@@ -198,7 +219,8 @@ internal class CaptureHostHandler(
 
     private fun handleSelectSource(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<CaptureSelectSourcePayload>(request.payload)
-        if (CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES.none { it.id == payload.sourceId }) {
+        val availableSources = availableCaptureSources()
+        if (availableSources.none { it.id == payload.sourceId }) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
                     request.intentId,
@@ -209,6 +231,7 @@ internal class CaptureHostHandler(
             return
         }
         activeSourceId = payload.sourceId
+        onSourceSelected(activeSourceId)
         val delta = CaptureDeltaPatch(activeSourceId = activeSourceId)
         emitter.emitStatePatch(
             StatePatchFrame(

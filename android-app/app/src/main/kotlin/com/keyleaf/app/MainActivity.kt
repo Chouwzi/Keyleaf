@@ -121,6 +121,8 @@ class MainActivity : AppCompatActivity() {
             pipelineEvents = appGraph.pipeline.events,
             scope = lifecycleScope,
             lastAbnormalTerminationFlow = appGraph.lastAbnormalTerminationFlow,
+            captureSourcesProvider = { appGraph.audioInputDeviceSelector.listAvailableSources() },
+            onSourceSelected = { sourceId -> appGraph.selectCaptureSource(sourceId) },
         )
         webBridge.startObserving()
         webViewHost.mount()
