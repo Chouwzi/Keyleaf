@@ -180,11 +180,11 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
               <CustomButton
                 variant="ghost"
                 size="sm"
-                aria-label="Copy Markdown"
+                aria-label="Copy Table"
                 onClick={() => triggerCopy('md', markdown)}
               >
                 <Icon name={copiedKind === 'md' ? 'check' : 'copy'} size={15} />
-                <span>{copiedKind === 'md' ? 'Copied' : 'Copy Markdown'}</span>
+                <span>{copiedKind === 'md' ? 'Copied' : 'Copy Table'}</span>
               </CustomButton>
             </div>
           </div>

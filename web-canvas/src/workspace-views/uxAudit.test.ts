@@ -3,57 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import uxRulesJson from '../../../contracts/lexicon/ux-rules.json';
 
 const UI_DIRS = ['ui-primitives', 'living-editor', 'workspace-views'];
 const SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const BANNED_JARGON_PATTERNS = [
-  /\bVAD\b/i,
-  /\bSilero\b/i,
-  /\bFTS5\b/i,
-  /\bSQLite\b/i,
-  /\bWAL\b/,
-  /\bOutbox\b/i,
-  /\bFIFO\b/,
-  /\bDrainer\b/i,
-  /\bExpected Revision\b/i,
-  /\bOpus\b/i,
-  /\bOgg\b/i,
-  /\bPCM\b/,
-  /\bCodec\b/i,
-  /\bBitrate\b/i,
-  /\bdBFS\b/i,
-  /\bWebMessage/i,
-  /\bRenderProcessGone\b/i,
-  /\bIdle Consolidator\b/i,
-  /\bSingle Live Writer\b/i,
-  /\bPrompt Hint\b/i,
-  /\bGlossary Hint\b/i,
-  /\bSystem Prompt\b/i,
-  /\bContext Window\b/i,
-  /\bProseMirror\b/i,
-  /\bTipTap\b/i,
-  /\bNodeView\b/i,
-  /\bRaw TeX\b/i,
-  /\bBase URL\b/i,
-  /\bAPI Key\b/i,
-  /\bBearer\b/i,
-  /\bLatency\b/i,
-  /\bStacktrace\b/i,
-  /\bRing Buffer\b/i,
-  /\bFsync\b/i,
-  /\bMuxer\b/i,
-  /\bCloudflare Access\b/i,
-  /\bCF-Access\b/i,
-  /\bDead-letter\b/i,
-  /\bisClientSilenced\b/i,
-  /\bWake Lock\b/i,
-  /\bForeground Service\b/i,
-  /\bLive Model\b/i,
-  /\bConsolidator Model\b/i,
-];
+const BANNED_JARGON_RULES = uxRulesJson.bannedJargon.map((entry) => ({
+  term: entry.term,
+  pattern: new RegExp(entry.source, entry.flags),
+}));
 
-const EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[▶↓🎙🔴✅⚠️]/u;
+const EMOJI_REGEX = new RegExp(
+  uxRulesJson.bannedEmoji.source,
+  uxRulesJson.bannedEmoji.flags.replace(/g/g, ''),
+);
 
 function collectSourceFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -75,6 +38,12 @@ function collectSourceFiles(dir: string): string[] {
 }
 
 describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () => {
+  it('loads the full canonical UX lexicon without weakening rules', () => {
+    expect(BANNED_JARGON_RULES.length).toBeGreaterThanOrEqual(94);
+    expect(EMOJI_REGEX.test('🎙️')).toBe(true);
+    expect(EMOJI_REGEX.test('Lecture Notes')).toBe(false);
+  });
+
   it('contains zero native <select>, checkbox/range inputs, window.alert/confirm/prompt, zero emojis, and zero banned jargon in UI strings', () => {
     const files = UI_DIRS.flatMap((d) => collectSourceFiles(path.join(SRC_ROOT, d)));
     expect(files.length).toBeGreaterThan(0);
@@ -93,15 +62,17 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
 
       // Extract user-visible string literals from JSX text & UI label/aria/placeholder props
       const uiLiterals = [
-        ...content.matchAll(/(?:aria-label|aria-valuetext|placeholder|title|label|helperText|cancelLabel|confirmLabel|description)=\s*["'`]([^"'`]+)["'`]/g),
+        ...content.matchAll(
+          /(?:aria-label|aria-valuetext|placeholder|title|label|helperText|cancelLabel|confirmLabel|description)=\s*["'`]([^"'`]+)["'`]/g,
+        ),
         ...content.matchAll(/>\s*([A-Za-z][^<>{}\n]{1,120})\s*</g),
       ].map((m) => m[1] ?? '');
 
       for (const literal of uiLiterals) {
-        for (const pattern of BANNED_JARGON_PATTERNS) {
+        for (const rule of BANNED_JARGON_RULES) {
           expect(
-            pattern.test(literal),
-            `Banned jargon (${pattern}) in ${rel}: "${literal}"`,
+            rule.pattern.test(literal),
+            `Banned jargon "${rule.term}" (${rule.pattern}) in ${rel}: "${literal}"`,
           ).toBe(false);
         }
       }
