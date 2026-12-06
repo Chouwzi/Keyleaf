@@ -48,6 +48,20 @@ describe('pcThinkingOptions', () => {
     });
   });
 
+  it('accepts dynamic budget -1 and bounds Gemini 2.5 custom budgets', () => {
+    const dynamic = withThinkingEffort(
+      { ...settings, thinkingEffortMode: 'custom', customThinkingEffort: '-1' },
+      { model: 'models/gemini-2.5-flash' },
+    );
+    expect(dynamic.extra_body).toEqual({ google: { thinking_config: { thinking_budget: -1 } } });
+
+    const outOfRange = withThinkingEffort(
+      { ...settings, thinkingEffortMode: 'custom', customThinkingEffort: '999999999999' },
+      { model: 'gemini-2.5-flash' },
+    );
+    expect(outOfRange).not.toHaveProperty('extra_body');
+  });
+
   it('preserves existing Gemini extension fields and accepts custom model levels', () => {
     const payload = withThinkingEffort(
       { ...settings, thinkingEffortMode: 'custom', customThinkingEffort: ' xhigh ' },

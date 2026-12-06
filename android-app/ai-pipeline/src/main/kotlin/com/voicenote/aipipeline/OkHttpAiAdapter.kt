@@ -2,6 +2,7 @@ package com.voicenote.aipipeline
 
 import com.voicenote.core.model.AiRawResponse
 import com.voicenote.core.model.AppSettings
+import com.voicenote.core.model.ThinkingEffortMode
 import com.voicenote.core.model.EndpointHealth
 import com.voicenote.core.port.AiCompletionPort
 import kotlinx.coroutines.CancellationException
@@ -187,6 +188,7 @@ class OkHttpAiAdapter(
                 error = "Enter a valid server address.",
             )
         val model = settings.liveModel.trim()
+        val healthSettings = settings.copy(thinkingEffortMode = ThinkingEffortMode.MODEL_DEFAULT)
         if (model.isBlank()) {
             return EndpointHealth(
                 ok = false,
@@ -199,7 +201,7 @@ class OkHttpAiAdapter(
         val payloadBuilder: (Boolean) -> String = { _ ->
             buildJsonObject {
                 put("model", JsonPrimitive(model))
-                putThinkingOptions(this, settings, model)
+                putThinkingOptions(this, healthSettings, model)
                 put(
                     "messages",
                     buildJsonArray {
@@ -261,13 +263,19 @@ class OkHttpAiAdapter(
             .build()
 
         val firstAttempt = executeSingleRequest(client, url, settings, payloadBuilder(true))
-        val finalResult = if (
+        var finalResult = if (
             firstAttempt.code == 400 &&
             firstAttempt.body.contains("response_format", ignoreCase = true)
         ) {
             executeSingleRequest(client, url, settings, payloadBuilder(false))
         } else {
             firstAttempt
+        }
+        if (finalResult.code == 400 || finalResult.code == 422) {
+            val withoutThinking = removeThinkingOptions(payloadBuilder(false))
+            if (withoutThinking != payloadBuilder(false)) {
+                finalResult = executeSingleRequest(client, url, settings, withoutThinking)
+            }
         }
 
         val latencyMs = elapsedMs(startNs)
@@ -354,23 +362,27 @@ class OkHttpAiAdapter(
             )
         }
 
-    private fun putThinkingOptions(builder: JsonObjectBuilder, settings: AppSettings, model: String) {
+    internal fun putThinkingOptions(builder: JsonObjectBuilder, settings: AppSettings, model: String) {
         val level = when (settings.thinkingEffortMode) {
-            "low", "medium", "high" -> settings.thinkingEffortMode
-            "custom" -> settings.customThinkingEffort.trim().take(48).takeIf { it.isNotEmpty() }
+            ThinkingEffortMode.LOW -> "low"
+            ThinkingEffortMode.MEDIUM -> "medium"
+            ThinkingEffortMode.HIGH -> "high"
+            ThinkingEffortMode.CUSTOM -> settings.customThinkingEffort.trim().take(48).takeIf { it.isNotEmpty() }
             else -> null
         } ?: return
 
-        val isGeminiApi = settings.baseUrl.toHttpUrlOrNull()?.host == "generativelanguage.googleapis.com"
+        val isGeminiApi = settings.baseUrl.trim().toHttpUrlOrNull()?.host == "generativelanguage.googleapis.com"
+        val normalizedModel = model.removePrefix("models/")
         if (isGeminiApi) {
-            if (model.startsWith("gemini-2.5-", ignoreCase = true) && level.all { it.isDigit() }) {
+            if (normalizedModel.startsWith("gemini-2.5-", ignoreCase = true) && level.matches(Regex("-?\\d+"))) {
+                val budget = level.toIntOrNull()?.takeIf { it in -1..24576 } ?: return
                 builder.put(
                     "extra_body",
-                    geminiThinkingExtraBody("thinking_budget", JsonPrimitive(level.toIntOrNull() ?: return)),
+                    geminiThinkingExtraBody("thinking_budget", JsonPrimitive(budget)),
                 )
                 return
             }
-            if (model.startsWith("gemini-2.5-", ignoreCase = true)) {
+            if (normalizedModel.startsWith("gemini-2.5-", ignoreCase = true)) {
                 builder.put("reasoning_effort", JsonPrimitive(level))
                 return
             }
@@ -444,6 +456,7 @@ class OkHttpAiAdapter(
         if (trimmed.isBlank()) return null
         val target = when {
             trimmed.endsWith("/chat/completions") -> trimmed
+            trimmed.endsWith("/v1beta/openai") -> "$trimmed/chat/completions"
             trimmed.endsWith("/v1") -> "$trimmed/chat/completions"
             else -> "$trimmed/v1/chat/completions"
         }
@@ -451,6 +464,31 @@ class OkHttpAiAdapter(
         if (parsed.scheme !in setOf("http", "https")) return null
         if (parsed.host.isBlank()) return null
         return parsed
+    }
+
+    private fun removeThinkingOptions(raw: String): String {
+        val body = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return raw
+        if ("reasoning_effort" !in body && "extra_body" !in body) return raw
+        val result = buildJsonObject {
+            body.forEach { (key, value) ->
+                when (key) {
+                    "reasoning_effort" -> Unit
+                    "extra_body" -> {
+                        val extra = value as? JsonObject ?: return@forEach
+                        val google = extra["google"] as? JsonObject
+                        val nextGoogle = google?.filterKeys { it != "thinking_config" }
+                        put("extra_body", buildJsonObject {
+                            extra.forEach { (extraKey, extraValue) ->
+                                if (extraKey != "google") put(extraKey, extraValue)
+                            }
+                            if (!nextGoogle.isNullOrEmpty()) put("google", JsonObject(nextGoogle))
+                        })
+                    }
+                    else -> put(key, value)
+                }
+            }
+        }
+        return result.toString()
     }
 
     private fun elapsedMs(startNs: Long): Long =

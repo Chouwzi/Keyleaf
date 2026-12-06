@@ -21,7 +21,9 @@ function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   if (!trimmed) return null;
   let target = trimmed;
   if (!target.endsWith('/chat/completions')) {
-    target = target.endsWith('/v1')
+    target = target.endsWith('/v1beta/openai')
+      ? `${target}/chat/completions`
+      : target.endsWith('/v1')
       ? `${target}/chat/completions`
       : `${target}/v1/chat/completions`;
   }
@@ -87,6 +89,25 @@ function isEmptyOrHeaderOnlyWav(wavBytes: Uint8Array | null | undefined): boolea
     if (view.getUint32(40, true) === 0) return true;
   }
   return false;
+}
+
+function withoutThinkingOptions(payload: Record<string, unknown>): Record<string, unknown> {
+  const { reasoning_effort: _reasoningEffort, ...rest } = payload;
+  if (!isRecord(rest.extra_body)) return rest;
+  const { extra_body: extraBody, ...remaining } = rest;
+  const google = isRecord(extraBody.google) ? extraBody.google : null;
+  if (!google || !isRecord(google.thinking_config)) return rest;
+  const { google: _google, ...extraBodyRest } = extraBody;
+  const { thinking_config: _thinkingConfig, ...googleRest } = google;
+  const nextGoogle = Object.keys(googleRest).length ? { google: googleRest } : {};
+  const nextExtraBody = { ...extraBodyRest, ...nextGoogle };
+  return Object.keys(nextExtraBody).length
+    ? { ...remaining, extra_body: nextExtraBody }
+    : remaining;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 interface SseStreamState {
@@ -219,32 +240,36 @@ export class PcAiClient implements PcAiClientLike {
       headers['CF-Access-Client-Secret'] = settings.cfAccessClientSecret.trim();
     }
 
-    const bodyStr = JSON.stringify(withThinkingEffort(settings, payload));
-
-    if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
-      let proxyRes: Response | null = null;
-      try {
-        proxyRes = await this.fetchImpl('/__ai_proxy', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
-        });
-      } catch {
-        proxyRes = null;
+    const requestPayload = withThinkingEffort(settings, payload);
+    const fetchRequest = async (bodyPayload: Record<string, unknown>) => {
+      const bodyStr = JSON.stringify(bodyPayload);
+      if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+        let proxyRes: Response | null = null;
+        try {
+          proxyRes = await this.fetchImpl('/__ai_proxy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
+          });
+        } catch {
+          proxyRes = null;
+        }
+        if (proxyRes && (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-voicenote-proxy') === '1') ) {
+          return proxyRes;
+        }
       }
-      if (
-        proxyRes &&
-        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-voicenote-proxy') === '1')
-      ) {
-        return proxyRes;
-      }
+      return this.fetchImpl(targetUrl, { method: 'POST', headers, body: bodyStr });
+    };
+    const response = await fetchRequest(requestPayload);
+    const extraBody = isRecord(requestPayload.extra_body) ? requestPayload.extra_body : null;
+    const google = extraBody && isRecord(extraBody.google) ? extraBody.google : null;
+    const hasThinkingOptions =
+      Object.prototype.hasOwnProperty.call(requestPayload, 'reasoning_effort') ||
+      Boolean(google && isRecord(google.thinking_config));
+    if ((response.status === 400 || response.status === 422) && hasThinkingOptions) {
+      return fetchRequest(withoutThinkingOptions(requestPayload));
     }
-
-    return this.fetchImpl(targetUrl, {
-      method: 'POST',
-      headers,
-      body: bodyStr,
-    });
+    return response;
   }
 
   private async executeWithFormatFallback(
@@ -379,7 +404,8 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     try {
-      const result = await this.executeWithFormatFallback(url, settings, () => ({
+      const healthSettings = { ...settings, thinkingEffortMode: 'model-default' as const };
+      const result = await this.executeWithFormatFallback(url, healthSettings, () => ({
         model,
         messages: [{ role: 'user', content: 'Reply with only the word OK' }],
       }));

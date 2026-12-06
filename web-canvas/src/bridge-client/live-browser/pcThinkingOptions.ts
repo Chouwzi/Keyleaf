@@ -35,10 +35,12 @@ export function withThinkingEffort(
 
   if (!isGeminiApi) return { ...payload, reasoning_effort: level };
 
-  const model = String(payload.model ?? '').toLowerCase();
+  const model = String(payload.model ?? '').toLowerCase().replace(/^models\//, '');
   if (model.startsWith('gemini-2.5-')) {
-    if (/^\d+$/.test(level)) {
-      return withGeminiThinkingConfig(payload, { thinking_budget: Number(level) });
+    if (/^-?\d+$/.test(level)) {
+      const budget = Number(level);
+      if (budget < -1 || budget > 24576) return payload;
+      return withGeminiThinkingConfig(payload, { thinking_budget: budget });
     }
     return { ...payload, reasoning_effort: level };
   }

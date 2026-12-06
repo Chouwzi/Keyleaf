@@ -1,11 +1,13 @@
 package com.voicenote.aipipeline
 
 import com.voicenote.core.model.AppSettings
+import com.voicenote.core.model.ThinkingEffortMode
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.InetAddress
@@ -159,7 +161,7 @@ class OkHttpAiAdapterTest {
         adapter.consolidateDrafts(
             settings = AppSettings(
                 baseUrl = "http://127.0.0.1:${httpServer.port}/v1",
-                thinkingEffortMode = "custom",
+                thinkingEffortMode = ThinkingEffortMode.CUSTOM,
                 customThinkingEffort = "xhigh",
             ),
             systemPrompt = "sys",
@@ -168,6 +170,72 @@ class OkHttpAiAdapterTest {
 
         val payload = Json.parseToJsonElement(capturedBodies.single()).jsonObject
         assertEquals("xhigh", payload["reasoning_effort"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun retriesWithoutThinkingOnUnsupportedParametersAndNormalizesGeminiOpenAiUrl() = runTest {
+        val bodies = CopyOnWriteArrayList<String>()
+        val attempt = AtomicInteger()
+        val httpServer = startServer { req ->
+            bodies.add(req.body.decodeToString())
+            if (attempt.incrementAndGet() == 1) {
+                HttpResp(422, "unsupported reasoning_effort".toByteArray())
+            } else {
+                HttpResp(200, """{"choices":[{"message":{"content":"{\"ops\":[]}"}}]}""".toByteArray())
+            }
+        }
+        val adapter = OkHttpAiAdapter()
+        val normalized = adapter.normalizeChatCompletionsUrl(" https://generativelanguage.googleapis.com/v1beta/openai/")
+        assertEquals("/v1beta/openai/chat/completions", normalized?.encodedPath)
+
+        adapter.consolidateDrafts(
+            settings = AppSettings(
+                baseUrl = "http://127.0.0.1:${httpServer.port}/v1",
+                thinkingEffortMode = ThinkingEffortMode.HIGH,
+            ),
+            systemPrompt = "sys",
+            draftsJson = "{}",
+        )
+        assertEquals(2, bodies.size)
+        assertTrue(bodies.first().contains("reasoning_effort"))
+        assertFalse(bodies.last().contains("reasoning_effort"))
+    }
+
+    @Test
+    fun emitsGeminiThinkingLevelAndDynamicBudgetForGeminiModelVariants() {
+        val adapter = OkHttpAiAdapter()
+        val geminiBase = "https://generativelanguage.googleapis.com/v1beta/openai"
+        val level = buildJsonObject {
+            adapter.putThinkingOptions(
+                this,
+                AppSettings(baseUrl = geminiBase, thinkingEffortMode = ThinkingEffortMode.HIGH),
+                "gemini-3.8-flash",
+            )
+        }
+        assertEquals(
+            "high",
+            level["extra_body"]!!.jsonObject["google"]!!.jsonObject["thinking_config"]!!.jsonObject["thinking_level"]!!.jsonPrimitive.content,
+        )
+
+        val budget = buildJsonObject {
+            adapter.putThinkingOptions(
+                this,
+                AppSettings(
+                    baseUrl = geminiBase,
+                    thinkingEffortMode = ThinkingEffortMode.CUSTOM,
+                    customThinkingEffort = "-1",
+                ),
+                "models/gemini-2.5-flash",
+            )
+        }
+        assertEquals(
+            -1,
+            budget["extra_body"]!!.jsonObject["google"]!!.jsonObject["thinking_config"]!!.jsonObject["thinking_budget"]!!.jsonPrimitive.content.toInt(),
+        )
+        assertEquals(
+            "/v1beta/openai/chat/completions",
+            adapter.normalizeChatCompletionsUrl(" $geminiBase/")?.encodedPath,
+        )
     }
 
     @Test
@@ -205,8 +273,10 @@ class OkHttpAiAdapterTest {
         val statusToReturn = AtomicInteger(200)
         val delayMs = AtomicInteger(0)
         val bodyOverride = CopyOnWriteArrayList<String>()
+        val requestBodies = CopyOnWriteArrayList<String>()
 
         val httpServer = startServer { req ->
+            requestBodies.add(req.body.decodeToString())
             methodsSeen.add(req.method)
             pathsSeen.add(req.path)
             val sleep = delayMs.get()
@@ -225,12 +295,15 @@ class OkHttpAiAdapterTest {
         val adapter = OkHttpAiAdapter(healthTimeoutMs = 250L)
 
         // Success
-        val okHealth = adapter.testConnection(AppSettings(baseUrl = baseUrl))
+        val okHealth = adapter.testConnection(
+            AppSettings(baseUrl = baseUrl, thinkingEffortMode = ThinkingEffortMode.HIGH),
+        )
         assertTrue(okHealth.ok)
         assertNull(okHealth.error)
         assertTrue(okHealth.latencyMs >= 0L)
         assertEquals(listOf("POST"), methodsSeen)
         assertEquals(listOf("/v1/chat/completions"), pathsSeen)
+        assertFalse(requestBodies.first().contains("reasoning_effort"))
 
         // Error scenarios
         val errors = mutableListOf<String>()
