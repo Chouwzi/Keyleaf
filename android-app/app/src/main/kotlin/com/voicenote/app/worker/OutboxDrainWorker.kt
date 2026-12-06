@@ -33,6 +33,7 @@ class OutboxDrainWorker(
 
     companion object {
         private const val UNIQUE_WORK_NAME = "voicenote_sync_work"
+        internal val WORK_POLICY: ExistingWorkPolicy = ExistingWorkPolicy.KEEP
 
         fun enqueue(context: Context) {
             val constraints = Constraints.Builder()
@@ -43,7 +44,7 @@ class OutboxDrainWorker(
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
             WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+                .enqueueUniqueWork(UNIQUE_WORK_NAME, WORK_POLICY, request)
         }
     }
 }

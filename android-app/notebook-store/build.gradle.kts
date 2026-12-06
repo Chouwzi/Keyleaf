@@ -37,7 +37,7 @@ val extractSqliteNative by tasks.registering(Sync::class) {
 android {
     namespace = "com.voicenote.store"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         minSdk = 29
@@ -69,6 +69,10 @@ android {
     }
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 dependencies {
     implementation(project(":core-model"))
     implementation(libs.androidx.room.runtime)
@@ -84,4 +88,5 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.kotlin.test.junit)
+    testImplementation(libs.androidx.room.testing)
 }
