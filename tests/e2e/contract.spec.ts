@@ -27,10 +27,11 @@ import {
   validateG4Payload,
 } from './helpers/ai-client';
 import {
-  extractKotlinDataClassFields,
   inspectApkArtifacts,
+  resolveGradleCommand,
   runGradleTask,
   scanAndroidStringsForUx,
+  validateHostLinkFrame,
   verifyBridgeSchemaParity,
 } from './helpers/android-runner';
 import { BridgeDriver } from './helpers/bridge-driver';
@@ -515,13 +516,102 @@ class FakeSvc {
     expect(report.checkedCounts.blockDeltaVariants).toBe(4);
     expect(report.checkedCounts.sanitizedMutations).toBe(5);
     expect(report.checkedCounts.modelsChecked).toBe(14);
+    expect(report.checkedCounts.hostLinkValidFrames).toBeGreaterThanOrEqual(12);
+    expect(report.checkedCounts.hostLinkInvalidFrames).toBeGreaterThanOrEqual(6);
 
-    expect(
-      extractKotlinDataClassFields(
-        'data class Sample(val items: List<String> = emptyList(), val count: Int = 0)',
-        'Sample',
-      ),
-    ).toEqual(['items', 'count']);
+    // Cross-platform GradleRunner invocation checks (POSIX ./gradlew vs Windows gradlew.bat)
+    const linuxSpec = resolveGradleCommand({
+      androidRoot: '/workspace/android-app',
+      tasks: [':core-model:test', '--no-daemon'],
+      platform: 'linux',
+    });
+    expect(linuxSpec.command).toBe('/workspace/android-app/gradlew');
+    expect(linuxSpec.args).toEqual([':core-model:test', '--no-daemon']);
+    expect(linuxSpec.usesShellWrapper).toBe(false);
+
+    const darwinSpec = resolveGradleCommand({
+      androidRoot: '/Users/dev/VoiceNote/android-app',
+      tasks: ['--stop'],
+      platform: 'darwin',
+    });
+    expect(darwinSpec.command).toBe('/Users/dev/VoiceNote/android-app/gradlew');
+    expect(darwinSpec.usesShellWrapper).toBe(false);
+
+    const winDirectSpec = resolveGradleCommand({
+      androidRoot: 'C:\\my repo\\android-app',
+      tasks: [':core-model:test', '--no-daemon'],
+      platform: 'win32',
+      envSetupPath: null,
+    });
+    expect(winDirectSpec.command).toBe('cmd.exe');
+    expect(winDirectSpec.windowsVerbatimArguments).toBe(true);
+    expect(winDirectSpec.args).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      '""C:\\my repo\\android-app\\gradlew.bat" ":core-model:test" "--no-daemon""',
+    ]);
+
+    // Reject BatBadBut cmd.exe metacharacters, newlines, and PowerShell Unicode smart quotes
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: 'C:\\repo\\android-app',
+        tasks: [':core-model:test&echo INJECTED'],
+        platform: 'win32',
+        envSetupPath: null,
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: 'C:\\repo\\android-app',
+        tasks: ['x\u2019; Write-Output INJECTED; \u2019'],
+        platform: 'win32',
+        envSetupPath: 'C:\\repo\\scripts\\env-setup.ps1',
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: '/workspace/android-app',
+        tasks: [':core-model:test\nrm -rf /'],
+        platform: 'linux',
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+
+    // Live Windows space-in-path execution verification when running on win32
+    if (process.platform === 'win32') {
+      const spaceTmp = fs.mkdtempSync(path.join(E2E_ROOT, '.tmp-gradle space-'));
+      try {
+        fs.writeFileSync(
+          path.join(spaceTmp, 'gradlew.bat'),
+          '@echo off\r\necho GRADLE_OK %*\r\n',
+          'utf8',
+        );
+        const spaceSpec = resolveGradleCommand({
+          androidRoot: spaceTmp,
+          tasks: [':core-model:test', '--no-daemon'],
+          platform: 'win32',
+          envSetupPath: null,
+        });
+        const execOut = await execFileAsync(spaceSpec.command, spaceSpec.args, {
+          cwd: spaceTmp,
+          windowsVerbatimArguments: Boolean(spaceSpec.windowsVerbatimArguments),
+        });
+        expect(execOut.stdout).toContain('GRADLE_OK');
+        expect(execOut.stdout).toContain(':core-model:test');
+      } finally {
+        fs.rmSync(spaceTmp, { recursive: true, force: true });
+      }
+    }
+
+    // Direct HostLink v2 JSON schema validator rejects raw secret leaks
+    const leakedSecretCheck = validateHostLinkFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'vault',
+      patch: { apiKey: 'raw-secret-must-fail', hasApiKey: true },
+    });
+    expect(leakedSecretCheck.ok).toBe(false);
 
     // Verify sample-envelopes builders produce structurally valid envelopes
     const course = makeCourse();

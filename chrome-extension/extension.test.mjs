@@ -7,7 +7,7 @@ import vm from 'node:vm';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
-const UX_RULES_PATH = path.join(REPO_ROOT, 'tests', 'e2e', 'fixtures', 'lexicon', 'ux-rules.ts');
+const UX_RULES_PATH = path.join(REPO_ROOT, 'contracts', 'lexicon', 'ux-rules.json');
 
 let passed = 0;
 
@@ -29,26 +29,21 @@ function runTest(name, fn) {
   }
 }
 
-function loadUxRulesFromFixture() {
-  const src = fs.readFileSync(UX_RULES_PATH, 'utf8');
-  const rules = [];
-  const ruleMatches = src.matchAll(/\{\s*term:\s*'([^']+)',\s*pattern:\s*(\/(?:\\.|[^/])+\/[gimsuy]*)\s*\}/g);
-  for (const m of ruleMatches) {
-    const term = m[1];
-    const literal = m[2];
-    const lastSlash = literal.lastIndexOf('/');
-    const body = literal.slice(1, lastSlash);
-    const flags = literal.slice(lastSlash + 1);
-    rules.push({ term, pattern: new RegExp(body, flags) });
-  }
+function loadCanonicalUxRules() {
+  const parsed = JSON.parse(fs.readFileSync(UX_RULES_PATH, 'utf8'));
+  assert.ok(Array.isArray(parsed.bannedJargon), 'Expected bannedJargon array in contracts/lexicon/ux-rules.json');
+  const rules = parsed.bannedJargon.map((entry) => {
+    assert.equal(typeof entry.term, 'string');
+    assert.equal(typeof entry.source, 'string');
+    assert.equal(typeof entry.flags, 'string');
+    return { term: entry.term, pattern: new RegExp(entry.source, entry.flags) };
+  });
 
-  const emojiMatch = src.match(/BANNED_EMOJI_REGEX\s*=\s*(\/(?:\\.|[^/\n])+\/[gimsuy]*)/);
-  assert.ok(emojiMatch, 'Expected BANNED_EMOJI_REGEX in ux-rules.ts');
-  const eLit = emojiMatch[1];
-  const eSlash = eLit.lastIndexOf('/');
-  const emojiRegex = new RegExp(eLit.slice(1, eSlash), eLit.slice(eSlash + 1));
+  assert.equal(typeof parsed.bannedEmoji?.source, 'string', 'Expected bannedEmoji.source in contracts/lexicon/ux-rules.json');
+  assert.equal(typeof parsed.bannedEmoji?.flags, 'string', 'Expected bannedEmoji.flags in contracts/lexicon/ux-rules.json');
+  const emojiRegex = new RegExp(parsed.bannedEmoji.source, parsed.bannedEmoji.flags);
 
-  assert.ok(rules.length >= 90, `Expected >= 90 jargon rules from ux-rules.ts, got ${rules.length}`);
+  assert.ok(rules.length >= 90, `Expected >= 90 jargon rules from contracts/lexicon/ux-rules.json, got ${rules.length}`);
   return { rules, emojiRegex };
 }
 
@@ -211,7 +206,7 @@ function matchesSimpleSelectorList(el, selectorList) {
 
 async function main() {
   console.log('Running VoiceNote Chrome Extension verification suite...');
-  const { rules: jargonRules, emojiRegex } = loadUxRulesFromFixture();
+  const { rules: jargonRules, emojiRegex } = loadCanonicalUxRules();
 
   const manifestPath = path.join(__dirname, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));

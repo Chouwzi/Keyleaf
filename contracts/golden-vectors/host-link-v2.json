@@ -1,0 +1,686 @@
+{
+  "schemaVersion": 2,
+  "description": "Canonical 4-frame HostLink v2 golden vectors across all 4 domains (notebook, capture, playback, vault) plus negative rejection vectors validated against contracts/seam/*.schema.json.",
+  "validFrames": [
+    {
+      "id": "req_notebook_run_assistant_ask",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_ask_1",
+        "domain": "notebook",
+        "op": "notebook.runAssistant",
+        "payload": {
+          "action": "ask",
+          "lectureId": "l_1",
+          "question": "Why is binary search O(log n)?"
+        }
+      }
+    },
+    {
+      "id": "req_notebook_run_assistant_undo_qa",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_undo_1",
+        "domain": "notebook",
+        "op": "notebook.runAssistant",
+        "payload": {
+          "action": "undoQa",
+          "lectureId": "l_1",
+          "actionId": "act_qa_42"
+        }
+      }
+    },
+    {
+      "id": "req_notebook_run_assistant_clear_qa",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_clear_1",
+        "domain": "notebook",
+        "op": "notebook.runAssistant",
+        "payload": {
+          "action": "clearQa",
+          "lectureId": "l_1"
+        }
+      }
+    },
+    {
+      "id": "req_notebook_run_assistant_polish",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_polish_1",
+        "domain": "notebook",
+        "op": "notebook.runAssistant",
+        "payload": {
+          "action": "polish",
+          "lectureId": "l_1"
+        }
+      }
+    },
+    {
+      "id": "req_notebook_run_assistant_rebuild",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_rebuild_1",
+        "domain": "notebook",
+        "op": "notebook.runAssistant",
+        "payload": {
+          "action": "rebuild",
+          "lectureId": "l_1"
+        }
+      }
+    },
+    {
+      "id": "req_notebook_edit_block",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_edit_1",
+        "domain": "notebook",
+        "op": "notebook.editBlock",
+        "payload": {
+          "lectureId": "l_1",
+          "blockId": "b_1",
+          "type": "paragraph",
+          "contentMd": "Updated lecture note paragraph.",
+          "codeLang": null
+        }
+      }
+    },
+    {
+      "id": "req_capture_start",
+      "frameType": "intent_req",
+      "domain": "capture",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_cap_start_1",
+        "domain": "capture",
+        "op": "capture.start",
+        "payload": {
+          "courseId": "c_alg",
+          "title": "Week 4 - Graphs",
+          "sourceId": "meeting_loopback"
+        }
+      }
+    },
+    {
+      "id": "req_capture_select_source",
+      "frameType": "intent_req",
+      "domain": "capture",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_cap_src_1",
+        "domain": "capture",
+        "op": "capture.selectSource",
+        "payload": {
+          "sourceId": "mic_default"
+        }
+      }
+    },
+    {
+      "id": "req_capture_stop",
+      "frameType": "intent_req",
+      "domain": "capture",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_cap_stop_1",
+        "domain": "capture",
+        "op": "capture.stop",
+        "payload": {
+          "lectureId": "l_1"
+        }
+      }
+    },
+    {
+      "id": "req_playback_seek",
+      "frameType": "intent_req",
+      "domain": "playback",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_pb_seek_1",
+        "domain": "playback",
+        "op": "playback.seek",
+        "payload": {
+          "lectureId": "l_1",
+          "positionMs": 18250
+        }
+      }
+    },
+    {
+      "id": "req_playback_set_speed",
+      "frameType": "intent_req",
+      "domain": "playback",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_pb_spd_1",
+        "domain": "playback",
+        "op": "playback.setSpeed",
+        "payload": {
+          "lectureId": "l_1",
+          "speed": 1.5
+        }
+      }
+    },
+    {
+      "id": "req_vault_update_preferences",
+      "frameType": "intent_req",
+      "domain": "vault",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_vault_prefs_1",
+        "domain": "vault",
+        "op": "vault.updatePreferences",
+        "payload": {
+          "summaryStyle": "study",
+          "customSummaryPrompt": "Highlight theorems and proofs.",
+          "finalReviewDepth": "thorough",
+          "capturePace": "fast",
+          "micSensitivity": 80,
+          "noiseSuppression": true,
+          "autoRecordMeetings": true,
+          "saveLocalAudioBackup": false
+        }
+      }
+    },
+    {
+      "id": "req_vault_update_endpoint_partial_secret_merge",
+      "frameType": "intent_req",
+      "domain": "vault",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_vault_ep_1",
+        "domain": "vault",
+        "op": "vault.updateEndpoint",
+        "payload": {
+          "config": {
+            "baseUrl": "https://notes-gateway.example.com/v1",
+            "liveModel": "gemini-4-hydrogen-low"
+          },
+          "writeOnlySecrets": {
+            "cfAccessClientSecret": null
+          }
+        }
+      }
+    },
+    {
+      "id": "req_vault_reset",
+      "frameType": "intent_req",
+      "domain": "vault",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_vault_reset_1",
+        "domain": "vault",
+        "op": "vault.reset",
+        "payload": {}
+      }
+    },
+    {
+      "id": "res_ok_with_data",
+      "frameType": "intent_res",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_res",
+        "intentId": "op_nb_edit_1",
+        "ok": true,
+        "data": {
+          "revision": 6
+        }
+      }
+    },
+    {
+      "id": "res_error_unsupported_capability",
+      "frameType": "intent_res",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_res",
+        "intentId": "op_nb_ask_1",
+        "ok": false,
+        "error": {
+          "code": "UNSUPPORTED_CAPABILITY",
+          "userMessage": "Assistant tools are not available on this device yet."
+        }
+      }
+    },
+    {
+      "id": "res_error_vault_corrupted",
+      "frameType": "intent_res",
+      "domain": "vault",
+      "frame": {
+        "frame": "intent_res",
+        "intentId": "op_vault_ep_1",
+        "ok": false,
+        "error": {
+          "code": "VAULT_CORRUPTED",
+          "userMessage": "Saved access credentials need to be re-entered."
+        }
+      }
+    },
+    {
+      "id": "patch_notebook_reset",
+      "frameType": "state_patch",
+      "domain": "notebook",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "reset",
+        "generation": 1,
+        "domain": "notebook",
+        "revision": 5,
+        "patch": {
+          "courses": [
+            {
+              "id": "c_alg",
+              "title": "Algorithms",
+              "colorHex": "#2563EB",
+              "glossaryHint": "Big-O, BST",
+              "createdAt": 1700000000000,
+              "updatedAt": 1700000100000
+            }
+          ],
+          "activeCourseId": "c_alg",
+          "lectures": [
+            {
+              "id": "l_1",
+              "courseId": "c_alg",
+              "title": "Lecture 1",
+              "startedAt": 1700000200000,
+              "endedAt": null,
+              "durationMs": 30000,
+              "audioPath": "/files/l_1.ogg",
+              "status": "RECORDING"
+            },
+            {
+              "id": "l_2",
+              "courseId": "c_alg",
+              "title": "Lecture 2",
+              "startedAt": 1700000500000,
+              "endedAt": null,
+              "durationMs": 10000,
+              "audioPath": "/files/l_2.ogg",
+              "status": "PAUSED"
+            },
+            {
+              "id": "l_3",
+              "courseId": "c_alg",
+              "title": "Lecture 3",
+              "startedAt": 1700000800000,
+              "endedAt": 1700004400000,
+              "durationMs": 3600000,
+              "audioPath": "/files/l_3.ogg",
+              "status": "COMPLETED"
+            }
+          ],
+          "activeLectureId": "l_1",
+          "blocks": [],
+          "revision": 5,
+          "qaTurns": [
+            {
+              "id": "qa_1",
+              "lectureId": "l_1",
+              "role": "assistant",
+              "contentMd": "Binary search halves the remaining range each step.",
+              "createdAt": 1700000250000,
+              "citations": [
+                {
+                  "label": "00:12",
+                  "blockId": "b_1",
+                  "audioStartMs": 12000
+                }
+              ],
+              "appliedEdit": null
+            }
+          ],
+          "refinement": {
+            "lectureId": "l_1",
+            "phase": "idle",
+            "label": "",
+            "progress": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "patch_notebook_delta",
+      "frameType": "state_patch",
+      "domain": "notebook",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "delta",
+        "generation": 1,
+        "domain": "notebook",
+        "revision": 6,
+        "patch": {
+          "lectureId": "l_1",
+          "revision": 6,
+          "mutations": [
+            {
+              "type": "retract",
+              "blockId": "b_old",
+              "reason": "Corrected by speaker",
+              "supersededBy": null
+            }
+          ],
+          "refinement": {
+            "lectureId": "l_1",
+            "phase": "deep_review",
+            "label": "Polishing notes...",
+            "progress": 0.5
+          }
+        }
+      }
+    },
+    {
+      "id": "patch_capture_reset_finalizing",
+      "frameType": "state_patch",
+      "domain": "capture",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "reset",
+        "generation": 1,
+        "domain": "capture",
+        "patch": {
+          "lectureId": "l_1",
+          "captureState": "FINALIZING",
+          "activeSourceId": "mic_default",
+          "captureSources": [
+            {
+              "id": "mic_default",
+              "label": "Microphone",
+              "kind": "mic"
+            },
+            {
+              "id": "meeting_tab",
+              "label": "Meeting Audio",
+              "kind": "meeting"
+            }
+          ],
+          "pendingChunks": 1,
+          "isSilenced": false,
+          "permissions": {
+            "microphoneGranted": true,
+            "notificationsGranted": true,
+            "batteryUnrestricted": true
+          },
+          "lastAbnormalTermination": {
+            "occurredAtMs": 1700000100000,
+            "lectureId": "l_prev",
+            "reason": "Interrupted in background",
+            "oemGuidanceAvailable": true
+          }
+        }
+      }
+    },
+    {
+      "id": "patch_playback_reset",
+      "frameType": "state_patch",
+      "domain": "playback",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "reset",
+        "generation": 1,
+        "domain": "playback",
+        "patch": {
+          "lectureId": "l_1",
+          "durationMs": 45000,
+          "isPlaying": false,
+          "speed": 1.0,
+          "available": true
+        }
+      }
+    },
+    {
+      "id": "patch_vault_reset_redacted_ok",
+      "frameType": "state_patch",
+      "domain": "vault",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "reset",
+        "generation": 1,
+        "domain": "vault",
+        "patch": {
+          "theme": "dark",
+          "endpoint": {
+            "baseUrl": "https://notes-gateway.example.com/v1",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "svc-id-123"
+          },
+          "hasApiKey": true,
+          "hasCfAccess": true,
+          "vaultStatus": "ok",
+          "preferences": {
+            "summaryStyle": "auto",
+            "customSummaryPrompt": "",
+            "finalReviewDepth": "thorough",
+            "capturePace": "balanced",
+            "micSensitivity": 75,
+            "noiseSuppression": true,
+            "autoRecordMeetings": true,
+            "saveLocalAudioBackup": false
+          },
+          "capabilities": {
+            "cloudSync": false,
+            "byokMode": true,
+            "assistantAvailable": true
+          }
+        }
+      }
+    },
+    {
+      "id": "patch_vault_delta_corrupted",
+      "frameType": "state_patch",
+      "domain": "vault",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "delta",
+        "generation": 1,
+        "domain": "vault",
+        "patch": {
+          "hasApiKey": false,
+          "hasCfAccess": false,
+          "vaultStatus": "corrupted"
+        }
+      }
+    },
+    {
+      "id": "telemetry_capture",
+      "frameType": "telemetry",
+      "domain": "capture",
+      "frame": {
+        "frame": "telemetry",
+        "kind": "capture",
+        "payload": {
+          "lectureId": "l_1",
+          "captureState": "RECORDING",
+          "elapsedMs": 12400,
+          "rmsDb": -19.5,
+          "pendingChunks": 0,
+          "isSilenced": false,
+          "isSpeechActive": true
+        }
+      }
+    },
+    {
+      "id": "telemetry_playback",
+      "frameType": "telemetry",
+      "domain": "playback",
+      "frame": {
+        "frame": "telemetry",
+        "kind": "playback",
+        "payload": {
+          "lectureId": "l_1",
+          "positionMs": 18250,
+          "durationMs": 45000,
+          "isPlaying": true,
+          "speed": 1.25
+        }
+      }
+    },
+    {
+      "id": "telemetry_caption_meet",
+      "frameType": "telemetry",
+      "domain": "capture",
+      "frame": {
+        "frame": "telemetry",
+        "kind": "caption",
+        "payload": {
+          "lectureId": "l_1",
+          "lineId": "turn-1",
+          "speaker": "Prof. Tran",
+          "text": "Eigenvalues satisfy Av = lambda v.",
+          "timestampMs": 12450,
+          "source": "meet_caption"
+        }
+      }
+    }
+  ],
+  "invalidFrames": [
+    {
+      "id": "reject_raw_secret_in_vault_projection",
+      "reason": "VaultProjection must never emit raw apiKey",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "reset",
+        "generation": 1,
+        "domain": "vault",
+        "patch": {
+          "theme": "light",
+          "endpoint": {
+            "baseUrl": "https://notes-gateway.example.com/v1",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": ""
+          },
+          "apiKey": "leaked-raw-secret",
+          "hasApiKey": true,
+          "hasCfAccess": false,
+          "vaultStatus": "ok",
+          "preferences": {
+            "summaryStyle": "auto",
+            "customSummaryPrompt": "",
+            "finalReviewDepth": "thorough",
+            "capturePace": "balanced",
+            "micSensitivity": 75,
+            "noiseSuppression": true,
+            "autoRecordMeetings": true,
+            "saveLocalAudioBackup": false
+          },
+          "capabilities": {
+            "cloudSync": false,
+            "byokMode": true,
+            "assistantAvailable": false
+          }
+        }
+      }
+    },
+    {
+      "id": "reject_native_playback_flag_in_capabilities",
+      "reason": "HostCapabilities must never expose deprecated nativePlayback flag",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "delta",
+        "generation": 1,
+        "domain": "vault",
+        "patch": {
+          "capabilities": {
+            "cloudSync": false,
+            "byokMode": true,
+            "assistantAvailable": false,
+            "nativePlayback": true
+          }
+        }
+      }
+    },
+    {
+      "id": "reject_background_capture_flag_in_capture_projection",
+      "reason": "CaptureProjection must never expose deprecated backgroundCapture flag",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "delta",
+        "generation": 1,
+        "domain": "capture",
+        "patch": {
+          "captureState": "IDLE",
+          "backgroundCapture": true
+        }
+      }
+    },
+    {
+      "id": "reject_finalizing_as_persisted_lecture_status",
+      "reason": "FINALIZING is transient CaptureState only, not persisted LectureStatus",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "delta",
+        "generation": 1,
+        "domain": "notebook",
+        "patch": {
+          "lectures": [
+            {
+              "id": "l_1",
+              "courseId": "c_alg",
+              "title": "Bad Lecture",
+              "startedAt": 1700000200000,
+              "endedAt": null,
+              "durationMs": 0,
+              "audioPath": "/files/l_1.ogg",
+              "status": "FINALIZING"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "reject_completed_as_capture_state",
+      "reason": "COMPLETED is persisted LectureStatus only, not transient CaptureState",
+      "frame": {
+        "frame": "state_patch",
+        "kind": "delta",
+        "generation": 1,
+        "domain": "capture",
+        "patch": {
+          "captureState": "COMPLETED"
+        }
+      }
+    },
+    {
+      "id": "reject_intent_res_failure_missing_error",
+      "reason": "IntentReply with ok:false must provide structured error object",
+      "frame": {
+        "frame": "intent_res",
+        "intentId": "op_fail_1",
+        "ok": false
+      }
+    },
+    {
+      "id": "reject_unknown_frame_kind",
+      "reason": "Only the 4 canonical HostLink frames are permitted",
+      "frame": {
+        "frame": "legacy_envelope",
+        "type": "HydrateState",
+        "payload": {}
+      }
+    },
+    {
+      "id": "reject_mic_sensitivity_out_of_range",
+      "reason": "StudioPreferences micSensitivity must stay within 0..100",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_bad_pref",
+        "domain": "vault",
+        "op": "vault.updatePreferences",
+        "payload": {
+          "micSensitivity": 150
+        }
+      }
+    }
+  ]
+}

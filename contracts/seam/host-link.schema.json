@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voicenote.local/contracts/seam/host-link.schema.json",
+  "title": "VoiceNote 4-Frame HostLink Wire Seam (v2)",
+  "description": "Canonical 4-frame process wire seam between web-canvas ProjectionCore and every native/worker Host (Android, Windows/macOS Tauri, iOS WKWebView, Website Worker, InMemory Test).",
+  "oneOf": [
+    { "$ref": "#/$defs/IntentRequest" },
+    { "$ref": "#/$defs/IntentReply" },
+    { "$ref": "#/$defs/StatePatch" },
+    { "$ref": "#/$defs/TelemetryFrame" }
+  ],
+  "$defs": {
+    "HostDomain": {
+      "type": "string",
+      "enum": ["notebook", "capture", "playback", "vault"]
+    },
+    "HostErrorCode": {
+      "type": "string",
+      "enum": [
+        "UNSUPPORTED_CAPABILITY",
+        "VALIDATION_ERROR",
+        "CONFLICT",
+        "VAULT_CORRUPTED",
+        "PERMISSION_DENIED",
+        "NOT_FOUND",
+        "NETWORK_ERROR",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "HostError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "userMessage"],
+      "properties": {
+        "code": { "$ref": "#/$defs/HostErrorCode" },
+        "userMessage": { "type": "string", "minLength": 1 }
+      }
+    },
+    "IntentRequest": {
+      "description": "Web-canvas -> Host command frame. intentId doubles as client_op_id for idempotent Op-Log sync.",
+      "oneOf": [
+        { "$ref": "notebook.schema.json#/$defs/NotebookIntentRequest" },
+        { "$ref": "capture.schema.json#/$defs/CaptureIntentRequest" },
+        { "$ref": "playback.schema.json#/$defs/PlaybackIntentRequest" },
+        { "$ref": "vault.schema.json#/$defs/VaultIntentRequest" }
+      ]
+    },
+    "IntentReply": {
+      "description": "Host -> Web-canvas correlated response to an IntentRequest.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "ok"],
+          "properties": {
+            "frame": { "const": "intent_res" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "ok": { "const": true },
+            "data": {}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "ok", "error"],
+          "properties": {
+            "frame": { "const": "intent_res" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "ok": { "const": false },
+            "error": { "$ref": "#/$defs/HostError" }
+          }
+        }
+      ]
+    },
+    "StatePatch": {
+      "description": "Host -> Web-canvas cold durable state reset or delta scoped to one domain.",
+      "oneOf": [
+        { "$ref": "notebook.schema.json#/$defs/NotebookStatePatchFrame" },
+        { "$ref": "capture.schema.json#/$defs/CaptureStatePatchFrame" },
+        { "$ref": "playback.schema.json#/$defs/PlaybackStatePatchFrame" },
+        { "$ref": "vault.schema.json#/$defs/VaultStatePatchFrame" }
+      ]
+    },
+    "TelemetryFrame": {
+      "description": "Host -> Web-canvas lossy high-frequency telemetry (15-60 Hz) isolated from cold React renders.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "payload"],
+          "properties": {
+            "frame": { "const": "telemetry" },
+            "kind": { "const": "capture" },
+            "payload": { "$ref": "capture.schema.json#/$defs/CaptureTelemetryPayload" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "payload"],
+          "properties": {
+            "frame": { "const": "telemetry" },
+            "kind": { "const": "playback" },
+            "payload": { "$ref": "playback.schema.json#/$defs/PlaybackTelemetryPayload" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "payload"],
+          "properties": {
+            "frame": { "const": "telemetry" },
+            "kind": { "const": "caption" },
+            "payload": { "$ref": "capture.schema.json#/$defs/CaptionTelemetryPayload" }
+          }
+        }
+      ]
+    }
+  }
+}

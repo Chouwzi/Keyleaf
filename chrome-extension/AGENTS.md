@@ -18,10 +18,10 @@ Read root `AGENTS.md` first. These rules apply to every change inside `chrome-ex
 - `background.js` — Service worker opening the Side Panel synchronously and deduplicating/relaying Meet captions.
 - `meet-content.js` & `meet-content.css` — Content script on `https://meet.google.com/*` for live caption extraction.
 - `sidepanel.html`, `sidepanel.js`, `sidepanel.css` — Companion UI connecting to the local VoiceNote web canvas.
-- `extension.test.mjs` — 8 deterministic verification checks (manifest schema, `node --check`, zero emojis, zero banned jargon cross-checked against `tests/e2e/fixtures/lexicon/ux-rules.ts`, touch targets `>= 44px`, reduced motion, relay logic).
+- `extension.test.mjs` — 8 deterministic verification checks (manifest schema, `node --check`, zero emojis, zero banned jargon cross-checked against `contracts/lexicon/ux-rules.json`, touch targets `>= 44px`, reduced motion, relay logic).
 
 ## Hard Invariants
 1. **Minimal Permissions:** Never add broad host permissions (`<all_urls>`, `https://*/*`) or unnecessary Chrome APIs without explicit security review.
-2. **Shared UX Lexicon:** All strings in `manifest.json`, `sidepanel.html`, `sidepanel.js`, and `meet-content.js` must pass the shared zero-emoji and zero-jargon rules from `tests/e2e/fixtures/lexicon/ux-rules.ts`.
-3. **Version Sync:** `manifest.json` `version` must stay identical to `web-canvas/package.json`, `tests/e2e/package.json`, and `android-app/app/build.gradle.kts`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
+2. **Shared UX Lexicon:** All strings in `manifest.json`, `sidepanel.html`, `sidepanel.js`, and `meet-content.js` must pass the shared zero-emoji and zero-jargon rules from `contracts/lexicon/ux-rules.json`.
+3. **Version Sync:** `manifest.json` `version` must stay identical to `contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, and `android-app/app/build.gradle.kts`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
 4. **Clean Packaging:** Keep test files (`extension.test.mjs`) and dev notes excluded from release zip packages (handled by `.github/workflows/release.yml`).

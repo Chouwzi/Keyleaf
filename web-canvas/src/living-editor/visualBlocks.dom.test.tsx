@@ -181,8 +181,8 @@ describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & c
       ].join('\n'),
     );
 
-    // Copy Markdown
-    const copyMdBtn = tableCard!.querySelector('button[aria-label="Copy Markdown"]') as HTMLButtonElement;
+    // Copy Table (raw pipe-table text)
+    const copyMdBtn = tableCard!.querySelector('button[aria-label="Copy Table"]') as HTMLButtonElement;
     expect(copyMdBtn).not.toBeNull();
     act(() => {
       copyMdBtn.click();

@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voicenote.local/contracts/seam/playback.schema.json",
+  "title": "VoiceNote Playback Domain Schema",
+  "description": "Lecture-keyed audio playback state, high-frequency playback telemetry, and playback control intents (never exposes nativePlayback flag).",
+  "$defs": {
+    "PlaybackProjection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lectureId", "durationMs", "isPlaying", "speed", "available"],
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "durationMs": { "type": "number", "minimum": 0 },
+        "isPlaying": { "type": "boolean" },
+        "speed": { "type": "number", "exclusiveMinimum": 0 },
+        "available": { "type": "boolean" }
+      }
+    },
+    "PlaybackDeltaPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "durationMs": { "type": "number", "minimum": 0 },
+        "isPlaying": { "type": "boolean" },
+        "speed": { "type": "number", "exclusiveMinimum": 0 },
+        "available": { "type": "boolean" }
+      }
+    },
+    "PlaybackStatePatchFrame": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "reset" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "playback" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/PlaybackProjection" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "kind", "generation", "domain", "patch"],
+          "properties": {
+            "frame": { "const": "state_patch" },
+            "kind": { "const": "delta" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "domain": { "const": "playback" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "patch": { "$ref": "#/$defs/PlaybackDeltaPatch" }
+          }
+        }
+      ]
+    },
+    "PlaybackTelemetryPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lectureId", "positionMs", "durationMs", "isPlaying", "speed"],
+      "properties": {
+        "lectureId": { "type": ["string", "null"] },
+        "positionMs": { "type": "number", "minimum": 0 },
+        "durationMs": { "type": "number", "minimum": 0 },
+        "isPlaying": { "type": "boolean" },
+        "speed": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "PlaybackIntentRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "playback" },
+            "op": { "const": "playback.seek" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "positionMs"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "positionMs": { "type": "number", "minimum": 0 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "playback" },
+            "op": { "const": "playback.togglePlayPause" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "lectureId": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "playback" },
+            "op": { "const": "playback.setSpeed" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["speed"],
+              "properties": {
+                "lectureId": { "type": ["string", "null"] },
+                "speed": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

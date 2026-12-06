@@ -4,8 +4,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import {
+  KOTLIN_MESSAGE_TYPES,
+  WEB_MESSAGE_TYPES,
+  isBridgeEnvelope,
+  isWebMessageType,
+  parseKotlinMessage,
+} from '../../../web-canvas/src/bridge-client/types';
 import { readE2eConfig } from './env';
 import { findEmojiMatches, findJargonViolations } from './ui-audit';
+
+export interface GradleCommandSpec {
+  command: string;
+  args: string[];
+  usesShellWrapper: boolean;
+  windowsVerbatimArguments?: boolean;
+}
 
 export interface GradleRunResult {
   exitCode: number;
@@ -27,6 +41,8 @@ export interface BridgeParityReport {
     blockDeltaVariants: number;
     sanitizedMutations: number;
     modelsChecked: number;
+    hostLinkValidFrames?: number;
+    hostLinkInvalidFrames?: number;
   };
 }
 
@@ -225,27 +241,106 @@ async function withGlobalGradleLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-function runPowershell(
-  command: string,
+const FORBIDDEN_PATH_CHARS = /[\r\n\0\u2018\u2019\u201A\u201B&|<>^%!"`;]/;
+const FORBIDDEN_TASK_CHARS = /[\r\n\0\u2018\u2019\u201A\u201B&|<>^%!"'`;$()[\]{}]/;
+
+function assertSafeGradlePath(label: string, value: string): void {
+  if (!value || !value.trim()) {
+    throw new Error(`Invalid empty ${label} for Gradle invocation`);
+  }
+  if (FORBIDDEN_PATH_CHARS.test(value)) {
+    throw new Error(`Unsafe shell or control character in ${label}: "${value}"`);
+  }
+}
+
+function assertSafeGradleTask(task: string): void {
+  if (!task || !task.trim()) {
+    throw new Error('Invalid empty Gradle task/flag argument');
+  }
+  if (FORBIDDEN_TASK_CHARS.test(task)) {
+    throw new Error(`Unsafe shell or control character in Gradle argument: "${task}"`);
+  }
+}
+
+function psSingleQuote(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`;
+}
+
+export function resolveGradleCommand(options: {
+  androidRoot: string;
+  tasks: string[];
+  platform?: NodeJS.Platform;
+  envSetupPath?: string | null;
+}): GradleCommandSpec {
+  const platform = options.platform ?? process.platform;
+  const androidRoot = options.androidRoot;
+  const tasks = [...options.tasks];
+
+  assertSafeGradlePath('androidRoot', androidRoot);
+  for (const task of tasks) {
+    assertSafeGradleTask(task);
+  }
+
+  if (platform === 'win32') {
+    const defaultEnvSetup = path.resolve(androidRoot, '../scripts/env-setup.ps1');
+    const envSetup =
+      options.envSetupPath !== undefined
+        ? options.envSetupPath
+        : fs.existsSync(defaultEnvSetup)
+          ? defaultEnvSetup
+          : null;
+
+    if (envSetup) {
+      assertSafeGradlePath('envSetupPath', envSetup);
+      const quotedTasks = tasks.map(psSingleQuote).join(' ');
+      return {
+        command: 'pwsh',
+        args: [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `. ${psSingleQuote(envSetup)} | Out-Null; & '.\\gradlew.bat' ${quotedTasks}`,
+        ],
+        usesShellWrapper: true,
+      };
+    }
+
+    const batPath = path.win32.join(androidRoot, 'gradlew.bat');
+    const quotedTaskArgs = tasks.map((t) => `"${t}"`).join(' ');
+    const verbatimCmd = quotedTaskArgs ? `""${batPath}" ${quotedTaskArgs}"` : `""${batPath}""`;
+    return {
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', verbatimCmd],
+      usesShellWrapper: true,
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return {
+    command: path.posix.join(androidRoot.replace(/\\/g, '/'), 'gradlew'),
+    args: tasks,
+    usesShellWrapper: false,
+  };
+}
+
+function spawnGradleSpec(
+  spec: GradleCommandSpec,
   cwd: string,
   timeoutMs: number,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      'pwsh',
-      ['-NoProfile', '-NonInteractive', '-Command', command],
-      {
-        cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    );
+    const child = spawn(spec.command, spec.args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
 
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error(`PowerShell command timed out after ${timeoutMs}ms`));
+      reject(new Error(`Gradle command "${spec.command}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -284,11 +379,15 @@ export function runGradleTask(
     const cfg = readE2eConfig();
     const androidRoot = path.resolve(opts.androidRoot ?? cfg.androidRoot);
     const timeoutMs = opts.timeoutMs ?? 240_000;
-    const envSetupPath = path.resolve(androidRoot, '../scripts/env-setup.ps1');
-    const envPrefix = fs.existsSync(envSetupPath)
-      ? `. "${envSetupPath}" | Out-Null; `
-      : '';
-    const taskArgs = taskList.map((t) => `"${t}"`).join(' ');
+
+    const runSpec = resolveGradleCommand({
+      androidRoot,
+      tasks: [...taskList, '--no-daemon', '--console=plain'],
+    });
+    const stopSpec = resolveGradleCommand({
+      androidRoot,
+      tasks: ['--stop'],
+    });
 
     const started = Date.now();
     let exitCode = 1;
@@ -297,21 +396,13 @@ export function runGradleTask(
     let daemonStopped = false;
 
     try {
-      const res = await runPowershell(
-        `${envPrefix}& ".\\gradlew.bat" ${taskArgs} --no-daemon --console=plain`,
-        androidRoot,
-        timeoutMs,
-      );
+      const res = await spawnGradleSpec(runSpec, androidRoot, timeoutMs);
       exitCode = res.exitCode;
       stdout = res.stdout;
       stderr = res.stderr;
     } finally {
       try {
-        const stopRes = await runPowershell(
-          `${envPrefix}& ".\\gradlew.bat" --stop`,
-          androidRoot,
-          60_000,
-        );
+        const stopRes = await spawnGradleSpec(stopSpec, androidRoot, 60_000);
         daemonStopped = stopRes.exitCode === 0;
       } catch {
         daemonStopped = false;
@@ -328,30 +419,192 @@ export function runGradleTask(
   });
 }
 
-function extractRegexGroups(text: string, regex: RegExp): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(regex)) {
-    if (m[1] !== undefined) out.push(m[1]);
+type JsonSchemaNode = Record<string, unknown>;
+
+function resolveJsonPointer(doc: JsonSchemaNode, pointer: string): JsonSchemaNode | undefined {
+  if (!pointer || pointer === '#') return doc;
+  const parts = pointer.replace(/^#\/?/, '').split('/').filter(Boolean);
+  let curr: unknown = doc;
+  for (const part of parts) {
+    if (
+      typeof curr !== 'object' ||
+      curr === null ||
+      !Object.prototype.hasOwnProperty.call(curr, part)
+    ) {
+      return undefined;
+    }
+    curr = (curr as Record<string, unknown>)[part];
   }
-  return out;
+  return typeof curr === 'object' && curr !== null ? (curr as JsonSchemaNode) : undefined;
 }
 
-function extractEnumBlock(text: string, enumName: string): string {
-  const idx = text.indexOf(`enum class ${enumName}`);
-  if (idx === -1) return '';
-  const openBrace = text.indexOf('{', idx);
-  if (openBrace === -1) return '';
-  let depth = 0;
-  for (let i = openBrace; i < text.length; i++) {
-    if (text[i] === '{') depth++;
-    else if (text[i] === '}') {
-      depth--;
-      if (depth === 0) {
-        return text.slice(openBrace + 1, i);
+function matchesJsonType(value: unknown, expected: string): boolean {
+  if (expected === 'null') return value === null;
+  if (expected === 'array') return Array.isArray(value);
+  if (expected === 'object') return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (expected === 'integer') return typeof value === 'number' && Number.isInteger(value);
+  if (expected === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (expected === 'string') return typeof value === 'string';
+  if (expected === 'boolean') return typeof value === 'boolean';
+  return false;
+}
+
+function validateNodeAgainstSchema(
+  value: unknown,
+  schema: JsonSchemaNode,
+  schemaMap: ReadonlyMap<string, JsonSchemaNode>,
+  currentFile: string,
+  instancePath: string,
+  depth = 0,
+): string[] {
+  if (depth > 64) {
+    return [`${instancePath}: maximum schema recursion depth exceeded`];
+  }
+
+  if (typeof schema.$ref === 'string') {
+    const [refFilePart, refPointerPart] = schema.$ref.split('#');
+    const targetFile = refFilePart ? path.basename(refFilePart) : currentFile;
+    const targetDoc = schemaMap.get(targetFile);
+    if (!targetDoc) {
+      return [`${instancePath}: unresolved schema file "${targetFile}"`];
+    }
+    const targetNode = resolveJsonPointer(targetDoc, refPointerPart ? `#${refPointerPart}` : '#');
+    if (!targetNode) {
+      return [`${instancePath}: unresolved schema pointer "${schema.$ref}"`];
+    }
+    return validateNodeAgainstSchema(value, targetNode, schemaMap, targetFile, instancePath, depth + 1);
+  }
+
+  const errors: string[] = [];
+
+  if ('const' in schema && value !== schema.const) {
+    errors.push(`${instancePath}: expected const ${JSON.stringify(schema.const)}, got ${JSON.stringify(value)}`);
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    errors.push(`${instancePath}: value ${JSON.stringify(value)} not in enum [${schema.enum.join(', ')}]`);
+  }
+
+  if (typeof schema.type === 'string') {
+    if (!matchesJsonType(value, schema.type)) {
+      errors.push(`${instancePath}: expected type "${schema.type}", got ${value === null ? 'null' : typeof value}`);
+      return errors;
+    }
+  } else if (Array.isArray(schema.type)) {
+    const allowed = schema.type as string[];
+    if (!allowed.some((t) => matchesJsonType(value, t))) {
+      errors.push(`${instancePath}: expected type in [${allowed.join('|')}], got ${value === null ? 'null' : typeof value}`);
+      return errors;
+    }
+  }
+
+  if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
+      errors.push(`${instancePath}: string length ${value.length} < minLength ${schema.minLength}`);
+    }
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
+      errors.push(`${instancePath}: string length ${value.length} > maxLength ${schema.maxLength}`);
+    }
+  }
+
+  if (typeof value === 'number') {
+    if (typeof schema.minimum === 'number' && value < schema.minimum) {
+      errors.push(`${instancePath}: value ${value} < minimum ${schema.minimum}`);
+    }
+    if (typeof schema.maximum === 'number' && value > schema.maximum) {
+      errors.push(`${instancePath}: value ${value} > maximum ${schema.maximum}`);
+    }
+    if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) {
+      errors.push(`${instancePath}: value ${value} <= exclusiveMinimum ${schema.exclusiveMinimum}`);
+    }
+  }
+
+  if (Array.isArray(value) && schema.items && typeof schema.items === 'object') {
+    const itemSchema = schema.items as JsonSchemaNode;
+    value.forEach((item, idx) => {
+      errors.push(
+        ...validateNodeAgainstSchema(item, itemSchema, schemaMap, currentFile, `${instancePath}[${idx}]`, depth + 1),
+      );
+    });
+  }
+
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required as string[]) {
+        if (!Object.prototype.hasOwnProperty.call(obj, reqKey)) {
+          errors.push(`${instancePath}: missing required property "${reqKey}"`);
+        }
+      }
+    }
+    const props = (schema.properties ?? {}) as Record<string, JsonSchemaNode>;
+    for (const [k, v] of Object.entries(obj)) {
+      if (Object.prototype.hasOwnProperty.call(props, k)) {
+        errors.push(
+          ...validateNodeAgainstSchema(v, props[k]!, schemaMap, currentFile, `${instancePath}.${k}`, depth + 1),
+        );
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${instancePath}: unexpected additional property "${k}"`);
       }
     }
   }
-  return '';
+
+  if (Array.isArray(schema.oneOf)) {
+    const variants = schema.oneOf as JsonSchemaNode[];
+    let passCount = 0;
+    for (const variant of variants) {
+      const subErrs = validateNodeAgainstSchema(value, variant, schemaMap, currentFile, instancePath, depth + 1);
+      if (subErrs.length === 0) passCount += 1;
+    }
+    if (passCount !== 1) {
+      errors.push(`${instancePath}: expected exactly 1 matching oneOf variant, matched ${passCount}`);
+    }
+  }
+
+  if (Array.isArray(schema.anyOf)) {
+    const variants = schema.anyOf as JsonSchemaNode[];
+    const anyPassed = variants.some(
+      (variant) =>
+        validateNodeAgainstSchema(value, variant, schemaMap, currentFile, instancePath, depth + 1).length === 0,
+    );
+    if (!anyPassed) {
+      errors.push(`${instancePath}: failed all anyOf variants`);
+    }
+  }
+
+  return errors;
+}
+
+function loadSeamSchemaMap(contractsRoot: string): Map<string, JsonSchemaNode> {
+  const seamDir = path.join(contractsRoot, 'seam');
+  const files = [
+    'host-link.schema.json',
+    'notebook.schema.json',
+    'capture.schema.json',
+    'playback.schema.json',
+    'vault.schema.json',
+  ];
+  const map = new Map<string, JsonSchemaNode>();
+  for (const file of files) {
+    const abs = path.join(seamDir, file);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Missing contract schema file: ${abs}`);
+    }
+    map.set(file, JSON.parse(fs.readFileSync(abs, 'utf8')) as JsonSchemaNode);
+  }
+  return map;
+}
+
+export function validateHostLinkFrame(
+  frame: unknown,
+  contractsRoot?: string,
+): { ok: boolean; errors: string[] } {
+  const cfg = readE2eConfig();
+  const root = path.resolve(contractsRoot ?? path.resolve(cfg.appRoot, '../contracts'));
+  const schemaMap = loadSeamSchemaMap(root);
+  const hostLinkSchema = schemaMap.get('host-link.schema.json')!;
+  const errors = validateNodeAgainstSchema(frame, hostLinkSchema, schemaMap, 'host-link.schema.json', '$');
+  return { ok: errors.length === 0, errors };
 }
 
 function findBalancedParenEnd(text: string, openParenIdx: number): number {
@@ -402,166 +655,238 @@ function findBalancedParenEnd(text: string, openParenIdx: number): number {
   return -1;
 }
 
-export function extractKotlinDataClassFields(text: string, className: string): string[] {
-  const re = new RegExp(`\\bdata\\s+class\\s+${className}\\s*\\(`, 'm');
-  const m = text.match(re);
-  if (!m || m.index === undefined) return [];
-  const openIdx = m.index + m[0].length - 1;
-  const closeIdx = findBalancedParenEnd(text, openIdx);
-  if (closeIdx === -1) return [];
-  const params = text.slice(openIdx + 1, closeIdx);
-  return extractRegexGroups(params, /\bval\s+([A-Za-z0-9_]+)\s*:/g);
-}
-
-function extractTsInterfaceFields(text: string, ifaceName: string): string[] {
-  const re = new RegExp(`export interface ${ifaceName}\\s*\\{([\\s\\S]*?)\\n\\}`, 'm');
-  const m = text.match(re);
-  if (!m || m[1] === undefined) return [];
-  return extractRegexGroups(m[1], /^\s*([A-Za-z0-9_]+)\??\s*:/gm);
-}
-
-function extractTsStringArray(text: string, constName: string): string[] {
-  const re = new RegExp(`export const ${constName}\\s*=\\s*\\[([\\s\\S]*?)\\]`, 'm');
-  const m = text.match(re);
-  if (!m || m[1] === undefined) return [];
-  return extractRegexGroups(m[1], /'([^']+)'/g);
-}
-
-function extractTsStringSet(text: string, constName: string): string[] {
-  const re = new RegExp(`const ${constName}[^=]*=\\s*new Set\\(\\[([\\s\\S]*?)\\]\\)`, 'm');
-  const m = text.match(re);
-  if (!m || m[1] === undefined) return [];
-  return extractRegexGroups(m[1], /'([^']+)'/g);
-}
-
-function compareSets(label: string, kotlinVals: string[], tsVals: string[], mismatches: string[]): void {
-  const kSet = new Set(kotlinVals);
-  const tSet = new Set(tsVals);
-  for (const v of kSet) {
-    if (!tSet.has(v)) mismatches.push(`${label}: missing in TS -> "${v}"`);
+function compareSets(label: string, leftVals: readonly string[], rightVals: readonly string[], mismatches: string[]): void {
+  const leftSet = new Set(leftVals);
+  const rightSet = new Set(rightVals);
+  for (const v of leftSet) {
+    if (!rightSet.has(v)) mismatches.push(`${label}: missing in right -> "${v}"`);
   }
-  for (const v of tSet) {
-    if (!kSet.has(v)) mismatches.push(`${label}: missing in Kotlin -> "${v}"`);
+  for (const v of rightSet) {
+    if (!leftSet.has(v)) mismatches.push(`${label}: missing in left -> "${v}"`);
   }
+}
+
+interface BridgeRoundtripVectors {
+  schemaVersion: number;
+  registries: {
+    kotlinMessageTypes: string[];
+    webMessageTypes: string[];
+    blockTypes: string[];
+    blockStatuses: string[];
+    calloutKinds: string[];
+    lectureStatuses: string[];
+    captureStates: string[];
+    appThemes: string[];
+    exportModes: string[];
+    blockDeltaVariants: string[];
+    sanitizedMutationOps: string[];
+    wireModels: string[];
+  };
+  kotlinToWeb: Array<{ id: string; payloadModel: string; envelope: { type: string; requestId?: string | null; payload: Record<string, unknown> } }>;
+  webToKotlin: Array<{ id: string; envelope: { type: string; requestId?: string | null; payload: Record<string, unknown> } }>;
+  sanitizedMutations: Array<Record<string, unknown>>;
+  invalidKotlinToWeb: Array<{ id: string; reason: string; kotlinPayloadModel: string | null; envelope: Record<string, unknown> }>;
+}
+
+interface HostLinkV2Vectors {
+  schemaVersion: number;
+  validFrames: Array<{ id: string; frameType: string; domain: string; frame: unknown }>;
+  invalidFrames: Array<{ id: string; reason: string; frame: unknown }>;
 }
 
 export async function verifyBridgeSchemaParity(
-  opts: { androidRoot?: string; webCanvasRoot?: string } = {},
+  opts: { androidRoot?: string; webCanvasRoot?: string; contractsRoot?: string } = {},
 ): Promise<BridgeParityReport> {
   const cfg = readE2eConfig();
   const androidRoot = path.resolve(opts.androidRoot ?? cfg.androidRoot);
   const webCanvasRoot = path.resolve(opts.webCanvasRoot ?? cfg.appRoot);
-
-  const coreDir = path.join(
-    androidRoot,
-    'core-model/src/main/kotlin/com/voicenote/core/model',
-  );
-  const bridgeKt = fs.readFileSync(path.join(coreDir, 'BridgeModels.kt'), 'utf8');
-  const blockKt = fs.readFileSync(path.join(coreDir, 'BlockModels.kt'), 'utf8');
-  const courseKt = fs.readFileSync(path.join(coreDir, 'CourseLectureModels.kt'), 'utf8');
-  const audioKt = fs.readFileSync(path.join(coreDir, 'AudioModels.kt'), 'utf8');
-  const settingsKt = fs.readFileSync(path.join(coreDir, 'SettingsAndAiModels.kt'), 'utf8');
-  const outboxKt = fs.readFileSync(path.join(coreDir, 'OutboxPatchModels.kt'), 'utf8');
-  const typesTs = fs.readFileSync(path.join(webCanvasRoot, 'src/bridge-client/types.ts'), 'utf8');
+  const contractsRoot = path.resolve(opts.contractsRoot ?? path.resolve(webCanvasRoot, '../contracts'));
 
   const mismatches: string[] = [];
 
-  // 1. BridgeMessageType (8 Kotlin->Web, 23 Web->Kotlin)
-  const webSectionStart = bridgeKt.indexOf('// WebView -> Kotlin');
-  const kotlinSection = webSectionStart !== -1 ? bridgeKt.slice(0, webSectionStart) : bridgeKt;
-  const webSection = webSectionStart !== -1 ? bridgeKt.slice(webSectionStart) : '';
-
-  const ktToWeb = extractRegexGroups(kotlinSection, /const val [A-Z0-9_]+\s*=\s*"([^"]+)"/g);
-  const ktWebToKt = extractRegexGroups(webSection, /const val [A-Z0-9_]+\s*=\s*"([^"]+)"/g);
-  const tsKtToWeb = extractTsStringArray(typesTs, 'KOTLIN_MESSAGE_TYPES');
-  const tsWebToKt = extractTsStringArray(typesTs, 'WEB_MESSAGE_TYPES');
-
-  compareSets('BridgeMessageType(Kotlin->Web)', ktToWeb, tsKtToWeb, mismatches);
-  compareSets('BridgeMessageType(Web->Kotlin)', ktWebToKt, tsWebToKt, mismatches);
-
-  // 2. Wire enums
-  const ktBlockTypes = extractRegexGroups(extractEnumBlock(blockKt, 'BlockType'), /@SerialName\("([^"]+)"\)/g);
-  const tsBlockTypes = extractTsStringSet(typesTs, 'BLOCK_TYPE_SET');
-  compareSets('BlockType', ktBlockTypes, tsBlockTypes, mismatches);
-
-  const ktBlockStatuses = extractRegexGroups(extractEnumBlock(blockKt, 'BlockStatus'), /@SerialName\("([^"]+)"\)/g);
-  const tsBlockStatuses = extractTsStringSet(typesTs, 'BLOCK_STATUS_SET');
-  compareSets('BlockStatus', ktBlockStatuses, tsBlockStatuses, mismatches);
-
-  const ktCalloutKinds = extractRegexGroups(extractEnumBlock(blockKt, 'CalloutKind'), /@SerialName\("([^"]+)"\)/g);
-  const tsCalloutKinds = extractTsStringSet(typesTs, 'CALLOUT_KIND_SET');
-  compareSets('CalloutKind', ktCalloutKinds, tsCalloutKinds, mismatches);
-
-  const ktThemes = extractRegexGroups(extractEnumBlock(settingsKt, 'AppTheme'), /@SerialName\("([^"]+)"\)/g);
-  const tsThemes = extractTsStringSet(typesTs, 'APP_THEME_SET');
-  compareSets('AppTheme', ktThemes, tsThemes, mismatches);
-
-  const ktExportModes = extractRegexGroups(extractEnumBlock(bridgeKt, 'ExportMode'), /@SerialName\("([^"]+)"\)/g);
-  const tsExportModes = extractTsStringSet(typesTs, 'EXPORT_MODE_SET');
-  compareSets('ExportMode', ktExportModes, tsExportModes, mismatches);
-
-  const ktCaptureStates = extractRegexGroups(extractEnumBlock(audioKt, 'CaptureState'), /^\s*([A-Z_]+),?\s*$/gm);
-  const tsCaptureStates = extractTsStringSet(typesTs, 'CAPTURE_STATE_SET');
-  compareSets('CaptureState', ktCaptureStates, tsCaptureStates, mismatches);
-
-  const ktLectureStatuses = extractRegexGroups(extractEnumBlock(courseKt, 'LectureStatus'), /^\s*([A-Z_]+),?\s*$/gm);
-  const tsLectureStatuses = extractTsStringSet(typesTs, 'LECTURE_STATUS_SET');
-  compareSets('LectureStatus', ktLectureStatuses, tsLectureStatuses, mismatches);
-
-  // 3. Sealed BlockDelta & SanitizedBlockMutation
-  const blockDeltaStart = outboxKt.indexOf('sealed interface BlockDelta');
-  const blockDeltaSection = blockDeltaStart !== -1 ? outboxKt.slice(blockDeltaStart) : '';
-  const ktDeltaVariants = extractRegexGroups(blockDeltaSection, /@SerialName\("([^"]+)"\)/g);
-  compareSets('BlockDelta', ktDeltaVariants, ['insert', 'update', 'retract', 'replace'], mismatches);
-
-  const sanitizedStart = outboxKt.indexOf('sealed interface SanitizedBlockMutation');
-  const sanitizedEnd = blockDeltaStart !== -1 ? blockDeltaStart : outboxKt.length;
-  const sanitizedSection =
-    sanitizedStart !== -1 ? outboxKt.slice(sanitizedStart, sanitizedEnd) : '';
-  const ktSanitizedOps = extractRegexGroups(sanitizedSection, /@SerialName\("([^"]+)"\)/g);
+  // 1. Validate contracts/manifest.json & load domain schemas
+  const manifestPath = path.join(contractsRoot, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`Missing contracts manifest at ${manifestPath}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    version: string;
+    protocolVersion: number;
+    frames: string[];
+    domains: string[];
+  };
+  if (manifest.protocolVersion !== 2) {
+    mismatches.push(`contracts/manifest.json protocolVersion expected 2, got ${manifest.protocolVersion}`);
+  }
   compareSets(
-    'SanitizedBlockMutation',
-    ktSanitizedOps,
-    ['append_block', 'insert_after', 'append_lines', 'update_block', 'retract_block'],
+    'HostLink frames',
+    manifest.frames ?? [],
+    ['intent_req', 'intent_res', 'state_patch', 'telemetry'],
+    mismatches,
+  );
+  compareSets(
+    'HostLink domains',
+    manifest.domains ?? [],
+    ['notebook', 'capture', 'playback', 'vault'],
     mismatches,
   );
 
-  // 4. Data class <-> TS interface field parity
-  const modelPairs: Array<{ ktSource: string; ktName: string; tsName: string }> = [
-    { ktSource: courseKt, ktName: 'Course', tsName: 'Course' },
-    { ktSource: courseKt, ktName: 'Lecture', tsName: 'Lecture' },
-    { ktSource: blockKt, ktName: 'NoteBlock', tsName: 'NoteBlock' },
-    { ktSource: blockKt, ktName: 'SearchHit', tsName: 'SearchHit' },
-    { ktSource: settingsKt, ktName: 'AppSettings', tsName: 'AppSettings' },
-    { ktSource: bridgeKt, ktName: 'PermissionStatus', tsName: 'PermissionStatus' },
-    { ktSource: bridgeKt, ktName: 'AudioStatusPayload', tsName: 'AudioStatusPayload' },
-    { ktSource: audioKt, ktName: 'PlaybackProgress', tsName: 'PlaybackProgress' },
-    { ktSource: settingsKt, ktName: 'EndpointHealth', tsName: 'TestConnectionResultPayload' },
-    { ktSource: bridgeKt, ktName: 'HydrateStatePayload', tsName: 'HydrateStatePayload' },
-    { ktSource: bridgeKt, ktName: 'ApplyPatchOpsPayload', tsName: 'ApplyPatchOpsPayload' },
-    { ktSource: bridgeKt, ktName: 'LiveTranscriptPayload', tsName: 'LiveTranscriptPayload' },
-    { ktSource: bridgeKt, ktName: 'SearchResultsPayload', tsName: 'SearchResultsPayload' },
-    { ktSource: bridgeKt, ktName: 'ExportResultPayload', tsName: 'ExportResultPayload' },
-  ];
+  const schemaMap = loadSeamSchemaMap(contractsRoot);
+  const notebookSchema = schemaMap.get('notebook.schema.json')!;
+  const captureSchema = schemaMap.get('capture.schema.json')!;
+  const vaultSchema = schemaMap.get('vault.schema.json')!;
+  const hostLinkSchema = schemaMap.get('host-link.schema.json')!;
 
-  for (const pair of modelPairs) {
-    const ktFields = extractKotlinDataClassFields(pair.ktSource, pair.ktName);
-    const tsFields = extractTsInterfaceFields(typesTs, pair.tsName);
-    compareSets(`${pair.ktName}<->${pair.tsName}`, ktFields, tsFields, mismatches);
+  // 2. Load canonical golden vectors (v1 bridge-roundtrip + v2 host-link)
+  const bridgeVectors = JSON.parse(
+    fs.readFileSync(path.join(contractsRoot, 'golden-vectors/bridge-roundtrip.json'), 'utf8'),
+  ) as BridgeRoundtripVectors;
+  const hostLinkVectors = JSON.parse(
+    fs.readFileSync(path.join(contractsRoot, 'golden-vectors/host-link-v2.json'), 'utf8'),
+  ) as HostLinkV2Vectors;
+
+  // 3. Compare live TypeScript runtime registries against golden-vector registries (zero source scraping)
+  compareSets(
+    'BridgeMessageType(Kotlin->Web)',
+    bridgeVectors.registries.kotlinMessageTypes,
+    KOTLIN_MESSAGE_TYPES,
+    mismatches,
+  );
+  compareSets(
+    'BridgeMessageType(Web->Kotlin)',
+    bridgeVectors.registries.webMessageTypes,
+    WEB_MESSAGE_TYPES,
+    mismatches,
+  );
+
+  // 4. Execute live TypeScript parseKotlinMessage round-trip against every golden vector
+  const coveredKotlinTypes = new Set<string>();
+  for (const vec of bridgeVectors.kotlinToWeb) {
+    const parsed = parseKotlinMessage(JSON.stringify(vec.envelope));
+    if (!parsed) {
+      mismatches.push(`TS parseKotlinMessage rejected valid golden vector "${vec.id}"`);
+      continue;
+    }
+    const roundTripped = JSON.stringify(parsed);
+    const original = JSON.stringify(vec.envelope);
+    if (roundTripped !== original) {
+      mismatches.push(`TS round-trip mismatch for "${vec.id}"`);
+    }
+    coveredKotlinTypes.add(vec.envelope.type);
+  }
+  compareSets('Golden Kotlin->Web coverage', [...coveredKotlinTypes], KOTLIN_MESSAGE_TYPES, mismatches);
+
+  for (const vec of bridgeVectors.webToKotlin) {
+    if (!isBridgeEnvelope(vec.envelope) || !isWebMessageType(vec.envelope.type)) {
+      mismatches.push(`Invalid Web->Kotlin golden vector "${vec.id}"`);
+    }
+    if (parseKotlinMessage(vec.envelope) !== null) {
+      mismatches.push(`Web->Kotlin golden vector "${vec.id}" unexpectedly parsed as Kotlin->Web`);
+    }
+  }
+
+  for (const invalid of bridgeVectors.invalidKotlinToWeb) {
+    if (parseKotlinMessage(JSON.stringify(invalid.envelope)) !== null) {
+      mismatches.push(`TS parseKotlinMessage failed to reject invalid vector "${invalid.id}"`);
+    }
+  }
+
+  // 5. Cross-check domain JSON schemas against canonical registries and security/seam invariants
+  const schemaEnum = (doc: JsonSchemaNode, defName: string): string[] => {
+    const defs = (doc.$defs ?? {}) as Record<string, JsonSchemaNode>;
+    const values = defs[defName]?.enum;
+    return Array.isArray(values) ? (values as string[]) : [];
+  };
+  const schemaBlockDeltaVariants = (): string[] => {
+    const defs = (notebookSchema.$defs ?? {}) as Record<string, JsonSchemaNode>;
+    const oneOf = (defs.BlockDelta?.oneOf ?? []) as JsonSchemaNode[];
+    return oneOf
+      .map((variant) => ((variant.properties as Record<string, JsonSchemaNode> | undefined)?.type?.const as string) ?? '')
+      .filter(Boolean);
+  };
+
+  const blockTypes = schemaEnum(notebookSchema, 'BlockType');
+  const blockStatuses = schemaEnum(notebookSchema, 'BlockStatus');
+  const calloutKinds = schemaEnum(notebookSchema, 'CalloutKind');
+  const lectureStatuses = schemaEnum(notebookSchema, 'LectureStatus');
+  const exportModes = schemaEnum(notebookSchema, 'ExportMode');
+  const captureStates = schemaEnum(captureSchema, 'CaptureState');
+  const appThemes = schemaEnum(vaultSchema, 'AppTheme');
+  const blockDeltaVariants = schemaBlockDeltaVariants();
+
+  compareSets('Schema BlockType', blockTypes, bridgeVectors.registries.blockTypes, mismatches);
+  compareSets('Schema BlockStatus', blockStatuses, bridgeVectors.registries.blockStatuses, mismatches);
+  compareSets('Schema CalloutKind', calloutKinds, bridgeVectors.registries.calloutKinds, mismatches);
+  compareSets('Schema LectureStatus', lectureStatuses, bridgeVectors.registries.lectureStatuses, mismatches);
+  compareSets('Schema ExportMode', exportModes, bridgeVectors.registries.exportModes, mismatches);
+  compareSets('Schema AppTheme', appThemes, bridgeVectors.registries.appThemes, mismatches);
+  compareSets('Schema BlockDelta', blockDeltaVariants, bridgeVectors.registries.blockDeltaVariants, mismatches);
+  compareSets('Schema CaptureState (v2)', captureStates, ['IDLE', 'RECORDING', 'PAUSED', 'FINALIZING'], mismatches);
+
+  const vaultDefs = (vaultSchema.$defs ?? {}) as Record<string, JsonSchemaNode>;
+  const vaultProjProps = Object.keys((vaultDefs.VaultProjection?.properties ?? {}) as Record<string, unknown>);
+  if (vaultProjProps.includes('apiKey') || vaultProjProps.includes('cfAccessClientSecret')) {
+    mismatches.push('VaultProjection schema must never expose raw apiKey or cfAccessClientSecret');
+  }
+  const studioPrefProps = Object.keys((vaultDefs.StudioPreferences?.properties ?? {}) as Record<string, unknown>);
+  compareSets(
+    'StudioPreferences (8 fields)',
+    studioPrefProps,
+    [
+      'summaryStyle',
+      'customSummaryPrompt',
+      'finalReviewDepth',
+      'capturePace',
+      'micSensitivity',
+      'noiseSuppression',
+      'autoRecordMeetings',
+      'saveLocalAudioBackup',
+    ],
+    mismatches,
+  );
+
+  // 6. Validate all HostLink v2 valid & invalid golden frames against contracts/seam/*.schema.json
+  for (const entry of hostLinkVectors.validFrames) {
+    const errs = validateNodeAgainstSchema(entry.frame, hostLinkSchema, schemaMap, 'host-link.schema.json', '$');
+    if (errs.length > 0) {
+      mismatches.push(`HostLink v2 valid frame "${entry.id}" failed schema: ${errs.join('; ')}`);
+    }
+  }
+  for (const entry of hostLinkVectors.invalidFrames) {
+    const errs = validateNodeAgainstSchema(entry.frame, hostLinkSchema, schemaMap, 'host-link.schema.json', '$');
+    if (errs.length === 0) {
+      mismatches.push(`HostLink v2 invalid frame "${entry.id}" (${entry.reason}) unexpectedly passed schema`);
+    }
+  }
+
+  // 7. Verify Kotlin :core-model SerializationContractTest consumes the same canonical bridge-roundtrip.json
+  const kotlinTestPath = path.join(
+    androidRoot,
+    'core-model/src/test/kotlin/com/voicenote/core/model/SerializationContractTest.kt',
+  );
+  if (!fs.existsSync(kotlinTestPath)) {
+    mismatches.push(`Missing Kotlin contract test: ${kotlinTestPath}`);
+  } else {
+    const ktTestSrc = fs.readFileSync(kotlinTestPath, 'utf8');
+    if (!ktTestSrc.includes('contracts/golden-vectors/bridge-roundtrip.json')) {
+      mismatches.push('Kotlin SerializationContractTest.kt does not load contracts/golden-vectors/bridge-roundtrip.json');
+    }
   }
 
   return {
     ok: mismatches.length === 0,
     mismatches,
     checkedCounts: {
-      kotlinToWeb: ktToWeb.length,
-      webToKotlin: ktWebToKt.length,
-      blockTypes: ktBlockTypes.length,
-      blockStatuses: ktBlockStatuses.length,
-      calloutKinds: ktCalloutKinds.length,
-      blockDeltaVariants: ktDeltaVariants.length,
-      sanitizedMutations: ktSanitizedOps.length,
-      modelsChecked: modelPairs.length,
+      kotlinToWeb: KOTLIN_MESSAGE_TYPES.length,
+      webToKotlin: WEB_MESSAGE_TYPES.length,
+      blockTypes: blockTypes.length,
+      blockStatuses: blockStatuses.length,
+      calloutKinds: calloutKinds.length,
+      blockDeltaVariants: blockDeltaVariants.length,
+      sanitizedMutations: bridgeVectors.sanitizedMutations.length,
+      modelsChecked: bridgeVectors.registries.wireModels.length,
+      hostLinkValidFrames: hostLinkVectors.validFrames.length,
+      hostLinkInvalidFrames: hostLinkVectors.invalidFrames.length,
     },
   };
 }

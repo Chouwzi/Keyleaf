@@ -1,114 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 export interface JargonRule {
   term: string;
   pattern: RegExp;
 }
-
-export const BANNED_JARGON_RULES: readonly JargonRule[] = [
-  // Capture / VAD / Audio
-  { term: 'VAD', pattern: /\bVAD\b/i },
-  { term: 'Silero', pattern: /\bSilero\b/i },
-  { term: 'Speech Threshold', pattern: /\bSpeech\s+Threshold\b/i },
-  { term: 'Opus', pattern: /\bOpus\b/i },
-  { term: 'Ogg', pattern: /\bOgg\b/i },
-  { term: 'PCM', pattern: /\bPCM\b/i },
-  { term: 'Codec', pattern: /\bCodecs?\b/i },
-  { term: 'Bitrate', pattern: /\bBitrate\b/i },
-  { term: 'kHz', pattern: /\bkHz\b/i },
-  { term: 'dBFS', pattern: /\bdBFS\b/i },
-  { term: 'RMS', pattern: /\bRMS\b/i },
-  { term: 'HPF', pattern: /\bHPF\b/i },
-  { term: 'AGC', pattern: /\bAGC\b/i },
-  { term: 'isClientSilenced', pattern: /\bisClientSilenced\b/i },
-  { term: 'AudioRecordingCallback', pattern: /\bAudioRecordingCallback\b/i },
-  { term: 'Wake Lock', pattern: /\bWake\s*Lock\b/i },
-  { term: 'Foreground Service', pattern: /\bForeground\s*Service\b/i },
-  { term: 'Freecess', pattern: /\bFreecess\b/i },
-  { term: 'Ring Buffer', pattern: /\bRing\s+Buffer\b/i },
-  { term: 'Buffer', pattern: /\bBuffers?\b/i },
-  { term: 'Fsync', pattern: /\bFsync\b/i },
-  { term: 'Muxer', pattern: /\bMuxer\b/i },
-  { term: 'Audio Bookmark', pattern: /\bAudio\s+Bookmark\b/i },
-
-  // Storage / Sync / Outbox
-  { term: 'FTS5', pattern: /\bFTS5\b/i },
-  { term: 'SQLite', pattern: /\bSQLite\b/i },
-  { term: 'Room', pattern: /\bRoom\b/i },
-  { term: 'WAL', pattern: /\bWAL\b/ },
-  { term: 'Database', pattern: /\bDatabase\b/i },
-  { term: 'Chunk', pattern: /\bChunks?\b/i },
-  { term: 'Segment', pattern: /\bSegments?\b/i },
-  { term: 'Batch', pattern: /\bBatches\b|\bBatch\b/i },
-  { term: 'Outbox', pattern: /\bOutbox\b/i },
-  { term: 'Queue', pattern: /\bQueues?\b/i },
-  { term: 'FIFO', pattern: /\bFIFO\b/i },
-  { term: 'Drainer', pattern: /\bDrainer\b/i },
-  { term: 'CAS', pattern: /\bCAS\b/ },
-  { term: 'Expected Revision', pattern: /\bExpected\s+Revision\b/i },
-  { term: 'Conflict', pattern: /\bConflicts?\b/i },
-  { term: 'Race', pattern: /\bRace\b/i },
-  { term: 'Superseded', pattern: /\bSuperseded\b/i },
-  { term: 'Dead-letter', pattern: /\bDead-letter\b/i },
-
-  // AI / Models / Settings
-  { term: 'Idle Consolidator', pattern: /\bIdle\s+Consolidator\b/i },
-  { term: 'Consolidator', pattern: /\bConsolidator\b/i },
-  { term: 'Single Live Writer', pattern: /\bSingle\s+Live\s+Writer\b/i },
-  { term: 'Live Model', pattern: /\bLive\s+Model\b/i },
-  { term: 'Consolidator Model', pattern: /\bConsolidator\s+Model\b/i },
-  { term: 'Max Tokens', pattern: /\bMax\s+Tokens\b/i },
-  { term: 'Reasoning Tokens', pattern: /\bReasoning\s+Tokens\b/i },
-  { term: 'Token', pattern: /\bTokens?\b/i },
-  { term: 'TTFT', pattern: /\bTTFT\b/i },
-  { term: 'Prompt Hint', pattern: /\bPrompt\s+Hint\b/i },
-  { term: 'Glossary Hint', pattern: /\bGlossary\s+Hint\b/i },
-  { term: 'System Prompt', pattern: /\bSystem\s+Prompt\b/i },
-  { term: 'Context Window', pattern: /\bContext\s+Window\b/i },
-  { term: 'Base URL', pattern: /\bBase\s+URL\b/i },
-  { term: 'Endpoint', pattern: /\bEndpoints?\b/i },
-  { term: 'API Key', pattern: /\bAPI\s+Key\b/i },
-  { term: 'Bearer Token', pattern: /\bBearer\s+Token\b/i },
-  { term: 'Latency', pattern: /\bLatency\b/i },
-  { term: 'Cloudflare Access', pattern: /\bCloudflare\s+Access\b/i },
-  { term: 'CF-Access-Client-Id', pattern: /\bCF-Access-Client-Id\b/i },
-  { term: 'CF-Access-Client-Secret', pattern: /\bCF-Access-Client-Secret\b/i },
-
-  // Web / Bridge / Editor / Errors / Internal States
-  { term: 'WebMessagePort', pattern: /\bWebMessagePort\b/i },
-  { term: 'WebMessage', pattern: /\bWebMessage\b/i },
-  { term: 'Bridge', pattern: /\bBridge\b/i },
-  { term: 'Hydrate', pattern: /\bHydrate\b/i },
-  { term: 'RenderProcessGone', pattern: /\bRenderProcessGone\b/i },
-  { term: 'Draft', pattern: /\bDrafts?\b/i },
-  { term: 'Stable', pattern: /\bStable\b/i },
-  { term: 'Retracted', pattern: /\bRetracted\b/i },
-  { term: 'User Locked', pattern: /\bUser\s+Locked\b/i },
-  { term: 'Markdown', pattern: /\bMarkdown\b/i },
-  { term: 'MD', pattern: /(?<!\.)\bMD\b/i },
-  { term: 'Syntax AST', pattern: /\bSyntax\s+AST\b/i },
-  { term: 'AST', pattern: /\bAST\b/ },
-  { term: 'ProseMirror', pattern: /\bProseMirror\b/i },
-  { term: 'TipTap', pattern: /\bTipTap\b/i },
-  { term: 'NodeView', pattern: /\bNodeView\b/i },
-  { term: 'Atom', pattern: /\bAtom\b/i },
-  { term: 'KaTeX', pattern: /\bKaTeX\b/i },
-  { term: 'Raw TeX', pattern: /\bRaw\s+TeX\b/i },
-  { term: 'LaTeX', pattern: /\bLaTeX\b/i },
-  { term: 'Shiki', pattern: /\bShiki\b/i },
-  { term: 'JSON', pattern: /\bJSON\b/i },
-  { term: 'Schema', pattern: /\bSchema\b/i },
-  { term: 'Payload', pattern: /\bPayloads?\b/i },
-  { term: 'HTTP 500', pattern: /\bHTTP\s*500\b/i },
-  { term: '401', pattern: /\b401\b/ },
-  { term: 'Stacktrace', pattern: /\bStack\s*trace\b/i },
-  { term: 'Exception', pattern: /\bExceptions?\b/i },
-  { term: 'Timeout', pattern: /\bTimeouts?\b/i },
-  { term: 'TLS', pattern: /\bTLS\b/i },
-  { term: 'SSL', pattern: /\bSSL\b/i },
-  { term: 'Certificate', pattern: /\bCertificates?\b/i },
-] as const;
-
-export const BANNED_EMOJI_REGEX =
-  /(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\u{2139}\u{1F1E6}-\u{1F1FF}▶↓🎙🔴✅⚠⚡╰][\u{FE0E}\u{FE0F}]?(?:\u{200D}[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\u{2139}\u{1F1E6}-\u{1F1FF}][\u{FE0E}\u{FE0F}]?)*)|[\u{FE0E}\u{FE0F}\u{200D}]/gu;
 
 export interface TabletViewport {
   name: 'landscape' | 'splitScreen' | 'portrait';
@@ -116,43 +13,82 @@ export interface TabletViewport {
   height: number;
 }
 
-export const TABLET_VIEWPORTS: readonly TabletViewport[] = [
-  { name: 'landscape', width: 1244, height: 780 },
-  { name: 'splitScreen', width: 600, height: 780 },
-  { name: 'portrait', width: 780, height: 1244 },
-] as const;
+interface RawUxRulesFile {
+  version: number;
+  bannedJargon: ReadonlyArray<{
+    term: string;
+    source: string;
+    flags: string;
+    category?: string;
+  }>;
+  bannedEmoji: {
+    source: string;
+    flags: string;
+  };
+  tabletViewports: ReadonlyArray<TabletViewport>;
+  approvedControlText: {
+    readonly appTitle: 'Lecture Notes';
+    readonly emptyHeadline: 'Ready for your first lecture';
+    readonly emptySubtitle: 'Your notes and audio stay saved on this tablet.';
+    readonly emptyCourseHeadline: 'No lectures yet';
+    readonly emptyLectureListening: 'Listening for speech...';
+    readonly newCourse: 'New Course';
+    readonly createCourse: 'Create Course';
+    readonly startLecture: 'Start Lecture';
+    readonly pause: 'Pause';
+    readonly resume: 'Resume';
+    readonly end: 'End';
+    readonly endLectureConfirmTitle: 'End this lecture?';
+    readonly endLectureConfirmAction: 'End Lecture';
+    readonly keepRecording: 'Keep Recording';
+    readonly readMode: 'Read';
+    readonly editMode: 'Edit';
+    readonly jumpToLive: 'Jump to live';
+    readonly liveHearingIdle: 'Listening quietly...';
+    readonly settingsTitle: 'Settings';
+    readonly testConnection: 'Test Connection';
+    readonly serverAddressLabel: 'Server Address';
+    readonly accessKeyLabel: 'Access Key';
+    readonly fastNoteModeLabel: 'Fast Note Mode';
+    readonly deepSummaryModeLabel: 'Deep Summary Mode';
+    readonly privateAccessLabel: 'Private Access';
+    readonly serviceIdLabel: 'Service ID';
+    readonly serviceSecretLabel: 'Service Secret';
+    readonly searchPlaceholder: 'Search notes...';
+    readonly exportButton: 'Export';
+    readonly copyNotes: 'Copy Notes';
+    readonly saveNoteFile: 'Save Note File';
+    readonly missedAudioCard: 'Audio saved — tap to listen';
+  };
+}
 
-export const APPROVED_CONTROL_TEXT = {
-  appTitle: 'Lecture Notes',
-  emptyHeadline: 'Ready for your first lecture',
-  emptySubtitle: 'Your notes and audio stay saved on this tablet.',
-  emptyCourseHeadline: 'No lectures yet',
-  emptyLectureListening: 'Listening for speech...',
-  newCourse: 'New Course',
-  createCourse: 'Create Course',
-  startLecture: 'Start Lecture',
-  pause: 'Pause',
-  resume: 'Resume',
-  end: 'End',
-  endLectureConfirmTitle: 'End this lecture?',
-  endLectureConfirmAction: 'End Lecture',
-  keepRecording: 'Keep Recording',
-  readMode: 'Read',
-  editMode: 'Edit',
-  jumpToLive: 'Jump to live',
-  liveHearingIdle: 'Listening quietly...',
-  settingsTitle: 'Settings',
-  testConnection: 'Test Connection',
-  serverAddressLabel: 'Server Address',
-  accessKeyLabel: 'Access Key',
-  fastNoteModeLabel: 'Fast Note Mode',
-  deepSummaryModeLabel: 'Deep Summary Mode',
-  privateAccessLabel: 'Private Access',
-  serviceIdLabel: 'Service ID',
-  serviceSecretLabel: 'Service Secret',
-  searchPlaceholder: 'Search notes...',
-  exportButton: 'Export',
-  copyNotes: 'Copy Notes',
-  saveNoteFile: 'Save Note File',
-  missedAudioCard: 'Audio saved — tap to listen',
-} as const;
+export const CANONICAL_UX_RULES_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../../contracts/lexicon/ux-rules.json',
+);
+
+const rawRules = JSON.parse(
+  fs.readFileSync(CANONICAL_UX_RULES_PATH, 'utf8'),
+) as RawUxRulesFile;
+
+export const BANNED_JARGON_RULES: readonly JargonRule[] = Object.freeze(
+  rawRules.bannedJargon.map((entry) =>
+    Object.freeze({
+      term: entry.term,
+      pattern: new RegExp(entry.source, entry.flags),
+    }),
+  ),
+);
+
+export const BANNED_EMOJI_REGEX = new RegExp(
+  rawRules.bannedEmoji.source,
+  rawRules.bannedEmoji.flags,
+);
+
+export const TABLET_VIEWPORTS: readonly TabletViewport[] = Object.freeze(
+  rawRules.tabletViewports.map((vp) => Object.freeze({ ...vp })),
+);
+
+export const APPROVED_CONTROL_TEXT = Object.freeze({
+  ...rawRules.approvedControlText,
+});
