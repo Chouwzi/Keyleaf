@@ -39,7 +39,9 @@ export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
   finalReviewDepth: DEFAULT_NOTE_PREFERENCES.finalReviewDepth,
 };
 
-const STORAGE_KEY = 'voicenote_studio_preferences_v1';
+export const STUDIO_PREFERENCES_STORAGE_KEY = 'keyleaf_studio_preferences_v1';
+export const LEGACY_STUDIO_PREFERENCES_STORAGE_KEY = 'voicenote_studio_preferences_v1';
+const STORAGE_KEY = STUDIO_PREFERENCES_STORAGE_KEY;
 const VALID_STYLES: ReadonlySet<string> = new Set(['auto', 'study', 'meeting', 'concise', 'custom']);
 const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
 const VALID_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
@@ -49,9 +51,22 @@ function readStoredPreferences(): StudioPreferences {
     return DEFAULT_STUDIO_PREFERENCES;
   }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    let raw = window.localStorage.getItem(STORAGE_KEY);
+    let fromLegacy = false;
+    if (!raw) {
+      raw = window.localStorage.getItem(LEGACY_STUDIO_PREFERENCES_STORAGE_KEY);
+      fromLegacy = Boolean(raw);
+    }
     if (!raw) return DEFAULT_STUDIO_PREFERENCES;
     const parsed = JSON.parse(raw) as Partial<StudioPreferences>;
+    if (fromLegacy) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, raw);
+        window.localStorage.removeItem(LEGACY_STUDIO_PREFERENCES_STORAGE_KEY);
+      } catch {
+        // Ignore storage quota errors in restricted webviews
+      }
+    }
     const rawMic =
       typeof parsed.micSensitivity === 'number' && Number.isFinite(parsed.micSensitivity)
         ? Math.min(100, Math.max(0, Math.round(parsed.micSensitivity)))
@@ -116,6 +131,7 @@ export function useStudioPreferences(): {
     if (typeof window !== 'undefined') {
       try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+        window.localStorage.removeItem(LEGACY_STUDIO_PREFERENCES_STORAGE_KEY);
       } catch {
         // Ignore storage quota errors in restricted webviews
       }

@@ -6,8 +6,7 @@ description: Keyleaf Agent-First Engineering Constitution, Gitflow Contract, and
 
 Keyleaf is a 4-surface polyglot monorepo built by a **4-developer vibe-coding team**. Every AI agent (Antigravity, Claude Code, Cursor, Copilot, Codex) MUST follow this file as the single source of truth. Keep this file concise (`<= 120` lines); put deep details in scoped `AGENTS.md`, `.agents/skills/`, or `docs/`.
 
-> **Naming Boundary:** Product, brand, docs, packages, skills, and CI are **Keyleaf** (`Chouwzi/Keyleaf`).
-> Android `com.voicenote.*` package/JNI paths remain staged for Slice 2 after open teammate PRs merge.
+> **Naming Boundary:** Product, brand, docs, packages, Android `com.keyleaf.*` (`applicationId = "com.keyleaf.app"`), JNI (`libkeyleaf_opus.so`), skills, and CI are **Keyleaf** (`Chouwzi/Keyleaf`).
 
 ---
 

@@ -513,7 +513,7 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
           startedAt: 1_764_590_400_000,
           endedAt: 1_764_590_700_000,
           durationMs: 300_000,
-          audioPath: '/data/user/0/com.voicenote.app/files/lectures/lec_001/lecture_master.ogg',
+          audioPath: '/data/user/0/com.keyleaf.app/files/lectures/lec_001/lecture_master.ogg',
           status: 'COMPLETED',
         },
       ],

@@ -3,7 +3,8 @@ export interface SavedAnchor {
   blockId: string;
 }
 
-const ANCHOR_STORAGE_KEY = 'voicenote:saved_anchor';
+export const ANCHOR_STORAGE_KEY = 'keyleaf:saved_anchor';
+export const LEGACY_ANCHOR_STORAGE_KEY = 'voicenote:saved_anchor';
 
 function getStorage(): Storage | null {
   try {
@@ -20,7 +21,12 @@ export function readSavedAnchor(): SavedAnchor | null {
   const storage = getStorage();
   if (!storage) return null;
   try {
-    const raw = storage.getItem(ANCHOR_STORAGE_KEY);
+    let raw = storage.getItem(ANCHOR_STORAGE_KEY);
+    let fromLegacy = false;
+    if (!raw) {
+      raw = storage.getItem(LEGACY_ANCHOR_STORAGE_KEY);
+      fromLegacy = Boolean(raw);
+    }
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (
@@ -31,6 +37,14 @@ export function readSavedAnchor(): SavedAnchor | null {
       typeof (parsed as SavedAnchor).blockId === 'string' &&
       (parsed as SavedAnchor).blockId.length > 0
     ) {
+      if (fromLegacy) {
+        try {
+          storage.setItem(ANCHOR_STORAGE_KEY, raw);
+          storage.removeItem(LEGACY_ANCHOR_STORAGE_KEY);
+        } catch {
+          // Ignore storage quota or sandbox restrictions
+        }
+      }
       return {
         lectureId: (parsed as SavedAnchor).lectureId,
         blockId: (parsed as SavedAnchor).blockId,
@@ -47,6 +61,7 @@ export function writeSavedAnchor(lectureId: string, blockId: string): void {
   if (!storage || !lectureId || !blockId) return;
   try {
     storage.setItem(ANCHOR_STORAGE_KEY, JSON.stringify({ lectureId, blockId }));
+    storage.removeItem(LEGACY_ANCHOR_STORAGE_KEY);
   } catch {
     // Ignore storage quota or sandbox restrictions
   }
@@ -63,6 +78,7 @@ export function clearSavedAnchor(lectureId?: string): void {
       }
     }
     storage.removeItem(ANCHOR_STORAGE_KEY);
+    storage.removeItem(LEGACY_ANCHOR_STORAGE_KEY);
   } catch {
     // Ignore storage sandbox restrictions
   }

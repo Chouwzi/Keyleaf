@@ -6,7 +6,7 @@ description: Scoped Agent Rules for Keyleaf android-app (Kotlin 2.2, Gradle 8.14
 
 Read root `AGENTS.md` first. These rules apply to every change inside `android-app/`.
 
-> **Slice 2 Migration Note:** Android Kotlin packages (`com.voicenote.*`), `applicationId`, Room schemas, and JNI C++ symbols remain on `com.voicenote.*` during Slice 1 and will migrate atomically to `com.keyleaf.*` in Slice 2 after open teammate PRs merge.
+> **Package & Native Identity:** Android Kotlin packages (`com.keyleaf.*`), `applicationId = "com.keyleaf.app"`, Room schemas (`com.keyleaf.store.db.NotebookDatabase`), and JNI Opus symbols (`libkeyleaf_opus.so` / `Java_com_keyleaf_audiocapture_opus_OpusNativeBridge_*`) all use the `com.keyleaf` namespace.
 
 ## Toolchain & Native Build Requirements
 - **JDK:** **JDK 21+ HotSpot (Temurin 21 or 23; avoid GraalVM/LibericaNIK)** (`sourceCompatibility` / `targetCompatibility` = Java 21; GraalVM/LibericaNIK breaks AGP `JdkImageTransform`).
@@ -36,4 +36,4 @@ From `android-app/`:
 3. **UX Copy Cleanliness:** Android XML strings and notification copy must remain free of emojis and internal technical jargon (scanned by `tests/e2e/helpers/android-runner.ts` against `contracts/lexicon/ux-rules.json`).
 4. **5-File Version Sync:** Do not hand-edit `versionName` or `versionCode` in `android-app/app/build.gradle.kts` independently; use `node scripts/bump-version.mjs <X.Y.Z>`.
 5. **Zero Secrets:** Never commit `local.properties`, signing keystores (`*.jks`, `*.keystore`, `*.p12`, `*.pfx`), or API tokens.
-6. **Single Inset Seam:** `android-app/app/src/main/kotlin/com/voicenote/app/MainActivity.kt` calls `enableEdgeToEdge()`, pads `rootContainer` with `SystemBarsSync.INSET_TYPES` (`systemBars() or displayCutout() or ime()`), and returns `WindowInsetsCompat.CONSUMED` so Chromium WebView receives `0px` CSS `env(safe-area-inset-*)` without double-padding `web-canvas/src/workspace-views/WorkspaceShell.tsx`. Keep `android-app/app/src/main/kotlin/com/voicenote/app/ui/SystemBarsSync.kt` free of deprecated `window.statusBarColor` / `window.navigationBarColor` assignments.
+6. **Single Inset Seam:** `android-app/app/src/main/kotlin/com/keyleaf/app/MainActivity.kt` calls `enableEdgeToEdge()`, pads `rootContainer` with `SystemBarsSync.INSET_TYPES` (`systemBars() or displayCutout() or ime()`), and returns `WindowInsetsCompat.CONSUMED` so Chromium WebView receives `0px` CSS `env(safe-area-inset-*)` without double-padding `web-canvas/src/workspace-views/WorkspaceShell.tsx`. Keep `android-app/app/src/main/kotlin/com/keyleaf/app/ui/SystemBarsSync.kt` free of deprecated `window.statusBarColor` / `window.navigationBarColor` assignments.

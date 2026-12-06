@@ -664,7 +664,8 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
     delete (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL];
   });
 
-  it('binds strictly to window.__voiceNoteHostLink, sends notebook.ready on start, and validates inbound frames', () => {
+  it('binds strictly to window.__keyleafHostLink, sends notebook.ready on start, and validates inbound frames', () => {
+    expect(ANDROID_HOST_LINK_GLOBAL).toBe('__keyleafHostLink');
     const hostObj = createFakeAndroidWebMessageObject();
     (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL] = hostObj;
 
@@ -707,7 +708,7 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
     expect(hostObj.listenerCount()).toBe(0);
   });
 
-  it('routes createDefaultTransport() through AndroidHostLink when __voiceNoteHostLink is present so NativeBridge works end-to-end', () => {
+  it('routes createDefaultTransport() through AndroidHostLink when __keyleafHostLink is present so NativeBridge works end-to-end', () => {
     const hostObj = createFakeAndroidWebMessageObject();
     (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL] = hostObj;
 

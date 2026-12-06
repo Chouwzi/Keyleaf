@@ -194,7 +194,7 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
         }),
         {
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         },
       );
     }) as unknown as typeof fetch;

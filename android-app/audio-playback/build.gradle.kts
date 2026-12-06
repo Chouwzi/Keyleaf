@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.voicenote.audioplayback"
+    namespace = "com.keyleaf.audioplayback"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 

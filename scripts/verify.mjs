@@ -90,8 +90,7 @@ const VALID_HOOK_EVENTS = new Set([
 
 const EXPECTED_HOST_LINK_FRAMES = ['intent_req', 'intent_res', 'state_patch', 'telemetry'];
 const EXPECTED_HOST_LINK_DOMAINS = ['notebook', 'capture', 'playback', 'vault'];
-// Slice 1 keeps Android package path on com/voicenote/; Slice 2 migrates to com/keyleaf/ atomically.
-const KOTLIN_WIRE_MODELS_PREFIX = 'android-app/core-model/src/main/kotlin/com/voicenote/core/model/';
+const KOTLIN_WIRE_MODELS_PREFIX = 'android-app/core-model/src/main/kotlin/com/keyleaf/core/model/';
 
 let cachedBunCommand = null;
 
@@ -556,12 +555,82 @@ function collectJsonFilesRecursive(dir) {
   return out;
 }
 
-export function checkWireContractSyncDetailed(changedFiles) {
+function stripKotlinPackageAndImports(source) {
+  return source
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => !/^\s*(?:package|import)\s+[\w.`*]+/.test(line))
+    .join('\n')
+    .trim();
+}
+
+function resolveWireSyncBaseRef(repoRoot, env = process.env) {
+  const branch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot);
+  let targetRef = '';
+  if (branch === 'HEAD') {
+    const baseRef = (env.GITHUB_BASE_REF ?? '').trim();
+    if (baseRef) {
+      const originBase = `origin/${baseRef}`;
+      if (runGit(['rev-parse', '--verify', originBase], repoRoot)) targetRef = originBase;
+    }
+    if (!targetRef && runGit(['rev-parse', '--verify', 'HEAD^1'], repoRoot)) {
+      return 'HEAD^1';
+    }
+  } else if (branch && branch !== 'main' && branch !== 'develop') {
+    if (runGit(['rev-parse', '--verify', 'origin/develop'], repoRoot)) {
+      targetRef = 'origin/develop';
+    }
+  }
+  if (targetRef) {
+    const mergeBase = runGit(['merge-base', targetRef, 'HEAD'], repoRoot);
+    if (mergeBase) return mergeBase;
+    return targetRef;
+  }
+  return runGit(['rev-parse', '--verify', 'HEAD'], repoRoot) ? 'HEAD' : '';
+}
+
+function isPureKotlinPackageRelocation(relPath, repoRoot, baseRef, baseKotlinFiles) {
+  const newAbs = path.join(repoRoot, relPath);
+  if (!fs.existsSync(newAbs)) return false;
+  const baseName = path.posix.basename(relPath);
+  const candidates = baseKotlinFiles.filter(
+    (oldRel) =>
+      oldRel !== relPath &&
+      path.posix.basename(oldRel) === baseName &&
+      !fs.existsSync(path.join(repoRoot, oldRel)),
+  );
+  if (candidates.length !== 1) return false;
+
+  const oldContent = runGit(['show', `${baseRef}:${candidates[0]}`], repoRoot);
+  if (!oldContent) return false;
+  const newContent = fs.readFileSync(newAbs, 'utf8');
+  return stripKotlinPackageAndImports(oldContent) === stripKotlinPackageAndImports(newContent);
+}
+
+export function checkWireContractSyncDetailed(changedFiles, { repoRoot = null, env = process.env } = {}) {
   const failures = [];
   const warnings = [];
   const touchedWebTypes = changedFiles.includes('web-canvas/src/bridge-client/types.ts');
-  const touchedKotlinWireModels = changedFiles.some((f) => f.startsWith(KOTLIN_WIRE_MODELS_PREFIX));
+  const changedKotlinWireFiles = changedFiles.filter((f) => f.startsWith(KOTLIN_WIRE_MODELS_PREFIX));
   const touchedSeamSchemas = changedFiles.some((f) => f.startsWith('contracts/seam/'));
+
+  let touchedKotlinWireModels = changedKotlinWireFiles.length > 0;
+  if (touchedKotlinWireModels && !touchedWebTypes && repoRoot) {
+    const baseRef = resolveWireSyncBaseRef(repoRoot, env);
+    if (baseRef) {
+      const treeRaw = runGit(
+        ['ls-tree', '-r', '--name-only', baseRef, '--', 'android-app/core-model/src/main/kotlin/'],
+        repoRoot,
+      );
+      const baseKotlinFiles = treeRaw ? treeRaw.split(/\r?\n/).filter(Boolean) : [];
+      if (
+        baseKotlinFiles.length > 0 &&
+        changedKotlinWireFiles.every((f) => isPureKotlinPackageRelocation(f, repoRoot, baseRef, baseKotlinFiles))
+      ) {
+        touchedKotlinWireModels = false;
+      }
+    }
+  }
 
   if (touchedWebTypes && !touchedKotlinWireModels) {
     failures.push(
@@ -582,8 +651,8 @@ export function checkWireContractSyncDetailed(changedFiles) {
   return { failures, warnings };
 }
 
-export function checkWireContractSync(changedFiles) {
-  return checkWireContractSyncDetailed(changedFiles).failures;
+export function checkWireContractSync(changedFiles, opts) {
+  return checkWireContractSyncDetailed(changedFiles, opts).failures;
 }
 
 export function runContractsAudit(repoRoot = REPO_ROOT, changedFiles = null) {
@@ -750,7 +819,9 @@ export function runContractsAudit(repoRoot = REPO_ROOT, changedFiles = null) {
 
   // 6. Hard-fail TS <-> Kotlin wire-contract drift + advisory warning for contracts/seam/ changes
   const activeChanged = changedFiles ?? getChangedFiles(repoRoot);
-  const wireSync = checkWireContractSyncDetailed(activeChanged);
+  const wireSync = checkWireContractSyncDetailed(activeChanged, {
+    repoRoot: changedFiles === null ? repoRoot : null,
+  });
   failures.push(...wireSync.failures);
   warnings.push(...wireSync.warnings);
 

@@ -12,13 +12,18 @@ interface E2eWindowHooks extends Window {
   __e2eNativeDialogCalls?: string[];
   __e2eOutboundMessages?: WebToKotlinMessage[];
   __e2eCapturedPorts?: MessagePort[];
-  __voiceNoteNative?: {
+  __keyleafNative?: {
     postMessage: (raw: string) => void;
   };
-  __voiceNoteMock?: {
+  __keyleafHostLink?: {
+    postMessage: (raw: string) => void;
+    addEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void;
+    removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void;
+  };
+  __keyleafMock?: {
     pushKotlinMessage?: (envelope: KotlinToWebMessage) => void;
   };
-  __VOICENOTE_BRIDGE_MOCK__?: {
+  __KEYLEAF_BRIDGE_MOCK__?: {
     dispatch?: (envelope: KotlinToWebMessage) => void;
   };
 }
@@ -75,8 +80,8 @@ export class BridgeDriver {
       wrapDialog('confirm', false);
       wrapDialog('prompt', null);
 
-      if (!w.__voiceNoteNative) {
-        w.__voiceNoteNative = {
+      if (!w.__keyleafNative) {
+        w.__keyleafNative = {
           postMessage: (raw: string) => {
             recordOutbound(raw);
           },
@@ -126,13 +131,13 @@ export class BridgeDriver {
   async injectEnvelope(envelope: KotlinToWebMessage): Promise<void> {
     await this.page.evaluate((env) => {
       const w = window as unknown as E2eWindowHooks;
-      if (w.__VOICENOTE_BRIDGE_MOCK__?.dispatch) {
-        w.__VOICENOTE_BRIDGE_MOCK__.dispatch(env);
+      if (w.__KEYLEAF_BRIDGE_MOCK__?.dispatch) {
+        w.__KEYLEAF_BRIDGE_MOCK__.dispatch(env);
         return;
       }
 
-      if (w.__voiceNoteMock?.pushKotlinMessage) {
-        w.__voiceNoteMock.pushKotlinMessage(env);
+      if (w.__keyleafMock?.pushKotlinMessage) {
+        w.__keyleafMock.pushKotlinMessage(env);
         return;
       }
 

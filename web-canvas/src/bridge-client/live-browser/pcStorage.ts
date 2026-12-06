@@ -19,13 +19,17 @@ import type {
   SearchHit,
 } from '../types';
 
-export const PC_NOTEBOOK_STORAGE_KEY = 'voicenote:pc:notebook:v1';
-export const PC_SECRETS_SESSION_KEY = 'voicenote:pc:secrets:v1';
+export const PC_NOTEBOOK_STORAGE_KEY = 'keyleaf:pc:notebook:v1';
+export const LEGACY_PC_NOTEBOOK_STORAGE_KEY = 'voicenote:pc:notebook:v1';
+export const PC_SECRETS_SESSION_KEY = 'keyleaf:pc:secrets:v1';
+export const LEGACY_PC_SECRETS_SESSION_KEY = 'voicenote:pc:secrets:v1';
 export const PC_NOTEBOOK_SCHEMA_VERSION = 2;
 
 const STORAGE_KEY = PC_NOTEBOOK_STORAGE_KEY;
-const STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
-const AUDIO_DB_NAME = 'voicenote_pc_audio';
+export const STUDIO_PREFS_STORAGE_KEY = 'keyleaf_studio_preferences_v1';
+export const LEGACY_STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
+const AUDIO_DB_NAME = 'keyleaf_pc_audio';
+const LEGACY_AUDIO_DB_NAME = 'voicenote_pc_audio';
 const AUDIO_STORE_NAME = 'lecture_audio';
 const DEFAULT_MIC_SENSITIVITY = 75;
 
@@ -55,11 +59,30 @@ function resolveDefaultStorage(storage?: Storage | null): Storage | null {
   return null;
 }
 
+function readRawStudioPreferences(target: Storage): string | null {
+  const current = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+  if (current !== null) return current;
+  const legacy = target.getItem(LEGACY_STUDIO_PREFS_STORAGE_KEY);
+  if (legacy !== null) {
+    try {
+      JSON.parse(legacy);
+      if (typeof target.setItem === 'function') {
+        target.setItem(STUDIO_PREFS_STORAGE_KEY, legacy);
+        target.removeItem?.(LEGACY_STUDIO_PREFS_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore parse or read-only storage errors during best-effort migration
+    }
+    return legacy;
+  }
+  return null;
+}
+
 export function readStoredNotePreferences(storage?: Storage | null): NoteCapturePreferences {
   const target = resolveDefaultStorage(storage);
   if (!target) return { ...DEFAULT_NOTE_PREFERENCES };
   try {
-    const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+    const raw = readRawStudioPreferences(target);
     if (!raw) return { ...DEFAULT_NOTE_PREFERENCES };
     return normalizeNoteCapturePreferences(JSON.parse(raw) as Partial<NoteCapturePreferences>);
   } catch {
@@ -76,7 +99,7 @@ export function readStoredStudioCapturePreferences(
   let micSensitivity = DEFAULT_MIC_SENSITIVITY;
   if (target) {
     try {
-      const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+      const raw = readRawStudioPreferences(target);
       if (raw) {
         const parsed = JSON.parse(raw) as {
           noiseSuppression?: unknown;
@@ -153,9 +176,22 @@ function stripSettingsSecrets(settings: AppSettings): NonSecretAppSettings {
 function readSessionSecrets(secretStorage: Storage | null): Partial<SessionSecrets> {
   if (!secretStorage) return {};
   try {
-    const raw = secretStorage.getItem(PC_SECRETS_SESSION_KEY);
+    let raw = secretStorage.getItem(PC_SECRETS_SESSION_KEY);
+    let fromLegacy = false;
+    if (!raw) {
+      raw = secretStorage.getItem(LEGACY_PC_SECRETS_SESSION_KEY);
+      fromLegacy = Boolean(raw);
+    }
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Partial<SessionSecrets>;
+    if (fromLegacy && typeof secretStorage.setItem === 'function') {
+      try {
+        secretStorage.setItem(PC_SECRETS_SESSION_KEY, raw);
+        secretStorage.removeItem?.(LEGACY_PC_SECRETS_SESSION_KEY);
+      } catch {
+        // Ignore restricted sessionStorage errors during one-time migration
+      }
+    }
     return {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : undefined,
       cfAccessClientSecret:
@@ -176,9 +212,11 @@ function writeSessionSecrets(
   try {
     if (!secrets.apiKey && !secrets.cfAccessClientSecret) {
       secretStorage.removeItem(PC_SECRETS_SESSION_KEY);
+      secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
       return;
     }
     secretStorage.setItem(PC_SECRETS_SESSION_KEY, JSON.stringify(secrets));
+    secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
   } catch {
     // Gracefully degrade to in-memory secrets when sessionStorage is unavailable
   }
@@ -248,13 +286,19 @@ export class PcNotebookStore {
           ? null
           : resolveSafeBrowserStorage('sessionStorage');
     this.defaultSettings = createDefaultPcSettings(options.isDevOrTest);
-    const { state, needsPersist, needsSecretPersist } = this.loadInitialState();
+    const { state, needsPersist, needsSecretPersist, removeLegacyNotebookKey } =
+      this.loadInitialState();
     this.state = state;
     if (needsSecretPersist) {
       this.persistSecrets();
     }
-    if (needsPersist) {
-      this.persist();
+    const persisted = needsPersist ? this.persist() : false;
+    if (removeLegacyNotebookKey && persisted) {
+      try {
+        this.storage?.removeItem?.(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors during legacy key cleanup
+      }
     }
   }
 
@@ -262,12 +306,18 @@ export class PcNotebookStore {
     state: PersistedNotebookState;
     needsPersist: boolean;
     needsSecretPersist: boolean;
+    removeLegacyNotebookKey: boolean;
   } {
     const sessionSecrets = readSessionSecrets(this.secretStorage);
 
     if (this.storage) {
       try {
-        const raw = this.storage.getItem(STORAGE_KEY);
+        let raw = this.storage.getItem(STORAGE_KEY);
+        let loadedFromLegacyKey = false;
+        if (!raw) {
+          raw = this.storage.getItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
+          loadedFromLegacyKey = Boolean(raw);
+        }
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<PersistedNotebookState>;
           if (parsed && Array.isArray(parsed.courses) && Array.isArray(parsed.lectures)) {
@@ -342,8 +392,9 @@ export class PcNotebookStore {
                 },
                 revision: typeof parsed.revision === 'number' ? parsed.revision : 1,
               },
-              needsPersist: needsSchemaMigration || hasLegacyLocalSecrets,
+              needsPersist: needsSchemaMigration || hasLegacyLocalSecrets || loadedFromLegacyKey,
               needsSecretPersist,
+              removeLegacyNotebookKey: loadedFromLegacyKey,
             };
           }
         }
@@ -376,6 +427,7 @@ export class PcNotebookStore {
       },
       needsPersist: false,
       needsSecretPersist: false,
+      removeLegacyNotebookKey: false,
     };
   }
 
@@ -386,8 +438,8 @@ export class PcNotebookStore {
     });
   }
 
-  private persist(): void {
-    if (!this.storage) return;
+  private persist(): boolean {
+    if (!this.storage) return false;
     try {
       const sanitized: StoredNotebookPayload = {
         schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
@@ -401,8 +453,10 @@ export class PcNotebookStore {
         revision: this.state.revision,
       };
       this.storage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
+      return true;
     } catch {
       // Ignore quota errors
+      return false;
     }
   }
 
@@ -728,21 +782,87 @@ export class PcNotebookStore {
   }
 }
 
-function openAudioDatabase(): Promise<IDBDatabase | null> {
+function openAudioDatabase(
+  dbName: string = AUDIO_DB_NAME,
+  createStore = true,
+): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(AUDIO_DB_NAME, 1);
+      const req = createStore ? indexedDB.open(dbName, 1) : indexedDB.open(dbName);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
+        if (createStore && !db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
           db.createObjectStore(AUDIO_STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!createStore && !db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
+          db.close();
+          resolve(null);
+          return;
+        }
+        resolve(db);
+      };
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
+    }
+  });
+}
+
+async function openLegacyAudioDatabaseIfPresent(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return null;
+  if (typeof indexedDB.databases === 'function') {
+    try {
+      const dbs = await indexedDB.databases();
+      if (!dbs.some((entry) => entry.name === LEGACY_AUDIO_DB_NAME)) {
+        return null;
+      }
+    } catch {
+      // Fall through to open check when databases() is unavailable/restricted
+    }
+  }
+  return openAudioDatabase(LEGACY_AUDIO_DB_NAME, false);
+}
+
+function readAudioBlobFromDb(db: IDBDatabase, lectureId: string): Promise<Blob | null> {
+  return new Promise<Blob | null>((resolve) => {
+    try {
+      const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
+      const req = tx.objectStore(AUDIO_STORE_NAME).get(lectureId);
+      req.onsuccess = () => {
+        db.close();
+        resolve(req.result instanceof Blob ? req.result : null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+function deleteAudioBlobFromDb(db: IDBDatabase, lectureId: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
+      tx.objectStore(AUDIO_STORE_NAME).delete(lectureId);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
     }
   });
 }
@@ -769,35 +889,35 @@ export async function savePcAudioBlob(lectureId: string, blob: Blob): Promise<vo
 
 export async function loadPcAudioBlob(lectureId: string): Promise<Blob | null> {
   const db = await openAudioDatabase();
-  if (!db) return memoryAudioBlobs.get(lectureId) ?? null;
-  return new Promise<Blob | null>((resolve) => {
-    const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
-    const req = tx.objectStore(AUDIO_STORE_NAME).get(lectureId);
-    req.onsuccess = () => {
-      db.close();
-      resolve(req.result instanceof Blob ? req.result : (memoryAudioBlobs.get(lectureId) ?? null));
-    };
-    req.onerror = () => {
-      db.close();
-      resolve(memoryAudioBlobs.get(lectureId) ?? null);
-    };
-  });
+  if (db) {
+    const primary = await readAudioBlobFromDb(db, lectureId);
+    if (primary) return primary;
+  }
+  const inMemory = memoryAudioBlobs.get(lectureId);
+  if (inMemory) return inMemory;
+
+  const legacyDb = await openLegacyAudioDatabaseIfPresent();
+  if (!legacyDb) return null;
+  const legacyBlob = await readAudioBlobFromDb(legacyDb, lectureId);
+  if (legacyBlob) {
+    await savePcAudioBlob(lectureId, legacyBlob);
+    const cleanupDb = await openLegacyAudioDatabaseIfPresent();
+    if (cleanupDb) {
+      await deleteAudioBlobFromDb(cleanupDb, lectureId);
+    }
+    return legacyBlob;
+  }
+  return null;
 }
 
 export async function deletePcAudioBlob(lectureId: string): Promise<void> {
   memoryAudioBlobs.delete(lectureId);
   const db = await openAudioDatabase();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-    tx.objectStore(AUDIO_STORE_NAME).delete(lectureId);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      resolve();
-    };
-  });
+  if (db) {
+    await deleteAudioBlobFromDb(db, lectureId);
+  }
+  const legacyDb = await openLegacyAudioDatabaseIfPresent();
+  if (legacyDb) {
+    await deleteAudioBlobFromDb(legacyDb, lectureId);
+  }
 }

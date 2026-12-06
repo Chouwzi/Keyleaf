@@ -4,6 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
 import type { RefinementStatus, TransportPort } from '../bridge-client/transport';
+import {
+  LEGACY_STUDIO_PREFERENCES_STORAGE_KEY,
+  STUDIO_PREFERENCES_STORAGE_KEY,
+} from './useStudioPreferences';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -133,7 +137,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       instructionsInput.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
-    const saved = JSON.parse(window.localStorage.getItem('voicenote_studio_preferences_v1') ?? '{}') as {
+    const saved = JSON.parse(window.localStorage.getItem('keyleaf_studio_preferences_v1') ?? '{}') as {
       summaryStyle?: string;
       customSummaryPrompt?: string;
     };
@@ -186,7 +190,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       saveBtn!.click();
     });
 
-    const saved = JSON.parse(window.localStorage.getItem('voicenote_studio_preferences_v1') ?? '{}') as {
+    const saved = JSON.parse(window.localStorage.getItem('keyleaf_studio_preferences_v1') ?? '{}') as {
       finalReviewDepth?: string;
     };
     expect(saved.finalReviewDepth).toBe('standard');
@@ -237,5 +241,25 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
     expect(el.querySelector('header[data-studio-header="desktop"]')!.textContent).not.toContain(
       'Full session reviewed',
     );
+  });
+
+  it('migrates legacy studio preferences key into keyleaf_studio_preferences_v1 on first mount', () => {
+    window.localStorage.setItem(
+      LEGACY_STUDIO_PREFERENCES_STORAGE_KEY,
+      JSON.stringify({
+        summaryStyle: 'meeting',
+        finalReviewDepth: 'thorough',
+      }),
+    );
+    mockViewportWidth(1440);
+    mountShellWithRefinementHook();
+
+    const migratedRaw = window.localStorage.getItem(STUDIO_PREFERENCES_STORAGE_KEY);
+    expect(migratedRaw).not.toBeNull();
+    expect(JSON.parse(migratedRaw ?? '{}')).toMatchObject({
+      summaryStyle: 'meeting',
+      finalReviewDepth: 'thorough',
+    });
+    expect(window.localStorage.getItem(LEGACY_STUDIO_PREFERENCES_STORAGE_KEY)).toBeNull();
   });
 });

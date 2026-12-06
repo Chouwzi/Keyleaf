@@ -23,7 +23,7 @@ import type {
   WebToKotlinMessage,
 } from './types';
 
-export const ANDROID_HOST_LINK_GLOBAL = '__voiceNoteHostLink';
+export const ANDROID_HOST_LINK_GLOBAL = '__keyleafHostLink';
 const MAX_PENDING_OUTBOUND = 256;
 
 export interface AndroidWebMessageObject {

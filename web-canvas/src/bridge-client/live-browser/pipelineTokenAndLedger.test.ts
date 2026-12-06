@@ -77,7 +77,7 @@ describe('Track B: Default Standard Final Review Depth & Honest Thorough Escalat
     expect(
       readStoredNotePreferences(
         makeMemStorage({
-          voicenote_studio_preferences_v1: JSON.stringify({ summaryStyle: 'study' }),
+          keyleaf_studio_preferences_v1: JSON.stringify({ summaryStyle: 'study' }),
         }),
       ).finalReviewDepth,
     ).toBe('standard');

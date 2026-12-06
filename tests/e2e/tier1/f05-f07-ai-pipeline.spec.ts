@@ -640,14 +640,14 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
     test.setTimeout(240_000);
     const cfg = readE2eConfig();
     const repoKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/port/NotebookRepository.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/port/NotebookRepository.kt'),
       'utf8',
     );
     expect(repoKt).toContain('commitLivePatchBatch');
     expect(repoKt).toContain('applyUserEdit');
 
     const patchModelsKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/model/OutboxPatchModels.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/model/OutboxPatchModels.kt'),
       'utf8',
     );
     expect(patchModelsKt).toContain('skippedUserLockedIds');

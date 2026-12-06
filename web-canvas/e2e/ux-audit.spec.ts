@@ -130,7 +130,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
 
     // Seed demo workspace and check Light + Dark themes
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { seedDemoWorkspace: () => void } }).__voiceNoteMock.seedDemoWorkspace();
+      (window as unknown as { __keyleafMock: { seedDemoWorkspace: () => void } }).__keyleafMock.seedDemoWorkspace();
     });
     await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
     await auditCurrentSurface(page, false);
