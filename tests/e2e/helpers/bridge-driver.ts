@@ -7,18 +7,27 @@ import type {
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 
+type MessageListener = (event: MessageEvent) => void;
+
+interface E2eHostLinkObject {
+  postMessage: (raw: string) => void;
+  addEventListener: (type: 'message', listener: MessageListener) => void;
+  removeEventListener: (type: 'message', listener: MessageListener) => void;
+}
+
+interface E2eHostLinkShimController {
+  injectLegacyEnvelope: (envelope: KotlinToWebMessage) => void;
+}
+
 interface E2eWindowHooks extends Window {
   __e2eInitInstalled?: boolean;
   __e2eNativeDialogCalls?: string[];
   __e2eOutboundMessages?: WebToKotlinMessage[];
   __e2eCapturedPorts?: MessagePort[];
+  __keyleafHostLink?: E2eHostLinkObject;
+  __e2eHostLinkShim?: E2eHostLinkShimController;
   __keyleafNative?: {
     postMessage: (raw: string) => void;
-  };
-  __keyleafHostLink?: {
-    postMessage: (raw: string) => void;
-    addEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void;
-    removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void;
   };
   __keyleafMock?: {
     pushKotlinMessage?: (envelope: KotlinToWebMessage) => void;
@@ -80,6 +89,661 @@ export class BridgeDriver {
       wrapDialog('confirm', false);
       wrapDialog('prompt', null);
 
+      /**
+       * Temporary Phase 1A.3c-2 legacy-envelope <-> 4-frame HostLink shim.
+       * Installed ONLY inside Playwright's test browser via addInitScript so production
+       * Android WebView and web builds never expose test hooks. Deleted in PR 1A.3d.
+       */
+      const hostListeners = new Set<MessageListener>();
+      const generations = {
+        notebook: 0,
+        capture: 0,
+        playback: 0,
+        vault: 0,
+      };
+      let lastTheme: AppTheme = 'light';
+      let lastSettings = {
+        baseUrl: '',
+        apiKey: '',
+        liveModel: '',
+        consolidatorModel: '',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+        theme: 'light' as AppTheme,
+      };
+      let lastPreferences: Record<string, unknown> = {
+        summaryStyle: 'auto',
+        customSummaryPrompt: '',
+        finalReviewDepth: 'thorough',
+        capturePace: 'balanced',
+        micSensitivity: 75,
+        noiseSuppression: true,
+        autoRecordMeetings: true,
+        saveLocalAudioBackup: false,
+      };
+      let lastCapture = {
+        lectureId: null as string | null,
+        captureState: 'IDLE',
+        pendingChunks: 0,
+        isSilenced: false,
+      };
+      let lastPlayback = {
+        lectureId: null as string | null,
+        durationMs: 0,
+        isPlaying: false,
+        speed: 1.0,
+      };
+      let lastSearchIntentId: string | null = null;
+      let lastTestIntentId: string | null = null;
+      let lastExportIntentId: string | null = null;
+
+      const emitHostFrame = (frame: Record<string, unknown>) => {
+        const serialized = JSON.stringify(frame);
+        const event = new MessageEvent('message', { data: serialized });
+        for (const listener of [...hostListeners]) {
+          try {
+            listener(event);
+          } catch {
+            // Keep delivering frames to remaining listeners
+          }
+        }
+      };
+
+      const emitReplyOk = (intentId: string, data?: unknown) => {
+        emitHostFrame(
+          data !== undefined
+            ? { frame: 'intent_res', intentId, ok: true, data }
+            : { frame: 'intent_res', intentId, ok: true },
+        );
+      };
+
+      const mergeSettingsFromVaultIntent = (
+        payload: Record<string, unknown>,
+      ): Record<string, unknown> => {
+        const cfg =
+          payload.config && typeof payload.config === 'object'
+            ? (payload.config as Record<string, unknown>)
+            : {};
+        const sec =
+          payload.writeOnlySecrets && typeof payload.writeOnlySecrets === 'object'
+            ? (payload.writeOnlySecrets as Record<string, unknown>)
+            : undefined;
+        const next: Record<string, unknown> = {
+          ...lastSettings,
+          baseUrl: typeof cfg.baseUrl === 'string' ? cfg.baseUrl : lastSettings.baseUrl,
+          liveModel: typeof cfg.liveModel === 'string' ? cfg.liveModel : lastSettings.liveModel,
+          consolidatorModel:
+            typeof cfg.consolidatorModel === 'string'
+              ? cfg.consolidatorModel
+              : lastSettings.consolidatorModel,
+          cfAccessClientId:
+            typeof cfg.cfAccessClientId === 'string'
+              ? cfg.cfAccessClientId
+              : lastSettings.cfAccessClientId,
+          apiKey:
+            sec && sec.apiKey === null
+              ? ''
+              : sec && typeof sec.apiKey === 'string'
+                ? sec.apiKey
+                : lastSettings.apiKey,
+          cfAccessClientSecret:
+            sec && sec.cfAccessClientSecret === null
+              ? ''
+              : sec && typeof sec.cfAccessClientSecret === 'string'
+                ? sec.cfAccessClientSecret
+                : lastSettings.cfAccessClientSecret,
+          theme: lastTheme,
+        };
+        if (sec && sec.apiKey === null) {
+          next.clearApiKey = true;
+        }
+        if (sec && sec.cfAccessClientSecret === null) {
+          next.clearCfAccessSecret = true;
+        }
+        return next;
+      };
+
+      const handleHostIntentRequest = (raw: string) => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object') return;
+        const req = parsed as {
+          frame?: unknown;
+          intentId?: unknown;
+          op?: unknown;
+          payload?: Record<string, unknown>;
+        };
+        if (req.frame !== 'intent_req' || typeof req.op !== 'string' || typeof req.intentId !== 'string') {
+          recordOutbound(parsed);
+          return;
+        }
+        const intentId = req.intentId;
+        const p = req.payload && typeof req.payload === 'object' ? req.payload : {};
+
+        switch (req.op) {
+          case 'notebook.ready':
+            recordOutbound({
+              type: 'Ready',
+              payload: { anchorBlockId: (p.anchorBlockId as string | null | undefined) ?? null },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.selectCourse':
+            recordOutbound({ type: 'SelectCourse', payload: { courseId: p.courseId } });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.saveCourse':
+            recordOutbound({
+              type: 'SaveCourse',
+              payload: {
+                id: p.id ?? null,
+                title: p.title,
+                colorHex: p.colorHex,
+                glossaryHint: p.glossaryHint ?? '',
+              },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.deleteCourse':
+            recordOutbound({ type: 'DeleteCourse', payload: { courseId: p.courseId } });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.selectLecture':
+            recordOutbound({ type: 'SelectLecture', payload: { lectureId: p.lectureId } });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.deleteLecture':
+            recordOutbound({ type: 'DeleteLecture', payload: { lectureId: p.lectureId } });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.editBlock':
+            recordOutbound({ type: 'UserEditBlock', payload: p });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.createBlock':
+            recordOutbound({ type: 'UserCreateBlock', payload: p });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.deleteBlock':
+            recordOutbound({ type: 'UserDeleteBlock', payload: p });
+            emitReplyOk(intentId);
+            return;
+          case 'notebook.search': {
+            const query = typeof p.query === 'string' ? p.query : '';
+            recordOutbound({ type: 'SearchQuery', payload: { query } });
+            if (query.trim().length === 0) {
+              emitHostFrame({
+                frame: 'state_patch',
+                kind: 'delta',
+                generation: generations.notebook,
+                domain: 'notebook',
+                patch: { searchQuery: '', searchHits: [] },
+              });
+              emitReplyOk(intentId, { query: '', hits: [] });
+            } else {
+              lastSearchIntentId = intentId;
+            }
+            return;
+          }
+          case 'notebook.exportMarkdown':
+            lastExportIntentId = intentId;
+            recordOutbound({
+              type: 'ExportMarkdown',
+              payload: { lectureId: p.lectureId, mode: p.mode },
+            });
+            return;
+          case 'notebook.saveAnchor':
+            recordOutbound({
+              type: 'SaveAnchor',
+              payload: {
+                lectureId: p.lectureId,
+                blockId: (p.blockId as string | null | undefined) ?? null,
+              },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'capture.start':
+            recordOutbound({
+              type: 'StartLecture',
+              payload: {
+                courseId: p.courseId,
+                ...(p.title !== undefined ? { title: p.title } : {}),
+              },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'capture.pause':
+            recordOutbound({ type: 'PauseLecture', payload: { lectureId: p.lectureId } });
+            emitReplyOk(intentId);
+            return;
+          case 'capture.resume':
+            recordOutbound({ type: 'ResumeLecture', payload: { lectureId: p.lectureId } });
+            emitReplyOk(intentId);
+            return;
+          case 'capture.stop':
+            recordOutbound({ type: 'StopLecture', payload: { lectureId: p.lectureId } });
+            emitReplyOk(intentId);
+            return;
+          case 'capture.selectSource':
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.capture,
+              domain: 'capture',
+              patch: { activeSourceId: p.sourceId },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'capture.requestPermissions':
+            recordOutbound({ type: 'RequestPermissions', payload: { kind: p.kind } });
+            emitReplyOk(intentId);
+            return;
+          case 'playback.seek':
+            recordOutbound({
+              type: 'SeekAudio',
+              payload: { lectureId: p.lectureId, positionMs: p.positionMs },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'playback.togglePlayPause': {
+            const lectureId = (p.lectureId as string | null | undefined) ?? null;
+            recordOutbound({ type: 'TogglePlayPause', payload: { lectureId } });
+            if (lectureId === null) {
+              lastPlayback = {
+                lectureId: null,
+                durationMs: lastPlayback.durationMs,
+                isPlaying: false,
+                speed: lastPlayback.speed,
+              };
+              generations.playback += 1;
+              emitHostFrame({
+                frame: 'state_patch',
+                kind: 'reset',
+                generation: generations.playback,
+                domain: 'playback',
+                patch: {
+                  ...lastPlayback,
+                  available: false,
+                },
+              });
+            }
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'playback.setSpeed':
+            recordOutbound({ type: 'SetPlaybackSpeed', payload: { speed: p.speed } });
+            emitReplyOk(intentId);
+            return;
+          case 'vault.setTheme': {
+            const theme: AppTheme = p.theme === 'dark' ? 'dark' : 'light';
+            lastTheme = theme;
+            lastSettings = { ...lastSettings, theme };
+            recordOutbound({ type: 'SetTheme', payload: { theme } });
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: { theme },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.updatePreferences': {
+            lastPreferences = { ...lastPreferences, ...p };
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: { preferences: { ...lastPreferences } },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.updateEndpoint': {
+            const merged = mergeSettingsFromVaultIntent(p);
+            lastSettings = {
+              baseUrl: String(merged.baseUrl ?? ''),
+              apiKey: String(merged.apiKey ?? ''),
+              liveModel: String(merged.liveModel ?? ''),
+              consolidatorModel: String(merged.consolidatorModel ?? ''),
+              cfAccessClientId: String(merged.cfAccessClientId ?? ''),
+              cfAccessClientSecret: String(merged.cfAccessClientSecret ?? ''),
+              theme: lastTheme,
+            };
+            recordOutbound({ type: 'SaveSettings', payload: { settings: merged } });
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: {
+                endpoint: {
+                  baseUrl: lastSettings.baseUrl,
+                  liveModel: lastSettings.liveModel,
+                  consolidatorModel: lastSettings.consolidatorModel,
+                  cfAccessClientId: lastSettings.cfAccessClientId,
+                },
+                hasApiKey: lastSettings.apiKey.trim().length > 0,
+                hasCfAccess: lastSettings.cfAccessClientSecret.trim().length > 0,
+                vaultStatus: 'ok',
+              },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.testEndpoint': {
+            lastTestIntentId = intentId;
+            const candidate = mergeSettingsFromVaultIntent(p);
+            recordOutbound({ type: 'TestConnection', payload: { settings: candidate } });
+            return;
+          }
+          case 'vault.reset': {
+            lastSettings = { ...lastSettings, apiKey: '', cfAccessClientSecret: '' };
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: { hasApiKey: false, hasCfAccess: false, vaultStatus: 'ok' },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          default:
+            emitReplyOk(intentId);
+            return;
+        }
+      };
+
+      const injectLegacyEnvelope = (env: KotlinToWebMessage) => {
+        switch (env.type) {
+          case 'HydrateState': {
+            const p = env.payload;
+            const s = p.settings as typeof p.settings & {
+              hasApiKey?: boolean;
+              hasCfAccess?: boolean;
+              vaultStatus?: 'ok' | 'corrupted';
+              preferences?: Record<string, unknown>;
+            };
+            lastTheme = p.theme;
+            lastSettings = {
+              baseUrl: s.baseUrl,
+              apiKey: s.apiKey,
+              liveModel: s.liveModel,
+              consolidatorModel: s.consolidatorModel,
+              cfAccessClientId: s.cfAccessClientId,
+              cfAccessClientSecret: s.cfAccessClientSecret,
+              theme: p.theme,
+            };
+            if (s.preferences && typeof s.preferences === 'object') {
+              lastPreferences = { ...lastPreferences, ...s.preferences };
+            }
+            const vaultStatus = s.vaultStatus === 'corrupted' ? 'corrupted' : 'ok';
+            const hasApiKey =
+              vaultStatus !== 'corrupted' &&
+              (s.hasApiKey === true || s.apiKey.trim().length > 0);
+            const hasCfAccess =
+              vaultStatus !== 'corrupted' &&
+              (s.hasCfAccess === true || s.cfAccessClientSecret.trim().length > 0);
+
+            generations.vault += 1;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'reset',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: {
+                theme: p.theme,
+                endpoint: {
+                  baseUrl: s.baseUrl,
+                  liveModel: s.liveModel,
+                  consolidatorModel: s.consolidatorModel,
+                  cfAccessClientId: s.cfAccessClientId,
+                },
+                hasApiKey,
+                hasCfAccess,
+                vaultStatus,
+                preferences: { ...lastPreferences },
+                capabilities: {
+                  cloudSync: false,
+                  byokMode: true,
+                  assistantAvailable: false,
+                },
+              },
+            });
+
+            lastCapture = {
+              lectureId: p.audioStatus.lectureId,
+              captureState: p.audioStatus.captureState,
+              pendingChunks: p.audioStatus.pendingChunks,
+              isSilenced: p.audioStatus.isSilenced,
+            };
+            generations.capture += 1;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'reset',
+              generation: generations.capture,
+              domain: 'capture',
+              patch: {
+                lectureId: p.audioStatus.lectureId,
+                captureState: p.audioStatus.captureState,
+                activeSourceId: 'mic_default',
+                captureSources: [{ id: 'mic_default', label: 'Microphone', kind: 'mic' }],
+                pendingChunks: p.audioStatus.pendingChunks,
+                isSilenced: p.audioStatus.isSilenced,
+                permissions: { ...p.permissions },
+                lastAbnormalTermination: p.permissions.batteryUnrestricted
+                  ? null
+                  : {
+                      occurredAtMs: Date.now(),
+                      lectureId: p.activeLectureId,
+                      reason: 'legacy_battery_restricted',
+                      oemGuidanceAvailable: true,
+                    },
+              },
+            });
+            emitHostFrame({
+              frame: 'telemetry',
+              kind: 'capture',
+              payload: {
+                lectureId: p.audioStatus.lectureId,
+                captureState: p.audioStatus.captureState,
+                elapsedMs: p.audioStatus.elapsedMs,
+                rmsDb: p.audioStatus.rmsDb,
+                pendingChunks: p.audioStatus.pendingChunks,
+                isSilenced: p.audioStatus.isSilenced,
+              },
+            });
+
+            generations.notebook += 1;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'reset',
+              generation: generations.notebook,
+              domain: 'notebook',
+              revision: p.revision,
+              patch: {
+                courses: p.courses,
+                activeCourseId: p.activeCourseId,
+                lectures: p.lectures,
+                activeLectureId: p.activeLectureId,
+                blocks: p.blocks.filter((b) => b.status !== 'retracted'),
+                revision: p.revision,
+                qaTurns: [],
+                refinement: { phase: 'idle', lectureId: null, label: '', progress: 0 },
+                searchQuery: '',
+                searchHits: [],
+              },
+            });
+            return;
+          }
+
+          case 'ApplyPatchOps': {
+            const p = env.payload;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.notebook,
+              domain: 'notebook',
+              revision: p.revision,
+              patch: {
+                lectureId: p.lectureId,
+                revision: p.revision,
+                mutations: p.mutations,
+              },
+            });
+            return;
+          }
+
+          case 'LiveTranscript': {
+            const p = env.payload;
+            emitHostFrame({
+              frame: 'telemetry',
+              kind: 'caption',
+              payload: {
+                lectureId: p.lectureId,
+                text: p.text,
+                timestampMs: p.timestampMs,
+                source: 'live_audio',
+              },
+            });
+            return;
+          }
+
+          case 'AudioStatus': {
+            const p = env.payload;
+            const coldChanged =
+              lastCapture.lectureId !== p.lectureId ||
+              lastCapture.captureState !== p.captureState ||
+              lastCapture.pendingChunks !== p.pendingChunks ||
+              lastCapture.isSilenced !== p.isSilenced;
+            if (coldChanged) {
+              lastCapture = {
+                lectureId: p.lectureId,
+                captureState: p.captureState,
+                pendingChunks: p.pendingChunks,
+                isSilenced: p.isSilenced,
+              };
+              emitHostFrame({
+                frame: 'state_patch',
+                kind: 'delta',
+                generation: generations.capture,
+                domain: 'capture',
+                patch: { ...lastCapture },
+              });
+            }
+            emitHostFrame({
+              frame: 'telemetry',
+              kind: 'capture',
+              payload: {
+                lectureId: p.lectureId,
+                captureState: p.captureState,
+                elapsedMs: p.elapsedMs,
+                rmsDb: p.rmsDb,
+                pendingChunks: p.pendingChunks,
+                isSilenced: p.isSilenced,
+              },
+            });
+            return;
+          }
+
+          case 'PlaybackProgress': {
+            const p = env.payload;
+            const coldChanged =
+              lastPlayback.lectureId !== p.lectureId ||
+              lastPlayback.durationMs !== p.durationMs ||
+              lastPlayback.isPlaying !== p.isPlaying ||
+              lastPlayback.speed !== p.speed;
+            if (coldChanged) {
+              lastPlayback = {
+                lectureId: p.lectureId,
+                durationMs: p.durationMs,
+                isPlaying: p.isPlaying,
+                speed: p.speed,
+              };
+              generations.playback += 1;
+              emitHostFrame({
+                frame: 'state_patch',
+                kind: 'reset',
+                generation: generations.playback,
+                domain: 'playback',
+                patch: {
+                  ...lastPlayback,
+                  available: Boolean(p.lectureId),
+                },
+              });
+            }
+            emitHostFrame({
+              frame: 'telemetry',
+              kind: 'playback',
+              payload: {
+                lectureId: p.lectureId,
+                positionMs: p.positionMs,
+                durationMs: p.durationMs,
+                isPlaying: p.isPlaying,
+                speed: p.speed,
+              },
+            });
+            return;
+          }
+
+          case 'SearchResults': {
+            const p = env.payload;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.notebook,
+              domain: 'notebook',
+              patch: {
+                searchQuery: p.query,
+                searchHits: p.hits,
+              },
+            });
+            if (lastSearchIntentId) {
+              const id = lastSearchIntentId;
+              lastSearchIntentId = null;
+              emitReplyOk(id, p);
+            }
+            return;
+          }
+
+          case 'TestConnectionResult': {
+            const id = lastTestIntentId ?? 'e2e_test_endpoint';
+            lastTestIntentId = null;
+            emitReplyOk(id, env.payload);
+            return;
+          }
+
+          case 'ExportResult': {
+            const id = lastExportIntentId ?? 'e2e_export_markdown';
+            lastExportIntentId = null;
+            emitReplyOk(id, env.payload);
+            return;
+          }
+        }
+      };
+
+      if (!w.__keyleafHostLink) {
+        w.__keyleafHostLink = {
+          postMessage: (raw: string) => {
+            handleHostIntentRequest(raw);
+          },
+          addEventListener: (type: 'message', listener: MessageListener) => {
+            if (type === 'message') hostListeners.add(listener);
+          },
+          removeEventListener: (type: 'message', listener: MessageListener) => {
+            if (type === 'message') hostListeners.delete(listener);
+          },
+        };
+      }
+      w.__e2eHostLinkShim = { injectLegacyEnvelope };
+
       if (!w.__keyleafNative) {
         w.__keyleafNative = {
           postMessage: (raw: string) => {
@@ -131,6 +795,11 @@ export class BridgeDriver {
   async injectEnvelope(envelope: KotlinToWebMessage): Promise<void> {
     await this.page.evaluate((env) => {
       const w = window as unknown as E2eWindowHooks;
+      if (w.__e2eHostLinkShim?.injectLegacyEnvelope) {
+        w.__e2eHostLinkShim.injectLegacyEnvelope(env);
+        return;
+      }
+
       if (w.__KEYLEAF_BRIDGE_MOCK__?.dispatch) {
         w.__KEYLEAF_BRIDGE_MOCK__.dispatch(env);
         return;
