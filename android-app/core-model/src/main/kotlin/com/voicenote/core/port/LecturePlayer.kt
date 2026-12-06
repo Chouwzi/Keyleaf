@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface LecturePlayer {
     val progressFlow: StateFlow<PlaybackProgress>
-    fun playAt(audioPath: String, startMs: Long)
+    fun playAt(lectureId: String, audioPath: String, startMs: Long)
     fun togglePlayPause()
     fun seekTo(ms: Long)
     fun setPlaybackSpeed(speed: Float)

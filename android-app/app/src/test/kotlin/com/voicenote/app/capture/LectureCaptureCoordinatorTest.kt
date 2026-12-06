@@ -2,9 +2,9 @@ package com.voicenote.app.capture
 
 import com.voicenote.aipipeline.LecturePatchPipeline
 import com.voicenote.aipipeline.PipelineClock
-import com.voicenote.app.testutil.FakeAiCompletionPort
-import com.voicenote.app.testutil.FakeSettingsRepository
-import com.voicenote.app.testutil.InMemoryNotebookRepository
+import com.voicenote.core.testutil.FakeAiCompletionPort
+import com.voicenote.core.testutil.FakeSettingsRepository
+import com.voicenote.core.testutil.InMemoryNotebookRepository
 import com.voicenote.app.worker.OutboxDrainScheduler
 import com.voicenote.core.model.AiRawResponse
 import com.voicenote.core.model.AppSettings

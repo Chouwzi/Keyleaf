@@ -1,6 +1,7 @@
 package com.voicenote.audioplayback
 
 import com.voicenote.core.model.PlaybackProgress
+import com.voicenote.core.port.LecturePlayer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -32,13 +33,11 @@ class Media3LecturePlayerTest {
     private fun createPlayer(
         testScope: TestScope,
         engine: FakePlayerEngine = FakePlayerEngine(),
-        lectureIdResolver: (String) -> String? = { null },
     ): Pair<Media3LecturePlayer, FakePlayerEngine> {
         val player = Media3LecturePlayer(
             engine = engine,
             scope = testScope.backgroundScope,
             pollIntervalMs = Media3LecturePlayer.DEFAULT_POLL_INTERVAL_MS,
-            lectureIdResolver = lectureIdResolver,
         )
         return player to engine
     }
@@ -65,11 +64,12 @@ class Media3LecturePlayerTest {
         val (player, engine) = createPlayer(this)
         engine.simulatedDurationMs = 120_000L
 
-        player.playAt(audioFile.absolutePath, 5_000L)
+        player.playAt("lec_1", audioFile.absolutePath, 5_000L)
         runCurrent()
 
         assertEquals(1, engine.loadCount)
         assertEquals(4_920L, engine.lastStartMs)
+        assertEquals("lec_1", player.progressFlow.value.lectureId)
         assertEquals(4_920L, player.progressFlow.value.positionMs)
         assertEquals(120_000L, player.progressFlow.value.durationMs)
         assertTrue(player.progressFlow.value.isPlaying)
@@ -82,11 +82,11 @@ class Media3LecturePlayerTest {
         val fileB = createAudioFile("b.ogg")
         val (player, engine) = createPlayer(this)
 
-        player.playAt(fileA.absolutePath, 50L)
+        player.playAt("lec_a", fileA.absolutePath, 50L)
         assertEquals(0L, engine.lastStartMs)
         assertEquals(0L, player.progressFlow.value.positionMs)
 
-        player.playAt(fileB.absolutePath, -200L)
+        player.playAt("lec_b", fileB.absolutePath, -200L)
         assertEquals(0L, engine.lastStartMs)
         assertEquals(0L, player.progressFlow.value.positionMs)
     }
@@ -99,7 +99,7 @@ class Media3LecturePlayerTest {
         }
         val (player, _) = createPlayer(this, engine)
 
-        player.playAt(audioFile.absolutePath, 90_000L)
+        player.playAt("lec_1", audioFile.absolutePath, 90_000L)
         assertEquals(0L, player.progressFlow.value.durationMs)
 
         engine.emitReady(durationMs = 60_000L)
@@ -114,17 +114,17 @@ class Media3LecturePlayerTest {
         val fileB = createAudioFile("b.ogg")
         val (player, engine) = createPlayer(this)
 
-        player.playAt(fileA.absolutePath, 10_000L)
+        player.playAt("lec_a", fileA.absolutePath, 10_000L)
         assertEquals(1, engine.loadCount)
         assertEquals(9_920L, player.progressFlow.value.positionMs)
 
-        player.playAt(fileA.absolutePath, 25_000L)
+        player.playAt("lec_a", fileA.absolutePath, 25_000L)
         assertEquals(1, engine.loadCount)
         assertEquals(1, engine.seekCount)
         assertEquals(24_920L, engine.lastSeekMs)
         assertEquals(24_920L, player.progressFlow.value.positionMs)
 
-        player.playAt(fileB.absolutePath, 3_000L)
+        player.playAt("lec_b", fileB.absolutePath, 3_000L)
         assertEquals(2, engine.loadCount)
         assertEquals(fileB.absolutePath, engine.lastLoadedPath)
         assertEquals(2_920L, player.progressFlow.value.positionMs)
@@ -138,7 +138,7 @@ class Media3LecturePlayerTest {
         val (player, engine) = createPlayer(this)
 
         for (badPath in listOf("", "   ", missingFile.absolutePath, directory.absolutePath, emptyFile.absolutePath)) {
-            player.playAt(badPath, 1_000L)
+            player.playAt("lec_bad", badPath, 1_000L)
             assertEquals(0, engine.loadCount)
             assertFalse(player.progressFlow.value.isPlaying)
             assertEquals(0L, player.progressFlow.value.positionMs)
@@ -154,7 +154,7 @@ class Media3LecturePlayerTest {
         val validFile = createAudioFile()
         val (player, engine) = createPlayer(this)
 
-        player.playAt(validFile.absolutePath, 5_000L)
+        player.playAt("lec_1", validFile.absolutePath, 5_000L)
         assertTrue(player.progressFlow.value.isPlaying)
 
         engine.emitError("Audio file unavailable")
@@ -164,7 +164,7 @@ class Media3LecturePlayerTest {
         assertEquals("Audio file unavailable", player.errorFlow.value?.message)
 
         // Same path after error must reload cleanly and clear errorFlow
-        player.playAt(validFile.absolutePath, 2_000L)
+        player.playAt("lec_1", validFile.absolutePath, 2_000L)
         assertEquals(2, engine.loadCount)
         assertNull(player.errorFlow.value)
         assertTrue(player.progressFlow.value.isPlaying)
@@ -177,7 +177,7 @@ class Media3LecturePlayerTest {
         val engine = FakePlayerEngine().apply { autoReadyOnLoad = false }
         val (player, _) = createPlayer(this, engine)
 
-        player.playAt(audioFile.absolutePath, 1_000L)
+        player.playAt("lec_1", audioFile.absolutePath, 1_000L)
         // Buffering: durationMs == 0L (TIME_UNSET normalized)
         player.seekTo(12_000L)
         assertEquals(0L, player.progressFlow.value.durationMs)
@@ -199,7 +199,7 @@ class Media3LecturePlayerTest {
         val fileB = createAudioFile("b.ogg")
         val (player, engine) = createPlayer(this)
 
-        player.playAt(fileA.absolutePath, 1_000L)
+        player.playAt("lec_a", fileA.absolutePath, 1_000L)
 
         player.setPlaybackSpeed(1.5f)
         assertEquals(1.5f, player.progressFlow.value.speed)
@@ -220,7 +220,7 @@ class Media3LecturePlayerTest {
         player.setPlaybackSpeed(Float.NEGATIVE_INFINITY)
         assertEquals(2.5f, player.progressFlow.value.speed)
 
-        player.playAt(fileB.absolutePath, 2_000L)
+        player.playAt("lec_b", fileB.absolutePath, 2_000L)
         assertEquals(2.5f, player.progressFlow.value.speed)
         assertEquals(2.5f, engine.appliedSpeed)
     }
@@ -235,7 +235,7 @@ class Media3LecturePlayerTest {
         assertFalse(player.progressFlow.value.isPlaying)
 
         // Playing -> Paused
-        player.playAt(audioFile.absolutePath, 5_000L)
+        player.playAt("lec_1", audioFile.absolutePath, 5_000L)
         assertTrue(player.progressFlow.value.isPlaying)
         player.togglePlayPause()
         assertFalse(player.progressFlow.value.isPlaying)
@@ -257,7 +257,7 @@ class Media3LecturePlayerTest {
         val audioFile = createAudioFile()
         val (player, engine) = createPlayer(this)
 
-        player.playAt(audioFile.absolutePath, 1_000L)
+        player.playAt("lec_1", audioFile.absolutePath, 1_000L)
         runCurrent()
         assertEquals(920L, player.progressFlow.value.positionMs)
 
@@ -300,7 +300,7 @@ class Media3LecturePlayerTest {
         assertEquals(1, engine.releaseCount)
 
         // Safe no-ops after release
-        player.playAt(audioFile.absolutePath, 1_000L)
+        player.playAt("lec_1", audioFile.absolutePath, 1_000L)
         player.togglePlayPause()
         player.seekTo(500L)
         player.setPlaybackSpeed(1.5f)
@@ -309,19 +309,17 @@ class Media3LecturePlayerTest {
     }
 
     @Test
-    fun playAtWithLectureIdResolverPopulatesLectureId() = runTest {
+    fun playAtThroughLecturePlayerPortPopulatesLectureId() = runTest {
         val audioFile = createAudioFile("lec42.ogg")
-        val (player, _) = createPlayer(
-            testScope = this,
-            lectureIdResolver = { path -> if (path.endsWith("lec42.ogg")) "lec_42" else null },
-        )
+        val (player, _) = createPlayer(testScope = this)
+        val port: LecturePlayer = player
 
-        player.playAt(audioFile.absolutePath, 1_000L)
-        assertEquals("lec_42", player.progressFlow.value.lectureId)
+        port.playAt("lec_42", audioFile.absolutePath, 1_000L)
+        assertEquals("lec_42", port.progressFlow.value.lectureId)
     }
 
     @Test
-    fun playAtMissingFileClearsPreviousLectureIdAndUsesTargetOrNullLectureId() = runTest {
+    fun playAtMissingFileReplacesPreviousLectureIdWithTargetLectureId() = runTest {
         val validFile = createAudioFile("valid_a.ogg")
         val missingFile = File(tempFolder.root, "missing_b.ogg")
         val player = Media3LecturePlayer(
@@ -333,14 +331,10 @@ class Media3LecturePlayerTest {
         player.playAt("lec_A", validFile.absolutePath, 5_000L)
         assertEquals("lec_A", player.progressFlow.value.lectureId)
 
-        player.playAt(missingFile.absolutePath, 1_000L)
-        assertNull(player.progressFlow.value.lectureId)
-        assertFalse(player.progressFlow.value.isPlaying)
-        assertEquals("Audio file unavailable", player.errorFlow.value?.message)
-
         player.playAt("lec_B", missingFile.absolutePath, 1_000L)
         assertEquals("lec_B", player.progressFlow.value.lectureId)
         assertFalse(player.progressFlow.value.isPlaying)
+        assertEquals("Audio file unavailable", player.errorFlow.value?.message)
     }
 
     @Test

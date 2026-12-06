@@ -1,7 +1,6 @@
 package com.voicenote.app.bridge
 
 import com.voicenote.aipipeline.PipelineEvent
-import com.voicenote.audioplayback.Media3LecturePlayer
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
 import com.voicenote.core.model.ApplyPatchOpsPayload
@@ -61,10 +60,6 @@ class WebBridge(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val playLectureAt: (String, String, Long) -> Unit = { lecId, path, startMs ->
-        (player as? Media3LecturePlayer)?.playAt(lecId, path, startMs)
-            ?: player.playAt(path, startMs)
-    },
 ) {
     private val wireJson = Json {
         encodeDefaults = true
@@ -530,7 +525,7 @@ class WebBridge(
         val lecture = withContext(ioDispatcher) {
             runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
         } ?: return
-        playLectureAt(lecture.id, lecture.audioPath, positionMs)
+        player.playAt(lecture.id, lecture.audioPath, positionMs)
     }
 
     private suspend fun handleTogglePlayPause(payload: JsonObject) {
@@ -549,7 +544,7 @@ class WebBridge(
             val lecture = withContext(ioDispatcher) {
                 runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
             } ?: return
-            playLectureAt(lecture.id, lecture.audioPath, 0L)
+            player.playAt(lecture.id, lecture.audioPath, 0L)
         } else {
             player.togglePlayPause()
         }

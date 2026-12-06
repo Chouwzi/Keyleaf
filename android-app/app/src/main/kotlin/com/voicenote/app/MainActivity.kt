@@ -3,6 +3,7 @@ package com.voicenote.app
 import android.os.Bundle
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -33,14 +34,13 @@ class MainActivity : AppCompatActivity() {
         val initialTheme = appGraph.sessionStateStore.lastTheme
         SystemBarsSync.syncNightMode(initialTheme)
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
         rootContainer = FrameLayout(this)
         setContentView(rootContainer)
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
-            val barsAndIme = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime(),
-            )
+            val barsAndIme = insets.getInsets(SystemBarsSync.INSET_TYPES)
             view.setPadding(
                 barsAndIme.left,
                 barsAndIme.top,
