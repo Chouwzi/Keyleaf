@@ -693,13 +693,13 @@ export function GlobalSearchModal({
             : 'flex min-h-[44px] w-full items-start justify-between gap-3 rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150'
         }
         style={{
-          backgroundColor: isSelected
-            ? 'var(--bg-subtle)'
-            : isCompact
-              ? 'var(--bg-canvas)'
+          backgroundColor: isCompact
+            ? 'var(--bg-canvas)'
+            : isSelected
+              ? 'var(--bg-subtle)'
               : 'transparent',
           border: isCompact
-            ? `1px solid ${isSelected ? 'var(--accent-text)' : 'var(--border-hairline)'}`
+            ? '1px solid var(--border-hairline)'
             : '1px solid transparent',
         }}
       >
@@ -739,7 +739,8 @@ export function GlobalSearchModal({
         >
           {isCompact ? (
             <span
-              className="inline-flex max-w-[168px] items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-[11px] font-medium"
+              title={courseLabel}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
               style={{
                 backgroundColor: 'var(--bg-rail)',
                 border: '1px solid var(--border-hairline)',
@@ -751,7 +752,7 @@ export function GlobalSearchModal({
                 className="size-1.5 shrink-0 rounded-full"
                 style={{ backgroundColor: item.courseColor }}
               />
-              <span className="truncate">{courseLabel}</span>
+              <span>{shortCode}</span>
             </span>
           ) : (
             <span
@@ -794,13 +795,13 @@ export function GlobalSearchModal({
             : 'flex min-h-[44px] w-full items-start justify-between gap-3 rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150'
         }
         style={{
-          backgroundColor: isSelected
-            ? 'var(--bg-subtle)'
-            : isCompact
-              ? 'var(--bg-canvas)'
+          backgroundColor: isCompact
+            ? 'var(--bg-canvas)'
+            : isSelected
+              ? 'var(--bg-subtle)'
               : 'transparent',
           border: isCompact
-            ? `1px solid ${isSelected ? 'var(--accent-text)' : 'var(--border-hairline)'}`
+            ? '1px solid var(--border-hairline)'
             : '1px solid transparent',
         }}
       >

@@ -216,7 +216,7 @@ export function SettingsDialog({
       onClose={onClose}
       title="Settings"
       maxWidthClass="max-w-[440px]"
-      maxHeightStyle="min(684px, calc(var(--vn-viewport-height, 100dvh) * 0.9))"
+      maxHeightStyle="min(736px, calc(var(--vn-viewport-height, 100dvh) * 0.92))"
       footer={
         <>
           <CustomButton variant="ghost" visualSize="sm" onClick={onClose}>
@@ -228,9 +228,9 @@ export function SettingsDialog({
         </>
       }
     >
-      <div className="flex flex-col gap-5">
+      <div className="flex flex-col gap-4">
         {/* Audio & Microphone Sensitivity */}
-        <section className="flex flex-col gap-3">
+        <section className="flex flex-col gap-2.5">
           <h3
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
@@ -288,7 +288,7 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Meeting Recording Preferences */}
-        <section className="flex flex-col gap-3">
+        <section className="flex flex-col gap-2.5">
           <h3
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
@@ -322,7 +322,7 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Appearance */}
-        <section className="flex flex-col gap-3">
+        <section className="flex flex-col gap-2.5">
           <h3
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
@@ -394,7 +394,7 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Account Management */}
-        <section className="flex flex-col gap-3">
+        <section className="flex flex-col gap-2.5">
           <h3
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}

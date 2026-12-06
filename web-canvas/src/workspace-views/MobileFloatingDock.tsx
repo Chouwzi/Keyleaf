@@ -172,8 +172,8 @@ export function MobileFloatingDock({
             ref={exportBtnRef}
             type="button"
             disabled={!canExport}
-            title={!canExport ? 'Add notes or audio to enable export' : undefined}
-            aria-label={exportStatusText ? undefined : 'Export'}
+            title={!canExport ? 'Add notes or audio to enable export' : exportStatusText ?? 'Export'}
+            aria-label={exportStatusText ?? 'Export'}
             onClick={() => {
               if (!canExport) return;
               if (onOpenExportModal) {
@@ -182,9 +182,7 @@ export function MobileFloatingDock({
                 setExportOpen((prev) => !prev);
               }
             }}
-            className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45 ${
-              exportStatusText ? 'px-3 text-[12.5px] font-medium' : 'size-11'
-            }`}
+            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               color:
                 exportResult && !exportResult.ok
@@ -194,10 +192,7 @@ export function MobileFloatingDock({
                     : 'var(--text-secondary)',
             }}
           >
-            <Icon name="export" size={18} />
-            {exportStatusText ? (
-              <span className="max-w-[140px] truncate">{exportStatusText}</span>
-            ) : null}
+            <Icon name={exportResult?.ok ? 'check' : 'export'} size={18} />
           </button>
         ) : null}
       </nav>

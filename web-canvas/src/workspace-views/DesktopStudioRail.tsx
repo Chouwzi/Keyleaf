@@ -245,23 +245,38 @@ export function DesktopStudioRail({
             </span>
           </div>
 
-          {visualizerActive ? (
-            <div aria-hidden="true" className="ml-auto flex h-3.5 items-end gap-[2.5px]">
-              {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
-                <span
-                  key={idx}
-                  className="vn-wave-bar kl-eq-bar w-[2.5px] rounded-full"
-                  data-paused="false"
-                  style={{
-                    height: `${Math.round(14 * ratio * normalizedLevel)}px`,
-                    minHeight: '4px',
-                    backgroundColor: 'var(--accent-text)',
-                    animationDelay: `${idx * 120}ms`,
-                  }}
-                />
-              ))}
-            </div>
-          ) : null}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {visualizerActive ? (
+              <div aria-hidden="true" className="flex h-3.5 items-end gap-[2.5px]">
+                {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
+                  <span
+                    key={idx}
+                    className="vn-wave-bar kl-eq-bar w-[2.5px] rounded-full"
+                    data-paused="false"
+                    style={{
+                      height: `${Math.round(14 * ratio * normalizedLevel)}px`,
+                      minHeight: '4px',
+                      backgroundColor: 'var(--accent-text)',
+                      animationDelay: `${idx * 120}ms`,
+                    }}
+                  />
+                ))}
+              </div>
+            ) : null}
+
+            {showSessionUtility && activeLecture ? (
+              <CustomButton
+                ref={sessionBtnRef}
+                variant="icon"
+                visualSize="xs"
+                className="-mr-2 opacity-70 hover:opacity-100"
+                aria-label={`Lecture options for ${activeLecture.title}`}
+                onClick={() => setSessionMenuOpen((prev) => !prev)}
+              >
+                <Icon name="more-horizontal" size={15} />
+              </CustomButton>
+            ) : null}
+          </div>
         </div>
 
         <div className="flex flex-col gap-2">
@@ -352,120 +367,6 @@ export function DesktopStudioRail({
           >
             {liveTranscript.trim()}
           </p>
-        ) : null}
-
-        {showSessionUtility && activeLecture ? (
-          <div
-            className="flex flex-col gap-2 pt-2.5"
-            style={{ borderTop: '1px solid var(--border-subtle)' }}
-          >
-            <div className="flex items-center gap-2">
-              {onSaveStudioPreferences ? (
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <span
-                    className="shrink-0 text-[12px] font-medium"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Style
-                  </span>
-                  <CustomSelect
-                    id="studio-note-style"
-                    ariaLabel="Note style"
-                    variant="ghost"
-                    className="min-w-0 flex-1"
-                    value={studioPreferences.summaryStyle}
-                    options={NOTE_STYLE_OPTIONS}
-                    onChange={(val) => {
-                      onSaveStudioPreferences({
-                        ...studioPreferences,
-                        summaryStyle: val as NoteSummaryStyle,
-                      });
-                    }}
-                  />
-                </div>
-              ) : null}
-
-              {courseLectures.length > 1 || onDeleteLecture ? (
-                <CustomButton
-                  ref={sessionBtnRef}
-                  variant="icon"
-                  visualSize="xs"
-                  aria-label={`Lecture options for ${activeLecture.title}`}
-                  onClick={() => setSessionMenuOpen((prev) => !prev)}
-                >
-                  <Icon name="more-horizontal" size={15} />
-                </CustomButton>
-              ) : null}
-            </div>
-
-            {onSaveStudioPreferences && studioPreferences.summaryStyle === 'custom' ? (
-              <CustomTextarea
-                id="studio-custom-instructions"
-                label="Your instructions"
-                rows={2}
-                className="min-h-[68px] text-[13px]"
-                placeholder="Write how you want notes summarized in plain words..."
-                value={studioPreferences.customSummaryPrompt}
-                onChange={(e) =>
-                  onSaveStudioPreferences({
-                    ...studioPreferences,
-                    customSummaryPrompt: e.target.value,
-                  })
-                }
-              />
-            ) : null}
-
-            {!isCapturing && (onPolishLecture || onRebuildFromAudio) ? (
-              <div className="flex w-full items-center gap-2">
-                {onPolishLecture ? (
-                  <CustomButton
-                    variant="secondary"
-                    size="sm"
-                    className="flex-1"
-                    loading={refiningKind === 'polish'}
-                    disabled={
-                      refiningKind !== null ||
-                      activeBlockCount === 0 ||
-                      (isRefiningActive && refinementStatus?.phase !== 'completed')
-                    }
-                    onClick={() => {
-                      setRefiningKind('polish');
-                      void onPolishLecture(activeLecture.id).finally(() => {
-                        setRefiningKind(null);
-                      });
-                    }}
-                  >
-                    {refiningKind === 'polish' ? 'Polishing notes...' : 'Polish Notes'}
-                  </CustomButton>
-                ) : null}
-
-                {onRebuildFromAudio ? (
-                  <CustomButton
-                    variant="secondary"
-                    size="sm"
-                    className="flex-1"
-                    loading={refiningKind === 'rebuild'}
-                    disabled={
-                      refiningKind !== null ||
-                      (isRefiningActive && refinementStatus?.phase !== 'completed')
-                    }
-                    onClick={() => {
-                      setRefiningKind('rebuild');
-                      void onRebuildFromAudio(activeLecture.id).finally(() => {
-                        setRefiningKind(null);
-                      });
-                    }}
-                  >
-                    {refiningKind === 'rebuild'
-                      ? audioStatus.pendingChunks > 0
-                        ? `Rebuilding · ${audioStatus.pendingChunks} left`
-                        : 'Rebuilding...'
-                      : 'Rebuild from Audio'}
-                  </CustomButton>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
         ) : null}
       </section>
 
@@ -616,49 +517,143 @@ export function DesktopStudioRail({
 
       {activeLecture ? (
         <Popover
-          open={sessionMenuOpen && (courseLectures.length > 0 || Boolean(onDeleteLecture))}
+          open={sessionMenuOpen && showSessionUtility}
           onClose={() => setSessionMenuOpen(false)}
           anchorRef={sessionBtnRef}
-          ariaLabel="Switch lecture"
+          ariaLabel="Lecture options"
           align="end"
           className="w-[300px]"
         >
-          <div className="flex flex-col gap-1">
-            {courseLectures.map((lecture) => {
-              const selected = lecture.id === activeLecture.id;
-              return (
-                <button
-                  key={lecture.id}
-                  type="button"
-                  data-lecture-id={lecture.id}
-                  onClick={() => {
-                    setSessionMenuOpen(false);
-                    onSelectLecture?.(lecture.id);
+          <div className="flex flex-col gap-1.5">
+            {onSaveStudioPreferences ? (
+              <div className="flex flex-col gap-2 pb-1">
+                <CustomSelect
+                  id="studio-note-style"
+                  label="Note style"
+                  value={studioPreferences.summaryStyle}
+                  options={NOTE_STYLE_OPTIONS}
+                  onChange={(val) => {
+                    onSaveStudioPreferences({
+                      ...studioPreferences,
+                      summaryStyle: val as NoteSummaryStyle,
+                    });
                   }}
-                  className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                  style={{
-                    backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
-                  }}
-                >
-                  <span
-                    className="min-w-0 flex-1 truncate text-[13px] font-medium"
-                    style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
+                />
+                {studioPreferences.summaryStyle === 'custom' ? (
+                  <CustomTextarea
+                    id="studio-custom-instructions"
+                    label="Your instructions"
+                    rows={2}
+                    className="min-h-[68px] text-[13px]"
+                    placeholder="Write how you want notes summarized in plain words..."
+                    value={studioPreferences.customSummaryPrompt}
+                    onChange={(e) =>
+                      onSaveStudioPreferences({
+                        ...studioPreferences,
+                        customSummaryPrompt: e.target.value,
+                      })
+                    }
+                  />
+                ) : null}
+              </div>
+            ) : null}
+
+            {!isCapturing && (onPolishLecture || onRebuildFromAudio) ? (
+              <div className="flex w-full items-center gap-2 pb-1">
+                {onPolishLecture ? (
+                  <CustomButton
+                    variant="secondary"
+                    visualSize="sm"
+                    className="flex-1"
+                    loading={refiningKind === 'polish'}
+                    disabled={
+                      refiningKind !== null ||
+                      activeBlockCount === 0 ||
+                      (isRefiningActive && refinementStatus?.phase !== 'completed')
+                    }
+                    onClick={() => {
+                      setRefiningKind('polish');
+                      void onPolishLecture(activeLecture.id).finally(() => {
+                        setRefiningKind(null);
+                      });
+                    }}
                   >
-                    {lecture.title}
-                  </span>
-                  <span
-                    className="shrink-0 font-mono text-[11px] tabular-nums"
-                    style={{ color: 'var(--text-secondary)' }}
+                    {refiningKind === 'polish' ? 'Polishing notes...' : 'Polish Notes'}
+                  </CustomButton>
+                ) : null}
+
+                {onRebuildFromAudio ? (
+                  <CustomButton
+                    variant="secondary"
+                    visualSize="sm"
+                    className="flex-1"
+                    loading={refiningKind === 'rebuild'}
+                    disabled={
+                      refiningKind !== null ||
+                      (isRefiningActive && refinementStatus?.phase !== 'completed')
+                    }
+                    onClick={() => {
+                      setRefiningKind('rebuild');
+                      void onRebuildFromAudio(activeLecture.id).finally(() => {
+                        setRefiningKind(null);
+                      });
+                    }}
                   >
-                    {lecture.status === 'RECORDING'
-                      ? 'Recording'
-                      : lecture.status === 'PAUSED'
-                        ? 'Paused'
-                        : formatLectureShortMeta(lecture)}
-                  </span>
-                </button>
-              );
-            })}
+                    {refiningKind === 'rebuild'
+                      ? audioStatus.pendingChunks > 0
+                        ? `Rebuilding · ${audioStatus.pendingChunks} left`
+                        : 'Rebuilding...'
+                      : 'Rebuild from Audio'}
+                  </CustomButton>
+                ) : null}
+              </div>
+            ) : null}
+
+            {courseLectures.length > 0 ? (
+              <>
+                {onSaveStudioPreferences || (!isCapturing && (onPolishLecture || onRebuildFromAudio)) ? (
+                  <div
+                    className="my-0.5 h-px w-full"
+                    style={{ backgroundColor: 'var(--border-hairline)' }}
+                  />
+                ) : null}
+                {courseLectures.map((lecture) => {
+                  const selected = lecture.id === activeLecture.id;
+                  return (
+                    <button
+                      key={lecture.id}
+                      type="button"
+                      data-lecture-id={lecture.id}
+                      onClick={() => {
+                        setSessionMenuOpen(false);
+                        onSelectLecture?.(lecture.id);
+                      }}
+                      className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                      style={{
+                        backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
+                      }}
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate text-[13px] font-medium"
+                        style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
+                      >
+                        {lecture.title}
+                      </span>
+                      <span
+                        className="shrink-0 font-mono text-[11px] tabular-nums"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {lecture.status === 'RECORDING'
+                          ? 'Recording'
+                          : lecture.status === 'PAUSED'
+                            ? 'Paused'
+                            : formatLectureShortMeta(lecture)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </>
+            ) : null}
             {onDeleteLecture ? (
               <>
                 <div

@@ -680,7 +680,7 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-2 pt-3"
+        className="mt-3 flex items-end gap-1.5 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         <div className="min-w-0 flex-1">
@@ -689,6 +689,7 @@ export function LectureAssistantPanel({
             label="Ask a question"
             hideLabelVisually
             placeholder="Ask a question about this session..."
+            className="px-2.5 text-[12px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
             onChange={(event) => setQuestionInput(event.target.value)}
@@ -698,6 +699,7 @@ export function LectureAssistantPanel({
           type="submit"
           variant="primary"
           visualSize="md"
+          pillClassName="px-3"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label="Send question"

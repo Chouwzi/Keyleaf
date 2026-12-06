@@ -53,6 +53,19 @@ import {
 } from './useWorkspaceStorage';
 import { WelcomeSignInView } from './WelcomeSignInView';
 
+function deriveShortCourseCode(title: string): string {
+  const words = title
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0 && word !== '&');
+  if (words.length === 0) return 'CRS';
+  if (words.length === 1) return words[0]!.slice(0, 6).toUpperCase();
+  return words
+    .slice(0, 3)
+    .map((word) => word[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
 export type WorkspaceShellProps = Readonly<{
   bridge: NativeBridge;
 }>;
@@ -964,11 +977,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           {activeCourse ? (
             <button
               type="button"
+              aria-label={`Open course ${activeCourse.title}`}
+              title={activeCourse.title}
               onClick={() => openCourseDetail(activeCourse.id)}
               className="inline-flex min-h-[44px] min-w-[44px] items-center bg-transparent py-1.5 text-left"
             >
               <span
-                className="inline-flex max-w-[204px] items-center gap-1.5 truncate rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: 'var(--bg-subtle)',
                   color: 'var(--text-secondary)',
@@ -979,8 +994,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   className="size-1.5 shrink-0 rounded-full"
                   style={{ backgroundColor: activeCourse.colorHex }}
                 />
-                <span className="truncate">
-                  {activeCourse.title} · {shortDate}
+                <span>
+                  {deriveShortCourseCode(activeCourse.title)} · {shortDate}
                 </span>
               </span>
             </button>

@@ -106,15 +106,23 @@ afterEach(() => {
 });
 
 describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refinement Banner', () => {
-  it('lets users select Note style and type natural-language instructions directly in DesktopStudioRail and persists to localStorage', () => {
+  it('lets users select Note style and type natural-language instructions from DesktopStudioRail Lecture options popover and persists to localStorage', () => {
     mockViewportWidth(1440);
     const { el } = mountShellWithRefinementHook();
 
-    const styleTrigger = el.querySelector('#studio-note-style') as HTMLButtonElement;
+    const optionsBtn = el.querySelector(
+      'aside[aria-label="Lecture overview"] button[aria-label^="Lecture options"]',
+    ) as HTMLButtonElement;
+    expect(optionsBtn).not.toBeNull();
+    act(() => {
+      optionsBtn.click();
+    });
+
+    const styleTrigger = document.body.querySelector('#studio-note-style') as HTMLButtonElement;
     expect(styleTrigger).not.toBeNull();
     expect(styleTrigger.textContent).toContain('Auto (Smart fit)');
     // Your instructions textarea must stay hidden until Custom instructions is selected
-    expect(el.querySelector('#studio-custom-instructions')).toBeNull();
+    expect(document.body.querySelector('#studio-custom-instructions')).toBeNull();
 
     act(() => {
       styleTrigger.click();
@@ -127,7 +135,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       customOption!.click();
     });
 
-    const instructionsInput = el.querySelector('#studio-custom-instructions') as HTMLTextAreaElement;
+    const instructionsInput = document.body.querySelector('#studio-custom-instructions') as HTMLTextAreaElement;
     expect(instructionsInput).not.toBeNull();
 
     act(() => {
@@ -154,7 +162,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
     act(() => {
       studyOption!.click();
     });
-    expect(el.querySelector('#studio-custom-instructions')).toBeNull();
+    expect(document.body.querySelector('#studio-custom-instructions')).toBeNull();
   });
 
   it('exposes Note Summary style, custom instructions, and Final note review depth in SettingsDialog', () => {

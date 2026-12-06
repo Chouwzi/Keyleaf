@@ -145,10 +145,11 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     ) as HTMLButtonElement;
     expect(controlsBtn).not.toBeNull();
 
-    // 2. Inline single-row lecture metadata bar above notes with compact Edit toggle
+    // 2. Inline single-row lecture metadata bar above notes with short course code & compact Edit toggle
     const metaRow = el.querySelector('[data-testid="mobile-lecture-meta"]') as HTMLElement;
     expect(metaRow).not.toBeNull();
-    expect(metaRow.textContent).toContain('Data Structures & Algorithms');
+    expect(metaRow.textContent).toContain('DSA');
+    expect(metaRow.querySelector('button[aria-label="Open course Data Structures & Algorithms"]')).not.toBeNull();
     expect(metaRow.querySelector('[data-testid="mobile-edit-toggle"]')).not.toBeNull();
 
     // 3. Sleek floating bottom action dock
