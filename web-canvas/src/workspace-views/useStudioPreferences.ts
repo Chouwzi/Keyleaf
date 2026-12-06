@@ -23,9 +23,9 @@ export const LEGACY_STUDIO_PREFERENCES_STORAGE_KEY = 'voicenote_studio_preferenc
 
 export const NOTE_STYLE_OPTIONS: ReadonlyArray<SelectOption> = [
   { value: 'auto', label: 'Auto (Smart fit)' },
-  { value: 'study', label: 'Study notes (Key points & Q&A)' },
-  { value: 'meeting', label: 'Meeting minutes (Decisions & actions)' },
-  { value: 'concise', label: 'Concise bullets' },
+  { value: 'study', label: 'Study guide' },
+  { value: 'meeting', label: 'Decisions & actions' },
+  { value: 'concise', label: 'Executive brief' },
   { value: 'custom', label: 'Custom instructions' },
 ];
 
