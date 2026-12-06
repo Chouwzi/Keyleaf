@@ -3,23 +3,29 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Lecture Notes</title>
+    <title>Keyleaf for Google Meet</title>
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
     <div class="vn-sp-shell">
       <header class="vn-sp-header">
         <div class="vn-sp-brand">
-          <img
-            src="icons/icon-48.png"
-            alt=""
-            width="22"
-            height="22"
+          <svg
             class="vn-sp-logo"
-          />
+            width="24"
+            height="24"
+            viewBox="0 0 512 512"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z"
+              fill="currentColor"
+            />
+          </svg>
           <div class="vn-sp-brand-copy">
-            <span class="vn-sp-title">Google Meet Companion</span>
-            <span id="vn-call-badge" class="vn-sp-badge">Lecture Notes</span>
+            <span class="vn-sp-title">Keyleaf</span>
+            <span id="vn-call-badge" class="vn-sp-badge">Google Meet</span>
           </div>
         </div>
 
@@ -74,7 +80,7 @@
             type="button"
             id="vn-open-tab-btn"
             class="vn-sp-secondary-btn vn-sp-compact-btn"
-            aria-label="Open VoiceNote in a browser tab"
+            aria-label="Open Keyleaf in a browser tab"
           >
             Open in Tab
           </button>
@@ -85,7 +91,7 @@
         <iframe
           id="vn-workspace-frame"
           class="vn-sp-frame"
-          title="Lecture Notes workspace"
+          title="Keyleaf workspace"
           allow="microphone; display-capture; clipboard-write"
           hidden
         ></iframe>
@@ -97,21 +103,22 @@
         >
           <div class="vn-sp-offline-card">
             <div class="vn-sp-offline-icon" aria-hidden="true">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M7 9v6" />
-                <path d="M12 5v14" />
-                <path d="M17 8v8" />
+              <svg width="24" height="24" viewBox="0 0 512 512" fill="none">
+                <path
+                  d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z"
+                  fill="currentColor"
+                />
               </svg>
             </div>
 
-            <h1 class="vn-sp-offline-title">Start VoiceNote on your computer</h1>
+            <h1 class="vn-sp-offline-title">Start Keyleaf on your computer</h1>
             <p id="vn-offline-desc" class="vn-sp-offline-body">
-              Run the local web workspace on port 5173, then reconnect below.
+              Run the local Keyleaf workspace on port 5173, then reconnect below.
             </p>
 
             <ol class="vn-sp-steps">
               <li>
-                <span>Start the local web workspace in your VoiceNote folder:</span>
+                <span>Start the local web workspace in your Keyleaf project folder:</span>
                 <div class="vn-sp-cmd-row">
                   <code id="vn-dev-cmd" class="vn-sp-cmd" data-lecture-content="true">bun run --cwd web-canvas dev</code>
                   <button

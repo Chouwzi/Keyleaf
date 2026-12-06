@@ -42,7 +42,7 @@ class ExportHelper(
     fun copyToClipboard(text: String): Boolean {
         return runCatching {
             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Lecture Notes", text))
+            clipboard.setPrimaryClip(ClipData.newPlainText("Keyleaf", text))
             true
         }.getOrDefault(false)
     }

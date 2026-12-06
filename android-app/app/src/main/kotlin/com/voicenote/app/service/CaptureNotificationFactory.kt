@@ -28,7 +28,7 @@ data class CaptureNotificationSpec(
 object CaptureNotificationCopy {
     const val CHANNEL_RECORDING_NAME = "Lecture Recording"
     const val CHANNEL_SYNC_NAME = "Note Updates"
-    const val SYNC_TITLE = "Lecture Notes"
+    const val SYNC_TITLE = "Keyleaf"
     const val SYNC_TEXT = "Finishing notes..."
     const val OEM_RECOVERY_TITLE = "Recording paused unexpectedly"
     const val OEM_RECOVERY_TEXT = "Tap to keep recording active while the screen is off."

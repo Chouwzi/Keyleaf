@@ -1,6 +1,7 @@
 export { cn } from './cn';
 export { getFocusableElements, trapTabKey, useFocusRestore } from './focusTrap';
 export { Icon, type IconName, type IconProps } from './Icon';
+export { KEYLEAF_MARK_PATH, KeyleafLogo, type KeyleafLogoProps } from './KeyleafLogo';
 export {
   CustomButton,
   type CustomButtonProps,

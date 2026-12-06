@@ -9,7 +9,7 @@ import type {
   Lecture,
 } from '../bridge-client/types';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
-import { CustomButton, Icon, Popover, SegmentedControl } from '../ui-primitives';
+import { CustomButton, Icon, KeyleafLogo, Popover, SegmentedControl } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 
 export type LectureHeaderProps = Readonly<{
@@ -125,7 +125,7 @@ export function LectureHeader({
     ? activeLecture.title
     : activeCourse
       ? activeCourse.title
-      : 'Lecture Notes';
+      : 'Keyleaf';
 
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));
 
@@ -138,7 +138,7 @@ export function LectureHeader({
           ? `Saved · ${editorMode === 'edit' ? 'Edit mode' : 'Read mode'}`
           : activeCourse
             ? 'Ready to capture'
-            : 'Academic studio';
+            : 'Spoken flow, living clarity.';
 
     const dotColor = isRecording
       ? 'var(--record-dot)'
@@ -165,10 +165,13 @@ export function LectureHeader({
         <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
           <span
             title={titleText}
-            className="w-full truncate text-[14px] font-semibold tracking-tight"
+            className="inline-flex max-w-full items-center justify-center gap-1.5 truncate text-[14px] font-semibold tracking-tight"
             style={{ color: 'var(--text-primary)' }}
           >
-            {titleText}
+            {!activeLecture && !activeCourse ? (
+              <KeyleafLogo size={16} showWordmark={false} decorative />
+            ) : null}
+            <span className="truncate">{titleText}</span>
           </span>
           <span
             role={syncLabel ? 'status' : undefined}

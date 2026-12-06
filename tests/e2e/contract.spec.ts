@@ -380,7 +380,7 @@ export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | '
         path.join(resValues, 'strings.xml'),
         `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-  <string name="app_name">Lecture Notes</string>
+  <string name="app_name">Keyleaf</string>
   <string name="multiline">
     <b>FTS5</b> chunk pending
   </string>

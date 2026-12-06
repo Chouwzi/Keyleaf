@@ -50,6 +50,8 @@ class CaptureNotificationCopyTest {
         assertEquals("Resume", silenced.primaryActionLabel)
         assertEquals("End", silenced.secondaryActionLabel)
 
+        assertEquals("Keyleaf", CaptureNotificationCopy.SYNC_TITLE)
+
         listOf(
             recording.title,
             recording.contentText,

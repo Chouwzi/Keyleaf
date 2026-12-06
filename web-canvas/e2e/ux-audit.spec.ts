@@ -220,12 +220,12 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     if (width < 960) {
       const showBtn = page.getByRole('button', { name: 'Show sidebar' });
       await showBtn.click();
-      const drawerDialog = page.getByRole('dialog', { name: 'Lecture Notes' });
+      const drawerDialog = page.getByRole('dialog', { name: 'Keyleaf' });
       await expect(drawerDialog).toBeVisible();
       await expect(drawerDialog).toHaveAttribute('aria-modal', 'true');
       await page.keyboard.press('Tab');
       const focusInside = await page.evaluate(() =>
-        Boolean(document.activeElement?.closest('[role="dialog"][aria-label="Lecture Notes"]')),
+        Boolean(document.activeElement?.closest('[role="dialog"][aria-label="Keyleaf"]')),
       );
       expect(focusInside).toBe(true);
       await page.keyboard.press('Escape');

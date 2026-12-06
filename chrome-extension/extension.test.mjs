@@ -205,7 +205,7 @@ function matchesSimpleSelectorList(el, selectorList) {
 }
 
 async function main() {
-  console.log('Running VoiceNote Chrome Extension verification suite...');
+  console.log('Running Keyleaf Chrome Extension verification suite...');
   const { rules: jargonRules, emojiRegex } = loadCanonicalUxRules();
 
   const manifestPath = path.join(__dirname, 'manifest.json');
@@ -213,8 +213,9 @@ async function main() {
 
   await runTest('Manifest V3 schema, permissions, host permissions, and referenced assets', () => {
     assert.equal(manifest.manifest_version, 3);
-    assert.equal(typeof manifest.name, 'string');
-    assert.ok(manifest.name.length > 0);
+    assert.equal(manifest.name, 'Keyleaf for Google Meet');
+    assert.equal(manifest.short_name, 'Keyleaf');
+    assert.equal(manifest.action?.default_title, 'Open Keyleaf');
 
     for (const perm of ['sidePanel', 'storage', 'activeTab', 'scripting']) {
       assert.ok(
@@ -247,9 +248,10 @@ async function main() {
       assert.ok(fs.existsSync(path.join(__dirname, rel)), `Missing content script file: ${rel}`);
     }
 
-    for (const size of [16, 48, 128]) {
+    for (const size of [16, 32, 48, 128]) {
       const iconRel = manifest.icons?.[String(size)];
       assert.equal(iconRel, `icons/icon-${size}.png`);
+      assert.equal(manifest.action?.default_icon?.[String(size)], `icons/icon-${size}.png`);
       const iconFull = path.join(__dirname, iconRel);
       assert.ok(fs.existsSync(iconFull), `Missing icon ${iconRel}`);
       const info = readPngInfo(iconFull);

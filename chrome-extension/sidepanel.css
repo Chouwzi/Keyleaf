@@ -14,6 +14,7 @@
   --accent-hover: #1d4ed8;
   --accent-soft: #eff6ff;
   --accent-text: #1d4ed8;
+  --brand-mark: #2563eb;
   --on-accent: #ffffff;
   --live-dot: #047857;
   --focus-ring: #2563eb;
@@ -36,6 +37,7 @@
   --accent-hover: #1d4ed8;
   --accent-soft: #172554;
   --accent-text: #60a5fa;
+  --brand-mark: #60a5fa;
   --on-accent: #ffffff;
   --live-dot: #34d399;
   --focus-ring: #60a5fa;
@@ -103,9 +105,10 @@ body {
 }
 
 .vn-sp-logo {
+  display: block;
   width: 24px;
   height: 24px;
-  border-radius: 6px;
+  color: var(--brand-mark);
   flex-shrink: 0;
 }
 
@@ -226,7 +229,7 @@ body {
   margin-bottom: 14px;
   border-radius: 10px;
   background-color: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--brand-mark);
 }
 
 .vn-sp-offline-title {

@@ -17,7 +17,7 @@ Read root `AGENTS.md` first. These rules apply to every change inside `chrome-ex
 - `manifest.json` — MV3 manifest (`sidePanel`, `storage`, `activeTab`, `scripting`; host permissions scoped to Google Meet and `127.0.0.1:5173` / `localhost:5173`).
 - `background.js` — Service worker opening the Side Panel synchronously and deduplicating/relaying Meet captions.
 - `meet-content.js` & `meet-content.css` — Content script on `https://meet.google.com/*` for live caption extraction.
-- `sidepanel.html`, `sidepanel.js`, `sidepanel.css` — Companion UI connecting to the local VoiceNote web canvas.
+- `sidepanel.html`, `sidepanel.js`, `sidepanel.css` — Companion UI connecting to the local Keyleaf web canvas.
 - `extension.test.mjs` — 8 deterministic verification checks (manifest schema, `node --check`, zero emojis, zero banned jargon cross-checked against `contracts/lexicon/ux-rules.json`, touch targets `>= 44px`, reduced motion, relay logic).
 
 ## Hard Invariants
