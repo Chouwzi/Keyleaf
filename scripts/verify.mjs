@@ -529,7 +529,18 @@ function validateEnvironmentScript(installCmd, repoRoot, checkBashSyntax) {
     return [`.agents/environment.json references missing install script: ${scriptRel}`];
   }
   if (checkBashSyntax && runner === 'bash') {
-    const res = spawnSync('bash', ['-n', scriptAbs], { encoding: 'utf8' });
+    let bashBin = '';
+    if (fs.existsSync('/bin/bash')) {
+      bashBin = '/bin/bash';
+    } else if (fs.existsSync('/usr/bin/bash')) {
+      bashBin = '/usr/bin/bash';
+    } else {
+      return [];
+    }
+    const res = spawnSync(bashBin, ['-n', scriptAbs], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin' },
+    });
     if (res.error) {
       if (res.error.code === 'ENOENT') return [];
       return [`.agents/environment.json bash -n failed to execute on ${scriptRel}: ${res.error.message}`];
