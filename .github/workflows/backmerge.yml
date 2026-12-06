@@ -1,0 +1,66 @@
+name: Gitflow Backmerge (main -> develop)
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backmerge:
+    name: Open Backmerge PR to develop
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Create backmerge PR from main into develop if diverged
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main develop
+
+          AHEAD_COUNT="$(git rev-list --count origin/develop..origin/main)"
+          if [ "$AHEAD_COUNT" = "0" ]; then
+            echo "develop already contains all commits from main. No backmerge needed."
+            exit 0
+          fi
+
+          SHORT_SHA="$(git rev-parse --short origin/main)"
+          BRANCH="backmerge/main-${SHORT_SHA}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH" origin/develop
+          if ! git merge --no-ff origin/main -m "chore(release): backmerge main (${SHORT_SHA}) into develop"; then
+            echo "::error::Automatic backmerge from main into develop hit merge conflicts. Run locally: git checkout -b ${BRANCH} origin/develop && git merge --no-ff origin/main"
+            git merge --abort || true
+            exit 1
+          fi
+
+          git push -u origin "$BRANCH" --force-with-lease
+
+          EXISTING="$(gh pr list --base develop --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            echo "Backmerge PR #${EXISTING} already open and updated."
+          else
+            gh pr create \
+              --base develop \
+              --head "$BRANCH" \
+              --title "chore(release): backmerge main (${SHORT_SHA}) into develop" \
+              --body "Automated Gitflow backmerge keeping \`develop\` synchronized with \`main\` (\`${SHORT_SHA}\`). Please merge using **Create a merge commit** (do NOT squash)."
+          fi

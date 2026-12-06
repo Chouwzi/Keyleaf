@@ -1,0 +1,47 @@
+name: Agent-First Task Spec
+description: Define a scoped vertical slice ready for a human + AI agent to implement cleanly in Gitflow.
+title: "[Task] "
+labels: ["agent-ready"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to hand a clear, collision-free vertical slice to any teammate or AI agent.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & User Value
+      description: What user-visible behavior or engineering outcome should exist when done?
+      placeholder: "Allow users to copy a rendered GFM table as TSV/CSV with one click..."
+    validations:
+      required: true
+  - type: checkboxes
+    id: surfaces
+    attributes:
+      label: Allowed Surfaces (Scope Lock)
+      description: Explicitly lock which folders this task may modify to prevent conflicts among teammates.
+      options:
+        - label: web-canvas/
+        - label: android-app/
+        - label: chrome-extension/
+        - label: tests/e2e/
+        - label: docs/ & harness/CI
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Off-Limits Files & Non-Goals
+      description: List hot files or subsystems the agent MUST NOT touch.
+      value: |
+        - Do NOT edit `web-canvas/src/bridge-client/types.ts` or `android-app/core-model/` unless explicitly checked above.
+        - Do NOT add new runtime npm/Gradle dependencies.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria & Verification
+      description: Concrete observable criteria + tests to add.
+      placeholder: |
+        - [ ] Unit/DOM test covering the new behavior
+        - [ ] `node scripts/verify.mjs` passes with 0 failures
+        - [ ] PR targets `develop` with <= 25 files changed
+    validations:
+      required: true
