@@ -1040,29 +1040,31 @@ export function LivingEditor({
 
   // Highlight active playback block & search target block
   useEffect(() => {
-    const host = proseHostRef.current;
-    if (!host) return;
-    const blockEls = host.querySelectorAll<HTMLElement>('[data-block-id]');
-    for (const el of blockEls) {
-      const id = el.getAttribute('data-block-id');
-      const block = blocks.find((b) => b.id === id);
-      const isPlaybackMatch =
-        activePlaybackMs !== null &&
-        block !== undefined &&
-        activePlaybackMs >= block.audioStartMs &&
-        activePlaybackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
-      if (isPlaybackMatch) {
-        el.setAttribute('data-active-playback', 'true');
-      } else {
-        el.removeAttribute('data-active-playback');
-      }
+    if (!editor || editor.isDestroyed) return;
+    const frame = requestAnimationFrame(() => {
+      const blockEls = editor.view.dom.querySelectorAll<HTMLElement>('[data-block-id]');
+      for (const el of blockEls) {
+        const id = el.getAttribute('data-block-id');
+        const block = blocks.find((b) => b.id === id);
+        const isPlaybackMatch =
+          activePlaybackMs !== null &&
+          block !== undefined &&
+          activePlaybackMs >= block.audioStartMs &&
+          activePlaybackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
+        if (isPlaybackMatch) {
+          el.setAttribute('data-active-playback', 'true');
+        } else {
+          el.removeAttribute('data-active-playback');
+        }
 
-      if (highlightedBlockId && id === highlightedBlockId) {
-        el.setAttribute('data-search-highlight', 'true');
-      } else {
-        el.removeAttribute('data-search-highlight');
+        if (highlightedBlockId && id === highlightedBlockId) {
+          el.setAttribute('data-search-highlight', 'true');
+        } else {
+          el.removeAttribute('data-search-highlight');
+        }
       }
-    }
+    });
+    return () => cancelAnimationFrame(frame);
   }, [editor, blocks, activePlaybackMs, highlightedBlockId]);
 
   useEffect(() => {

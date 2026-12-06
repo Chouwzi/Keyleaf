@@ -60,7 +60,10 @@ function mockClipboard(): { getCopied: () => string[] } {
   return { getCopied: () => copied };
 }
 
-async function renderAudioBookmark(bookmark: NoteBlock): Promise<HTMLElement> {
+async function renderAudioBookmark(
+  bookmark: NoteBlock,
+  activePlaybackMs: number | null = null,
+): Promise<HTMLElement> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -74,7 +77,7 @@ async function renderAudioBookmark(bookmark: NoteBlock): Promise<HTMLElement> {
         pendingPatch={null}
         mode="live"
         theme="light"
-        activePlaybackMs={null}
+        activePlaybackMs={activePlaybackMs}
         lectureDurationMs={52_000}
         highlightedBlockId={null}
         onSeekAudio={vi.fn()}
@@ -119,6 +122,24 @@ describe('AudioBookmarkNode', () => {
     const block = container!.querySelector('[data-block-id="audio-bookmark-duration"]')!;
     expect(block.querySelector('.vn-block-content')?.textContent).toContain('00:52');
     expect(block.querySelector('.vn-ts-chip')?.textContent?.trim()).toBe('00:40');
+  });
+
+  it('keeps playback tracking active while the playhead is inside the saved chunk interval', async () => {
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-active-playback',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+
+    await renderAudioBookmark(bookmark, 45_000);
+
+    expect(
+      container!
+        .querySelector('[data-block-id="audio-bookmark-active-playback"]')
+        ?.getAttribute('data-active-playback'),
+    ).toBe('true');
   });
 
 });
