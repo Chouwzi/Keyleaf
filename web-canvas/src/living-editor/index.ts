@@ -4,6 +4,15 @@ export {
   buildLivingEditorExtensions,
   type CreateLivingEditorOptions,
 } from './LivingEditor';
+export { EditFormattingBar, type EditFormattingBarProps } from './EditFormattingBar';
+export {
+  HighlightMark,
+  HIGHLIGHT_COLORS,
+  isHighlightColor,
+  normalizeHighlightColor,
+  type HighlightColor,
+} from './extensions/HighlightMark';
+export { RichInlineText, type RichInlineTextProps } from './visual/RichInlineText';
 export { renderKatexSafe, type KatexRenderResult } from './math/katexGate';
 export {
   highlightCodeSync,

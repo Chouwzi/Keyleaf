@@ -5,9 +5,11 @@ import c from 'shiki/langs/c.mjs';
 import cpp from 'shiki/langs/cpp.mjs';
 import java from 'shiki/langs/java.mjs';
 import javascript from 'shiki/langs/javascript.mjs';
+import json from 'shiki/langs/json.mjs';
 import python from 'shiki/langs/python.mjs';
 import sql from 'shiki/langs/sql.mjs';
 import typescript from 'shiki/langs/typescript.mjs';
+import xml from 'shiki/langs/xml.mjs';
 import githubDark from 'shiki/themes/github-dark.mjs';
 import githubLight from 'shiki/themes/github-light.mjs';
 import type { AppTheme } from '../../bridge-client/types';
@@ -40,6 +42,13 @@ const LANG_ALIASES: Record<string, string> = {
   zsh: 'bash',
 };
 
+const HIGHLIGHT_LANG_ALIASES: Record<string, string> = {
+  svg: 'xml',
+  xml: 'xml',
+  chart: 'json',
+  json: 'json',
+};
+
 const SUPPORTED_SET = new Set<string>(SUPPORTED_CODE_LANGUAGES.map((l) => l.value));
 
 export function normalizeCodeLang(lang: string | null | undefined): string {
@@ -47,6 +56,14 @@ export function normalizeCodeLang(lang: string | null | undefined): string {
   if (!clean) return 'plaintext';
   const mapped = LANG_ALIASES[clean] ?? clean;
   return SUPPORTED_SET.has(mapped) ? mapped : 'plaintext';
+}
+
+function resolveHighlightLang(lang: string | null | undefined): string {
+  const clean = (lang ?? '').trim().toLowerCase();
+  if (!clean) return 'plaintext';
+  const direct = HIGHLIGHT_LANG_ALIASES[clean];
+  if (direct) return direct;
+  return normalizeCodeLang(clean);
 }
 
 export function getCodeLangLabel(lang: string | null | undefined): string {
@@ -57,7 +74,7 @@ export function getCodeLangLabel(lang: string | null | undefined): string {
 
 const highlighter = createHighlighterCoreSync({
   themes: [githubLight, githubDark],
-  langs: [cpp, c, python, java, javascript, typescript, sql, bash],
+  langs: [cpp, c, python, java, javascript, typescript, sql, bash, xml, json],
   engine: createJavaScriptRegexEngine(),
 });
 
@@ -81,7 +98,7 @@ export function highlightCodeSync(
   lang: string | null | undefined,
   theme: AppTheme,
 ): string {
-  const normalized = normalizeCodeLang(lang);
+  const normalized = resolveHighlightLang(lang);
   const shikiTheme = theme === 'dark' ? 'github-dark' : 'github-light';
   const colorReplacements = theme === 'dark' ? DARK_COLOR_REPLACEMENTS : LIGHT_COLOR_REPLACEMENTS;
   if (normalized === 'plaintext') {

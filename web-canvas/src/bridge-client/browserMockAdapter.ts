@@ -102,6 +102,7 @@ export class BrowserMockAdapter implements TransportPort {
   private activeLectureId: string | null = null;
   private blocksByLecture = new Map<string, NoteBlock[]>();
   private qaByLecture = new Map<string, QaTurn[]>();
+  private qaUndoSnapshots = new Map<string, NoteBlock[]>();
   private captureMode: AudioCaptureMode = 'mic';
   private revision = 1;
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
@@ -150,15 +151,45 @@ export class BrowserMockAdapter implements TransportPort {
   async askLectureQuestion(lectureId: string, question: string): Promise<QaTurn[]> {
     const existing = this.qaByLecture.get(lectureId) ?? [];
     const lecture = this.lectures.find((l) => l.id === lectureId);
+    let blocksMutated = false;
     const nextTurns = appendMockLectureQaTurn(
       existing,
       lectureId,
       lecture?.title ?? 'Current Session',
       this.blocksByLecture.get(lectureId) ?? [],
       question,
+      {
+        undoSnapshots: this.qaUndoSnapshots,
+        onApplyBlocks: (nextBlocks) => {
+          this.blocksByLecture.set(lectureId, nextBlocks);
+          this.revision += 1;
+          blocksMutated = true;
+        },
+      },
     );
     this.qaByLecture.set(lectureId, nextTurns);
+    if (blocksMutated) this.emitHydrate(null);
     return [...nextTurns];
+  }
+
+  undoLectureQaEdit(lectureId: string, actionId: string): boolean {
+    const key = `${lectureId}:${actionId}`;
+    const snapshot = this.qaUndoSnapshots.get(key);
+    if (!snapshot) return false;
+    this.qaUndoSnapshots.delete(key);
+    this.revision += 1;
+    this.blocksByLecture.set(
+      lectureId,
+      snapshot.map((b) => ({ ...b, revision: this.revision })),
+    );
+    const updatedTurns = (this.qaByLecture.get(lectureId) ?? []).map((t) =>
+      t.appliedEdit?.actionId === actionId
+        ? { ...t, appliedEdit: { ...t.appliedEdit, undone: true } }
+        : t,
+    );
+    this.qaByLecture.set(lectureId, updatedTurns);
+    this.emitHydrate(null);
+    return true;
   }
 
   send(message: WebToKotlinMessage): void {

@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { sampleLiveAcousticFrame } from '../bridge-client/live-browser/acousticFeed';
 import type { AppTheme } from '../bridge-client/types';
 
-export type FluidVisualizerVariant = 'hero' | 'panel' | 'inline';
+export type FluidVisualizerVariant = 'hero' | 'panel' | 'compact' | 'inline';
 
 export interface FluidSoundVisualizerProps {
   active: boolean;
@@ -123,6 +123,7 @@ function traceSpecularArc(
 const VARIANT_DIMENSIONS: Record<FluidVisualizerVariant, { boxPx: number; baseRadius: number }> = {
   hero: { boxPx: 156, baseRadius: 46 },
   panel: { boxPx: 128, baseRadius: 38 },
+  compact: { boxPx: 44, baseRadius: 14 },
   inline: { boxPx: 34, baseRadius: 10.5 },
 };
 

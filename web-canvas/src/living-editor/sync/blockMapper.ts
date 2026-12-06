@@ -1,11 +1,16 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
+import { normalizeHighlightColor, type HighlightColor } from '../extensions/HighlightMark';
+import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$))/g;
+  /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
-const MAX_INLINE_NESTING_DEPTH = 4;
+const HIGHLIGHT_COLOR_PREFIX_RE =
+  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
+
+const MAX_INLINE_NESTING_DEPTH = 6;
 
 type InlineMark = { type: string; attrs?: Record<string, unknown> };
 
@@ -18,20 +23,26 @@ function attachMarkToNodes(nodes: JSONContent[], mark: InlineMark): JSONContent[
   });
 }
 
-interface LineParenCache {
+interface LineMatchCache {
   start: number;
   end: number;
   matches: Map<number, number>;
 }
 
-function buildLineParenCache(raw: string, start: number, lineEnd: number): LineParenCache {
+function buildLineMatchCache(
+  raw: string,
+  start: number,
+  lineEnd: number,
+  openChar: string,
+  closeChar: string,
+): LineMatchCache {
   const matches = new Map<number, number>();
   const stack: number[] = [];
   for (let i = start; i < lineEnd; i += 1) {
     const ch = raw[i];
-    if (ch === '(') {
+    if (ch === openChar) {
       stack.push(i);
-    } else if (ch === ')') {
+    } else if (ch === closeChar) {
       const openIdx = stack.pop();
       if (openIdx !== undefined) {
         matches.set(openIdx, i);
@@ -41,44 +52,145 @@ function buildLineParenCache(raw: string, start: number, lineEnd: number): LineP
   return { start, end: lineEnd, matches };
 }
 
+function buildFullLineMatchCache(
+  raw: string,
+  anchorIdx: number,
+  openChar: string,
+  closeChar: string,
+  knownLineEnd?: number,
+): LineMatchCache {
+  const prevNl = anchorIdx > 0 ? raw.lastIndexOf('\n', anchorIdx - 1) : -1;
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  const lineEnd =
+    knownLineEnd !== undefined
+      ? knownLineEnd
+      : (() => {
+          const nextNl = raw.indexOf('\n', anchorIdx);
+          return nextNl === -1 ? raw.length : nextNl;
+        })();
+  return buildLineMatchCache(raw, lineStart, lineEnd, openChar, closeChar);
+}
+
+function ensureLineBracketCache(
+  raw: string,
+  startIdx: number,
+  existing: LineMatchCache | undefined,
+): LineMatchCache {
+  if (existing && startIdx >= existing.start && startIdx < existing.end) {
+    return existing;
+  }
+  return buildFullLineMatchCache(raw, startIdx, '[', ']');
+}
+
 type MarkdownLinkAttempt =
-  | { ok: true; label: string; href: string; endIdx: number }
-  | { ok: false; skipBracketsBefore: number; lineParenCache?: LineParenCache };
+  | {
+      ok: true;
+      label: string;
+      href: string;
+      endIdx: number;
+      lineBracketCache?: LineMatchCache;
+      lineParenCache?: LineMatchCache;
+    }
+  | {
+      ok: false;
+      skipBracketsBefore: number;
+      lineBracketCache?: LineMatchCache;
+      lineParenCache?: LineMatchCache;
+    };
 
 function tryParseMarkdownLink(
   raw: string,
   startIdx: number,
-  lineParenCache?: LineParenCache,
+  lineBracketCache?: LineMatchCache,
+  lineParenCache?: LineMatchCache,
 ): MarkdownLinkAttempt {
   if (raw[startIdx] !== '[') {
-    return { ok: false, skipBracketsBefore: startIdx + 1, lineParenCache };
+    return { ok: false, skipBracketsBefore: startIdx + 1, lineBracketCache, lineParenCache };
   }
+
   let closeBracket = -1;
-  let lineEnd = raw.length;
-  for (let i = startIdx + 1; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (ch === '\n') {
-      lineEnd = i;
-      break;
+  let usedBracketCache = false;
+  let sawNestedBracket = false;
+
+  if (lineBracketCache && startIdx >= lineBracketCache.start && startIdx < lineBracketCache.end) {
+    usedBracketCache = true;
+    const cachedClose = lineBracketCache.matches.get(startIdx);
+    if (cachedClose === undefined) {
+      return { ok: false, skipBracketsBefore: startIdx + 1, lineBracketCache, lineParenCache };
     }
-    if (ch === ']') {
-      closeBracket = i;
-      break;
+    closeBracket = cachedClose;
+  } else {
+    let bracketDepth = 1;
+    let lineEnd = raw.length;
+    for (let i = startIdx + 1; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === '\n') {
+        lineEnd = i;
+        break;
+      }
+      if (ch === '[') {
+        bracketDepth += 1;
+        sawNestedBracket = true;
+      } else if (ch === ']') {
+        bracketDepth -= 1;
+        if (bracketDepth === 0) {
+          closeBracket = i;
+          break;
+        }
+      }
+    }
+    if (closeBracket === -1) {
+      if (!sawNestedBracket) {
+        return {
+          ok: false,
+          skipBracketsBefore: lineEnd < raw.length ? lineEnd + 1 : raw.length,
+          lineBracketCache,
+          lineParenCache,
+        };
+      }
+      const nextBracketCache = buildFullLineMatchCache(raw, startIdx, '[', ']', lineEnd);
+      const skipTo =
+        nextBracketCache.matches.size === 0
+          ? lineEnd < raw.length
+            ? lineEnd + 1
+            : raw.length
+          : startIdx + 1;
+      return {
+        ok: false,
+        skipBracketsBefore: skipTo,
+        lineBracketCache: nextBracketCache,
+        lineParenCache,
+      };
     }
   }
-  if (closeBracket === -1) {
-    return {
-      ok: false,
-      skipBracketsBefore: lineEnd < raw.length ? lineEnd + 1 : raw.length,
-      lineParenCache,
-    };
-  }
-  if (closeBracket <= startIdx + 1 || raw[closeBracket + 1] !== '(') {
+
+  const failAfterBracket = (nextParenCache = lineParenCache): MarkdownLinkAttempt => {
+    if (usedBracketCache) {
+      return {
+        ok: false,
+        skipBracketsBefore: startIdx + 1,
+        lineBracketCache,
+        lineParenCache: nextParenCache,
+      };
+    }
+    if (sawNestedBracket) {
+      return {
+        ok: false,
+        skipBracketsBefore: startIdx + 1,
+        lineBracketCache: ensureLineBracketCache(raw, startIdx, lineBracketCache),
+        lineParenCache: nextParenCache,
+      };
+    }
     return {
       ok: false,
       skipBracketsBefore: closeBracket + 1,
-      lineParenCache,
+      lineBracketCache,
+      lineParenCache: nextParenCache,
     };
+  };
+
+  if (closeBracket <= startIdx + 1 || raw[closeBracket + 1] !== '(') {
+    return failAfterBracket();
   }
 
   const openParenIdx = closeBracket + 1;
@@ -96,13 +208,11 @@ function tryParseMarkdownLink(
         label: raw.slice(startIdx + 1, closeBracket),
         href: raw.slice(hrefStart, closeParenIdx),
         endIdx: closeParenIdx + 1,
+        lineBracketCache,
+        lineParenCache,
       };
     }
-    return {
-      ok: false,
-      skipBracketsBefore: closeBracket + 1,
-      lineParenCache,
-    };
+    return failAfterBracket();
   }
 
   let depth = 1;
@@ -119,27 +229,21 @@ function tryParseMarkdownLink(
       depth -= 1;
       if (depth === 0) {
         if (j === hrefStart) {
-          return {
-            ok: false,
-            skipBracketsBefore: closeBracket + 1,
-            lineParenCache,
-          };
+          return failAfterBracket();
         }
         return {
           ok: true,
           label: raw.slice(startIdx + 1, closeBracket),
           href: raw.slice(hrefStart, j),
           endIdx: j + 1,
+          lineBracketCache,
+          lineParenCache,
         };
       }
     }
   }
 
-  return {
-    ok: false,
-    skipBracketsBefore: closeBracket + 1,
-    lineParenCache: buildLineParenCache(raw, openParenIdx, hrefLineEnd),
-  };
+  return failAfterBracket(buildFullLineMatchCache(raw, openParenIdx, '(', ')', hrefLineEnd));
 }
 
 function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): void {
@@ -196,6 +300,39 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
       type: 'inlineMath',
       attrs: { latex: token.slice(1, -1) },
     });
+  } else if (token.startsWith('==') && token.endsWith('==') && token.length > 4) {
+    const rawInner = token.slice(2, -2);
+    const colorMatch = rawInner.match(HIGHLIGHT_COLOR_PREFIX_RE);
+    const color: HighlightColor = colorMatch ? (colorMatch[1] as HighlightColor) : 'amber';
+    const inner = colorMatch ? colorMatch[2]! : rawInner;
+    const mark: InlineMark = { type: 'highlight', attrs: { color } };
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), mark));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [mark] });
+    }
+  } else if (token.startsWith('<mark>') && token.endsWith('</mark>') && token.length > 13) {
+    const inner = token.slice(6, -7);
+    const mark: InlineMark = { type: 'highlight', attrs: { color: 'amber' } };
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), mark));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [mark] });
+    }
+  } else if (token.startsWith('~~') && token.endsWith('~~') && token.length > 4) {
+    const inner = token.slice(2, -2);
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), { type: 'strike' }));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [{ type: 'strike' }] });
+    }
+  } else if (token.startsWith('<u>') && token.endsWith('</u>') && token.length > 7) {
+    const inner = token.slice(3, -4);
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), { type: 'underline' }));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [{ type: 'underline' }] });
+    }
   } else {
     nodes.push({ type: 'text', text: token });
   }
@@ -209,7 +346,8 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   let skipBracketsBefore = 0;
   let cachedSimpleMatch: RegExpExecArray | null = null;
   let simpleDone = false;
-  let lineParenCache: LineParenCache | undefined;
+  let lineBracketCache: LineMatchCache | undefined;
+  let lineParenCache: LineMatchCache | undefined;
 
   while (scanPos < raw.length) {
     if (!simpleDone && (cachedSimpleMatch === null || cachedSimpleMatch.index < scanPos)) {
@@ -225,13 +363,20 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
     const linkBracketIdx = linkSearchStart < raw.length ? raw.indexOf('[', linkSearchStart) : -1;
 
     if (linkBracketIdx !== -1 && (match === null || linkBracketIdx < match.index)) {
-      const attempt = tryParseMarkdownLink(raw, linkBracketIdx, lineParenCache);
+      const attempt = tryParseMarkdownLink(
+        raw,
+        linkBracketIdx,
+        lineBracketCache,
+        lineParenCache,
+      );
+      lineBracketCache = attempt.lineBracketCache;
+      lineParenCache = attempt.lineParenCache;
       if (attempt.ok) {
         if (linkBracketIdx > textStart) {
           nodes.push({ type: 'text', text: raw.slice(textStart, linkBracketIdx) });
         }
         const labelText = attempt.label || attempt.href;
-        if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$]/.test(attempt.label)) {
+        if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<]/.test(attempt.label)) {
           nodes.push(
             ...attachMarkToNodes(parseInlineMarkdown(attempt.label, depth + 1), {
               type: 'link',
@@ -250,7 +395,6 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
         cachedSimpleMatch = null;
         simpleDone = false;
       } else {
-        lineParenCache = attempt.lineParenCache;
         if (attempt.skipBracketsBefore > skipBracketsBefore) {
           skipBracketsBefore = attempt.skipBracketsBefore;
         }
@@ -319,6 +463,15 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
       };
     }
     case 'paragraph': {
+      if (isMarkdownTable(block.contentMd)) {
+        return {
+          type: 'tableBlock',
+          attrs: {
+            ...metaAttrs,
+            markdown: block.contentMd,
+          },
+        };
+      }
       const inline = parseInlineMarkdown(block.contentMd);
       return {
         type: 'paragraph',
@@ -349,7 +502,18 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
         ...(inline.length > 0 ? { content: inline } : {}),
       };
     }
-    case 'code':
+    case 'code': {
+      const visualKind = block.codeLang?.trim().toLowerCase();
+      if (visualKind === 'svg' || visualKind === 'chart') {
+        return {
+          type: 'visualBlock',
+          attrs: {
+            ...metaAttrs,
+            kind: visualKind,
+            source: block.contentMd,
+          },
+        };
+      }
       return {
         type: 'codeBlock',
         attrs: {
@@ -358,6 +522,7 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
           code: block.contentMd,
         },
       };
+    }
     case 'math':
       return {
         type: 'mathBlock',
@@ -397,11 +562,23 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
       let text = child.text ?? '';
       const hasBold = child.marks.some((m) => m.type.name === 'bold');
       const hasItalic = child.marks.some((m) => m.type.name === 'italic');
+      const hasStrike = child.marks.some((m) => m.type.name === 'strike');
+      const hasUnderline = child.marks.some((m) => m.type.name === 'underline');
       const hasCode = child.marks.some((m) => m.type.name === 'code');
+      const highlightMark = child.marks.find((m) => m.type.name === 'highlight');
       const linkMark = child.marks.find((m) => m.type.name === 'link');
       if (hasCode) text = `\`${text}\``;
       if (hasBold) text = `**${text}**`;
       if (hasItalic) text = `*${text}*`;
+      if (hasStrike) text = `~~${text}~~`;
+      if (hasUnderline) text = `<u>${text}</u>`;
+      if (highlightMark) {
+        const color = normalizeHighlightColor(highlightMark.attrs?.color);
+        text =
+          color === 'amber' && !HIGHLIGHT_COLOR_PREFIX_RE.test(text)
+            ? `==${text}==`
+            : `==[${color}]${text}==`;
+      }
       if (linkMark?.attrs?.href) text = `[${text}](${String(linkMark.attrs.href)})`;
       out += text;
     } else if (child.type.name === 'inlineMath') {
@@ -452,6 +629,20 @@ export function extractBlockContentMd(node: ProseMirrorNode): {
       return { type: 'divider', contentMd: '', codeLang: null };
     case 'audioBookmark':
       return { type: 'audio_bookmark', contentMd: String(node.attrs.note ?? ''), codeLang: null };
+    case 'tableBlock':
+      return {
+        type: 'paragraph',
+        contentMd: String(node.attrs.markdown ?? ''),
+        codeLang: null,
+      };
+    case 'visualBlock': {
+      const kind = node.attrs.kind === 'chart' ? 'chart' : 'svg';
+      return {
+        type: 'code',
+        contentMd: String(node.attrs.source ?? ''),
+        codeLang: kind,
+      };
+    }
     default:
       return { type: 'paragraph', contentMd: serializeProseMirrorInline(node), codeLang: null };
   }

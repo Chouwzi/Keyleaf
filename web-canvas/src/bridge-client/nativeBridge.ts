@@ -1,7 +1,7 @@
 import { clearSavedAnchor, readSavedAnchor, writeSavedAnchor } from './anchorStorage';
 import { BrowserMockAdapter } from './browserMockAdapter';
 import { BrowserLiveAdapter } from './live-browser/browserLiveAdapter';
-import type { AudioCaptureMode, QaTurn, TransportPort } from './transport';
+import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from './transport';
 import type {
   AppSettings,
   AppTheme,
@@ -47,6 +47,7 @@ export interface BridgeState {
   restoreAnchorBlockId: string | null;
   captureMode: AudioCaptureMode;
   qaTurns: QaTurn[];
+  refinementStatus: RefinementStatus;
 }
 
 const INITIAL_SETTINGS: AppSettings = {
@@ -89,6 +90,7 @@ const INITIAL_STATE: BridgeState = {
   restoreAnchorBlockId: null,
   captureMode: 'mic',
   qaTurns: [],
+  refinementStatus: { lectureId: null, phase: 'idle', label: '', progress: 0 },
 };
 
 export function createDefaultTransport(targetWindow?: Window): TransportPort {
@@ -231,6 +233,7 @@ export class NativeBridge {
   private readonly stateListeners = new Set<() => void>();
   private readonly patchListeners = new Set<PatchListener>();
   private unsubTransport: (() => void) | null = null;
+  private unsubRefinement: (() => void) | null = null;
   private anchorTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingAnchorLectureId: string | null = null;
   private pendingRestoreAnchor: { lectureId: string | null; blockId: string } | null = null;
@@ -241,7 +244,11 @@ export class NativeBridge {
 
   constructor(transport: TransportPort = createDefaultTransport()) {
     this.transport = transport;
-    this.state = { ...INITIAL_STATE, captureMode: transport.getCaptureMode?.() ?? 'mic' };
+    this.state = {
+      ...INITIAL_STATE,
+      captureMode: transport.getCaptureMode?.() ?? 'mic',
+      refinementStatus: transport.getRefinementStatus?.() ?? INITIAL_STATE.refinementStatus,
+    };
   }
 
   start(anchorBlockId: string | null = null): void {
@@ -253,6 +260,10 @@ export class NativeBridge {
       anchorBlockId !== null ? { lectureId: null, blockId: anchorBlockId } : saved;
     this.transport.start?.();
     this.unsubTransport = this.transport.subscribe(this.handleKotlinMessage);
+    this.unsubRefinement =
+      this.transport.subscribeRefinementStatus?.((refinementStatus) => {
+        this.setState({ refinementStatus });
+      }) ?? null;
     this.transport.send({ type: 'Ready', payload: { anchorBlockId: resolvedAnchor } });
   }
 
@@ -264,6 +275,8 @@ export class NativeBridge {
     this.blockRevisions.clear();
     this.unsubTransport?.();
     this.unsubTransport = null;
+    this.unsubRefinement?.();
+    this.unsubRefinement = null;
     this.transport.dispose?.();
     this.stateListeners.clear();
     this.patchListeners.clear();
@@ -464,6 +477,14 @@ export class NativeBridge {
   clearLectureQa(lectureId: string): void {
     this.transport.clearLectureQa?.(lectureId);
     if (this.state.activeLectureId === lectureId) this.setState({ qaTurns: [] });
+  }
+
+  undoLectureQaEdit(lectureId: string, actionId: string): boolean {
+    const ok = this.transport.undoLectureQaEdit?.(lectureId, actionId) ?? false;
+    if (ok && this.state.activeLectureId === lectureId) {
+      this.setState({ qaTurns: this.transport.getLectureQaTurns?.(lectureId) ?? [] });
+    }
+    return ok;
   }
 
   supportsMeetingAudio(): boolean {

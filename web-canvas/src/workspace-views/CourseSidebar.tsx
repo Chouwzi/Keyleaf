@@ -1,18 +1,21 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { AppTheme, Course, Lecture, SearchHit } from '../bridge-client/types';
+import { useEffect, useRef, useState } from 'react';
+import type { AppTheme, Course, Lecture, NoteBlock, SearchHit } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, getFocusableElements, Icon, Popover, trapTabKey } from '../ui-primitives';
+import { extractCleanOutlineItems } from './DesktopStudioRail';
+import { formatLectureShortMeta, renderHighlightedSnippet } from './TopCourseStrip';
 
-export interface CourseSidebarProps {
+export type CourseSidebarProps = Readonly<{
   open: boolean;
   isCompact: boolean;
-  courses: Course[];
+  courses: readonly Course[];
   activeCourseId: string | null;
-  lectures: Lecture[];
+  lectures: readonly Lecture[];
   activeLectureId: string | null;
+  blocks?: readonly NoteBlock[];
   theme: AppTheme;
   searchQuery: string;
-  searchHits: SearchHit[];
+  searchHits: readonly SearchHit[];
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   onClose: () => void;
   onOpenSettings: () => void;
@@ -23,41 +26,10 @@ export interface CourseSidebarProps {
   onSelectCourse: (courseId: string) => void;
   onSelectLecture: (lectureId: string) => void;
   onDeleteLecture: (lecture: Lecture) => void;
+  onSelectHeading?: (blockId: string) => void;
   onSearchChange: (query: string) => void;
   onSelectSearchHit: (hit: SearchHit) => void;
-}
-
-function formatLectureMeta(lecture: Lecture): string {
-  const dateLabel = new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-  }).format(new Date(lecture.startedAt));
-  const mins = Math.max(1, Math.round(lecture.durationMs / 60_000));
-  return `${dateLabel} · ${mins}m`;
-}
-
-function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
-  const trimmed = query.trim();
-  if (!trimmed) return snippet;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(${escaped})`, 'ig');
-  const parts = snippet.split(regex);
-  if (parts.length <= 1) return snippet;
-
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <mark
-        key={idx}
-        className="rounded px-0.5"
-        style={{ backgroundColor: 'var(--highlight-bg)', color: 'var(--text-primary)' }}
-      >
-        {part}
-      </mark>
-    ) : (
-      <span key={idx}>{part}</span>
-    ),
-  );
-}
+}>;
 
 export function CourseSidebar({
   open,
@@ -66,6 +38,7 @@ export function CourseSidebar({
   activeCourseId,
   lectures,
   activeLectureId,
+  blocks = [],
   theme,
   searchQuery,
   searchHits,
@@ -79,6 +52,7 @@ export function CourseSidebar({
   onSelectCourse,
   onSelectLecture,
   onDeleteLecture,
+  onSelectHeading,
   onSearchChange,
   onSelectSearchHit,
 }: CourseSidebarProps) {
@@ -126,7 +100,9 @@ export function CourseSidebar({
     if (!open || !isCompact) return;
     const handleKey = (event: KeyboardEvent) => {
       if (menuTarget !== null) return;
-      const modals = document.querySelectorAll('[role="alertdialog"], [role="dialog"][aria-modal="true"]');
+      const modals = document.querySelectorAll(
+        '[role="alertdialog"], [role="dialog"][aria-modal="true"]',
+      );
       if (modals.length > 0 && modals[modals.length - 1] !== drawerDialogRef.current) {
         return;
       }
@@ -177,45 +153,55 @@ export function CourseSidebar({
   const isSearching = localSearch.trim().length > 0;
   const searchSettled = searchQuery.trim() === localSearch.trim();
   const courseLectures = lectures.filter((l) => l.courseId === activeCourseId);
+  const outlineItems = extractCleanOutlineItems(blocks);
 
   const sidebarContent = (
     <aside
       aria-label="Course navigation"
       className={
         isCompact
-          ? 'fixed inset-y-0 left-0 flex h-dvh w-[288px] max-w-[85vw] flex-col'
+          ? 'fixed top-3 bottom-3 left-3 flex w-[304px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[18px]'
           : 'flex h-full w-[272px] shrink-0 flex-col'
       }
       style={{
         zIndex: isCompact ? 'var(--z-drawer)' : undefined,
-        backgroundColor: 'var(--bg-sidebar)',
-        borderRight: '1px solid var(--border-hairline)',
+        backgroundColor: isCompact ? 'var(--bg-elevated)' : 'var(--bg-sidebar)',
+        border: isCompact ? '1px solid var(--border-hairline)' : undefined,
+        borderRight: isCompact ? undefined : '1px solid var(--border-hairline)',
+        boxShadow: isCompact ? 'var(--shadow-popover)' : undefined,
       }}
     >
       <div
-        className="flex h-[52px] shrink-0 items-center justify-between gap-2 px-3"
+        className="flex h-[54px] shrink-0 items-center justify-between gap-2 px-3.5"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
       >
-        <span className="truncate pl-1 text-[14px] font-semibold">Lecture Notes</span>
+        <span className="flex items-center gap-2 truncate pl-0.5 text-[14px] font-semibold">
+          <span
+            aria-hidden="true"
+            className="size-2 shrink-0 rounded-full"
+            style={{ backgroundColor: 'var(--accent)' }}
+          />
+          <span>Lecture Notes</span>
+        </span>
         <div className="flex items-center gap-1">
           <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
             <Icon name="settings" size={18} />
           </CustomButton>
           <CustomButton variant="icon" aria-label="Hide sidebar" onClick={onClose}>
-            <Icon name="sidebar-toggle" size={18} />
+            <Icon name="x" size={18} />
           </CustomButton>
         </div>
       </div>
 
-      <div className="px-3 pt-3">
+      <div className="px-3.5 pt-3">
         <label htmlFor="sidebar-search" className="sr-only">
           Search notes
         </label>
         <div
-          className="flex min-h-[44px] items-center gap-2 rounded-lg pl-3 pr-1"
+          className="flex min-h-[44px] items-center gap-2 rounded-xl pl-3 pr-1"
           style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-strong)',
+            backgroundColor: 'var(--bg-subtle)',
+            border: '1px solid var(--border-hairline)',
           }}
         >
           <span style={{ color: 'var(--text-secondary)' }}>
@@ -232,18 +218,14 @@ export function CourseSidebar({
             style={{ color: 'var(--text-primary)' }}
           />
           {isSearching ? (
-            <CustomButton
-              variant="icon"
-              aria-label="Clear search"
-              onClick={handleClearSearch}
-            >
+            <CustomButton variant="icon" aria-label="Clear search" onClick={handleClearSearch}>
               <Icon name="x" size={16} />
             </CustomButton>
           ) : null}
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 py-3">
+      <div className="flex-1 overflow-y-auto px-3.5 py-3">
         {isSearching ? (
           searchHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
@@ -257,7 +239,7 @@ export function CourseSidebar({
                         onSelectSearchHit(hit);
                         if (isCompact) onClose();
                       }}
-                      className="flex min-h-[56px] w-full flex-col gap-1 rounded-lg px-3 py-2 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                      className="flex min-h-[56px] w-full flex-col gap-1 rounded-xl px-3 py-2 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
                         border: '1px solid var(--border-hairline)',
@@ -284,7 +266,10 @@ export function CourseSidebar({
                           {formatTimestampMs(hit.audioStartMs)}
                         </span>
                       </div>
-                      <div className="truncate text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      <div
+                        className="truncate text-[14px] font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
                         {hit.lectureTitle}
                       </div>
                       <div
@@ -318,155 +303,199 @@ export function CourseSidebar({
             </div>
           )
         ) : (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <span
-                className="pl-1 text-[14px] font-medium"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                Courses
-              </span>
-              <CustomButton variant="icon" aria-label="New course" onClick={onNewCourse}>
-                <Icon name="plus" size={18} />
-              </CustomButton>
-            </div>
-
-            {courses.length === 0 ? (
-              <p className="m-0 px-1 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-                No courses yet.
-              </p>
-            ) : (
-              <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-                {courses.map((course) => {
-                  const isActive = course.id === activeCourseId;
-                  return (
-                    <li key={course.id} className="flex flex-col gap-1">
-                      <div
-                        className="flex min-h-[44px] items-center gap-1 rounded-lg pl-2 pr-1"
-                        style={{
-                          backgroundColor: isActive ? 'var(--accent-soft)' : 'transparent',
-                        }}
+          <div className="flex flex-col gap-4">
+            {outlineItems.length > 0 && onSelectHeading ? (
+              <div className="flex flex-col gap-1">
+                <span
+                  className="px-2 text-[11px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Sections
+                </span>
+                <div className="flex flex-col gap-0.5">
+                  {outlineItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectHeading(item.id);
+                        if (isCompact) onClose();
+                      }}
+                      className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                    >
+                      <span
+                        className="shrink-0 font-mono text-[11.5px] tabular-nums"
+                        style={{ color: 'var(--text-secondary)' }}
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSelectCourse(course.id);
-                            if (isCompact && !lectures.some((l) => l.courseId === course.id)) {
-                              onClose();
-                            }
+                        {formatTimestampMs(item.audioStartMs)}
+                      </span>
+                      <span
+                        data-lecture-content="true"
+                        className="min-w-0 flex-1 truncate text-[13.5px] font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {item.title}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div
+                  className="mt-2 h-px w-full"
+                  style={{ backgroundColor: 'var(--border-hairline)' }}
+                />
+              </div>
+            ) : null}
+
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span
+                  className="px-2 text-[11px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Courses
+                </span>
+                <CustomButton variant="icon" aria-label="New course" onClick={onNewCourse}>
+                  <Icon name="plus" size={18} />
+                </CustomButton>
+              </div>
+
+              {courses.length === 0 ? (
+                <p className="m-0 px-2 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+                  No courses yet.
+                </p>
+              ) : (
+                <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                  {courses.map((course) => {
+                    const isActive = course.id === activeCourseId;
+                    return (
+                      <li key={course.id} className="flex flex-col gap-1">
+                        <div
+                          className="flex min-h-[44px] items-center gap-1 rounded-xl pl-2.5 pr-1"
+                          style={{
+                            backgroundColor: isActive ? 'var(--accent-soft)' : 'transparent',
                           }}
-                          className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left"
                         >
-                          <span
-                            aria-hidden="true"
-                            className="size-2.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: course.colorHex }}
-                          />
-                          <span
-                            className="truncate text-[14px] font-medium"
-                            style={{
-                              color: isActive ? 'var(--accent-text)' : 'var(--text-primary)',
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectCourse(course.id);
+                              if (isCompact && !lectures.some((l) => l.courseId === course.id)) {
+                                onClose();
+                              }
+                            }}
+                            className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left"
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="size-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: course.colorHex }}
+                            />
+                            <span
+                              className="truncate text-[14px] font-medium"
+                              style={{
+                                color: isActive ? 'var(--accent-text)' : 'var(--text-primary)',
+                              }}
+                            >
+                              {course.title}
+                            </span>
+                          </button>
+                          <CustomButton
+                            variant="icon"
+                            aria-label={`Course options for ${course.title}`}
+                            onClick={(e) => {
+                              menuAnchorRef.current = e.currentTarget;
+                              setMenuTarget({ kind: 'course', course });
                             }}
                           >
-                            {course.title}
-                          </span>
-                        </button>
-                        <CustomButton
-                          variant="icon"
-                          aria-label={`Course options for ${course.title}`}
-                          onClick={(e) => {
-                            menuAnchorRef.current = e.currentTarget;
-                            setMenuTarget({ kind: 'course', course });
-                          }}
-                        >
-                          <Icon name="more-horizontal" size={16} />
-                        </CustomButton>
-                      </div>
+                            <Icon name="more-horizontal" size={16} />
+                          </CustomButton>
+                        </div>
 
-                      {isActive && courseLectures.length > 0 ? (
-                        <ul className="m-0 flex list-none flex-col gap-1 pl-3 p-0">
-                          {courseLectures.map((lecture) => {
-                            const selectedLecture = lecture.id === activeLectureId;
-                            return (
-                              <li
-                                key={lecture.id}
-                                className="flex min-h-[48px] items-center gap-1 rounded-lg pl-2.5 pr-1"
-                                style={{
-                                  backgroundColor: selectedLecture
-                                    ? 'var(--bg-elevated)'
-                                    : 'transparent',
-                                  border: selectedLecture
-                                    ? '1px solid var(--border-hairline)'
-                                    : '1px solid transparent',
-                                }}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onSelectLecture(lecture.id);
-                                    if (isCompact) onClose();
+                        {isActive && courseLectures.length > 0 ? (
+                          <ul className="m-0 flex list-none flex-col gap-1 pl-3 p-0">
+                            {courseLectures.map((lecture) => {
+                              const selectedLecture = lecture.id === activeLectureId;
+                              return (
+                                <li
+                                  key={lecture.id}
+                                  className="flex min-h-[48px] items-center gap-1 rounded-xl pl-2.5 pr-1"
+                                  style={{
+                                    backgroundColor: selectedLecture
+                                      ? 'var(--bg-subtle)'
+                                      : 'transparent',
+                                    border: selectedLecture
+                                      ? '1px solid var(--border-hairline)'
+                                      : '1px solid transparent',
                                   }}
-                                  className="flex min-h-[44px] min-w-0 flex-1 flex-col justify-center py-1 text-left"
                                 >
-                                  <span
-                                    className="truncate text-[13px] font-medium"
-                                    style={{ color: 'var(--text-primary)' }}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onSelectLecture(lecture.id);
+                                      if (isCompact) onClose();
+                                    }}
+                                    className="flex min-h-[44px] min-w-0 flex-1 flex-col justify-center py-1 text-left"
                                   >
-                                    {lecture.title}
-                                  </span>
-                                  {lecture.status === 'RECORDING' ? (
-                                    <span className="mt-0.5 inline-flex items-center gap-1.5 text-[12px] font-medium">
-                                      <span
-                                        aria-hidden="true"
-                                        className="size-2 rounded-full"
-                                        style={{ backgroundColor: 'var(--record-dot)' }}
-                                      />
-                                      <span style={{ color: 'var(--text-secondary)' }}>
-                                        Recording
+                                    <span
+                                      className="truncate text-[13px] font-medium"
+                                      style={{ color: 'var(--text-primary)' }}
+                                    >
+                                      {lecture.title}
+                                    </span>
+                                    {lecture.status === 'RECORDING' ? (
+                                      <span className="mt-0.5 inline-flex items-center gap-1.5 text-[12px] font-medium">
+                                        <span
+                                          aria-hidden="true"
+                                          className="size-2 rounded-full"
+                                          style={{ backgroundColor: 'var(--record-dot)' }}
+                                        />
+                                        <span style={{ color: 'var(--text-secondary)' }}>
+                                          Recording
+                                        </span>
                                       </span>
-                                    </span>
-                                  ) : lecture.status === 'PAUSED' ? (
-                                    <span
-                                      className="mt-0.5 text-[12px] font-medium"
-                                      style={{ color: 'var(--text-secondary)' }}
-                                    >
-                                      Paused
-                                    </span>
-                                  ) : (
-                                    <span
-                                      className="mt-0.5 text-[12px] tabular-nums"
-                                      style={{ color: 'var(--text-secondary)' }}
-                                    >
-                                      {formatLectureMeta(lecture)}
-                                    </span>
-                                  )}
-                                </button>
-                                <CustomButton
-                                  variant="icon"
-                                  aria-label={`Lecture options for ${lecture.title}`}
-                                  onClick={(e) => {
-                                    menuAnchorRef.current = e.currentTarget;
-                                    setMenuTarget({ kind: 'lecture', lecture });
-                                  }}
-                                >
-                                  <Icon name="more-horizontal" size={16} />
-                                </CustomButton>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+                                    ) : lecture.status === 'PAUSED' ? (
+                                      <span
+                                        className="mt-0.5 text-[12px] font-medium"
+                                        style={{ color: 'var(--text-secondary)' }}
+                                      >
+                                        Paused
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className="mt-0.5 text-[12px] tabular-nums"
+                                        style={{ color: 'var(--text-secondary)' }}
+                                      >
+                                        {formatLectureShortMeta(lecture)}
+                                      </span>
+                                    )}
+                                  </button>
+                                  <CustomButton
+                                    variant="icon"
+                                    aria-label={`Lecture options for ${lecture.title}`}
+                                    onClick={(e) => {
+                                      menuAnchorRef.current = e.currentTarget;
+                                      setMenuTarget({ kind: 'lecture', lecture });
+                                    }}
+                                  >
+                                    <Icon name="more-horizontal" size={16} />
+                                  </CustomButton>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
           </div>
         )}
       </div>
 
       <div
-        className="flex shrink-0 items-center justify-between gap-2 px-3 py-2"
+        className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         <CustomButton

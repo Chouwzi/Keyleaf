@@ -4,16 +4,20 @@ import { EditorContent, useEditor } from '@tiptap/react';
 import { useEffect, useRef, useState } from 'react';
 import type { AppTheme, BlockType, NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
+import { EditFormattingBar } from './EditFormattingBar';
 import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import { BlockSchemaExtension } from './extensions/blockSchema';
 import { CalloutNode } from './extensions/CalloutNode';
 import { CodeBlockNode } from './extensions/CodeBlockNode';
+import { HighlightMark } from './extensions/HighlightMark';
 import { InlineMathNode } from './extensions/InlineMathNode';
 import { MathBlockNode } from './extensions/MathBlockNode';
 import { createStarterExtension } from './extensions/starterConfig';
+import { TableBlockNode } from './extensions/TableBlockNode';
 import { TelexGuardExtension } from './extensions/telexGuard';
 import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorThemeContext } from './extensions/useEditorTheme';
+import { VisualBlockNode } from './extensions/VisualBlockNode';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -99,6 +103,7 @@ export function buildLivingEditorExtensions(options: {
 }) {
   return [
     createStarterExtension(),
+    HighlightMark,
     BlockSchemaExtension.configure({
       onSeekAudio: options.onSeekAudio,
     }),
@@ -118,6 +123,15 @@ export function buildLivingEditorExtensions(options: {
     }),
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
+    }),
+    TableBlockNode.configure({
+      onSeekAudio: options.onSeekAudio,
+      onEditBlock: options.onEditBlock,
+    }),
+    VisualBlockNode.configure({
+      onSeekAudio: options.onSeekAudio,
+      getTheme: options.getTheme,
+      onEditBlock: options.onEditBlock,
     }),
   ];
 }
@@ -851,6 +865,7 @@ export function LivingEditor({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
           <EditorEditableContext.Provider value={mode === 'edit'}>

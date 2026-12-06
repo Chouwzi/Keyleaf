@@ -1,7 +1,15 @@
 import type { BlockStatus, BlockType, CalloutKind, NoteBlock } from '../types';
+import {
+  buildCompactLiveUserContext, coalesceQueuedWavChunks, type CompactLiveContextResult, resolveAliasedOps,
+} from './pcContextOptimizer';
 
 export { PcAiClient, type PcAiClientLike } from './pcAiClient';
-export { buildConsolidationSystemPrompt } from './pcLectureRefiner';
+export { coalesceQueuedWavChunks, type CompactLiveContextResult, resolveAliasedOps };
+export {
+  buildConsolidationSystemPrompt, buildLiveSystemPrompt, buildMasterReviewSystemPrompt,
+  type CapturePace, type FinalReviewDepth, type NoteCapturePreferences, type NoteSummaryStyle,
+  readStoredNotePreferences, resolveMasterReviewModel,
+} from './pcPromptRecipes';
 
 export const ACOUSTIC_OVERLAP_MS = 640;
 
@@ -77,33 +85,21 @@ export function stitchOverlappingTranscript(
   return currTrim;
 }
 
-export function buildLiveSystemPrompt(glossaryHint: string): string {
-  const hint = glossaryHint.trim()
-    ? `\nCOURSE VOCABULARY (preserve exact spelling/casing):\n${glossaryHint.trim()}\n`
-    : '';
-  return `You are a real-time intelligent note-taker for university lectures, classes, online meetings, and spoken discussions. Listen to the audio clip and emit structured JSON patches for a Notion-style notebook.
-Support bilingual Vietnamese (with accurate diacritics) + English computer science, math, business, and technical terms seamlessly.
-
-BLOCK TYPES: h1, h2, h3 | paragraph, bullet, numbered | callout (callout_kind: definition | warning | exam_tip | note) | code (with code_lang: cpp, python, java, typescript, sql, bash) | math (LaTeX $...$ or $$...$$) | divider.
-Inline Markdown allowed: **bold**, *italic*, \`inline code\`, [label](https://url).
-
-RULES:
-1. Never invent facts not spoken in the audio. Set "no_lecture_content": true and "ops": [] ONLY when the audio contains NO intelligible human speech (pure silence, background noise, coughs, chair scrapes, desk bumps, or isolated filler sounds). Whenever a speaker says any intelligible sentence, point, comment, story, or idea (whether formal academic content, meeting discussion, or casual/conversational speech), set "no_lecture_content": false and capture it thoroughly into structured blocks.
-2. Academic Lectures & Technical Classes (Chain-of-Density Zero-Omission Fidelity): NEVER over-compress explanations into vague topic labels or cryptic fragments. Identify every concrete entity, numeric value, coordinate, boundary inequality (e.g. <= vs <), formula, hypothesis, theorem, underlying intuition ("why" something holds), complete step-by-step derivation, runnable code condition, time AND space complexity bound, edge case, and exam trap spoken in "verbatim_heard" and pack 100% of them into structured blocks using callout (definition, warning, exam_tip, note), math, or code.
-3. Online Meetings & Multi-Speaker Discussions: Capture every substantive speaker argument and viewpoint, Q&A question and clarification (e.g. **Q:** ... / **A:** ...), explicit decision (callout with note or warning), and concrete action item / next step (preserving exact owners, numeric targets, deliverables, and deadlines when spoken).
-4. Boundary Overlap Continuity (ACOUSTIC_OVERLAP_MS = 640): Audio clips carry ~0.64s (640ms) acoustic overlap with the end of the previous clip. Check LAST_BOUNDARY_TAIL, RECENT_TRANSCRIPTS, and RECENT_BLOCKS so you NEVER duplicate words, equations, or bullets already captured at the tail; if the previous block ended mid-sentence or mid-derivation, extend it cleanly with "update_block" or "append_lines".
-5. Never modify blocks marked user_locked. If open_construct: true is set, prefer "append_lines" targeting open_construct_target_id to continue unfinished code/math. Only use "retract_block" when a speaker genuinely corrects or retracts an earlier statement.
-6. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group closely related algebraic steps of the same derivation into a cohesive multi-line block rather than tiny separate bullets, and use standalone "math" blocks (or \\dfrac) for multi-story fractions.
-
-OUTPUT STRICT JSON ONLY:
-{"verbatim_heard":"exact spoken transcript","no_lecture_content":false,"ops":[{"op":"append_block | insert_after | append_lines | update_block | retract_block","temp_id":"optional","target_id":"existing block id","after_id":"anchor block id","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","content_md":"markdown string","code_lang":"optional","callout_kind":"definition | warning | exam_tip | note","reason":"optional","replacement":{"type":"block type","content_md":"corrected markdown","code_lang":"optional"}}]}${hint}`;
-}
-
 export function isOpenConstructBlock(block: NoteBlock): boolean {
   const text = block.contentMd.trim();
   if (!text) return false;
 
   if (block.type === 'code') {
+    if (block.codeLang === 'svg') return !/<\/svg\s*>/i.test(text);
+    if (block.codeLang === 'chart') {
+      const stripped = text.replace(/^```(?:json|chart)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+      try {
+        const parsed: unknown = JSON.parse(stripped);
+        if (parsed && typeof parsed === 'object') return false;
+      } catch {
+        // Incomplete JSON falls through to bracket balance check
+      }
+    }
     let braces = 0, parens = 0, brackets = 0;
     let inStr: string | null = null;
     for (let i = 0; i < text.length; i += 1) {
@@ -136,54 +132,11 @@ export function isOpenConstructBlock(block: NoteBlock): boolean {
 }
 
 export function buildLiveUserContext(
-  blocks: NoteBlock[],
-  recentTranscripts: string[],
-  chunkStartMs: number,
-  chunkEndMs: number,
-): { userContext: string; openConstruct: boolean; openConstructTargetId: string | null } {
-  const active = blocks.filter((b) => b.status !== 'retracted');
-  const last = active[active.length - 1];
-  const openConstruct = Boolean(last && isOpenConstructBlock(last));
-  const openConstructTargetId = openConstruct && last ? last.id : null;
-
-  const lines: string[] = [
-    `CLIP_WINDOW_MS: ${Math.max(0, chunkStartMs)}..${Math.max(chunkStartMs, chunkEndMs)}`,
-    `ACOUSTIC_OVERLAP_MS: ${ACOUSTIC_OVERLAP_MS}`,
-    `open_construct: ${openConstruct}`,
-  ];
-  if (openConstructTargetId) lines.push(`open_construct_target_id: ${openConstructTargetId}`);
-
-  const headings = active.filter((b) => b.type === 'h1' || b.type === 'h2' || b.type === 'h3');
-  if (headings.length > 0) {
-    lines.push('OUTLINE:');
-    for (const h of headings.slice(-20)) {
-      lines.push(`- [${h.id}] ${h.type}: ${h.contentMd.replace(/\n/g, ' ').slice(0, 80)}`);
-    }
-  }
-
-  const recentBlocks = active.slice(-20);
-  if (recentBlocks.length > 0) {
-    lines.push('RECENT_BLOCKS:');
-    for (const b of recentBlocks) {
-      const lang = b.codeLang ? ` lang=${b.codeLang}` : '';
-      lines.push(`[id=${b.id} type=${b.type} status=${b.status}${lang}] ${b.contentMd}`);
-    }
-  }
-
-  if (recentTranscripts.length > 0) {
-    const deduped: string[] = [];
-    for (const raw of recentTranscripts.slice(-5)) {
-      const prev = deduped[deduped.length - 1] ?? '';
-      const stitched = prev ? stitchOverlappingTranscript(prev, raw) : raw.trim();
-      if (stitched) deduped.push(stitched);
-    }
-    const lastTail = recentTranscripts[recentTranscripts.length - 1]!.replace(/\n/g, ' ').trim();
-    if (lastTail) lines.push(`LAST_BOUNDARY_TAIL: "${lastTail.slice(-90)}"`);
-    lines.push('RECENT_TRANSCRIPTS:');
-    deduped.forEach((t, idx) => lines.push(`${idx + 1}. ${t.replace(/\n/g, ' ').slice(0, 500)}`));
-  }
-
-  return { userContext: lines.join('\n').slice(0, 7500), openConstruct, openConstructTargetId };
+  blocks: NoteBlock[], recentTranscripts: string[], chunkStartMs: number, chunkEndMs: number,
+): CompactLiveContextResult {
+  return buildCompactLiveUserContext(
+    blocks, recentTranscripts, chunkStartMs, chunkEndMs, isOpenConstructBlock, stitchOverlappingTranscript,
+  );
 }
 
 const LATEX_R_CMDS = new Set(['right', 'rightarrow', 'Rightarrow', 'rceil', 'rfloor', 'rangle', 'rho', 'rm']);
@@ -333,10 +286,11 @@ const BLOCK_TYPE_MAP: Record<string, BlockType> = {
   h1: 'h1', heading1: 'h1', heading_1: 'h1',
   h2: 'h2', heading2: 'h2', heading_2: 'h2',
   h3: 'h3', heading3: 'h3', heading_3: 'h3',
-  paragraph: 'paragraph', text: 'paragraph', p: 'paragraph',
+  paragraph: 'paragraph', text: 'paragraph', p: 'paragraph', table: 'paragraph', markdown_table: 'paragraph',
   bullet: 'bullet', bullet_list: 'bullet', ul: 'bullet',
   numbered: 'numbered', numbered_list: 'numbered', ol: 'numbered',
   callout: 'callout', code: 'code', code_block: 'code',
+  svg: 'code', diagram: 'code', visual: 'code', chart: 'code', flowchart: 'code', graph: 'code',
   math: 'math', latex: 'math', equation: 'math', divider: 'divider', hr: 'divider',
 };
 
@@ -348,7 +302,11 @@ const CALLOUT_KIND_MAP: Record<string, CalloutKind> = {
 const CODE_LANG_ALIASES: Record<string, string> = {
   'c++': 'cpp', cxx: 'cpp', cc: 'cpp', py: 'python',
   js: 'javascript', ts: 'typescript', sh: 'bash', zsh: 'bash', shell: 'bash',
+  'svg+xml': 'svg', 'xml+svg': 'svg', diagram: 'svg', flowchart: 'svg',
+  'chart-json': 'chart', chartjs: 'chart', 'graph-json': 'chart',
 };
+
+const SVG_RAW_TYPES = new Set(['svg', 'diagram', 'visual', 'flowchart', 'graph']);
 
 function normalizeBlockType(raw: unknown): BlockType | undefined {
   return typeof raw === 'string' ? BLOCK_TYPE_MAP[raw.trim().toLowerCase()] : undefined;
@@ -361,6 +319,22 @@ function normalizeCalloutKind(raw: unknown): CalloutKind | null {
 function normalizeCodeLang(raw: string | null | undefined): string | null {
   const cleaned = raw?.trim().toLowerCase();
   return cleaned ? (CODE_LANG_ALIASES[cleaned] ?? cleaned) : null;
+}
+
+function resolveVisualCodeLang(rawType: unknown, rawLang: unknown, contentMd: string): string | null {
+  const rawTypeStr = typeof rawType === 'string' ? rawType.trim().toLowerCase() : '';
+  const explicit = typeof rawLang === 'string' ? normalizeCodeLang(rawLang) : null;
+  const trimmed = contentMd.replace(/^```(?:svg|json|chart|xml)?\s*/i, '').trim();
+  const looksLikeSvg = /^<svg[\s>]/i.test(trimmed);
+  const looksLikeChartJson = trimmed.startsWith('{') && /"chartType"\s*:/.test(trimmed);
+  if (explicit) {
+    if (rawTypeStr === 'chart' && explicit === 'json') return 'chart';
+    if (SVG_RAW_TYPES.has(rawTypeStr) && explicit === 'xml') return 'svg';
+    return explicit;
+  }
+  if (rawTypeStr === 'chart') return looksLikeSvg ? 'svg' : 'chart';
+  if (SVG_RAW_TYPES.has(rawTypeStr)) return looksLikeChartJson ? 'chart' : 'svg';
+  return null;
 }
 
 export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
@@ -418,14 +392,14 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
       op, tempId: typeof obj.temp_id === 'string' ? obj.temp_id : undefined, targetId, afterId,
       type: normalizeBlockType(obj.type ?? obj.block_type), contentMd,
       appendedMd: String(obj.appended_md ?? contentMd),
-      codeLang: typeof rawLang === 'string' ? normalizeCodeLang(rawLang) : null,
+      codeLang: resolveVisualCodeLang(obj.type ?? obj.block_type, rawLang, contentMd),
       calloutKind: normalizeCalloutKind(obj.callout_kind ?? obj.kind),
       targetStatus: obj.target_status === 'stable' ? 'stable' : 'draft',
       reason: typeof obj.reason === 'string' ? obj.reason : undefined,
       replacement: repObj && repMd ? {
         tempId: typeof repObj.temp_id === 'string' ? repObj.temp_id : undefined,
         type: normalizeBlockType(repObj.type ?? repObj.block_type) ?? 'paragraph',
-        contentMd: repMd, codeLang: typeof repLang === 'string' ? normalizeCodeLang(repLang) : null,
+        contentMd: repMd, codeLang: resolveVisualCodeLang(repObj.type ?? repObj.block_type, repLang, repMd),
         calloutKind: normalizeCalloutKind(repObj.callout_kind ?? repObj.kind),
         targetStatus: repObj.target_status === 'draft' ? 'draft' : 'stable',
       } : undefined,
@@ -479,6 +453,26 @@ function isBoundaryOverlapContinuation(oldMd: string, newMd: string): boolean {
   let inter = 0;
   for (const tok of a) if (b.has(tok)) inter += 1;
   return inter / minSize >= 0.9;
+}
+
+function mergeDanglingEllipsisContinuation(oldMd: string, newMd: string): string | null {
+  const lines = oldMd.split('\n');
+  const lastLine = (lines[lines.length - 1] ?? '').trim();
+  if (!/(?:\.{2,}|…)\s*["')*\]]*$/.test(lastLine)) return null;
+  const stem = lastLine.replace(/(?:\.{2,}|…)\s*["')*\]]*$/, '').trim();
+  const stemTokens = Array.from(tokenizeContent(stem));
+  const newTokens = tokenizeContent(newMd);
+  if (stemTokens.length < 4 || newTokens.size <= stemTokens.length) return null;
+  let shared = 0;
+  for (const tok of stemTokens) if (newTokens.has(tok)) shared += 1;
+  if (shared / stemTokens.length < 0.75) return null;
+
+  const cleanedNew = newMd.replace(
+    /^(\s*(?:\*\*[^*]+:\*\*|[^:\n]{1,28}:)\s*)(?:tiếp lời(?:,\s*nhận xét)?|tiếp tục)[:\s,]*/iu,
+    '$1',
+  );
+  lines[lines.length - 1] = cleanedNew.trim();
+  return lines.join('\n');
 }
 
 export function sanitizeAiOps(
@@ -599,17 +593,19 @@ export function sanitizeAiOps(
 
     if (
       lastTail && lastTail.status !== 'user_locked' && lastTail.type === type &&
-      contentMd.length >= 16 && chunkStartMs <= lastTail.audioEndMs + 800 &&
-      isBoundaryOverlapContinuation(lastTail.contentMd, contentMd)
+      contentMd.length >= 16 && chunkStartMs <= lastTail.audioEndMs + 1500
     ) {
-      out.push({
-        kind: 'update', targetBlockId: lastTail.id, type,
-        contentMd: contentMd.length >= lastTail.contentMd.length ? contentMd : lastTail.contentMd,
-        codeLang: normLang ?? lastTail.codeLang, calloutKind: op.calloutKind ?? lastTail.calloutKind,
-        status: op.targetStatus ?? lastTail.status,
-      });
-      lastTail = null;
-      continue;
+      const ellipsisMerged = mergeDanglingEllipsisContinuation(lastTail.contentMd, contentMd);
+      if (ellipsisMerged || (chunkStartMs <= lastTail.audioEndMs + 800 && isBoundaryOverlapContinuation(lastTail.contentMd, contentMd))) {
+        out.push({
+          kind: 'update', targetBlockId: lastTail.id, type,
+          contentMd: ellipsisMerged ?? (contentMd.length >= lastTail.contentMd.length ? contentMd : lastTail.contentMd),
+          codeLang: normLang ?? lastTail.codeLang, calloutKind: op.calloutKind ?? lastTail.calloutKind,
+          status: op.targetStatus ?? lastTail.status,
+        });
+        lastTail = null;
+        continue;
+      }
     }
 
     out.push({

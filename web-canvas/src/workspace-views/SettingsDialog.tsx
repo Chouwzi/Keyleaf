@@ -10,45 +10,63 @@ import {
   CustomButton,
   CustomDialog,
   CustomInput,
+  CustomSelect,
+  CustomSlider,
+  CustomSwitch,
+  CustomTextarea,
   Icon,
   SegmentedControl,
 } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+import {
+  type CapturePace,
+  DEFAULT_STUDIO_PREFERENCES,
+  type FinalReviewDepth,
+  NOTE_STYLE_OPTIONS,
+  type NoteSummaryStyle,
+  type StudioPreferences,
+} from './useStudioPreferences';
 
-export interface SettingsDialogProps {
+export type SettingsDialogProps = Readonly<{
   open: boolean;
   settings: AppSettings;
   theme: AppTheme;
   permissions: PermissionStatus;
+  studioPreferences?: StudioPreferences;
   testConnectionResult: TestConnectionResultPayload | null;
   onClose: () => void;
   onSave: (settings: AppSettings) => void;
+  onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   onTestConnection: (settings: AppSettings) => void;
   onSetTheme: (theme: AppTheme) => void;
   onRequestPermission: (kind: PermissionKind) => void;
-}
+}>;
 
 export function SettingsDialog({
   open,
   settings,
   theme,
   permissions,
+  studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   testConnectionResult,
   onClose,
   onSave,
+  onSaveStudioPreferences,
   onTestConnection,
   onSetTheme,
   onRequestPermission,
 }: SettingsDialogProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
+  const [prefsDraft, setPrefsDraft] = useState<StudioPreferences>(studioPreferences);
   const [privateOpen, setPrivateOpen] = useState(false);
   const [testing, setTesting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setDraft({ ...settings, theme });
+    setPrefsDraft(studioPreferences);
     setTesting(false);
-  }, [open, settings, theme]);
+  }, [open, settings, studioPreferences, theme]);
 
   useEffect(() => {
     if (testConnectionResult !== null) {
@@ -62,6 +80,7 @@ export function SettingsDialog({
   };
 
   const handleSave = () => {
+    onSaveStudioPreferences?.(prefsDraft);
     onSave({ ...draft, theme });
     onClose();
   };
@@ -79,7 +98,7 @@ export function SettingsDialog({
       open={open}
       onClose={onClose}
       title="Settings"
-      maxWidthClass="max-w-[540px]"
+      maxWidthClass="max-w-[500px]"
       footer={
         <>
           <CustomButton variant="secondary" onClick={onClose}>
@@ -91,9 +110,246 @@ export function SettingsDialog({
         </>
       }
     >
-      <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-5">
+        {/* Audio & Microphone Sensitivity */}
+        <section className="flex flex-col gap-3">
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Audio
+          </h3>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Microphone sensitivity
+              </span>
+              <span
+                className="font-mono text-[12px] font-medium tabular-nums"
+                style={{ color: 'var(--accent-text)' }}
+              >
+                {prefsDraft.micSensitivity}%
+              </span>
+            </div>
+            <CustomSlider
+              value={prefsDraft.micSensitivity}
+              min={0}
+              max={100}
+              stepMs={5}
+              largeStepMs={15}
+              ariaLabel="Microphone sensitivity"
+              ariaValueText={`${prefsDraft.micSensitivity} percent`}
+              onChange={(val) =>
+                setPrefsDraft((prev) => ({ ...prev, micSensitivity: val }))
+              }
+            />
+            <div
+              className="flex items-center justify-between px-1 text-[11px]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span>Low</span>
+              <span>Auto</span>
+              <span>High</span>
+            </div>
+          </div>
+
+          <CustomSwitch
+            id="settings-noise-suppression"
+            label="Noise suppression"
+            description="Filter classroom ambient noise"
+            checked={prefsDraft.noiseSuppression}
+            onCheckedChange={(checked) =>
+              setPrefsDraft((prev) => ({ ...prev, noiseSuppression: checked }))
+            }
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Capture pace
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Balanced reduces redundant updates during long talks
+              </span>
+            </div>
+            <SegmentedControl<CapturePace>
+              ariaLabel="Capture pace"
+              value={prefsDraft.capturePace ?? 'balanced'}
+              onChange={(pace) =>
+                setPrefsDraft((prev) => ({ ...prev, capturePace: pace }))
+              }
+              options={[
+                { value: 'balanced', label: 'Balanced' },
+                { value: 'fast', label: 'Fast' },
+              ]}
+            />
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+        {/* Meeting Recording Preferences */}
+        <section className="flex flex-col gap-3">
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Meeting Recording
+          </h3>
+
+          <CustomSwitch
+            id="settings-auto-record-meetings"
+            label="Auto-record online meetings"
+            description="Start capture when joining a call"
+            checked={prefsDraft.autoRecordMeetings}
+            onCheckedChange={(checked) =>
+              setPrefsDraft((prev) => ({ ...prev, autoRecordMeetings: checked }))
+            }
+          />
+
+          <CustomSwitch
+            id="settings-save-local-backup"
+            label="Save local audio backup"
+            description="Keep offline copy on this device"
+            checked={prefsDraft.saveLocalAudioBackup}
+            onCheckedChange={(checked) =>
+              setPrefsDraft((prev) => ({ ...prev, saveLocalAudioBackup: checked }))
+            }
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Background Recording
+              </span>
+              <span
+                className="text-[12px]"
+                style={{
+                  color: permissions.batteryUnrestricted
+                    ? 'var(--success-text)'
+                    : 'var(--text-secondary)',
+                }}
+              >
+                {permissions.batteryUnrestricted ? 'Allowed' : 'Needs permission'}
+              </span>
+            </div>
+            {!permissions.batteryUnrestricted ? (
+              <CustomButton
+                variant="secondary"
+                size="sm"
+                onClick={() => onRequestPermission('battery')}
+              >
+                Open Battery Settings
+              </CustomButton>
+            ) : null}
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+        {/* Note Summary & Final Review */}
+        <section className="flex flex-col gap-3">
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Note Summary
+          </h3>
+
+          <CustomSelect
+            id="settings-note-style"
+            label="Note style"
+            value={prefsDraft.summaryStyle}
+            options={NOTE_STYLE_OPTIONS}
+            onChange={(val) =>
+              setPrefsDraft((prev) => ({ ...prev, summaryStyle: val as NoteSummaryStyle }))
+            }
+          />
+
+          {prefsDraft.summaryStyle === 'custom' ? (
+            <CustomTextarea
+              id="settings-custom-instructions"
+              label="Your instructions"
+              rows={3}
+              helperText="Optional instructions in Vietnamese or English applied to live notes and final review"
+              placeholder="Example: Keep questions, verified answers, and short explanations only..."
+              value={prefsDraft.customSummaryPrompt}
+              onChange={(e) =>
+                setPrefsDraft((prev) => ({ ...prev, customSummaryPrompt: e.target.value }))
+              }
+            />
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Final note review
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Review full session when recording ends
+              </span>
+            </div>
+            <SegmentedControl<FinalReviewDepth>
+              ariaLabel="Final note review"
+              value={prefsDraft.finalReviewDepth}
+              onChange={(depth) =>
+                setPrefsDraft((prev) => ({ ...prev, finalReviewDepth: depth }))
+              }
+              options={[
+                { value: 'thorough', label: 'Thorough' },
+                { value: 'standard', label: 'Standard' },
+                { value: 'off', label: 'Off' },
+              ]}
+            />
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+        {/* Appearance */}
+        <section className="flex flex-col gap-3">
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Appearance
+          </h3>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Display theme
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Switch studio surface mode
+              </span>
+            </div>
+            <SegmentedControl<AppTheme>
+              ariaLabel="Display theme"
+              value={theme}
+              onChange={(nextTheme) => {
+                setDraft((prev) => ({ ...prev, theme: nextTheme }));
+                onSetTheme(nextTheme);
+              }}
+              options={[
+                { value: 'light', label: 'Light' },
+                { value: 'dark', label: 'Dark' },
+              ]}
+            />
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+        {/* Note Server */}
         <section className="flex flex-col gap-3.5">
-          <h3 className="m-0 text-[15px] font-semibold">Note Server</h3>
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Note Server
+          </h3>
 
           <CustomInput
             id="settings-server-address"
@@ -199,53 +455,6 @@ export function SettingsDialog({
               >
                 {connectionStatusText}
               </span>
-            ) : null}
-          </div>
-        </section>
-
-        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
-
-        <section className="flex flex-col gap-4">
-          <h3 className="m-0 text-[15px] font-semibold">Appearance &amp; Tablet</h3>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-[14px] font-medium">Appearance</span>
-            <SegmentedControl<AppTheme>
-              ariaLabel="Appearance"
-              value={theme}
-              onChange={(nextTheme) => {
-                setDraft((prev) => ({ ...prev, theme: nextTheme }));
-                onSetTheme(nextTheme);
-              }}
-              options={[
-                { value: 'light', label: 'Light' },
-                { value: 'dark', label: 'Dark' },
-              ]}
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-col">
-              <span className="text-[14px] font-medium">Background Recording</span>
-              <span
-                className="text-[12px]"
-                style={{
-                  color: permissions.batteryUnrestricted
-                    ? 'var(--success-text)'
-                    : 'var(--text-secondary)',
-                }}
-              >
-                {permissions.batteryUnrestricted ? 'Allowed' : 'Needs permission'}
-              </span>
-            </div>
-            {!permissions.batteryUnrestricted ? (
-              <CustomButton
-                variant="secondary"
-                size="sm"
-                onClick={() => onRequestPermission('battery')}
-              >
-                Open Battery Settings
-              </CustomButton>
             ) : null}
           </div>
         </section>

@@ -462,7 +462,10 @@ function openAudioDatabase(): Promise<IDBDatabase | null> {
   });
 }
 
+const memoryAudioBlobs = new Map<string, Blob>();
+
 export async function savePcAudioBlob(lectureId: string, blob: Blob): Promise<void> {
+  memoryAudioBlobs.set(lectureId, blob);
   const db = await openAudioDatabase();
   if (!db) return;
   await new Promise<void>((resolve) => {
@@ -481,22 +484,23 @@ export async function savePcAudioBlob(lectureId: string, blob: Blob): Promise<vo
 
 export async function loadPcAudioBlob(lectureId: string): Promise<Blob | null> {
   const db = await openAudioDatabase();
-  if (!db) return null;
+  if (!db) return memoryAudioBlobs.get(lectureId) ?? null;
   return new Promise<Blob | null>((resolve) => {
     const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
     const req = tx.objectStore(AUDIO_STORE_NAME).get(lectureId);
     req.onsuccess = () => {
       db.close();
-      resolve(req.result instanceof Blob ? req.result : null);
+      resolve(req.result instanceof Blob ? req.result : (memoryAudioBlobs.get(lectureId) ?? null));
     };
     req.onerror = () => {
       db.close();
-      resolve(null);
+      resolve(memoryAudioBlobs.get(lectureId) ?? null);
     };
   });
 }
 
 export async function deletePcAudioBlob(lectureId: string): Promise<void> {
+  memoryAudioBlobs.delete(lectureId);
   const db = await openAudioDatabase();
   if (!db) return;
   await new Promise<void>((resolve) => {

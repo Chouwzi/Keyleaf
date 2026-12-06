@@ -128,6 +128,7 @@ export interface PcAiClientLike {
     settings: AppSettings,
     systemPrompt: string,
     draftsJson: string,
+    modelOverride?: { primary: string; fallback: string },
   ): Promise<{ rawContent: string; latencyMs: number }>;
   askLectureQuestion?(
     settings: AppSettings,
@@ -383,21 +384,35 @@ export class PcAiClient implements PcAiClientLike {
     settings: AppSettings,
     systemPrompt: string,
     draftsJson: string,
+    modelOverride?: { primary: string; fallback: string },
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
     if (!url) throw new Error('Enter a valid server address.');
-    const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
-    if (!model) throw new Error('Enter a deep summary mode name.');
+    const baseModel = settings.consolidatorModel.trim() || settings.liveModel.trim();
+    const primary = modelOverride?.primary?.trim() || baseModel;
+    const fallback = modelOverride?.fallback?.trim() || baseModel;
+    if (!primary) throw new Error('Enter a deep summary mode name.');
 
-    return this.executeWithFormatFallback(url, settings, (withFormat) => ({
-      model,
-      temperature: 0.2,
-      ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: draftsJson },
-      ],
-    }));
+    const runWithModel = (chosenModel: string) =>
+      this.executeWithFormatFallback(url, settings, (withFormat) => ({
+        model: chosenModel,
+        temperature: 0.2,
+        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: draftsJson },
+        ],
+      }));
+
+    try {
+      return await runWithModel(primary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (primary !== fallback && /not found|unexpected response/i.test(msg)) {
+        return runWithModel(fallback);
+      }
+      throw err;
+    }
   }
 
   async askLectureQuestion(

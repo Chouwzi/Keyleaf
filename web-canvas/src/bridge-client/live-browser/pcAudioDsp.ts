@@ -234,7 +234,12 @@ export class ClassroomVadClassifier {
       const isHarmonic = features.spectralFlatness <= 0.44 && features.voiceToHighRatio >= 0.5;
       const onset = isHarmonic ? Math.max(0.0032, this.voiceNoiseFloorRms * 1.55) : Math.max(0.0045, this.voiceNoiseFloorRms * 2.1);
       const sustain = isHarmonic ? Math.max(0.0024, this.voiceNoiseFloorRms * 1.3) : Math.max(0.0032, this.voiceNoiseFloorRms * 1.45);
-      rawSpeechCandidate = hasVoice && !isFlatNoise && !isImpulse && features.voiceBandRms >= (inSpeech ? sustain : onset);
+      const isSibilantTail =
+        inSpeech && trailingSilenceMs < 220 && !isImpulse &&
+        features.zeroCrossingRate >= 0.24 && features.acRms >= Math.max(0.0045, this.noiseFloorRms * 2.2);
+      rawSpeechCandidate =
+        (hasVoice && !isFlatNoise && !isImpulse && features.voiceBandRms >= (inSpeech ? sustain : onset)) ||
+        isSibilantTail;
       this.consecutiveSpeechFrames = rawSpeechCandidate ? this.consecutiveSpeechFrames + 1 : 0;
       isSpeech = !inSpeech || trailingSilenceMs >= 60 ? this.consecutiveSpeechFrames >= 2 : rawSpeechCandidate;
     }
@@ -335,8 +340,8 @@ function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000):
   const imFrames: Float64Array[] = new Array(numFrames);
   const framePowers: Float64Array[] = new Array(numFrames);
   const speechBandPowers = new Float64Array(numFrames);
+  const sibilantBandPowers = new Float64Array(numFrames);
   const voiceRefPowers = new Float64Array(numFrames);
-  const frameFlatness = new Float64Array(numFrames);
 
   for (let m = 0; m < numFrames; m += 1) {
     const re = new Float64Array(FFT_SIZE);
@@ -349,51 +354,52 @@ function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000):
 
     const pArr = new Float64Array(HALF_FFT + 1);
     let sp = 0;
+    let sibP = 0;
     let vp = 0;
     for (let k = 0; k <= HALF_FFT; k += 1) {
       const p = re[k]! * re[k]! + im[k]! * im[k]!;
       pArr[k] = p;
       if (k >= minF0Bin && k <= maxSibilantBin) sp += p;
+      if (k >= minSibilantBin && k <= maxSibilantBin) sibP += p;
       if (k >= minF0Bin && k <= maxVoiceBin) vp += p;
     }
     framePowers[m] = pArr;
     speechBandPowers[m] = sp;
+    sibilantBandPowers[m] = sibP;
     voiceRefPowers[m] = vp;
-    frameFlatness[m] = computeVoiceSubbandFlatness(pArr, minVoiceBin, maxVoiceBin);
   }
 
   const interiorStart = 1;
   const interiorEnd = Math.max(interiorStart + 1, numFrames - 2);
   const sortedSpeech: number[] = [];
-  let minFlat = 1;
   for (let m = interiorStart; m < interiorEnd; m += 1) {
-    sortedSpeech.push(speechBandPowers[m]!);
-    if (frameFlatness[m]! < minFlat) minFlat = frameFlatness[m]!;
+    const sp = speechBandPowers[m]!;
+    if (sp <= 1e-14 || sibilantBandPowers[m]! <= 0.72 * sp) sortedSpeech.push(sp);
   }
   sortedSpeech.sort((a, b) => a - b);
 
-  const p20 = sortedSpeech[Math.floor(sortedSpeech.length * 0.2)] ?? 0;
+  const p15 = sortedSpeech[Math.floor(sortedSpeech.length * 0.15)] ?? 0;
   const p90 = sortedSpeech[Math.floor(sortedSpeech.length * 0.9)] ?? 0;
-  const hasNoiseReference = p90 > 1e-12 && (p20 < p90 * 0.48 || minFlat > 0.35);
-
   const baseNoisePsd = new Float64Array(HALF_FFT + 1);
   let noiseSpeechFloor = 0;
-  if (hasNoiseReference) {
-    const threshold = p20 < p90 * 0.48 ? Math.max(p20 * 2.1, p90 * 0.2) : p90 * 1.05;
-    let count = 0;
+  let noiseFrameCount = 0;
+  if (sortedSpeech.length >= 4 && p90 > 1e-12 && p15 < p90 * 0.36) {
+    const threshold = Math.min(p90 * 0.18, Math.max(p15 * 1.85, p90 * 0.06));
     for (let m = interiorStart; m < interiorEnd; m += 1) {
-      if (speechBandPowers[m]! <= threshold) {
+      const sp = speechBandPowers[m]!;
+      if (sp <= threshold && (sp <= 1e-14 || sibilantBandPowers[m]! <= 0.72 * sp)) {
         const pArr = framePowers[m]!;
         for (let k = 0; k <= HALF_FFT; k += 1) baseNoisePsd[k] = baseNoisePsd[k]! + pArr[k]!;
-        noiseSpeechFloor += speechBandPowers[m]!;
-        count += 1;
+        noiseSpeechFloor += sp;
+        noiseFrameCount += 1;
       }
     }
-    if (count > 0) {
-      for (let k = 0; k <= HALF_FFT; k += 1) baseNoisePsd[k] = baseNoisePsd[k]! / count;
-      noiseSpeechFloor /= count;
+    if (noiseFrameCount > 0) {
+      for (let k = 0; k <= HALF_FFT; k += 1) baseNoisePsd[k] = baseNoisePsd[k]! / noiseFrameCount;
+      noiseSpeechFloor /= noiseFrameCount;
     }
   }
+  const hasNoiseReference = noiseFrameCount >= 2 && p90 > 1e-12;
 
   const reverbDelay = 3;
   const rhoRev = Math.exp((-6 * Math.LN10 * (hop / sampleRate)) / 0.55);
@@ -476,7 +482,7 @@ function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000):
           isHarmonicBin = h >= 1 && h <= 10 && Math.abs(freq - h * activeF0) <= 0.75 * binHz;
         }
 
-        const effRev = isHarmonicBin ? lambdaRev[k]! * 0.25 : lambdaRev[k]!;
+        const effRev = isHarmonicBin ? lambdaRev[k]! * 0.25 : k >= minSibilantBin ? lambdaRev[k]! * 0.4 : lambdaRev[k]!;
         const totalInt = noisePsd[k]! + effRev + 1e-14;
         const gamma = pArr[k]! / totalInt;
         const xi = Math.max(0.025, 0.92 * (prevCleanPower[k]! / totalInt) + 0.08 * Math.max(gamma - 1, 0));
@@ -495,7 +501,7 @@ function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000):
         const alphaNoise = 0.88 + 0.12 * spp;
         noisePsd[k] = Math.min(Math.max(1e-16, baseNoisePsd[k]! * 2.4), alphaNoise * noisePsd[k]! + (1 - alphaNoise) * pArr[k]!);
 
-        const gMin = k >= minSibilantBin && k <= maxSibilantBin ? 0.12 : k >= minF0Bin && k < minSibilantBin ? 0.085 : 0.045;
+        const gMin = k >= minSibilantBin && k <= maxSibilantBin ? 0.18 : k >= minF0Bin && k < minSibilantBin ? 0.095 : 0.045;
         gain = Math.pow(Math.max(gMin, gH1), spp) * Math.pow(gMin, 1 - spp);
         if (isHarmonicBin) gain = Math.max(gain, (hasDirectPitch ? 0.78 : 0.65) * prevGain[k]!);
       }
@@ -521,7 +527,10 @@ function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000):
   return enhanced;
 }
 
-export function normalizeSpeechSamples(samples: Float32Array): Float32Array {
+export function normalizeSpeechSamples(
+  samples: Float32Array,
+  options?: { enableDenoise?: boolean },
+): Float32Array {
   if (samples.length === 0) return new Float32Array(0);
   let rawPeak = 0;
   let rawSumSq = 0;
@@ -532,7 +541,7 @@ export function normalizeSpeechSamples(samples: Float32Array): Float32Array {
   }
   if (Math.sqrt(rawSumSq / samples.length) < 0.0012 || rawPeak < 0.0025) return samples.slice();
 
-  const cleaned = enhanceSpeechOmLsaDereverb(samples, 16_000);
+  const cleaned = options?.enableDenoise === false ? samples : enhanceSpeechOmLsaDereverb(samples, 16_000);
   let peak = 0;
   for (let i = 0; i < cleaned.length; i += 1) {
     const abs = Math.abs(cleaned[i]!);
@@ -569,21 +578,9 @@ function appendBiquad(
 
 export function buildStudioVoiceGraph(audioCtx: AudioContext, sourceNode: AudioNode): StudioVoiceGraph {
   const createdNodes: AudioNode[] = [];
-  let tail = appendBiquad(audioCtx, sourceNode, createdNodes, 'highpass', 100, 0.707);
+  let tail = appendBiquad(audioCtx, sourceNode, createdNodes, 'highpass', 85, 0.707);
   if (typeof audioCtx.createBiquadFilter === 'function') {
-    tail = appendBiquad(audioCtx, tail, createdNodes, 'peaking', 2800, 0.9, 3.5);
-    tail = appendBiquad(audioCtx, tail, createdNodes, 'lowpass', 7500, 0.707);
-  }
-  if (typeof audioCtx.createDynamicsCompressor === 'function') {
-    const comp = audioCtx.createDynamicsCompressor();
-    comp.threshold.value = -24; comp.knee.value = 18; comp.ratio.value = 4;
-    comp.attack.value = 0.004; comp.release.value = 0.18;
-    tail.connect(comp); tail = comp; createdNodes.push(comp);
-  }
-  if (typeof audioCtx.createGain === 'function') {
-    const makeup = audioCtx.createGain();
-    makeup.gain.value = 1.65;
-    tail.connect(makeup); tail = makeup; createdNodes.push(makeup);
+    tail = appendBiquad(audioCtx, tail, createdNodes, 'lowpass', 7200, 0.707);
   }
 
   let processedStream: MediaStream | null = null;
@@ -615,6 +612,7 @@ export function slicePcmIntoOverlappingSpeechChunks(
   const chunks: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> = [];
   const vad = new VadChunkSegmenter({
     sampleRate: 16_000,
+    cadence: 'balanced',
     onChunk: ({ samples: segSamples, startMs, endMs }) => {
       chunks.push({ wavBytes: encodePcm16Wav(normalizeSpeechSamples(segSamples), 16_000), startMs, endMs });
     },

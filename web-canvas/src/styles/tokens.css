@@ -4,15 +4,16 @@
 [data-theme="light"] {
   color-scheme: light;
   --bg-canvas: #ffffff;
-  --bg-sidebar: #f8f9fb;
+  --bg-sidebar: #f8fafc;
   --bg-elevated: #ffffff;
-  --bg-subtle: #f1f3f7;
-  --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --border-hairline: #e5e7eb;
+  --bg-subtle: #f1f5f9;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --border-hairline: #e2e8f0;
   --border-strong: #858f9f;
   --accent: #2563eb;
+  --accent-hover: #1d4ed8;
   --accent-text: #2563eb;
   --on-accent: #ffffff;
   --accent-soft: #eff6ff;
@@ -22,16 +23,33 @@
   --warning-bg: #fef3c7;
   --warning-border: #d97706;
   --warning-text: #92400e;
+  --success: #10b981;
   --success-text: #047857;
-  --callout-def-bg: #eff6ff;
+  --callout-def-bg: #f8fafc;
   --callout-def-border: #2563eb;
-  --callout-tip-bg: #ecfdf5;
+  --callout-tip-bg: #f0fdf4;
   --callout-tip-border: #059669;
-  --callout-note-bg: #f1f3f7;
-  --callout-note-border: #4b5563;
+  --callout-note-bg: #f1f5f9;
+  --callout-note-border: #475569;
   --highlight-bg: #dbeafe;
-  --scrim: rgba(0, 0, 0, 0.45);
-  --shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.08);
+  --hl-amber-bg: #fef3c7;
+  --hl-amber-border: #d97706;
+  --hl-blue-bg: #dbeafe;
+  --hl-blue-border: #2563eb;
+  --hl-green-bg: #dcfce7;
+  --hl-green-border: #059669;
+  --hl-rose-bg: #ffe4e6;
+  --hl-rose-border: #e11d48;
+  --hl-purple-bg: #f3e8ff;
+  --hl-purple-border: #7c3aed;
+  --chart-1: #2563eb;
+  --chart-2: #0d9488;
+  --chart-3: #d97706;
+  --chart-4: #7c3aed;
+  --chart-5: #db2777;
+  --chart-6: #0284c7;
+  --scrim: rgba(15, 23, 42, 0.36);
+  --shadow-popover: 0 10px 30px -6px rgba(15, 23, 42, 0.12), 0 2px 8px -2px rgba(15, 23, 42, 0.06);
   --font-sans: "IBM Plex Sans", "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
@@ -45,16 +63,17 @@
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg-canvas: #090a0d;
-  --bg-sidebar: #101217;
+  --bg-canvas: #0b0d12;
+  --bg-sidebar: #10141c;
   --bg-elevated: #161920;
-  --bg-subtle: #1d212a;
-  --text-primary: #f3f4f6;
-  --text-secondary: #a1a9b8;
+  --bg-subtle: #1d222d;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
   --text-muted: #848d9e;
-  --border-hairline: #242934;
+  --border-hairline: #232a38;
   --border-strong: #646e82;
   --accent: #2563eb;
+  --accent-hover: #3b82f6;
   --accent-text: #60a5fa;
   --on-accent: #ffffff;
   --accent-soft: #172554;
@@ -64,16 +83,33 @@
   --warning-bg: #2a2110;
   --warning-border: #f59e0b;
   --warning-text: #fde68a;
+  --success: #10b981;
   --success-text: #34d399;
-  --callout-def-bg: #121e36;
+  --callout-def-bg: #121a29;
   --callout-def-border: #60a5fa;
-  --callout-tip-bg: #0f261d;
+  --callout-tip-bg: #0f221b;
   --callout-tip-border: #34d399;
-  --callout-note-bg: #1d212a;
-  --callout-note-border: #a1a9b8;
+  --callout-note-bg: #1d222d;
+  --callout-note-border: #94a3b8;
   --highlight-bg: #1e3a8a;
-  --scrim: rgba(0, 0, 0, 0.7);
-  --shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.36);
+  --hl-amber-bg: rgba(245, 158, 11, 0.22);
+  --hl-amber-border: #fbbf24;
+  --hl-blue-bg: rgba(59, 130, 246, 0.24);
+  --hl-blue-border: #60a5fa;
+  --hl-green-bg: rgba(16, 185, 129, 0.22);
+  --hl-green-border: #34d399;
+  --hl-rose-bg: rgba(244, 63, 94, 0.24);
+  --hl-rose-border: #fb7185;
+  --hl-purple-bg: rgba(168, 85, 247, 0.24);
+  --hl-purple-border: #c084fc;
+  --chart-1: #60a5fa;
+  --chart-2: #2dd4bf;
+  --chart-3: #fbbf24;
+  --chart-4: #a78bfa;
+  --chart-5: #f472b6;
+  --chart-6: #38bdf8;
+  --scrim: rgba(0, 0, 0, 0.65);
+  --shadow-popover: 0 12px 32px -4px rgba(0, 0, 0, 0.55), 0 2px 10px -2px rgba(0, 0, 0, 0.35);
 }
 
 html,
@@ -128,6 +164,39 @@ button,
   transform: scaleY(0.32);
 }
 
+@keyframes vn-refine-pulse {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes vn-refine-bar {
+  0% {
+    transform: translateX(-60%) scaleX(0.35);
+  }
+  50% {
+    transform: translateX(35%) scaleX(0.5);
+  }
+  100% {
+    transform: translateX(130%) scaleX(0.35);
+  }
+}
+
+.vn-refine-pulse {
+  animation: vn-refine-pulse 1.4s ease-in-out infinite;
+}
+
+.vn-refine-bar {
+  transform-origin: left center;
+  animation: vn-refine-bar 1.5s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -138,7 +207,9 @@ button,
     scroll-behavior: auto !important;
   }
 
-  .vn-wave-bar {
+  .vn-wave-bar,
+  .vn-refine-pulse,
+  .vn-refine-bar {
     animation: none !important;
     transform: none !important;
   }
