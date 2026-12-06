@@ -11,6 +11,7 @@ import type {
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo, Popover, SegmentedControl } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+import { formatLectureShortMeta } from './TopCourseStrip';
 
 export type LectureHeaderProps = Readonly<{
   isCompact?: boolean;
@@ -27,8 +28,12 @@ export type LectureHeaderProps = Readonly<{
   captureMode?: AudioCaptureMode;
   supportsLectureQa?: boolean;
   refinementStatus?: RefinementStatus;
+  isStarred?: boolean;
   onOpenSidebar: () => void;
   onOpenStudioControls?: () => void;
+  onOpenCourseDetail?: (courseId: string) => void;
+  onOpenExportModal?: () => void;
+  onToggleStarred?: (lectureId: string) => void;
   onToggleTheme: () => void;
   onStartLecture: (courseId: string) => void;
   onPauseLecture: (lectureId: string) => void;
@@ -89,8 +94,12 @@ export function LectureHeader({
   captureMode = 'mic',
   supportsLectureQa = false,
   refinementStatus,
+  isStarred = false,
   onOpenSidebar,
   onOpenStudioControls,
+  onOpenCourseDetail,
+  onOpenExportModal,
+  onToggleStarred,
   onToggleTheme,
   onStartLecture,
   onPauseLecture,
@@ -151,15 +160,11 @@ export function LectureHeader({
     return (
       <header
         data-studio-header="mobile"
-        className="relative flex min-h-[54px] shrink-0 items-center justify-between gap-2 px-2.5 py-1"
-        style={{
-          zIndex: 'var(--z-chrome)',
-          backgroundColor: 'var(--bg-canvas)',
-          borderBottom: '1px solid var(--border-hairline)',
-        }}
+        className="kl-mobile-glass-header relative flex min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5 py-1"
+        style={{ zIndex: 'var(--z-chrome)' }}
       >
         <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
-          <Icon name="list" size={19} />
+          <Icon name="menu" size={20} />
         </CustomButton>
 
         <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
@@ -182,7 +187,7 @@ export function LectureHeader({
           >
             <span
               aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full"
+              className={`size-1.5 shrink-0 rounded-full ${isRecording ? 'kl-rec-pulse' : ''}`}
               style={{ backgroundColor: dotColor }}
             />
             <span className="truncate">{mobileSubtitle}</span>
@@ -190,6 +195,21 @@ export function LectureHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {activeLecture && onToggleStarred ? (
+            <CustomButton
+              variant="icon"
+              aria-label={isStarred ? 'Remove star from lecture' : 'Star lecture'}
+              aria-pressed={isStarred}
+              onClick={() => onToggleStarred(activeLecture.id)}
+            >
+              <Icon
+                name="star"
+                size={17}
+                filled={isStarred}
+                style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
+              />
+            </CustomButton>
+          ) : null}
           <CustomButton
             variant="icon"
             aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
@@ -210,11 +230,8 @@ export function LectureHeader({
 
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] origin-left transition-transform duration-150 ease-out"
-          style={{
-            backgroundColor: 'var(--accent)',
-            transform: `scaleX(${clampedProgress})`,
-          }}
+          className="kl-read-progress"
+          style={{ transform: `scaleX(${clampedProgress})` }}
         />
       </header>
     );
@@ -228,21 +245,40 @@ export function LectureHeader({
   return (
     <header
       data-studio-header="desktop"
-      className="relative flex min-h-[54px] shrink-0 flex-wrap items-center justify-between gap-3 px-5 py-1.5"
-      style={{
-        zIndex: 'var(--z-chrome)',
-        backgroundColor: 'var(--bg-canvas)',
-        borderBottom: '1px solid var(--border-hairline)',
-      }}
+      className="kl-doc-meta-bar relative shrink-0 px-5 py-1.5"
+      style={{ zIndex: 'var(--z-chrome)' }}
     >
-      <div className="flex min-w-[160px] flex-1 items-center gap-2.5">
+      <div className="flex min-w-[160px] flex-1 items-center gap-2">
         {activeCourse && activeLecture ? (
-          <span
-            className="hidden shrink-0 text-[13px] font-medium md:inline"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {activeCourse.title} /
-          </span>
+          onOpenCourseDetail ? (
+            <button
+              type="button"
+              data-testid="lecture-course-crumb"
+              onClick={() => onOpenCourseDetail(activeCourse.id)}
+              className="hidden min-h-[44px] min-w-[44px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)] md:inline-flex"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span
+                aria-hidden="true"
+                className="size-[7px] shrink-0 rounded-full"
+                style={{ backgroundColor: activeCourse.colorHex }}
+              />
+              <span className="max-w-[170px] truncate">{activeCourse.title}</span>
+              <span aria-hidden="true">/</span>
+            </button>
+          ) : (
+            <span
+              className="hidden shrink-0 items-center gap-1.5 text-[13px] font-medium md:inline-flex"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span
+                aria-hidden="true"
+                className="size-[7px] shrink-0 rounded-full"
+                style={{ backgroundColor: activeCourse.colorHex }}
+              />
+              <span>{activeCourse.title} /</span>
+            </span>
+          )
         ) : null}
 
         <span
@@ -253,11 +289,20 @@ export function LectureHeader({
           {titleText}
         </span>
 
+        {activeLecture && !isCapturing ? (
+          <span
+            className="hidden shrink-0 font-mono text-[12px] tabular-nums xl:inline"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            · {formatLectureShortMeta(activeLecture)}
+          </span>
+        ) : null}
+
         {isCapturing ? (
           <div className="flex shrink-0 items-center gap-2 pl-1">
             <span
               aria-hidden="true"
-              className="size-2 shrink-0 rounded-full"
+              className={`size-2 shrink-0 rounded-full ${isRecording ? 'kl-rec-pulse' : ''}`}
               style={{
                 backgroundColor: isRecording ? 'var(--record-dot)' : 'var(--border-strong)',
               }}
@@ -298,16 +343,10 @@ export function LectureHeader({
             {syncLabel}
           </span>
         ) : activeLecture ? (
-          <span
-            className="inline-flex min-h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium"
-            style={{
-              backgroundColor: 'var(--bg-subtle)',
-              color: 'var(--text-secondary)',
-            }}
-          >
+          <span className="kl-status-pill shrink-0">
             <span
               aria-hidden="true"
-              className="size-1.5 rounded-full"
+              className="kl-status-dot"
               style={{ backgroundColor: 'var(--success)' }}
             />
             <span>Saved</span>
@@ -333,6 +372,22 @@ export function LectureHeader({
               { value: 'meeting', label: 'Online meeting' },
             ]}
           />
+        ) : null}
+
+        {activeLecture && onToggleStarred ? (
+          <CustomButton
+            variant="icon"
+            aria-label={isStarred ? 'Remove star from lecture' : 'Star lecture'}
+            aria-pressed={isStarred}
+            onClick={() => onToggleStarred(activeLecture.id)}
+          >
+            <Icon
+              name="star"
+              size={16}
+              filled={isStarred}
+              style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
+            />
+          </CustomButton>
         ) : null}
 
         {isRecording && audioStatus.lectureId ? (
@@ -388,7 +443,13 @@ export function LectureHeader({
               ref={exportBtnRef}
               variant="secondary"
               size="sm"
-              onClick={() => setExportOpen((prev) => !prev)}
+              onClick={() => {
+                if (onOpenExportModal) {
+                  onOpenExportModal();
+                } else {
+                  setExportOpen((prev) => !prev);
+                }
+              }}
             >
               <Icon name="export" size={16} />
               <span
@@ -433,15 +494,12 @@ export function LectureHeader({
 
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] origin-left transition-transform duration-150 ease-out"
-        style={{
-          backgroundColor: 'var(--accent)',
-          transform: `scaleX(${clampedProgress})`,
-        }}
+        className="kl-read-progress"
+        style={{ transform: `scaleX(${clampedProgress})` }}
       />
 
       <Popover
-        open={exportOpen && activeLecture !== null}
+        open={exportOpen && !onOpenExportModal && activeLecture !== null}
         onClose={() => setExportOpen(false)}
         anchorRef={exportBtnRef}
         ariaLabel="Export options"

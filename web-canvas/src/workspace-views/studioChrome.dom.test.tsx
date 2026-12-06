@@ -1,0 +1,544 @@
+// @vitest-environment happy-dom
+import { act, createRef, type ReactElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AudioStatusPayload,
+  Course,
+  Lecture,
+  NoteBlock,
+  PlaybackProgress,
+} from '../bridge-client/types';
+import { AudioPlayerBar } from './AudioPlayerBar';
+import { CourseSidebar } from './CourseSidebar';
+import { DesktopStudioRail } from './DesktopStudioRail';
+import { EmptyWorkspaceState } from './EmptyWorkspaceState';
+import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { LectureHeader } from './LectureHeader';
+import { MobileFloatingDock } from './MobileFloatingDock';
+import { TopCourseStrip } from './TopCourseStrip';
+import type { UserProfile } from './useWorkspaceStorage';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLElement | null = null;
+let root: Root | null = null;
+
+function mount(node: ReactElement): HTMLElement {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() => {
+    root!.render(node);
+  });
+  return host;
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  host?.remove();
+  host = null;
+  document.body.innerHTML = '';
+  vi.restoreAllMocks();
+});
+
+const SAMPLE_COURSES: Course[] = [
+  {
+    id: 'c_dsa',
+    title: 'Data Structures & Algorithms',
+    colorHex: '#2563EB',
+    glossaryHint: 'AVL, Dijkstra',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    id: 'c_os',
+    title: 'Operating Systems',
+    colorHex: '#0F766E',
+    glossaryHint: 'Virtual memory',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+  },
+];
+
+const SAMPLE_LECTURE: Lecture = {
+  id: 'lec_1',
+  courseId: 'c_dsa',
+  title: 'Balanced Search Trees',
+  startedAt: 1_701_648_000_000,
+  endedAt: 1_701_651_120_000,
+  durationMs: 3_120_000,
+  audioPath: 'local',
+  status: 'COMPLETED',
+};
+
+const SAMPLE_BLOCKS: NoteBlock[] = [
+  {
+    id: 'b_h1',
+    lectureId: 'lec_1',
+    sortKey: 'a0',
+    type: 'h1',
+    contentMd: 'Balanced Search Trees',
+    codeLang: null,
+    calloutKind: null,
+    audioStartMs: 0,
+    audioEndMs: 12_000,
+    status: 'stable',
+    supersededBy: null,
+    revision: 1,
+    updatedAt: 1,
+  },
+  {
+    id: 'b_h2',
+    lectureId: 'lec_1',
+    sortKey: 'a1',
+    type: 'h2',
+    contentMd: 'Rotation & Height Balance',
+    codeLang: null,
+    calloutKind: null,
+    audioStartMs: 42_000,
+    audioEndMs: 68_000,
+    status: 'stable',
+    supersededBy: null,
+    revision: 1,
+    updatedAt: 2,
+  },
+];
+
+const IDLE_AUDIO: AudioStatusPayload = {
+  lectureId: null,
+  captureState: 'IDLE',
+  elapsedMs: 0,
+  rmsDb: -60,
+  pendingChunks: 0,
+  isSilenced: false,
+};
+
+const IDLE_PLAYBACK: PlaybackProgress = {
+  lectureId: null,
+  positionMs: 0,
+  durationMs: 0,
+  isPlaying: false,
+  speed: 1,
+};
+
+const ACADEMIC_PROFILE: UserProfile = {
+  name: 'Alex Nguyen',
+  email: 'alex.nguyen@edu.vn',
+  initials: 'AN',
+  plan: 'Academic',
+  provider: 'email',
+  signedInAt: 1_700_000_000_000,
+};
+
+describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
+  it('EmptyWorkspaceState preserves exact headings, renders FluidDropletOrb, secondary actions, and wires PC R/N shortcuts', () => {
+    const onStartLecture = vi.fn();
+    const onNewBlankNote = vi.fn();
+    const onImportAudio = vi.fn();
+    const onOpenGlobalSearch = vi.fn();
+
+    const el = mount(
+      <EmptyWorkspaceState
+        variant="no-lecture"
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]}
+        isCompact={false}
+        onStartLecture={onStartLecture}
+        onNewBlankNote={onNewBlankNote}
+        onImportAudio={onImportAudio}
+        onOpenGlobalSearch={onOpenGlobalSearch}
+      />,
+    );
+
+    expect(el.querySelector('h1')?.textContent).toBe('No lectures yet');
+    expect(el.querySelector('[data-testid="fluid-droplet-orb"]')?.getAttribute('data-orb-size')).toBe('lg');
+    expect(el.querySelector('[data-testid="empty-meta-bar"]')?.textContent).toContain(
+      'Data Structures & Algorithms',
+    );
+    expect(el.textContent).toContain('Start Lecture');
+    expect(el.textContent).toContain('New Blank Note');
+    expect(el.textContent).toContain('Import Audio');
+    expect(el.querySelector('[data-testid="empty-shortcut-hints"]')?.textContent).toContain('Ctrl+K');
+
+    // Keyboard shortcuts R and N trigger actions when not typing in an input
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+    });
+    expect(onStartLecture).toHaveBeenCalledTimes(1);
+    expect(onNewBlankNote).toHaveBeenCalledTimes(1);
+
+    // Import Audio button triggers callback
+    const importBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Import Audio'),
+    )!;
+    act(() => {
+      importBtn.click();
+    });
+    expect(onImportAudio).toHaveBeenCalledTimes(1);
+  });
+
+  it('EmptyWorkspaceState preserves no-courses heading and wraps live visualizer in FluidDropletOrb when listening', () => {
+    const elNoCourses = mount(
+      <EmptyWorkspaceState
+        variant="no-courses"
+        isCompact={true}
+        onNewCourse={vi.fn()}
+      />,
+    );
+    expect(elNoCourses.querySelector('h1')?.textContent).toBe('Ready for your first lecture');
+    expect(elNoCourses.textContent).toContain('Your notes and audio stay saved on this tablet.');
+    expect(elNoCourses.querySelector('[data-testid="fluid-droplet-orb"]')?.getAttribute('data-orb-size')).toBe('md');
+
+    act(() => {
+      root!.render(
+        <EmptyWorkspaceState
+          variant="listening-empty"
+          theme="dark"
+          rmsDb={-18}
+          isRecordingActive={true}
+        />,
+      );
+    });
+    expect(elNoCourses.textContent).toContain('Listening for speech...');
+    expect(elNoCourses.querySelector('[data-testid="fluid-droplet-orb"] canvas[data-testid="fluid-sound-visualizer"]')).not.toBeNull();
+  });
+
+  it('TopCourseStrip wires Home logo, active course detail navigation, Ctrl+K global search, Export, and Account pill', () => {
+    const onOpenHome = vi.fn();
+    const onOpenCourseDetail = vi.fn();
+    const onSelectCourse = vi.fn();
+    const onOpenGlobalSearch = vi.fn();
+    const onOpenExport = vi.fn();
+    const onOpenWelcome = vi.fn();
+
+    const el = mount(
+      <TopCourseStrip
+        courses={SAMPLE_COURSES}
+        activeCourseId="c_dsa"
+        lectures={[SAMPLE_LECTURE]}
+        activeLectureId="lec_1"
+        theme="light"
+        searchQuery=""
+        searchHits={[]}
+        searchInputRef={createRef<HTMLInputElement>()}
+        userProfile={ACADEMIC_PROFILE}
+        onOpenHome={onOpenHome}
+        onOpenCourseDetail={onOpenCourseDetail}
+        onOpenGlobalSearch={onOpenGlobalSearch}
+        onOpenExport={onOpenExport}
+        onOpenWelcome={onOpenWelcome}
+        onOpenSettings={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onNewCourse={vi.fn()}
+        onEditCourse={vi.fn()}
+        onDeleteCourse={vi.fn()}
+        onSelectCourse={onSelectCourse}
+        onSelectLecture={vi.fn()}
+        onDeleteLecture={vi.fn()}
+        onSearchChange={vi.fn()}
+        onSelectSearchHit={vi.fn()}
+      />,
+    );
+
+    const homeBtn = el.querySelector('button[aria-label="Keyleaf home"]') as HTMLButtonElement;
+    act(() => homeBtn.click());
+    expect(onOpenHome).toHaveBeenCalledTimes(1);
+
+    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[data-course-tab="true"]'));
+    act(() => tabs[0]!.click());
+    expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
+
+    act(() => tabs[1]!.click());
+    expect(onSelectCourse).toHaveBeenCalledWith('c_os');
+
+    const globalSearchBtn = el.querySelector('button[aria-label="Open global search"]') as HTMLButtonElement;
+    act(() => globalSearchBtn.click());
+    expect(onOpenGlobalSearch).toHaveBeenCalledTimes(1);
+
+    const exportBtn = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Export',
+    )!;
+    act(() => exportBtn.click());
+    expect(onOpenExport).toHaveBeenCalledTimes(1);
+
+    const accountBtn = el.querySelector('[data-testid="top-account-trigger"]') as HTMLButtonElement;
+    expect(accountBtn.textContent).toContain('AN');
+    expect(accountBtn.textContent).toContain('Alex Nguyen');
+    act(() => accountBtn.click());
+    expect(onOpenWelcome).toHaveBeenCalledTimes(1);
+  });
+
+  it('CourseSidebar compact drawer renders Home item, starred lecture indicator, and Account footer while preserving Keyleaf dialog', () => {
+    const onClose = vi.fn();
+    const onOpenHome = vi.fn();
+    const onOpenAccount = vi.fn();
+
+    const el = mount(
+      <CourseSidebar
+        open={true}
+        isCompact={true}
+        courses={SAMPLE_COURSES}
+        activeCourseId="c_dsa"
+        lectures={[SAMPLE_LECTURE]}
+        activeLectureId="lec_1"
+        blocks={SAMPLE_BLOCKS}
+        theme="light"
+        searchQuery=""
+        searchHits={[]}
+        searchInputRef={createRef<HTMLInputElement>()}
+        userProfile={ACADEMIC_PROFILE}
+        starredLectureIds={new Set(['lec_1'])}
+        onClose={onClose}
+        onOpenHome={onOpenHome}
+        onOpenCourseDetail={vi.fn()}
+        onOpenAccount={onOpenAccount}
+        onOpenSettings={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onNewCourse={vi.fn()}
+        onEditCourse={vi.fn()}
+        onDeleteCourse={vi.fn()}
+        onSelectCourse={vi.fn()}
+        onSelectLecture={vi.fn()}
+        onDeleteLecture={vi.fn()}
+        onSelectHeading={vi.fn()}
+        onSearchChange={vi.fn()}
+        onSelectSearchHit={vi.fn()}
+      />,
+    );
+
+    const dialog = el.querySelector('[role="dialog"][aria-modal="true"][aria-label="Keyleaf"]');
+    expect(dialog).not.toBeNull();
+    expect(el.querySelector('#sidebar-search')).not.toBeNull();
+    expect(el.querySelector('[data-testid="starred-indicator-lec_1"]')).not.toBeNull();
+
+    const homeItem = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Home',
+    )!;
+    act(() => homeItem.click());
+    expect(onOpenHome).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    const accountTrigger = el.querySelector('[data-testid="sidebar-account-trigger"]') as HTMLButtonElement;
+    expect(accountTrigger.textContent).toContain('Alex Nguyen');
+    expect(accountTrigger.textContent).toContain('Manage');
+    act(() => accountTrigger.click());
+    expect(onOpenAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it('LectureHeader renders clickable course breadcrumb, Star toggle, Export modal delegation, and 2px reading progress bar', () => {
+    const onOpenCourseDetail = vi.fn();
+    const onOpenExportModal = vi.fn();
+    const onToggleStarred = vi.fn();
+
+    const el = mount(
+      <LectureHeader
+        isCompact={false}
+        isDesktop={true}
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        audioStatus={IDLE_AUDIO}
+        isOnline={true}
+        editorMode="live"
+        exportResult={null}
+        scrollProgress={0.5}
+        isStarred={true}
+        onOpenSidebar={vi.fn()}
+        onOpenCourseDetail={onOpenCourseDetail}
+        onOpenExportModal={onOpenExportModal}
+        onToggleStarred={onToggleStarred}
+        onToggleTheme={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onChangeEditorMode={vi.fn()}
+        onExport={vi.fn()}
+        onClearExportResult={vi.fn()}
+      />,
+    );
+
+    const crumb = el.querySelector('[data-testid="lecture-course-crumb"]') as HTMLButtonElement;
+    act(() => crumb.click());
+    expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
+
+    const starBtn = el.querySelector('button[aria-label="Remove star from lecture"]') as HTMLButtonElement;
+    expect(starBtn.getAttribute('aria-pressed')).toBe('true');
+    act(() => starBtn.click());
+    expect(onToggleStarred).toHaveBeenCalledWith('lec_1');
+
+    const exportBtn = Array.from(el.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Export',
+    )!;
+    act(() => exportBtn.click());
+    expect(onOpenExportModal).toHaveBeenCalledTimes(1);
+
+    const progressBar = el.querySelector('.kl-read-progress') as HTMLElement;
+    expect(progressBar.style.transform).toBe('scaleX(0.5)');
+  });
+
+  it('DesktopStudioRail wraps FluidSoundVisualizer inside FluidDropletOrb, supports externalTab & emptyMode, and auto-submits queuedQuestion', async () => {
+    const onAskQuestion = vi.fn().mockResolvedValue([]);
+    const onQueuedQuestionConsumed = vi.fn();
+    const onExternalTabConsumed = vi.fn();
+
+    const el = mount(
+      <DesktopStudioRail
+        theme="light"
+        activeLecture={SAMPLE_LECTURE}
+        activeCourse={SAMPLE_COURSES[0]}
+        courseLectures={[SAMPLE_LECTURE]}
+        blocks={SAMPLE_BLOCKS}
+        audioStatus={IDLE_AUDIO}
+        playback={IDLE_PLAYBACK}
+        liveTranscript=""
+        highlightedBlockId="b_h2"
+        externalTab="ask"
+        onExternalTabConsumed={onExternalTabConsumed}
+        queuedQuestion={{ id: 7, text: 'Explain AVL height balance' }}
+        onQueuedQuestionConsumed={onQueuedQuestionConsumed}
+        onSelectHeading={vi.fn()}
+        onAskQuestion={onAskQuestion}
+        onClearQa={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(
+      el.querySelector('[data-testid="fluid-droplet-orb"] canvas[data-testid="fluid-sound-visualizer"]'),
+    ).not.toBeNull();
+    expect(onExternalTabConsumed).toHaveBeenCalledTimes(1);
+    expect(el.querySelector('aside')?.getAttribute('data-inspector-mode')).toBe('ask');
+    expect(onAskQuestion).toHaveBeenCalledWith('lec_1', 'Explain AVL height balance');
+    expect(onQueuedQuestionConsumed).toHaveBeenCalledTimes(1);
+
+    // Empty mode renders cleanly with Outline (0) and Ask AI waiting card without duplicating Start Lecture
+    act(() => {
+      root!.render(
+        <DesktopStudioRail
+          theme="light"
+          activeLecture={null}
+          emptyMode={true}
+          blocks={[]}
+          audioStatus={IDLE_AUDIO}
+          playback={IDLE_PLAYBACK}
+          liveTranscript=""
+          highlightedBlockId={null}
+          onSelectHeading={vi.fn()}
+        />,
+      );
+    });
+    expect(el.textContent).toContain('Outline (0)');
+    expect(el.textContent).toContain('No sections yet');
+    expect(el.textContent).toContain('Ask AI is waiting');
+    expect(el.textContent).not.toContain('Start Lecture');
+  });
+
+  it('LectureAssistantPanel consumes queuedQuestion only once per id', async () => {
+    const onAskQuestion = vi.fn().mockResolvedValue([]);
+    const onConsumed = vi.fn();
+
+    mount(
+      <LectureAssistantPanel
+        lectureId="lec_1"
+        isCapturing={false}
+        turns={[]}
+        onAskQuestion={onAskQuestion}
+        onClearChat={vi.fn()}
+        queuedQuestion={{ id: 42, text: 'List exam tips' }}
+        onQueuedQuestionConsumed={onConsumed}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(onAskQuestion).toHaveBeenCalledTimes(1);
+    expect(onAskQuestion).toHaveBeenCalledWith('lec_1', 'List exam tips');
+    expect(onConsumed).toHaveBeenCalledTimes(1);
+  });
+
+  it('MobileFloatingDock delegates Export to modal, disables Export in empty state, and AudioPlayerBar uses CustomSlider', () => {
+    const onOpenExportModal = vi.fn();
+
+    const el = mount(
+      <div>
+        <AudioPlayerBar
+          isCompact={true}
+          playback={{
+            lectureId: 'lec_1',
+            positionMs: 120_000,
+            durationMs: 300_000,
+            isPlaying: true,
+            speed: 1.25,
+          }}
+          onTogglePlayPause={vi.fn()}
+          onSeek={vi.fn()}
+          onChangeSpeed={vi.fn()}
+          onClose={vi.fn()}
+        />
+        <MobileFloatingDock
+          activeCourse={SAMPLE_COURSES[0]!}
+          activeLecture={SAMPLE_LECTURE}
+          audioStatus={IDLE_AUDIO}
+          exportResult={null}
+          supportsLectureQa={true}
+          onOpenOutline={vi.fn()}
+          onOpenAsk={vi.fn()}
+          onStartLecture={vi.fn()}
+          onPauseLecture={vi.fn()}
+          onResumeLecture={vi.fn()}
+          onRequestStopLecture={vi.fn()}
+          onExport={vi.fn()}
+          onOpenExportModal={onOpenExportModal}
+        />
+      </div>,
+    );
+
+    // Zero native range or select controls
+    expect(el.querySelectorAll('input[type="range"], select')).toHaveLength(0);
+    expect(el.querySelector('[role="region"][aria-label="Audio player"]')?.getAttribute('data-layout')).toBe(
+      'mobile-pill',
+    );
+    expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
+
+    const exportBtn = el.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
+    expect(exportBtn.disabled).toBe(false);
+    act(() => exportBtn.click());
+    expect(onOpenExportModal).toHaveBeenCalledTimes(1);
+
+    // Empty state disables Export cleanly
+    act(() => {
+      root!.render(
+        <MobileFloatingDock
+          activeCourse={SAMPLE_COURSES[0]!}
+          activeLecture={null}
+          audioStatus={IDLE_AUDIO}
+          exportResult={null}
+          supportsLectureQa={true}
+          onOpenOutline={vi.fn()}
+          onOpenAsk={vi.fn()}
+          onStartLecture={vi.fn()}
+          onPauseLecture={vi.fn()}
+          onResumeLecture={vi.fn()}
+          onRequestStopLecture={vi.fn()}
+          onExport={vi.fn()}
+          onOpenExportModal={onOpenExportModal}
+        />,
+      );
+    });
+    const disabledExportBtn = el.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
+    expect(disabledExportBtn.disabled).toBe(true);
+  });
+});

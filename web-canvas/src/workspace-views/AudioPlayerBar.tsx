@@ -7,6 +7,8 @@ import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 export interface AudioPlayerBarProps {
   playback: PlaybackProgress;
   theme?: AppTheme;
+  isCompact?: boolean;
+  label?: string;
   onTogglePlayPause: (lectureId: string) => void;
   onSeek: (lectureId: string, positionMs: number) => void;
   onChangeSpeed: (speed: number) => void;
@@ -30,6 +32,8 @@ function spokenTime(ms: number): string {
 export function AudioPlayerBar({
   playback,
   theme = 'light',
+  isCompact = false,
+  label,
   onTogglePlayPause,
   onSeek,
   onChangeSpeed,
@@ -50,33 +54,58 @@ export function AudioPlayerBar({
     scrubPositionMs !== null ? Math.min(duration, Math.max(0, scrubPositionMs)) : livePosition;
   const valueText = `${spokenTime(position)} of ${spokenTime(duration)}`;
 
+  const statusText =
+    label ??
+    `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatTimestampMs(position)} · Saved audio moment`;
+
   return (
     <div
       role="region"
       aria-label="Audio player"
-      className="flex min-h-[56px] shrink-0 items-center gap-3 px-4 py-1.5"
+      data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
+      className={
+        isCompact
+          ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[56px] shrink-0 items-center gap-2 rounded-[14px] px-2.5 py-1.5'
+          : 'flex min-h-[56px] shrink-0 items-center gap-3 px-5 py-1.5'
+      }
       style={{
         zIndex: 'var(--z-chrome)',
-        backgroundColor: 'var(--bg-elevated)',
-        borderTop: '1px solid var(--border-hairline)',
+        backgroundColor: isCompact ? undefined : 'var(--bg-rail)',
+        borderTop: isCompact ? undefined : '1px solid var(--border-hairline)',
       }}
     >
-      <FluidSoundVisualizer
-        active={playback.isPlaying}
-        rmsDb={playback.isPlaying ? -20 : -60}
-        theme={theme}
-        variant="inline"
-      />
+      {!isCompact ? (
+        <FluidSoundVisualizer
+          active={playback.isPlaying}
+          rmsDb={playback.isPlaying ? -20 : -60}
+          theme={theme}
+          variant="inline"
+        />
+      ) : null}
 
-      <CustomButton
-        variant="icon"
+      <button
+        type="button"
         aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}
         onClick={() => onTogglePlayPause(lectureId)}
+        className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-transform duration-150 ease-out active:scale-[0.97]"
+        style={{
+          backgroundColor: 'var(--accent)',
+          color: 'var(--on-accent)',
+        }}
       >
-        <Icon name={playback.isPlaying ? 'pause' : 'play'} size={18} />
-      </CustomButton>
+        <Icon name={playback.isPlaying ? 'pause' : 'play'} size={17} />
+      </button>
 
-      <div className="min-w-[80px] flex-1">
+      {!isCompact ? (
+        <span
+          className="hidden max-w-[230px] shrink-0 truncate text-[12.5px] font-medium tabular-nums lg:inline"
+          style={{ color: 'var(--text-primary)' }}
+        >
+          {statusText}
+        </span>
+      ) : null}
+
+      <div className="min-w-[76px] flex-1">
         <CustomSlider
           value={position}
           min={0}

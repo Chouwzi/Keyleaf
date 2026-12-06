@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'rea
 import type { AppTheme, Course, Lecture, SearchHit } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo, Popover } from '../ui-primitives';
+import type { UserProfile } from './useWorkspaceStorage';
 
 export type TopCourseStripProps = Readonly<{
   courses: readonly Course[];
@@ -12,6 +13,14 @@ export type TopCourseStripProps = Readonly<{
   searchQuery: string;
   searchHits: readonly SearchHit[];
   searchInputRef: RefObject<HTMLInputElement | null>;
+  userProfile?: UserProfile;
+  exportDisabled?: boolean;
+  onOpenHome?: () => void;
+  onOpenCourseDetail?: (courseId: string) => void;
+  onOpenGlobalSearch?: (initialQuery?: string) => void;
+  onOpenExport?: () => void;
+  onOpenAccount?: () => void;
+  onOpenWelcome?: () => void;
   onOpenSettings: () => void;
   onToggleTheme: () => void;
   onNewCourse: () => void;
@@ -65,6 +74,14 @@ export function TopCourseStrip({
   searchQuery,
   searchHits,
   searchInputRef,
+  userProfile,
+  exportDisabled = false,
+  onOpenHome,
+  onOpenCourseDetail,
+  onOpenGlobalSearch,
+  onOpenExport,
+  onOpenAccount,
+  onOpenWelcome,
   onOpenSettings,
   onToggleTheme,
   onNewCourse,
@@ -129,6 +146,8 @@ export function TopCourseStrip({
   const searchSettled = searchQuery.trim() === localSearch.trim();
   const courseLectures = lectures.filter((l) => l.courseId === activeCourseId);
   const activeLecture = lectures.find((l) => l.id === activeLectureId) ?? null;
+  const handleOpenAccount = onOpenAccount ?? onOpenWelcome;
+  const isGuestAccount = !userProfile || userProfile.provider === 'guest';
 
   return (
     <aside
@@ -137,12 +156,23 @@ export function TopCourseStrip({
       className="relative flex min-h-[52px] w-full shrink-0 items-center justify-between gap-3 px-4 py-1"
       style={{
         zIndex: 'var(--z-chrome)',
-        backgroundColor: 'var(--bg-sidebar)',
+        backgroundColor: 'var(--bg-rail)',
         borderBottom: '1px solid var(--border-hairline)',
       }}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
-        <KeyleafLogo size={22} className="pr-2" />
+        {onOpenHome ? (
+          <button
+            type="button"
+            aria-label="Keyleaf home"
+            onClick={onOpenHome}
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center rounded-lg px-2 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+          >
+            <KeyleafLogo size={20} />
+          </button>
+        ) : (
+          <KeyleafLogo size={20} className="pr-2" />
+        )}
 
         <div className="flex items-center gap-1">
           {courses.map((course) => {
@@ -153,8 +183,14 @@ export function TopCourseStrip({
                   type="button"
                   data-course-tab="true"
                   data-active={isActive ? 'true' : undefined}
-                  onClick={() => onSelectCourse(course.id)}
-                  className="inline-flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-lg px-3 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                  onClick={() => {
+                    if (isActive && onOpenCourseDetail) {
+                      onOpenCourseDetail(course.id);
+                    } else {
+                      onSelectCourse(course.id);
+                    }
+                  }}
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-lg px-3 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: isActive ? 'var(--accent-soft)' : 'transparent',
                     color: isActive ? 'var(--accent-text)' : 'var(--text-secondary)',
@@ -162,10 +198,10 @@ export function TopCourseStrip({
                 >
                   <span
                     aria-hidden="true"
-                    className="size-2 shrink-0 rounded-full"
+                    className="size-[7px] shrink-0 rounded-full"
                     style={{ backgroundColor: course.colorHex }}
                   />
-                  <span className="max-w-[190px] truncate">{course.title}</span>
+                  <span className="max-w-[180px] truncate">{course.title}</span>
                 </button>
 
                 {isActive ? (
@@ -206,7 +242,7 @@ export function TopCourseStrip({
           Search notes
         </label>
         <div
-          className="flex min-h-[44px] w-[196px] items-center gap-1.5 rounded-lg pl-3 pr-1 lg:w-[228px]"
+          className="flex min-h-[44px] w-[184px] items-center gap-1.5 rounded-lg pl-3 pr-1 xl:w-[244px]"
           style={{
             backgroundColor: 'var(--bg-subtle)',
             border: '1px solid var(--border-hairline)',
@@ -222,15 +258,43 @@ export function TopCourseStrip({
             placeholder="Search notes..."
             value={localSearch}
             onChange={(e) => handleSearchInput(e.target.value)}
-            className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-muted)]"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && onOpenGlobalSearch) {
+                e.preventDefault();
+                onOpenGlobalSearch(localSearch);
+              }
+            }}
+            className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-secondary)]"
             style={{ color: 'var(--text-primary)' }}
           />
           {isSearching ? (
             <CustomButton variant="icon" aria-label="Clear search" onClick={handleClearSearch}>
               <Icon name="x" size={15} />
             </CustomButton>
+          ) : onOpenGlobalSearch ? (
+            <button
+              type="button"
+              aria-label="Open global search"
+              onClick={() => onOpenGlobalSearch(localSearch)}
+              className="hidden min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md px-1.5 transition-colors duration-150 hover:bg-[var(--bg-hover)] xl:inline-flex"
+            >
+              <kbd className="kl-kbd">Ctrl+K</kbd>
+            </button>
           ) : null}
         </div>
+
+        {onOpenExport ? (
+          <CustomButton
+            variant="secondary"
+            size="sm"
+            disabled={exportDisabled}
+            title={exportDisabled ? 'Add notes or audio to enable export' : undefined}
+            onClick={onOpenExport}
+          >
+            <Icon name="export" size={15} />
+            <span>Export</span>
+          </CustomButton>
+        ) : null}
 
         <CustomButton
           variant="ghost"
@@ -245,6 +309,33 @@ export function TopCourseStrip({
         <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
           <Icon name="settings" size={17} />
         </CustomButton>
+
+        {handleOpenAccount ? (
+          <button
+            type="button"
+            data-testid="top-account-trigger"
+            aria-label={
+              isGuestAccount ? 'Sign in or manage account' : `Account: ${userProfile.name}`
+            }
+            onClick={handleOpenAccount}
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-lg px-2 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            <span
+              aria-hidden="true"
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent-text)',
+              }}
+            >
+              {userProfile?.initials ?? 'GL'}
+            </span>
+            <span className="hidden max-w-[100px] truncate xl:inline">
+              {isGuestAccount ? 'Sign in' : userProfile.name}
+            </span>
+          </button>
+        ) : null}
       </div>
 
       {isSearching ? (
@@ -260,6 +351,21 @@ export function TopCourseStrip({
             boxShadow: 'var(--shadow-popover)',
           }}
         >
+          {onOpenGlobalSearch ? (
+            <div className="mb-2 flex items-center justify-between gap-2 px-1">
+              <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Quick matches
+              </span>
+              <CustomButton
+                variant="ghost"
+                size="sm"
+                onClick={() => onOpenGlobalSearch(localSearch)}
+              >
+                <span>Open full search</span>
+              </CustomButton>
+            </div>
+          ) : null}
+
           {searchHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
               {searchHits.map((hit) => {
@@ -341,10 +447,25 @@ export function TopCourseStrip({
         anchorRef={courseMenuAnchorRef}
         ariaLabel="Course options"
         align="start"
-        className="w-[210px]"
+        className="w-[220px]"
       >
         {courseMenuTarget ? (
           <div className="flex flex-col gap-1">
+            {onOpenCourseDetail ? (
+              <CustomButton
+                variant="ghost"
+                className="w-full justify-start"
+                onClick={() => {
+                  const target = courseMenuTarget;
+                  courseMenuAnchorRef.current?.focus();
+                  setCourseMenuTarget(null);
+                  onOpenCourseDetail(target.id);
+                }}
+              >
+                <Icon name="book" size={16} />
+                <span>Open Course Page</span>
+              </CustomButton>
+            ) : null}
             <CustomButton
               variant="ghost"
               className="w-full justify-start"

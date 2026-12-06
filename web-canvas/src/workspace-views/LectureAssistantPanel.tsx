@@ -52,6 +52,8 @@ export interface LectureAssistantPanelProps {
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
   streamState?: QaStreamState | null;
+  queuedQuestion?: { id: number; text: string } | null;
+  onQueuedQuestionConsumed?: () => void;
   className?: string;
 }
 
@@ -390,12 +392,15 @@ export function LectureAssistantPanel({
   onClearChat,
   onSelectCitation,
   streamState,
+  queuedQuestion = null,
+  onQueuedQuestionConsumed,
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
   const panelScopeId = useId();
   const theme = useDocumentTheme();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastConsumedQueuedIdRef = useRef<number | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -449,6 +454,17 @@ export function LectureAssistantPanel({
       setPendingQuestion(null);
     }
   };
+
+  useEffect(() => {
+    if (!queuedQuestion) return;
+    if (queuedQuestion.id === lastConsumedQueuedIdRef.current) return;
+    if (pendingQuestion !== null) return;
+    const trimmed = queuedQuestion.text.trim();
+    lastConsumedQueuedIdRef.current = queuedQuestion.id;
+    onQueuedQuestionConsumed?.();
+    if (!trimmed) return;
+    void submitQuestion(trimmed);
+  }, [queuedQuestion, pendingQuestion, lectureId, onQueuedQuestionConsumed]);
 
   const handleFormSubmit = (event: FormEvent) => {
     event.preventDefault();
