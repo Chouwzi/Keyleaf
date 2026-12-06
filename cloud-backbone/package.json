@@ -1,0 +1,11 @@
+{
+  "name": "@keyleaf/cloud-backbone",
+  "version": "1.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Keyleaf cloud backbone: Supabase Postgres RLS migrations, server-authoritative Op-Log Sync, Cloudflare R2 Audio Gateway, and Workers Paid NoteSynthesisModule.",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}
