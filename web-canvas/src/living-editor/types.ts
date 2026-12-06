@@ -1,3 +1,5 @@
+import type { PlaybackTelemetryPayload } from '../bridge-client/hostLink';
+import type { EditorAttachmentHandle, EditorProjectionSink } from '../bridge-client/projectionCore';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
 
 export type EditorMode = 'live' | 'edit';
@@ -7,7 +9,12 @@ export interface LivingEditorProps {
   revision: number;
   hydrateGeneration?: number;
   blocks: NoteBlock[];
-  pendingPatch: ApplyPatchOpsPayload | null;
+  pendingPatch?: ApplyPatchOpsPayload | null;
+  attachEditor?: (sink: EditorProjectionSink) => EditorAttachmentHandle;
+  observePlaybackTelemetry?: (
+    listener: (payload: PlaybackTelemetryPayload) => void,
+  ) => () => void;
+  getLatestPlaybackTelemetry?: () => PlaybackTelemetryPayload | null;
   mode: EditorMode;
   theme: AppTheme;
   activePlaybackMs: number | null;

@@ -1,17 +1,19 @@
-import { useRef, useState } from 'react';
-import type {
-  AudioCaptureMode,
-  QaCitation,
-  QaTurn,
-  RefinementStatus,
-} from '../bridge-client/transport';
-import type {
-  AppTheme,
-  AudioStatusPayload,
-  Lecture,
-  NoteBlock,
-  PlaybackProgress,
-} from '../bridge-client/types';
+import { useEffect, useRef, useState } from 'react';
+import {
+  useOptionalHostRuntime,
+  type AppTheme,
+  type CaptionTelemetryPayload,
+  type CaptureProjection,
+  type CaptureTelemetryPayload,
+  type Lecture,
+  type NoteBlock,
+  type PlaybackProjection,
+  type PlaybackTelemetryPayload,
+  type QaCitation,
+  type QaTurn,
+  type RefinementStatus,
+} from '../bridge-client';
+import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import {
   CustomButton,
@@ -68,16 +70,16 @@ export type DesktopStudioRailProps = Readonly<{
   activeLecture: Lecture | null;
   courseLectures?: readonly Lecture[];
   blocks: readonly NoteBlock[];
-  audioStatus: AudioStatusPayload;
-  playback: PlaybackProgress;
-  liveTranscript: string;
+  audioStatus: CaptureProjection | AudioStatusPayload;
+  playback: PlaybackProjection | PlaybackProgress;
+  liveTranscript?: string;
   highlightedBlockId: string | null;
   onSelectHeading: (blockId: string) => void;
   onSelectLecture?: (lectureId: string) => void;
   onDeleteLecture?: (lecture: Lecture) => void;
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
-  captureMode?: AudioCaptureMode;
+  isMeetingSource?: boolean;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   refinementStatus?: RefinementStatus;
@@ -87,6 +89,176 @@ export type DesktopStudioRailProps = Readonly<{
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
 }>;
+
+function StudioVoiceMonitor({
+  theme,
+  activeLecture,
+  audioStatus,
+  playback,
+  isMeetingSource,
+  refinementStatus,
+  fallbackTranscript,
+}: {
+  theme: AppTheme;
+  activeLecture: Lecture;
+  audioStatus: CaptureProjection | AudioStatusPayload;
+  playback: PlaybackProjection | PlaybackProgress;
+  isMeetingSource: boolean;
+  refinementStatus?: RefinementStatus;
+  fallbackTranscript?: string;
+}) {
+  const runtime = useOptionalHostRuntime();
+  const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('capture') ?? null,
+  );
+  const [playbackTel, setPlaybackTel] = useState<PlaybackTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('playback') ?? null,
+  );
+  const [captionTel, setCaptionTel] = useState<CaptionTelemetryPayload | null>(() => {
+    const latest = runtime?.getLatestTelemetry('caption') ?? null;
+    if (!latest) return null;
+    if (latest.lectureId && latest.lectureId !== activeLecture.id) return null;
+    return latest;
+  });
+
+  useEffect(() => {
+    if (!runtime) return;
+    setCaptureTel(runtime.getLatestTelemetry('capture'));
+    setPlaybackTel(runtime.getLatestTelemetry('playback'));
+    const latestCaption = runtime.getLatestTelemetry('caption');
+    if (latestCaption && (!latestCaption.lectureId || latestCaption.lectureId === activeLecture.id)) {
+      setCaptionTel(latestCaption);
+    } else {
+      setCaptionTel(null);
+    }
+    const unsubCap = runtime.observeTelemetryKind('capture', (p) => setCaptureTel(p));
+    const unsubPb = runtime.observeTelemetryKind('playback', (p) => setPlaybackTel(p));
+    const unsubTxt = runtime.observeTelemetryKind('caption', (p) => {
+      if (p.lectureId && p.lectureId !== activeLecture.id) return;
+      setCaptionTel(p);
+    });
+    return () => {
+      unsubCap();
+      unsubPb();
+      unsubTxt();
+    };
+  }, [runtime, activeLecture.id]);
+
+  const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
+  const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
+  const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isPlayingAudio = playback.lectureId === activeLecture.id && playback.isPlaying;
+  const visualizerActive = isRecording || isPlayingAudio;
+  const isRefiningActive =
+    Boolean(refinementStatus && refinementStatus.phase !== 'idle') &&
+    (refinementStatus?.lectureId === null || refinementStatus?.lectureId === activeLecture.id);
+
+  const fallbackRms = 'rmsDb' in audioStatus ? audioStatus.rmsDb : -60;
+  const fallbackElapsed = 'elapsedMs' in audioStatus ? audioStatus.elapsedMs : 0;
+  const fallbackPosition = 'positionMs' in playback ? playback.positionMs : 0;
+  const liveRms = captureTel?.rmsDb ?? fallbackRms;
+  const liveElapsed = captureTel?.elapsedMs ?? fallbackElapsed;
+  const livePosition =
+    playbackTel && playbackTel.lectureId === activeLecture.id
+      ? playbackTel.positionMs
+      : fallbackPosition;
+
+  const activeRms = isRecording ? liveRms : isPlayingAudio ? -20 : -60;
+  const normalizedLevel = Math.min(1, Math.max(0.28, (activeRms + 60) / 50));
+
+  const statusLabel = isRecording
+    ? isMeetingSource
+      ? 'Listening to meeting'
+      : 'Listening live'
+    : isPaused
+      ? 'Recording paused'
+      : isRefiningActive
+        ? refinementStatus!.label
+        : isPlayingAudio
+          ? 'Playing audio'
+          : 'Voice monitor ready';
+
+  const timerText = isCapturing
+    ? formatTimestampMs(liveElapsed)
+    : playback.lectureId === activeLecture.id
+      ? `${formatTimestampMs(livePosition)} / ${formatTimestampMs(Math.max(1000, playback.durationMs))}`
+      : formatTimestampMs(activeLecture.durationMs);
+
+  const captionText =
+    fallbackTranscript !== undefined
+      ? fallbackTranscript
+      : captionTel
+        ? captionTel.source === 'meet_caption' && captionTel.speaker
+          ? `${captionTel.speaker}: ${captionTel.text}`
+          : captionTel.text
+        : '';
+
+  return (
+    <>
+      <div className="flex items-center gap-3">
+        <FluidSoundVisualizer
+          active={visualizerActive}
+          rmsDb={activeRms}
+          theme={theme}
+          variant="compact"
+        />
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex items-center gap-1.5">
+            <span
+              aria-hidden="true"
+              className="inline-block size-2 shrink-0 rounded-full"
+              style={{
+                backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
+              }}
+            />
+            <span
+              className="truncate text-[13px] font-medium"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {statusLabel}
+            </span>
+          </div>
+          <span
+            className="mt-0.5 font-mono text-[11.5px] font-medium tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {timerText}
+          </span>
+        </div>
+
+        <div aria-hidden="true" className="ml-auto flex h-3.5 items-end gap-0.5">
+          {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
+            <span
+              key={idx}
+              className="vn-wave-bar w-0.5 rounded-full"
+              data-paused={visualizerActive ? 'false' : 'true'}
+              style={{
+                height: `${Math.round(14 * ratio * normalizedLevel)}px`,
+                minHeight: '4px',
+                backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
+                animationDelay: `${idx * 120}ms`,
+              }}
+            />
+          ))}
+        </div>
+      </div>
+
+      {isCapturing && captionText.trim().length > 0 ? (
+        <p
+          data-lecture-content="true"
+          className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
+          style={{
+            backgroundColor: 'var(--bg-sidebar)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          {captionText.trim()}
+        </p>
+      ) : null}
+    </>
+  );
+}
 
 export function DesktopStudioRail({
   theme,
@@ -102,7 +274,7 @@ export function DesktopStudioRail({
   onDeleteLecture,
   onPolishLecture,
   onRebuildFromAudio,
-  captureMode = 'mic',
+  isMeetingSource = false,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
   refinementStatus,
@@ -119,35 +291,10 @@ export function DesktopStudioRail({
 
   if (!activeLecture) return null;
 
-  const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
-  const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
   const isCapturing = audioStatus.captureState !== 'IDLE';
-  const isPlayingAudio = playback.lectureId === activeLecture.id && playback.isPlaying;
-  const visualizerActive = isRecording || isPlayingAudio;
   const isRefiningActive =
     Boolean(refinementStatus && refinementStatus.phase !== 'idle') &&
     (refinementStatus?.lectureId === null || refinementStatus?.lectureId === activeLecture.id);
-
-  const activeRms = isRecording ? audioStatus.rmsDb : isPlayingAudio ? -20 : -60;
-  const normalizedLevel = Math.min(1, Math.max(0.28, (activeRms + 60) / 50));
-
-  const statusLabel = isRecording
-    ? captureMode === 'meeting'
-      ? 'Listening to meeting'
-      : 'Listening live'
-    : isPaused
-      ? 'Recording paused'
-      : isRefiningActive
-        ? refinementStatus!.label
-        : isPlayingAudio
-          ? 'Playing audio'
-          : 'Voice monitor ready';
-
-  const timerText = isCapturing
-    ? formatTimestampMs(audioStatus.elapsedMs)
-    : playback.lectureId === activeLecture.id
-      ? `${formatTimestampMs(playback.positionMs)} / ${formatTimestampMs(Math.max(1000, playback.durationMs))}`
-      : formatTimestampMs(activeLecture.durationMs);
 
   const outlineItems = extractCleanOutlineItems(blocks);
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
@@ -173,67 +320,15 @@ export function DesktopStudioRail({
           border: '1px solid var(--border-hairline)',
         }}
       >
-        <div className="flex items-center gap-3">
-          <FluidSoundVisualizer
-            active={visualizerActive}
-            rmsDb={activeRms}
-            theme={theme}
-            variant="compact"
-          />
-
-          <div className="flex min-w-0 flex-1 flex-col">
-            <div className="flex items-center gap-1.5">
-              <span
-                aria-hidden="true"
-                className="inline-block size-2 shrink-0 rounded-full"
-                style={{
-                  backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
-                }}
-              />
-              <span
-                className="truncate text-[13px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {statusLabel}
-              </span>
-            </div>
-            <span
-              className="mt-0.5 font-mono text-[11.5px] font-medium tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {timerText}
-            </span>
-          </div>
-
-          <div aria-hidden="true" className="ml-auto flex h-3.5 items-end gap-0.5">
-            {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
-              <span
-                key={idx}
-                className="vn-wave-bar w-0.5 rounded-full"
-                data-paused={visualizerActive ? 'false' : 'true'}
-                style={{
-                  height: `${Math.round(14 * ratio * normalizedLevel)}px`,
-                  minHeight: '4px',
-                  backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
-                  animationDelay: `${idx * 120}ms`,
-                }}
-              />
-            ))}
-          </div>
-        </div>
-
-        {isCapturing && liveTranscript.trim().length > 0 ? (
-          <p
-            data-lecture-content="true"
-            className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
-            style={{
-              backgroundColor: 'var(--bg-sidebar)',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            {liveTranscript.trim()}
-          </p>
-        ) : null}
+        <StudioVoiceMonitor
+          theme={theme}
+          activeLecture={activeLecture}
+          audioStatus={audioStatus}
+          playback={playback}
+          isMeetingSource={isMeetingSource}
+          refinementStatus={refinementStatus}
+          fallbackTranscript={liveTranscript}
+        />
 
         <button
           ref={sessionBtnRef}
