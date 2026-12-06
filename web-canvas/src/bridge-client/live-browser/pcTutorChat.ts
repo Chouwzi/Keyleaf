@@ -142,7 +142,7 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
       : '(No recent live spoken lines.)';
 
   const systemPrompt = [
-    'You are an academic and meeting study assistant AND interactive note co-editor embedded inside VoiceNote.',
+    'You are an academic and meeting study assistant AND interactive note co-editor embedded inside Keyleaf.',
     'You can BOTH answer questions about the session AND directly edit, translate, rewrite, reorganize, add, or delete blocks in the session notes whenever the user asks.',
     'Rules:',
     '1. Reply in the same language requested by the user (Vietnamese or English).',

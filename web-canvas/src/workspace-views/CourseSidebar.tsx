@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AppTheme, Course, Lecture, NoteBlock, SearchHit } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { CustomButton, getFocusableElements, Icon, Popover, trapTabKey } from '../ui-primitives';
+import { CustomButton, getFocusableElements, Icon, KeyleafLogo, Popover, trapTabKey } from '../ui-primitives';
 import { extractCleanOutlineItems } from './DesktopStudioRail';
 import { formatLectureShortMeta, renderHighlightedSnippet } from './TopCourseStrip';
 
@@ -175,14 +175,7 @@ export function CourseSidebar({
         className="flex h-[54px] shrink-0 items-center justify-between gap-2 px-3.5"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
       >
-        <span className="flex items-center gap-2 truncate pl-0.5 text-[14px] font-semibold">
-          <span
-            aria-hidden="true"
-            className="size-2 shrink-0 rounded-full"
-            style={{ backgroundColor: 'var(--accent)' }}
-          />
-          <span>Lecture Notes</span>
-        </span>
+        <KeyleafLogo size={22} className="pl-0.5" />
         <div className="flex items-center gap-1">
           <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
             <Icon name="settings" size={18} />
@@ -586,7 +579,7 @@ export function CourseSidebar({
         ref={drawerDialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Lecture Notes"
+        aria-label="Keyleaf"
         tabIndex={-1}
         className="fixed inset-0 outline-none"
         style={{ zIndex: 'var(--z-drawer)', backgroundColor: 'var(--scrim)' }}

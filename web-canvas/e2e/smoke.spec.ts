@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test';
 test('renders minimalist flat baseline with theme toggle and zero native controls', async ({ page }) => {
   await page.goto('/');
 
-  await expect(page).toHaveTitle('Lecture Notes');
+  await expect(page).toHaveTitle('Keyleaf');
   await expect(page.getByRole('heading', { name: 'Ready for your first lecture' })).toBeVisible();
   await expect(page.getByText('Your notes and audio stay saved on this tablet.')).toBeVisible();
   await expect(page.getByRole('main').getByRole('button', { name: 'New Course' })).toBeVisible();
