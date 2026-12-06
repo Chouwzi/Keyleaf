@@ -19,6 +19,7 @@ import {
 } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 import {
+  type CapturePace,
   DEFAULT_STUDIO_PREFERENCES,
   type FinalReviewDepth,
   NOTE_STYLE_OPTIONS,
@@ -162,6 +163,28 @@ export function SettingsDialog({
               setPrefsDraft((prev) => ({ ...prev, noiseSuppression: checked }))
             }
           />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Capture pace
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Balanced reduces redundant updates during long talks
+              </span>
+            </div>
+            <SegmentedControl<CapturePace>
+              ariaLabel="Capture pace"
+              value={prefsDraft.capturePace ?? 'balanced'}
+              onChange={(pace) =>
+                setPrefsDraft((prev) => ({ ...prev, capturePace: pace }))
+              }
+              options={[
+                { value: 'balanced', label: 'Balanced' },
+                { value: 'fast', label: 'Fast' },
+              ]}
+            />
+          </div>
         </section>
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />

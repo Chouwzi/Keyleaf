@@ -612,6 +612,7 @@ export function slicePcmIntoOverlappingSpeechChunks(
   const chunks: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> = [];
   const vad = new VadChunkSegmenter({
     sampleRate: 16_000,
+    cadence: 'balanced',
     onChunk: ({ samples: segSamples, startMs, endMs }) => {
       chunks.push({ wavBytes: encodePcm16Wav(normalizeSpeechSamples(segSamples), 16_000), startMs, endMs });
     },

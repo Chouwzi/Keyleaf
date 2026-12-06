@@ -1,11 +1,12 @@
 import { useCallback, useState } from 'react';
 import type {
+  CapturePace,
   FinalReviewDepth,
   NoteSummaryStyle,
 } from '../bridge-client/live-browser/pcPromptRecipes';
 import type { SelectOption } from '../ui-primitives';
 
-export type { FinalReviewDepth, NoteSummaryStyle };
+export type { CapturePace, FinalReviewDepth, NoteSummaryStyle };
 
 export const NOTE_STYLE_OPTIONS: ReadonlyArray<SelectOption> = [
   { value: 'auto', label: 'Auto (Smart fit)' },
@@ -18,6 +19,7 @@ export const NOTE_STYLE_OPTIONS: ReadonlyArray<SelectOption> = [
 export interface StudioPreferences {
   micSensitivity: number;
   noiseSuppression: boolean;
+  capturePace: CapturePace;
   autoRecordMeetings: boolean;
   saveLocalAudioBackup: boolean;
   summaryStyle: NoteSummaryStyle;
@@ -28,6 +30,7 @@ export interface StudioPreferences {
 export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
   micSensitivity: 75,
   noiseSuppression: true,
+  capturePace: 'balanced',
   autoRecordMeetings: true,
   saveLocalAudioBackup: false,
   summaryStyle: 'auto',
@@ -38,6 +41,7 @@ export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
 const STORAGE_KEY = 'voicenote_studio_preferences_v1';
 const VALID_STYLES: ReadonlySet<string> = new Set(['auto', 'study', 'meeting', 'concise', 'custom']);
 const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
+const VALID_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
 
 function readStoredPreferences(): StudioPreferences {
   if (typeof window === 'undefined') {
@@ -57,6 +61,9 @@ function readStoredPreferences(): StudioPreferences {
         typeof parsed.noiseSuppression === 'boolean'
           ? parsed.noiseSuppression
           : DEFAULT_STUDIO_PREFERENCES.noiseSuppression,
+      capturePace: VALID_PACES.has(String(parsed.capturePace))
+        ? (parsed.capturePace as CapturePace)
+        : DEFAULT_STUDIO_PREFERENCES.capturePace,
       autoRecordMeetings:
         typeof parsed.autoRecordMeetings === 'boolean'
           ? parsed.autoRecordMeetings
@@ -91,6 +98,9 @@ export function useStudioPreferences(): {
     const normalized: StudioPreferences = {
       micSensitivity: Math.min(100, Math.max(0, Math.round(next.micSensitivity))),
       noiseSuppression: Boolean(next.noiseSuppression),
+      capturePace: VALID_PACES.has(String(next.capturePace))
+        ? next.capturePace
+        : DEFAULT_STUDIO_PREFERENCES.capturePace,
       autoRecordMeetings: Boolean(next.autoRecordMeetings),
       saveLocalAudioBackup: Boolean(next.saveLocalAudioBackup),
       summaryStyle: VALID_STYLES.has(String(next.summaryStyle))

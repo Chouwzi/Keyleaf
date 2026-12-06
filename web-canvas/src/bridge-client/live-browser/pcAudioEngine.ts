@@ -10,6 +10,7 @@ import {
   type InstantSpeechPreviewHandle,
   startInstantSpeechPreview,
 } from './pcAudioWorklet';
+import { readStoredNotePreferences } from './pcPromptRecipes';
 
 export function downsampleTo16kHz(
   samples: Float32Array,
@@ -117,14 +118,18 @@ export interface SegmentedAudioChunk {
   endMs: number;
 }
 
+export type VadCadence = 'responsive' | 'balanced';
+
 export interface VadChunkSegmenterOptions {
   sampleRate?: number;
+  cadence?: VadCadence;
   onChunk: (chunk: SegmentedAudioChunk) => void;
   onIdleSilence?: (silenceDurationMs: number) => void;
 }
 
 export class VadChunkSegmenter {
   private readonly sampleRate: number;
+  private readonly cadence: VadCadence;
   private readonly onChunk: (chunk: SegmentedAudioChunk) => void;
   private readonly onIdleSilence?: (silenceDurationMs: number) => void;
   private readonly classifier = new ClassroomVadClassifier();
@@ -144,6 +149,7 @@ export class VadChunkSegmenter {
 
   constructor(options: VadChunkSegmenterOptions) {
     this.sampleRate = options.sampleRate ?? 16_000;
+    this.cadence = options.cadence ?? 'responsive';
     this.onChunk = options.onChunk;
     this.onIdleSilence = options.onIdleSilence;
   }
@@ -184,7 +190,8 @@ export class VadChunkSegmenter {
         this.preRollFrames.push(frameCopy);
         this.trimPreRoll();
         this.continuousSilenceMs += frameMs;
-        if (this.continuousSilenceMs >= 4000) {
+        const rearmSilenceMs = this.cadence === 'balanced' ? 6000 : 4000;
+        if (this.continuousSilenceMs >= rearmSilenceMs) {
           this.fastHorizonArmed = true;
         }
         if (!this.idleSilenceFired && this.continuousSilenceMs >= 5000) {
@@ -218,18 +225,31 @@ export class VadChunkSegmenter {
       }
     }
 
+    const isBalanced = this.cadence === 'balanced';
     const shouldCutFastFirstChunk =
       this.fastHorizonArmed &&
-      chunkDurationMs >= 2400 &&
-      this.voicedSpeechMs >= 900 &&
-      this.trailingSilenceMs >= 320;
-    const steadyPauseThresholdMs =
-      chunkDurationMs >= 9000 ? 280 : chunkDurationMs >= 6000 ? 360 : 420;
+      chunkDurationMs >= (isBalanced ? 3200 : 2400) &&
+      this.voicedSpeechMs >= (isBalanced ? 1100 : 900) &&
+      this.trailingSilenceMs >= (isBalanced ? 450 : 320);
+    const steadyPauseThresholdMs = isBalanced
+      ? chunkDurationMs >= 14_000
+        ? 320
+        : chunkDurationMs >= 11_000
+          ? 420
+          : 560
+      : chunkDurationMs >= 9000
+        ? 280
+        : chunkDurationMs >= 6000
+          ? 360
+          : 420;
     const shouldCutOnNaturalPause =
-      chunkDurationMs >= 3600 && this.trailingSilenceMs >= steadyPauseThresholdMs;
+      chunkDurationMs >= (isBalanced ? 7500 : 3600) &&
+      this.trailingSilenceMs >= steadyPauseThresholdMs;
     const shouldFlushShortUtteranceOnLongPause =
-      chunkDurationMs >= 520 && this.voicedSpeechMs >= 140 && this.trailingSilenceMs >= 780;
-    const shouldHardCut = chunkDurationMs >= 12_500;
+      chunkDurationMs >= (isBalanced ? 1100 : 520) &&
+      this.voicedSpeechMs >= (isBalanced ? 380 : 140) &&
+      this.trailingSilenceMs >= (isBalanced ? 1400 : 780);
+    const shouldHardCut = chunkDurationMs >= (isBalanced ? 15_000 : 12_500);
 
     if (
       shouldCutFastFirstChunk ||
@@ -360,8 +380,12 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     } catch { return true; }
   };
 
+  const cadence: VadCadence =
+    readStoredNotePreferences().capturePace === 'fast' ? 'responsive' : 'balanced';
+
   const segmenter = new VadChunkSegmenter({
     sampleRate: 16_000,
+    cadence,
     onChunk: ({ samples, startMs, endMs }) => {
       const wavBytes = encodePcm16Wav(normalizeSpeechSamples(samples, { enableDenoise: isDenoiseEnabled() }), 16_000);
       callbacks.onSpeechChunk({ wavBytes, startMs, endMs });
