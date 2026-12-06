@@ -19,6 +19,7 @@ import com.voicenote.core.model.LiveTranscriptPayload
 import com.voicenote.core.model.PlaybackProgress
 import com.voicenote.core.model.SanitizedBlockMutation
 import com.voicenote.core.model.SearchResultsPayload
+import com.voicenote.core.model.VaultStatus
 import com.voicenote.core.port.AiCompletionPort
 import com.voicenote.core.port.LecturePlayer
 import com.voicenote.core.port.NotebookRepository
@@ -572,21 +573,38 @@ class WebBridge(
 
     private suspend fun handleSaveSettings(requestId: String?, payload: JsonObject) {
         val settingsObj = payload["settings"]?.takeUnless { it is JsonNull } ?: return
-        val nextSettings = runCatching {
+        val incoming = runCatching {
             wireJson.decodeFromJsonElement<AppSettings>(settingsObj)
         }.getOrNull() ?: return
-        withContext(ioDispatcher) {
-            settingsRepository.saveSettings(nextSettings)
+        val merged = withContext(ioDispatcher) {
+            val current = settingsRepository.getSettings()
+            val next = current.mergeIncoming(incoming)
+            val isFullVaultReset =
+                incoming.clearApiKey == true &&
+                    incoming.clearCfAccessSecret == true &&
+                    incoming.apiKey.isBlank() &&
+                    incoming.cfAccessClientSecret.isBlank()
+            if (isFullVaultReset && current.vaultStatus == VaultStatus.CORRUPTED) {
+                settingsRepository.resetVault()
+            }
+            settingsRepository.saveSettings(next)
+            next
         }
-        sessionStateStore.lastTheme = nextSettings.theme
-        platformActions.onThemeChanged(nextSettings.theme)
+        sessionStateStore.lastTheme = merged.theme
+        platformActions.onThemeChanged(merged.theme)
         emitHydrate(requestId)
     }
 
     private suspend fun handleTestConnection(requestId: String?, payload: JsonObject) {
-        val targetSettings = payload["settings"]?.takeUnless { it is JsonNull }?.let {
+        val storedSettings = withContext(ioDispatcher) { settingsRepository.getSettings() }
+        val incomingSettings = payload["settings"]?.takeUnless { it is JsonNull }?.let {
             runCatching { wireJson.decodeFromJsonElement<AppSettings>(it) }.getOrNull()
-        } ?: withContext(ioDispatcher) { settingsRepository.getSettings() }
+        }
+        val targetSettings = if (incomingSettings != null) {
+            storedSettings.mergeIncoming(incomingSettings)
+        } else {
+            storedSettings
+        }
 
         val rawHealth = withContext(ioDispatcher) {
             runCatching { aiPort.testConnection(targetSettings) }.getOrElse {
@@ -795,7 +813,8 @@ class WebBridge(
 
     private suspend fun buildHydratePayload(): HydrateStatePayload = withContext(ioDispatcher) {
         val courses = repository.listCourses()
-        val settings = settingsRepository.getSettings()
+        val storedSettings = settingsRepository.getSettings()
+        val redactedSettings = storedSettings.redactedForWeb()
 
         val savedCourseId = sessionStateStore.activeCourseId
         val activeCourseId = when {
@@ -826,8 +845,8 @@ class WebBridge(
             activeLectureId = activeLectureId,
             blocks = snapshot?.blocks ?: emptyList(),
             revision = snapshot?.latestRevision ?: 0L,
-            theme = settings.theme,
-            settings = settings,
+            theme = storedSettings.theme,
+            settings = redactedSettings,
             audioStatus = captureController.audioStatusFlow.value,
             permissions = platformActions.currentPermissions(),
         )

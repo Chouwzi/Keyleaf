@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
-import { sanitizePlainError, WorkspaceShell } from './index';
+import { sanitizePlainError, SettingsDialog, WorkspaceShell } from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1963,5 +1963,142 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       (inst) => (inst as HTMLElement)?.getAttribute?.('data-block-id') === 'blk_target_30',
     );
     expect(scrolledToTarget).toBe(true);
+  });
+
+  it('SettingsDialog displays saved-key state, partial-secret clear flags, and corrupted vault recovery cleanly', () => {
+    const onSave = vi.fn();
+    const onTest = vi.fn();
+    const onClose = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const redactedSettings = {
+      baseUrl: 'https://notes.example.edu/v1',
+      apiKey: '',
+      liveModel: 'gemini-4-hydrogen-low',
+      consolidatorModel: 'gemini-4-hydrogen-medium',
+      cfAccessClientId: 'svc-id-1',
+      cfAccessClientSecret: '',
+      theme: 'light' as const,
+      hasApiKey: true,
+      hasCfAccess: true,
+      vaultStatus: 'ok' as const,
+    };
+
+    const renderDialog = (settings: typeof redactedSettings | (Omit<typeof redactedSettings, 'vaultStatus'> & { vaultStatus: 'corrupted' })) => {
+      act(() => {
+        root!.render(
+          <SettingsDialog
+            open
+            settings={settings}
+            theme="light"
+            permissions={{
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            }}
+            testConnectionResult={null}
+            onClose={onClose}
+            onSave={onSave}
+            onTestConnection={onTest}
+            onSetTheme={vi.fn()}
+            onRequestPermission={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    // 1. Healthy redacted vault shows jargon-free saved state and preserves key when left blank
+    renderDialog(redactedSettings);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('Saved securely on this device');
+    expect(dialog.textContent).toContain('Leave blank to keep saved key');
+    const keyInput = dialog.querySelector('#settings-access-key') as HTMLInputElement;
+    expect(keyInput.value).toBe('');
+
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save',
+    );
+    act(() => {
+      saveBtn!.click();
+    });
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://notes.example.edu/v1',
+        apiKey: '',
+      }),
+    );
+    expect(onSave.mock.calls.at(-1)?.[0].clearApiKey).toBeUndefined();
+    expect(onSave.mock.calls.at(-1)?.[0].clearCfAccessSecret).toBeUndefined();
+
+    // 2. Clicking Clear on Access Key and Service Secret emits write-only clear flags on Save/Test
+    const clearKeyBtn = dialog.querySelector(
+      'button[aria-label="Clear saved access key"]',
+    ) as HTMLButtonElement;
+    expect(clearKeyBtn).not.toBeNull();
+    act(() => {
+      clearKeyBtn.click();
+    });
+    expect(dialog.textContent).toContain('Will be removed when you save');
+
+    const privateBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Private Access'),
+    );
+    act(() => {
+      privateBtn!.click();
+    });
+    const clearSecretBtn = dialog.querySelector(
+      'button[aria-label="Clear saved service secret"]',
+    ) as HTMLButtonElement;
+    expect(clearSecretBtn).not.toBeNull();
+    act(() => {
+      clearSecretBtn.click();
+    });
+
+    const testBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Test Connection',
+    );
+    act(() => {
+      testBtn!.click();
+    });
+    expect(onTest).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        apiKey: '',
+        cfAccessClientSecret: '',
+        clearApiKey: true,
+        clearCfAccessSecret: true,
+      }),
+    );
+
+    // 3. Corrupted vault renders alert warning and Reset saved keys action
+    onSave.mockClear();
+    renderDialog({
+      ...redactedSettings,
+      hasApiKey: false,
+      hasCfAccess: false,
+      vaultStatus: 'corrupted',
+    });
+    const alertBanner = dialog.querySelector('[role="alert"]') as HTMLElement;
+    expect(alertBanner).not.toBeNull();
+    expect(alertBanner.textContent).toContain('Could not unlock saved keys');
+
+    const resetBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Reset saved keys',
+    );
+    expect(resetBtn).toBeDefined();
+    act(() => {
+      resetBtn!.click();
+    });
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://notes.example.edu/v1',
+        apiKey: '',
+        cfAccessClientSecret: '',
+        clearApiKey: true,
+        clearCfAccessSecret: true,
+      }),
+    );
   });
 });
