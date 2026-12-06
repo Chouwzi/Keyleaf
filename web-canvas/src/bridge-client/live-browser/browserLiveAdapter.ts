@@ -439,6 +439,7 @@ export class BrowserLiveAdapter implements TransportPort {
   private async runDrainLoop(): Promise<void> {
     let lastProcessedLectureId: string | null = null;
     while (this.chunkQueue.length > 0 && !this.disposed) {
+      const headRef = this.chunkQueue[0]!;
       const { merged: chunk, consumedCount } = coalesceQueuedWavChunks(this.chunkQueue);
       lastProcessedLectureId = chunk.lectureId;
       const lecture = this.store.getLectures().find((l) => l.id === chunk.lectureId);
@@ -455,7 +456,7 @@ export class BrowserLiveAdapter implements TransportPort {
         const raw = await this.aiClient.completeAudioChunk(
           settings, systemPrompt, ctx.userContext, chunk.wavBytes,
           (partialVerbatim) => {
-            if (this.disposed) return;
+            if (this.disposed || this.chunkQueue[0] !== headRef) return;
             this.sseCaptionLockUntilMs = Date.now() + 1800;
             const prevFinal = this.lastChunkFinalTranscript.get(chunk.lectureId) ?? '';
             const display = prevFinal ? stitchOverlappingTranscript(prevFinal, partialVerbatim) : partialVerbatim.trim();
@@ -464,6 +465,11 @@ export class BrowserLiveAdapter implements TransportPort {
             }
           },
         );
+        if (this.disposed || this.chunkQueue[0] !== headRef) {
+          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+          this.emitAudioStatus();
+          continue;
+        }
         const parsed = parseAiPatchJson(raw.rawContent);
 
         if (parsed.verbatimHeard.trim()) {
@@ -495,7 +501,7 @@ export class BrowserLiveAdapter implements TransportPort {
           }
         }
 
-        this.chunkQueue.splice(0, consumedCount);
+        if (this.chunkQueue[0] === headRef) this.chunkQueue.splice(0, consumedCount);
         this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
         this.emitAudioStatus();
 
@@ -504,7 +510,12 @@ export class BrowserLiveAdapter implements TransportPort {
           void this.tryIdleConsolidation(chunk.lectureId, 6, 1);
         }
       } catch {
-        const head = this.chunkQueue[0]!;
+        const head = this.chunkQueue[0];
+        if (!head || head !== headRef) {
+          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+          this.emitAudioStatus();
+          continue;
+        }
         head.retries += 1;
         if (head.retries >= 3) {
           this.emitPatch(chunk.lectureId, this.store.insertAudioBookmark(chunk.lectureId, chunk.startMs, chunk.endMs));

@@ -884,4 +884,121 @@ describe('Task 5: Pipeline Integration — Visual Aliases, WAV Coalescing, Alias
     // Valid draft update succeeded!
     expect(finalBlocks.find((b) => b.id === 'blk_d1')?.contentMd).toContain('Heuristic $h(n)$');
   });
+
+  it('safely handles DeleteLecture while an in-flight chunk fails (or succeeds) without TypeError or corrupting another lecture queued chunk', async () => {
+    const emitters: Array<(wav: Uint8Array, startMs: number, endMs: number) => void> = [];
+    let rejectFirst!: (err: Error) => void;
+    let callNum = 0;
+
+    const completeAudioChunk = vi.fn(() => {
+      callNum += 1;
+      if (callNum === 1) {
+        return new Promise<{ rawContent: string; latencyMs: number }>((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return Promise.resolve({
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Nội dung buổi hai nguyên vẹn.',
+          no_lecture_content: false,
+          ops: [{ op: 'append_block', type: 'bullet', content_md: 'Ý nguyên vẹn của buổi hai' }],
+        }),
+        latencyMs: 15,
+      });
+    });
+
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        emitters.push((wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e }));
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk,
+        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 }),
+      },
+    });
+
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    const course = store.saveCourse({ title: 'Race', colorHex: '#2563EB', glossaryHint: '' });
+
+    // Case 1: DeleteLecture empties queue while chunk 1 is in flight and then fails -> no uncaught TypeError
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Lecture 1' } });
+    await vi.waitFor(() => expect(emitters).toHaveLength(1));
+    const lec1Id = store.getActiveLectureId()!;
+
+    emitters[0]!(makeSineWav(4000, 220), 0, 4000);
+    await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(1));
+
+    // Delete Lecture 1 while its chunk is still in flight, then reject the in-flight request
+    adapter.send({ type: 'DeleteLecture', payload: { lectureId: lec1Id } });
+    rejectFirst(new Error('network abort'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Case 2: Start Lecture 2 while Lecture 1 is in flight + deleted -> Lecture 2's queued chunk MUST NOT be spliced/overwritten!
+    let rejectLec2A!: (err: Error) => void;
+    completeAudioChunk.mockImplementationOnce(
+      () => new Promise<{ rawContent: string; latencyMs: number }>((_resolve, reject) => {
+        rejectLec2A = reject;
+      }),
+    );
+
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Lecture 2A' } });
+    await vi.waitFor(() => expect(emitters).toHaveLength(2));
+    const lec2AId = store.getActiveLectureId()!;
+    emitters[1]!(makeSineWav(4000, 220), 0, 4000);
+    await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(2));
+
+    // Start Lecture 2B (stops 2A, keeps 2A chunk in flight), enqueue chunk for 2B, then delete 2A so 2B sits at index 0!
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Lecture 2B' } });
+    await vi.waitFor(() => expect(emitters).toHaveLength(3));
+    const lec2BId = store.getActiveLectureId()!;
+    emitters[2]!(makeSineWav(4000, 330), 0, 4000);
+
+    adapter.send({ type: 'DeleteLecture', payload: { lectureId: lec2AId } });
+    rejectLec2A(new Error('deleted lecture failed'));
+
+    await vi.waitFor(() => expect(store.getBlocks(lec2BId)).toHaveLength(1));
+    expect(store.getBlocks(lec2BId)[0]!.contentMd).toBe('Ý nguyên vẹn của buổi hai');
+
+    // Case 3: DeleteLecture while in-flight chunk SUCCEEDS with another lecture queued -> preserves Lecture 3B chunk
+    let resolveLec3A!: (val: { rawContent: string; latencyMs: number }) => void;
+    completeAudioChunk.mockImplementationOnce(
+      () => new Promise<{ rawContent: string; latencyMs: number }>((resolve) => {
+        resolveLec3A = resolve;
+      }),
+    );
+
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Lecture 3A' } });
+    await vi.waitFor(() => expect(emitters).toHaveLength(4));
+    const lec3AId = store.getActiveLectureId()!;
+    emitters[3]!(makeSineWav(4000, 220), 0, 4000);
+    await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(4));
+
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Lecture 3B' } });
+    await vi.waitFor(() => expect(emitters).toHaveLength(5));
+    const lec3BId = store.getActiveLectureId()!;
+    emitters[4]!(makeSineWav(4000, 330), 0, 4000);
+
+    adapter.send({ type: 'DeleteLecture', payload: { lectureId: lec3AId } });
+    resolveLec3A({
+      rawContent: JSON.stringify({
+        verbatim_heard: 'Đoạn cũ đã xóa.',
+        no_lecture_content: false,
+        ops: [{ op: 'append_block', type: 'bullet', content_md: 'Không được chèn vào buổi đã xóa' }],
+      }),
+      latencyMs: 10,
+    });
+
+    await vi.waitFor(() => expect(store.getBlocks(lec3BId)).toHaveLength(1));
+    expect(store.getBlocks(lec3BId)[0]!.contentMd).toBe('Ý nguyên vẹn của buổi hai');
+    adapter.dispose();
+  });
 });
