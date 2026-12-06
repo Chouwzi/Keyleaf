@@ -1,6 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
+import { withThinkingEffort } from './pcThinkingOptions';
 
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
@@ -163,7 +164,7 @@ export class PcAiClient implements PcAiClientLike {
       headers['CF-Access-Client-Secret'] = settings.cfAccessClientSecret.trim();
     }
 
-    const bodyStr = JSON.stringify(payload);
+    const bodyStr = JSON.stringify(withThinkingEffort(settings, payload));
 
     if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
       let proxyRes: Response | null = null;

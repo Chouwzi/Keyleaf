@@ -58,6 +58,8 @@ const INITIAL_SETTINGS: AppSettings = {
   cfAccessClientId: '',
   cfAccessClientSecret: '',
   theme: 'light',
+  thinkingEffortMode: 'model-default',
+  customThinkingEffort: '',
 };
 
 const INITIAL_STATE: BridgeState = {

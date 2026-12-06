@@ -4,6 +4,7 @@ import type {
   AppTheme,
   PermissionKind,
   PermissionStatus,
+  ThinkingEffortMode,
   TestConnectionResultPayload,
 } from '../bridge-client/types';
 import {
@@ -387,6 +388,43 @@ export function SettingsDialog({
             value={draft.consolidatorModel}
             onChange={(e) => setDraft((prev) => ({ ...prev, consolidatorModel: e.target.value }))}
           />
+
+          <CustomSelect
+            id="settings-thinking-effort"
+            label="AI thinking"
+            value={draft.thinkingEffortMode ?? 'model-default'}
+            options={[
+              { value: 'model-default', label: 'Automatic' },
+              { value: 'low', label: 'Fast (Low)' },
+              { value: 'medium', label: 'Balanced (Medium)' },
+              { value: 'high', label: 'Deep (High)' },
+              { value: 'custom', label: 'Custom' },
+            ]}
+            onChange={(value) =>
+              setDraft((prev) => ({
+                ...prev,
+                thinkingEffortMode: value as ThinkingEffortMode,
+              }))
+            }
+          />
+          <p className="m-0 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            Automatic lets the model choose. Fast responds sooner; Deep may take longer. Some
+            models do not support every level.
+          </p>
+          {draft.thinkingEffortMode === 'custom' ? (
+            <CustomInput
+              id="settings-custom-thinking-effort"
+              label="Custom thinking level"
+              helperText="Enter a level your model supports, such as xhigh or minimal. For Gemini 2.5, enter a budget number."
+              placeholder="xhigh"
+              monospace
+              maxLength={48}
+              value={draft.customThinkingEffort ?? ''}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, customThinkingEffort: e.target.value }))
+              }
+            />
+          ) : null}
 
           <div
             className="rounded-lg"

@@ -9,6 +9,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -72,6 +73,7 @@ class OkHttpAiAdapter(
             buildJsonObject {
                 put("model", JsonPrimitive(model))
                 put("temperature", JsonPrimitive(0.2))
+                putThinkingOptions(this, settings, model)
                 if (includeResponseFormat) {
                     put("response_format", buildJsonObject { put("type", JsonPrimitive("json_object")) })
                 }
@@ -142,6 +144,7 @@ class OkHttpAiAdapter(
             buildJsonObject {
                 put("model", JsonPrimitive(model))
                 put("temperature", JsonPrimitive(0.2))
+                putThinkingOptions(this, settings, model)
                 if (includeResponseFormat) {
                     put("response_format", buildJsonObject { put("type", JsonPrimitive("json_object")) })
                 }
@@ -196,6 +199,7 @@ class OkHttpAiAdapter(
         val payloadBuilder: (Boolean) -> String = { _ ->
             buildJsonObject {
                 put("model", JsonPrimitive(model))
+                putThinkingOptions(this, settings, model)
                 put(
                     "messages",
                     buildJsonArray {
@@ -349,6 +353,44 @@ class OkHttpAiAdapter(
                 }
             )
         }
+
+    private fun putThinkingOptions(builder: JsonObjectBuilder, settings: AppSettings, model: String) {
+        val level = when (settings.thinkingEffortMode) {
+            "low", "medium", "high" -> settings.thinkingEffortMode
+            "custom" -> settings.customThinkingEffort.trim().take(48).takeIf { it.isNotEmpty() }
+            else -> null
+        } ?: return
+
+        val isGeminiApi = settings.baseUrl.toHttpUrlOrNull()?.host == "generativelanguage.googleapis.com"
+        if (isGeminiApi) {
+            if (model.startsWith("gemini-2.5-", ignoreCase = true) && level.all { it.isDigit() }) {
+                builder.put(
+                    "extra_body",
+                    geminiThinkingExtraBody("thinking_budget", JsonPrimitive(level.toIntOrNull() ?: return)),
+                )
+                return
+            }
+            if (model.startsWith("gemini-2.5-", ignoreCase = true)) {
+                builder.put("reasoning_effort", JsonPrimitive(level))
+                return
+            }
+            builder.put(
+                "extra_body",
+                geminiThinkingExtraBody("thinking_level", JsonPrimitive(level)),
+            )
+        } else {
+            builder.put("reasoning_effort", JsonPrimitive(level))
+        }
+    }
+
+    private fun geminiThinkingExtraBody(key: String, value: JsonPrimitive) = buildJsonObject {
+        put(
+            "google",
+            buildJsonObject {
+                put("thinking_config", buildJsonObject { put(key, value) })
+            },
+        )
+    }
 
     private fun parseCompletionResponse(
         bodyText: String,

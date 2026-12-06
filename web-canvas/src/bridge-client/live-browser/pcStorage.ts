@@ -71,6 +71,8 @@ export const DEFAULT_PC_SETTINGS: AppSettings = {
   cfAccessClientId: '',
   cfAccessClientSecret: '',
   theme: 'light',
+  thinkingEffortMode: 'model-default',
+  customThinkingEffort: '',
 };
 
 interface PersistedNotebookState {

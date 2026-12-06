@@ -21,13 +21,16 @@ data class AppSettings(
     val cfAccessClientId: String = "",
     val cfAccessClientSecret: String = "",
     val theme: AppTheme = AppTheme.LIGHT,
+    val thinkingEffortMode: String = "model-default",
+    val customThinkingEffort: String = "",
 ) {
     override fun toString(): String {
         val maskedApiKey = if (apiKey.isBlank()) "" else "***"
         val maskedCfSecret = if (cfAccessClientSecret.isBlank()) "" else "***"
         return "AppSettings(baseUrl=$baseUrl, apiKey=$maskedApiKey, liveModel=$liveModel, " +
             "consolidatorModel=$consolidatorModel, cfAccessClientId=$cfAccessClientId, " +
-            "cfAccessClientSecret=$maskedCfSecret, theme=$theme)"
+            "cfAccessClientSecret=$maskedCfSecret, theme=$theme, " +
+            "thinkingEffortMode=$thinkingEffortMode, customThinkingEffort=$customThinkingEffort)"
     }
 
     companion object {

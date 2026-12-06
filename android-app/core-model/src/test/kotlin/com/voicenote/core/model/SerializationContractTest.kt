@@ -49,9 +49,15 @@ class SerializationContractTest {
         assertTrue(encodedBlock.contains("\"status\":\"user_locked\""))
         assertEquals(block, json.decodeFromString<NoteBlock>(encodedBlock))
 
-        val settings = AppSettings(theme = AppTheme.DARK)
+        val settings = AppSettings(
+            theme = AppTheme.DARK,
+            thinkingEffortMode = "custom",
+            customThinkingEffort = "xhigh",
+        )
         val encodedSettings = json.encodeToString(settings)
         assertTrue(encodedSettings.contains("\"theme\":\"dark\""))
+        assertTrue(encodedSettings.contains("\"thinkingEffortMode\":\"custom\""))
+        assertTrue(encodedSettings.contains("\"customThinkingEffort\":\"xhigh\""))
         assertEquals(settings, json.decodeFromString<AppSettings>(encodedSettings))
     }
 

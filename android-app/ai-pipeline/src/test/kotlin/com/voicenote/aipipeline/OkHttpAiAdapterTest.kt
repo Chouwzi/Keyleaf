@@ -146,6 +146,31 @@ class OkHttpAiAdapterTest {
     }
 
     @Test
+    fun addsSelectedThinkingEffortForOpenAiCompatibleProviders() = runTest {
+        val capturedBodies = CopyOnWriteArrayList<String>()
+        val httpServer = startServer { req ->
+            capturedBodies.add(req.body.decodeToString())
+            HttpResp(
+                200,
+                """{"model":"m","choices":[{"message":{"content":"{\"ops\":[]}"}}]}""".toByteArray(),
+            )
+        }
+        val adapter = OkHttpAiAdapter()
+        adapter.consolidateDrafts(
+            settings = AppSettings(
+                baseUrl = "http://127.0.0.1:${httpServer.port}/v1",
+                thinkingEffortMode = "custom",
+                customThinkingEffort = "xhigh",
+            ),
+            systemPrompt = "sys",
+            draftsJson = "{}",
+        )
+
+        val payload = Json.parseToJsonElement(capturedBodies.single()).jsonObject
+        assertEquals("xhigh", payload["reasoning_effort"]?.jsonPrimitive?.content)
+    }
+
+    @Test
     fun verifiesDefaultTimeoutsMeetSpecMinimums() {
         val adapter = OkHttpAiAdapter()
         assertTrue(adapter.liveTimeoutMs >= 45_000L)
