@@ -22,6 +22,7 @@ export type MobileFloatingDockProps = Readonly<{
   onResumeLecture: (lectureId: string) => void;
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
+  onOpenFileSummary?: () => void;
 }>;
 
 export function MobileFloatingDock({
@@ -37,6 +38,7 @@ export function MobileFloatingDock({
   onResumeLecture,
   onRequestStopLecture,
   onExport,
+  onOpenFileSummary,
 }: MobileFloatingDockProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -225,6 +227,19 @@ export function MobileFloatingDock({
             <Icon name="export" size={16} />
             <span>Save Note File</span>
           </CustomButton>
+          {onOpenFileSummary ? (
+            <CustomButton
+              variant="ghost"
+              className="w-full justify-start"
+              onClick={() => {
+                setExportOpen(false);
+                onOpenFileSummary();
+              }}
+            >
+              <Icon name="file-text" size={16} />
+              <span>Up File and Video</span>
+            </CustomButton>
+          ) : null}
         </div>
       </Popover>
     </div>

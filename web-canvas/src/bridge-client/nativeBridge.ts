@@ -494,6 +494,15 @@ export class NativeBridge {
     return Boolean(this.transport.supportsMeetingAudio?.());
   }
 
+  supportsFileImport(): boolean {
+    return Boolean(this.transport.importLectureFile);
+  }
+
+  async importLectureFile(lectureId: string, file: File, signal: AbortSignal): Promise<void> {
+    if (!this.transport.importLectureFile) throw new Error('File summaries are unavailable here.');
+    await this.transport.importLectureFile(lectureId, file, signal);
+  }
+
   setCaptureMode(mode: AudioCaptureMode): void {
     this.transport.setCaptureMode?.(mode);
     if (this.state.captureMode !== mode) this.setState({ captureMode: mode });

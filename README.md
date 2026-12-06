@@ -35,6 +35,16 @@ bun run dev
 # Opens http://127.0.0.1:5173
 ```
 
+### Summarize a File or Video
+
+Open a session in the local web app, then choose **Export → Up File and Video**.
+Select up to 10 Word (.doc or .docx), PDF, audio, or video files, up to 50 MB per
+file. **Summarize** sends the selected files to Gemini and adds the Vietnamese
+summaries to the session's notes. The notes are saved locally.
+
+To enable uploads, copy .env.example to .env at the repository root, set
+GEMINI_API_KEY to your Google AI Studio key, and restart the local web server.
+
 ### Unified Verification Harness (Local & CI)
 ```bash
 # Fast diff-aware verification (recommended before every commit/PR)

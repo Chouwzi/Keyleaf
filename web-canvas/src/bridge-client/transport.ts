@@ -46,6 +46,7 @@ export interface TransportPort {
   dispose?(): void;
   polishLecture?(lectureId: string): Promise<boolean>;
   rebuildLectureFromAudio?(lectureId: string): Promise<boolean>;
+  importLectureFile?(lectureId: string, file: File, signal: AbortSignal): Promise<void>;
   supportsLectureQa?(): boolean;
   getLectureQaTurns?(lectureId: string): QaTurn[];
   askLectureQuestion?(lectureId: string, question: string): Promise<QaTurn[]>;

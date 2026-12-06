@@ -38,6 +38,7 @@ export type LectureHeaderProps = Readonly<{
   onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
   onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
+  onOpenFileSummary?: () => void;
   onClearExportResult: () => void;
 }>;
 
@@ -100,6 +101,7 @@ export function LectureHeader({
   onChangeCaptureMode,
   onOpenAsk,
   onExport,
+  onOpenFileSummary,
   onClearExportResult,
 }: LectureHeaderProps) {
   const [exportOpen, setExportOpen] = useState(false);
@@ -472,6 +474,19 @@ export function LectureHeader({
               <Icon name="export" size={16} />
               <span>Save Note File</span>
             </CustomButton>
+            {onOpenFileSummary ? (
+              <CustomButton
+                variant="ghost"
+                className="w-full justify-start"
+                onClick={() => {
+                  setExportOpen(false);
+                  onOpenFileSummary();
+                }}
+              >
+                <Icon name="file-text" size={16} />
+                <span>Up File and Video</span>
+              </CustomButton>
+            ) : null}
           </div>
         ) : null}
       </Popover>

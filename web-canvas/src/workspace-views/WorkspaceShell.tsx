@@ -22,6 +22,7 @@ import { CourseDialog } from './CourseDialog';
 import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
+import { FileSummaryDialog } from './FileSummaryDialog';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
@@ -73,6 +74,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const [courseDialogOpen, setCourseDialogOpen] = useState(false);
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [fileSummaryLecture, setFileSummaryLecture] = useState<{ id: string; title: string } | null>(null);
   const [askDialogOpen, setAskDialogOpen] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
@@ -334,6 +336,9 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
   const isCapturing = state.audioStatus.captureState !== 'IDLE';
   const supportsMeetingAudio = bridge.supportsMeetingAudio();
+  const openFileSummary = activeLecture && bridge.supportsFileImport()
+    ? () => setFileSummaryLecture(activeLecture)
+    : undefined;
   const supportsLectureQa = bridge.supportsLectureQa();
   const activePatchQueue = useMemo(
     () => patchQueue.filter((p) => p.lectureId === state.activeLectureId),
@@ -493,6 +498,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
             onOpenAsk={() => setAskDialogOpen(true)}
             onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+            onOpenFileSummary={openFileSummary}
             onClearExportResult={() => bridge.clearExportResult()}
           />
 
@@ -653,6 +659,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 }
               }}
               onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+              onOpenFileSummary={openFileSummary}
             />
           ) : null}
         </div>
@@ -749,6 +756,14 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         onClose={handleCloseCourseDialog}
         onSave={(input) => bridge.saveCourse(input)}
       />
+
+      {fileSummaryLecture ? (
+        <FileSummaryDialog
+          bridge={bridge}
+          lecture={fileSummaryLecture}
+          onClose={() => setFileSummaryLecture(null)}
+        />
+      ) : null}
 
       <SettingsDialog
         open={settingsOpen}

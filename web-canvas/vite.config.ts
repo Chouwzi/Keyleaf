@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
+import { createFileSummaryMiddleware } from './server/fileSummary.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const androidWebAssetsDir = path.resolve(
@@ -358,24 +359,46 @@ export function pcAiProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
   };
 }
 
-export default defineConfig({
-  base: './',
-  plugins: [react(), tailwindcss(), pcAiProxyPlugin(), mirrorDistBundle()],
-  server: {
-    host: '127.0.0.1',
-    port: 5173,
-    strictPort: true,
-  },
-  preview: {
-    host: '127.0.0.1',
-    port: 4173,
-    strictPort: true,
-  },
-  build: {
-    outDir: androidWebAssetsDir,
-    emptyOutDir: true,
-    assetsDir: 'assets',
-    target: 'es2022',
-    sourcemap: false,
-  },
+function fileSummaryPlugin(apiKey: string | undefined): Plugin {
+  const summarize = createFileSummaryMiddleware(apiKey);
+  return {
+    name: 'keyleaf-file-summary',
+    configureServer(server) {
+      server.middlewares.use(summarize);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(summarize);
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => {
+  const { GEMINI_API_KEY } = loadEnv(mode, path.resolve(__dirname, '..'), 'GEMINI_');
+  return {
+    base: './',
+    plugins: [
+      react(),
+      tailwindcss(),
+      pcAiProxyPlugin(),
+      fileSummaryPlugin(GEMINI_API_KEY),
+      mirrorDistBundle(),
+    ],
+    server: {
+      host: '127.0.0.1',
+      port: 5173,
+      strictPort: true,
+    },
+    preview: {
+      host: '127.0.0.1',
+      port: 4173,
+      strictPort: true,
+    },
+    build: {
+      outDir: androidWebAssetsDir,
+      emptyOutDir: true,
+      assetsDir: 'assets',
+      target: 'es2022',
+      sourcemap: false,
+    },
+  };
 });
