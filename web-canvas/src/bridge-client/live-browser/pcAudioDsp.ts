@@ -176,6 +176,34 @@ function computeVoiceSubbandFlatness(
   return bandArithSum <= 1e-16 ? 1 : Math.min(1, Math.exp(bandLogSum / 16) / (bandArithSum / 16));
 }
 
+function computeLocalVoiceFlatness(
+  powers: Float64Array,
+  minVoiceBin: number,
+  maxVoiceBin: number,
+): number {
+  const voiceSpan = Math.max(1, maxVoiceBin - minVoiceBin + 1);
+  let weightedFlatSum = 0;
+  let totalVoicePower = 0;
+  for (let b = 0; b < 16; b += 1) {
+    const startK = minVoiceBin + Math.floor((b * voiceSpan) / 16);
+    const endK = Math.max(startK, minVoiceBin + Math.floor(((b + 1) * voiceSpan) / 16) - 1);
+    const count = endK - startK + 1;
+    let subSum = 0;
+    let subLogSum = 0;
+    for (let j = startK; j <= endK; j += 1) {
+      const p = powers[j]!;
+      subSum += p;
+      subLogSum += Math.log(p + 1e-18);
+    }
+    if (subSum > 1e-16) {
+      const subFlat = Math.min(1, Math.exp(subLogSum / count) / (subSum / count));
+      weightedFlatSum += subFlat * subSum;
+      totalVoicePower += subSum;
+    }
+  }
+  return totalVoicePower <= 1e-16 ? 1 : clamp(weightedFlatSum / totalVoicePower, 0, 1);
+}
+
 export interface SpeechFrameFeatures {
   rms: number;
   acRms: number;
@@ -184,6 +212,7 @@ export interface SpeechFrameFeatures {
   voiceToHighRatio: number;
   zeroCrossingRate: number;
   spectralFlatness: number;
+  localSpectralFlatness: number;
   crestFactor: number;
   isSyntheticDc: boolean;
 }
@@ -193,7 +222,7 @@ export function analyzeSpeechFrame(frame: Float32Array, sampleRate = 16_000): Sp
   if (len === 0) {
     return {
       rms: 0, acRms: 0, voiceBandRms: 0, voiceBandRatio: 0, voiceToHighRatio: 0,
-      zeroCrossingRate: 0, spectralFlatness: 1, crestFactor: 1, isSyntheticDc: false,
+      zeroCrossingRate: 0, spectralFlatness: 1, localSpectralFlatness: 1, crestFactor: 1, isSyntheticDc: false,
     };
   }
   let sum = 0;
@@ -226,7 +255,7 @@ export function analyzeSpeechFrame(frame: Float32Array, sampleRate = 16_000): Sp
     return {
       rms, acRms, voiceBandRms: rms, voiceBandRatio: rms > 0 ? 1 : 0,
       voiceToHighRatio: rms > 0 ? 1 : 0, zeroCrossingRate: 0.08, spectralFlatness: 0.08,
-      crestFactor: 1, isSyntheticDc: rms > 0,
+      localSpectralFlatness: 0.08, crestFactor: 1, isSyntheticDc: rms > 0,
     };
   }
 
@@ -256,22 +285,51 @@ export function analyzeSpeechFrame(frame: Float32Array, sampleRate = 16_000): Sp
   const voiceToHighRatio = aboveRumblePower > 1e-16 ? voicePower / aboveRumblePower : 0;
   const voiceBandRms = acRms * Math.sqrt(voiceBandRatio);
   const spectralFlatness = computeVoiceSubbandFlatness(powers, minVoiceBin, maxVoiceBin);
+  const localSpectralFlatness = computeLocalVoiceFlatness(powers, minVoiceBin, maxVoiceBin);
 
   return {
     rms, acRms, voiceBandRms, voiceBandRatio, voiceToHighRatio,
-    zeroCrossingRate, spectralFlatness, crestFactor, isSyntheticDc: false,
+    zeroCrossingRate, spectralFlatness, localSpectralFlatness, crestFactor, isSyntheticDc: false,
   };
 }
 
+export const DEFAULT_MIC_SENSITIVITY = 75;
+
+/**
+ * Maps studio `micSensitivity` (0..100, default 75) to a VAD threshold multiplier.
+ * - 75 -> 1.00x (exact neutral baseline, preserves 0.0062 RMS far-field capture)
+ * - 100 -> 0.65x (more sensitive pickup for distant speakers)
+ * - 25 -> 1.90x / 0 -> 2.35x (stricter gating for noisy rooms)
+ */
+export function computeMicSensitivityThresholdScale(
+  micSensitivity = DEFAULT_MIC_SENSITIVITY,
+): number {
+  const safe = Number.isFinite(micSensitivity)
+    ? clamp(micSensitivity, 0, 100)
+    : DEFAULT_MIC_SENSITIVITY;
+  if (safe === DEFAULT_MIC_SENSITIVITY) return 1.0;
+  if (safe > DEFAULT_MIC_SENSITIVITY) {
+    return 1.0 - ((safe - DEFAULT_MIC_SENSITIVITY) / 25) * 0.35;
+  }
+  return 1.0 + ((DEFAULT_MIC_SENSITIVITY - safe) / 75) * 1.35;
+}
+
 export class ClassroomVadClassifier {
+  private readonly defaultMicSensitivity: number;
   private framesProcessed = 0;
   private consecutiveSpeechFrames = 0;
   private noiseFloorRms = 0.0045;
   private voiceNoiseFloorRms = 0.002;
   private readonly minStatBuckets = new Float64Array(6).fill(0.02);
   private currentBucketMin = 0.02;
+  private currentBucketRmsMin = 0.025;
+  private currentBucketBroadbandCount = 0;
   private currentBucketFrames = 0;
   private bucketCursor = 0;
+
+  constructor(options?: { micSensitivity?: number }) {
+    this.defaultMicSensitivity = options?.micSensitivity ?? DEFAULT_MIC_SENSITIVITY;
+  }
 
   resetConsecutiveSpeech(): void {
     this.consecutiveSpeechFrames = 0;
@@ -286,33 +344,86 @@ export class ClassroomVadClassifier {
     sampleRate: number,
     inSpeech: boolean,
     trailingSilenceMs: number,
-  ): { isSpeech: boolean; rawSpeechCandidate: boolean; features: SpeechFrameFeatures } {
+    micSensitivityOverride?: number,
+  ): { isSpeech: boolean; rawSpeechCandidate: boolean; isHarmonic: boolean; features: SpeechFrameFeatures } {
     const features = analyzeSpeechFrame(frame, sampleRate);
+    const scale = computeMicSensitivityThresholdScale(
+      micSensitivityOverride ?? this.defaultMicSensitivity,
+    );
+    const isHarmonic =
+      !features.isSyntheticDc &&
+      features.spectralFlatness <= 0.44 &&
+      features.localSpectralFlatness <= 0.42 &&
+      features.voiceToHighRatio >= 0.5;
+
     if (this.framesProcessed === 0) {
       if (features.isSyntheticDc && features.rms <= 0.02) {
         this.noiseFloorRms = clamp(features.rms, 0.0005, 0.025);
         this.voiceNoiseFloorRms = this.noiseFloorRms;
-      } else if (!features.isSyntheticDc && (features.voiceBandRms < 0.0035 || features.spectralFlatness > 0.56)) {
+      } else if (
+        !features.isSyntheticDc &&
+        (features.voiceBandRms < 0.0035 ||
+          features.spectralFlatness > 0.56 ||
+          (!isHarmonic &&
+            features.localSpectralFlatness >= 0.42 &&
+            features.voiceBandRms < 0.015 &&
+            features.crestFactor < 4.2))
+      ) {
         this.noiseFloorRms = clamp(features.rms, 0.0005, 0.025);
         this.voiceNoiseFloorRms = clamp(features.voiceBandRms, 0.0004, 0.02);
       }
     }
     this.framesProcessed += 1;
 
-    if (!features.isSyntheticDc && features.spectralFlatness >= 0.58 && features.crestFactor < 4.2) {
+    const isBroadbandAmbient =
+      !features.isSyntheticDc && features.spectralFlatness >= 0.58 && features.crestFactor < 4.2;
+    const isColoredAmbient =
+      !features.isSyntheticDc &&
+      !isHarmonic &&
+      features.crestFactor < 4.2 &&
+      (features.localSpectralFlatness >= 0.42 || features.spectralFlatness >= 0.44) &&
+      features.voiceBandRms <= Math.max(0.016, this.voiceNoiseFloorRms * 3.2);
+
+    if (isBroadbandAmbient || isColoredAmbient) {
       this.currentBucketMin = Math.min(this.currentBucketMin, features.voiceBandRms);
+      this.currentBucketRmsMin = Math.min(this.currentBucketRmsMin, features.rms);
+      if (isBroadbandAmbient) this.currentBucketBroadbandCount += 1;
       this.currentBucketFrames += 1;
       if (this.currentBucketFrames >= 8) {
+        const bucketMostlyBroadband = this.currentBucketBroadbandCount >= 4;
         this.minStatBuckets[this.bucketCursor] = this.currentBucketMin;
         this.bucketCursor = (this.bucketCursor + 1) % this.minStatBuckets.length;
+        const bucketRms = this.currentBucketRmsMin;
         this.currentBucketMin = 0.02;
+        this.currentBucketRmsMin = 0.025;
+        this.currentBucketBroadbandCount = 0;
         this.currentBucketFrames = 0;
         let slidingMin = 0.02;
         for (let i = 0; i < this.minStatBuckets.length; i += 1) {
           slidingMin = Math.min(slidingMin, this.minStatBuckets[i]!);
         }
         if (slidingMin < 0.02) {
-          this.voiceNoiseFloorRms = clamp(this.voiceNoiseFloorRms * 0.7 + slidingMin * 0.375, 0.0004, 0.02);
+          if (bucketMostlyBroadband) {
+            this.voiceNoiseFloorRms = clamp(
+              this.voiceNoiseFloorRms * 0.7 + slidingMin * 0.375,
+              0.0004,
+              0.02,
+            );
+          } else {
+            // Slow adaptation for low-SNR non-harmonic colored room/fan hum
+            this.voiceNoiseFloorRms = clamp(
+              this.voiceNoiseFloorRms * 0.82 + slidingMin * 0.225,
+              0.0004,
+              0.02,
+            );
+            if (bucketRms < 0.025) {
+              this.noiseFloorRms = clamp(
+                this.noiseFloorRms * 0.88 + bucketRms * 0.14,
+                0.0005,
+                0.025,
+              );
+            }
+          }
         }
       }
     }
@@ -321,25 +432,31 @@ export class ClassroomVadClassifier {
     let isSpeech = false;
     if (features.isSyntheticDc) {
       const threshold = inSpeech
-        ? Math.max(0.003, this.noiseFloorRms * 1.45)
-        : Math.max(0.0045, this.noiseFloorRms * 2.15);
+        ? Math.max(0.003 * scale, this.noiseFloorRms * Math.max(1.15, 1.45 * scale))
+        : Math.max(0.0045 * scale, this.noiseFloorRms * Math.max(1.25, 2.15 * scale));
       rawSpeechCandidate = features.rms >= threshold;
       isSpeech = rawSpeechCandidate;
     } else {
       const hasVoice = features.voiceToHighRatio >= (inSpeech ? 0.28 : 0.36) && features.zeroCrossingRate <= 0.48;
-      const isFlatNoise = features.spectralFlatness >= (inSpeech ? 0.64 : 0.56);
+      const isFlatNoise =
+        features.spectralFlatness >= (inSpeech ? 0.64 : 0.56) ||
+        features.localSpectralFlatness >= (inSpeech ? 0.62 : 0.54);
       const isImpulse = features.crestFactor >= 4.2 && features.spectralFlatness >= 0.45;
-      const isHarmonic = features.spectralFlatness <= 0.44 && features.voiceToHighRatio >= 0.5;
-      const onset = isHarmonic ? Math.max(0.0032, this.voiceNoiseFloorRms * 1.55) : Math.max(0.0045, this.voiceNoiseFloorRms * 2.1);
-      const sustain = isHarmonic ? Math.max(0.0024, this.voiceNoiseFloorRms * 1.3) : Math.max(0.0032, this.voiceNoiseFloorRms * 1.45);
+      const onset = isHarmonic
+        ? Math.max(0.0032 * scale, this.voiceNoiseFloorRms * Math.max(1.22, 1.55 * scale))
+        : Math.max(0.0045 * scale, this.voiceNoiseFloorRms * Math.max(1.22, 2.1 * scale));
+      const sustain = isHarmonic
+        ? Math.max(0.0024 * scale, this.voiceNoiseFloorRms * Math.max(1.12, 1.3 * scale))
+        : Math.max(0.0032 * scale, this.voiceNoiseFloorRms * Math.max(1.12, 1.45 * scale));
       const isSibilantTail =
         inSpeech && trailingSilenceMs < 220 && !isImpulse &&
-        features.zeroCrossingRate >= 0.24 && features.acRms >= Math.max(0.0045, this.noiseFloorRms * 2.2);
+        features.zeroCrossingRate >= 0.24 &&
+        features.acRms >= Math.max(0.0045 * scale, this.noiseFloorRms * Math.max(1.4, 2.2 * scale));
       rawSpeechCandidate =
         (hasVoice && !isFlatNoise && !isImpulse && features.voiceBandRms >= (inSpeech ? sustain : onset)) ||
         isSibilantTail;
       this.consecutiveSpeechFrames = rawSpeechCandidate ? this.consecutiveSpeechFrames + 1 : 0;
-      isSpeech = !inSpeech || trailingSilenceMs >= 60 ? this.consecutiveSpeechFrames >= 2 : rawSpeechCandidate;
+      isSpeech = !inSpeech || trailingSilenceMs >= 32 ? this.consecutiveSpeechFrames >= 2 : rawSpeechCandidate;
     }
 
     if (!inSpeech && !isSpeech && !rawSpeechCandidate && features.crestFactor < 4.2) {
@@ -348,7 +465,7 @@ export class ClassroomVadClassifier {
       const aVoice = features.voiceBandRms < this.voiceNoiseFloorRms ? 0.25 : 0.15;
       this.voiceNoiseFloorRms = clamp(this.voiceNoiseFloorRms * (1 - aVoice) + features.voiceBandRms * aVoice, 0.0004, 0.02);
     }
-    return { isSpeech, rawSpeechCandidate, features };
+    return { isSpeech, rawSpeechCandidate, isHarmonic, features };
   }
 }
 
@@ -625,6 +742,37 @@ function enhanceSpeechOmLsaDereverb(samples: Float32Array, sampleRate = 16_000):
   return enhanced;
 }
 
+function hasHarmonicSpeechContent(samples: Float32Array, sampleRate = 16_000): boolean {
+  let harmonicFrames = 0;
+  let currentRun = 0;
+  let maxRun = 0;
+  let totalFrames = 0;
+  for (let offset = 0; offset < samples.length; offset += FFT_SIZE) {
+    const slice = samples.subarray(offset, Math.min(samples.length, offset + FFT_SIZE));
+    if (slice.length < 128) break;
+    totalFrames += 1;
+    const feat = analyzeSpeechFrame(slice, sampleRate);
+    if (feat.isSyntheticDc && feat.rms >= 0.0025) {
+      return true;
+    }
+    const isHarmonicVoice =
+      !feat.isSyntheticDc &&
+      feat.voiceBandRms >= 0.0025 &&
+      feat.spectralFlatness <= 0.46 &&
+      feat.localSpectralFlatness <= 0.44 &&
+      feat.voiceToHighRatio >= 0.45;
+    if (isHarmonicVoice) {
+      harmonicFrames += 1;
+      currentRun += 1;
+      if (currentRun > maxRun) maxRun = currentRun;
+    } else {
+      currentRun = 0;
+    }
+  }
+  if (totalFrames <= 2) return harmonicFrames >= 1;
+  return maxRun >= 2 || harmonicFrames >= 4;
+}
+
 export function normalizeSpeechSamples(
   samples: Float32Array,
   options?: { enableDenoise?: boolean },
@@ -647,7 +795,8 @@ export function normalizeSpeechSamples(
   }
   if (peak < 0.001) return cleaned;
 
-  const gain = clamp(0.82 / peak, 1.0, 14.0);
+  const maxGain = hasHarmonicSpeechContent(cleaned, 16_000) ? 14.0 : 1.5;
+  const gain = clamp(0.82 / peak, 1.0, maxGain);
   const out = new Float32Array(cleaned.length);
   for (let i = 0; i < cleaned.length; i += 1) {
     const amplified = cleaned[i]! * gain;
@@ -713,16 +862,24 @@ export type VadCadence = 'responsive' | 'balanced';
 export interface VadChunkSegmenterOptions {
   sampleRate?: number;
   cadence?: VadCadence;
+  micSensitivity?: number;
+  getMicSensitivity?: () => number;
+  maxChunkMs?: number;
   onChunk: (chunk: SegmentedAudioChunk) => void;
   onIdleSilence?: (silenceDurationMs: number) => void;
 }
 
+type FlushReason = 'normal' | 'hard_cut' | 'final';
+
 export class VadChunkSegmenter {
   private readonly sampleRate: number;
   private readonly cadence: VadCadence;
+  private readonly micSensitivity: number;
+  private readonly getMicSensitivity?: () => number;
+  private readonly maxChunkMs?: number;
   private readonly onChunk: (chunk: SegmentedAudioChunk) => void;
   private readonly onIdleSilence?: (silenceDurationMs: number) => void;
-  private readonly classifier = new ClassroomVadClassifier();
+  private readonly classifier: ClassroomVadClassifier;
 
   private readonly preRollFrames: Float32Array[] = [];
   private readonly maxPreRollFrames = 20; // ~640ms (20 * 32ms) acoustic boundary overlap
@@ -733,6 +890,11 @@ export class VadChunkSegmenter {
   private inSpeech = false;
   private fastHorizonArmed = true;
   private voicedSpeechMs = 0;
+  private harmonicSpeechMs = 0;
+  private syntheticDcSpeechMs = 0;
+  private currentHarmonicRun = 0;
+  private maxHarmonicRun = 0;
+  private activeFrameVoiceRms: number[] = [];
   private trailingSilenceMs = 0;
   private continuousSilenceMs = 0;
   private idleSilenceFired = false;
@@ -740,8 +902,12 @@ export class VadChunkSegmenter {
   constructor(options: VadChunkSegmenterOptions) {
     this.sampleRate = options.sampleRate ?? 16_000;
     this.cadence = options.cadence ?? 'responsive';
+    this.micSensitivity = options.micSensitivity ?? DEFAULT_MIC_SENSITIVITY;
+    this.getMicSensitivity = options.getMicSensitivity;
+    this.maxChunkMs = options.maxChunkMs;
     this.onChunk = options.onChunk;
     this.onIdleSilence = options.onIdleSilence;
+    this.classifier = new ClassroomVadClassifier({ micSensitivity: this.micSensitivity });
   }
 
   getElapsedMs(): number {
@@ -755,18 +921,27 @@ export class VadChunkSegmenter {
     const frameStartMs = Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
     this.totalSamplesProcessed += frameCopy.length;
 
-    const { isSpeech } = this.classifier.evaluateFrame(
+    const currentMicSensitivity = this.getMicSensitivity
+      ? this.getMicSensitivity()
+      : this.micSensitivity;
+    const { isSpeech, isHarmonic, features } = this.classifier.evaluateFrame(
       frameCopy,
       this.sampleRate,
       this.inSpeech,
       this.trailingSilenceMs,
+      currentMicSensitivity,
     );
 
     if (!this.inSpeech) {
       if (isSpeech) {
+        const entryFrames = Math.max(1, this.classifier.getConsecutiveSpeechFrames());
         this.inSpeech = true;
-        this.voicedSpeechMs =
-          frameMs * Math.max(1, this.classifier.getConsecutiveSpeechFrames());
+        this.voicedSpeechMs = frameMs * entryFrames;
+        this.harmonicSpeechMs = isHarmonic ? frameMs * entryFrames : 0;
+        this.syntheticDcSpeechMs = features.isSyntheticDc ? frameMs * entryFrames : 0;
+        this.currentHarmonicRun = isHarmonic ? entryFrames : 0;
+        this.maxHarmonicRun = this.currentHarmonicRun;
+        this.activeFrameVoiceRms = [features.voiceBandRms];
         this.trailingSilenceMs = 0;
         this.continuousSilenceMs = 0;
         this.idleSilenceFired = false;
@@ -780,7 +955,7 @@ export class VadChunkSegmenter {
         this.preRollFrames.push(frameCopy);
         this.trimPreRoll();
         this.continuousSilenceMs += frameMs;
-        const rearmSilenceMs = this.cadence === 'balanced' ? 6000 : 4000;
+        const rearmSilenceMs = this.cadence === 'balanced' ? 10_000 : 4000;
         if (this.continuousSilenceMs >= rearmSilenceMs) {
           this.fastHorizonArmed = true;
         }
@@ -792,54 +967,71 @@ export class VadChunkSegmenter {
       return;
     }
 
-    // Currently inside a buffered speech chunk
+    // Currently inside a buffered speech chunk (keep internal frames intact for PCM==wall overlap math)
     this.activeBuffers.push(frameCopy);
     this.activeSamplesCount += frameCopy.length;
+    this.activeFrameVoiceRms.push(features.voiceBandRms);
     const chunkDurationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
+    const isBalanced = this.cadence === 'balanced';
 
     if (isSpeech) {
-      this.voicedSpeechMs += frameMs;
+      const resumedAfterPause = !features.isSyntheticDc && this.trailingSilenceMs >= 32;
+      const speechStepMs = resumedAfterPause ? frameMs * 2 : frameMs;
+      this.voicedSpeechMs += speechStepMs;
+      if (isHarmonic) {
+        this.harmonicSpeechMs += speechStepMs;
+        this.currentHarmonicRun += resumedAfterPause ? 2 : 1;
+        if (this.currentHarmonicRun > this.maxHarmonicRun) {
+          this.maxHarmonicRun = this.currentHarmonicRun;
+        }
+      } else {
+        this.currentHarmonicRun = 0;
+      }
+      if (features.isSyntheticDc) {
+        this.syntheticDcSpeechMs += frameMs;
+      }
       this.trailingSilenceMs = 0;
       this.continuousSilenceMs = 0;
       this.idleSilenceFired = false;
     } else {
+      this.currentHarmonicRun = 0;
       this.trailingSilenceMs += frameMs;
       this.continuousSilenceMs += frameMs;
       if (this.voicedSpeechMs < 110 && this.trailingSilenceMs >= 380) {
-        this.activeBuffers = [];
-        this.activeSamplesCount = 0;
-        this.inSpeech = false;
-        this.voicedSpeechMs = 0;
-        this.trailingSilenceMs = 0;
+        this.discardActiveChunk();
+        return;
+      }
+      if (isBalanced && this.voicedSpeechMs < 550 && this.trailingSilenceMs >= 2600) {
+        this.discardActiveChunk();
         return;
       }
     }
 
-    const isBalanced = this.cadence === 'balanced';
     const shouldCutFastFirstChunk =
       this.fastHorizonArmed &&
-      chunkDurationMs >= (isBalanced ? 3200 : 2400) &&
-      this.voicedSpeechMs >= (isBalanced ? 1100 : 900) &&
-      this.trailingSilenceMs >= (isBalanced ? 450 : 320);
+      chunkDurationMs >= (isBalanced ? 4500 : 2400) &&
+      this.voicedSpeechMs >= (isBalanced ? 1500 : 900) &&
+      this.trailingSilenceMs >= (isBalanced ? 600 : 320);
     const steadyPauseThresholdMs = isBalanced
-      ? chunkDurationMs >= 14_000
-        ? 320
-        : chunkDurationMs >= 11_000
-          ? 420
-          : 560
+      ? chunkDurationMs >= 20_500
+        ? 360
+        : chunkDurationMs >= 17_500
+          ? 520
+          : 720
       : chunkDurationMs >= 9000
         ? 280
         : chunkDurationMs >= 6000
           ? 360
           : 420;
     const shouldCutOnNaturalPause =
-      chunkDurationMs >= (isBalanced ? 7500 : 3600) &&
+      chunkDurationMs >= (isBalanced ? 13_500 : 3600) &&
       this.trailingSilenceMs >= steadyPauseThresholdMs;
     const shouldFlushShortUtteranceOnLongPause =
-      chunkDurationMs >= (isBalanced ? 1100 : 520) &&
-      this.voicedSpeechMs >= (isBalanced ? 380 : 140) &&
-      this.trailingSilenceMs >= (isBalanced ? 1400 : 780);
-    const shouldHardCut = chunkDurationMs >= (isBalanced ? 15_000 : 12_500);
+      chunkDurationMs >= (isBalanced ? 1600 : 520) &&
+      this.voicedSpeechMs >= (isBalanced ? 550 : 140) &&
+      this.trailingSilenceMs >= (isBalanced ? 2200 : 780);
+    const hardCutMs = this.maxChunkMs ?? (isBalanced ? 22_000 : 12_500);
+    const shouldHardCut = chunkDurationMs >= hardCutMs;
 
     if (
       shouldCutFastFirstChunk ||
@@ -847,7 +1039,7 @@ export class VadChunkSegmenter {
       shouldFlushShortUtteranceOnLongPause ||
       shouldHardCut
     ) {
-      this.flushCurrentChunk();
+      this.flushCurrentChunk(shouldHardCut ? 'hard_cut' : 'normal');
     }
   }
 
@@ -855,12 +1047,9 @@ export class VadChunkSegmenter {
     if (!this.inSpeech || this.activeSamplesCount === 0) return;
     const durationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
     if (durationMs >= 360 && this.voicedSpeechMs >= 120) {
-      this.flushCurrentChunk();
+      this.flushCurrentChunk('final');
     } else {
-      this.activeBuffers = [];
-      this.activeSamplesCount = 0;
-      this.inSpeech = false;
-      this.voicedSpeechMs = 0;
+      this.discardActiveChunk();
     }
   }
 
@@ -878,7 +1067,77 @@ export class VadChunkSegmenter {
     }
   }
 
-  private flushCurrentChunk(): void {
+  private discardActiveChunk(): void {
+    if (this.activeBuffers.length > 0) {
+      const overlapFrames = this.activeBuffers.slice(-this.maxPreRollFrames);
+      this.preRollFrames.length = 0;
+      this.preRollFrames.push(...overlapFrames);
+      this.trimPreRoll();
+    }
+    this.activeBuffers = [];
+    this.activeSamplesCount = 0;
+    this.inSpeech = false;
+    this.classifier.resetConsecutiveSpeech();
+    this.voicedSpeechMs = 0;
+    this.harmonicSpeechMs = 0;
+    this.syntheticDcSpeechMs = 0;
+    this.currentHarmonicRun = 0;
+    this.maxHarmonicRun = 0;
+    this.activeFrameVoiceRms = [];
+    this.trailingSilenceMs = 0;
+  }
+
+  private shouldEmitActiveChunk(reason: FlushReason, chunkDurationMs: number): boolean {
+    const isSyntheticDcChunk =
+      this.syntheticDcSpeechMs > 0 && this.syntheticDcSpeechMs >= this.voicedSpeechMs * 0.5;
+
+    // 1. Absolute voicedSpeechMs floor (never percentage-based so 1.0s formulas inside 22s clips survive)
+    const minVoicedMs =
+      reason === 'hard_cut'
+        ? 450
+        : reason === 'final'
+          ? 120
+          : this.cadence === 'balanced' || chunkDurationMs >= 3600
+            ? 320
+            : 140;
+    if (this.voicedSpeechMs < minVoicedMs) {
+      return false;
+    }
+
+    if (isSyntheticDcChunk) {
+      return true;
+    }
+
+    // 2. Low-harmonic ambient-only rejection
+    const hasHarmonicVoice = this.harmonicSpeechMs >= 128 || this.maxHarmonicRun >= 3;
+    if (!hasHarmonicVoice) {
+      return false;
+    }
+
+    // 3. Dynamic-range check (explicitly bypassed on synthetic DC or voicedSpeechMs >= 1000ms)
+    if (
+      this.voicedSpeechMs < 1000 &&
+      chunkDurationMs >= 2000 &&
+      this.activeFrameVoiceRms.length >= 16
+    ) {
+      const sorted = [...this.activeFrameVoiceRms].sort((a, b) => a - b);
+      const p20 = sorted[Math.floor(sorted.length * 0.2)] ?? 0;
+      const p90 = sorted[Math.floor(sorted.length * 0.9)] ?? 0;
+      if (p90 < Math.max(0.0035, p20 * 1.35)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  private flushCurrentChunk(reason: FlushReason): void {
+    const chunkDurationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
+    if (!this.shouldEmitActiveChunk(reason, chunkDurationMs)) {
+      this.discardActiveChunk();
+      return;
+    }
+
     const merged = new Float32Array(this.activeSamplesCount);
     let offset = 0;
     for (const buf of this.activeBuffers) {
@@ -902,6 +1161,11 @@ export class VadChunkSegmenter {
     this.fastHorizonArmed = false;
     this.classifier.resetConsecutiveSpeech();
     this.voicedSpeechMs = 0;
+    this.harmonicSpeechMs = 0;
+    this.syntheticDcSpeechMs = 0;
+    this.currentHarmonicRun = 0;
+    this.maxHarmonicRun = 0;
+    this.activeFrameVoiceRms = [];
     this.trailingSilenceMs = 0;
 
     this.onChunk({
@@ -921,6 +1185,7 @@ export function slicePcmIntoOverlappingSpeechChunks(
   const vad = new VadChunkSegmenter({
     sampleRate: 16_000,
     cadence: 'balanced',
+    maxChunkMs: 15_000,
     onChunk: ({ samples: segSamples, startMs, endMs }) => {
       chunks.push({ wavBytes: encodePcm16Wav(normalizeSpeechSamples(segSamples), 16_000), startMs, endMs });
     },
