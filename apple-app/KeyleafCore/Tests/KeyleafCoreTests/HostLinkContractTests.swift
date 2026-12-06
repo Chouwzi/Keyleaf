@@ -275,16 +275,31 @@ final class HostLinkContractTests: XCTestCase {
             return
         }
 
+        var compiledRules: [(term: String, regex: NSRegularExpression)] = []
+        for rule in bannedRules {
+            guard let term = rule["term"]?.stringValue,
+                  let source = rule["source"]?.stringValue else {
+                XCTFail("Malformed bannedJargon rule in ux-rules.json: \(rule)")
+                continue
+            }
+            let flags = rule["flags"]?.stringValue ?? ""
+            var options: NSRegularExpression.Options = []
+            if flags.contains("i") {
+                options.insert(.caseInsensitive)
+            }
+            let regex = try NSRegularExpression(pattern: source, options: options)
+            compiledRules.append((term: term, regex: regex))
+        }
+        XCTAssertGreaterThanOrEqual(compiledRules.count, 50)
+
         for msg in HostLinkMessages.all {
             XCTAssertFalse(msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             XCTAssertFalse(containsBannedEmoji(msg), "userMessage contains banned emoji: \(msg)")
-            for rule in bannedRules {
-                guard let term = rule["term"]?.stringValue else { continue }
-                let flags = rule["flags"]?.stringValue ?? ""
-                let caseInsensitive = flags.contains("i")
-                XCTAssertFalse(
-                    containsWordPhrase(haystack: msg, phrase: term, caseInsensitive: caseInsensitive),
-                    "userMessage '\(msg)' violates banned UX jargon term '\(term)'"
+            let nsRange = NSRange(msg.startIndex..<msg.endIndex, in: msg)
+            for (term, regex) in compiledRules {
+                XCTAssertNil(
+                    regex.firstMatch(in: msg, options: [], range: nsRange),
+                    "userMessage '\(msg)' violates banned UX jargon rule '\(term)'"
                 )
             }
         }
@@ -300,33 +315,6 @@ final class HostLinkContractTests: XCTestCase {
             default:
                 continue
             }
-        }
-        return false
-    }
-
-    private func containsWordPhrase(haystack: String, phrase: String, caseInsensitive: Bool) -> Bool {
-        let h = caseInsensitive ? haystack.lowercased() : haystack
-        let p = caseInsensitive ? phrase.lowercased() : phrase
-        var searchStart = h.startIndex
-        while let range = h.range(of: p, range: searchStart..<h.endIndex) {
-            let leftOk: Bool
-            if range.lowerBound == h.startIndex {
-                leftOk = true
-            } else {
-                let prev = h[h.index(before: range.lowerBound)]
-                leftOk = !prev.isLetter && !prev.isNumber && prev != "_"
-            }
-            let rightOk: Bool
-            if range.upperBound == h.endIndex {
-                rightOk = true
-            } else {
-                let next = h[range.upperBound]
-                rightOk = !next.isLetter && !next.isNumber && next != "_"
-            }
-            if leftOk && rightOk {
-                return true
-            }
-            searchStart = h.index(after: range.lowerBound)
         }
         return false
     }

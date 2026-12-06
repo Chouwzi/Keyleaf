@@ -348,4 +348,153 @@ final class OggRangeBisectionTests: XCTestCase {
             XCTFail("Expected non-Ogg stream to fail")
         } catch is OggError {}
     }
+
+    func testLinearSnapFindsPageWhenProbeLandsInsideOggSMagic() async throws {
+        let serial: UInt32 = 0x4B45_594C
+        let preSkip: UInt16 = 312
+        let head = OpusHead(version: 1, channels: 1, preSkip: preSkip, inputSampleRateHz: 16_000)
+        let tags = OpusTags(vendor: "Keyleaf", comments: [])
+
+        // Verify all 3 off-by-3 offsets where bisection probe lands inside the 4-byte "OggS" magic
+        // (`targetOffset + 1`, `+ 2`, `+ 3`), causing hiByte = probe and entering linearSnapPriorPage.
+        for magicInteriorDelta in [1, 2, 3] {
+            var stream: [UInt8] = []
+            stream.append(contentsOf: try encodeOggPage(
+                serialNumber: serial,
+                pageSequenceNumber: 0,
+                granulePosition: 0,
+                headerType: OggConstants.flagBOS,
+                packets: [head.encode()]
+            ))
+            stream.append(contentsOf: try encodeOggPage(
+                serialNumber: serial,
+                pageSequenceNumber: 1,
+                granulePosition: 0,
+                headerType: 0,
+                packets: [tags.encode()]
+            ))
+
+            let firstOffset = stream.count
+            let pkt = [UInt8](repeating: 0xFC, count: 96)
+            let gFirst = Int64(preSkip) + 9_600      // 200 ms
+            let gTarget = Int64(preSkip) + 48_000    // 1,000 ms
+            let gLast = Int64(preSkip) + 96_000      // 2,000 ms
+
+            stream.append(contentsOf: try encodeOggPage(
+                serialNumber: serial,
+                pageSequenceNumber: 2,
+                granulePosition: gFirst,
+                headerType: 0,
+                packets: [pkt]
+            ))
+
+            // Place lastAudio 100,000 bytes after firstAudio (> 64 KiB) so iter 1 interpolates:
+            // preRollTarget = 1,080 - 80 = 1,000 ms => delta = 38,400 / 86,400
+            let byteSpan = 100_000
+            let interpOffset = firstOffset + (byteSpan * 38_400) / 86_400
+            let targetOffset = interpOffset - magicInteriorDelta
+            XCTAssertGreaterThan(targetOffset, stream.count)
+
+            stream.append(contentsOf: [UInt8](repeating: 0, count: targetOffset - stream.count))
+            stream.append(contentsOf: try encodeOggPage(
+                serialNumber: serial,
+                pageSequenceNumber: 3,
+                granulePosition: gTarget,
+                headerType: 0,
+                packets: [pkt]
+            ))
+
+            let lastOffset = firstOffset + byteSpan
+            XCTAssertGreaterThan(lastOffset, stream.count)
+            stream.append(contentsOf: [UInt8](repeating: 0, count: lastOffset - stream.count))
+            stream.append(contentsOf: try encodeOggPage(
+                serialNumber: serial,
+                pageSequenceNumber: 4,
+                granulePosition: gLast,
+                headerType: OggConstants.flagEOS,
+                packets: [pkt]
+            ))
+
+            let source = InMemoryOggRangeDataSource(bytes: stream)
+            let res = try await OggRangeBisection.seek(dataSource: source, requestedPositionMs: 1_080)
+            XCTAssertEqual(
+                res.byteOffset,
+                UInt64(targetOffset),
+                "Expected linearSnapPriorPage to find page when probe landed at targetOffset+\(magicInteriorDelta)"
+            )
+            XCTAssertEqual(res.effectiveSeekMs, 1_000)
+            XCTAssertLessThanOrEqual(source.requestCount, 12)
+        }
+    }
+
+    func testURLSessionDataSourceRejectsCleartextRemoteHTTPAndCapsUnranged200OK() async throws {
+        // 1. Offline URL validation: https:// and loopback http:// allowed; remote http:// and file:// rejected
+        for allowed in [
+            "https://r2.example.com/lectures/l_1.ogg",
+            "http://127.0.0.1:48123/audio/l_1.ogg",
+            "http://localhost:48123/audio/l_1.ogg",
+            "http://[::1]:48123/audio/l_1.ogg",
+        ] {
+            let url = try XCTUnwrap(URL(string: allowed))
+            XCTAssertNoThrow(try URLSessionOggRangeDataSource.validateURL(url), "Expected \(allowed) to be allowed")
+        }
+
+        for rejected in [
+            "http://cdn.example.com/lectures/l_1.ogg",
+            "http://192.168.1.50:8080/l_1.ogg",
+            "file:///tmp/lecture.ogg",
+            "ftp://files.example.com/l_1.ogg",
+        ] {
+            let url = try XCTUnwrap(URL(string: rejected))
+            let ds = URLSessionOggRangeDataSource(
+                url: url,
+                headers: ["Authorization": "Bearer do-not-send-over-http"]
+            )
+            do {
+                _ = try await ds.contentLength()
+                XCTFail("Expected contentLength() to reject \(rejected)")
+            } catch let err as OggError {
+                guard case .dataSourceError = err else {
+                    XCTFail("Unexpected OggError for \(rejected): \(err)")
+                    return
+                }
+            }
+            do {
+                _ = try await ds.fetchRange(start: 0, endInclusive: 15)
+                XCTFail("Expected fetchRange() to reject \(rejected)")
+            } catch let err as OggError {
+                guard case .dataSourceError = err else {
+                    XCTFail("Unexpected OggError for \(rejected): \(err)")
+                    return
+                }
+            }
+        }
+
+        // 2. Live loopback 200 OK fallback size-cap enforcement (LoopbackAssetAdapter serves 200 OK)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyleaf-ogg-cap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try Data(repeating: 0x42, count: 256).write(to: tmpDir.appendingPathComponent("sample.ogg"))
+
+        let adapter = try LoopbackAssetAdapter(rootURL: tmpDir)
+        let baseURL = try await adapter.start()
+        defer { adapter.stop() }
+        let fileURL = baseURL.appendingPathComponent("sample.ogg")
+
+        let cappedSource = URLSessionOggRangeDataSource(url: fileURL, maxUnrangedFallbackBytes: 64)
+        do {
+            _ = try await cappedSource.fetchRange(start: 0, endInclusive: 15)
+            XCTFail("Expected 200 OK response exceeding maxUnrangedFallbackBytes to throw")
+        } catch let err as OggError {
+            guard case .dataSourceError = err else {
+                XCTFail("Expected dataSourceError on oversized 200 OK, got \(err)")
+                return
+            }
+        }
+
+        let allowedSource = URLSessionOggRangeDataSource(url: fileURL, maxUnrangedFallbackBytes: 1_024)
+        let slice = try await allowedSource.fetchRange(start: 10, endInclusive: 25)
+        XCTAssertEqual(slice.count, 16)
+    }
 }

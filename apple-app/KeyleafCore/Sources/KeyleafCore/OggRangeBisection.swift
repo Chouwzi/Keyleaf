@@ -496,45 +496,86 @@ public final class InMemoryOggRangeDataSource: OggRangeDataSource, @unchecked Se
 }
 
 /// Production HTTP `Range` data source backed by `URLSession` (for Cloudflare R2 / HTTPS streams).
+/// Enforces `https://` for remote hosts (permitting cleartext `http://` strictly on loopback)
+/// and caps unranged `200 OK` fallback responses to prevent memory exhaustion on iOS.
 public final class URLSessionOggRangeDataSource: OggRangeDataSource, Sendable {
+    public static let defaultMaxUnrangedFallbackBytes: Int = 1_048_576 // 1 MiB
+    public static let maxSingleRangeResponseBytes: Int = 1_048_576 // 1 MiB
+
     public let url: URL
+    public let maxUnrangedFallbackBytes: Int
     private let session: URLSession
     private let headers: [String: String]
 
-    public init(url: URL, session: URLSession = .shared, headers: [String: String] = [:]) {
+    public init(
+        url: URL,
+        session: URLSession = .shared,
+        headers: [String: String] = [:],
+        maxUnrangedFallbackBytes: Int = defaultMaxUnrangedFallbackBytes
+    ) {
         self.url = url
         self.session = session
         self.headers = headers
+        self.maxUnrangedFallbackBytes = max(1, maxUnrangedFallbackBytes)
     }
 
-    private func ensureSupportedScheme() throws {
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
-            throw OggError.dataSourceError("Ogg range URL must use http or https scheme")
+    public static func validateURL(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased() else {
+            throw OggError.dataSourceError("Ogg range URL is missing a scheme")
         }
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            throw OggError.dataSourceError("Ogg range URL must include a host")
+        }
+        if scheme == "https" {
+            return
+        }
+        if scheme == "http" {
+            let isLoopbackHost = host == "127.0.0.1"
+                || host == "localhost"
+                || host == "::1"
+                || host == "[::1]"
+            guard isLoopbackHost else {
+                throw OggError.dataSourceError(
+                    "cleartext http:// is restricted to loopback hosts; use https:// for remote Ogg streams"
+                )
+            }
+            return
+        }
+        throw OggError.dataSourceError("Ogg range URL must use https or loopback http scheme")
+    }
+
+    private func ensureSupportedURL() throws {
+        try Self.validateURL(url)
     }
 
     public func contentLength() async throws -> UInt64 {
-        try ensureSupportedScheme()
+        try ensureSupportedURL()
         var headReq = URLRequest(url: url)
         headReq.httpMethod = "HEAD"
         for (k, v) in headers { headReq.setValue(v, forHTTPHeaderField: k) }
 
         if let (_, resp) = try? await session.data(for: headReq),
-           let http = resp as? HTTPURLResponse,
-           (200..<300).contains(http.statusCode),
-           http.expectedContentLength > 0 {
-            return UInt64(http.expectedContentLength)
+           let http = resp as? HTTPURLResponse {
+            if let finalURL = http.url {
+                try Self.validateURL(finalURL)
+            }
+            if (200..<300).contains(http.statusCode), http.expectedContentLength > 0 {
+                return UInt64(http.expectedContentLength)
+            }
         }
 
-        // Fallback: bytes=0-0 probe to parse Content-Range: bytes 0-0/<total>
+        // Fallback: bytes=0-0 probe using streaming headers so an unranged 200 OK never buffers unbounded memory
         var probeReq = URLRequest(url: url)
         probeReq.httpMethod = "GET"
         probeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         for (k, v) in headers { probeReq.setValue(v, forHTTPHeaderField: k) }
 
-        let (data, resp) = try await session.data(for: probeReq)
+        let (asyncBytes, resp) = try await session.bytes(for: probeReq)
         guard let http = resp as? HTTPURLResponse else {
             throw OggError.dataSourceError("non-HTTP response probing content length")
+        }
+        if let finalURL = http.url {
+            try Self.validateURL(finalURL)
         }
         if http.statusCode == 206,
            let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
@@ -543,38 +584,79 @@ public final class URLSessionOggRangeDataSource: OggRangeDataSource, Sendable {
             return total
         }
         if http.statusCode == 200 {
+            if http.expectedContentLength > Int64(maxUnrangedFallbackBytes) {
+                throw OggError.dataSourceError(
+                    "origin returned 200 OK exceeding \(maxUnrangedFallbackBytes) byte fallback cap; HTTP Range (206) required"
+                )
+            }
             if http.expectedContentLength > 0 {
                 return UInt64(http.expectedContentLength)
             }
-            return UInt64(data.count)
+            var count = 0
+            for try await _ in asyncBytes {
+                count += 1
+                if count > maxUnrangedFallbackBytes {
+                    throw OggError.dataSourceError(
+                        "origin returned 200 OK body exceeding \(maxUnrangedFallbackBytes) byte fallback cap; HTTP Range (206) required"
+                    )
+                }
+            }
+            return UInt64(count)
         }
         throw OggError.dataSourceError("HTTP \(http.statusCode) probing Ogg content length")
     }
 
     public func fetchRange(start: UInt64, endInclusive: UInt64) async throws -> Data {
-        try ensureSupportedScheme()
+        try ensureSupportedURL()
         guard start <= endInclusive else { return Data() }
         let (rawRequestedLen, reqOverflow) = (endInclusive - start).addingReportingOverflow(1)
         let requestedLen = reqOverflow ? UInt64.max : rawRequestedLen
+        let maxRead206 = Int(min(requestedLen, UInt64(Self.maxSingleRangeResponseBytes)))
+
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("bytes=\(start)-\(endInclusive)", forHTTPHeaderField: "Range")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
-        let (data, resp) = try await session.data(for: req)
+        let (asyncBytes, resp) = try await session.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw OggError.dataSourceError("non-HTTP response fetching byte range")
         }
+        if let finalURL = http.url {
+            try Self.validateURL(finalURL)
+        }
         if http.statusCode == 206 {
-            if UInt64(data.count) > requestedLen {
-                return data.prefix(Int(min(requestedLen, UInt64(Int.max))))
+            var collected = [UInt8]()
+            collected.reserveCapacity(min(maxRead206, 65_536))
+            for try await byte in asyncBytes {
+                collected.append(byte)
+                if collected.count >= maxRead206 {
+                    break
+                }
             }
-            return data
+            return Data(collected)
         }
         if http.statusCode == 200 {
-            guard start < UInt64(data.count) else { return Data() }
-            let clampedEnd = min(endInclusive, UInt64(data.count - 1))
-            return data.subdata(in: Int(start)..<(Int(clampedEnd) + 1))
+            if http.expectedContentLength > Int64(maxUnrangedFallbackBytes) {
+                throw OggError.dataSourceError(
+                    "origin returned 200 OK exceeding \(maxUnrangedFallbackBytes) byte fallback cap; HTTP Range (206) required"
+                )
+            }
+            var collected = [UInt8]()
+            if http.expectedContentLength > 0 {
+                collected.reserveCapacity(min(Int(http.expectedContentLength), maxUnrangedFallbackBytes))
+            }
+            for try await byte in asyncBytes {
+                if collected.count >= maxUnrangedFallbackBytes {
+                    throw OggError.dataSourceError(
+                        "origin returned 200 OK body exceeding \(maxUnrangedFallbackBytes) byte fallback cap; HTTP Range (206) required"
+                    )
+                }
+                collected.append(byte)
+            }
+            guard start < UInt64(collected.count) else { return Data() }
+            let clampedEnd = min(endInclusive, UInt64(collected.count - 1))
+            return Data(collected[Int(start)...Int(clampedEnd)])
         }
         throw OggError.dataSourceError("HTTP \(http.statusCode) fetching Range bytes=\(start)-\(endInclusive)")
     }
@@ -1103,9 +1185,11 @@ public enum OggRangeBisection: Sendable {
         let cappedStop = min(stopOffset, fileLen)
         guard startCursor < cappedStop else { return bestPrior }
 
-        // Read strictly the remaining bracket `[startCursor, cappedStop)` (<= 64 KiB) so if
-        // the preceding bisection probe already cached this window, ZERO extra Range calls fire.
-        let spanLen = Int(min(UInt64(OggConstants.rangeWindowBytes * 2), cappedStop - startCursor))
+        // Extend the read window by 3 trailing bytes (clamped to fileLen) so any valid Ogg page
+        // starting strictly before `cappedStop` (including at `cappedStop - 1..-3` or `hiByte`
+        // when `snapStop = hiByte + 1`) still has all 4 "OggS" magic bytes visible in `buf`.
+        let readEnd = min(fileLen, cappedStop > UInt64.max - 3 ? UInt64.max : cappedStop + 3)
+        let spanLen = Int(min(UInt64(OggConstants.rangeWindowBytes * 2) + 3, readEnd - startCursor))
         let buf = try await session.readWindow(offset: startCursor, length: spanLen)
         guard buf.count >= 4 else { return bestPrior }
 

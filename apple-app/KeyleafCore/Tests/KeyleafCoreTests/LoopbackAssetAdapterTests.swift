@@ -166,6 +166,15 @@ final class LoopbackAssetAdapterTests: XCTestCase {
             rootURL: root
         )
         XCTAssertEqual(missingRes, .rejected(statusCode: 404, reason: "Not Found"))
+
+        // 7. Custom adapter tokens must be non-empty ASCII [A-Za-z0-9_-]
+        for badToken in ["", "bad/token", "bad?query", "bad#frag", "bad token", "bad%20token", "đtoken"] {
+            XCTAssertThrowsError(
+                try LoopbackAssetAdapter(rootURL: root, token: badToken),
+                "Expected invalid custom token '\(badToken)' to throw"
+            )
+        }
+        XCTAssertNoThrow(try LoopbackAssetAdapter(rootURL: root, token: "valid_Token-01"))
     }
 
     func testLiveLoopbackAdapterServesValidAssetWithCSPAndBlocksAttacks() async throws {
@@ -192,8 +201,11 @@ final class LoopbackAssetAdapterTests: XCTestCase {
         XCTAssertEqual(http.value(forHTTPHeaderField: "X-Content-Type-Options"), "nosniff")
         XCTAssertEqual(http.value(forHTTPHeaderField: "Cache-Control"), "no-store")
         let csp = try XCTUnwrap(http.value(forHTTPHeaderField: "Content-Security-Policy"))
-        XCTAssertTrue(csp.contains("default-src 'self'"))
-        XCTAssertTrue(csp.contains("script-src 'self'"))
+        XCTAssertTrue(csp.contains("default-src 'self';"))
+        XCTAssertTrue(csp.contains("script-src 'self';"))
+        XCTAssertTrue(csp.contains("media-src 'self' blob:;"))
+        XCTAssertTrue(csp.contains("connect-src 'self';"))
+        XCTAssertFalse(csp.contains("https:"))
 
         // 2. Live valid HEAD fetch returns headers with empty body
         var headReq = URLRequest(url: baseURL.appendingPathComponent("assets/app.js"))

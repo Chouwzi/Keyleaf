@@ -34,7 +34,7 @@ public enum LoopbackValidationResult: Sendable, Equatable {
 
 public enum LoopbackSecurityHeaders: Sendable {
     public static let contentSecurityPolicy: String =
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
     public static let standardHeaders: [(String, String)] = [
         ("Content-Security-Policy", contentSecurityPolicy),
@@ -392,13 +392,27 @@ public final class LoopbackAssetAdapter: @unchecked Sendable {
         }
         self.rootURL = canonical
         if let token {
-            guard !token.isEmpty else {
-                throw LoopbackAssetError.invalidConfiguration("launch token must not be empty")
+            guard Self.isValidToken(token) else {
+                throw LoopbackAssetError.invalidConfiguration("launch token must be non-empty ASCII [A-Za-z0-9_-]")
             }
             self.launchToken = token
         } else {
             self.launchToken = try LoopbackTokenGenerator.generate256BitHexToken()
         }
+    }
+
+    private static func isValidToken(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        for byte in token.utf8 {
+            let isUpper = byte >= 0x41 && byte <= 0x5A
+            let isLower = byte >= 0x61 && byte <= 0x7A
+            let isDigit = byte >= 0x30 && byte <= 0x39
+            let isSafePunct = byte == 0x2D || byte == 0x5F // '-' or '_'
+            if !(isUpper || isLower || isDigit || isSafePunct) {
+                return false
+            }
+        }
+        return true
     }
 
     deinit {
