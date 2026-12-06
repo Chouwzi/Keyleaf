@@ -100,10 +100,11 @@ public final class AppleSignInCoordinator: NSObject, ASAuthorizationControllerDe
         return connectedScenes.first.map { UIWindow(windowScene: $0) } ?? ASPresentationAnchor()
     }
 
-    nonisolated public func authorizationController(
+    public func authorizationController(
         controller: ASAuthorizationController,
         didCompleteWithAuthorization authorization: ASAuthorization
     ) {
+        let nonce = pendingNonce ?? ""
         guard let appleCredential = authorization.credential as? ASAuthorizationAppleIDCredential,
               let tokenData = appleCredential.identityToken,
               let identityToken = String(data: tokenData, encoding: .utf8),
@@ -111,35 +112,28 @@ public final class AppleSignInCoordinator: NSObject, ASAuthorizationControllerDe
               let authorizationCode = String(data: codeData, encoding: .utf8),
               !identityToken.isEmpty,
               !authorizationCode.isEmpty else {
-            Task { @MainActor [weak self] in
-                self?.finish(with: .failure(AppleSignInError.missingCredentialPayload))
-            }
+            finish(with: .failure(.missingCredentialPayload))
             return
         }
 
-        let userIdentifier = appleCredential.user
-        let email = appleCredential.email
         let formattedName = appleCredential.fullName.flatMap { components -> String? in
             let formatter = PersonNameComponentsFormatter()
             let formatted = formatter.string(from: components).trimmingCharacters(in: .whitespacesAndNewlines)
             return formatted.isEmpty ? nil : formatted
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let credential = AppleSignInCredential(
-                userIdentifier: userIdentifier,
-                identityToken: identityToken,
-                authorizationCode: authorizationCode,
-                rawNonce: self.pendingNonce ?? "",
-                email: email,
-                fullName: formattedName
-            )
-            self.finish(with: .success(credential))
-        }
+        let credential = AppleSignInCredential(
+            userIdentifier: appleCredential.user,
+            identityToken: identityToken,
+            authorizationCode: authorizationCode,
+            rawNonce: nonce,
+            email: appleCredential.email,
+            fullName: formattedName
+        )
+        finish(with: .success(credential))
     }
 
-    nonisolated public func authorizationController(
+    public func authorizationController(
         controller: ASAuthorizationController,
         didCompleteWithError error: any Error
     ) {
@@ -149,9 +143,7 @@ public final class AppleSignInCoordinator: NSObject, ASAuthorizationControllerDe
         } else {
             mapped = .authorizationFailed
         }
-        Task { @MainActor [weak self] in
-            self?.finish(with: .failure(mapped))
-        }
+        finish(with: .failure(mapped))
     }
 
     private func finish(with result: Result<AppleSignInCredential, AppleSignInError>) {

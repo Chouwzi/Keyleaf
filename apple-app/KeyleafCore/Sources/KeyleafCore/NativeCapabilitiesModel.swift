@@ -400,6 +400,39 @@ public enum ShareInboxValidator: Sendable {
         return try JSONDecoder().decode([ShareInboxItem].self, from: data)
     }
 
+    /// Resolves a stored `ShareInboxItem`'s relative path strictly inside `canonicalInbox`,
+    /// rejecting traversal, mismatched prefixes, or symlinks pointing outside `ShareInbox`.
+    public static func resolveContainedInboxFile(
+        relativeInboxPath: String,
+        canonicalInbox: URL
+    ) throws -> URL {
+        let expectedPrefix = "\(KeyleafSharedConstants.shareInboxDirectoryName)/"
+        guard relativeInboxPath.hasPrefix(expectedPrefix) else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        let filename = String(relativeInboxPath.dropFirst(expectedPrefix.count))
+        guard !filename.isEmpty,
+              !filename.contains("/"),
+              !filename.contains("\\"),
+              !filename.contains(".."),
+              !filename.contains("\0") else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        let resolvedInbox = canonicalInbox.standardizedFileURL.resolvingSymlinksInPath()
+        let inboxPrefix = resolvedInbox.path.hasSuffix("/") ? resolvedInbox.path : resolvedInbox.path + "/"
+        let candidate = resolvedInbox.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
+        let vals = try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey])
+        if vals?.isSymbolicLink == true {
+            throw ShareInboxValidationError.containerEscape
+        }
+        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedCandidate.path.hasPrefix(inboxPrefix),
+              resolvedCandidate.deletingLastPathComponent().standardizedFileURL.path == resolvedInbox.path else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        return resolvedCandidate
+    }
+
     /// Resolves `<appGroupContainer>/ShareInbox` for `group.com.keyleaf.shared`.
     public static func appGroupInboxDirectoryURL(
         appGroupIdentifier: String = KeyleafSharedConstants.appGroupIdentifier

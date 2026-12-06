@@ -201,6 +201,9 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
     }
 
     public func drainAppGroupHandoffs() async {
+        // Guard cold-launch race: do not consume ControlWidget requests before router & storage are ready.
+        guard let router, let storage else { return }
+
         // 1. Drain any pending ControlWidget recording request from App Group defaults
         if let defaults = UserDefaults(suiteName: KeyleafSharedConstants.appGroupIdentifier),
            let data = defaults.data(forKey: KeyleafSharedConstants.controlRequestDefaultsKey),
@@ -208,7 +211,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             defaults.removeObject(forKey: KeyleafSharedConstants.controlRequestDefaultsKey)
             switch request.action {
             case .stop:
-                if let activeId = activeCaptureLectureId, let router {
+                if let activeId = activeCaptureLectureId {
                     let stopIntent = IntentRequest(
                         intentId: "ctrl_stop_\(request.requestedAtMs)",
                         op: .captureStop(LectureIdPayload(lectureId: activeId))
@@ -226,9 +229,8 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
 
             case .start:
                 if activeCaptureLectureId == nil,
-                   let router,
                    IOSAudioCaptureEngine.currentMicrophonePermissionGranted(),
-                   let courseId = (try? storage?.listCourses())?.first?.id {
+                   let courseId = (try? storage.listCourses())?.first?.id {
                     await router.setPermissions(
                         PermissionStatus(
                             microphoneGranted: true,
@@ -463,10 +465,21 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             }
 
         case .playbackTogglePlayPause(let payload):
-            if payload.lectureId.flattenedValue == nil {
-                playbackEngine.stop()
-            } else {
+            if let targetId = payload.lectureId.flattenedValue {
+                if playbackEngine.currentLectureId != targetId,
+                   let storage,
+                   let (lecture, _) = try? storage.getLecture(targetId),
+                   let localURL = Self.resolveLocalAudioURL(relativePath: lecture.audioPath) {
+                    try? playbackEngine.loadLocalAudio(
+                        url: localURL,
+                        lectureId: lecture.id,
+                        title: lecture.title,
+                        durationMs: lecture.durationMs
+                    )
+                }
                 playbackEngine.togglePlayPause()
+            } else {
+                playbackEngine.stop()
             }
 
         case .playbackSetSpeed(let payload):

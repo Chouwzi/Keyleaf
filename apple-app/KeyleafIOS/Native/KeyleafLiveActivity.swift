@@ -27,6 +27,7 @@ public struct KeyleafRecordingAttributes: ActivityAttributes, Sendable {
 }
 #endif
 
+#if !APP_EXTENSION
 @MainActor
 public final class LiveActivityCoordinator {
     #if canImport(ActivityKit)
@@ -103,3 +104,4 @@ public final class LiveActivityCoordinator {
         #endif
     }
 }
+#endif

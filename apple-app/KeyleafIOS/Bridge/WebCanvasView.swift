@@ -45,8 +45,9 @@ public struct WebCanvasView: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.websiteDataStore = .default()
+        let relay = WeakScriptMessageRelay(target: context.coordinator)
         configuration.userContentController.addScriptMessageHandler(
-            context.coordinator,
+            relay,
             contentWorld: .page,
             name: KeyleafSharedConstants.hostLinkHandlerName
         )
@@ -82,6 +83,26 @@ public struct WebCanvasView: UIViewRepresentable {
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         coordinator.detach()
+    }
+
+    @MainActor
+    private final class WeakScriptMessageRelay: NSObject, WKScriptMessageHandlerWithReply {
+        private weak var target: Coordinator?
+
+        init(target: Coordinator) {
+            self.target = target
+            super.init()
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) async -> (Any?, String?) {
+            guard let target else {
+                return (nil, HostErrorCode.internalError.rawValue)
+            }
+            return await target.userContentController(userContentController, didReceive: message)
+        }
     }
 
     @MainActor

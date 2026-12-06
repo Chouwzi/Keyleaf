@@ -457,6 +457,38 @@ final class WebViewPolicyAndCapabilitiesTests: XCTestCase {
         XCTAssertThrowsError(try ShareInboxValidator.readValidatedManifest(containerURL: container)) { err in
             XCTAssertEqual(err as? ShareInboxValidationError, .containerEscape)
         }
+
+        // resolveContainedInboxFile allows clean inbox files and rejects traversal/symlinks
+        let validBacking = inboxDir.appendingPathComponent("item_ok-notes.md")
+        try Data("hello".utf8).write(to: validBacking)
+        let resolved = try ShareInboxValidator.resolveContainedInboxFile(
+            relativeInboxPath: "ShareInbox/item_ok-notes.md",
+            canonicalInbox: inboxDir
+        )
+        XCTAssertEqual(resolved.lastPathComponent, "item_ok-notes.md")
+
+        for badRel in [
+            "OtherDir/item_ok-notes.md",
+            "ShareInbox/../escape.md",
+            "ShareInbox/sub/nested.md",
+            "ShareInbox/bad\0.md",
+        ] {
+            XCTAssertThrowsError(
+                try ShareInboxValidator.resolveContainedInboxFile(relativeInboxPath: badRel, canonicalInbox: inboxDir),
+                "Expected .containerEscape for '\(badRel)'"
+            )
+        }
+
+        let symlinkBacking = inboxDir.appendingPathComponent("item_sym-notes.md")
+        try FileManager.default.createSymbolicLink(at: symlinkBacking, withDestinationURL: externalFile)
+        XCTAssertThrowsError(
+            try ShareInboxValidator.resolveContainedInboxFile(
+                relativeInboxPath: "ShareInbox/item_sym-notes.md",
+                canonicalInbox: inboxDir
+            )
+        ) { err in
+            XCTAssertEqual(err as? ShareInboxValidationError, .containerEscape)
+        }
     }
 
     // MARK: - SpotlightPayloadBuilder

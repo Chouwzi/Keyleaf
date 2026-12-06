@@ -210,9 +210,46 @@ public final class ShareViewController: UIViewController {
                 try fm.removeItem(at: canonicalDest)
             }
             try fm.copyItem(at: sourceURL, to: canonicalDest)
-            try appendManifest(item: target.item, inboxDir: canonicalInbox)
-            return .success(target.item)
+
+            // Post-copy TOCTOU validation: re-stat destination before recording manifest.
+            let postVals = try? canonicalDest.resourceValues(
+                forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+            )
+            guard postVals?.isSymbolicLink != true,
+                  postVals?.isRegularFile == true,
+                  let actualSizeInt = postVals?.fileSize,
+                  actualSizeInt > 0 else {
+                try? fm.removeItem(at: canonicalDest)
+                return .failure(.containerEscape)
+            }
+            let actualSize = UInt64(actualSizeInt)
+            guard actualSize <= ShareInboxValidator.maxFileBytes else {
+                try? fm.removeItem(at: canonicalDest)
+                return .failure(.fileTooLarge(bytes: actualSize, maxBytes: ShareInboxValidator.maxFileBytes))
+            }
+
+            let finalizedItem = ShareInboxItem(
+                id: target.item.id,
+                sanitizedFilename: target.item.sanitizedFilename,
+                fileExtension: target.item.fileExtension,
+                kind: target.item.kind,
+                byteSize: actualSize,
+                relativeInboxPath: target.item.relativeInboxPath,
+                createdAtMs: target.item.createdAtMs
+            )
+
+            do {
+                try appendManifest(item: finalizedItem, inboxDir: canonicalInbox)
+            } catch let manifestErr as ShareInboxValidationError {
+                try? fm.removeItem(at: canonicalDest)
+                return .failure(manifestErr)
+            } catch {
+                try? fm.removeItem(at: canonicalDest)
+                return .failure(.containerEscape)
+            }
+            return .success(finalizedItem)
         } catch {
+            try? fm.removeItem(at: target.destinationURL)
             return .failure(.containerEscape)
         }
     }
@@ -250,8 +287,11 @@ public final class ShareViewController: UIViewController {
             existing = decoded
         }
         existing.append(item)
+        var evictedItems: [ShareInboxItem] = []
         if existing.count > maxManifestItems {
-            existing.removeFirst(existing.count - maxManifestItems)
+            let overflowCount = existing.count - maxManifestItems
+            evictedItems = Array(existing.prefix(overflowCount))
+            existing.removeFirst(overflowCount)
         }
         let encoded = try JSONEncoder().encode(existing)
         guard encoded.count <= ShareInboxValidator.maxManifestBytes else {
@@ -261,5 +301,18 @@ public final class ShareViewController: UIViewController {
             )
         }
         try encoded.write(to: manifestURL, options: [.atomic])
+
+        // Reclaim disk space for evicted manifest entries (preventing orphaned <= 256 MiB files).
+        for evicted in evictedItems {
+            if let backingURL = try? ShareInboxValidator.resolveContainedInboxFile(
+                relativeInboxPath: evicted.relativeInboxPath,
+                canonicalInbox: canonicalInbox
+            ) {
+                let vals = try? backingURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                if vals?.isSymbolicLink != true, vals?.isRegularFile == true {
+                    try? fm.removeItem(at: backingURL)
+                }
+            }
+        }
     }
 }
