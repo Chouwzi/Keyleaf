@@ -22,9 +22,12 @@ import android.os.HandlerThread
 class AndroidMicSource(
     context: Context,
     override val sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
+    private val preferredSourceIdProvider: () -> String? = { AudioInputDeviceSelector.DEFAULT_SOURCE_ID },
 ) : AudioInputSource {
 
     private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
+    private val deviceProvider = AndroidAudioInputDeviceProvider(context.applicationContext)
+    private val deviceSelector = AudioInputDeviceSelector(deviceProvider)
     private var audioRecord: AudioRecord? = null
     private var agc: AutomaticGainControl? = null
     private var ns: NoiseSuppressor? = null
@@ -51,6 +54,7 @@ class AndroidMicSource(
         val bufferBytes = minBufBytes * 4
 
         val record = createAudioRecord(bufferBytes)
+        applyPreferredInputDevice(record)
         audioRecord = record
 
         val sessionId = record.audioSessionId
@@ -154,6 +158,13 @@ class AndroidMicSource(
             candidate?.release()
         }
         error("Unable to initialize AudioRecord with VOICE_RECOGNITION or UNPROCESSED at $sampleRateHz Hz")
+    }
+
+    private fun applyPreferredInputDevice(record: AudioRecord) {
+        val selected = deviceSelector.resolveSource(preferredSourceIdProvider())
+        val targetDeviceId = selected.deviceId ?: return
+        val deviceInfo = deviceProvider.findAndroidInputDevice(targetDeviceId, selected.transport) ?: return
+        runCatching { record.setPreferredDevice(deviceInfo) }
     }
 
     private fun disableHardwareEffects(sessionId: Int) {

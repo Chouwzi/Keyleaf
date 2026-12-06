@@ -19,6 +19,7 @@ import com.keyleaf.app.worker.OutboxDrainCoordinator
 import com.keyleaf.app.worker.OutboxDrainScheduler
 import com.keyleaf.app.worker.OutboxDrainWorker
 import com.keyleaf.audiocapture.SileroOpusAudioEngine
+import com.keyleaf.audiocapture.audio.AudioInputDeviceSelector
 import com.keyleaf.audiocapture.ogg.OggOpusCoalescer
 import com.keyleaf.audioplayback.Media3LecturePlayer
 import com.keyleaf.core.model.AbnormalTerminationInfo
@@ -39,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 class AppGraph(context: Context) {
 
@@ -74,8 +76,22 @@ class AppGraph(context: Context) {
         OkHttpAiAdapter(okHttpClient)
     }
 
+    val audioInputDeviceSelector: AudioInputDeviceSelector by lazy {
+        AudioInputDeviceSelector(appContext)
+    }
+
+    private val selectedCaptureSourceId = AtomicReference(AudioInputDeviceSelector.DEFAULT_SOURCE_ID)
+
+    fun selectCaptureSource(sourceId: String) {
+        val resolved = audioInputDeviceSelector.resolveSource(sourceId)
+        selectedCaptureSourceId.set(resolved.sourceOption.id)
+    }
+
     val audioEngine: LectureAudioEngine by lazy {
-        SileroOpusAudioEngine(appContext)
+        SileroOpusAudioEngine(
+            context = appContext,
+            preferredSourceIdProvider = { selectedCaptureSourceId.get() },
+        )
     }
 
     val oggCoalescer: OggCoalescer by lazy {
