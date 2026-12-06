@@ -1,0 +1,1006 @@
+import type {
+  BlockStatus,
+  BlockType,
+  CalloutKind,
+  HostError,
+  HostErrorCode,
+  StudioPreferences,
+} from '../hostLink';
+
+const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MIN_OGG_PAGE_HEADER_BYTES = 28;
+const DEFAULT_MAX_AUDIO_BYTES = 50 * 1024 * 1024; // 50 MiB matching cloud-backbone r2Audio.ts
+const DEFAULT_MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded JSON response cap
+const MAX_PUSH_BATCH_SIZE = 100;
+const MAX_PULL_LIMIT = 500;
+
+const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const;
+
+const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set([
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  '192.0.0.192',
+]);
+
+export const CLOUD_SYNC_USER_MESSAGES = {
+  AUTH_REQUIRED: 'Please sign in again to continue.',
+  FORBIDDEN: 'You do not have access to this lecture.',
+  CONFLICT_USER_LOCKED: 'This note was edited by you and was kept unchanged.',
+  CONFLICT_STALE: 'A newer version of this note is already saved. Please refresh and try again.',
+  NOT_FOUND: 'The requested item was not found.',
+  INVALID_AUDIO: 'This recording file could not be read. Please record again.',
+  AUDIO_TOO_LARGE: 'This recording is too large to upload.',
+  AUDIO_RANGE_INVALID: 'The requested audio position is outside this recording.',
+  INVALID_SERVER_ADDRESS: 'This server address is not allowed. Use a secure web address.',
+  INVALID_INPUT: 'The request could not be processed. Please try again.',
+  NETWORK_UNAVAILABLE: 'Could not reach the cloud service. Check your connection and try again.',
+  SERVICE_UNAVAILABLE: 'The note service is temporarily unavailable. Please try again shortly.',
+  INTERNAL_ERROR: 'Something went wrong. Please try again shortly.',
+} as const;
+
+export type CloudSyncErrorReason =
+  | 'AUTH_REQUIRED'
+  | 'FORBIDDEN'
+  | 'USER_LOCKED'
+  | 'CONFLICT'
+  | 'NOT_FOUND'
+  | 'INVALID_AUDIO'
+  | 'AUDIO_TOO_LARGE'
+  | 'AUDIO_RANGE_INVALID'
+  | 'INVALID_SERVER_ADDRESS'
+  | 'INVALID_INPUT'
+  | 'NETWORK_UNAVAILABLE'
+  | 'SERVICE_UNAVAILABLE'
+  | 'INTERNAL_ERROR';
+
+export class CloudSyncError extends Error {
+  readonly status: number;
+  readonly hostErrorCode: HostErrorCode;
+  readonly reason: CloudSyncErrorReason;
+  readonly userMessage: string;
+  readonly isUserLocked: boolean;
+
+  constructor(params: {
+    status: number;
+    hostErrorCode: HostErrorCode;
+    reason: CloudSyncErrorReason;
+    userMessage: string;
+    isUserLocked?: boolean;
+  }) {
+    super(params.userMessage);
+    this.name = 'CloudSyncError';
+    this.status = params.status;
+    this.hostErrorCode = params.hostErrorCode;
+    this.reason = params.reason;
+    this.userMessage = params.userMessage;
+    this.isUserLocked = params.isUserLocked ?? params.reason === 'USER_LOCKED';
+  }
+
+  toHostError(): HostError {
+    return {
+      code: this.hostErrorCode,
+      userMessage: this.userMessage,
+    };
+  }
+}
+
+// ─── Wire Types Mirroring cloud-backbone/worker/src/ ─────────────────────────
+
+export type CloudSyncActor = 'user' | 'ai_synthesis' | 'system_rebalance';
+export type CloudClientSyncActor = 'user' | 'ai_synthesis';
+
+export type CloudSyncOpKind =
+  | 'insert_block'
+  | 'update_block'
+  | 'retract_block'
+  | 'replace_block'
+  | 'delete_block'
+  | 'user_edit_block'
+  | 'unlock_block'
+  | 'rebalance_lecture_keys';
+
+export type CloudSyncOutcome = 'APPLIED' | 'DUPLICATE' | 'CONFLICT' | 'NOT_FOUND' | 'INVALID';
+
+export type CloudSyncConflictReason =
+  | 'USER_LOCKED'
+  | 'REVISION_MISMATCH'
+  | 'BLOCK_ALREADY_EXISTS'
+  | 'USER_ACTOR_REQUIRED'
+  | 'LECTURE_NOT_FOUND'
+  | 'BLOCK_NOT_FOUND'
+  | 'INVALID_SORT_KEY'
+  | 'INVALID_REPLACEMENT_ID'
+  | 'INVALID_PAYLOAD';
+
+export interface CloudReplacementBlockPayload {
+  id: string;
+  sortKey?: string;
+  type?: BlockType;
+  contentMd?: string;
+  codeLang?: string | null;
+  calloutKind?: CalloutKind | null;
+  audioStartMs?: number;
+  audioEndMs?: number;
+  status?: BlockStatus;
+}
+
+export interface CloudSyncOpPayload {
+  sortKey?: string;
+  type?: BlockType;
+  contentMd?: string;
+  codeLang?: string | null;
+  calloutKind?: CalloutKind | null;
+  audioStartMs?: number;
+  audioEndMs?: number;
+  status?: BlockStatus;
+  supersededBy?: string | null;
+  updatedAt?: number;
+  replacement?: CloudReplacementBlockPayload;
+  keyMap?: Record<string, string>;
+  rebalanceEpoch?: number;
+}
+
+export interface CloudSyncOpInput {
+  clientOpId: string;
+  lectureId: string;
+  entityId: string;
+  opKind: Exclude<CloudSyncOpKind, 'rebalance_lecture_keys'>;
+  actor: CloudClientSyncActor;
+  baseRevision?: number | null;
+  payload: CloudSyncOpPayload;
+}
+
+export interface CloudSyncOpRecord {
+  serverSeq: number;
+  userId: string;
+  clientOpId: string;
+  lectureId: string;
+  entityType: 'note_block' | 'rebalance';
+  entityId: string;
+  opKind: CloudSyncOpKind;
+  actor: CloudSyncActor;
+  baseRevision: number | null;
+  resultingRevision: number | null;
+  rebalanceEpoch: number | null;
+  payload: CloudSyncOpPayload;
+  createdAt: number;
+}
+
+export interface CloudSyncOpResult {
+  clientOpId: string;
+  outcome: CloudSyncOutcome;
+  serverSeq: number | null;
+  revision: number | null;
+  conflictReason: CloudSyncConflictReason | null;
+  needsRebalance: boolean;
+}
+
+export interface CloudPushOpsResponse {
+  results: CloudSyncOpResult[];
+  shouldRebalanceLectureIds: string[];
+  lockedConflicts: CloudSyncOpResult[];
+}
+
+export interface CloudPullOpsResponse {
+  ops: CloudSyncOpRecord[];
+  latestSeq: number;
+  hasMore: boolean;
+}
+
+export interface CloudRebalanceResponse {
+  lectureId: string;
+  rebalanceEpoch: number;
+  serverSeq: number;
+  updatedCount: number;
+  keyMap: Record<string, string>;
+}
+
+export interface CloudAudioUploadMetadata {
+  lectureId: string;
+  sizeBytes: number;
+  sha256Hex: string;
+  contentType: 'audio/ogg';
+  hasOpusHead: boolean;
+}
+
+export interface CloudAudioByteRange {
+  start: number;
+  end?: number;
+}
+
+export interface CloudAudioDownloadResult {
+  lectureId: string;
+  bytes: Uint8Array;
+  status: 200 | 206;
+  contentRange: string | null;
+  totalBytes: number | null;
+  etag: string | null;
+}
+
+export type CloudSynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+export type CloudSynthesisProvider =
+  | 'gemini'
+  | 'openai_transcriptions'
+  | 'openai_chat_input_audio';
+
+export interface CloudSynthesisContextBlock {
+  id: string;
+  sortKey: string;
+  type: BlockType;
+  contentMd: string;
+  status: BlockStatus;
+  codeLang?: string | null;
+  calloutKind?: CalloutKind | null;
+  audioStartMs?: number;
+  audioEndMs?: number;
+  revision?: number;
+}
+
+export interface CloudSynthesisRequest {
+  lectureId: string;
+  provider?: CloudSynthesisProvider;
+  model?: string;
+  /** Optional raw Ogg/Opus bytes (validated as OggS and encoded as audioOggBase64). */
+  audioOggBytes?: Uint8Array;
+  transcriptHint?: string;
+  fullTranscript?: string;
+  question?: string;
+  courseGlossary?: string;
+  preferences?: Partial<StudioPreferences>;
+  existingBlocks: readonly CloudSynthesisContextBlock[];
+}
+
+export interface CloudSanitizedBlockPayload {
+  id: string;
+  sortKey?: string;
+  type: BlockType;
+  contentMd: string;
+  codeLang: string | null;
+  calloutKind: CalloutKind | null;
+  audioStartMs: number;
+  audioEndMs: number;
+  status: Exclude<BlockStatus, 'user_locked'>;
+}
+
+export type CloudSanitizedBlockMutation =
+  | { type: 'insert'; afterBlockId: string | null; block: CloudSanitizedBlockPayload }
+  | { type: 'update'; block: CloudSanitizedBlockPayload }
+  | { type: 'retract'; blockId: string; reason: string | null; supersededBy: string | null }
+  | {
+      type: 'replace';
+      retractedBlockId: string;
+      reason: string | null;
+      replacement: CloudSanitizedBlockPayload;
+    };
+
+export interface CloudSynthesisCitation {
+  label: string;
+  blockId: string | null;
+  audioStartMs: number | null;
+}
+
+export interface CloudSynthesisResult {
+  action: CloudSynthesisAction;
+  lectureId: string;
+  provider: CloudSynthesisProvider;
+  model: string;
+  audioDeliveryMode: 'ogg_passthrough' | 'wav_transcode' | 'text_only';
+  verbatimTranscript: string;
+  answerMd: string | null;
+  citations: CloudSynthesisCitation[];
+  mutations: CloudSanitizedBlockMutation[];
+  skippedLockedBlockIds: string[];
+}
+
+const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<CloudSynthesisAction>([
+  'chunk_synthesis',
+  'ask',
+  'polish',
+  'rebuild',
+]);
+
+// ─── Strict Validation Helpers ───────────────────────────────────────────────
+
+/**
+ * Enforces HTTPS-only cloud base URLs with a strict loopback dev exception
+ * (`http://127.0.0.1` or `http://localhost` ONLY). Rejects credentials, control chars,
+ * query/hash fragments, non-loopback HTTP, and cloud metadata hosts.
+ */
+export function validateCloudBaseUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0 || rawUrl.length > 1024) {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+
+  const host = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (
+    !host ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    BLOCKED_METADATA_HOSTS.has(host) ||
+    host.endsWith('.metadata.google.internal') ||
+    host.endsWith('.metadata.goog') ||
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('64:ff9b:') ||
+    host.includes('169.254.') ||
+    host.includes('a9fe:')
+  ) {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+
+  const isHttps = parsed.protocol === 'https:';
+  const isStrictLoopbackHttp =
+    parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost');
+
+  if (!isHttps && !isStrictLoopbackHttp) {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_SERVER_ADDRESS',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    });
+  }
+
+  // Normalize without trailing slash
+  const basePath = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${basePath}`;
+}
+
+export function isValidOggSBlob(bytes: Uint8Array): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < MIN_OGG_PAGE_HEADER_BYTES) {
+    return false;
+  }
+  for (let i = 0; i < OGG_MAGIC.length; i += 1) {
+    if (bytes[i] !== OGG_MAGIC[i]) return false;
+  }
+  // stream_structure_version must be 0x00 per RFC 3533
+  if (bytes[4] !== 0x00) return false;
+  const pageSegments = bytes[26]!;
+  return bytes.byteLength >= 27 + pageSegments;
+}
+
+function assertValidLectureId(lectureId: string): string {
+  if (typeof lectureId !== 'string' || !ENTITY_ID_REGEX.test(lectureId)) {
+    throw new CloudSyncError({
+      status: 400,
+      hostErrorCode: 'VALIDATION_ERROR',
+      reason: 'INVALID_INPUT',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+    });
+  }
+  return lectureId;
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    let part = '';
+    for (let j = 0; j < slice.byteLength; j += 1) {
+      part += String.fromCharCode(slice[j]!);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+async function readResponseBytesLimited(
+  response: Response,
+  maxBytes: number,
+  tooLargeReason: CloudSyncErrorReason,
+  tooLargeMessage: string,
+): Promise<Uint8Array> {
+  const lenHeader = response.headers.get('content-length');
+  if (lenHeader !== null && /^\d+$/.test(lenHeader.trim())) {
+    const declared = Number.parseInt(lenHeader.trim(), 10);
+    if (Number.isSafeInteger(declared) && declared > maxBytes) {
+      throw new CloudSyncError({
+        status: 413,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: tooLargeReason,
+        userMessage: tooLargeMessage,
+      });
+    }
+  }
+
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new CloudSyncError({
+        status: 413,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: tooLargeReason,
+        userMessage: tooLargeMessage,
+      });
+    }
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new CloudSyncError({
+          status: 413,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: tooLargeReason,
+          userMessage: tooLargeMessage,
+        });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function parseContentRangeTotal(header: string | null): number | null {
+  if (!header) return null;
+  const match = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(header.trim());
+  if (!match || !match[1]) return null;
+  const total = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+}
+
+export interface CloudSyncClientOptions {
+  baseUrl: string;
+  /**
+   * In-memory bearer token callback. Never persisted to persistent browser storage or Service Worker cache.
+   */
+  getAuthToken?: () => string | null | Promise<string | null>;
+  /**
+   * Enable HttpOnly cookie auth (`credentials: 'include'`) when no in-memory bearer token is returned.
+   */
+  useCookieAuth?: boolean;
+  fetchFn?: typeof fetch;
+  maxAudioBytes?: number;
+}
+
+/**
+ * Zero-trust browser/worker HTTP client speaking to Keyleaf's `cloud-backbone/worker/` routes:
+ * - `POST /v1/sync/ops` & `GET /v1/sync/ops`
+ * - `POST /v1/sync/rebalance`
+ * - `PUT /v1/audio/:lectureId` (OggS verified before send) & `GET /v1/audio/:lectureId` (HTTP Range)
+ * - `POST /v1/synthesis/:action` (`ask`, `polish`, `rebuild`, `chunk_synthesis`)
+ *
+ * Security invariants:
+ * - Enforces HTTPS-only base URL (strict `http://127.0.0.1` / `http://localhost` dev exception only)
+ * - Holds auth token strictly via in-memory callback (zero persistent browser storage access)
+ * - Uses `redirect: 'error'` and `cache: 'no-store'` on every request
+ * - Maps 409 CONFLICT (`user_locked`) and all HTTP/network failures into jargon-free user copy
+ */
+export class CloudSyncClient {
+  readonly baseUrl: string;
+  private readonly getAuthToken?: () => string | null | Promise<string | null>;
+  private readonly useCookieAuth: boolean;
+  private readonly fetchFn: typeof fetch;
+  private readonly maxAudioBytes: number;
+
+  constructor(options: CloudSyncClientOptions) {
+    this.baseUrl = validateCloudBaseUrl(options.baseUrl);
+    this.getAuthToken = options.getAuthToken;
+    this.useCookieAuth = options.useCookieAuth ?? false;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.maxAudioBytes = options.maxAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES;
+  }
+
+  async pushOps(ops: readonly CloudSyncOpInput[], signal?: AbortSignal): Promise<CloudPushOpsResponse> {
+    if (!Array.isArray(ops) || ops.length === 0 || ops.length > MAX_PUSH_BATCH_SIZE) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+
+    const res = await this.authorizedFetch('/v1/sync/ops', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ops }),
+      signal,
+    });
+    const parsed = await this.parseJsonResponse<{
+      results?: CloudSyncOpResult[];
+      shouldRebalanceLectureIds?: string[];
+    }>(res);
+
+    const results = Array.isArray(parsed.results) ? parsed.results : [];
+    const shouldRebalanceLectureIds = Array.isArray(parsed.shouldRebalanceLectureIds)
+      ? parsed.shouldRebalanceLectureIds
+      : [];
+    const lockedConflicts = results.filter(
+      (r) => r.outcome === 'CONFLICT' && r.conflictReason === 'USER_LOCKED',
+    );
+    return { results, shouldRebalanceLectureIds, lockedConflicts };
+  }
+
+  async pullOps(
+    afterSeq = 0,
+    limit = 100,
+    signal?: AbortSignal,
+  ): Promise<CloudPullOpsResponse> {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+    const safeLimit = Number.isSafeInteger(limit)
+      ? Math.max(1, Math.min(MAX_PULL_LIMIT, limit))
+      : 100;
+
+    const res = await this.authorizedFetch(
+      `/v1/sync/ops?afterSeq=${afterSeq}&limit=${safeLimit}`,
+      {
+        method: 'GET',
+        signal,
+      },
+    );
+    return this.parseJsonResponse<CloudPullOpsResponse>(res);
+  }
+
+  async rebalanceLecture(lectureId: string, signal?: AbortSignal): Promise<CloudRebalanceResponse> {
+    const safeId = assertValidLectureId(lectureId);
+    const res = await this.authorizedFetch('/v1/sync/rebalance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lectureId: safeId }),
+      signal,
+    });
+    return this.parseJsonResponse<CloudRebalanceResponse>(res);
+  }
+
+  async uploadAudio(
+    lectureId: string,
+    oggBytes: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<CloudAudioUploadMetadata> {
+    const safeId = assertValidLectureId(lectureId);
+    if (!isValidOggSBlob(oggBytes)) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_AUDIO',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO,
+      });
+    }
+    if (oggBytes.byteLength > this.maxAudioBytes) {
+      throw new CloudSyncError({
+        status: 413,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'AUDIO_TOO_LARGE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+      });
+    }
+
+    const bodyCopy = new Uint8Array(oggBytes.byteLength);
+    bodyCopy.set(oggBytes);
+
+    const res = await this.authorizedFetch(`/v1/audio/${safeId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'audio/ogg' },
+      body: bodyCopy,
+      signal,
+    });
+    return this.parseJsonResponse<CloudAudioUploadMetadata>(res);
+  }
+
+  async downloadAudio(
+    lectureId: string,
+    range?: CloudAudioByteRange,
+    signal?: AbortSignal,
+  ): Promise<CloudAudioDownloadResult> {
+    const safeId = assertValidLectureId(lectureId);
+    const headers: Record<string, string> = {};
+    if (range !== undefined) {
+      if (!Number.isSafeInteger(range.start) || range.start < 0) {
+        throw new CloudSyncError({
+          status: 416,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'AUDIO_RANGE_INVALID',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_RANGE_INVALID,
+        });
+      }
+      if (range.end !== undefined) {
+        if (!Number.isSafeInteger(range.end) || range.end < range.start) {
+          throw new CloudSyncError({
+            status: 416,
+            hostErrorCode: 'VALIDATION_ERROR',
+            reason: 'AUDIO_RANGE_INVALID',
+            userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_RANGE_INVALID,
+          });
+        }
+        headers['Range'] = `bytes=${range.start}-${range.end}`;
+      } else {
+        headers['Range'] = `bytes=${range.start}-`;
+      }
+    }
+
+    const res = await this.authorizedFetch(`/v1/audio/${safeId}`, {
+      method: 'GET',
+      headers,
+      signal,
+    });
+
+    if (res.status !== 200 && res.status !== 206) {
+      throw new CloudSyncError({
+        status: res.status,
+        hostErrorCode: 'INTERNAL_ERROR',
+        reason: 'INTERNAL_ERROR',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+      });
+    }
+
+    const expectedRangeCap =
+      res.status === 206 && range !== undefined && range.end !== undefined
+        ? Math.min(this.maxAudioBytes, range.end - range.start + 1)
+        : this.maxAudioBytes;
+
+    const bytes = await readResponseBytesLimited(
+      res,
+      expectedRangeCap,
+      'AUDIO_TOO_LARGE',
+      CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+    );
+    const contentRange = res.headers.get('content-range');
+    return {
+      lectureId: safeId,
+      bytes,
+      status: res.status === 206 ? 206 : 200,
+      contentRange,
+      totalBytes: parseContentRangeTotal(contentRange) ?? (res.status === 200 ? bytes.byteLength : null),
+      etag: res.headers.get('etag'),
+    };
+  }
+
+  async runSynthesis(
+    action: CloudSynthesisAction,
+    request: CloudSynthesisRequest,
+    signal?: AbortSignal,
+  ): Promise<CloudSynthesisResult> {
+    if (!VALID_SYNTHESIS_ACTIONS.has(action)) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+    const safeLectureId = assertValidLectureId(request.lectureId);
+    if (action === 'ask' && (!request.question || request.question.trim().length === 0)) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+
+    let audioOggBase64: string | undefined;
+    if (request.audioOggBytes !== undefined) {
+      if (!isValidOggSBlob(request.audioOggBytes)) {
+        throw new CloudSyncError({
+          status: 400,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'INVALID_AUDIO',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO,
+        });
+      }
+      if (request.audioOggBytes.byteLength > this.maxAudioBytes) {
+        throw new CloudSyncError({
+          status: 413,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'AUDIO_TOO_LARGE',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+        });
+      }
+      audioOggBase64 = encodeBytesToBase64(request.audioOggBytes);
+    }
+
+    // Never forward upstreamUrl from the client (server pins upstream provider hosts).
+    const payload = {
+      lectureId: safeLectureId,
+      provider: request.provider,
+      model: request.model,
+      audioOggBase64,
+      transcriptHint: request.transcriptHint,
+      fullTranscript: request.fullTranscript,
+      question: request.question,
+      courseGlossary: request.courseGlossary,
+      preferences: request.preferences,
+      existingBlocks: request.existingBlocks,
+    };
+
+    const res = await this.authorizedFetch(`/v1/synthesis/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    return this.parseJsonResponse<CloudSynthesisResult>(res);
+  }
+
+  private async resolveAuthHeader(): Promise<{
+    authorization?: string;
+    credentials: RequestCredentials;
+  }> {
+    const rawToken = this.getAuthToken ? await this.getAuthToken() : null;
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (token.length > 0) {
+      // Strictly allow visible ASCII non-whitespace (0x21..0x7E) to prevent header injection or Fetch TypeError.
+      if (!/^[\x21-\x7e]+$/.test(token)) {
+        throw new CloudSyncError({
+          status: 401,
+          hostErrorCode: 'PERMISSION_DENIED',
+          reason: 'AUTH_REQUIRED',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
+        });
+      }
+      return {
+        authorization: `Bearer ${token}`,
+        credentials: 'omit',
+      };
+    }
+
+    if (this.useCookieAuth) {
+      return { credentials: 'include' };
+    }
+
+    throw new CloudSyncError({
+      status: 401,
+      hostErrorCode: 'PERMISSION_DENIED',
+      reason: 'AUTH_REQUIRED',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
+    });
+  }
+
+  private async authorizedFetch(
+    path: string,
+    init: {
+      method: 'GET' | 'POST' | 'PUT';
+      headers?: Record<string, string>;
+      body?: BodyInit;
+      signal?: AbortSignal;
+    },
+  ): Promise<Response> {
+    const auth = await this.resolveAuthHeader();
+    const headers = new Headers(init.headers);
+    if (auth.authorization) {
+      headers.set('Authorization', auth.authorization);
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method: init.method,
+        headers,
+        body: init.body,
+        cache: 'no-store',
+        redirect: 'error',
+        credentials: auth.credentials,
+        signal: init.signal,
+      });
+    } catch {
+      throw new CloudSyncError({
+        status: 0,
+        hostErrorCode: 'NETWORK_ERROR',
+        reason: 'NETWORK_UNAVAILABLE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.NETWORK_UNAVAILABLE,
+      });
+    }
+
+    if (!response.ok) {
+      throw await this.mapHttpErrorResponse(response);
+    }
+
+    return response;
+  }
+
+  private async parseJsonResponse<T>(response: Response): Promise<T> {
+    const bytes = await readResponseBytesLimited(
+      response,
+      DEFAULT_MAX_JSON_RESPONSE_BYTES,
+      'INTERNAL_ERROR',
+      CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+    );
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return JSON.parse(text) as T;
+    } catch {
+      throw new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'INTERNAL_ERROR',
+        reason: 'INTERNAL_ERROR',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+      });
+    }
+  }
+
+  private async mapHttpErrorResponse(response: Response): Promise<CloudSyncError> {
+    const remoteCodes: string[] = [];
+    try {
+      const bytes = await readResponseBytesLimited(
+        response,
+        64 * 1024,
+        'INTERNAL_ERROR',
+        CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+      );
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+        error?: { code?: unknown; reason?: unknown };
+        code?: unknown;
+        conflictReason?: unknown;
+      };
+      for (const candidate of [
+        parsed?.error?.code,
+        parsed?.error?.reason,
+        parsed?.conflictReason,
+        parsed?.code,
+      ]) {
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+          remoteCodes.push(candidate.trim().toUpperCase());
+        }
+      }
+    } catch {
+      // Never leak raw server error body into user copy
+    }
+
+    if (response.status === 409) {
+      const isUserLocked = remoteCodes.some(
+        (code) => code === 'USER_LOCKED' || code === 'SYNC_ITEM_LOCKED' || code.includes('LOCKED'),
+      );
+      return new CloudSyncError({
+        status: 409,
+        hostErrorCode: 'CONFLICT',
+        reason: isUserLocked ? 'USER_LOCKED' : 'CONFLICT',
+        userMessage: isUserLocked
+          ? CLOUD_SYNC_USER_MESSAGES.CONFLICT_USER_LOCKED
+          : CLOUD_SYNC_USER_MESSAGES.CONFLICT_STALE,
+        isUserLocked,
+      });
+    }
+
+    if (response.status === 401) {
+      return new CloudSyncError({
+        status: 401,
+        hostErrorCode: 'PERMISSION_DENIED',
+        reason: 'AUTH_REQUIRED',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
+      });
+    }
+    if (response.status === 403) {
+      return new CloudSyncError({
+        status: 403,
+        hostErrorCode: 'PERMISSION_DENIED',
+        reason: 'FORBIDDEN',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.FORBIDDEN,
+      });
+    }
+    if (response.status === 404) {
+      return new CloudSyncError({
+        status: 404,
+        hostErrorCode: 'NOT_FOUND',
+        reason: 'NOT_FOUND',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.NOT_FOUND,
+      });
+    }
+    if (response.status === 413) {
+      return new CloudSyncError({
+        status: 413,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'AUDIO_TOO_LARGE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+      });
+    }
+    if (response.status === 416) {
+      return new CloudSyncError({
+        status: 416,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'AUDIO_RANGE_INVALID',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_RANGE_INVALID,
+      });
+    }
+    if (response.status === 400 || response.status === 415 || response.status === 422) {
+      const isAudioErr = remoteCodes.some((code) => code.includes('AUDIO'));
+      return new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: isAudioErr ? 'INVALID_AUDIO' : 'INVALID_INPUT',
+        userMessage: isAudioErr
+          ? CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO
+          : CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      return new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'NETWORK_ERROR',
+        reason: 'SERVICE_UNAVAILABLE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.SERVICE_UNAVAILABLE,
+      });
+    }
+
+    return new CloudSyncError({
+      status: response.status,
+      hostErrorCode: 'INTERNAL_ERROR',
+      reason: 'INTERNAL_ERROR',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+    });
+  }
+}
