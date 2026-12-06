@@ -1295,11 +1295,11 @@ export async function exportPcLectureMarkdown(
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const safeName = (lecture?.title ?? 'lecture-notes')
+    const safeName = (lecture?.title ?? 'keyleaf-notes')
       .toLowerCase()
       .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
       .replace(/^-+|-+$/g, '');
-    a.download = `${safeName || 'lecture-notes'}.md`;
+    a.download = `${safeName || 'keyleaf-notes'}.md`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

@@ -1,8 +1,8 @@
-# VoiceNote — Living AI Lecture Notebook
+# Keyleaf — Living AI Lecture Notebook
 
 [![CI Gate](https://github.com/Chouwzi/VoiceNote/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Chouwzi/VoiceNote/actions/workflows/ci.yml)
 
-**VoiceNote** is a realtime, bilingual (Vietnamese + English) AI lecture notebook combining classroom audio capture, acoustic DSP/VAD, streaming AI structured notes (TipTap + KaTeX + Shiki), and live/post-session interactive Q&A across four integrated surfaces.
+**Keyleaf** is a realtime, bilingual (Vietnamese + English) AI lecture notebook combining classroom audio capture, acoustic DSP/VAD, streaming AI structured notes (TipTap + KaTeX + Shiki), and live/post-session interactive Q&A across four integrated surfaces.
 
 ---
 

@@ -134,7 +134,7 @@ class PermissionHelper(
             }
             AlertDialog.Builder(ContextThemeWrapper(activity, dialogTheme))
                 .setTitle("Microphone access needed")
-                .setMessage("Allow microphone access so the app can listen to your lecture.")
+                .setMessage("Allow microphone access so Keyleaf can listen to your lecture.")
                 .setPositiveButton("Allow") { _, _ ->
                     launchNeededPermissions(needed)
                 }

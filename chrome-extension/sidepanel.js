@@ -135,7 +135,7 @@
       } else if (callStatus.inCall) {
         callBadgeEl.textContent = 'Active Google Meet call';
       } else {
-        callBadgeEl.textContent = 'Lecture Notes';
+        callBadgeEl.textContent = 'Google Meet';
       }
     }
 
@@ -268,7 +268,7 @@
         if (offlineSection) offlineSection.hidden = false;
         if (offlineDescEl) {
           offlineDescEl.textContent =
-            'Run the local web workspace on port 5173, then reconnect below.';
+            'Run the local Keyleaf workspace on port 5173, then reconnect below.';
         }
       }
     }

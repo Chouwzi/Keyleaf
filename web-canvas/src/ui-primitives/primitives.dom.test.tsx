@@ -12,6 +12,8 @@ import {
   CustomSwitch,
   CustomTextarea,
   Icon,
+  KEYLEAF_MARK_PATH,
+  KeyleafLogo,
   Popover,
   SegmentedControl,
 } from './index';
@@ -76,6 +78,39 @@ describe('ui-primitives', () => {
     expect(svg).not.toBeNull();
     expect(svg?.getAttribute('stroke-width')).toBe('1.5');
     expect(svg?.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('KeyleafLogo renders the exact Golden Keyleaf path with accessible wordmark and mark-only modes', () => {
+    const el = mount(
+      <div>
+        <KeyleafLogo size={22} />
+        <KeyleafLogo size={32} showWordmark={false} />
+        <KeyleafLogo size={18} showWordmark={false} tone="monochrome" decorative />
+      </div>,
+    );
+
+    const logos = el.querySelectorAll('[data-brand-logo="keyleaf"]');
+    expect(logos).toHaveLength(3);
+
+    // 1. Horizontal lockup: decorative SVG mark + Title Case Keyleaf wordmark + brand token fill
+    const lockupSvg = logos[0]?.querySelector('svg');
+    const lockupPath = lockupSvg?.querySelector('path');
+    expect(lockupSvg?.getAttribute('viewBox')).toBe('0 0 512 512');
+    expect(lockupSvg?.getAttribute('aria-hidden')).toBe('true');
+    expect(lockupPath?.getAttribute('d')).toBe(KEYLEAF_MARK_PATH);
+    expect(lockupPath?.getAttribute('fill')).toBe('var(--accent-text)');
+    expect(logos[0]?.textContent).toBe('Keyleaf');
+
+    // 2. Mark-only non-decorative mode: accessible role="img" and aria-label="Keyleaf"
+    const markOnlySvg = logos[1]?.querySelector('svg');
+    expect(markOnlySvg?.getAttribute('role')).toBe('img');
+    expect(markOnlySvg?.getAttribute('aria-label')).toBe('Keyleaf');
+    expect(markOnlySvg?.getAttribute('aria-hidden')).toBeNull();
+
+    // 3. Monochrome decorative mode: currentColor fill and aria-hidden
+    const monoSvg = logos[2]?.querySelector('svg');
+    expect(monoSvg?.getAttribute('aria-hidden')).toBe('true');
+    expect(monoSvg?.querySelector('path')?.getAttribute('fill')).toBe('currentColor');
   });
 
   it('CustomInput and CustomTextarea associate labels, errors, allow paste, and toggle reveal', () => {
