@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   handleAiProxyRequest,
+  isAllowedProxyRequestOrigin,
   pcAiProxyPlugin,
   validateAiProxyTargetUrl,
 } from '../../../vite.config';
@@ -168,9 +169,19 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
       'http://0xa9fea9fe/latest/meta-data/',
       'http://2852039166/latest/meta-data/',
       'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[::ffff:0:169.254.169.254]/latest/meta-data/',
+      'http://[::169.254.169.254]/latest/meta-data/',
+      'http://[64:ff9b::169.254.169.254]/latest/meta-data/',
+      'http://[64:ff9b:1::169.254.169.254]/latest/meta-data/',
+      'http://[2002:a9fe:a9fe::1]/latest/meta-data/',
       'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://[fec0::1]/v1',
       'http://metadata.google.internal/computeMetadata/v1/',
+      'http://metadata.google.internal../computeMetadata/v1/',
+      'http://sub.metadata.google.internal/computeMetadata/v1/',
       'http://metadata.goog/computeMetadata/v1/',
+      'http://foo.metadata.goog/computeMetadata/v1/',
+      'http://foo.instance-data.ec2.internal/latest/meta-data/',
       'http://100.100.100.200/latest/meta-data/',
       'http://192.0.0.192/opc/v2/instance/',
       'http://[fe80::1]/v1',
@@ -189,7 +200,32 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     }
 
     expect(validateAiProxyTargetUrl('http://127.0.0.1:8045/v1/chat/completions').ok).toBe(true);
+    expect(validateAiProxyTargetUrl('http://[::1]:8045/v1/chat/completions').ok).toBe(true);
     expect(validateAiProxyTargetUrl('https://api.openai.com/v1/chat/completions').ok).toBe(true);
+
+    // Cross-site CSRF->SSRF guard via Origin / Sec-Fetch-Site headers
+    expect(isAllowedProxyRequestOrigin(undefined)).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin' })).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ origin: 'http://localhost:4173', 'sec-fetch-site': 'same-origin' })).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ origin: 'http://[::1]:5173' })).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ 'sec-fetch-site': 'cross-site' })).toBe(false);
+    expect(isAllowedProxyRequestOrigin({ origin: 'https://evil.example' })).toBe(false);
+    expect(isAllowedProxyRequestOrigin({ origin: 'null' })).toBe(false);
+
+    const crossSiteCases: Array<Record<string, string>> = [
+      { 'sec-fetch-site': 'cross-site', origin: 'http://127.0.0.1:5173' },
+      { origin: 'https://attacker.example' },
+      { origin: 'null' },
+    ];
+    for (const reqHeaders of crossSiteCases) {
+      const fakeFetch = vi.fn();
+      const { req, res, state } = makeMockProxyPair();
+      (req as unknown as { headers: Record<string, string> }).headers = reqHeaders;
+      handleAiProxyRequest(req, res, vi.fn(), fakeFetch as unknown as typeof fetch);
+      expect(state.resEnded).toBe(true);
+      expect(res.statusCode).toBe(403);
+      expect(fakeFetch).not.toHaveBeenCalled();
+    }
   });
 
   it('mounts /__ai_proxy in dev configureServer and gates configurePreviewServer behind E2E_ALLOW_LOCAL_AI_PROXY=1', () => {
