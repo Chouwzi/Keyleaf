@@ -13,9 +13,11 @@ import { HighlightMark } from './extensions/HighlightMark';
 import { InlineMathNode } from './extensions/InlineMathNode';
 import { MathBlockNode } from './extensions/MathBlockNode';
 import { createStarterExtension } from './extensions/starterConfig';
+import { TableBlockNode } from './extensions/TableBlockNode';
 import { TelexGuardExtension } from './extensions/telexGuard';
 import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorThemeContext } from './extensions/useEditorTheme';
+import { VisualBlockNode } from './extensions/VisualBlockNode';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -121,6 +123,15 @@ export function buildLivingEditorExtensions(options: {
     }),
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
+    }),
+    TableBlockNode.configure({
+      onSeekAudio: options.onSeekAudio,
+      onEditBlock: options.onEditBlock,
+    }),
+    VisualBlockNode.configure({
+      onSeekAudio: options.onSeekAudio,
+      getTheme: options.getTheme,
+      onEditBlock: options.onEditBlock,
     }),
   ];
 }

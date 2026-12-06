@@ -2,6 +2,7 @@ import type { Editor, JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
 import { normalizeHighlightColor, type HighlightColor } from '../extensions/HighlightMark';
+import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
   /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
@@ -462,6 +463,15 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
       };
     }
     case 'paragraph': {
+      if (isMarkdownTable(block.contentMd)) {
+        return {
+          type: 'tableBlock',
+          attrs: {
+            ...metaAttrs,
+            markdown: block.contentMd,
+          },
+        };
+      }
       const inline = parseInlineMarkdown(block.contentMd);
       return {
         type: 'paragraph',
@@ -492,7 +502,18 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
         ...(inline.length > 0 ? { content: inline } : {}),
       };
     }
-    case 'code':
+    case 'code': {
+      const visualKind = block.codeLang?.trim().toLowerCase();
+      if (visualKind === 'svg' || visualKind === 'chart') {
+        return {
+          type: 'visualBlock',
+          attrs: {
+            ...metaAttrs,
+            kind: visualKind,
+            source: block.contentMd,
+          },
+        };
+      }
       return {
         type: 'codeBlock',
         attrs: {
@@ -501,6 +522,7 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
           code: block.contentMd,
         },
       };
+    }
     case 'math':
       return {
         type: 'mathBlock',
@@ -607,6 +629,20 @@ export function extractBlockContentMd(node: ProseMirrorNode): {
       return { type: 'divider', contentMd: '', codeLang: null };
     case 'audioBookmark':
       return { type: 'audio_bookmark', contentMd: String(node.attrs.note ?? ''), codeLang: null };
+    case 'tableBlock':
+      return {
+        type: 'paragraph',
+        contentMd: String(node.attrs.markdown ?? ''),
+        codeLang: null,
+      };
+    case 'visualBlock': {
+      const kind = node.attrs.kind === 'chart' ? 'chart' : 'svg';
+      return {
+        type: 'code',
+        contentMd: String(node.attrs.source ?? ''),
+        codeLang: kind,
+      };
+    }
     default:
       return { type: 'paragraph', contentMd: serializeProseMirrorInline(node), codeLang: null };
   }

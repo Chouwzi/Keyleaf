@@ -13,6 +13,8 @@ export const BLOCK_SCHEMA_TYPES = [
   'codeBlock',
   'mathBlock',
   'audioBookmark',
+  'tableBlock',
+  'visualBlock',
 ] as const;
 
 export interface BlockSchemaOptions {
