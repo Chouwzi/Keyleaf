@@ -196,7 +196,11 @@ CREATE TABLE public.sync_ops (
   rebalance_epoch integer CHECK (rebalance_epoch IS NULL OR rebalance_epoch >= 0),
   payload jsonb NOT NULL DEFAULT '{}'::jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT sync_ops_user_client_op_unique UNIQUE (user_id, client_op_id)
+  CONSTRAINT sync_ops_user_client_op_unique UNIQUE (user_id, client_op_id),
+  CONSTRAINT sync_ops_reserved_rebalance_prefix CHECK (
+    (actor = 'system_rebalance' AND client_op_id LIKE 'rebalance:%')
+    OR (actor <> 'system_rebalance' AND client_op_id NOT LIKE 'rebalance:%')
+  )
 );
 
 CREATE INDEX idx_sync_ops_user_seq

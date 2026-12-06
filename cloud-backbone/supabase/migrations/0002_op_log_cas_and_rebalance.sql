@@ -60,6 +60,24 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Helper 3: Safe JSONB non-negative integer check (avoids uncaught 22P02 casts)
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.is_valid_optional_non_negative_bigint(p_payload jsonb, p_key text)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+  SELECT CASE
+    WHEN p_payload IS NULL OR NOT (p_payload ? p_key) OR p_payload->p_key = 'null'::jsonb THEN true
+    WHEN jsonb_typeof(p_payload->p_key) = 'number'
+      AND (p_payload->>p_key) ~ '^[0-9]{1,18}$' THEN true
+    ELSE false
+  END;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- RPC 1: apply_sync_op — Idempotent Op-Log Sync with Single-Source user_locked CAS
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.apply_sync_op(
@@ -97,6 +115,13 @@ DECLARE
   v_needs_rebalance boolean := false;
   v_target_status text;
   v_updated_at bigint;
+  v_audio_start_ms bigint;
+  v_audio_end_ms bigint;
+  v_superseded_by text;
+  v_block_type text;
+  v_callout_kind text;
+  v_code_lang text;
+  v_replacement jsonb;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Authentication required' USING ERRCODE = '28000';
@@ -104,6 +129,11 @@ BEGIN
 
   IF p_client_op_id IS NULL OR char_length(p_client_op_id) < 1 OR char_length(p_client_op_id) > 128 THEN
     RAISE EXCEPTION 'Invalid client_op_id' USING ERRCODE = '22023';
+  END IF;
+
+  -- Reserve 'rebalance:' prefix exclusively for server-side rebalance_lecture_sort_keys.
+  IF p_client_op_id LIKE 'rebalance:%' THEN
+    RAISE EXCEPTION 'Reserved client_op_id prefix' USING ERRCODE = '42501';
   END IF;
 
   IF p_entity_id IS NULL OR char_length(p_entity_id) < 1 OR char_length(p_entity_id) > 128 THEN
@@ -162,9 +192,40 @@ BEGIN
     RETURN;
   END IF;
 
+  IF p_payload IS NULL OR jsonb_typeof(p_payload) <> 'object' THEN
+    RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, NULL::integer, 'INVALID_PAYLOAD'::text, false;
+    RETURN;
+  END IF;
+
+  -- Guard numeric JSONB fields before ::bigint casts to prevent uncaught 22P02 errors.
+  IF NOT public.is_valid_optional_non_negative_bigint(p_payload, 'updatedAt')
+     OR NOT public.is_valid_optional_non_negative_bigint(p_payload, 'audioStartMs')
+     OR NOT public.is_valid_optional_non_negative_bigint(p_payload, 'audioEndMs') THEN
+    RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, NULL::integer, 'INVALID_PAYLOAD'::text, false;
+    RETURN;
+  END IF;
+
   v_updated_at := COALESCE((p_payload->>'updatedAt')::bigint, v_now_ms);
-  IF v_updated_at < 0 THEN
-    v_updated_at := v_now_ms;
+
+  -- Validate optional string/enum fields shared across block ops.
+  IF (p_payload ? 'contentMd' AND p_payload->'contentMd' <> 'null'::jsonb AND jsonb_typeof(p_payload->'contentMd') <> 'string')
+     OR (p_payload ? 'codeLang' AND p_payload->'codeLang' <> 'null'::jsonb AND (jsonb_typeof(p_payload->'codeLang') <> 'string' OR char_length(p_payload->>'codeLang') > 40))
+     OR (p_payload ? 'type' AND p_payload->'type' <> 'null'::jsonb AND (jsonb_typeof(p_payload->'type') <> 'string' OR (p_payload->>'type') NOT IN ('h1','h2','h3','paragraph','bullet','numbered','callout','code','math','divider','audio_bookmark')))
+     OR (p_payload ? 'status' AND p_payload->'status' <> 'null'::jsonb AND (jsonb_typeof(p_payload->'status') <> 'string' OR (p_payload->>'status') NOT IN ('draft','stable','retracted','user_locked')))
+     OR (p_payload ? 'calloutKind' AND p_payload->'calloutKind' <> 'null'::jsonb AND (jsonb_typeof(p_payload->'calloutKind') <> 'string' OR (p_payload->>'calloutKind') NOT IN ('definition','warning','exam_tip','note'))) THEN
+    RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, NULL::integer, 'INVALID_PAYLOAD'::text, false;
+    RETURN;
+  END IF;
+
+  IF p_payload ? 'supersededBy' AND p_payload->'supersededBy' <> 'null'::jsonb THEN
+    IF jsonb_typeof(p_payload->'supersededBy') <> 'string'
+       OR (p_payload->>'supersededBy') !~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' THEN
+      RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, NULL::integer, 'INVALID_PAYLOAD'::text, false;
+      RETURN;
+    END IF;
+    v_superseded_by := p_payload->>'supersededBy';
+  ELSE
+    v_superseded_by := NULL;
   END IF;
 
   -- 3. Execute block op with single-source user_locked & revision CAS
@@ -172,6 +233,13 @@ BEGIN
     v_sort_key := p_payload->>'sortKey';
     IF v_sort_key IS NULL OR NOT public.is_valid_fractional_key(v_sort_key) THEN
       RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, NULL::integer, 'INVALID_SORT_KEY'::text, false;
+      RETURN;
+    END IF;
+
+    v_audio_start_ms := COALESCE((p_payload->>'audioStartMs')::bigint, 0);
+    v_audio_end_ms := COALESCE((p_payload->>'audioEndMs')::bigint, v_audio_start_ms);
+    IF v_audio_end_ms < v_audio_start_ms THEN
+      RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, NULL::integer, 'INVALID_PAYLOAD'::text, false;
       RETURN;
     END IF;
 
@@ -216,8 +284,8 @@ BEGIN
       COALESCE(p_payload->>'contentMd', ''),
       p_payload->>'codeLang',
       p_payload->>'calloutKind',
-      COALESCE((p_payload->>'audioStartMs')::bigint, 0),
-      COALESCE((p_payload->>'audioEndMs')::bigint, COALESCE((p_payload->>'audioStartMs')::bigint, 0)),
+      v_audio_start_ms,
+      v_audio_end_ms,
       v_target_status,
       NULL,
       1,
@@ -274,7 +342,7 @@ BEGIN
     ELSIF p_op_kind = 'retract_block' THEN
       UPDATE public.note_blocks
       SET status = 'retracted',
-          superseded_by = p_payload->>'supersededBy',
+          superseded_by = v_superseded_by,
           revision = v_next_rev,
           updated_at = v_updated_at
       WHERE user_id = v_uid
@@ -304,6 +372,17 @@ BEGIN
       v_needs_rebalance := char_length(v_sort_key) > 48;
     ELSE
       -- update_block
+      v_audio_start_ms := COALESCE((p_payload->>'audioStartMs')::bigint, v_block.audio_start_ms);
+      IF p_payload ? 'audioEndMs' AND p_payload->'audioEndMs' <> 'null'::jsonb THEN
+        v_audio_end_ms := (p_payload->>'audioEndMs')::bigint;
+        IF v_audio_end_ms < v_audio_start_ms THEN
+          RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, v_block.revision, 'INVALID_PAYLOAD'::text, false;
+          RETURN;
+        END IF;
+      ELSE
+        v_audio_end_ms := GREATEST(v_audio_start_ms, v_block.audio_end_ms);
+      END IF;
+
       v_target_status := COALESCE(p_payload->>'status', v_block.status);
       IF p_actor = 'ai_synthesis' AND v_target_status = 'user_locked' THEN
         v_target_status := v_block.status;
@@ -314,8 +393,8 @@ BEGIN
           content_md = COALESCE(p_payload->>'contentMd', v_block.content_md),
           code_lang = CASE WHEN p_payload ? 'codeLang' THEN p_payload->>'codeLang' ELSE v_block.code_lang END,
           callout_kind = CASE WHEN p_payload ? 'calloutKind' THEN p_payload->>'calloutKind' ELSE v_block.callout_kind END,
-          audio_start_ms = COALESCE((p_payload->>'audioStartMs')::bigint, v_block.audio_start_ms),
-          audio_end_ms = COALESCE((p_payload->>'audioEndMs')::bigint, v_block.audio_end_ms),
+          audio_start_ms = v_audio_start_ms,
+          audio_end_ms = v_audio_end_ms,
           sort_key = v_sort_key,
           status = v_target_status,
           revision = v_next_rev,
@@ -349,8 +428,14 @@ BEGIN
       RETURN;
     END IF;
 
-    v_replacement_id := p_payload->'replacement'->>'id';
-    v_replacement_sort_key := COALESCE(p_payload->'replacement'->>'sortKey', v_block.sort_key);
+    v_replacement := p_payload->'replacement';
+    IF v_replacement IS NULL OR jsonb_typeof(v_replacement) <> 'object' THEN
+      RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, v_block.revision, 'INVALID_REPLACEMENT_ID'::text, false;
+      RETURN;
+    END IF;
+
+    v_replacement_id := v_replacement->>'id';
+    v_replacement_sort_key := COALESCE(v_replacement->>'sortKey', v_block.sort_key);
 
     IF v_replacement_id IS NULL OR v_replacement_id !~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' THEN
       RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, v_block.revision, 'INVALID_REPLACEMENT_ID'::text, false;
@@ -371,6 +456,32 @@ BEGIN
       RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, v_block.revision, 'INVALID_SORT_KEY'::text, false;
       RETURN;
     END IF;
+
+    IF NOT public.is_valid_optional_non_negative_bigint(v_replacement, 'audioStartMs')
+       OR NOT public.is_valid_optional_non_negative_bigint(v_replacement, 'audioEndMs')
+       OR (v_replacement ? 'contentMd' AND v_replacement->'contentMd' <> 'null'::jsonb AND jsonb_typeof(v_replacement->'contentMd') <> 'string')
+       OR (v_replacement ? 'codeLang' AND v_replacement->'codeLang' <> 'null'::jsonb AND (jsonb_typeof(v_replacement->'codeLang') <> 'string' OR char_length(v_replacement->>'codeLang') > 40))
+       OR (v_replacement ? 'type' AND v_replacement->'type' <> 'null'::jsonb AND (jsonb_typeof(v_replacement->'type') <> 'string' OR (v_replacement->>'type') NOT IN ('h1','h2','h3','paragraph','bullet','numbered','callout','code','math','divider','audio_bookmark')))
+       OR (v_replacement ? 'status' AND v_replacement->'status' <> 'null'::jsonb AND (jsonb_typeof(v_replacement->'status') <> 'string' OR (v_replacement->>'status') NOT IN ('draft','stable','retracted','user_locked')))
+       OR (v_replacement ? 'calloutKind' AND v_replacement->'calloutKind' <> 'null'::jsonb AND (jsonb_typeof(v_replacement->'calloutKind') <> 'string' OR (v_replacement->>'calloutKind') NOT IN ('definition','warning','exam_tip','note'))) THEN
+      RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, v_block.revision, 'INVALID_PAYLOAD'::text, false;
+      RETURN;
+    END IF;
+
+    v_audio_start_ms := COALESCE((v_replacement->>'audioStartMs')::bigint, v_block.audio_start_ms);
+    IF v_replacement ? 'audioEndMs' AND v_replacement->'audioEndMs' <> 'null'::jsonb THEN
+      v_audio_end_ms := (v_replacement->>'audioEndMs')::bigint;
+      IF v_audio_end_ms < v_audio_start_ms THEN
+        RETURN QUERY SELECT 'INVALID'::text, NULL::bigint, v_block.revision, 'INVALID_PAYLOAD'::text, false;
+        RETURN;
+      END IF;
+    ELSE
+      v_audio_end_ms := GREATEST(v_audio_start_ms, v_block.audio_end_ms);
+    END IF;
+
+    v_block_type := COALESCE(v_replacement->>'type', v_block.type);
+    v_code_lang := v_replacement->>'codeLang';
+    v_callout_kind := v_replacement->>'calloutKind';
 
     v_next_rev := v_block.revision + 1;
 
@@ -403,15 +514,15 @@ BEGIN
       v_uid,
       p_lecture_id,
       v_replacement_sort_key,
-      COALESCE(p_payload->'replacement'->>'type', v_block.type),
-      COALESCE(p_payload->'replacement'->>'contentMd', ''),
-      p_payload->'replacement'->>'codeLang',
-      p_payload->'replacement'->>'calloutKind',
-      COALESCE((p_payload->'replacement'->>'audioStartMs')::bigint, v_block.audio_start_ms),
-      COALESCE((p_payload->'replacement'->>'audioEndMs')::bigint, v_block.audio_end_ms),
+      v_block_type,
+      COALESCE(v_replacement->>'contentMd', ''),
+      v_code_lang,
+      v_callout_kind,
+      v_audio_start_ms,
+      v_audio_end_ms,
       CASE
-        WHEN p_actor = 'ai_synthesis' THEN COALESCE(NULLIF(p_payload->'replacement'->>'status', 'user_locked'), 'stable')
-        ELSE COALESCE(p_payload->'replacement'->>'status', 'user_locked')
+        WHEN p_actor = 'ai_synthesis' THEN COALESCE(NULLIF(v_replacement->>'status', 'user_locked'), 'stable')
+        ELSE COALESCE(v_replacement->>'status', 'user_locked')
       END,
       NULL,
       1,
@@ -582,11 +693,13 @@ $$;
 -- Least-privilege execution grants
 REVOKE ALL ON FUNCTION public.is_valid_fractional_key(text) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.encode_base62_fixed(bigint, integer) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.is_valid_optional_non_negative_bigint(jsonb, text) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.apply_sync_op(text, text, text, text, text, jsonb, integer) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.rebalance_lecture_sort_keys(text) FROM PUBLIC, anon;
 
 GRANT EXECUTE ON FUNCTION public.is_valid_fractional_key(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.encode_base62_fixed(bigint, integer) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_valid_optional_non_negative_bigint(jsonb, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.apply_sync_op(text, text, text, text, text, jsonb, integer) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.rebalance_lecture_sort_keys(text) TO authenticated;
 

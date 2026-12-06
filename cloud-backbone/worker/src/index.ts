@@ -66,7 +66,10 @@ function parseAllowedOrigins(env: WorkerEnv): ReadonlySet<string> {
     }
     try {
       const url = new URL(entry);
-      if (url.protocol === 'https:' || url.hostname === '127.0.0.1' || url.hostname === 'localhost') {
+      const isHttps = url.protocol === 'https:';
+      const isLoopbackHttp =
+        url.protocol === 'http:' && (url.hostname === '127.0.0.1' || url.hostname === 'localhost');
+      if ((isHttps || isLoopbackHttp) && url.origin !== 'null') {
         normalized.add(url.origin);
       }
     } catch {
@@ -384,27 +387,33 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
               fetchFn: deps.fetchFn,
             });
 
+          if (body['existingBlocks'] !== undefined && !Array.isArray(body['existingBlocks'])) {
+            throw new CloudApiError(400, 'INVALID_REQUEST');
+          }
+          if (
+            body['preferences'] !== undefined &&
+            (!body['preferences'] ||
+              typeof body['preferences'] !== 'object' ||
+              Array.isArray(body['preferences']))
+          ) {
+            throw new CloudApiError(400, 'INVALID_REQUEST');
+          }
+
           const synthesisInput: SynthesisRequestInput = {
             action: action as SynthesisAction,
             lectureId: typeof body['lectureId'] === 'string' ? body['lectureId'] : '',
             provider: body['provider'] as SynthesisRequestInput['provider'],
-            model: typeof body['model'] === 'string' ? body['model'] : undefined,
-            audioOggBase64:
-              typeof body['audioOggBase64'] === 'string' ? body['audioOggBase64'] : undefined,
-            transcriptHint:
-              typeof body['transcriptHint'] === 'string' ? body['transcriptHint'] : undefined,
-            fullTranscript:
-              typeof body['fullTranscript'] === 'string' ? body['fullTranscript'] : undefined,
-            question: typeof body['question'] === 'string' ? body['question'] : undefined,
-            courseGlossary:
-              typeof body['courseGlossary'] === 'string' ? body['courseGlossary'] : undefined,
-            preferences:
-              body['preferences'] && typeof body['preferences'] === 'object'
-                ? (body['preferences'] as SynthesisRequestInput['preferences'])
-                : undefined,
-            existingBlocks: Array.isArray(body['existingBlocks'])
-              ? (body['existingBlocks'] as SynthesisRequestInput['existingBlocks'])
-              : [],
+            model: body['model'] as string | undefined,
+            audioOggBase64: body['audioOggBase64'] as string | undefined,
+            transcriptHint: body['transcriptHint'] as string | undefined,
+            fullTranscript: body['fullTranscript'] as string | undefined,
+            question: body['question'] as string | undefined,
+            courseGlossary: body['courseGlossary'] as string | undefined,
+            preferences: body['preferences'] as SynthesisRequestInput['preferences'],
+            existingBlocks:
+              body['existingBlocks'] === undefined
+                ? []
+                : (body['existingBlocks'] as SynthesisRequestInput['existingBlocks']),
           };
 
           const result = await synthesisModule.synthesize(synthesisInput);

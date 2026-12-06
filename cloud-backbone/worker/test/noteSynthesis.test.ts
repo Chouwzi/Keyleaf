@@ -427,7 +427,93 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
       }),
     ).rejects.toThrow(CloudApiError);
 
+    // F3: Cross-provider API key exfiltration & query/fragment smuggling blocked!
+    const crossProviderCases: Array<{
+      provider: 'gemini' | 'openai_transcriptions' | 'openai_chat_input_audio';
+      upstreamUrl: string;
+    }> = [
+      {
+        provider: 'openai_chat_input_audio',
+        upstreamUrl: 'https://generativelanguage.googleapis.com/v1/chat/completions',
+      },
+      {
+        provider: 'openai_transcriptions',
+        upstreamUrl: 'https://generativelanguage.googleapis.com/v1/audio/transcriptions',
+      },
+      {
+        provider: 'gemini',
+        upstreamUrl: 'https://api.openai.com/v1beta/models/gemini-2.5-flash:generateContent',
+      },
+      {
+        provider: 'gemini',
+        upstreamUrl:
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=smuggled',
+      },
+      {
+        provider: 'openai_chat_input_audio',
+        upstreamUrl: 'https://api.openai.com/v1/chat/completions#frag',
+      },
+    ];
+
+    for (const c of crossProviderCases) {
+      await expect(
+        module.synthesize({
+          action: 'polish',
+          lectureId: 'lec-1',
+          provider: c.provider,
+          upstreamUrl: c.upstreamUrl,
+          existingBlocks: [],
+        }),
+      ).rejects.toThrow(CloudApiError);
+    }
+
     expect(fetchCalls).toBe(0);
+  });
+
+  test('F4 regression: maps non-JSON and oversized upstream 200 responses to 502 SYNTHESIS_UNAVAILABLE', async () => {
+    const htmlModule = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async () =>
+        new Response('<html>bad gateway</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        })) as typeof fetch,
+    });
+
+    try {
+      await htmlModule.synthesize({
+        action: 'polish',
+        lectureId: 'lec-1',
+        existingBlocks: [],
+      });
+      throw new Error('Expected 502 SYNTHESIS_UNAVAILABLE');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudApiError);
+      expect((err as CloudApiError).status).toBe(502);
+      expect((err as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
+    }
+
+    const hugeModule = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ pad: 'a'.repeat(2_200_000) }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch,
+    });
+
+    try {
+      await hugeModule.synthesize({
+        action: 'polish',
+        lectureId: 'lec-1',
+        existingBlocks: [],
+      });
+      throw new Error('Expected 502 SYNTHESIS_UNAVAILABLE for oversized upstream');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudApiError);
+      expect((err as CloudApiError).status).toBe(502);
+      expect((err as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
+    }
   });
 });
 
@@ -630,6 +716,46 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       env,
     );
     expect(hugeRes.status).toBe(413);
+
+    // 10. F4 regression: malformed synthesis bodies return 400 (never 500!)
+    const malformedBodies = [
+      { lectureId: 'lec-router-1', existingBlocks: [null] },
+      { lectureId: 'lec-router-1', existingBlocks: 'not-an-array' },
+      {
+        lectureId: 'lec-router-1',
+        existingBlocks: [],
+        preferences: { summaryStyle: 'custom', customSummaryPrompt: 123 },
+      },
+      { lectureId: 'lec-router-1', existingBlocks: [], preferences: [] },
+    ];
+    for (const payload of malformedBodies) {
+      const badBodyRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${auth.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }),
+        env,
+      );
+      expect(badBodyRes.status).toBe(400);
+    }
+
+    // 11. F5 regression: non-HTTP loopback origins in ALLOWED_ORIGINS cannot allow Origin: null
+    const envWithBadOrigin: WorkerEnv = {
+      ...env,
+      ALLOWED_ORIGINS: 'ftp://localhost,file://localhost,https://app.keyleaf.dev',
+    };
+    const nullOriginRes = await worker.fetch(
+      new Request('https://api.keyleaf.dev/v1/health', {
+        headers: { Origin: 'null' },
+      }),
+      envWithBadOrigin,
+    );
+    expect(nullOriginRes.status).toBe(403);
+    expect(nullOriginRes.headers.get('access-control-allow-origin')).toBeNull();
   });
 
   test('all USER_ERROR_MESSAGES contain zero banned jargon and zero emojis per contracts/lexicon/ux-rules.json', async () => {

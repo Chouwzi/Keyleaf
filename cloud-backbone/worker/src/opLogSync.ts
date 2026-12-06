@@ -140,37 +140,86 @@ export interface SyncStorageBackend {
 
 const MAX_PUSH_BATCH_SIZE = 100;
 const MAX_PULL_LIMIT = 500;
+const RESERVED_REBALANCE_OP_PREFIX = 'rebalance:';
 
-function validateOptionalBlockFields(payload: SyncOpPayload): SyncConflictReason | null {
-  if (payload.type !== undefined && !VALID_BLOCK_TYPES.has(payload.type)) {
+interface BlockFieldBag {
+  type?: unknown;
+  status?: unknown;
+  calloutKind?: unknown;
+  contentMd?: unknown;
+  codeLang?: unknown;
+  supersededBy?: unknown;
+  audioStartMs?: unknown;
+  audioEndMs?: unknown;
+  updatedAt?: unknown;
+}
+
+function validateOptionalBlockFields(payload: BlockFieldBag): SyncConflictReason | null {
+  if (
+    payload.type !== undefined &&
+    (typeof payload.type !== 'string' || !VALID_BLOCK_TYPES.has(payload.type as BlockType))
+  ) {
     return 'INVALID_PAYLOAD';
   }
-  if (payload.status !== undefined && !VALID_BLOCK_STATUSES.has(payload.status)) {
+  if (
+    payload.status !== undefined &&
+    (typeof payload.status !== 'string' || !VALID_BLOCK_STATUSES.has(payload.status as BlockStatus))
+  ) {
     return 'INVALID_PAYLOAD';
   }
   if (
     payload.calloutKind !== undefined &&
     payload.calloutKind !== null &&
-    !VALID_CALLOUT_KINDS.has(payload.calloutKind)
+    (typeof payload.calloutKind !== 'string' ||
+      !VALID_CALLOUT_KINDS.has(payload.calloutKind as CalloutKind))
+  ) {
+    return 'INVALID_PAYLOAD';
+  }
+  if (payload.contentMd !== undefined && typeof payload.contentMd !== 'string') {
+    return 'INVALID_PAYLOAD';
+  }
+  if (
+    payload.codeLang !== undefined &&
+    payload.codeLang !== null &&
+    (typeof payload.codeLang !== 'string' || payload.codeLang.length > 40)
+  ) {
+    return 'INVALID_PAYLOAD';
+  }
+  if (
+    payload.supersededBy !== undefined &&
+    payload.supersededBy !== null &&
+    !isValidEntityId(payload.supersededBy)
   ) {
     return 'INVALID_PAYLOAD';
   }
   if (
     payload.audioStartMs !== undefined &&
-    (!Number.isFinite(payload.audioStartMs) || payload.audioStartMs < 0)
+    (typeof payload.audioStartMs !== 'number' ||
+      !Number.isSafeInteger(payload.audioStartMs) ||
+      payload.audioStartMs < 0)
   ) {
     return 'INVALID_PAYLOAD';
   }
   if (
     payload.audioEndMs !== undefined &&
-    (!Number.isFinite(payload.audioEndMs) || payload.audioEndMs < 0)
+    (typeof payload.audioEndMs !== 'number' ||
+      !Number.isSafeInteger(payload.audioEndMs) ||
+      payload.audioEndMs < 0)
   ) {
     return 'INVALID_PAYLOAD';
   }
   if (
-    payload.audioStartMs !== undefined &&
-    payload.audioEndMs !== undefined &&
+    typeof payload.audioStartMs === 'number' &&
+    typeof payload.audioEndMs === 'number' &&
     payload.audioEndMs < payload.audioStartMs
+  ) {
+    return 'INVALID_PAYLOAD';
+  }
+  if (
+    payload.updatedAt !== undefined &&
+    (typeof payload.updatedAt !== 'number' ||
+      !Number.isSafeInteger(payload.updatedAt) ||
+      payload.updatedAt < 0)
   ) {
     return 'INVALID_PAYLOAD';
   }
@@ -244,6 +293,17 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
   }
 
   async applyOp(userId: string, op: SyncOpInput): Promise<SyncOpResult> {
+    if (op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX)) {
+      return {
+        clientOpId: op.clientOpId,
+        outcome: 'INVALID',
+        serverSeq: null,
+        revision: null,
+        conflictReason: 'INVALID_PAYLOAD',
+        needsRebalance: false,
+      };
+    }
+
     const opDedupKey = this.tenantKey(userId, op.clientOpId);
     const duplicate = this.opByUserAndClientId.get(opDedupKey);
     if (duplicate) {
@@ -512,7 +572,12 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       }
 
       const replacement = op.payload.replacement;
-      if (!replacement || !isValidEntityId(replacement.id)) {
+      if (
+        !replacement ||
+        typeof replacement !== 'object' ||
+        Array.isArray(replacement) ||
+        !isValidEntityId(replacement.id)
+      ) {
         return {
           clientOpId: op.clientOpId,
           outcome: 'INVALID',
@@ -536,7 +601,7 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       }
 
       const replacementSortKey = replacement.sortKey ?? existing.sortKey;
-      if (!isValidKey(replacementSortKey)) {
+      if (typeof replacementSortKey !== 'string' || !isValidKey(replacementSortKey)) {
         return {
           clientOpId: op.clientOpId,
           outcome: 'INVALID',
@@ -547,7 +612,20 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
         };
       }
 
-      if (replacement.type !== undefined && !VALID_BLOCK_TYPES.has(replacement.type)) {
+      const replacementFieldErr = validateOptionalBlockFields(replacement);
+      if (replacementFieldErr) {
+        return {
+          clientOpId: op.clientOpId,
+          outcome: 'INVALID',
+          serverSeq: null,
+          revision: existing.revision,
+          conflictReason: replacementFieldErr,
+          needsRebalance: false,
+        };
+      }
+
+      const nextAudioStart = replacement.audioStartMs ?? existing.audioStartMs;
+      if (replacement.audioEndMs !== undefined && replacement.audioEndMs < nextAudioStart) {
         return {
           clientOpId: op.clientOpId,
           outcome: 'INVALID',
@@ -557,6 +635,10 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
           needsRebalance: false,
         };
       }
+      const nextAudioEnd =
+        replacement.audioEndMs !== undefined
+          ? replacement.audioEndMs
+          : Math.max(nextAudioStart, existing.audioEndMs);
 
       nextRevision = existing.revision + 1;
       this.blocks.set(blockKey, {
@@ -583,8 +665,8 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
         contentMd: replacement.contentMd ?? '',
         codeLang: replacement.codeLang ?? null,
         calloutKind: replacement.calloutKind ?? null,
-        audioStartMs: replacement.audioStartMs ?? existing.audioStartMs,
-        audioEndMs: replacement.audioEndMs ?? existing.audioEndMs,
+        audioStartMs: nextAudioStart,
+        audioEndMs: nextAudioEnd,
         status: replacementStatus,
         supersededBy: null,
         revision: 1,
@@ -737,6 +819,7 @@ export class OpLogSyncEngine {
         typeof op.clientOpId !== 'string' ||
         op.clientOpId.length < 1 ||
         op.clientOpId.length > 128 ||
+        op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX) ||
         !isValidEntityId(op.lectureId) ||
         !isValidEntityId(op.entityId) ||
         !VALID_CLIENT_OP_KINDS.has(op.opKind) ||

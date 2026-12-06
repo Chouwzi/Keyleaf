@@ -352,4 +352,117 @@ describe('OpLogSyncEngine — Idempotency, user_locked CAS, Cross-Tenant Isolati
     expect(rebalanceOp?.rebalanceEpoch).toBe(1);
     expect(rebalanceOp?.serverSeq).toBe(rebalanced.serverSeq);
   });
+
+  test('F1 & F2 regressions: rejects reserved rebalance: clientOpId prefix and invalid replacement/string/audio fields', async () => {
+    // F1: Client cannot spoof reserved rebalance:<lecture>:<epoch> clientOpId to DoS server rebalance
+    await expect(
+      engine.pushOps(USER_A, [
+        {
+          clientOpId: `rebalance:${LECTURE_1}:1`,
+          lectureId: LECTURE_1,
+          entityId: 'blk-spoof',
+          opKind: 'insert_block',
+          actor: 'user',
+          payload: { sortKey: 'V', contentMd: 'spoofed rebalance id' },
+        },
+      ]),
+    ).rejects.toThrow(CloudApiError);
+
+    // Direct backend invocation also fails closed on reserved prefix
+    const directRes = await backend.applyOp(USER_A, {
+      clientOpId: `rebalance:${LECTURE_1}:1`,
+      lectureId: LECTURE_1,
+      entityId: 'blk-spoof',
+      opKind: 'insert_block',
+      actor: 'user',
+      payload: { sortKey: 'V', contentMd: 'direct spoof' },
+    });
+    expect(directRes.outcome).toBe('INVALID');
+
+    // Server rebalance still succeeds cleanly for epoch 1
+    await engine.pushOps(USER_A, [
+      {
+        clientOpId: 'op-seed-f2',
+        lectureId: LECTURE_1,
+        entityId: 'blk-f2',
+        opKind: 'insert_block',
+        actor: 'ai_synthesis',
+        payload: { sortKey: 'V', contentMd: 'Valid seed', audioStartMs: 1000, audioEndMs: 2000 },
+      },
+    ]);
+
+    // F2: Invalid replacement fields (bad status, bad calloutKind, inverted audio bounds) & empty supersededBy rejected
+    const badOps = await engine.pushOps(USER_A, [
+      {
+        clientOpId: 'op-f2-bad-rep-status',
+        lectureId: LECTURE_1,
+        entityId: 'blk-f2',
+        opKind: 'replace_block',
+        actor: 'ai_synthesis',
+        payload: {
+          replacement: {
+            id: 'blk-f2-r1',
+            sortKey: 'V',
+            status: 'bogus' as 'draft',
+            contentMd: 'bad status',
+          },
+        },
+      },
+      {
+        clientOpId: 'op-f2-bad-rep-audio',
+        lectureId: LECTURE_1,
+        entityId: 'blk-f2',
+        opKind: 'replace_block',
+        actor: 'ai_synthesis',
+        payload: {
+          replacement: {
+            id: 'blk-f2-r2',
+            sortKey: 'V',
+            audioStartMs: 5000,
+            audioEndMs: 1000,
+            contentMd: 'inverted audio',
+          },
+        },
+      },
+      {
+        clientOpId: 'op-f2-bad-rep-callout',
+        lectureId: LECTURE_1,
+        entityId: 'blk-f2',
+        opKind: 'replace_block',
+        actor: 'ai_synthesis',
+        payload: {
+          replacement: {
+            id: 'blk-f2-r3',
+            sortKey: 'V',
+            calloutKind: 'evil' as 'note',
+            contentMd: 'bad callout',
+          },
+        },
+      },
+      {
+        clientOpId: 'op-f2-empty-superseded',
+        lectureId: LECTURE_1,
+        entityId: 'blk-f2',
+        opKind: 'retract_block',
+        actor: 'ai_synthesis',
+        payload: { supersededBy: '' },
+      },
+      {
+        clientOpId: 'op-f2-nonstring-content',
+        lectureId: LECTURE_1,
+        entityId: 'blk-f2',
+        opKind: 'update_block',
+        actor: 'ai_synthesis',
+        payload: { contentMd: 123 as unknown as string },
+      },
+    ]);
+
+    for (const r of badOps.results) {
+      expect(r.outcome).toBe('INVALID');
+      expect(r.conflictReason).toBe('INVALID_PAYLOAD');
+    }
+
+    const rebalanced = await engine.rebalanceLecture(USER_A, LECTURE_1);
+    expect(rebalanced.rebalanceEpoch).toBe(1);
+  });
 });

@@ -65,8 +65,10 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain("status IN ('draft', 'stable', 'retracted', 'user_locked')");
     expect(sql).toContain('revision integer NOT NULL DEFAULT 1 CHECK (revision >= 1)');
 
-    // sync_ops invariants: UNIQUE (user_id, client_op_id) + append-only GRANTs
+    // sync_ops invariants: UNIQUE (user_id, client_op_id), reserved rebalance: prefix CHECK, + append-only GRANTs
     expect(sql).toMatch(/UNIQUE\s*\(\s*user_id\s*,\s*client_op_id\s*\)/i);
+    expect(sql).toContain("client_op_id LIKE 'rebalance:%'");
+    expect(sql).toContain("client_op_id NOT LIKE 'rebalance:%'");
     expect(sql).toMatch(/GRANT\s+SELECT,\s+INSERT\s+ON\s+public\.sync_ops\s+TO\s+authenticated;/i);
     expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.sync_ops/i);
 
@@ -100,11 +102,13 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     const fnCount = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION/gi)].length;
     const invokerCount = [...sql.matchAll(/SECURITY\s+INVOKER/gi)].length;
     const searchPathCount = [...sql.matchAll(/SET\s+search_path\s*=\s*pg_catalog,\s*public/gi)].length;
-    expect(fnCount).toBe(4);
+    expect(fnCount).toBe(5);
     expect(invokerCount).toBe(fnCount);
     expect(searchPathCount).toBe(fnCount);
 
-    // Required RPCs & invariants
+    // Required RPCs & invariants (including F1 reserved prefix guard & F2 safe bigint parser)
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION public.is_valid_optional_non_negative_bigint');
+    expect(sql).toContain("p_client_op_id LIKE 'rebalance:%'");
     expect(sql).toContain('CREATE OR REPLACE FUNCTION public.apply_sync_op');
     expect(sql).toContain('CREATE OR REPLACE FUNCTION public.rebalance_lecture_sort_keys');
     expect(sql).toContain('pg_advisory_xact_lock');

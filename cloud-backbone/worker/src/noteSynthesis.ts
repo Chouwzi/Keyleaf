@@ -5,6 +5,7 @@ import {
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
   isValidEntityId,
   isValidModelId,
+  VALID_BLOCK_STATUSES,
   VALID_BLOCK_TYPES,
   VALID_CALLOUT_KINDS,
   validateUpstreamUrl,
@@ -13,6 +14,24 @@ import {
   type CalloutKind,
   type StudioPreferences,
 } from './types';
+
+const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
+  gemini: ['generativelanguage.googleapis.com'],
+  openai_transcriptions: ['api.openai.com'],
+  openai_chat_input_audio: ['api.openai.com'],
+};
+
+const VALID_SUMMARY_STYLES: ReadonlySet<string> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
+const VALID_CAPTURE_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
 
 export type SynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
 
@@ -429,6 +448,78 @@ export function formatSynthesisSse(result: SynthesisResult): string {
   return frames.join('');
 }
 
+function validateExistingBlocks(blocks: unknown): readonly SynthesisContextBlock[] {
+  if (!Array.isArray(blocks) || blocks.length > 2000) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  for (const item of blocks) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const b = item as Record<string, unknown>;
+    if (
+      !isValidEntityId(b['id']) ||
+      typeof b['sortKey'] !== 'string' ||
+      b['sortKey'].length === 0 ||
+      typeof b['type'] !== 'string' ||
+      !VALID_BLOCK_TYPES.has(b['type'] as BlockType) ||
+      typeof b['status'] !== 'string' ||
+      !VALID_BLOCK_STATUSES.has(b['status'] as BlockStatus) ||
+      typeof b['contentMd'] !== 'string'
+    ) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+  }
+  return blocks as readonly SynthesisContextBlock[];
+}
+
+function validatePreferences(raw: unknown): Partial<StudioPreferences> | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  const p = raw as Record<string, unknown>;
+  if (
+    p['summaryStyle'] !== undefined &&
+    (typeof p['summaryStyle'] !== 'string' || !VALID_SUMMARY_STYLES.has(p['summaryStyle']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (p['customSummaryPrompt'] !== undefined && typeof p['customSummaryPrompt'] !== 'string') {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['finalReviewDepth'] !== undefined &&
+    (typeof p['finalReviewDepth'] !== 'string' ||
+      !VALID_FINAL_REVIEW_DEPTHS.has(p['finalReviewDepth']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['capturePace'] !== undefined &&
+    (typeof p['capturePace'] !== 'string' || !VALID_CAPTURE_PACES.has(p['capturePace']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['micSensitivity'] !== undefined &&
+    (typeof p['micSensitivity'] !== 'number' ||
+      !Number.isInteger(p['micSensitivity']) ||
+      p['micSensitivity'] < 0 ||
+      p['micSensitivity'] > 100)
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  for (const boolKey of ['noiseSuppression', 'autoRecordMeetings', 'saveLocalAudioBackup']) {
+    if (p[boolKey] !== undefined && typeof p[boolKey] !== 'boolean') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+  }
+  return p as Partial<StudioPreferences>;
+}
+
 /**
  * Deep hosted `NoteSynthesisModule` per ADR-003 (Cloudflare Workers Paid, 30s CPU):
  *   - Routes `audio/ogg` directly to Gemini and OpenAI `/v1/audio/transcriptions` (zero transcode CPU)
@@ -474,8 +565,15 @@ export class NoteSynthesisModule {
     model: string,
     overrideUrl?: string,
   ): URL {
+    // Pin allowed hosts strictly to this provider so API keys can never be sent cross-provider.
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    const providerHosts = PROVIDER_PINNED_HOSTS[provider].filter((host) => configuredSet.has(host));
+
     if (overrideUrl !== undefined) {
-      const validated = validateUpstreamUrl(overrideUrl, this.allowedHosts);
+      const validated = validateUpstreamUrl(overrideUrl, providerHosts);
+      if (validated.search !== '' || validated.hash !== '') {
+        throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+      }
       // Prevent same-host confused-deputy path pivoting onto non-synthesis API routes.
       const pathOk =
         (provider === 'gemini' && /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
@@ -490,31 +588,44 @@ export class NoteSynthesisModule {
       case 'gemini':
         return validateUpstreamUrl(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-          this.allowedHosts,
+          providerHosts,
         );
       case 'openai_transcriptions':
         return validateUpstreamUrl(
           'https://api.openai.com/v1/audio/transcriptions',
-          this.allowedHosts,
+          providerHosts,
         );
       case 'openai_chat_input_audio':
         return validateUpstreamUrl(
           'https://api.openai.com/v1/chat/completions',
-          this.allowedHosts,
+          providerHosts,
         );
     }
   }
 
   async synthesize(input: SynthesisRequestInput): Promise<SynthesisResult> {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
     if (!VALID_ACTIONS.has(input.action)) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
     if (!isValidEntityId(input.lectureId)) {
       throw new CloudApiError(400, 'INVALID_LECTURE_ID');
     }
-    if (!Array.isArray(input.existingBlocks) || input.existingBlocks.length > 2000) {
+    const existingBlocks = validateExistingBlocks(input.existingBlocks);
+    const preferences = validatePreferences(input.preferences);
+
+    if (
+      (input.courseGlossary !== undefined && typeof input.courseGlossary !== 'string') ||
+      (input.transcriptHint !== undefined && typeof input.transcriptHint !== 'string') ||
+      (input.fullTranscript !== undefined && typeof input.fullTranscript !== 'string') ||
+      (input.question !== undefined && typeof input.question !== 'string') ||
+      (input.audioOggBase64 !== undefined && typeof input.audioOggBase64 !== 'string')
+    ) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
+
     if (input.action === 'ask' && (!input.question || input.question.trim().length === 0)) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
@@ -533,7 +644,7 @@ export class NoteSynthesisModule {
     const upstreamUrl = this.resolveUpstreamUrl(provider, model, input.upstreamUrl);
 
     const lockedBlockIds = new Set<string>(
-      input.existingBlocks
+      existingBlocks
         .filter((block) => block.status === 'user_locked')
         .map((block) => block.id),
     );
@@ -551,7 +662,7 @@ export class NoteSynthesisModule {
       input.action,
       [...lockedBlockIds],
       input.courseGlossary,
-      input.preferences,
+      preferences,
     );
 
     const contextPayload = {
@@ -560,7 +671,7 @@ export class NoteSynthesisModule {
       question: input.question ?? null,
       transcriptHint: input.transcriptHint ?? null,
       fullTranscript: input.fullTranscript ?? null,
-      existingBlocks: input.existingBlocks.map((b) => ({
+      existingBlocks: existingBlocks.map((b) => ({
         id: b.id,
         sortKey: b.sortKey,
         type: b.type,
@@ -605,7 +716,7 @@ export class NoteSynthesisModule {
         }),
       });
 
-      const body = (await response.json()) as {
+      const body = (await this.readBoundedUpstreamJson(response)) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
       rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
@@ -635,7 +746,10 @@ export class NoteSynthesisModule {
         body: form,
       });
 
-      const body = (await response.json()) as { text?: string; mutations?: unknown };
+      const body = (await this.readBoundedUpstreamJson(response)) as {
+        text?: string;
+        mutations?: unknown;
+      };
       if (typeof body.text === 'string' && body.mutations === undefined) {
         rawModelText = JSON.stringify({
           verbatimTranscript: body.text,
@@ -697,7 +811,7 @@ export class NoteSynthesisModule {
         }),
       });
 
-      const body = (await response.json()) as {
+      const body = (await this.readBoundedUpstreamJson(response)) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
       rawModelText = body.choices?.[0]?.message?.content ?? '{}';
@@ -726,6 +840,59 @@ export class NoteSynthesisModule {
       mutations,
       skippedLockedBlockIds,
     };
+  }
+
+  private async readBoundedUpstreamJson(response: Response): Promise<Record<string, unknown>> {
+    const contentLength = response.headers.get('content-length');
+    if (contentLength !== null && /^\d+$/.test(contentLength.trim())) {
+      const declared = Number.parseInt(contentLength.trim(), 10);
+      if (!Number.isSafeInteger(declared) || declared > MAX_UPSTREAM_RESPONSE_BYTES) {
+        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+      }
+    }
+    if (!response.body) {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_UPSTREAM_RESPONSE_BYTES) {
+          await reader.cancel();
+          throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+        }
+        chunks.push(value);
+      }
+    } catch (err) {
+      if (err instanceof CloudApiError) throw err;
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    } finally {
+      reader.releaseLock();
+    }
+
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    let parsed: unknown;
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(combined);
+      parsed = JSON.parse(text);
+    } catch {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    return parsed as Record<string, unknown>;
   }
 
   private async safeUpstreamFetch(url: URL, init: RequestInit): Promise<Response> {
