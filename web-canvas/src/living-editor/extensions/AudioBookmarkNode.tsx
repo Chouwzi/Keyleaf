@@ -28,7 +28,8 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
       <div className="vn-block-content">
         <button
           type="button"
-          onClick={() => opts.onSeekAudio(audioStartMs)}
+          onClick={() => opts.onSeekAudio(0)}
+          aria-label="Play recording from start"
           className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
           style={{
             backgroundColor: 'var(--bg-sidebar)',

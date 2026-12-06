@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
 import { TableBlockNode } from './extensions/TableBlockNode';
 import { VisualBlockNode } from './extensions/VisualBlockNode';
+import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import {
   blockToTipTapNode,
   createLivingEditor,
@@ -76,6 +77,50 @@ afterEach(() => {
 });
 
 describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & charts)', () => {
+  it('plays a saved recording from the beginning while its timestamp still seeks to the saved segment', async () => {
+    const onSeekAudio = vi.fn();
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-1',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip (tap timestamp to listen)',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bookmark]}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={onSeekAudio}
+          onEditBlock={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(AudioBookmarkNode.name).toBe('audioBookmark');
+    act(() => {
+      (container!.querySelector('[aria-label="Play recording from start"]') as HTMLButtonElement).click();
+    });
+    expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 0);
+
+    act(() => {
+      (container!.querySelector('[aria-label="Play audio from 00:40"]') as HTMLButtonElement).click();
+    });
+    expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 40_000);
+  });
+
   it('exports TableBlockNode and VisualBlockNode extensions and highlights xml/svg/json/chart synchronously', () => {
     expect(TableBlockNode.name).toBe('tableBlock');
     expect(VisualBlockNode.name).toBe('visualBlock');
