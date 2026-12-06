@@ -39,6 +39,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   consolidatorModel: 'gemini-4-hydrogen-medium',
   cfAccessClientId: '',
   cfAccessClientSecret: '',
+  thinkingEffortMode: 'model-default',
+  customThinkingEffort: '',
   theme: 'light',
 };
 

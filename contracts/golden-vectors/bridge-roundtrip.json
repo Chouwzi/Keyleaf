@@ -218,6 +218,8 @@
             "consolidatorModel": "gemini-4-hydrogen-medium",
             "cfAccessClientId": "svc-client-id",
             "cfAccessClientSecret": "",
+            "thinkingEffortMode": "model-default",
+            "customThinkingEffort": "",
             "theme": "dark"
           },
           "audioStatus": {
@@ -257,6 +259,8 @@
             "consolidatorModel": "gemini-4-hydrogen-medium",
             "cfAccessClientId": "",
             "cfAccessClientSecret": "",
+            "thinkingEffortMode": "model-default",
+            "customThinkingEffort": "",
             "theme": "light"
           },
           "audioStatus": {
