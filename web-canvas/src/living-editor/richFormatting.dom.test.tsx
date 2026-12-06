@@ -6,7 +6,7 @@ import { Editor } from '@tiptap/core';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { exportPcLectureMarkdown } from '../bridge-client/live-browser/pcMediaAndExport';
+import { exportPcLectureMarkdown } from '../shared/noteFormatting';
 import type { Lecture, NoteBlock } from '../bridge-client/types';
 import { EditFormattingBar } from './EditFormattingBar';
 import { HighlightMark, HIGHLIGHT_COLORS } from './extensions/HighlightMark';

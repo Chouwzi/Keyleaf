@@ -1,3 +1,8 @@
+import {
+  DEFAULT_NOTE_PREFERENCES,
+  normalizeNoteCapturePreferences,
+  type NoteCapturePreferences,
+} from '../../shared/noteFormatting';
 import type { QaTurn } from '../transport';
 import type {
   AppSettings,
@@ -11,8 +16,52 @@ import type {
 } from '../types';
 
 const STORAGE_KEY = 'voicenote:pc:notebook:v1';
+const STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
 const AUDIO_DB_NAME = 'voicenote_pc_audio';
 const AUDIO_STORE_NAME = 'lecture_audio';
+
+export interface StudioCapturePreferences extends NoteCapturePreferences {
+  noiseSuppression: boolean;
+}
+
+function resolveDefaultStorage(storage?: Storage | null): Storage | null {
+  if (storage !== undefined) return storage;
+  if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+  if (typeof localStorage !== 'undefined') return localStorage;
+  return null;
+}
+
+export function readStoredNotePreferences(storage?: Storage | null): NoteCapturePreferences {
+  const target = resolveDefaultStorage(storage);
+  if (!target) return { ...DEFAULT_NOTE_PREFERENCES };
+  try {
+    const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_NOTE_PREFERENCES };
+    return normalizeNoteCapturePreferences(JSON.parse(raw) as Partial<NoteCapturePreferences>);
+  } catch {
+    return { ...DEFAULT_NOTE_PREFERENCES };
+  }
+}
+
+export function readStoredStudioCapturePreferences(
+  storage?: Storage | null,
+): StudioCapturePreferences {
+  const target = resolveDefaultStorage(storage);
+  const notePrefs = readStoredNotePreferences(target);
+  let noiseSuppression = true;
+  if (target) {
+    try {
+      const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { noiseSuppression?: unknown };
+        noiseSuppression = parsed.noiseSuppression !== false;
+      }
+    } catch {
+      noiseSuppression = true;
+    }
+  }
+  return { ...notePrefs, noiseSuppression };
+}
 
 export const DEFAULT_PC_SETTINGS: AppSettings = {
   baseUrl: 'http://127.0.0.1:8045/v1',

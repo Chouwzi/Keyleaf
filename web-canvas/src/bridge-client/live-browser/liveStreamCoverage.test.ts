@@ -5,15 +5,32 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleAiProxyRequest } from '../../../vite.config';
+import {
+  extractVisualTitle,
+  formatLectureMarkdown,
+  parseFormattedAnswerSegments,
+  validateChartVisualSpec,
+  validateSvgVisualMarkup,
+} from '../../shared/noteFormatting';
 import type { AppSettings, KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiClient } from './pcAiClient';
 import {
-  ACOUSTIC_OVERLAP_MS, buildConsolidationSystemPrompt, buildLiveSystemPrompt,
-  buildLiveUserContext, extractStreamingVerbatimHeard, parseAiPatchJson,
+  ACOUSTIC_OVERLAP_MS,
+  applySanitizedOpsToBlocks,
+  buildConsolidationSystemPrompt,
+  buildLiveSystemPrompt,
+  buildLiveUserContext,
+  extractStreamingVerbatimHeard,
+  FactCoverageLedger,
+  LiveNoteSynthesisEngine,
+  parseAiPatchJson,
 } from './pcAiPipeline';
-import type { BrowserAudioSessionCallbacks } from './pcAudioEngine';
-import { FactCoverageLedger } from './pcCoverageLedger';
+import {
+  type BrowserAudioSessionCallbacks,
+  decodeSavedAudioToSpeechChunks,
+  encodePcm16Wav,
+} from './pcAudioEngine';
 import { PcNotebookStore } from './pcStorage';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -476,21 +493,236 @@ describe('5. BrowserLiveAdapter — 3-tier real-time caption priority & end-to-e
     expect(finalBlocks[1]!.contentMd).toContain('Minh');
   });
 
-  it('keeps all owned modules strictly within their line ceilings (< 650 lines)', () => {
-    const ceilings: Array<[string, number]> = [
-      [path.resolve(HERE, '../../../vite.config.ts'), 160],
-      [path.resolve(HERE, './pcAiClient.ts'), 480],
-      [path.resolve(HERE, './pcAiPipeline.ts'), 640],
-      [path.resolve(HERE, './pcCoverageLedger.ts'), 260],
-      [path.resolve(HERE, './pcLectureRefiner.ts'), 380],
-      [path.resolve(HERE, './browserLiveAdapter.ts'), 645],
-      [path.resolve(HERE, './liveStreamCoverage.test.ts'), 500],
-    ];
-    for (const [filePath, maxLines] of ceilings) {
-      const lineCount = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).length;
-      expect(lineCount, `${path.basename(filePath)} exceeded ${maxLines} lines`).toBeLessThan(
-        maxLines,
+  it('enforces ADR-001 import-direction seam gates and zero hidden localStorage/callback workarounds', () => {
+    const srcRoot = path.resolve(HERE, '../..');
+
+    const collectTsFiles = (dir: string, includeTests: boolean): string[] => {
+      if (!fs.existsSync(dir)) return [];
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectTsFiles(full, includeTests));
+        } else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
+          const isTest = entry.name.endsWith('.test.ts') || entry.name.endsWith('.test.tsx');
+          if (includeTests || !isTest) out.push(full);
+        }
+      }
+      return out;
+    };
+
+    const extractSpecifiers = (code: string): string[] => {
+      const specs: string[] = [];
+      for (const m of code.matchAll(/(?:import|export)\s+(?:type\s+)?[\s\S]*?\sfrom\s+['"]([^'"]+)['"]/g)) {
+        if (m[1]) specs.push(m[1]);
+      }
+      for (const m of code.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+        if (m[1]) specs.push(m[1]);
+      }
+      return specs;
+    };
+
+    // Gate 1: Zero imports from living-editor/ or workspace-views/ inside src/bridge-client/ (all files)
+    const bridgeFiles = collectTsFiles(path.join(srcRoot, 'bridge-client'), true);
+    expect(bridgeFiles.length).toBeGreaterThan(0);
+    for (const file of bridgeFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(spec, `${rel} must not import from living-editor/ or workspace-views/`).not.toMatch(
+          /(?:^|\/)(?:living-editor|workspace-views)(?:\/|$)/,
+        );
+      }
+    }
+
+    // Gate 2: Zero imports from bridge-client/live-browser/ inside src/workspace-views/ production files
+    const workspaceFiles = collectTsFiles(path.join(srcRoot, 'workspace-views'), false);
+    expect(workspaceFiles.length).toBeGreaterThan(0);
+    for (const file of workspaceFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(spec, `${rel} must not reach into bridge-client/live-browser/ internals`).not.toMatch(
+          /bridge-client\/live-browser(?:\/|$)/,
+        );
+      }
+    }
+
+    // Gate 3: Neutral src/shared/ layer never imports from living-editor/, workspace-views/, or live-browser/
+    const sharedFiles = collectTsFiles(path.join(srcRoot, 'shared'), false);
+    expect(sharedFiles.length).toBeGreaterThan(0);
+    for (const file of sharedFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(spec, `${rel} must stay neutral`).not.toMatch(
+          /(?:^|\/)(?:living-editor|workspace-views|live-browser)(?:\/|$)/,
+        );
+      }
+    }
+
+    // Gate 4: Deepened synthesis & audio/media modules contain zero hidden localStorage reads,
+    // zero dynamic import('./pcAudioEngine'), zero RefinerCallbacks bags, and acyclic pcAudioDsp
+    const synthesisSrc = fs.readFileSync(path.resolve(HERE, './pcAiPipeline.ts'), 'utf8');
+    const audioEngineSrc = fs.readFileSync(path.resolve(HERE, './pcAudioEngine.ts'), 'utf8');
+    const audioDspSrc = fs.readFileSync(path.resolve(HERE, './pcAudioDsp.ts'), 'utf8');
+    expect(synthesisSrc).not.toContain('localStorage');
+    expect(audioEngineSrc).not.toContain('localStorage');
+    expect(audioDspSrc).not.toContain('pcAudioEngine');
+    for (const file of collectTsFiles(HERE, false)) {
+      const src = fs.readFileSync(file, 'utf8');
+      expect(src, `${path.basename(file)} must not use RefinerCallbacks`).not.toContain('RefinerCallbacks');
+      expect(src, `${path.basename(file)} must not dynamically import pcAudioEngine`).not.toMatch(
+        /import\(\s*['"]\.\/pcAudioEngine['"]\s*\)/,
       );
     }
+  });
+
+  it('exercises LiveNoteSynthesisEngine, Browser Audio decoding, and neutral noteFormatting cleanly across their deepened interfaces', async () => {
+    // 1. LiveNoteSynthesisEngine processes chunks, consolidates, runs master review & rebuilds with explicit preferences (zero localStorage!)
+    const seenLivePrompts: string[] = [];
+    const seenMasterPrompts: string[] = [];
+    const seenOverrides: Array<{ primary: string; fallback: string } | undefined> = [];
+
+    let blocks: NoteBlock[] = [];
+    let rev = 1;
+    const commitOps = (ops: Parameters<typeof applySanitizedOpsToBlocks>[3]) => {
+      const applied = applySanitizedOpsToBlocks('lec_deep', blocks, ++rev, ops);
+      blocks = applied.blocks;
+    };
+
+    const synthesis = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async (_s, sysPrompt) => {
+          seenLivePrompts.push(sysPrompt);
+          return {
+            rawContent: JSON.stringify({
+              verbatim_heard: 'Thuật toán Dijkstra yêu cầu trọng số không âm w >= 0 với độ phức tạp O((V+E) log V).',
+              no_lecture_content: false,
+              ops: [
+                { op: 'append_block', type: 'bullet', content_md: 'Dijkstra chạy trên đồ thị có trọng số.' },
+              ],
+            }),
+            latencyMs: 20,
+          };
+        }),
+        consolidateDrafts: vi.fn(async (_s, sysPrompt, payloadJson, modelOverride) => {
+          seenMasterPrompts.push(sysPrompt);
+          seenOverrides.push(modelOverride);
+          const payload = JSON.parse(payloadJson) as {
+            draft_blocks: Array<{ id: string }>;
+            potentially_missed_facts?: string[];
+          };
+          expect(payload.potentially_missed_facts?.join(' ')).toContain('w >= 0');
+          return {
+            rawContent: JSON.stringify({
+              ops: [
+                {
+                  op: 'update_block',
+                  target_id: payload.draft_blocks[0]!.id,
+                  type: 'bullet',
+                  content_md: 'Dijkstra yêu cầu $w \\ge 0$ và có độ phức tạp $O((V+E)\\log V)$.',
+                  target_status: 'stable',
+                },
+              ],
+            }),
+            latencyMs: 25,
+          };
+        }),
+      },
+    });
+
+    const explicitPrefs = {
+      summaryStyle: 'custom' as const,
+      customSummaryPrompt: 'Tập trung điều kiện biên và độ phức tạp.',
+      finalReviewDepth: 'thorough' as const,
+      capturePace: 'balanced' as const,
+    };
+
+    const chunkResult = await synthesis.processAudioChunk({
+      lectureId: 'lec_deep',
+      glossaryHint: 'Dijkstra',
+      settings: TEST_SETTINGS,
+      preferences: explicitPrefs,
+      getCurrentBlocks: () => blocks,
+      wavBytes: encodePcm16Wav(new Float32Array(1600), 16_000),
+      startMs: 0,
+      endMs: 5000,
+    });
+    expect(chunkResult.committed).toBe(true);
+    expect(chunkResult.displayTranscript).toContain('Dijkstra');
+    commitOps(chunkResult.ops);
+    expect(seenLivePrompts[0]).toContain('Tập trung điều kiện biên và độ phức tạp.');
+
+    const reviewed = await synthesis.runMasterReview({
+      lectureId: 'lec_deep',
+      lectureTitle: 'Shortest Paths',
+      glossaryHint: 'Dijkstra',
+      settings: TEST_SETTINGS,
+      preferences: explicitPrefs,
+      getCurrentBlocks: () => blocks,
+      commitOps,
+    });
+    expect(reviewed).toBe(1);
+    expect(seenMasterPrompts[0]).toContain('Tập trung điều kiện biên và độ phức tạp.');
+    expect(seenOverrides[0]).toEqual({
+      primary: 'gemini-4-hydrogen-high',
+      fallback: 'gemini-4-hydrogen-medium',
+    });
+    expect(blocks[0]!.contentMd).toContain('w \\ge 0');
+
+    // Also exercise rebuildFromSpeechChunks across the same deep synthesis interface
+    const pendingUpdates: number[] = [];
+    blocks = [];
+    await synthesis.rebuildFromSpeechChunks({
+      lectureId: 'lec_deep',
+      lectureTitle: 'Shortest Paths',
+      glossaryHint: 'Dijkstra',
+      settings: TEST_SETTINGS,
+      preferences: explicitPrefs,
+      speechChunks: [
+        { wavBytes: encodePcm16Wav(new Float32Array(1600), 16_000), startMs: 0, endMs: 5000 },
+      ],
+      getCurrentBlocks: () => blocks,
+      commitOps,
+      onPendingChunksChange: (n) => pendingUpdates.push(n),
+    });
+    expect(pendingUpdates).toEqual([1, 1, 0]);
+    expect(blocks.some((b) => b.contentMd.includes('w \\ge 0'))).toBe(true);
+
+    // 2. Browser Audio & Media: decodeSavedAudioToSpeechChunks downsamples 48kHz stereo directly (no dynamic import)
+    const stereo48k = new Float32Array(48_000 * 4);
+    for (let i = 0; i < stereo48k.length; i += 1) {
+      stereo48k[i] = Math.sin((2 * Math.PI * 260 * i) / 48_000) * 0.08;
+    }
+    class FakeDecodeAudioContext {
+      decodeAudioData = vi.fn().mockResolvedValue({
+        sampleRate: 48_000,
+        numberOfChannels: 2,
+        getChannelData: () => stereo48k,
+      });
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+    vi.stubGlobal('window', { AudioContext: FakeDecodeAudioContext });
+    const fakeBlob = { arrayBuffer: async () => new ArrayBuffer(16) } as unknown as Blob;
+    const decoded = await decodeSavedAudioToSpeechChunks(fakeBlob);
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) {
+      expect(decoded.chunks.length).toBeGreaterThanOrEqual(1);
+      expect(String.fromCharCode(...decoded.chunks[0]!.wavBytes.subarray(0, 4))).toBe('RIFF');
+    }
+
+    // 3. Neutral Document/Visual Formatting seam
+    expect(extractVisualTitle('svg', '<svg><title>Graph Flow</title><circle cx="10" cy="10" r="5"/></svg>')).toBe('Graph Flow');
+    expect(validateSvgVisualMarkup('<svg viewBox="0 0 100 100"><script>alert(1)</script></svg>').ok).toBe(false);
+    expect(validateSvgVisualMarkup('<svg viewBox="0 0 100 100"><defs><circle cx="10" cy="10" r="5"/></defs></svg>').ok).toBe(false);
+    expect(validateSvgVisualMarkup('<svg viewBox="0 0 100 100"><use href="https://evil.example/a.svg#x"/></svg>').ok).toBe(false);
+    expect(validateSvgVisualMarkup('<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50"/></svg>').ok).toBe(true);
+    expect(validateChartVisualSpec('{"chartType":"bar","title":"Scores","labels":["A"],"series":[{"name":"S","values":[10]}]}').ok).toBe(true);
+    expect(validateChartVisualSpec('{"chartType":"pie","labels":["A"],"series":[{"name":"S","values":[0,-1]}]}').ok).toBe(false);
+    expect(validateChartVisualSpec('{broken json').ok).toBe(false);
+    expect(parseFormattedAnswerSegments('## Title\n- ==[green]Key==').some((s) => s.kind === 'bullets')).toBe(true);
+    expect(formatLectureMarkdown(undefined, blocks)).toContain('Dijkstra');
   });
 });

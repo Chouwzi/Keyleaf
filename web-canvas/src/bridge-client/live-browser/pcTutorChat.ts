@@ -1,25 +1,33 @@
+import {
+  extractVisualTitle,
+  getVisualBlockKind,
+  isValidVisualContent,
+  isVisualBlock,
+  parseFormattedAnswerSegments,
+  parseFormattedInlines,
+  type FormattedAnswerSegment,
+  type FormattedInline,
+  type VisualBlockKind,
+} from '../../shared/noteFormatting';
 import type { QaAppliedEditSummary, QaCitation, QaTurn } from '../transport';
 import type { AppSettings, LectureStatus, NoteBlock } from '../types';
 import {
-  normalizeHighlightColor,
-  type HighlightColor,
-} from '../../living-editor/extensions/HighlightMark';
-import {
-  extractVisualTitle,
-  renderChartSpecToSvg,
-} from '../../living-editor/visual/chartRenderer';
-import { sanitizeSvg } from '../../living-editor/visual/svgSanitizer';
-import {
-  parseMarkdownTable,
-  type ParsedMarkdownTable,
-} from '../../living-editor/visual/tableParser';
-import {
+  applySanitizedOpsToBlocks,
   parseAiPatchJson,
   type PcAiClientLike,
   sanitizeAiOps,
 } from './pcAiPipeline';
-import { applySanitizedOpsToBlocks } from './pcMediaAndExport';
 import type { PcNotebookStore } from './pcStorage';
+
+export {
+  getVisualBlockKind,
+  isVisualBlock,
+  parseFormattedAnswerSegments,
+  parseFormattedInlines,
+  type FormattedAnswerSegment,
+  type FormattedInline,
+  type VisualBlockKind,
+};
 
 type RawTutorOp = ReturnType<typeof parseAiPatchJson>['ops'][number];
 
@@ -39,45 +47,9 @@ export interface TutorPromptContext {
   question: string;
 }
 
-export type FormattedInline =
-  | { kind: 'text'; value: string }
-  | { kind: 'strong'; value: string }
-  | { kind: 'em'; value: string }
-  | { kind: 'strike'; value: string }
-  | { kind: 'underline'; value: string }
-  | { kind: 'highlight'; value: string; color: HighlightColor }
-  | { kind: 'code'; value: string }
-  | { kind: 'math'; tex: string; display: boolean };
-
-export type FormattedAnswerSegment =
-  | { kind: 'heading'; level: 2 | 3; inlines: FormattedInline[]; rawText?: string }
-  | { kind: 'paragraph'; inlines: FormattedInline[]; rawText?: string }
-  | { kind: 'bullets'; items: FormattedInline[][]; rawItems?: string[] }
-  | { kind: 'numbered'; items: FormattedInline[][]; rawItems?: string[] }
-  | { kind: 'code'; language: string; code: string }
-  | { kind: 'math'; tex: string }
-  | { kind: 'table'; table: ParsedMarkdownTable }
-  | { kind: 'visual'; visualKind: 'svg' | 'chart'; source: string };
-
-export type VisualBlockKind = 'svg' | 'chart';
-
 const VISUAL_EDIT_ASCII_RE = /\b(?:svg|diagrams?|charts?|flowcharts?|visuals?)\b/i;
 const VISUAL_EDIT_VI_RE =
   /(?<![\p{L}\p{N}_])(?:sơ\s+đồ|biểu\s+đồ|hình\s+vẽ)(?![\p{L}\p{N}_])/iu;
-
-export function getVisualBlockKind(
-  block: Pick<NoteBlock, 'type' | 'codeLang'>,
-): VisualBlockKind | null {
-  if (block.type !== 'code') return null;
-  const lang = block.codeLang?.trim().toLowerCase();
-  if (lang === 'svg' || lang === 'svg+xml' || lang === 'xml+svg') return 'svg';
-  if (lang === 'chart' || lang === 'chart-json') return 'chart';
-  return null;
-}
-
-export function isVisualBlock(block: Pick<NoteBlock, 'type' | 'codeLang'>): boolean {
-  return getVisualBlockKind(block) !== null;
-}
 
 export function isVisualEditRequest(question: string): boolean {
   const normalized = question.normalize('NFC');
@@ -253,231 +225,6 @@ export function extractAnswerCitations(
   return citations;
 }
 
-const INLINE_HIGHLIGHT_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
-const TABLE_DELIMITER_LINE_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
-
-export function parseFormattedInlines(input: string): FormattedInline[] {
-  const out: FormattedInline[] = [];
-  const pattern =
-    /(\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)(?:\\.|[^$\\])+(?<!\$)\$(?!\$)|\\\((?:[^\\\n]|\\(?!\)))+\\\)|`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
-  let lastIndex = 0;
-
-  for (const match of input.matchAll(pattern)) {
-    const idx = match.index ?? 0;
-    if (idx > lastIndex) out.push({ kind: 'text', value: input.slice(lastIndex, idx) });
-    const raw = match[0];
-    if (raw.startsWith('$$') && raw.endsWith('$$')) {
-      out.push({ kind: 'math', tex: raw.slice(2, -2).trim(), display: true });
-    } else if (raw.startsWith('$') && raw.endsWith('$')) {
-      out.push({ kind: 'math', tex: raw.slice(1, -1).trim(), display: false });
-    } else if (raw.startsWith('\\(') && raw.endsWith('\\)')) {
-      out.push({ kind: 'math', tex: raw.slice(2, -2).trim(), display: false });
-    } else if (raw.startsWith('`') && raw.endsWith('`')) {
-      out.push({ kind: 'code', value: raw.slice(1, -1) });
-    } else if (raw.startsWith('**') && raw.endsWith('**')) {
-      out.push({ kind: 'strong', value: raw.slice(2, -2) });
-    } else if (raw.startsWith('*') && raw.endsWith('*')) {
-      out.push({ kind: 'em', value: raw.slice(1, -1) });
-    } else if (raw.startsWith('==') && raw.endsWith('==')) {
-      const inner = raw.slice(2, -2);
-      const colorMatch = inner.match(INLINE_HIGHLIGHT_PREFIX_RE);
-      if (colorMatch) {
-        out.push({
-          kind: 'highlight',
-          color: normalizeHighlightColor(colorMatch[1]),
-          value: colorMatch[2]!,
-        });
-      } else {
-        out.push({ kind: 'highlight', color: 'amber', value: inner });
-      }
-    } else if (raw.startsWith('<mark>') && raw.endsWith('</mark>')) {
-      out.push({ kind: 'highlight', color: 'amber', value: raw.slice(6, -7) });
-    } else if (raw.startsWith('~~') && raw.endsWith('~~')) {
-      out.push({ kind: 'strike', value: raw.slice(2, -2) });
-    } else if (raw.startsWith('<u>') && raw.endsWith('</u>')) {
-      out.push({ kind: 'underline', value: raw.slice(3, -4) });
-    } else {
-      out.push({ kind: 'text', value: raw });
-    }
-    lastIndex = idx + raw.length;
-  }
-
-  if (lastIndex < input.length) out.push({ kind: 'text', value: input.slice(lastIndex) });
-  return out.length > 0 ? out : [{ kind: 'text', value: input }];
-}
-
-function hasMarkdownTableStartAt(lines: readonly string[], startIdx: number): boolean {
-  const headerLine = (lines[startIdx] ?? '').trim();
-  const delimLine = (lines[startIdx + 1] ?? '').trim();
-  const firstBodyLine = (lines[startIdx + 2] ?? '').trim();
-  if (
-    !headerLine.includes('|') ||
-    !TABLE_DELIMITER_LINE_RE.test(delimLine) ||
-    !firstBodyLine.includes('|')
-  ) {
-    return false;
-  }
-  return parseMarkdownTable(`${headerLine}\n${delimLine}\n${firstBodyLine}`) !== null;
-}
-
-function tryConsumeMarkdownTable(
-  lines: readonly string[],
-  startIdx: number,
-): { table: ParsedMarkdownTable; nextIdx: number } | null {
-  if (!hasMarkdownTableStartAt(lines, startIdx)) return null;
-  const headerLine = lines[startIdx]!;
-  const delimLine = lines[startIdx + 1]!;
-  const collected: string[] = [headerLine, delimLine, lines[startIdx + 2]!];
-  let nextIdx = startIdx + 3;
-
-  while (nextIdx < lines.length) {
-    const candidate = (lines[nextIdx] ?? '').trim();
-    if (
-      !candidate ||
-      !candidate.includes('|') ||
-      candidate.startsWith('```') ||
-      candidate.startsWith('$$') ||
-      candidate.startsWith('\\[') ||
-      /^#{1,3}\s+/.test(candidate) ||
-      /^[-*]\s+/.test(candidate) ||
-      /^\d+[.)]\s+/.test(candidate)
-    ) {
-      break;
-    }
-    if (parseMarkdownTable(`${headerLine}\n${delimLine}\n${candidate}`) === null) {
-      break;
-    }
-    collected.push(lines[nextIdx]!);
-    nextIdx += 1;
-  }
-
-  const parsed = parseMarkdownTable(collected.join('\n'));
-  return parsed ? { table: parsed, nextIdx } : null;
-}
-
-export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswerSegment[] {
-  const lines = contentMd.replace(/\r\n/g, '\n').split('\n');
-  const segments: FormattedAnswerSegment[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const trimmed = (lines[i] ?? '').trim();
-    if (!trimmed) {
-      i += 1;
-      continue;
-    }
-
-    if (trimmed.startsWith('```')) {
-      const lang = trimmed.slice(3).trim();
-      const primaryLang = lang.split(/\s+/)[0]?.toLowerCase() ?? '';
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
-        codeLines.push(lines[i] ?? '');
-        i += 1;
-      }
-      if (i < lines.length) i += 1;
-      const body = codeLines.join('\n');
-      if (primaryLang === 'svg' || primaryLang === 'svg+xml' || primaryLang === 'xml+svg') {
-        segments.push({ kind: 'visual', visualKind: 'svg', source: body });
-      } else if (primaryLang === 'chart' || primaryLang === 'chart-json') {
-        segments.push({ kind: 'visual', visualKind: 'chart', source: body });
-      } else {
-        segments.push({ kind: 'code', language: lang, code: body });
-      }
-      continue;
-    }
-
-    if (trimmed.startsWith('$$') || trimmed.startsWith('\\[')) {
-      const closeDelim = trimmed.startsWith('$$') ? '$$' : '\\]';
-      if (trimmed.endsWith(closeDelim) && trimmed.length > 4) {
-        segments.push({ kind: 'math', tex: trimmed.slice(2, -2).trim() });
-        i += 1;
-        continue;
-      }
-      const mathLines: string[] = [trimmed.slice(2)];
-      i += 1;
-      while (i < lines.length) {
-        const cur = (lines[i] ?? '').trim();
-        if (cur.endsWith(closeDelim)) {
-          mathLines.push(cur.slice(0, -2));
-          i += 1;
-          break;
-        }
-        mathLines.push(lines[i] ?? '');
-        i += 1;
-      }
-      segments.push({ kind: 'math', tex: mathLines.join('\n').trim() });
-      continue;
-    }
-
-    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
-    if (headingMatch) {
-      const level: 2 | 3 = headingMatch[1]!.length <= 2 ? 2 : 3;
-      const rawText = headingMatch[2]!;
-      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(rawText), rawText });
-      i += 1;
-      continue;
-    }
-
-    const tableMatch = tryConsumeMarkdownTable(lines, i);
-    if (tableMatch) {
-      segments.push({ kind: 'table', table: tableMatch.table });
-      i = tableMatch.nextIdx;
-      continue;
-    }
-
-    if (/^[-*]\s+/.test(trimmed)) {
-      const items: FormattedInline[][] = [];
-      const rawItems: string[] = [];
-      while (i < lines.length && /^[-*]\s+/.test((lines[i] ?? '').trim())) {
-        const rawItem = (lines[i] ?? '').trim().replace(/^[-*]\s+/, '');
-        rawItems.push(rawItem);
-        items.push(parseFormattedInlines(rawItem));
-        i += 1;
-      }
-      segments.push({ kind: 'bullets', items, rawItems });
-      continue;
-    }
-
-    if (/^\d+[.)]\s+/.test(trimmed)) {
-      const items: FormattedInline[][] = [];
-      const rawItems: string[] = [];
-      while (i < lines.length && /^\d+[.)]\s+/.test((lines[i] ?? '').trim())) {
-        const rawItem = (lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, '');
-        rawItems.push(rawItem);
-        items.push(parseFormattedInlines(rawItem));
-        i += 1;
-      }
-      segments.push({ kind: 'numbered', items, rawItems });
-      continue;
-    }
-
-    const paraLines: string[] = [trimmed];
-    i += 1;
-    while (i < lines.length) {
-      const next = (lines[i] ?? '').trim();
-      if (
-        !next ||
-        next.startsWith('```') ||
-        next.startsWith('$$') ||
-        next.startsWith('\\[') ||
-        /^#{1,3}\s+/.test(next) ||
-        /^[-*]\s+/.test(next) ||
-        /^\d+[.)]\s+/.test(next) ||
-        hasMarkdownTableStartAt(lines, i)
-      ) {
-        break;
-      }
-      paraLines.push(next);
-      i += 1;
-    }
-    const rawText = paraLines.join(' ');
-    segments.push({ kind: 'paragraph', inlines: parseFormattedInlines(rawText), rawText });
-  }
-  return segments;
-}
-
 export function synthesizeMockTutorAnswer(
   question: string,
   lectureTitle: string,
@@ -594,13 +341,6 @@ export function parseTutorResponseWithOps(rawAnswerMd: string): ParsedTutorTurnP
     editSummary: summaryFromJson,
     ops: normalizedOps,
   };
-}
-
-function isValidVisualContent(kind: VisualBlockKind, content: string): boolean {
-  if (kind === 'svg') {
-    return sanitizeSvg(content, 'qa_check').ok;
-  }
-  return renderChartSpecToSvg(content, 'qa_check').ok;
 }
 
 function applyExplicitAskOps(

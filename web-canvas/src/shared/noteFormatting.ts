@@ -1,0 +1,1311 @@
+import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
+
+// ---------------------------------------------------------------------------
+// 1. Semantic Highlight Vocabulary
+// ---------------------------------------------------------------------------
+
+export type HighlightColor = 'amber' | 'blue' | 'green' | 'rose' | 'purple';
+
+export const HIGHLIGHT_COLORS: readonly HighlightColor[] = [
+  'amber',
+  'blue',
+  'green',
+  'rose',
+  'purple',
+] as const;
+
+const HIGHLIGHT_COLOR_SET: ReadonlySet<string> = new Set(HIGHLIGHT_COLORS);
+
+export function isHighlightColor(value: unknown): value is HighlightColor {
+  return typeof value === 'string' && HIGHLIGHT_COLOR_SET.has(value);
+}
+
+export function normalizeHighlightColor(value: unknown): HighlightColor {
+  return isHighlightColor(value) ? value : 'amber';
+}
+
+// ---------------------------------------------------------------------------
+// 2. Note Capture Preferences (Pure Schema & Normalizer — Zero Storage I/O)
+// ---------------------------------------------------------------------------
+
+export type NoteSummaryStyle = 'auto' | 'study' | 'meeting' | 'concise' | 'custom';
+export type FinalReviewDepth = 'thorough' | 'standard' | 'off';
+export type CapturePace = 'balanced' | 'fast';
+
+export interface NoteCapturePreferences {
+  summaryStyle: NoteSummaryStyle;
+  customSummaryPrompt: string;
+  finalReviewDepth: FinalReviewDepth;
+  capturePace?: CapturePace;
+}
+
+export const DEFAULT_NOTE_PREFERENCES: NoteCapturePreferences = {
+  summaryStyle: 'auto',
+  customSummaryPrompt: '',
+  finalReviewDepth: 'thorough',
+  capturePace: 'balanced',
+};
+
+const VALID_STYLES: ReadonlySet<string> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
+const VALID_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
+
+export function sanitizeCustomInstruction(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 600);
+}
+
+export function normalizeNoteCapturePreferences(
+  parsed: Partial<NoteCapturePreferences> | null | undefined,
+): NoteCapturePreferences {
+  if (!parsed || typeof parsed !== 'object') {
+    return { ...DEFAULT_NOTE_PREFERENCES };
+  }
+  const result: NoteCapturePreferences = {
+    summaryStyle: VALID_STYLES.has(String(parsed.summaryStyle))
+      ? (parsed.summaryStyle as NoteSummaryStyle)
+      : 'auto',
+    customSummaryPrompt: sanitizeCustomInstruction(parsed.customSummaryPrompt),
+    finalReviewDepth: VALID_DEPTHS.has(String(parsed.finalReviewDepth))
+      ? (parsed.finalReviewDepth as FinalReviewDepth)
+      : 'thorough',
+  };
+  if (parsed.capturePace !== undefined) {
+    result.capturePace = VALID_PACES.has(String(parsed.capturePace))
+      ? (parsed.capturePace as CapturePace)
+      : 'balanced';
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// 3. GFM Markdown Table Parser & Serializers
+// ---------------------------------------------------------------------------
+
+export type TableAlign = 'left' | 'center' | 'right';
+
+export interface ParsedMarkdownTable {
+  headers: string[];
+  alignments: TableAlign[];
+  rows: string[][];
+}
+
+interface TextSpan {
+  start: number;
+  end: number;
+}
+
+const TABLE_DELIMITER_ROW_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+/**
+ * Finds inline code spans (`...`) and inline math spans ($...$ / $$...$$)
+ * in strict O(n) linear time without regex backtracking.
+ */
+function findProtectedSpans(line: string): TextSpan[] {
+  const n = line.length;
+
+  interface BacktickRun {
+    start: number;
+    len: number;
+    canOpen: boolean;
+  }
+  const backtickRuns: BacktickRun[] = [];
+  const runIndicesByLen = new Map<number, number[]>();
+
+  let i = 0;
+  while (i < n) {
+    if (line[i] === '`') {
+      const start = i;
+      const canOpen = !isEscapedAt(line, start);
+      while (i < n && line[i] === '`') i += 1;
+      const len = i - start;
+      const runIdx = backtickRuns.length;
+      backtickRuns.push({ start, len, canOpen });
+      let bucket = runIndicesByLen.get(len);
+      if (!bucket) {
+        bucket = [];
+        runIndicesByLen.set(len, bucket);
+      }
+      bucket.push(runIdx);
+    } else {
+      i += 1;
+    }
+  }
+
+  const codeSpans: TextSpan[] = [];
+  const cursorByLen = new Map<number, number>();
+  let coveredUntil = 0;
+
+  for (let r = 0; r < backtickRuns.length; r += 1) {
+    const run = backtickRuns[r];
+    if (!run || !run.canOpen || run.start < coveredUntil) continue;
+
+    const bucket = runIndicesByLen.get(run.len);
+    if (!bucket) continue;
+    let cursor = cursorByLen.get(run.len) ?? 0;
+    while (cursor < bucket.length) {
+      const candidateIdx = bucket[cursor];
+      if (candidateIdx !== undefined && candidateIdx > r) {
+        break;
+      }
+      cursor += 1;
+    }
+    cursorByLen.set(run.len, cursor);
+
+    const closeIdx = bucket[cursor];
+    const closeRun = closeIdx !== undefined ? backtickRuns[closeIdx] : undefined;
+    if (closeRun) {
+      const end = closeRun.start + closeRun.len;
+      codeSpans.push({ start: run.start, end });
+      coveredUntil = end;
+      cursorByLen.set(run.len, cursor + 1);
+    }
+  }
+
+  interface DollarToken {
+    pos: number;
+    kind: 'single' | 'double';
+    segment: number;
+    canOpen: boolean;
+    canClose: boolean;
+  }
+
+  const dollarTokens: DollarToken[] = [];
+  let codeIdx = 0;
+  let segment = 0;
+  i = 0;
+  while (i < n) {
+    const activeCode = codeSpans[codeIdx];
+    if (activeCode && i >= activeCode.start) {
+      i = activeCode.end;
+      codeIdx += 1;
+      segment += 1;
+      continue;
+    }
+
+    if (line[i] === '$' && !isEscapedAt(line, i)) {
+      if (line[i + 1] === '$') {
+        dollarTokens.push({
+          pos: i,
+          kind: 'double',
+          segment,
+          canOpen: true,
+          canClose: true,
+        });
+        i += 2;
+        continue;
+      }
+
+      const prev = i > 0 ? (line[i - 1] ?? '') : '';
+      const next = i + 1 < n ? (line[i + 1] ?? '') : '';
+      const canOpen = next.length > 0 && !/\s/.test(next);
+      const canClose =
+        prev.length > 0 &&
+        !/[\s([{]/.test(prev) &&
+        !(prev === '|' && /[A-Za-z\\]/.test(next)) &&
+        !/[0-9]/.test(next);
+
+      dollarTokens.push({
+        pos: i,
+        kind: 'single',
+        segment,
+        canOpen,
+        canClose,
+      });
+    }
+    i += 1;
+  }
+
+  const mathSpans: TextSpan[] = [];
+  let t = 0;
+  while (t < dollarTokens.length) {
+    const open = dollarTokens[t];
+    const next = dollarTokens[t + 1];
+    if (
+      open &&
+      next &&
+      open.segment === next.segment &&
+      open.kind === next.kind &&
+      open.canOpen &&
+      next.canClose
+    ) {
+      const delimLen = open.kind === 'double' ? 2 : 1;
+      if (next.pos > open.pos + delimLen) {
+        const inner = line.slice(open.pos + delimLen, next.pos);
+        const isCurrencyPipeBoundary =
+          open.kind === 'single' && /^\d[\d,.]*\s*\|[\s|]*$/.test(inner);
+        if (!isCurrencyPipeBoundary) {
+          mathSpans.push({ start: open.pos, end: next.pos + delimLen });
+          t += 2;
+          continue;
+        }
+      }
+    }
+    t += 1;
+  }
+
+  const merged: TextSpan[] = [];
+  let ci = 0;
+  let mi = 0;
+  while (ci < codeSpans.length && mi < mathSpans.length) {
+    const cSpan = codeSpans[ci]!;
+    const mSpan = mathSpans[mi]!;
+    if (cSpan.start <= mSpan.start) {
+      merged.push(cSpan);
+      ci += 1;
+    } else {
+      merged.push(mSpan);
+      mi += 1;
+    }
+  }
+  while (ci < codeSpans.length) {
+    merged.push(codeSpans[ci]!);
+    ci += 1;
+  }
+  while (mi < mathSpans.length) {
+    merged.push(mathSpans[mi]!);
+    mi += 1;
+  }
+
+  return merged;
+}
+
+function unescapeCellSegment(
+  line: string,
+  start: number,
+  end: number,
+  protectedSpans: TextSpan[],
+  startSpanIdx: number,
+): { text: string; nextSpanIdx: number } {
+  let out = '';
+  let spanIdx = startSpanIdx;
+  let i = start;
+
+  while (spanIdx < protectedSpans.length && (protectedSpans[spanIdx]?.end ?? 0) <= start) {
+    spanIdx += 1;
+  }
+
+  while (i < end) {
+    const span = protectedSpans[spanIdx];
+    if (span && i >= span.start && span.start < end) {
+      const sliceEnd = Math.min(span.end, end);
+      out += line.slice(i, sliceEnd);
+      i = sliceEnd;
+      if (i >= span.end) {
+        spanIdx += 1;
+      }
+      continue;
+    }
+
+    const ch = line[i];
+    if (ch === '\\' && i + 1 < end) {
+      const next = line[i + 1];
+      if (next === '|') {
+        out += '|';
+        i += 2;
+        continue;
+      }
+      if (next === '\\') {
+        out += '\\\\';
+        i += 2;
+        continue;
+      }
+    }
+
+    out += ch ?? '';
+    i += 1;
+  }
+
+  return { text: out.trim(), nextSpanIdx: spanIdx };
+}
+
+interface SplitRowResult {
+  cells: string[];
+  pipeCount: number;
+}
+
+function splitTableRowDetailed(line: string): SplitRowResult {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) {
+    return { cells: [], pipeCount: 0 };
+  }
+
+  const protectedSpans = findProtectedSpans(trimmed);
+  const pipeIndices: number[] = [];
+  let spanIdx = 0;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const activeSpan = protectedSpans[spanIdx];
+    if (activeSpan && i >= activeSpan.start) {
+      i = activeSpan.end - 1;
+      spanIdx += 1;
+      continue;
+    }
+
+    if (trimmed[i] === '|' && !isEscapedAt(trimmed, i)) {
+      pipeIndices.push(i);
+    }
+  }
+
+  if (pipeIndices.length === 0) {
+    const single = unescapeCellSegment(trimmed, 0, trimmed.length, protectedSpans, 0);
+    return { cells: [single.text], pipeCount: 0 };
+  }
+
+  let firstIdx = 0;
+  let lastIdx = pipeIndices.length;
+  let startOffset = 0;
+  let endOffset = trimmed.length;
+
+  if (pipeIndices[0] === 0) {
+    firstIdx = 1;
+    startOffset = 1;
+  }
+  if (lastIdx > firstIdx && pipeIndices[lastIdx - 1] === trimmed.length - 1) {
+    lastIdx -= 1;
+    endOffset = trimmed.length - 1;
+  }
+
+  const cells: string[] = [];
+  let segStart = startOffset;
+  let unescapeSpanIdx = 0;
+
+  for (let p = firstIdx; p < lastIdx; p += 1) {
+    const pipePos = pipeIndices[p]!;
+    const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
+    cells.push(seg.text);
+    unescapeSpanIdx = seg.nextSpanIdx;
+    segStart = pipePos + 1;
+  }
+
+  const finalSeg = unescapeCellSegment(
+    trimmed,
+    segStart,
+    endOffset,
+    protectedSpans,
+    unescapeSpanIdx,
+  );
+  cells.push(finalSeg.text);
+
+  return { cells, pipeCount: pipeIndices.length };
+}
+
+export function splitTableRow(line: string): string[] {
+  return splitTableRowDetailed(line).cells;
+}
+
+function parseAlignments(delimiterCells: string[]): TableAlign[] | null {
+  const alignments: TableAlign[] = [];
+  for (const rawCell of delimiterCells) {
+    const cell = rawCell.trim();
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    const startsColon = cell.startsWith(':');
+    const endsColon = cell.endsWith(':');
+    if (startsColon && endsColon) {
+      alignments.push('center');
+    } else if (endsColon) {
+      alignments.push('right');
+    } else {
+      alignments.push('left');
+    }
+  }
+  return alignments;
+}
+
+export function parseMarkdownTable(md: string): ParsedMarkdownTable | null {
+  if (typeof md !== 'string' || !md.includes('|') || !md.includes('---')) {
+    return null;
+  }
+
+  const rawLines = md.split(/\r?\n/);
+  let firstNonEmpty = 0;
+  while (firstNonEmpty < rawLines.length && (rawLines[firstNonEmpty]?.trim().length ?? 0) === 0) {
+    firstNonEmpty += 1;
+  }
+  let lastNonEmpty = rawLines.length - 1;
+  while (lastNonEmpty >= firstNonEmpty && (rawLines[lastNonEmpty]?.trim().length ?? 0) === 0) {
+    lastNonEmpty -= 1;
+  }
+
+  const lines = rawLines.slice(firstNonEmpty, lastNonEmpty + 1);
+  if (lines.length < 3) {
+    return null;
+  }
+
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      return null;
+    }
+  }
+
+  const headerLine = lines[0]!;
+  const delimiterLine = lines[1]!;
+
+  if (!TABLE_DELIMITER_ROW_RE.test(delimiterLine)) {
+    return null;
+  }
+
+  const headerSplit = splitTableRowDetailed(headerLine);
+  if (headerSplit.pipeCount === 0 || headerSplit.cells.length < 2) {
+    return null;
+  }
+  if (!headerSplit.cells.some((h) => h.length > 0)) {
+    return null;
+  }
+
+  const delimiterSplit = splitTableRowDetailed(delimiterLine);
+  if (delimiterSplit.cells.length !== headerSplit.cells.length) {
+    return null;
+  }
+
+  const alignments = parseAlignments(delimiterSplit.cells);
+  if (!alignments) {
+    return null;
+  }
+
+  const colCount = headerSplit.cells.length;
+  const rows: string[][] = [];
+
+  for (let r = 2; r < lines.length; r += 1) {
+    const rowSplit = splitTableRowDetailed(lines[r]!);
+    if (rowSplit.pipeCount === 0) {
+      return null;
+    }
+    const normalized = rowSplit.cells.slice(0, colCount);
+    while (normalized.length < colCount) {
+      normalized.push('');
+    }
+    rows.push(normalized);
+  }
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return {
+    headers: headerSplit.cells,
+    alignments,
+    rows,
+  };
+}
+
+export function isMarkdownTable(md: string): boolean {
+  return parseMarkdownTable(md) !== null;
+}
+
+function escapeCsvCell(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replaceAll('"', '""')}"`;
+  }
+  return value;
+}
+
+export function tableToCsv(table: ParsedMarkdownTable): string {
+  const colCount = table.headers.length;
+  const lines: string[] = [table.headers.map(escapeCsvCell).join(',')];
+
+  for (const row of table.rows) {
+    const cells: string[] = [];
+    for (let c = 0; c < colCount; c += 1) {
+      cells.push(escapeCsvCell(row[c] ?? ''));
+    }
+    lines.push(cells.join(','));
+  }
+
+  return lines.join('\n');
+}
+
+function escapeMarkdownTableCell(raw: string): string {
+  const singleLine = raw.replace(/\r?\n/g, ' ').trim();
+  const protectedSpans = findProtectedSpans(singleLine);
+  let out = '';
+  let spanIdx = 0;
+
+  for (let i = 0; i < singleLine.length; i += 1) {
+    const span = protectedSpans[spanIdx];
+    if (span && i >= span.start) {
+      out += singleLine.slice(i, span.end);
+      i = span.end - 1;
+      spanIdx += 1;
+      continue;
+    }
+
+    const ch = singleLine[i];
+    if (ch === '|' && !isEscapedAt(singleLine, i)) {
+      out += '\\|';
+    } else {
+      out += ch ?? '';
+    }
+  }
+
+  return out;
+}
+
+export function tableToMarkdown(table: ParsedMarkdownTable): string {
+  const colCount = table.headers.length;
+  const headerLine = `| ${table.headers.map(escapeMarkdownTableCell).join(' | ')} |`;
+
+  const delimTokens: string[] = [];
+  for (let c = 0; c < colCount; c += 1) {
+    const align = table.alignments[c] ?? 'left';
+    if (align === 'center') delimTokens.push(':---:');
+    else if (align === 'right') delimTokens.push('---:');
+    else delimTokens.push(':---');
+  }
+  const delimiterLine = `| ${delimTokens.join(' | ')} |`;
+
+  const bodyLines = table.rows.map((row) => {
+    const cells: string[] = [];
+    for (let c = 0; c < colCount; c += 1) {
+      cells.push(escapeMarkdownTableCell(row[c] ?? ''));
+    }
+    return `| ${cells.join(' | ')} |`;
+  });
+
+  return [headerLine, delimiterLine, ...bodyLines].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 4. Visual Block Classification, Title Extraction & Structural Validation
+// ---------------------------------------------------------------------------
+
+export type VisualBlockKind = 'svg' | 'chart';
+
+const VALID_CHART_TYPES: ReadonlySet<string> = new Set([
+  'bar',
+  'horizontal_bar',
+  'line',
+  'area',
+  'pie',
+  'donut',
+  'scatter',
+  'radar',
+]);
+
+const ALLOWED_SVG_ELEMENTS: ReadonlySet<string> = new Set([
+  'svg',
+  'g',
+  'defs',
+  'title',
+  'desc',
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'text',
+  'tspan',
+  'marker',
+  'lineargradient',
+  'radialgradient',
+  'stop',
+  'clippath',
+  'pattern',
+  'mask',
+  'symbol',
+  'use',
+]);
+
+const DRAWABLE_SVG_ELEMENTS: ReadonlySet<string> = new Set([
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'text',
+  'use',
+]);
+
+const NON_VISUAL_SVG_CONTAINERS: ReadonlySet<string> = new Set([
+  'defs',
+  'marker',
+  'clippath',
+  'mask',
+  'pattern',
+  'symbol',
+  'lineargradient',
+  'radialgradient',
+]);
+
+const INTERNAL_SVG_HREF_RE = /^#([A-Za-z_][\w-]*)$/;
+
+export function getVisualBlockKind(
+  block: Pick<NoteBlock, 'type' | 'codeLang'>,
+): VisualBlockKind | null {
+  if (block.type !== 'code') return null;
+  const lang = block.codeLang?.trim().toLowerCase();
+  if (lang === 'svg' || lang === 'svg+xml' || lang === 'xml+svg') return 'svg';
+  if (lang === 'chart' || lang === 'chart-json') return 'chart';
+  return null;
+}
+
+export function isVisualBlock(block: Pick<NoteBlock, 'type' | 'codeLang'>): boolean {
+  return getVisualBlockKind(block) !== null;
+}
+
+function stripJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:json|chart)?\s*\r?\n?([\s\S]*?)\r?\n?```\s*$/i);
+  return match?.[1] !== undefined ? match[1].trim() : trimmed;
+}
+
+function stripSvgFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:svg|xml|html)?\s*\r?\n?([\s\S]*?)\r?\n?```\s*$/i);
+  return fenced?.[1] !== undefined ? fenced[1].trim() : trimmed;
+}
+
+function decodeBasicXmlEntities(text: string): string {
+  return text
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number(dec);
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    })
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+}
+
+export function extractVisualTitle(kind: VisualBlockKind, source: string): string | null {
+  if (typeof source !== 'string' || source.trim().length === 0) return null;
+  if (kind === 'chart') {
+    try {
+      const parsed: unknown = JSON.parse(stripJsonFences(source));
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const title = (parsed as Record<string, unknown>).title;
+        if (typeof title === 'string' && title.trim().length > 0) return title.trim();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  const match = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match?.[1]) return null;
+  const stripped = match[1]
+    .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, '')
+    .replace(/<[^>]*>/g, '');
+  const decoded = decodeBasicXmlEntities(stripped).replace(/\s+/g, ' ').trim();
+  return decoded.length > 0 ? decoded : null;
+}
+
+export function validateChartVisualSpec(
+  rawJson: string,
+): { ok: true; chartType: string; title: string | null } | { ok: false; error: string } {
+  if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
+    return { ok: false, error: 'Empty chart specification' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonFences(rawJson));
+  } catch {
+    return { ok: false, error: 'Malformed chart JSON' };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, error: 'Chart specification must be a JSON object' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.chartType !== 'string' || !VALID_CHART_TYPES.has(obj.chartType)) {
+    return { ok: false, error: `Unsupported chartType: ${String(obj.chartType ?? '')}` };
+  }
+  if (!Array.isArray(obj.series) || obj.series.length === 0) {
+    return { ok: false, error: 'Chart specification requires at least one data series' };
+  }
+
+  let hasData = false;
+  let firstSeriesPositivePieSlice = false;
+
+  for (let sIdx = 0; sIdx < obj.series.length; sIdx += 1) {
+    const rawSeries = obj.series[sIdx];
+    if (typeof rawSeries !== 'object' || rawSeries === null || Array.isArray(rawSeries)) {
+      return { ok: false, error: 'Each chart series must be an object' };
+    }
+    const sObj = rawSeries as Record<string, unknown>;
+    if (sObj.values !== undefined) {
+      if (!Array.isArray(sObj.values)) {
+        return { ok: false, error: 'Chart series values must be an array' };
+      }
+      for (const entry of sObj.values) {
+        if (entry === null) continue;
+        if (typeof entry !== 'number' || !Number.isFinite(entry)) {
+          return { ok: false, error: 'Chart series values must contain only finite numbers or null' };
+        }
+        hasData = true;
+        if (sIdx === 0 && entry > 0) firstSeriesPositivePieSlice = true;
+      }
+    }
+    if (sObj.points !== undefined) {
+      if (!Array.isArray(sObj.points)) {
+        return { ok: false, error: 'Chart series points must be an array' };
+      }
+      for (const item of sObj.points) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          return { ok: false, error: 'Each scatter point must be an object with numeric x and y' };
+        }
+        const p = item as Record<string, unknown>;
+        if (
+          typeof p.x !== 'number' ||
+          !Number.isFinite(p.x) ||
+          typeof p.y !== 'number' ||
+          !Number.isFinite(p.y)
+        ) {
+          return { ok: false, error: 'Scatter point x and y must be finite numbers' };
+        }
+        if (obj.chartType === 'scatter') hasData = true;
+      }
+    }
+  }
+
+  if (!hasData) {
+    return { ok: false, error: 'Chart series requires at least one numeric data point' };
+  }
+  if ((obj.chartType === 'pie' || obj.chartType === 'donut') && !firstSeriesPositivePieSlice) {
+    return { ok: false, error: `Unable to render ${obj.chartType} chart with provided values` };
+  }
+
+  const title = typeof obj.title === 'string' && obj.title.trim().length > 0 ? obj.title.trim() : null;
+  return { ok: true, chartType: obj.chartType, title };
+}
+
+export function validateSvgVisualMarkup(
+  rawSvg: string,
+): { ok: true; title: string | null } | { ok: false; error: string } {
+  if (typeof rawSvg !== 'string' || rawSvg.trim().length === 0) {
+    return { ok: false, error: 'Empty SVG input' };
+  }
+  const stripped = stripSvgFences(rawSvg);
+  const startMatch = stripped.match(/<svg\b/i);
+  if (!startMatch || startMatch.index === undefined) {
+    return { ok: false, error: 'No <svg> root element found' };
+  }
+  const endRe = /<\/svg\s*>/gi;
+  let lastEnd = -1;
+  let m: RegExpExecArray | null = endRe.exec(stripped);
+  while (m !== null) {
+    lastEnd = m.index + m[0].length;
+    m = endRe.exec(stripped);
+  }
+  if (lastEnd <= startMatch.index) {
+    return { ok: false, error: 'No <svg> root element found' };
+  }
+
+  const xml = stripped
+    .slice(startMatch.index, lastEnd)
+    .replace(/&nbsp;/gi, '&#160;')
+    .replace(/&(?!(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos);)/g, '&amp;');
+
+  interface OpenFrame {
+    tagName: string;
+    lowerTag: string;
+    ignoredSubtree: boolean;
+  }
+
+  const stack: OpenFrame[] = [];
+  let seenRoot = false;
+  let hasDrawable = false;
+  let i = 0;
+  const n = xml.length;
+
+  while (i < n) {
+    if (xml[i] !== '<') {
+      i += 1;
+      continue;
+    }
+    if (seenRoot && stack.length === 0) {
+      return { ok: false, error: 'Malformed SVG XML syntax' };
+    }
+    if (xml.startsWith('<!--', i)) {
+      const endComment = xml.indexOf('-->', i + 4);
+      if (endComment === -1) return { ok: false, error: 'Malformed SVG XML syntax' };
+      i = endComment + 3;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', i)) {
+      const endCdata = xml.indexOf(']]>', i + 9);
+      if (endCdata === -1) return { ok: false, error: 'Malformed SVG XML syntax' };
+      i = endCdata + 3;
+      continue;
+    }
+    if (xml.startsWith('<!', i) || xml.startsWith('<?', i)) {
+      return { ok: false, error: 'Malformed SVG XML syntax' };
+    }
+
+    if (xml[i + 1] === '/') {
+      i += 2;
+      const nameStart = i;
+      while (i < n && /[\w:.-]/.test(xml[i] ?? '')) i += 1;
+      const closeName = xml.slice(nameStart, i);
+      if (!closeName) return { ok: false, error: 'Malformed SVG XML syntax' };
+      while (i < n && /\s/.test(xml[i] ?? '')) i += 1;
+      if (xml[i] !== '>') return { ok: false, error: 'Malformed SVG XML syntax' };
+      i += 1;
+      const openFrame = stack.pop();
+      if (!openFrame || openFrame.tagName !== closeName) {
+        return { ok: false, error: 'Malformed SVG XML syntax' };
+      }
+      continue;
+    }
+
+    i += 1;
+    const nameStart = i;
+    if (i >= n || !/[A-Za-z_]/.test(xml[i] ?? '')) {
+      return { ok: false, error: 'Malformed SVG XML syntax' };
+    }
+    while (i < n && /[\w:.-]/.test(xml[i] ?? '')) i += 1;
+    const tagName = xml.slice(nameStart, i);
+    const colonIdx = tagName.indexOf(':');
+    const lowerTag = (colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName).toLowerCase();
+    if (!seenRoot) {
+      if (lowerTag !== 'svg') return { ok: false, error: 'Malformed SVG XML syntax' };
+      seenRoot = true;
+    }
+
+    let selfClosing = false;
+    let useHasValidInternalHref = false;
+    let useHasUnsafeHref = false;
+
+    while (i < n) {
+      while (i < n && /\s/.test(xml[i] ?? '')) i += 1;
+      if (i >= n) return { ok: false, error: 'Malformed SVG XML syntax' };
+      if (xml[i] === '>') {
+        i += 1;
+        break;
+      }
+      if (xml[i] === '/' && xml[i + 1] === '>') {
+        selfClosing = true;
+        i += 2;
+        break;
+      }
+
+      const attrStart = i;
+      if (!/[A-Za-z_]/.test(xml[i] ?? '')) return { ok: false, error: 'Malformed SVG XML syntax' };
+      while (i < n && /[\w:.-]/.test(xml[i] ?? '')) i += 1;
+      const attrName = xml.slice(attrStart, i).toLowerCase();
+      if (!attrName) return { ok: false, error: 'Malformed SVG XML syntax' };
+
+      while (i < n && /\s/.test(xml[i] ?? '')) i += 1;
+      if (xml[i] !== '=') return { ok: false, error: 'Malformed SVG XML syntax' };
+      i += 1;
+      while (i < n && /\s/.test(xml[i] ?? '')) i += 1;
+
+      const quote = xml[i];
+      if (quote !== '"' && quote !== "'") return { ok: false, error: 'Malformed SVG XML syntax' };
+      i += 1;
+      const closeQuote = xml.indexOf(quote, i);
+      if (closeQuote === -1) return { ok: false, error: 'Malformed SVG XML syntax' };
+      const attrVal = xml.slice(i, closeQuote);
+      if (attrVal.includes('<')) return { ok: false, error: 'Malformed SVG XML syntax' };
+      i = closeQuote + 1;
+
+      if (lowerTag === 'use' && (attrName === 'href' || attrName === 'xlink:href' || attrName.endsWith(':href'))) {
+        if (INTERNAL_SVG_HREF_RE.test(attrVal.trim())) {
+          useHasValidInternalHref = true;
+        } else {
+          useHasUnsafeHref = true;
+        }
+      }
+    }
+
+    const parentIgnored = stack.length > 0 ? stack[stack.length - 1]!.ignoredSubtree : false;
+    const isAllowed = ALLOWED_SVG_ELEMENTS.has(lowerTag);
+    const isIgnoredSubtree =
+      parentIgnored || !isAllowed || NON_VISUAL_SVG_CONTAINERS.has(lowerTag);
+
+    if (!isIgnoredSubtree && DRAWABLE_SVG_ELEMENTS.has(lowerTag)) {
+      if (lowerTag !== 'use' || (useHasValidInternalHref && !useHasUnsafeHref)) {
+        hasDrawable = true;
+      }
+    }
+
+    if (!selfClosing) {
+      stack.push({ tagName, lowerTag, ignoredSubtree: isIgnoredSubtree });
+    }
+  }
+
+  if (!seenRoot || stack.length !== 0) {
+    return { ok: false, error: 'Malformed SVG XML syntax' };
+  }
+  if (!hasDrawable) {
+    return { ok: false, error: 'SVG contains no drawable geometry or text' };
+  }
+  return { ok: true, title: extractVisualTitle('svg', xml) };
+}
+
+export function isValidVisualContent(kind: VisualBlockKind, content: string): boolean {
+  if (kind === 'svg') {
+    return validateSvgVisualMarkup(content).ok;
+  }
+  return validateChartVisualSpec(content).ok;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Rich Formatted Answer Segment & Inline Parsing
+// ---------------------------------------------------------------------------
+
+export type FormattedInline =
+  | { kind: 'text'; value: string }
+  | { kind: 'strong'; value: string }
+  | { kind: 'em'; value: string }
+  | { kind: 'strike'; value: string }
+  | { kind: 'underline'; value: string }
+  | { kind: 'highlight'; value: string; color: HighlightColor }
+  | { kind: 'code'; value: string }
+  | { kind: 'math'; tex: string; display: boolean };
+
+export type FormattedAnswerSegment =
+  | { kind: 'heading'; level: 2 | 3; inlines: FormattedInline[]; rawText?: string }
+  | { kind: 'paragraph'; inlines: FormattedInline[]; rawText?: string }
+  | { kind: 'bullets'; items: FormattedInline[][]; rawItems?: string[] }
+  | { kind: 'numbered'; items: FormattedInline[][]; rawItems?: string[] }
+  | { kind: 'code'; language: string; code: string }
+  | { kind: 'math'; tex: string }
+  | { kind: 'table'; table: ParsedMarkdownTable }
+  | { kind: 'visual'; visualKind: 'svg' | 'chart'; source: string };
+
+const INLINE_HIGHLIGHT_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
+
+export function parseFormattedInlines(input: string): FormattedInline[] {
+  const out: FormattedInline[] = [];
+  const pattern =
+    /(\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)(?:\\.|[^$\\])+(?<!\$)\$(?!\$)|\\\((?:[^\\\n]|\\(?!\)))+\\\)|`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  let lastIndex = 0;
+
+  for (const match of input.matchAll(pattern)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) out.push({ kind: 'text', value: input.slice(lastIndex, idx) });
+    const raw = match[0];
+    if (raw.startsWith('$$') && raw.endsWith('$$')) {
+      out.push({ kind: 'math', tex: raw.slice(2, -2).trim(), display: true });
+    } else if (raw.startsWith('$') && raw.endsWith('$')) {
+      out.push({ kind: 'math', tex: raw.slice(1, -1).trim(), display: false });
+    } else if (raw.startsWith('\\(') && raw.endsWith('\\)')) {
+      out.push({ kind: 'math', tex: raw.slice(2, -2).trim(), display: false });
+    } else if (raw.startsWith('`') && raw.endsWith('`')) {
+      out.push({ kind: 'code', value: raw.slice(1, -1) });
+    } else if (raw.startsWith('**') && raw.endsWith('**')) {
+      out.push({ kind: 'strong', value: raw.slice(2, -2) });
+    } else if (raw.startsWith('*') && raw.endsWith('*')) {
+      out.push({ kind: 'em', value: raw.slice(1, -1) });
+    } else if (raw.startsWith('==') && raw.endsWith('==')) {
+      const inner = raw.slice(2, -2);
+      const colorMatch = inner.match(INLINE_HIGHLIGHT_PREFIX_RE);
+      if (colorMatch) {
+        out.push({
+          kind: 'highlight',
+          color: normalizeHighlightColor(colorMatch[1]),
+          value: colorMatch[2]!,
+        });
+      } else {
+        out.push({ kind: 'highlight', color: 'amber', value: inner });
+      }
+    } else if (raw.startsWith('<mark>') && raw.endsWith('</mark>')) {
+      out.push({ kind: 'highlight', color: 'amber', value: raw.slice(6, -7) });
+    } else if (raw.startsWith('~~') && raw.endsWith('~~')) {
+      out.push({ kind: 'strike', value: raw.slice(2, -2) });
+    } else if (raw.startsWith('<u>') && raw.endsWith('</u>')) {
+      out.push({ kind: 'underline', value: raw.slice(3, -4) });
+    } else {
+      out.push({ kind: 'text', value: raw });
+    }
+    lastIndex = idx + raw.length;
+  }
+
+  if (lastIndex < input.length) out.push({ kind: 'text', value: input.slice(lastIndex) });
+  return out.length > 0 ? out : [{ kind: 'text', value: input }];
+}
+
+function hasMarkdownTableStartAt(lines: readonly string[], startIdx: number): boolean {
+  const headerLine = (lines[startIdx] ?? '').trim();
+  const delimLine = (lines[startIdx + 1] ?? '').trim();
+  const firstBodyLine = (lines[startIdx + 2] ?? '').trim();
+  if (
+    !headerLine.includes('|') ||
+    !TABLE_DELIMITER_ROW_RE.test(delimLine) ||
+    !firstBodyLine.includes('|')
+  ) {
+    return false;
+  }
+  return parseMarkdownTable(`${headerLine}\n${delimLine}\n${firstBodyLine}`) !== null;
+}
+
+function tryConsumeMarkdownTable(
+  lines: readonly string[],
+  startIdx: number,
+): { table: ParsedMarkdownTable; nextIdx: number } | null {
+  if (!hasMarkdownTableStartAt(lines, startIdx)) return null;
+  const headerLine = lines[startIdx]!;
+  const delimLine = lines[startIdx + 1]!;
+  const collected: string[] = [headerLine, delimLine, lines[startIdx + 2]!];
+  let nextIdx = startIdx + 3;
+
+  while (nextIdx < lines.length) {
+    const candidate = (lines[nextIdx] ?? '').trim();
+    if (
+      !candidate ||
+      !candidate.includes('|') ||
+      candidate.startsWith('```') ||
+      candidate.startsWith('$$') ||
+      candidate.startsWith('\\[') ||
+      /^#{1,3}\s+/.test(candidate) ||
+      /^[-*]\s+/.test(candidate) ||
+      /^\d+[.)]\s+/.test(candidate)
+    ) {
+      break;
+    }
+    if (parseMarkdownTable(`${headerLine}\n${delimLine}\n${candidate}`) === null) {
+      break;
+    }
+    collected.push(lines[nextIdx]!);
+    nextIdx += 1;
+  }
+
+  const parsed = parseMarkdownTable(collected.join('\n'));
+  return parsed ? { table: parsed, nextIdx } : null;
+}
+
+export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswerSegment[] {
+  const lines = contentMd.replace(/\r\n/g, '\n').split('\n');
+  const segments: FormattedAnswerSegment[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = (lines[i] ?? '').trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim();
+      const primaryLang = lang.split(/\s+/)[0]?.toLowerCase() ?? '';
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
+        codeLines.push(lines[i] ?? '');
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const body = codeLines.join('\n');
+      if (primaryLang === 'svg' || primaryLang === 'svg+xml' || primaryLang === 'xml+svg') {
+        segments.push({ kind: 'visual', visualKind: 'svg', source: body });
+      } else if (primaryLang === 'chart' || primaryLang === 'chart-json') {
+        segments.push({ kind: 'visual', visualKind: 'chart', source: body });
+      } else {
+        segments.push({ kind: 'code', language: lang, code: body });
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith('$$') || trimmed.startsWith('\\[')) {
+      const closeDelim = trimmed.startsWith('$$') ? '$$' : '\\]';
+      if (trimmed.endsWith(closeDelim) && trimmed.length > 4) {
+        segments.push({ kind: 'math', tex: trimmed.slice(2, -2).trim() });
+        i += 1;
+        continue;
+      }
+      const mathLines: string[] = [trimmed.slice(2)];
+      i += 1;
+      while (i < lines.length) {
+        const cur = (lines[i] ?? '').trim();
+        if (cur.endsWith(closeDelim)) {
+          mathLines.push(cur.slice(0, -2));
+          i += 1;
+          break;
+        }
+        mathLines.push(lines[i] ?? '');
+        i += 1;
+      }
+      segments.push({ kind: 'math', tex: mathLines.join('\n').trim() });
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      const level: 2 | 3 = headingMatch[1]!.length <= 2 ? 2 : 3;
+      const rawText = headingMatch[2]!;
+      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(rawText), rawText });
+      i += 1;
+      continue;
+    }
+
+    const tableMatch = tryConsumeMarkdownTable(lines, i);
+    if (tableMatch) {
+      segments.push({ kind: 'table', table: tableMatch.table });
+      i = tableMatch.nextIdx;
+      continue;
+    }
+
+    if (/^[-*]\s+/.test(trimmed)) {
+      const items: FormattedInline[][] = [];
+      const rawItems: string[] = [];
+      while (i < lines.length && /^[-*]\s+/.test((lines[i] ?? '').trim())) {
+        const rawItem = (lines[i] ?? '').trim().replace(/^[-*]\s+/, '');
+        rawItems.push(rawItem);
+        items.push(parseFormattedInlines(rawItem));
+        i += 1;
+      }
+      segments.push({ kind: 'bullets', items, rawItems });
+      continue;
+    }
+
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items: FormattedInline[][] = [];
+      const rawItems: string[] = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test((lines[i] ?? '').trim())) {
+        const rawItem = (lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, '');
+        rawItems.push(rawItem);
+        items.push(parseFormattedInlines(rawItem));
+        i += 1;
+      }
+      segments.push({ kind: 'numbered', items, rawItems });
+      continue;
+    }
+
+    const paraLines: string[] = [trimmed];
+    i += 1;
+    while (i < lines.length) {
+      const next = (lines[i] ?? '').trim();
+      if (
+        !next ||
+        next.startsWith('```') ||
+        next.startsWith('$$') ||
+        next.startsWith('\\[') ||
+        /^#{1,3}\s+/.test(next) ||
+        /^[-*]\s+/.test(next) ||
+        /^\d+[.)]\s+/.test(next) ||
+        hasMarkdownTableStartAt(lines, i)
+      ) {
+        break;
+      }
+      paraLines.push(next);
+      i += 1;
+    }
+    const rawText = paraLines.join(' ');
+    segments.push({ kind: 'paragraph', inlines: parseFormattedInlines(rawText), rawText });
+  }
+  return segments;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Lecture Markdown Formatting & Browser Export
+// ---------------------------------------------------------------------------
+
+const COLORED_HIGHLIGHT_EXPORT_RE =
+  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
+
+function normalizeHighlightsForExport(text: string): string {
+  return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
+}
+
+export function formatLectureMarkdown(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const lines: string[] = [];
+  if (lecture) {
+    lines.push(`# ${lecture.title}`, '');
+  }
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'code') {
+      lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
+      continue;
+    }
+    if (b.type === 'math') {
+      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      lines.push('$$', inner, '$$', '');
+      continue;
+    }
+    const normalizedMd = normalizeHighlightsForExport(b.contentMd);
+    if (b.type === 'h1') lines.push(`# ${normalizedMd}`, '');
+    else if (b.type === 'h2') lines.push(`## ${normalizedMd}`, '');
+    else if (b.type === 'h3') lines.push(`### ${normalizedMd}`, '');
+    else if (b.type === 'bullet') {
+      lines.push(
+        ...normalizedMd.split('\n').map((l) => (l.startsWith('- ') ? l : `- ${l}`)),
+        '',
+      );
+    } else if (b.type === 'numbered') {
+      lines.push(
+        ...normalizedMd.split('\n').map((l, idx) => `${idx + 1}. ${l.replace(/^\d+\.\s*/, '')}`),
+        '',
+      );
+    } else if (b.type === 'callout') {
+      lines.push(`> **${b.calloutKind ?? 'Note'}:** ${normalizedMd}`, '');
+    } else if (b.type === 'divider') {
+      lines.push('---', '');
+    } else {
+      lines.push(normalizedMd, '');
+    }
+  }
+  return `${lines.join('\n').trim()}\n`;
+}
+
+export async function exportPcLectureMarkdown(
+  lecture: Lecture | undefined,
+  blocks: NoteBlock[],
+  mode: 'clipboard' | 'file',
+): Promise<ExportResultPayload> {
+  const markdown = formatLectureMarkdown(lecture, blocks);
+
+  if (mode === 'clipboard') {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      return { ok: true, mode, message: 'Copied notes to clipboard.' };
+    } catch {
+      return { ok: false, mode, message: 'Could not copy to clipboard.' };
+    }
+  }
+
+  try {
+    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = (lecture?.title ?? 'lecture-notes')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
+      .replace(/^-+|-+$/g, '');
+    a.download = `${safeName || 'lecture-notes'}.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return { ok: true, mode, message: 'Saved notes file.' };
+  } catch {
+    return { ok: false, mode, message: 'Could not save file.' };
+  }
+}

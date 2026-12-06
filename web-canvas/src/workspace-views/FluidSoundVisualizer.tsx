@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { sampleLiveAcousticFrame } from '../bridge-client/live-browser/acousticFeed';
+import { sampleLiveAcousticFrame } from '../bridge-client';
 import type { AppTheme } from '../bridge-client/types';
 
 export type FluidVisualizerVariant = 'hero' | 'panel' | 'compact' | 'inline';

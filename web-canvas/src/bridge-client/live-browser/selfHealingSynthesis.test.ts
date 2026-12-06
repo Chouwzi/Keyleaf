@@ -4,18 +4,18 @@ import type { RefinementPhase } from '../transport';
 import type { AppSettings, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiClient } from './pcAiClient';
-import { sanitizeAiOps } from './pcAiPipeline';
-import { FactCoverageLedger } from './pcCoverageLedger';
-import { runFullSessionMasterReview, runWindowedConsolidation } from './pcLectureRefiner';
-import { applySanitizedOpsToBlocks } from './pcMediaAndExport';
 import {
+  applySanitizedOpsToBlocks,
   buildConsolidationSystemPrompt,
   buildLiveSystemPrompt,
   buildMasterReviewSystemPrompt,
-  readStoredNotePreferences,
+  DEFAULT_NOTE_PREFERENCES,
+  FactCoverageLedger,
+  LiveNoteSynthesisEngine,
   resolveMasterReviewModel,
-} from './pcPromptRecipes';
-import { PcNotebookStore } from './pcStorage';
+  sanitizeAiOps,
+} from './pcAiPipeline';
+import { PcNotebookStore, readStoredNotePreferences } from './pcStorage';
 
 const BASE_SETTINGS: AppSettings = {
   baseUrl: 'http://127.0.0.1:8045/v1',
@@ -379,32 +379,32 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       };
     });
 
-    const updated = await runWindowedConsolidation(
-      lecture.id,
-      {
-        store,
-        aiClient: {
-          testConnection: vi.fn(),
-          completeAudioChunk: vi.fn(),
-          consolidateDrafts: consolidateMock,
-        },
-        coverageLedger: ledger,
-        commitSanitizedOps: (lecId, ops) => {
-          const { blocks } = applySanitizedOpsToBlocks(
-            lecId,
-            store.getBlocks(lecId),
-            store.getRevision() + 1,
-            ops,
-          );
-          store.setBlocks(lecId, blocks);
-        },
-        onStatusUpdate: vi.fn(),
-        onHydrate: vi.fn(),
-        onToast: vi.fn(),
-        isDisposed: () => false,
+    const synthesis = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: consolidateMock,
       },
-      { onlyDrafts: true, minCandidates: 2 },
-    );
+      coverageLedger: ledger,
+    });
+    const updated = await synthesis.consolidateWindow({
+      lectureId: lecture.id,
+      glossaryHint: 'Methadone, Trung Thực',
+      settings: store.getSettings(),
+      preferences: DEFAULT_NOTE_PREFERENCES,
+      getCurrentBlocks: () => store.getBlocks(lecture.id),
+      commitOps: (ops) => {
+        const { blocks } = applySanitizedOpsToBlocks(
+          lecture.id,
+          store.getBlocks(lecture.id),
+          store.getRevision() + 1,
+          ops,
+        );
+        store.setBlocks(lecture.id, blocks);
+      },
+      onlyDrafts: true,
+      minCandidates: 2,
+    });
 
     expect(updated).toBe(1);
     const activeBlocks = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
@@ -560,7 +560,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     expect(finalBlocks.some((b) => b.contentMd.includes('**Trung Thực** xác nhận'))).toBe(true);
     expect(finalBlocks.some((b) => b.contentMd.includes('Trung Đức'))).toBe(false);
     expect(finalBlocks.some((b) => b.contentMd === 'Ôn kỹ định lý cosin trước thi')).toBe(true);
-    expect(typeof runFullSessionMasterReview).toBe('function');
+    expect(typeof LiveNoteSynthesisEngine.prototype.runMasterReview).toBe('function');
 
     bridge.dispose();
     vi.unstubAllGlobals();
@@ -627,22 +627,27 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       };
     });
 
-    await runWindowedConsolidation(
-      lecture.id,
-      {
-        store,
-        aiClient: { testConnection: vi.fn(), completeAudioChunk: vi.fn(), consolidateDrafts: multiWinMock },
-        commitSanitizedOps: (lecId, ops) => {
-          const { blocks } = applySanitizedOpsToBlocks(lecId, store.getBlocks(lecId), store.getRevision() + 1, ops);
-          store.setBlocks(lecId, blocks);
-        },
-        onStatusUpdate: vi.fn(),
-        onHydrate: vi.fn(),
-        onToast: vi.fn(),
-        isDisposed: () => false,
+    const multiWinSynthesis = new LiveNoteSynthesisEngine({
+      aiClient: { testConnection: vi.fn(), completeAudioChunk: vi.fn(), consolidateDrafts: multiWinMock },
+    });
+    await multiWinSynthesis.consolidateWindow({
+      lectureId: lecture.id,
+      glossaryHint: '',
+      settings: store.getSettings(),
+      preferences: DEFAULT_NOTE_PREFERENCES,
+      getCurrentBlocks: () => store.getBlocks(lecture.id),
+      commitOps: (ops) => {
+        const { blocks } = applySanitizedOpsToBlocks(
+          lecture.id,
+          store.getBlocks(lecture.id),
+          store.getRevision() + 1,
+          ops,
+        );
+        store.setBlocks(lecture.id, blocks);
       },
-      { onlyDrafts: true, minCandidates: 2 },
-    );
+      onlyDrafts: true,
+      minCandidates: 2,
+    });
     expect(store.getBlocks(lecture.id).find((b) => b.id === 'd_11')?.contentMd).toContain('Lưu Quang Vũ');
 
     // 2. StopLecture with >= 8 drafts in final chunk runs ONLY Pass-3 Master Review (no duplicate Pass-2 right before it)

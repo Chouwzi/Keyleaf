@@ -69,7 +69,7 @@ VoiceNote is a 4-surface polyglot monorepo built by a **4-developer vibe-coding 
 ## 5. Non-Negotiable Quality Invariants & Definition of Done
 
 - **UX Rules (Mechanically Tested):** Zero emojis in UI/extension strings, zero native `<select>`/`checkbox`/`range`, zero `window.alert/confirm/prompt`, zero banned internal jargon (`VAD`, `TipTap`, `ProseMirror`, `SQLite`, `Outbox`, etc.), and full `prefers-reduced-motion` support.
-- **Line Ceilings:** Respect existing line ceilings tested in `web-canvas/src/bridge-client/live-browser/liveStreamCoverage.test.ts`.
+- **Architectural Seam Gates (ADR-001):** Respect ADR-001 import-direction and behavioral seam gates tested in `web-canvas/src/bridge-client/live-browser/liveStreamCoverage.test.ts` (no artificial file line ceilings; `bridge-client/` never imports `living-editor/` or `workspace-views/`, and `workspace-views/` never reaches into `bridge-client/live-browser/` internals).
 - **Mandatory Verification Before Claiming Done or Opening a PR:**
   ```bash
   node scripts/verify.mjs

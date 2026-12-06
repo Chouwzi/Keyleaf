@@ -973,43 +973,4 @@ export function renderChartSpecToSvg(
   return { ok: true, svgHtml, title, chartType: spec.chartType };
 }
 
-function decodeBasicXmlEntities(text: string): string {
-  return text
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = Number(dec);
-      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const code = parseInt(hex, 16);
-      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'")
-    .replaceAll('&amp;', '&');
-}
-
-export function extractVisualTitle(kind: 'svg' | 'chart', source: string): string | null {
-  if (typeof source !== 'string' || source.trim().length === 0) return null;
-  if (kind === 'chart') {
-    try {
-      const parsed: unknown = JSON.parse(stripJsonFences(source));
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        const title = (parsed as Record<string, unknown>).title;
-        if (typeof title === 'string' && title.trim().length > 0) return title.trim();
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-  const match = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-  if (!match?.[1]) return null;
-  const stripped = match[1]
-    .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, '')
-    .replace(/<[^>]*>/g, '');
-  const decoded = decodeBasicXmlEntities(stripped).replace(/\s+/g, ' ').trim();
-  return decoded.length > 0 ? decoded : null;
-}
+export { extractVisualTitle } from '../../shared/noteFormatting';
