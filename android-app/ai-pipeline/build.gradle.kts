@@ -7,7 +7,7 @@ plugins {
 }
 
 android {
-    namespace = "com.voicenote.aipipeline"
+    namespace = "com.keyleaf.aipipeline"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 

@@ -109,6 +109,10 @@
   background-color: var(--bg-subtle);
 }
 
+.vn-ts-chip:focus:not(:focus-visible) {
+  outline: none;
+}
+
 /* Typography Hierarchy */
 .vn-block-content h1 {
   margin: 4px 0 10px;

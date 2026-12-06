@@ -460,6 +460,7 @@ export function buildLiveUserContext(
   recentTranscripts: string[],
   chunkStartMs: number,
   chunkEndMs: number,
+  meetCaptionHints?: readonly string[],
 ): CompactLiveContextResult {
   const active = blocks.filter((b) => b.status !== 'retracted');
   const last = active[active.length - 1];
@@ -519,11 +520,24 @@ export function buildLiveUserContext(
   }
 
   // 4. Volatile per-clip metadata placed LAST to preserve prefix stability
-  const volatileLines: string[] = [
+  const volatileLines: string[] = [];
+  if (meetCaptionHints && meetCaptionHints.length > 0) {
+    const cleanedHints = meetCaptionHints
+      .map((line) => line.replace(/\s+/g, ' ').trim().slice(0, 220))
+      .filter((line) => line.length > 0)
+      .slice(-6);
+    if (cleanedHints.length > 0) {
+      volatileLines.push('MEETING_CAPTIONS:');
+      for (const hint of cleanedHints) {
+        volatileLines.push(`- ${hint}`);
+      }
+    }
+  }
+  volatileLines.push(
     `ACOUSTIC_OVERLAP_MS: ${ACOUSTIC_OVERLAP_MS}`,
     `CLIP_WINDOW_MS: ${Math.max(0, chunkStartMs)}..${Math.max(chunkStartMs, chunkEndMs)}`,
     `open_construct: ${openConstruct}`,
-  ];
+  );
   if (openConstructTargetId) {
     const targetAlias = blockIdToAlias.get(openConstructTargetId) ?? openConstructTargetId;
     volatileLines.push(`open_construct_target_id: ${targetAlias}`);
@@ -1759,11 +1773,19 @@ function filterCasSafeOps(
   });
 }
 
+const MAX_MEETING_CAPTION_HINTS = 8;
+
+interface MeetingCaptionHintEntry {
+  lineId: string | null;
+  formatted: string;
+}
+
 export class LiveNoteSynthesisEngine {
   private readonly aiClient: PcAiClientLike;
   private readonly coverageLedger: FactCoverageLedger;
   private readonly recentTranscripts = new Map<string, string[]>();
   private readonly lastChunkFinalTranscript = new Map<string, string>();
+  private readonly meetingCaptionHints = new Map<string, MeetingCaptionHintEntry[]>();
 
   constructor(options: { aiClient: PcAiClientLike; coverageLedger?: FactCoverageLedger }) {
     this.aiClient = options.aiClient;
@@ -1774,9 +1796,40 @@ export class LiveNoteSynthesisEngine {
     return this.recentTranscripts.get(lectureId) ?? [];
   }
 
+  addMeetingCaptionHint(
+    lectureId: string,
+    hint: { speaker?: string | null; text: string; lineId?: string | null },
+  ): void {
+    const cleanText = hint.text.replace(/\s+/g, ' ').trim().slice(0, 240);
+    if (!cleanText) return;
+    const rawSpeaker = typeof hint.speaker === 'string' ? hint.speaker.replace(/\s+/g, ' ').trim().slice(0, 64) : '';
+    const speaker = rawSpeaker || 'Speaker';
+    const formatted = `[${speaker}]: ${cleanText}`;
+    const lineId =
+      typeof hint.lineId === 'string' && hint.lineId.trim().length > 0 ? hint.lineId.trim() : null;
+
+    const list = [...(this.meetingCaptionHints.get(lectureId) ?? [])];
+    if (lineId) {
+      const existingIdx = list.findIndex((entry) => entry.lineId === lineId);
+      if (existingIdx >= 0) {
+        list[existingIdx] = { lineId, formatted };
+        this.meetingCaptionHints.set(lectureId, list.slice(-MAX_MEETING_CAPTION_HINTS));
+        return;
+      }
+    }
+    if (list[list.length - 1]?.formatted === formatted) return;
+    list.push({ lineId, formatted });
+    this.meetingCaptionHints.set(lectureId, list.slice(-MAX_MEETING_CAPTION_HINTS));
+  }
+
+  getMeetingCaptionHints(lectureId: string): readonly string[] {
+    return (this.meetingCaptionHints.get(lectureId) ?? []).map((entry) => entry.formatted);
+  }
+
   clearLecture(lectureId: string): void {
     this.recentTranscripts.delete(lectureId);
     this.lastChunkFinalTranscript.delete(lectureId);
+    this.meetingCaptionHints.delete(lectureId);
     this.coverageLedger.clearLecture(lectureId);
   }
 
@@ -1786,12 +1839,14 @@ export class LiveNoteSynthesisEngine {
       ...input.preferences,
     };
     const transcripts = this.recentTranscripts.get(input.lectureId) ?? [];
+    const captionHints = this.getMeetingCaptionHints(input.lectureId);
     const systemPrompt = buildLiveSystemPrompt(input.glossaryHint, prefs);
     const ctx = buildLiveUserContext(
       input.getCurrentBlocks(),
       transcripts,
       input.startMs,
       input.endMs,
+      captionHints,
     );
 
     const raw = await this.aiClient.completeAudioChunk(

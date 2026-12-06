@@ -31,11 +31,11 @@ interface SpeechRecognitionLike {
   start(track?: MediaStreamTrack): void; stop(): void;
 }
 
-const WORKLET_PROCESSOR_NAME = 'voicenote-audio-16k-capture';
+const WORKLET_PROCESSOR_NAME = 'keyleaf-audio-16k-capture';
 const registeredContexts = new WeakSet<BaseAudioContext>();
 
 const WORKLET_PROCESSOR_SOURCE = [
-  'class VoiceNoteAudio16kCapture extends AudioWorkletProcessor {',
+  'class KeyleafAudio16kCapture extends AudioWorkletProcessor {',
   '  constructor() { super(); this.paused = false; this.stopped = false; this.staging = new Float32Array(512); this.fill = 0; this.srcPhase = 0; this.accum = 0; this.accumCount = 0;',
   '    this.port.onmessage = (ev) => { const msg = ev && ev.data; if (!msg || typeof msg !== "object") return;',
   '      if (msg.type === "pause") this.paused = Boolean(msg.paused);',
@@ -52,7 +52,7 @@ const WORKLET_PROCESSOR_SOURCE = [
   '      const a = ch[Math.min(idx, ch.length - 1)] || 0; const b = ch[Math.min(idx + 1, ch.length - 1)] ?? a;',
   '      this.staging[this.fill++] = a + (b - a) * frac; this.srcPhase += ratio; if (this.fill === 512) this.emitFull(); } this.srcPhase -= ch.length; }',
   '    return true; } }',
-  `registerProcessor('${WORKLET_PROCESSOR_NAME}', VoiceNoteAudio16kCapture);`,
+  `registerProcessor('${WORKLET_PROCESSOR_NAME}', KeyleafAudio16kCapture);`,
 ].join('\n');
 
 export async function attachAudioCaptureNode(

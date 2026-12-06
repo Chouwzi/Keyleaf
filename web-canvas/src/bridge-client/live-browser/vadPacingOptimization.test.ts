@@ -639,16 +639,16 @@ describe('Track A — Balanced VAD Pacing, Colored-Noise Filtering & micSensitiv
 
     // Default and clamping behavior in readStoredStudioCapturePreferences
     expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(75);
-    memoryStorage.setItem('voicenote_studio_preferences_v1', JSON.stringify({ micSensitivity: -15 }));
+    memoryStorage.setItem('keyleaf_studio_preferences_v1', JSON.stringify({ micSensitivity: -15 }));
     expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(0);
-    memoryStorage.setItem('voicenote_studio_preferences_v1', JSON.stringify({ micSensitivity: 140 }));
+    memoryStorage.setItem('keyleaf_studio_preferences_v1', JSON.stringify({ micSensitivity: 140 }));
     expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(100);
-    memoryStorage.setItem('voicenote_studio_preferences_v1', JSON.stringify({ micSensitivity: 'invalid' }));
+    memoryStorage.setItem('keyleaf_studio_preferences_v1', JSON.stringify({ micSensitivity: 'invalid' }));
     expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(75);
 
     // Live wiring through BrowserLiveAdapter into audioSessionFactory's getMicSensitivity()
     memoryStorage.setItem(
-      'voicenote_studio_preferences_v1',
+      'keyleaf_studio_preferences_v1',
       JSON.stringify({ micSensitivity: 35, noiseSuppression: true }),
     );
     vi.stubGlobal('localStorage', memoryStorage);
@@ -678,7 +678,7 @@ describe('Track A — Balanced VAD Pacing, Colored-Noise Filtering & micSensitiv
 
       // Updating stored studio preferences mid-recording is read dynamically
       memoryStorage.setItem(
-        'voicenote_studio_preferences_v1',
+        'keyleaf_studio_preferences_v1',
         JSON.stringify({ micSensitivity: 92, noiseSuppression: true }),
       );
       expect(capturedCallbacks!.getMicSensitivity!()).toBe(92);

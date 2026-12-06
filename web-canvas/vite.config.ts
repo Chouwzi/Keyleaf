@@ -253,7 +253,7 @@ export function handleAiProxyRequest(
   if (!isAllowedProxyRequestOrigin(req.headers)) {
     res.statusCode = 403;
     res.setHeader('Content-Type', 'application/json');
-    res.setHeader('x-voicenote-proxy', '1');
+    res.setHeader('x-keyleaf-proxy', '1');
     res.end(JSON.stringify({ error: 'Cross-site proxy requests are not allowed' }));
     return;
   }
@@ -284,7 +284,7 @@ export function handleAiProxyRequest(
         if (!validation.ok) {
           res.statusCode = validation.status;
           res.setHeader('Content-Type', 'application/json');
-          res.setHeader('x-voicenote-proxy', '1');
+          res.setHeader('x-keyleaf-proxy', '1');
           res.end(JSON.stringify({ error: validation.error }));
           return;
         }
@@ -302,7 +302,7 @@ export function handleAiProxyRequest(
           res.setHeader('Cache-Control', 'no-cache, no-transform');
           res.setHeader('Connection', 'keep-alive');
           res.setHeader('X-Accel-Buffering', 'no');
-          res.setHeader('x-voicenote-proxy', '1');
+          res.setHeader('x-keyleaf-proxy', '1');
           res.flushHeaders?.();
           try {
             for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
@@ -319,7 +319,7 @@ export function handleAiProxyRequest(
         const text = await upstream.text();
         res.statusCode = upstream.status;
         res.setHeader('Content-Type', contentType);
-        res.setHeader('x-voicenote-proxy', '1');
+        res.setHeader('x-keyleaf-proxy', '1');
         res.end(text);
       } catch (err) {
         if (res.headersSent || res.writableEnded) {
@@ -328,7 +328,7 @@ export function handleAiProxyRequest(
         }
         res.statusCode = 502;
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('x-voicenote-proxy', '1');
+        res.setHeader('x-keyleaf-proxy', '1');
         res.end(
           JSON.stringify({
             error: err instanceof Error ? err.message : 'Upstream unreachable',
@@ -345,7 +345,7 @@ export function isPreviewAiProxyEnabled(env: NodeJS.ProcessEnv = process.env): b
 
 export function pcAiProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
   return {
-    name: 'voicenote-pc-ai-proxy',
+    name: 'keyleaf-ai-proxy',
     configureServer(server) {
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },

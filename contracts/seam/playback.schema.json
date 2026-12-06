@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://voicenote.local/contracts/seam/playback.schema.json",
-  "title": "VoiceNote Playback Domain Schema",
+  "$id": "https://keyleaf.local/contracts/seam/playback.schema.json",
+  "title": "Keyleaf Playback Domain Schema",
   "description": "Lecture-keyed audio playback state, high-frequency playback telemetry, and playback control intents (never exposes nativePlayback flag).",
   "$defs": {
     "PlaybackProjection": {

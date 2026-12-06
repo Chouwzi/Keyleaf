@@ -285,7 +285,7 @@ export function makeLecture(overrides: Partial<Lecture> = {}): Lecture {
     startedAt: BASE_TIMESTAMP,
     endedAt: null,
     durationMs: 0,
-    audioPath: '/data/user/0/com.voicenote.app/files/lectures/lec_001/lecture_master.ogg',
+    audioPath: '/data/user/0/com.keyleaf.app/files/lectures/lec_001/lecture_master.ogg',
     status: 'RECORDING',
     ...overrides,
   };

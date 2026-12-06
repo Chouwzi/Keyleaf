@@ -70,7 +70,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
         }
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: 'OK' } }],
           }),
@@ -92,7 +92,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
       await route.fulfill({
         status: 200,
-        headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+        headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         body: JSON.stringify({
           choices: [
             {
@@ -124,7 +124,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
     // 1. Must NOT install mock hook and must show clean first-run empty state
     const hasMockHook = await page.evaluate(
-      () => typeof (window as unknown as { __voiceNoteBridge?: unknown }).__voiceNoteBridge !== 'undefined',
+      () => typeof (window as unknown as { __keyleafBridge?: unknown }).__keyleafBridge !== 'undefined',
     );
     expect(hasMockHook).toBe(false);
     await expect(page.getByRole('heading', { name: 'Ready for your first lecture' })).toBeVisible();
@@ -333,7 +333,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: JSON.stringify(bodyPayload) } }],
           }),
@@ -355,7 +355,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: answerMd } }],
           }),
@@ -367,7 +367,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
       if (systemText.includes('consolidating')) {
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: '{"ops":[]}' } }],
           }),
@@ -377,7 +377,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
       await route.fulfill({
         status: 200,
-        headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+        headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         body: JSON.stringify({
           choices: [{ message: { content: 'OK' } }],
         }),

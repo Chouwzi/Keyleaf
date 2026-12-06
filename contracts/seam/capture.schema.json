@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://voicenote.local/contracts/seam/capture.schema.json",
-  "title": "VoiceNote Capture Domain Schema",
+  "$id": "https://keyleaf.local/contracts/seam/capture.schema.json",
+  "title": "Keyleaf Capture Domain Schema",
   "description": "Transient capture lifecycle, data-driven captureSources, permissions, abnormal OEM termination signal, capture/caption telemetry, and capture intents.",
   "$defs": {
     "CaptureState": {

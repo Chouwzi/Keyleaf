@@ -37,7 +37,7 @@ export function makePlaybackProgressEnvelope(
 import type { G4PatchOp } from '../helpers/ai-client';
 import { runGradleTask, type GradleRunResult } from '../helpers/android-runner';
 
-const GRADLE_LOCK_FILE = path.join(os.tmpdir(), 'voicenote-e2e-gradle.lock');
+const GRADLE_LOCK_FILE = path.join(os.tmpdir(), 'keyleaf-e2e-gradle.lock');
 const STALE_LOCK_MS = 5 * 60 * 1000;
 const LOCK_ACQUIRE_TIMEOUT_MS = 10 * 60 * 1000;
 const LOCK_POLL_MS = 250;

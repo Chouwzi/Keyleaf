@@ -3,6 +3,7 @@
   "name": "Keyleaf for Google Meet",
   "short_name": "Keyleaf",
   "version": "1.5.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4cadbmDOAJtH000lgX6bWVC0j969GPRv77WI5dEvp5WGdqYzxsK/ZVCzJ9c2mPtmt5SXdAOVfMOy67epdjn4fgpjHjDVyz2hwC+DC/1wdsWhYMlxKmTNQz/FTh/XEq1qSZ0+NgzqLhnnhIFUrMwEs0O44UW2TiOPu1uLT90wGvYBitjJwvlTg0tbpI7Zh3IjStKfojXqOXXEJiZkYHR/DdWNjy/OWJA6bpEG3ZfeIC+YhQy4HIgTZDGOy2bVh26mVhnHesR4nixGOWf+6wWD712RqRGGoEULE8hvlBtetbgqfLb+K1NwYE33QIl0OqyEe+KU29LWrDrS2ahw3RXn4QIDAQAB",
   "description": "Take structured lecture and meeting notes in Keyleaf alongside Google Meet with live questions and dual audio capture.",
   "permissions": [
     "sidePanel",

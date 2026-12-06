@@ -732,10 +732,10 @@ export function validateChartVisualSpec(
   try {
     parsed = JSON.parse(stripJsonFences(rawJson));
   } catch {
-    return { ok: false, error: 'Malformed chart JSON' };
+    return { ok: false, error: 'Chart data format is invalid' };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { ok: false, error: 'Chart specification must be a JSON object' };
+    return { ok: false, error: 'Chart data must be a structured chart definition' };
   }
   const obj = parsed as Record<string, unknown>;
   if (typeof obj.chartType !== 'string' || !VALID_CHART_TYPES.has(obj.chartType)) {

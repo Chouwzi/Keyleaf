@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://voicenote.local/contracts/seam/notebook.schema.json",
-  "title": "VoiceNote Notebook Domain Schema",
+  "$id": "https://keyleaf.local/contracts/seam/notebook.schema.json",
+  "title": "Keyleaf Notebook Domain Schema",
   "description": "Courses, lectures, note blocks, deltas, search, export, Q&A and refinement assistant intents, and DocumentProjection.",
   "$defs": {
     "LectureStatus": {

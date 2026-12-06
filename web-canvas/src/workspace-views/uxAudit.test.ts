@@ -5,12 +5,17 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import uxRulesJson from '../../../contracts/lexicon/ux-rules.json';
 
-const UI_DIRS = ['ui-primitives', 'living-editor', 'workspace-views'];
+const UI_DIRS = ['ui-primitives', 'living-editor', 'workspace-views', 'shared'];
 const SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const WEB_CANVAS_ROOT = path.resolve(SRC_ROOT, '..');
+const EXTRA_UI_FILES = [
+  path.join(SRC_ROOT, 'App.tsx'),
+  path.join(WEB_CANVAS_ROOT, 'index.html'),
+];
 
 const BANNED_JARGON_RULES = uxRulesJson.bannedJargon.map((entry) => ({
   term: entry.term,
-  pattern: new RegExp(entry.source, entry.flags),
+  pattern: new RegExp(entry.source, entry.flags.replace(/g/g, '')),
 }));
 
 const EMOJI_REGEX = new RegExp(
@@ -45,12 +50,18 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
   });
 
   it('contains zero native <select>, checkbox/range inputs, window.alert/confirm/prompt, zero emojis, and zero banned jargon in UI strings', () => {
-    const files = UI_DIRS.flatMap((d) => collectSourceFiles(path.join(SRC_ROOT, d)));
+    for (const extraFile of EXTRA_UI_FILES) {
+      expect(fs.existsSync(extraFile), `Expected UI entry file to exist: ${extraFile}`).toBe(true);
+    }
+    const files = [
+      ...UI_DIRS.flatMap((d) => collectSourceFiles(path.join(SRC_ROOT, d))),
+      ...EXTRA_UI_FILES,
+    ];
     expect(files.length).toBeGreaterThan(0);
 
     for (const file of files) {
       const content = fs.readFileSync(file, 'utf8');
-      const rel = path.relative(SRC_ROOT, file);
+      const rel = path.relative(WEB_CANVAS_ROOT, file).replaceAll('\\', '/');
 
       expect(EMOJI_REGEX.test(content), `Emoji found in ${rel}`).toBe(false);
       expect(content, `Native <select> found in ${rel}`).not.toMatch(/<select[\s>]/);
@@ -69,6 +80,10 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
       ].map((m) => m[1] ?? '');
 
       for (const literal of uiLiterals) {
+        expect(
+          literal,
+          `Legacy VoiceNote branding in ${rel}: "${literal}"`,
+        ).not.toMatch(/\bVoiceNote\b/i);
         for (const rule of BANNED_JARGON_RULES) {
           expect(
             rule.pattern.test(literal),
@@ -77,6 +92,10 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
         }
       }
     }
+
+    const indexHtml = fs.readFileSync(path.join(WEB_CANVAS_ROOT, 'index.html'), 'utf8');
+    expect(indexHtml).toContain(`<title>${uxRulesJson.approvedControlText.appTitle}</title>`);
+    expect(indexHtml).not.toMatch(/\bVoiceNote\b/i);
   });
 
   it('disables .vn-wave-bar transform animation cleanly under @media (prefers-reduced-motion: reduce)', () => {

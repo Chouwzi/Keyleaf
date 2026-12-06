@@ -2,6 +2,7 @@ import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useEffect, useRef, useState } from 'react';
+import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import type { AppTheme, BlockDelta, BlockType, NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
@@ -147,7 +148,6 @@ export interface CreateLivingEditorOptions {
   blocks: NoteBlock[];
   editable: boolean;
   theme?: AppTheme;
-  lectureDurationMs?: number;
   onSeekAudio: (audioStartMs: number) => void;
   onEditBlock?: (input: {
     blockId: string;
@@ -160,7 +160,6 @@ export interface CreateLivingEditorOptions {
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
   getTheme: () => AppTheme;
-  lectureDurationMs?: number;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
 }) {
   return [
@@ -185,7 +184,6 @@ export function buildLivingEditorExtensions(options: {
     }),
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
-      lectureDurationMs: options.lectureDurationMs ?? 0,
     }),
     TableBlockNode.configure({
       onSeekAudio: options.onSeekAudio,
@@ -207,7 +205,6 @@ export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
     extensions: buildLivingEditorExtensions({
       onSeekAudio: options.onSeekAudio,
       getTheme: () => options.theme ?? 'light',
-      lectureDurationMs: options.lectureDurationMs,
       onEditBlock: options.onEditBlock,
     }),
   });
@@ -217,11 +214,13 @@ export function LivingEditor({
   lectureId,
   hydrateGeneration,
   blocks,
-  pendingPatch,
+  pendingPatch = null,
+  attachEditor,
+  observePlaybackTelemetry,
+  getLatestPlaybackTelemetry,
   mode,
   theme,
   activePlaybackMs,
-  lectureDurationMs = 0,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   onAnchorRestored,
@@ -291,6 +290,8 @@ export function LivingEditor({
   const scheduleFlushDeferredPatchesRef = useRef<
     ((retriesLeft: number, deferFirstTick?: boolean) => void) | null
   >(null);
+  const editorAttachmentRef = useRef<EditorAttachmentHandle | null>(null);
+  const pendingCompositionEndedBlockRef = useRef<string | undefined>(undefined);
   const applyMutationsRef = useRef<
     ((ed: Editor, targetLectureId: string, mutations: readonly BlockDelta[]) => void) | null
   >(null);
@@ -343,7 +344,6 @@ export function LivingEditor({
         }
       },
       getTheme: () => themeRef.current,
-      lectureDurationMs,
       onEditBlock: (input) => {
         editSync.handleNodeViewEdit(editorRef.current, input);
       },
@@ -386,6 +386,9 @@ export function LivingEditor({
         }
         return;
       }
+      const endedBlockId = pendingCompositionEndedBlockRef.current;
+      pendingCompositionEndedBlockRef.current = undefined;
+      editorAttachmentRef.current?.notifyCompositionEnd(endedBlockId);
       const queued = deferredCompositionPatchesRef.current;
       if (queued.length === 0) return;
       deferredCompositionPatchesRef.current = [];
@@ -426,15 +429,19 @@ export function LivingEditor({
     };
 
     const handleCompositionEnd = () => {
+      const endedId = composingBlockIdRef.current ?? resolveSelectionBlockId(editor) ?? undefined;
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
+      pendingCompositionEndedBlockRef.current = endedId;
       // Defer initial flush by 1 tick so WebKit DOMObserver/input commits & locks via editSync first
       scheduleFlushDeferredPatches(DEFERRED_COMPOSITION_FLUSH_RETRIES, true);
     };
 
     const handleBlur = () => {
+      const endedId = composingBlockIdRef.current ?? undefined;
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
+      pendingCompositionEndedBlockRef.current = endedId;
       scheduleFlushDeferredPatches(DEFERRED_COMPOSITION_FLUSH_RETRIES, false);
     };
 
@@ -511,6 +518,9 @@ export function LivingEditor({
     editor.view.dispatch(tr);
   }, [editor, theme]);
 
+  const onSaveAnchorRef = useRef(onSaveAnchor);
+  onSaveAnchorRef.current = onSaveAnchor;
+
   // Initialize DiffEngine & ScrollAnchorController
   useEffect(() => {
     const scrollEl = scrollContainerRef.current;
@@ -528,7 +538,7 @@ export function LivingEditor({
       onPinnedChange: setIsPinned,
       onSaveAnchor: (blockId) => {
         if (lectureIdRef.current) {
-          onSaveAnchor?.(lectureIdRef.current, blockId);
+          onSaveAnchorRef.current?.(lectureIdRef.current, blockId);
         }
       },
     });
@@ -540,7 +550,7 @@ export function LivingEditor({
       anchorCtrl.dispose();
       scrollAnchorRef.current = null;
     };
-  }, [onSaveAnchor]);
+  }, []);
 
   // Keep ScrollAnchorController liveMode in sync and snap to bottom on edit -> live when pinned
   useEffect(() => {
@@ -1018,7 +1028,34 @@ export function LivingEditor({
   };
   applyMutationsRef.current = applyPatchMutations;
 
-  // Apply incremental 120Hz DiffEngine patches
+  // Wire LivingEditor directly into HostRuntime.attachEditor (ProjectionCore IME deferral + 120Hz delta sink)
+  useEffect(() => {
+    if (!editor || !attachEditor) return;
+    const handle = attachEditor({
+      isComposingBlock: (blockId: string) => {
+        if (editor.isDestroyed) return false;
+        const activeComposing = getActiveComposingBlockId(editor);
+        return activeComposing !== null && activeComposing === blockId;
+      },
+      applyBlockDeltas: (payload) => {
+        if (editor.isDestroyed) return;
+        if (payload.lectureId !== lectureIdRef.current) return;
+        if (appliedPatchRevisionsRef.current.has(payload.revision)) {
+          // ProjectionCore may flush deferred mutations under the same revision after compositionend;
+          // only dedupe when not flushing a previously deferred slice for a distinct block set.
+        }
+        appliedPatchRevisionsRef.current.add(payload.revision);
+        applyMutationsRef.current?.(editor, payload.lectureId, payload.mutations);
+      },
+    });
+    editorAttachmentRef.current = handle;
+    return () => {
+      editorAttachmentRef.current = null;
+      handle.detach();
+    };
+  }, [editor, attachEditor]);
+
+  // Apply incremental 120Hz DiffEngine patches (legacy prop path)
   useEffect(() => {
     if (!editor || !pendingPatch) return;
     if (pendingPatch.lectureId !== lectureId) {
@@ -1038,34 +1075,64 @@ export function LivingEditor({
     onPatchConsumed?.(pendingPatch.revision);
   }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch, onPatchConsumed]);
 
-  // Highlight active playback block & search target block
+  // Highlight active playback block (via direct telemetry DOM update without React re-renders) & search target block
+  const playbackMsRef = useRef<number | null>(activePlaybackMs);
+  playbackMsRef.current = activePlaybackMs;
+
+  const syncDomHighlights = (playbackMs: number | null) => {
+    const host = proseHostRef.current;
+    if (!host) return;
+    const currentBlocks = blocksRef.current;
+    const targetHighlight = highlightedBlockIdRef.current;
+    const blockEls = host.querySelectorAll<HTMLElement>('[data-block-id]');
+    for (const el of blockEls) {
+      const id = el.getAttribute('data-block-id');
+      const block = currentBlocks.find((b) => b.id === id);
+      const isPlaybackMatch =
+        playbackMs !== null &&
+        block !== undefined &&
+        playbackMs >= block.audioStartMs &&
+        playbackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
+      if (isPlaybackMatch) {
+        el.setAttribute('data-active-playback', 'true');
+      } else {
+        el.removeAttribute('data-active-playback');
+      }
+
+      if (targetHighlight && id === targetHighlight) {
+        el.setAttribute('data-search-highlight', 'true');
+      } else {
+        el.removeAttribute('data-search-highlight');
+      }
+    }
+  };
+
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
+    const latestTel = getLatestPlaybackTelemetry?.();
+    const initialMs =
+      activePlaybackMs !== null
+        ? activePlaybackMs
+        : latestTel && latestTel.lectureId !== null && latestTel.lectureId === lectureId
+          ? latestTel.positionMs
+          : null;
     const frame = requestAnimationFrame(() => {
-      const blockEls = editor.view.dom.querySelectorAll<HTMLElement>('[data-block-id]');
-      for (const el of blockEls) {
-        const id = el.getAttribute('data-block-id');
-        const block = blocks.find((b) => b.id === id);
-        const isPlaybackMatch =
-          activePlaybackMs !== null &&
-          block !== undefined &&
-          activePlaybackMs >= block.audioStartMs &&
-          activePlaybackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
-        if (isPlaybackMatch) {
-          el.setAttribute('data-active-playback', 'true');
-        } else {
-          el.removeAttribute('data-active-playback');
-        }
-
-        if (highlightedBlockId && id === highlightedBlockId) {
-          el.setAttribute('data-search-highlight', 'true');
-        } else {
-          el.removeAttribute('data-search-highlight');
-        }
-      }
+      if (editor.isDestroyed) return;
+      syncDomHighlights(initialMs);
     });
     return () => cancelAnimationFrame(frame);
-  }, [editor, blocks, activePlaybackMs, highlightedBlockId]);
+  }, [editor, blocks, activePlaybackMs, highlightedBlockId, lectureId, getLatestPlaybackTelemetry]);
+
+  useEffect(() => {
+    if (!observePlaybackTelemetry) return;
+    return observePlaybackTelemetry((payload) => {
+      const ms =
+        payload.lectureId !== null && payload.lectureId === lectureIdRef.current
+          ? payload.positionMs
+          : null;
+      syncDomHighlights(ms);
+    });
+  }, [observePlaybackTelemetry]);
 
   useEffect(() => {
     if (!highlightedBlockId) {

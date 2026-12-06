@@ -2,8 +2,24 @@
   'use strict';
 
   const ROOT_ID = 'vn-meet-companion-root';
-  const POS_STORAGE_KEY = 'voicenote_meet_pill_pos_v1';
+  const POS_STORAGE_KEY = 'keyleaf_meet_pill_pos_v1';
+  const LEGACY_POS_STORAGE_KEY = 'voicenote_meet_pill_pos_v1';
   const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  async function readStorageWithLegacyFallback(storageArea, primaryKey, legacyKey) {
+    if (!storageArea || typeof storageArea.get !== 'function') {
+      return { value: undefined, migratedFromLegacy: false };
+    }
+    const primaryRes = await Promise.resolve(storageArea.get(primaryKey));
+    if (primaryRes && primaryRes[primaryKey] !== undefined && primaryRes[primaryKey] !== null) {
+      return { value: primaryRes[primaryKey], migratedFromLegacy: false };
+    }
+    const legacyRes = await Promise.resolve(storageArea.get(legacyKey));
+    if (legacyRes && legacyRes[legacyKey] !== undefined && legacyRes[legacyKey] !== null) {
+      return { value: legacyRes[legacyKey], migratedFromLegacy: true };
+    }
+    return { value: undefined, migratedFromLegacy: false };
+  }
 
   const MEET_CODE_REGEX = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:[/?#]|$)/i;
   const CAPTION_REGION_SELECTORS = [
@@ -373,11 +389,17 @@
 
     if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
       try {
-        Promise.resolve(chromeApi.storage.local.get(POS_STORAGE_KEY))
-          .then((res) => {
-            const saved = res && res[POS_STORAGE_KEY];
+        void readStorageWithLegacyFallback(
+          chromeApi.storage.local,
+          POS_STORAGE_KEY,
+          LEGACY_POS_STORAGE_KEY,
+        )
+          .then(({ value: saved, migratedFromLegacy }) => {
             if (saved && typeof saved.top === 'number' && typeof saved.right === 'number') {
               applyPosition(saved.top, saved.right);
+              if (migratedFromLegacy) {
+                savePosition();
+              }
             }
           })
           .catch(() => {});
@@ -637,12 +659,15 @@
   }
 
   if (typeof globalThis !== 'undefined') {
-    globalThis.__VoiceNoteMeetContentInternals = {
+    globalThis.__KeyleafMeetContentInternals = {
+      POS_STORAGE_KEY,
+      LEGACY_POS_STORAGE_KEY,
       extractMeetCallCode,
       isActiveMeetSession,
       extractCaptionTurnsFromRoot,
+      readStorageWithLegacyFallback,
     };
-    if (!globalThis.__VoiceNoteDisableAutoMount && typeof document !== 'undefined') {
+    if (!globalThis.__KeyleafDisableAutoMount && typeof document !== 'undefined') {
       startMeetCompanion();
     }
   }
