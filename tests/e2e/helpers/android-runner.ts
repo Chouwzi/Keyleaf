@@ -18,6 +18,7 @@ export interface GradleCommandSpec {
   command: string;
   args: string[];
   usesShellWrapper: boolean;
+  windowsVerbatimArguments?: boolean;
 }
 
 export interface GradleRunResult {
@@ -240,6 +241,31 @@ async function withGlobalGradleLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+const FORBIDDEN_PATH_CHARS = /[\r\n\0\u2018\u2019\u201A\u201B&|<>^%!"`;]/;
+const FORBIDDEN_TASK_CHARS = /[\r\n\0\u2018\u2019\u201A\u201B&|<>^%!"'`;$()[\]{}]/;
+
+function assertSafeGradlePath(label: string, value: string): void {
+  if (!value || !value.trim()) {
+    throw new Error(`Invalid empty ${label} for Gradle invocation`);
+  }
+  if (FORBIDDEN_PATH_CHARS.test(value)) {
+    throw new Error(`Unsafe shell or control character in ${label}: "${value}"`);
+  }
+}
+
+function assertSafeGradleTask(task: string): void {
+  if (!task || !task.trim()) {
+    throw new Error('Invalid empty Gradle task/flag argument');
+  }
+  if (FORBIDDEN_TASK_CHARS.test(task)) {
+    throw new Error(`Unsafe shell or control character in Gradle argument: "${task}"`);
+  }
+}
+
+function psSingleQuote(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`;
+}
+
 export function resolveGradleCommand(options: {
   androidRoot: string;
   tasks: string[];
@@ -249,6 +275,11 @@ export function resolveGradleCommand(options: {
   const platform = options.platform ?? process.platform;
   const androidRoot = options.androidRoot;
   const tasks = [...options.tasks];
+
+  assertSafeGradlePath('androidRoot', androidRoot);
+  for (const task of tasks) {
+    assertSafeGradleTask(task);
+  }
 
   if (platform === 'win32') {
     const defaultEnvSetup = path.resolve(androidRoot, '../scripts/env-setup.ps1');
@@ -260,7 +291,7 @@ export function resolveGradleCommand(options: {
           : null;
 
     if (envSetup) {
-      const psSingleQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+      assertSafeGradlePath('envSetupPath', envSetup);
       const quotedTasks = tasks.map(psSingleQuote).join(' ');
       return {
         command: 'pwsh',
@@ -274,10 +305,14 @@ export function resolveGradleCommand(options: {
       };
     }
 
+    const batPath = path.win32.join(androidRoot, 'gradlew.bat');
+    const quotedTaskArgs = tasks.map((t) => `"${t}"`).join(' ');
+    const verbatimCmd = quotedTaskArgs ? `""${batPath}" ${quotedTaskArgs}"` : `""${batPath}""`;
     return {
       command: 'cmd.exe',
-      args: ['/d', '/s', '/c', path.win32.join(androidRoot, 'gradlew.bat'), ...tasks],
+      args: ['/d', '/s', '/c', verbatimCmd],
       usesShellWrapper: true,
+      windowsVerbatimArguments: true,
     };
   }
 
@@ -298,6 +333,7 @@ function spawnGradleSpec(
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
 
     let stdout = '';

@@ -287,12 +287,29 @@ export function runContractsAudit(repoRoot = REPO_ROOT, changedFiles = null) {
     }
 
     const referenced = [];
-    if (typeof manifest.lexicon === 'string') referenced.push(manifest.lexicon);
-    if (manifest.schemas && typeof manifest.schemas === 'object') {
-      referenced.push(...Object.values(manifest.schemas).filter((v) => typeof v === 'string'));
+    if (typeof manifest.lexicon !== 'string' || !manifest.lexicon.trim()) {
+      failures.push('contracts/manifest.json lexicon must be a non-empty string path');
+    } else {
+      referenced.push(manifest.lexicon);
     }
-    if (manifest.goldenVectors && typeof manifest.goldenVectors === 'object') {
-      referenced.push(...Object.values(manifest.goldenVectors).filter((v) => typeof v === 'string'));
+
+    for (const [sectionName, sectionVal] of [
+      ['schemas', manifest.schemas],
+      ['goldenVectors', manifest.goldenVectors],
+    ]) {
+      if (!sectionVal || typeof sectionVal !== 'object' || Array.isArray(sectionVal)) {
+        failures.push(`contracts/manifest.json ${sectionName} must be an object mapping names to paths`);
+      } else {
+        for (const [entryKey, entryVal] of Object.entries(sectionVal)) {
+          if (typeof entryVal !== 'string' || !entryVal.trim()) {
+            failures.push(
+              `contracts/manifest.json ${sectionName}.${entryKey} must be a non-empty string path`,
+            );
+          } else {
+            referenced.push(entryVal);
+          }
+        }
+      }
     }
     const contractsPrefix = contractsDir.endsWith(path.sep) ? contractsDir : `${contractsDir}${path.sep}`;
     for (const relToContracts of referenced) {
@@ -355,9 +372,11 @@ export function runContractsAudit(repoRoot = REPO_ROOT, changedFiles = null) {
     }
   }
   const vaultSchema = parsedByRel.get('contracts/seam/vault.schema.json');
-  const vaultProjProps = vaultSchema?.$defs?.VaultProjection?.properties ?? {};
-  if ('apiKey' in vaultProjProps || 'cfAccessClientSecret' in vaultProjProps) {
-    failures.push('contracts/seam/vault.schema.json VaultProjection must not expose raw secret fields');
+  for (const defName of ['VaultProjection', 'VaultDeltaPatch', 'EndpointConfig', 'EndpointConfigPatch']) {
+    const props = vaultSchema?.$defs?.[defName]?.properties ?? {};
+    if ('apiKey' in props || 'cfAccessClientSecret' in props) {
+      failures.push(`contracts/seam/vault.schema.json ${defName} must not expose raw secret fields`);
+    }
   }
   const capProps = vaultSchema?.$defs?.HostCapabilities?.properties ?? {};
   if ('nativePlayback' in capProps || 'backgroundCapture' in capProps) {

@@ -236,12 +236,33 @@ test('verify.mjs --contracts passes on repository and hard-fails on wire-contrac
         frames: ['intent_req', 'intent_res', 'state_patch', 'telemetry'],
         domains: ['notebook', 'capture', 'playback', 'vault'],
         lexicon: '../package.json',
+        schemas: { badEntry: 42 },
+        goldenVectors: { badVector: null },
       }),
       'utf8',
     );
     const traversalReport = runContractsAudit(tmpRepo, []);
     assert.equal(traversalReport.ok, false);
     assert.ok(traversalReport.failures.some((f) => f.includes('escapes contracts/')));
+    assert.ok(traversalReport.failures.some((f) => f.includes('schemas.badEntry must be a non-empty string')));
+    assert.ok(traversalReport.failures.some((f) => f.includes('goldenVectors.badVector must be a non-empty string')));
+
+    // VaultDeltaPatch exposing raw secret fails audit cleanly
+    fs.mkdirSync(path.join(tmpRepo, 'contracts', 'seam'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'contracts', 'seam', 'vault.schema.json'),
+      JSON.stringify({
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        $defs: {
+          VaultProjection: { properties: { hasApiKey: { type: 'boolean' } } },
+          VaultDeltaPatch: { properties: { apiKey: { type: 'string' } } },
+        },
+      }),
+      'utf8',
+    );
+    const secretLeakReport = runContractsAudit(tmpRepo, []);
+    assert.equal(secretLeakReport.ok, false);
+    assert.ok(secretLeakReport.failures.some((f) => f.includes('VaultDeltaPatch must not expose raw secret fields')));
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }

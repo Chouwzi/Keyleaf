@@ -538,13 +538,70 @@ class FakeSvc {
     expect(darwinSpec.usesShellWrapper).toBe(false);
 
     const winDirectSpec = resolveGradleCommand({
-      androidRoot: 'C:\\repo\\android-app',
+      androidRoot: 'C:\\my repo\\android-app',
       tasks: [':core-model:test', '--no-daemon'],
       platform: 'win32',
       envSetupPath: null,
     });
     expect(winDirectSpec.command).toBe('cmd.exe');
-    expect(winDirectSpec.args).toContain('C:\\repo\\android-app\\gradlew.bat');
+    expect(winDirectSpec.windowsVerbatimArguments).toBe(true);
+    expect(winDirectSpec.args).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      '""C:\\my repo\\android-app\\gradlew.bat" ":core-model:test" "--no-daemon""',
+    ]);
+
+    // Reject BatBadBut cmd.exe metacharacters, newlines, and PowerShell Unicode smart quotes
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: 'C:\\repo\\android-app',
+        tasks: [':core-model:test&echo INJECTED'],
+        platform: 'win32',
+        envSetupPath: null,
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: 'C:\\repo\\android-app',
+        tasks: ['x\u2019; Write-Output INJECTED; \u2019'],
+        platform: 'win32',
+        envSetupPath: 'C:\\repo\\scripts\\env-setup.ps1',
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: '/workspace/android-app',
+        tasks: [':core-model:test\nrm -rf /'],
+        platform: 'linux',
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+
+    // Live Windows space-in-path execution verification when running on win32
+    if (process.platform === 'win32') {
+      const spaceTmp = fs.mkdtempSync(path.join(E2E_ROOT, '.tmp-gradle space-'));
+      try {
+        fs.writeFileSync(
+          path.join(spaceTmp, 'gradlew.bat'),
+          '@echo off\r\necho GRADLE_OK %*\r\n',
+          'utf8',
+        );
+        const spaceSpec = resolveGradleCommand({
+          androidRoot: spaceTmp,
+          tasks: [':core-model:test', '--no-daemon'],
+          platform: 'win32',
+          envSetupPath: null,
+        });
+        const execOut = await execFileAsync(spaceSpec.command, spaceSpec.args, {
+          cwd: spaceTmp,
+          windowsVerbatimArguments: Boolean(spaceSpec.windowsVerbatimArguments),
+        });
+        expect(execOut.stdout).toContain('GRADLE_OK');
+        expect(execOut.stdout).toContain(':core-model:test');
+      } finally {
+        fs.rmSync(spaceTmp, { recursive: true, force: true });
+      }
+    }
 
     // Direct HostLink v2 JSON schema validator rejects raw secret leaks
     const leakedSecretCheck = validateHostLinkFrame({

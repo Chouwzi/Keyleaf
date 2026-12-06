@@ -89,8 +89,18 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "apiKey": { "type": ["string", "null"] },
-        "cfAccessClientSecret": { "type": ["string", "null"] }
+        "apiKey": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "cfAccessClientSecret": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        }
       }
     },
     "HostCapabilities": {
