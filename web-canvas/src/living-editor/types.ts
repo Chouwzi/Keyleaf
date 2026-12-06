@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
 
 export type EditorMode = 'live' | 'edit';
@@ -13,6 +14,7 @@ export interface LivingEditorProps {
   activePlaybackMs: number | null;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
+  headerSlot?: ReactNode;
   onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;
   onEditBlock?: (input: {

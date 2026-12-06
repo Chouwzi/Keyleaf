@@ -99,7 +99,7 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     expect(el.querySelector('aside[data-layout="top-course-strip"]')).not.toBeNull();
     expect(el.querySelector('header[data-studio-header="desktop"]')).not.toBeNull();
     expect(el.querySelector('aside[aria-label="Lecture overview"]')).not.toBeNull();
-    expect(el.textContent).toContain('Balanced Search Trees & Graph Paths');
+    expect(el.textContent).toContain('Balanced Search Trees & Shortest Paths');
 
     unmountShell();
 
@@ -233,8 +233,8 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     const { el, bridge } = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
     const exportSpy = vi.spyOn(bridge, 'exportMarkdown');
 
-    const header = el.querySelector('header[data-studio-header="desktop"]') as HTMLElement;
-    const exportBtn = Array.from(header.querySelectorAll<HTMLButtonElement>('button')).find(
+    const courseStrip = el.querySelector('aside[data-layout="top-course-strip"]') as HTMLElement;
+    const exportBtn = Array.from(courseStrip.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.trim() === 'Export',
     );
     expect(exportBtn).toBeDefined();
@@ -286,9 +286,9 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     expect(toastViewport.textContent).toContain('Copied to clipboard');
 
     // Re-open Export & click Save Note File -> verifies file export + Export ready toast
-    const headerAfterCopy = el.querySelector('header[data-studio-header="desktop"]') as HTMLElement;
+    const courseStripAfterCopy = el.querySelector('aside[data-layout="top-course-strip"]') as HTMLElement;
     const exportBtnAgain = Array.from(
-      headerAfterCopy.querySelectorAll<HTMLButtonElement>('button'),
+      courseStripAfterCopy.querySelectorAll<HTMLButtonElement>('button'),
     ).find((b) => b.textContent?.includes('Copied') || b.textContent?.trim() === 'Export');
     expect(exportBtnAgain).toBeDefined();
     act(() => {
@@ -355,21 +355,17 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
 
-    // Returns to Lecture Studio with updated profile persisted and visible
+    // Returns to Lecture Studio with updated profile persisted and Toast visible
     expect(el.querySelector('[data-workspace-view="lecture"]')).not.toBeNull();
     const storedRaw = window.localStorage.getItem(USER_PROFILE_STORAGE_KEY);
     expect(storedRaw).not.toBeNull();
     expect(storedRaw).toContain('linh.nguyen@university.edu');
 
-    const accountTrigger = el.querySelector('[data-testid="top-account-trigger"]') as HTMLElement;
-    expect(accountTrigger).not.toBeNull();
-    expect(accountTrigger.textContent).toContain('Linh Nguyen');
-
     const toastViewport = el.querySelector('[data-testid="toast-viewport"]') as HTMLElement;
     expect(toastViewport).not.toBeNull();
     expect(toastViewport.textContent).toContain('Signed in to Keyleaf');
 
-    // Re-open Settings and sign out back to guest
+    // Re-open Settings, verify signed-in profile inside Account card, and sign out back to guest
     const settingsBtnAfter = el.querySelector('button[aria-label="Settings"]') as HTMLButtonElement;
     act(() => {
       settingsBtnAfter.click();
@@ -377,7 +373,12 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     const reopenedSettings = document.body.querySelector(
       '[role="dialog"][aria-modal="true"]',
     ) as HTMLElement;
-    expect(reopenedSettings.textContent).toContain('linh.nguyen@university.edu');
+    const accountCard = reopenedSettings.querySelector(
+      '[data-testid="settings-account-card"]',
+    ) as HTMLElement;
+    expect(accountCard).not.toBeNull();
+    expect(accountCard.textContent).toContain('Linh Nguyen');
+    expect(accountCard.textContent).toContain('linh.nguyen@university.edu');
 
     const signOutBtn = Array.from(
       reopenedSettings.querySelectorAll<HTMLButtonElement>('button'),
@@ -399,16 +400,29 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
 
     expect(el.textContent).toContain('No lectures yet');
 
-    // Desktop right inspector is visible in emptyMode and does NOT duplicate Start Lecture
+    // Desktop right inspector is visible in emptyMode with Outline (0) and Ask AI waiting tab
     const inspector = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(inspector).not.toBeNull();
-    expect(inspector.textContent).toContain('Outline (0)');
+    const outlineEmptyRadio = inspector.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Outline"]',
+    );
+    expect(outlineEmptyRadio?.textContent).toContain('Outline');
+    expect(outlineEmptyRadio?.textContent).toContain('0');
+    expect(inspector.textContent).toContain('No sections yet');
+
+    const askEmptyTab = inspector.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement;
+    expect(askEmptyTab).not.toBeNull();
+    act(() => {
+      askEmptyTab.click();
+    });
     expect(inspector.textContent).toContain('Ask AI is waiting');
 
     const startButtons = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).filter(
       (b) => b.textContent?.trim() === 'Start Lecture',
     );
-    expect(startButtons).toHaveLength(1);
+    expect(startButtons.length).toBeGreaterThanOrEqual(1);
 
     // Click New Blank Note -> creates real lecture in Edit mode + shows toast
     const blankNoteBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(

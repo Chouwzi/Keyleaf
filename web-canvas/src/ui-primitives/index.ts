@@ -7,6 +7,7 @@ export {
   type CustomButtonProps,
   type CustomButtonSize,
   type CustomButtonVariant,
+  type CustomButtonVisualSize,
 } from './CustomButton';
 export { CustomInput, type CustomInputProps } from './CustomInput';
 export { CustomTextarea, type CustomTextareaProps } from './CustomTextarea';
@@ -16,6 +17,7 @@ export { CustomSlider, type CustomSliderProps } from './CustomSlider';
 export {
   SegmentedControl,
   type SegmentedControlProps,
+  type SegmentedControlSize,
   type SegmentedOption,
 } from './SegmentedControl';
 export { Popover, type PopoverProps } from './Popover';
@@ -26,6 +28,7 @@ export {
   useToast,
   type ToastAction,
   type ToastContextValue,
+  type ToastIcon,
   type ToastInput,
   type ToastItem,
   type ToastKind,

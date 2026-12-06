@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { cn } from './cn';
 
-export type FluidDropletOrbSize = 'sm' | 'md' | 'lg';
+export type FluidDropletOrbSize = 'sm' | 'md' | 'lg' | 'mobile-auth';
 export type FluidDropletTheme = 'light' | 'dark';
 
-export interface FluidDropletOrbProps {
+export type FluidDropletOrbProps = Readonly<{
   size?: FluidDropletOrbSize;
   theme?: FluidDropletTheme;
   active?: boolean;
@@ -13,7 +13,7 @@ export interface FluidDropletOrbProps {
   interactive?: boolean;
   children?: ReactNode;
   className?: string;
-}
+}>;
 
 const NODE_COUNT = 24;
 const SPLINE_TENSION = 0.28;
@@ -32,7 +32,7 @@ interface SizePreset {
 const SIZE_PRESETS: Record<FluidDropletOrbSize, SizePreset> = {
   sm: {
     stagePx: 56,
-    pedestalPx: 44,
+    pedestalPx: 42,
     svgPx: 56,
     innerInsetPx: 4,
     outerInsetPx: 0,
@@ -40,7 +40,7 @@ const SIZE_PRESETS: Record<FluidDropletOrbSize, SizePreset> = {
   },
   md: {
     stagePx: 108,
-    pedestalPx: 76,
+    pedestalPx: 72,
     svgPx: 100,
     innerInsetPx: 10,
     outerInsetPx: 0,
@@ -48,11 +48,19 @@ const SIZE_PRESETS: Record<FluidDropletOrbSize, SizePreset> = {
   },
   lg: {
     stagePx: 124,
-    pedestalPx: 88,
+    pedestalPx: 84,
     svgPx: 116,
     innerInsetPx: 12,
     outerInsetPx: 2,
     defaultRipples: true,
+  },
+  'mobile-auth': {
+    stagePx: 68,
+    pedestalPx: 68,
+    svgPx: 64,
+    innerInsetPx: 4,
+    outerInsetPx: 0,
+    defaultRipples: false,
   },
 };
 
@@ -236,6 +244,21 @@ export function FluidDropletOrb({
 
   const childLevel = reducedMotion ? 0 : active ? Math.max(0.24, clampUnit(audioLevel)) : clampUnit(audioLevel);
 
+  const svgDropShadow =
+    size === 'sm'
+      ? 'drop-shadow(0 5px 8px rgba(37, 99, 235, 0.34))'
+      : size === 'md'
+        ? 'drop-shadow(0 10px 14px rgba(37, 99, 235, 0.32)) drop-shadow(0 3px 5px rgba(15, 23, 42, 0.14))'
+        : 'drop-shadow(0 12px 16px rgba(37, 99, 235, 0.32)) drop-shadow(0 4px 6px rgba(15, 23, 42, 0.14))';
+
+  const pedestalShadow = isDark
+    ? size === 'sm'
+      ? '0 6px 14px -4px rgba(0, 0, 0, 0.5), inset 0 1px 1px rgba(255, 255, 255, 0.08)'
+      : '0 16px 32px -10px rgba(0, 0, 0, 0.6), inset 0 1px 2px rgba(255, 255, 255, 0.08)'
+    : size === 'sm'
+      ? '0 6px 12px -4px rgba(15, 23, 42, 0.12), inset 0 1px 2px rgba(255, 255, 255, 0.9)'
+      : '0 14px 28px -10px rgba(15, 23, 42, 0.14), 0 4px 10px -2px rgba(15, 23, 42, 0.06), inset 0 2px 4px rgba(255, 255, 255, 0.95)';
+
   const innerContent = (
     <>
       {ripplesVisible ? (
@@ -267,13 +290,21 @@ export function FluidDropletOrb({
 
       <div
         className="relative flex items-center justify-center overflow-visible rounded-full"
-        style={{
-          width: `${preset.pedestalPx}px`,
-          height: `${preset.pedestalPx}px`,
-          backgroundColor: 'var(--bg-elevated)',
-          border: '1px solid var(--border-hairline)',
-          boxShadow: 'var(--shadow-float)',
-        }}
+        style={
+          size === 'mobile-auth'
+            ? {
+                width: `${preset.pedestalPx}px`,
+                height: `${preset.pedestalPx}px`,
+                backgroundColor: 'transparent',
+              }
+            : {
+                width: `${preset.pedestalPx}px`,
+                height: `${preset.pedestalPx}px`,
+                backgroundColor: 'var(--bg-elevated)',
+                border: '1px solid var(--border-hairline)',
+                boxShadow: pedestalShadow,
+              }
+        }
       >
         {hasCustomChildren ? (
           children
@@ -284,6 +315,7 @@ export function FluidDropletOrb({
             viewBox="-60 -60 120 120"
             aria-hidden="true"
             className="pointer-events-none overflow-visible select-none"
+            style={{ filter: svgDropShadow }}
           >
             <defs>
               <radialGradient id={`${uid}-body`} cx="35%" cy="28%" r="72%" fx="30%" fy="24%">

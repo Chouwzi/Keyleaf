@@ -395,6 +395,14 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     expect(beforeFirstBlock).toBeTruthy();
 
     const rail = container.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
+    const askTab = rail.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement;
+    expect(askTab).not.toBeNull();
+    act(() => {
+      askTab.click();
+    });
+
     const translateBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
       b.textContent?.includes('Translate to Vietnamese'),
     );
@@ -571,17 +579,22 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     });
 
     // Switch Note mode from Read -> Edit BEFORE running Ask translation!
-    const noteModeGroup = container.querySelector(
-      '[role="radiogroup"][aria-label="Note mode"]',
-    ) as HTMLElement;
-    const editRadio = Array.from(noteModeGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (b) => b.textContent?.trim() === 'Edit',
-    )!;
+    const editToggleBtn = container.querySelector(
+      '[data-testid="edit-notes-toggle"]',
+    ) as HTMLButtonElement;
+    expect(editToggleBtn).not.toBeNull();
     act(() => {
-      editRadio.click();
+      editToggleBtn.click();
     });
 
     const rail = container.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
+    const askTab = rail.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement;
+    expect(askTab).not.toBeNull();
+    act(() => {
+      askTab.click();
+    });
     const translateBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
       b.textContent?.includes('Translate to Vietnamese'),
     )!;

@@ -4,12 +4,12 @@ import type { AppTheme } from '../bridge-client/types';
 
 export type FluidVisualizerVariant = 'hero' | 'panel' | 'compact' | 'inline';
 
-export interface FluidSoundVisualizerProps {
+export type FluidSoundVisualizerProps = Readonly<{
   active: boolean;
   rmsDb: number;
   theme: AppTheme;
   variant?: FluidVisualizerVariant;
-}
+}>;
 
 const NODE_COUNT = 10;
 
@@ -92,39 +92,11 @@ function traceClosedCatmullRom(ctx: CanvasRenderingContext2D, pts: readonly Poin
   ctx.closePath();
 }
 
-function traceSpecularArc(
-  ctx: CanvasRenderingContext2D,
-  pts: readonly Point2D[],
-  startIndex: number,
-  segmentCount: number,
-): void {
-  const n = pts.length;
-  if (n < 4) return;
-  const first = pts[startIndex % n]!;
-  ctx.beginPath();
-  ctx.moveTo(first.x, first.y);
-  for (let step = 0; step < segmentCount; step += 1) {
-    const idx = (startIndex + step) % n;
-    const p0 = pts[(idx - 1 + n) % n]!;
-    const p1 = pts[idx]!;
-    const p2 = pts[(idx + 1) % n]!;
-    const p3 = pts[(idx + 2) % n]!;
-    ctx.bezierCurveTo(
-      p1.x + (p2.x - p0.x) / 6,
-      p1.y + (p2.y - p0.y) / 6,
-      p2.x - (p3.x - p1.x) / 6,
-      p2.y - (p3.y - p1.y) / 6,
-      p2.x,
-      p2.y,
-    );
-  }
-}
-
 const VARIANT_DIMENSIONS: Record<FluidVisualizerVariant, { boxPx: number; baseRadius: number }> = {
-  hero: { boxPx: 156, baseRadius: 46 },
-  panel: { boxPx: 128, baseRadius: 38 },
-  compact: { boxPx: 44, baseRadius: 14 },
-  inline: { boxPx: 34, baseRadius: 10.5 },
+  hero: { boxPx: 116, baseRadius: 29 },
+  panel: { boxPx: 100, baseRadius: 25 },
+  compact: { boxPx: 50, baseRadius: 14 },
+  inline: { boxPx: 32, baseRadius: 10 },
 };
 
 export function FluidSoundVisualizer({
@@ -193,85 +165,91 @@ export function FluidSoundVisualizer({
       const cx = boxPx / 2;
       const cy = boxPx / 2;
       const driftRot = reducedMotion ? 0 : phaseSec * 0.16;
+      const avgR = currentRadii.reduce((acc, r) => acc + r, 0) / currentRadii.length;
 
-      // 1. Outer acoustic surface-wave halo
-      if (variant !== 'inline') {
-        const haloScale = 1.15 + smoothedEnergy * 0.16;
-        const haloPts = radiiToPoints(
-          cx,
-          cy,
-          currentRadii.map((r) => r * haloScale),
-          driftRot - 0.12,
-        );
-        traceClosedCatmullRom(ctx, haloPts);
-        ctx.strokeStyle = isDark
-          ? `rgba(96, 165, 250, ${(0.14 + smoothedEnergy * 0.24).toFixed(3)})`
-          : `rgba(37, 99, 235, ${(0.11 + smoothedEnergy * 0.2).toFixed(3)})`;
-        ctx.lineWidth = 1.1;
-        ctx.stroke();
-      }
-
-      // 2. Subtle 2D contact shadow contour on glass
-      const shadowOffset = variant === 'inline' ? 1 : 2.5;
-      const shadowPts = radiiToPoints(cx + shadowOffset * 0.6, cy + shadowOffset, currentRadii, driftRot);
-      traceClosedCatmullRom(ctx, shadowPts);
-      ctx.fillStyle = isDark ? 'rgba(0, 0, 0, 0.36)' : 'rgba(17, 24, 39, 0.07)';
-      ctx.fill();
-
-      // 3. Primary 2D organic droplet membrane body + surface-tension rim
-      const mainPts = radiiToPoints(cx, cy, currentRadii, driftRot);
-      traceClosedCatmullRom(ctx, mainPts);
-      ctx.fillStyle = isDark
-        ? `rgba(96, 165, 250, ${(0.16 + smoothedEnergy * 0.14).toFixed(3)})`
-        : `rgba(37, 99, 235, ${(0.10 + smoothedEnergy * 0.12).toFixed(3)})`;
-      ctx.fill();
-
-      ctx.strokeStyle = isDark
-        ? `rgba(147, 197, 253, ${(0.72 + smoothedEnergy * 0.22).toFixed(3)})`
-        : `rgba(37, 99, 235, ${(0.64 + smoothedEnergy * 0.26).toFixed(3)})`;
-      ctx.lineWidth = variant === 'inline' ? 1.35 : 1.85;
-      ctx.stroke();
-
-      // 4. Inner refracted meniscus layer
-      const innerPts = radiiToPoints(
-        cx - (variant === 'inline' ? 0.6 : 2),
-        cy - (variant === 'inline' ? 0.6 : 2),
-        currentRadii.map((r) => r * 0.78),
-        driftRot + 0.08,
-      );
-      traceClosedCatmullRom(ctx, innerPts);
-      ctx.fillStyle = isDark
-        ? 'rgba(255, 255, 255, 0.06)'
-        : 'rgba(255, 255, 255, 0.58)';
-      ctx.fill();
-
-      // 5. Signature 2D droplet specular crescent (upper-left) & caustic rim (lower-right)
-      ctx.lineCap = 'round';
-      const specPts = radiiToPoints(
+      // 1. Soft cobalt acoustic aura halo
+      const auraScale = 1.09 + smoothedEnergy * 0.12;
+      const auraPts = radiiToPoints(
         cx,
         cy,
-        currentRadii.map((r) => r * 0.84),
-        driftRot,
+        currentRadii.map((r) => r * auraScale),
+        driftRot + 0.08,
       );
-      traceSpecularArc(ctx, specPts, 5, 3);
-      ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.52)' : 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = variant === 'inline' ? 1.4 : 2.8;
-      ctx.stroke();
+      traceClosedCatmullRom(ctx, auraPts);
+      const auraGrad = ctx.createRadialGradient(cx, cy, avgR * 0.55, cx, cy, avgR * auraScale * 1.15);
+      auraGrad.addColorStop(0, isDark ? 'rgba(96, 165, 250, 0.34)' : 'rgba(96, 165, 250, 0.28)');
+      auraGrad.addColorStop(1, 'rgba(37, 99, 235, 0.05)');
+      ctx.fillStyle = auraGrad;
+      ctx.fill();
 
-      if (variant !== 'inline') {
-        const causticPts = radiiToPoints(
-          cx,
-          cy,
-          currentRadii.map((r) => r * 0.89),
-          driftRot,
-        );
-        traceSpecularArc(ctx, causticPts, 1, 2);
-        ctx.strokeStyle = isDark
-          ? 'rgba(147, 197, 253, 0.42)'
-          : 'rgba(37, 99, 235, 0.34)';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      }
+      // 2. Primary Stitch glossy 3D cobalt droplet body with soft drop shadow
+      const mainPts = radiiToPoints(cx, cy, currentRadii, driftRot);
+      ctx.save();
+      ctx.shadowColor = isDark ? 'rgba(37, 99, 235, 0.44)' : 'rgba(37, 99, 235, 0.34)';
+      ctx.shadowBlur = variant === 'inline' ? 4 : variant === 'compact' ? 8 : 14;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = variant === 'inline' ? 2 : variant === 'compact' ? 4 : 8;
+      traceClosedCatmullRom(ctx, mainPts);
+      const bodyGrad = ctx.createRadialGradient(
+        cx - avgR * 0.34,
+        cy - avgR * 0.42,
+        avgR * 0.04,
+        cx - avgR * 0.22,
+        cy - avgR * 0.26,
+        avgR * 1.44,
+      );
+      bodyGrad.addColorStop(0, '#ffffff');
+      bodyGrad.addColorStop(0.2, '#dbeafe');
+      bodyGrad.addColorStop(0.52, '#60a5fa');
+      bodyGrad.addColorStop(0.84, '#2563eb');
+      bodyGrad.addColorStop(1, '#1d4ed8');
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+      ctx.restore();
+
+      // 3. Lower rim bounce & glossy specular highlights clipped inside droplet body
+      ctx.save();
+      traceClosedCatmullRom(ctx, mainPts);
+      ctx.clip();
+
+      const rimGrad = ctx.createRadialGradient(
+        cx,
+        cy + avgR * 0.72,
+        0,
+        cx,
+        cy + avgR * 0.72,
+        avgR * 1.08,
+      );
+      rimGrad.addColorStop(0, 'rgba(191, 219, 254, 0.55)');
+      rimGrad.addColorStop(0.7, 'rgba(147, 197, 253, 0)');
+      ctx.fillStyle = rimGrad;
+      ctx.fillRect(cx - avgR * 1.4, cy - avgR * 1.4, avgR * 2.8, avgR * 2.8);
+
+      // Upper-left specular ellipse
+      ctx.save();
+      ctx.translate(cx - avgR * 0.29, cy - avgR * 0.41);
+      ctx.rotate((-24 * Math.PI) / 180);
+      const specRy = avgR * 0.19;
+      const specGrad = ctx.createLinearGradient(0, -specRy, 0, specRy);
+      specGrad.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+      specGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = specGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, avgR * 0.34, specRy, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Lower-right caustic reflection ellipse
+      ctx.save();
+      ctx.translate(cx + avgR * 0.31, cy + avgR * 0.48);
+      ctx.rotate((-18 * Math.PI) / 180);
+      ctx.fillStyle = 'rgba(191, 219, 254, 0.45)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, avgR * 0.29, avgR * 0.12, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.restore();
     };
 
     if (!active || reducedMotion) {

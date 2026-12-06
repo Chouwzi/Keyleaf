@@ -158,6 +158,7 @@ export function SettingsDialog({
     onSave(buildOutboundSettings());
     pushToast({
       kind: 'success',
+      icon: 'check',
       title: 'Settings saved',
     });
     onClose();
@@ -214,13 +215,14 @@ export function SettingsDialog({
       open={open}
       onClose={onClose}
       title="Settings"
-      maxWidthClass="max-w-[480px]"
+      maxWidthClass="max-w-[440px]"
+      maxHeightStyle="min(684px, calc(var(--vn-viewport-height, 100dvh) * 0.9))"
       footer={
         <>
-          <CustomButton variant="ghost" onClick={onClose}>
+          <CustomButton variant="ghost" visualSize="sm" onClick={onClose}>
             Cancel
           </CustomButton>
-          <CustomButton variant="primary" onClick={handleSave}>
+          <CustomButton variant="primary" visualSize="sm" onClick={handleSave}>
             Save
           </CustomButton>
         </>
@@ -238,7 +240,7 @@ export function SettingsDialog({
 
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
                 Microphone sensitivity
               </span>
               <span
@@ -256,12 +258,13 @@ export function SettingsDialog({
               largeStepMs={15}
               ariaLabel="Microphone sensitivity"
               ariaValueText={`${prefsForm.micSensitivity} percent`}
+              className="-my-2.5"
               onChange={(val) =>
                 setPrefsForm((prev) => ({ ...prev, micSensitivity: val }))
               }
             />
             <div
-              className="flex items-center justify-between px-1 text-[11px]"
+              className="flex items-center justify-between text-[11px]"
               style={{ color: 'var(--text-secondary)' }}
             >
               <span>Low</span>
@@ -272,6 +275,7 @@ export function SettingsDialog({
 
           <CustomSwitch
             id="settings-noise-suppression"
+            size="sm"
             label="Noise suppression"
             description="Filter classroom ambient noise"
             checked={prefsForm.noiseSuppression}
@@ -279,28 +283,6 @@ export function SettingsDialog({
               setPrefsForm((prev) => ({ ...prev, noiseSuppression: checked }))
             }
           />
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-col">
-              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Capture pace
-              </span>
-              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Balanced reduces redundant updates during long talks
-              </span>
-            </div>
-            <SegmentedControl<CapturePace>
-              ariaLabel="Capture pace"
-              value={prefsForm.capturePace ?? 'balanced'}
-              onChange={(pace) =>
-                setPrefsForm((prev) => ({ ...prev, capturePace: pace }))
-              }
-              options={[
-                { value: 'balanced', label: 'Balanced' },
-                { value: 'fast', label: 'Fast' },
-              ]}
-            />
-          </div>
         </section>
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
@@ -316,6 +298,7 @@ export function SettingsDialog({
 
           <CustomSwitch
             id="settings-auto-record-meetings"
+            size="sm"
             label="Auto-record online meetings"
             description="Start capture when joining a call"
             checked={prefsForm.autoRecordMeetings}
@@ -326,6 +309,7 @@ export function SettingsDialog({
 
           <CustomSwitch
             id="settings-save-local-backup"
+            size="sm"
             label="Save local audio backup"
             description="Keep offline copy on this device"
             checked={prefsForm.saveLocalAudioBackup}
@@ -333,33 +317,6 @@ export function SettingsDialog({
               setPrefsForm((prev) => ({ ...prev, saveLocalAudioBackup: checked }))
             }
           />
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-col">
-              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Background Recording
-              </span>
-              <span
-                className="text-[12px]"
-                style={{
-                  color: permissions.batteryUnrestricted
-                    ? 'var(--success-text)'
-                    : 'var(--text-secondary)',
-                }}
-              >
-                {permissions.batteryUnrestricted ? 'Allowed' : 'Needs permission'}
-              </span>
-            </div>
-            {!permissions.batteryUnrestricted ? (
-              <CustomButton
-                variant="secondary"
-                size="sm"
-                onClick={() => onRequestPermission('battery')}
-              >
-                Open Battery Settings
-              </CustomButton>
-            ) : null}
-          </div>
         </section>
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
@@ -373,9 +330,9 @@ export function SettingsDialog({
             Appearance
           </h3>
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center justify-between gap-3">
             <div className="flex flex-col">
-              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
                 Display theme
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
@@ -385,11 +342,8 @@ export function SettingsDialog({
             <div
               role="radiogroup"
               aria-label="Display theme"
-              className="grid grid-cols-2 gap-1 rounded-[9px] p-0.5"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                border: '1px solid var(--border-hairline)',
-              }}
+              className="grid w-[160px] shrink-0 grid-cols-2 gap-1 rounded-[9px] p-[3px]"
+              style={{ backgroundColor: 'var(--bg-subtle)' }}
             >
               <button
                 type="button"
@@ -397,18 +351,20 @@ export function SettingsDialog({
                 aria-checked={theme === 'light'}
                 onClick={() => handleThemeSelect('light')}
                 onKeyDown={handleThemeKeyDown}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[7px] px-3 text-[12.5px] font-medium transition-colors duration-150"
-                style={{
-                  backgroundColor: theme === 'light' ? 'var(--bg-card)' : 'transparent',
-                  color: theme === 'light' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  border:
-                    theme === 'light'
-                      ? '1px solid var(--border-hairline)'
-                      : '1px solid transparent',
-                }}
+                className="-my-[7px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0"
               >
-                <Icon name="sun" size={14} />
-                <span>Light</span>
+                <span
+                  className="inline-flex h-[30px] w-full items-center justify-center gap-1.5 rounded-[7px] px-2.5 text-[12.5px] font-medium transition-colors duration-150"
+                  style={{
+                    backgroundColor: theme === 'light' ? 'var(--bg-card)' : 'transparent',
+                    color: theme === 'light' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    boxShadow:
+                      theme === 'light' ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
+                  }}
+                >
+                  <Icon name="sun" size={14} />
+                  <span>Light</span>
+                </span>
               </button>
               <button
                 type="button"
@@ -416,18 +372,20 @@ export function SettingsDialog({
                 aria-checked={theme === 'dark'}
                 onClick={() => handleThemeSelect('dark')}
                 onKeyDown={handleThemeKeyDown}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[7px] px-3 text-[12.5px] font-medium transition-colors duration-150"
-                style={{
-                  backgroundColor: theme === 'dark' ? 'var(--bg-card)' : 'transparent',
-                  color: theme === 'dark' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  border:
-                    theme === 'dark'
-                      ? '1px solid var(--border-hairline)'
-                      : '1px solid transparent',
-                }}
+                className="-my-[7px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0"
               >
-                <Icon name="moon" size={14} />
-                <span>Dark</span>
+                <span
+                  className="inline-flex h-[30px] w-full items-center justify-center gap-1.5 rounded-[7px] px-2.5 text-[12.5px] font-medium transition-colors duration-150"
+                  style={{
+                    backgroundColor: theme === 'dark' ? 'var(--bg-card)' : 'transparent',
+                    color: theme === 'dark' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    boxShadow:
+                      theme === 'dark' ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
+                  }}
+                >
+                  <Icon name="moon" size={14} />
+                  <span>Dark</span>
+                </span>
               </button>
             </div>
           </div>
@@ -446,7 +404,7 @@ export function SettingsDialog({
 
           <div
             data-testid="settings-account-card"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-3"
             style={{
               backgroundColor: 'var(--bg-rail)',
               border: '1px solid var(--border-hairline)',
@@ -455,7 +413,7 @@ export function SettingsDialog({
             <div className="flex min-w-0 flex-1 items-center gap-2.5">
               <span
                 aria-hidden="true"
-                className="inline-flex size-9 shrink-0 items-center justify-center rounded-full text-[12.5px] font-semibold"
+                className="inline-flex size-[34px] shrink-0 items-center justify-center rounded-full text-[12.5px] font-semibold"
                 style={{
                   backgroundColor: 'var(--accent-soft)',
                   color: 'var(--accent-text)',
@@ -466,13 +424,13 @@ export function SettingsDialog({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
-                    className="truncate text-[13.5px] font-medium"
+                    className="truncate text-[13.5px] font-semibold"
                     style={{ color: 'var(--text-primary)' }}
                   >
                     {userProfile.name}
                   </span>
                   <span
-                    className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold"
                     style={{
                       backgroundColor: 'var(--accent-soft)',
                       color: 'var(--accent-text)',
@@ -490,18 +448,18 @@ export function SettingsDialog({
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
               {isGuestProfile ? (
-                <CustomButton variant="secondary" size="sm" onClick={handleAccountAction}>
+                <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
                   Sign in
                 </CustomButton>
               ) : (
                 <>
-                  <CustomButton variant="ghost" size="sm" onClick={handleAccountAction}>
+                  <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
                     Manage
                   </CustomButton>
                   {onSignOut ? (
-                    <CustomButton variant="ghost" size="sm" onClick={handleSignOutAction}>
+                    <CustomButton variant="ghost" visualSize="xs" onClick={handleSignOutAction}>
                       Sign out
                     </CustomButton>
                   ) : null}
@@ -513,66 +471,7 @@ export function SettingsDialog({
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
-        {/* Note Summary & Final Review */}
-        <section className="flex flex-col gap-3">
-          <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            Note Summary
-          </h3>
-
-          <CustomSelect
-            id="settings-note-style"
-            label="Note style"
-            value={prefsForm.summaryStyle}
-            options={NOTE_STYLE_OPTIONS}
-            onChange={(val) =>
-              setPrefsForm((prev) => ({ ...prev, summaryStyle: val as NoteSummaryStyle }))
-            }
-          />
-
-          {prefsForm.summaryStyle === 'custom' ? (
-            <CustomTextarea
-              id="settings-custom-instructions"
-              label="Your instructions"
-              rows={3}
-              helperText="Optional instructions in Vietnamese or English applied to live notes and final review"
-              placeholder="Example: Keep questions, verified answers, and short explanations only..."
-              value={prefsForm.customSummaryPrompt}
-              onChange={(e) =>
-                setPrefsForm((prev) => ({ ...prev, customSummaryPrompt: e.target.value }))
-              }
-            />
-          ) : null}
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-col">
-              <span className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Final note review
-              </span>
-              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Review full session when recording ends
-              </span>
-            </div>
-            <SegmentedControl<FinalReviewDepth>
-              ariaLabel="Final note review"
-              value={prefsForm.finalReviewDepth}
-              onChange={(depth) =>
-                setPrefsForm((prev) => ({ ...prev, finalReviewDepth: depth }))
-              }
-              options={[
-                { value: 'thorough', label: 'Thorough' },
-                { value: 'standard', label: 'Standard' },
-                { value: 'off', label: 'Off' },
-              ]}
-            />
-          </div>
-        </section>
-
-        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
-
-        {/* Note Server */}
+        {/* Note Server (Mounted in DOM for E2E & direct scroll access) */}
         <section className="flex flex-col gap-3.5">
           <h3
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
@@ -599,7 +498,7 @@ export function SettingsDialog({
                 </span>
               </div>
               <div>
-                <CustomButton variant="secondary" size="sm" onClick={handleResetSavedKeys}>
+                <CustomButton variant="secondary" visualSize="sm" onClick={handleResetSavedKeys}>
                   Reset saved keys
                 </CustomButton>
               </div>
@@ -653,7 +552,7 @@ export function SettingsDialog({
                 </span>
                 <CustomButton
                   variant="ghost"
-                  size="sm"
+                  visualSize="xs"
                   aria-label={clearApiKey ? 'Keep saved access key' : 'Clear saved access key'}
                   onClick={() => setClearApiKey((prev) => !prev)}
                 >
@@ -695,7 +594,7 @@ export function SettingsDialog({
               aria-expanded={privateOpen}
               aria-controls="settings-private-access-panel"
               onClick={() => setPrivateOpen((prev) => !prev)}
-              className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 text-left text-[14px] font-medium"
+              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 text-left text-[13.5px] font-medium"
               style={{ color: 'var(--text-primary)' }}
             >
               <span>Private Access</span>
@@ -760,7 +659,7 @@ export function SettingsDialog({
                       </span>
                       <CustomButton
                         variant="ghost"
-                        size="sm"
+                        visualSize="xs"
                         aria-label={
                           clearCfAccessSecret
                             ? 'Keep saved service secret'
@@ -778,7 +677,7 @@ export function SettingsDialog({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <CustomButton variant="secondary" loading={testing} onClick={handleTest}>
+            <CustomButton variant="secondary" visualSize="sm" loading={testing} onClick={handleTest}>
               Test Connection
             </CustomButton>
             {connectionStatusText ? (
@@ -796,6 +695,116 @@ export function SettingsDialog({
               >
                 {connectionStatusText}
               </span>
+            ) : null}
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
+        {/* Note Summary & Capture Preferences */}
+        <section className="flex flex-col gap-3">
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Note Summary
+          </h3>
+
+          <CustomSelect
+            id="settings-note-style"
+            label="Note style"
+            value={prefsForm.summaryStyle}
+            options={NOTE_STYLE_OPTIONS}
+            onChange={(val) =>
+              setPrefsForm((prev) => ({ ...prev, summaryStyle: val as NoteSummaryStyle }))
+            }
+          />
+
+          {prefsForm.summaryStyle === 'custom' ? (
+            <CustomTextarea
+              id="settings-custom-instructions"
+              label="Your instructions"
+              rows={3}
+              helperText="Optional instructions in Vietnamese or English applied to live notes and final review"
+              placeholder="Example: Keep questions, verified answers, and short explanations only..."
+              value={prefsForm.customSummaryPrompt}
+              onChange={(e) =>
+                setPrefsForm((prev) => ({ ...prev, customSummaryPrompt: e.target.value }))
+              }
+            />
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Final note review
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Review full session when recording ends
+              </span>
+            </div>
+            <SegmentedControl<FinalReviewDepth>
+              ariaLabel="Final note review"
+              size="sm"
+              value={prefsForm.finalReviewDepth}
+              onChange={(depth) =>
+                setPrefsForm((prev) => ({ ...prev, finalReviewDepth: depth }))
+              }
+              options={[
+                { value: 'thorough', label: 'Thorough' },
+                { value: 'standard', label: 'Standard' },
+                { value: 'off', label: 'Off' },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Capture pace
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Balanced reduces redundant updates during long talks
+              </span>
+            </div>
+            <SegmentedControl<CapturePace>
+              ariaLabel="Capture pace"
+              size="sm"
+              value={prefsForm.capturePace ?? 'balanced'}
+              onChange={(pace) =>
+                setPrefsForm((prev) => ({ ...prev, capturePace: pace }))
+              }
+              options={[
+                { value: 'balanced', label: 'Balanced' },
+                { value: 'fast', label: 'Fast' },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                Background Recording
+              </span>
+              <span
+                className="text-[12px]"
+                style={{
+                  color: permissions.batteryUnrestricted
+                    ? 'var(--success-text)'
+                    : 'var(--text-secondary)',
+                }}
+              >
+                {permissions.batteryUnrestricted ? 'Allowed' : 'Needs permission'}
+              </span>
+            </div>
+            {!permissions.batteryUnrestricted ? (
+              <CustomButton
+                variant="secondary"
+                visualSize="sm"
+                onClick={() => onRequestPermission('battery')}
+              >
+                Open Battery Settings
+              </CustomButton>
             ) : null}
           </div>
         </section>

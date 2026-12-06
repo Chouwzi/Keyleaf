@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect } from 'react';
 import type { AudioCaptureMode, RefinementStatus } from '../bridge-client/transport';
 import type {
   AppTheme,
@@ -9,8 +9,7 @@ import type {
   Lecture,
 } from '../bridge-client/types';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
-import { CustomButton, Icon, KeyleafLogo, Popover, SegmentedControl } from '../ui-primitives';
-import { sanitizePlainError } from './plainErrors';
+import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
 
 export type LectureHeaderProps = Readonly<{
@@ -81,8 +80,6 @@ export function resolveSyncLabel(
 
 export function LectureHeader({
   isCompact = false,
-  isDesktop = false,
-  theme,
   activeCourse,
   activeLecture,
   audioStatus,
@@ -90,30 +87,15 @@ export function LectureHeader({
   editorMode,
   exportResult,
   scrollProgress = 0,
-  supportsMeetingAudio = false,
-  captureMode = 'mic',
-  supportsLectureQa = false,
   refinementStatus,
   isStarred = false,
   onOpenSidebar,
   onOpenStudioControls,
   onOpenCourseDetail,
-  onOpenExportModal,
   onToggleStarred,
-  onToggleTheme,
-  onStartLecture,
-  onPauseLecture,
-  onResumeLecture,
-  onRequestStopLecture,
   onChangeEditorMode,
-  onChangeCaptureMode,
-  onOpenAsk,
-  onExport,
   onClearExportResult,
 }: LectureHeaderProps) {
-  const [exportOpen, setExportOpen] = useState(false);
-  const exportBtnRef = useRef<HTMLButtonElement | null>(null);
-
   useEffect(() => {
     if (!exportResult) return;
     const timer = setTimeout(() => {
@@ -124,29 +106,27 @@ export function LectureHeader({
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRecording = audioStatus.captureState === 'RECORDING';
-  const isPaused = audioStatus.captureState === 'PAUSED';
+  const isEditing = editorMode === 'edit';
   const syncLabel = resolveSyncLabel(audioStatus, activeLecture, isOnline, refinementStatus);
-
-  const wavePaused = !isRecording || audioStatus.isSilenced;
-  const normalizedLevel = Math.min(1, Math.max(0.25, (audioStatus.rmsDb + 60) / 50));
-
-  const titleText = activeLecture
-    ? activeLecture.title
-    : activeCourse
-      ? activeCourse.title
-      : 'Keyleaf';
-
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));
 
   if (isCompact) {
+    const mobileTitle = activeLecture
+      ? activeLecture.title
+      : activeCourse
+        ? 'Untitled Lecture'
+        : 'Keyleaf';
+
     const mobileSubtitle = isCapturing
-      ? `${syncLabel ?? 'Recording'} · ${formatTimestampMs(audioStatus.elapsedMs)}`
+      ? `${syncLabel && syncLabel !== 'Connected' ? syncLabel : 'Recording'} · ${formatTimestampMs(audioStatus.elapsedMs)}`
       : syncLabel
         ? syncLabel
         : activeLecture
-          ? `Saved · ${editorMode === 'edit' ? 'Edit mode' : 'Read mode'}`
+          ? isEditing
+            ? 'Editing notes'
+            : 'Saved · Ready'
           : activeCourse
-            ? 'Ready to capture'
+            ? 'Empty · Ready'
             : 'Spoken flow, living clarity.';
 
     const dotColor = isRecording
@@ -155,12 +135,12 @@ export function LectureHeader({
         ? 'var(--warning-border)'
         : activeLecture
           ? 'var(--success)'
-          : 'var(--accent)';
+          : 'var(--border-strong)';
 
     return (
       <header
         data-studio-header="mobile"
-        className="kl-mobile-glass-header relative flex min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5 py-1"
+        className="kl-mobile-glass-header relative flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5"
         style={{ zIndex: 'var(--z-chrome)' }}
       >
         <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
@@ -169,18 +149,18 @@ export function LectureHeader({
 
         <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
           <span
-            title={titleText}
-            className="inline-flex max-w-full items-center justify-center gap-1.5 truncate text-[14px] font-semibold tracking-tight"
+            title={mobileTitle}
+            className="inline-flex max-w-full items-center justify-center gap-1.5 truncate text-[14px] font-semibold tracking-[-0.01em]"
             style={{ color: 'var(--text-primary)' }}
           >
             {!activeLecture && !activeCourse ? (
               <KeyleafLogo size={16} showWordmark={false} decorative />
             ) : null}
-            <span className="truncate">{titleText}</span>
+            <span className="truncate">{mobileTitle}</span>
           </span>
           <span
             role={syncLabel ? 'status' : undefined}
-            className="inline-flex max-w-full items-center gap-1.5 truncate text-[11.5px] font-medium leading-tight tabular-nums"
+            className="inline-flex max-w-full items-center gap-1.5 truncate text-[11px] font-medium leading-[1.2] tabular-nums"
             style={{
               color: audioStatus.isSilenced ? 'var(--warning-text)' : 'var(--text-secondary)',
             }}
@@ -194,39 +174,17 @@ export function LectureHeader({
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          {activeLecture && onToggleStarred ? (
-            <CustomButton
-              variant="icon"
-              aria-label={isStarred ? 'Remove star from lecture' : 'Star lecture'}
-              aria-pressed={isStarred}
-              onClick={() => onToggleStarred(activeLecture.id)}
-            >
-              <Icon
-                name="star"
-                size={17}
-                filled={isStarred}
-                style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
-              />
-            </CustomButton>
-          ) : null}
+        {onOpenStudioControls ? (
           <CustomButton
             variant="icon"
-            aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-            onClick={onToggleTheme}
+            aria-label="Studio controls"
+            onClick={onOpenStudioControls}
           >
-            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={17} />
+            <Icon name="sliders" size={19} />
           </CustomButton>
-          {onOpenStudioControls ? (
-            <CustomButton
-              variant="icon"
-              aria-label="Studio controls"
-              onClick={onOpenStudioControls}
-            >
-              <Icon name="sliders" size={18} />
-            </CustomButton>
-          ) : null}
-        </div>
+        ) : (
+          <span aria-hidden="true" className="size-11 shrink-0" />
+        )}
 
         <div
           aria-hidden="true"
@@ -237,303 +195,171 @@ export function LectureHeader({
     );
   }
 
-  const showTabletAskButton =
-    !isDesktop && activeLecture !== null && supportsLectureQa && Boolean(onOpenAsk);
-  const showAudioSourcePicker =
-    !isCapturing && activeCourse !== null && supportsMeetingAudio && Boolean(onChangeCaptureMode);
+  // Desktop inline Stitch `.doc-meta-bar` (placed inside the centered 760px `.doc-canvas` directly above `<h1>`)
+  const shortMeta = activeLecture ? formatLectureShortMeta(activeLecture) : null;
 
   return (
     <header
       data-studio-header="desktop"
-      className="kl-doc-meta-bar relative shrink-0 px-5 py-1.5"
-      style={{ zIndex: 'var(--z-chrome)' }}
+      className="kl-doc-meta-bar flex flex-wrap items-center justify-between gap-3 pb-3 mb-3.5"
     >
-      <div className="flex min-w-0 flex-1 basis-[300px] items-center gap-2 overflow-hidden">
+      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
         {activeCourse && activeLecture ? (
-          onOpenCourseDetail ? (
-            <button
-              type="button"
-              data-testid="lecture-course-crumb"
-              onClick={() => onOpenCourseDetail(activeCourse.id)}
-              className="hidden min-h-[44px] min-w-[44px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)] md:inline-flex"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span
-                aria-hidden="true"
-                className="size-[7px] shrink-0 rounded-full"
-                style={{ backgroundColor: activeCourse.colorHex }}
-              />
-              <span className="max-w-[140px] truncate">{activeCourse.title}</span>
-              <span aria-hidden="true">/</span>
-            </button>
-          ) : (
-            <span
-              className="hidden shrink-0 items-center gap-1.5 text-[13px] font-medium md:inline-flex"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span
-                aria-hidden="true"
-                className="size-[7px] shrink-0 rounded-full"
-                style={{ backgroundColor: activeCourse.colorHex }}
-              />
-              <span className="max-w-[140px] truncate">{activeCourse.title}</span>
-              <span aria-hidden="true">/</span>
-            </span>
-          )
-        ) : null}
-
-        <span
-          title={titleText}
-          className="min-w-0 truncate text-[14px] font-semibold tracking-tight"
-          style={{ color: 'var(--text-primary)' }}
-        >
-          {titleText}
-        </span>
-
-        {activeLecture && !isCapturing ? (
-          <span
-            className="hidden shrink-0 font-mono text-[12px] tabular-nums 2xl:inline"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            · {formatLectureShortMeta(activeLecture)}
-          </span>
-        ) : null}
-
-        {isCapturing ? (
-          <div className="flex shrink-0 items-center gap-2 pl-1">
-            <span
-              aria-hidden="true"
-              className={`size-2 shrink-0 rounded-full ${isRecording ? 'kl-rec-pulse' : ''}`}
-              style={{
-                backgroundColor: isRecording ? 'var(--record-dot)' : 'var(--border-strong)',
-              }}
-            />
-            <div aria-hidden="true" className="flex h-3.5 items-end gap-0.5">
-              {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
+          <>
+            {onOpenCourseDetail ? (
+              <button
+                type="button"
+                data-testid="lecture-course-crumb"
+                onClick={() => onOpenCourseDetail(activeCourse.id)}
+                className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-lg bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
+                style={{ color: 'var(--text-secondary)' }}
+              >
                 <span
-                  key={idx}
-                  className="vn-wave-bar w-0.5 rounded-full"
-                  data-paused={wavePaused ? 'true' : 'false'}
-                  style={{
-                    height: `${Math.round(14 * ratio * normalizedLevel)}px`,
-                    minHeight: '4px',
-                    backgroundColor: 'var(--text-secondary)',
-                    animationDelay: `${idx * 120}ms`,
-                  }}
+                  aria-hidden="true"
+                  className="size-[7px] shrink-0 rounded-full"
+                  style={{ backgroundColor: activeCourse.colorHex }}
                 />
-              ))}
-            </div>
-            <span
-              className="font-mono text-[12px] font-medium tabular-nums"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              {formatTimestampMs(audioStatus.elapsedMs)}
-            </span>
-          </div>
-        ) : null}
-
-        {syncLabel ? (
-          <span
-            role="status"
-            className="inline-flex min-h-[26px] shrink-0 items-center rounded-full px-2.5 text-[11.5px] font-medium"
-            style={{
-              backgroundColor: audioStatus.isSilenced ? 'var(--warning-bg)' : 'var(--bg-subtle)',
-              color: audioStatus.isSilenced ? 'var(--warning-text)' : 'var(--text-secondary)',
-            }}
-          >
-            {syncLabel}
-          </span>
-        ) : activeLecture ? (
-          <span className="kl-status-pill shrink-0">
-            <span
-              aria-hidden="true"
-              className="kl-status-dot"
-              style={{ backgroundColor: 'var(--success)' }}
-            />
-            <span>Saved</span>
-          </span>
-        ) : null}
-      </div>
-
-      <div className="ml-auto flex flex-wrap items-center gap-2">
-        {showTabletAskButton ? (
-          <CustomButton variant="secondary" size="sm" onClick={onOpenAsk}>
-            <Icon name="sparkles" size={16} />
-            <span>Ask</span>
-          </CustomButton>
-        ) : null}
-
-        {showAudioSourcePicker ? (
-          <SegmentedControl<'mic' | 'meeting'>
-            ariaLabel="Audio source"
-            value={captureMode}
-            onChange={onChangeCaptureMode!}
-            options={[
-              { value: 'mic', label: 'Microphone' },
-              { value: 'meeting', label: 'Online meeting' },
-            ]}
-          />
-        ) : null}
-
-        {activeLecture && onToggleStarred ? (
-          <CustomButton
-            variant="icon"
-            aria-label={isStarred ? 'Remove star from lecture' : 'Star lecture'}
-            aria-pressed={isStarred}
-            onClick={() => onToggleStarred(activeLecture.id)}
-          >
-            <Icon
-              name="star"
-              size={16}
-              filled={isStarred}
-              style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
-            />
-          </CustomButton>
-        ) : null}
-
-        {isRecording && audioStatus.lectureId ? (
-          <div className="flex items-center gap-3">
-            <CustomButton
-              variant="secondary"
-              size="sm"
-              onClick={() => onPauseLecture(audioStatus.lectureId!)}
-            >
-              <Icon name="pause" size={16} />
-              <span>Pause</span>
-            </CustomButton>
-            <CustomButton
-              variant="secondary"
-              size="sm"
-              onClick={() => onRequestStopLecture(audioStatus.lectureId!, true)}
-            >
-              <Icon name="stop" size={16} />
-              <span>End</span>
-            </CustomButton>
-          </div>
-        ) : isPaused && audioStatus.lectureId ? (
-          <div className="flex items-center gap-3">
-            <CustomButton
-              variant="primary"
-              size="sm"
-              onClick={() => onResumeLecture(audioStatus.lectureId!)}
-            >
-              <Icon name="play" size={16} />
-              <span>Resume</span>
-            </CustomButton>
-            <CustomButton
-              variant="secondary"
-              size="sm"
-              onClick={() => onRequestStopLecture(audioStatus.lectureId!, false)}
-            >
-              <Icon name="stop" size={16} />
-              <span>End</span>
-            </CustomButton>
-          </div>
-        ) : activeLecture?.status === 'COMPLETED' ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <SegmentedControl<'read' | 'edit'>
-              ariaLabel="Note mode"
-              value={editorMode === 'edit' ? 'edit' : 'read'}
-              onChange={(val) => onChangeEditorMode(val === 'edit' ? 'edit' : 'live')}
-              options={[
-                { value: 'read', label: 'Read' },
-                { value: 'edit', label: 'Edit' },
-              ]}
-            />
-            <CustomButton
-              ref={exportBtnRef}
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                if (onOpenExportModal) {
-                  onOpenExportModal();
-                } else {
-                  setExportOpen((prev) => !prev);
-                }
-              }}
-            >
-              <Icon name="export" size={16} />
+                <span className="max-w-[260px] truncate">{activeCourse.title}</span>
+                {shortMeta ? (
+                  <span className="shrink-0 tabular-nums">· {shortMeta}</span>
+                ) : null}
+              </button>
+            ) : (
               <span
+                className="inline-flex items-center gap-1.5 text-[12.5px] font-medium"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="size-[7px] shrink-0 rounded-full"
+                  style={{ backgroundColor: activeCourse.colorHex }}
+                />
+                <span className="max-w-[260px] truncate">{activeCourse.title}</span>
+                {shortMeta ? <span className="shrink-0 tabular-nums">· {shortMeta}</span> : null}
+              </span>
+            )}
+
+            {syncLabel ? (
+              <span
+                role="status"
+                className="kl-status-pill shrink-0"
                 style={{
-                  color: exportResult && !exportResult.ok ? 'var(--danger-text)' : undefined,
+                  backgroundColor: audioStatus.isSilenced
+                    ? 'var(--warning-bg)'
+                    : 'var(--bg-subtle)',
+                  color: audioStatus.isSilenced
+                    ? 'var(--warning-text)'
+                    : 'var(--text-secondary)',
                 }}
               >
-                {exportResult
-                  ? exportResult.ok
-                    ? exportResult.message
-                    : sanitizePlainError(
-                        exportResult.message,
-                        exportResult.mode === 'clipboard'
-                          ? 'Could not copy notes.'
-                          : 'Could not save note file. Please try again.',
-                      )
-                  : 'Export'}
+                <span
+                  aria-hidden="true"
+                  className={`kl-status-dot ${isRecording ? 'kl-rec-pulse' : ''}`}
+                  style={{
+                    backgroundColor: isRecording
+                      ? 'var(--record-dot)'
+                      : audioStatus.isSilenced
+                        ? 'var(--warning-border)'
+                        : 'var(--success)',
+                  }}
+                />
+                <span>{syncLabel}</span>
               </span>
-            </CustomButton>
-            {activeCourse ? (
+            ) : (
+              <span className="kl-status-pill shrink-0">
+                <span
+                  aria-hidden="true"
+                  className="kl-status-dot"
+                  style={{ backgroundColor: 'var(--success)' }}
+                />
+                <span>Saved</span>
+              </span>
+            )}
+
+            {onToggleStarred ? (
               <CustomButton
-                variant="primary"
-                size="sm"
-                onClick={() => onStartLecture(activeCourse.id)}
+                variant="icon"
+                visualSize="xs"
+                aria-label={isStarred ? 'Remove star from lecture' : 'Star lecture'}
+                aria-pressed={isStarred}
+                onClick={() => onToggleStarred(activeLecture.id)}
               >
-                <Icon name="play" size={16} />
-                <span>Start Lecture</span>
+                <Icon
+                  name="star"
+                  size={14}
+                  filled={isStarred}
+                  style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
+                />
               </CustomButton>
             ) : null}
-          </div>
-        ) : activeCourse && activeLecture ? (
-          <CustomButton
-            variant="primary"
-            size="sm"
-            onClick={() => onStartLecture(activeCourse.id)}
+          </>
+        ) : activeCourse ? (
+          <>
+            <span
+              className="inline-flex min-w-0 items-center gap-2 text-[12.5px] font-medium"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span
+                aria-hidden="true"
+                className="size-[7px] shrink-0 rounded-full"
+                style={{ backgroundColor: activeCourse.colorHex }}
+              />
+              <span className="truncate">{activeCourse.title} · Untitled Lecture</span>
+            </span>
+            <span className="kl-status-pill shrink-0">
+              <span
+                aria-hidden="true"
+                className="kl-status-dot"
+                style={{ backgroundColor: 'var(--border-strong)' }}
+              />
+              <span>Empty</span>
+            </span>
+          </>
+        ) : (
+          <span
+            className="inline-flex items-center gap-2 text-[12.5px] font-medium"
+            style={{ color: 'var(--text-secondary)' }}
           >
-            <Icon name="play" size={16} />
-            <span>Start Lecture</span>
-          </CustomButton>
-        ) : null}
+            <span>Keyleaf</span>
+            <span aria-hidden="true">·</span>
+            <span>Lecture Studio</span>
+          </span>
+        )}
       </div>
 
-      <div
-        aria-hidden="true"
-        className="kl-read-progress"
-        style={{ transform: `scaleX(${clampedProgress})` }}
-      />
-
-      <Popover
-        open={exportOpen && !onOpenExportModal && activeLecture !== null}
-        onClose={() => setExportOpen(false)}
-        anchorRef={exportBtnRef}
-        ariaLabel="Export options"
-        align="end"
-        className="w-[200px]"
-      >
-        {activeLecture ? (
-          <div className="flex flex-col gap-1">
-            <CustomButton
-              variant="ghost"
-              className="w-full justify-start"
-              onClick={() => {
-                setExportOpen(false);
-                onExport(activeLecture.id, 'clipboard');
+      <div className="flex shrink-0 items-center gap-2">
+        {!isCapturing && activeLecture?.status === 'COMPLETED' ? (
+          <button
+            type="button"
+            data-testid="edit-notes-toggle"
+            aria-pressed={isEditing}
+            onClick={() => onChangeEditorMode(isEditing ? 'live' : 'edit')}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center bg-transparent py-1.5"
+          >
+            <span
+              className="inline-flex h-[32px] items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+              style={{
+                backgroundColor: isEditing ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                color: isEditing ? 'var(--accent-text)' : 'var(--text-primary)',
               }}
             >
-              <Icon name="copy" size={16} />
-              <span>Copy Notes</span>
-            </CustomButton>
-            <CustomButton
-              variant="ghost"
-              className="w-full justify-start"
-              onClick={() => {
-                setExportOpen(false);
-                onExport(activeLecture.id, 'file');
-              }}
-            >
-              <Icon name="export" size={16} />
-              <span>Save Note File</span>
-            </CustomButton>
-          </div>
+              <Icon name={isEditing ? 'check' : 'pencil'} size={13} />
+              <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
+            </span>
+          </button>
+        ) : isCapturing ? (
+          <span
+            className="font-mono text-[12px] tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Capturing audio · {formatTimestampMs(audioStatus.elapsedMs)}
+          </span>
+        ) : activeCourse && !activeLecture ? (
+          <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            No audio recorded
+          </span>
         ) : null}
-      </Popover>
+      </div>
     </header>
   );
 }

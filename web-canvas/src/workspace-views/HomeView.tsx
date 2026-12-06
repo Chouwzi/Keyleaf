@@ -4,7 +4,6 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type FormEvent,
 } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
@@ -33,7 +32,7 @@ export type HomeViewProps = Readonly<{
   onAskAiPrompt?: (prompt: string) => void;
 }>;
 
-type HomeCourseFilter = 'all' | 'starred' | string;
+type HomeCourseFilter = 'all' | string;
 
 function formatRelativeDate(timestampMs: number): string {
   const now = Date.now();
@@ -88,25 +87,24 @@ export function HomeView({
   courses,
   lectures,
   activeCourseId,
-  starredLectureIds,
-  userProfile,
+  starredLectureIds: _starredLectureIds,
+  userProfile: _userProfile,
   onSelectLecture,
   onOpenCourseDetail,
   onNewCourse,
   onStartNewLecture,
   onImportAudioFile,
-  onToggleStarred,
+  onToggleStarred: _onToggleStarred,
   onOpenGlobalSearch,
   onToggleTheme,
   onOpenSettings,
-  onOpenAccount,
-  onNewBlankNote,
-  onAskAiPrompt,
+  onOpenAccount: _onOpenAccount,
+  onNewBlankNote: _onNewBlankNote,
+  onAskAiPrompt: _onAskAiPrompt,
 }: HomeViewProps) {
   const { pushToast } = useToast();
   const [selectedFilter, setSelectedFilter] = useState<HomeCourseFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [askPrompt, setAskPrompt] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -114,7 +112,6 @@ export function HomeView({
   useEffect(() => {
     if (
       selectedFilter !== 'all' &&
-      selectedFilter !== 'starred' &&
       !courses.some((course) => course.id === selectedFilter)
     ) {
       setSelectedFilter('all');
@@ -142,19 +139,6 @@ export function HomeView({
     return map;
   }, [courses]);
 
-  const lectureCountByCourse = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const lecture of lectures) {
-      counts.set(lecture.courseId, (counts.get(lecture.courseId) ?? 0) + 1);
-    }
-    return counts;
-  }, [lectures]);
-
-  const starredCount = useMemo(
-    () => lectures.filter((lecture) => starredLectureIds.has(lecture.id)).length,
-    [lectures, starredLectureIds],
-  );
-
   const sortedLectures = useMemo(
     () => [...lectures].sort((a, b) => b.startedAt - a.startedAt),
     [lectures],
@@ -163,9 +147,7 @@ export function HomeView({
   const filteredLectures = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return sortedLectures.filter((lecture) => {
-      if (selectedFilter === 'starred') {
-        if (!starredLectureIds.has(lecture.id)) return false;
-      } else if (selectedFilter !== 'all' && lecture.courseId !== selectedFilter) {
+      if (selectedFilter !== 'all' && lecture.courseId !== selectedFilter) {
         return false;
       }
 
@@ -174,12 +156,10 @@ export function HomeView({
       const haystack = `${lecture.title} ${course?.title ?? ''} ${course?.glossaryHint ?? ''}`.toLowerCase();
       return haystack.includes(query);
     });
-  }, [sortedLectures, selectedFilter, starredLectureIds, searchQuery, courseById]);
+  }, [sortedLectures, selectedFilter, searchQuery, courseById]);
 
   const selectedCourseObj =
-    selectedFilter !== 'all' && selectedFilter !== 'starred'
-      ? courseById.get(selectedFilter) ?? null
-      : null;
+    selectedFilter !== 'all' ? courseById.get(selectedFilter) ?? null : null;
 
   const resolveTargetCourseId = (): string | null => {
     if (selectedCourseObj) return selectedCourseObj.id;
@@ -199,21 +179,6 @@ export function HomeView({
       return;
     }
     onStartNewLecture(targetCourseId);
-  };
-
-  const handleTriggerNewBlankNote = () => {
-    if (!onNewBlankNote) return;
-    const targetCourseId = resolveTargetCourseId();
-    if (!targetCourseId) {
-      pushToast({
-        kind: 'info',
-        title: 'Create a course first',
-        description: 'Add a course before creating a blank note.',
-      });
-      onNewCourse();
-      return;
-    }
-    onNewBlankNote(targetCourseId);
   };
 
   const handleTriggerImportClick = () => {
@@ -247,25 +212,13 @@ export function HomeView({
     onImportAudioFile(targetCourseId, file);
   };
 
-  const handleAskSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = askPrompt.trim();
-    if (!trimmed) return;
-    setAskPrompt('');
-    if (onAskAiPrompt) {
-      onAskAiPrompt(trimmed);
-    } else {
-      onOpenGlobalSearch(trimmed);
-    }
-  };
-
   const handleClearFilters = () => {
     setSelectedFilter('all');
     setSearchQuery('');
     searchInputRef.current?.focus();
   };
 
-  const lectureCountLabel = `${lectures.length} ${lectures.length === 1 ? 'lecture' : 'lectures'}`;
+  const lectureCountLabel = `${lectures.length} recorded ${lectures.length === 1 ? 'lecture' : 'lectures'}`;
   const courseCountLabel = `${courses.length} ${courses.length === 1 ? 'active course' : 'active courses'}`;
   const visibleCountLabel = `Showing ${filteredLectures.length} ${filteredLectures.length === 1 ? 'lecture' : 'lectures'}`;
 
@@ -292,7 +245,11 @@ export function HomeView({
       {/* Top Bar */}
       <header
         aria-label="Home navigation"
-        className="flex min-h-[54px] shrink-0 items-center justify-between gap-3 px-4 md:px-6"
+        className={
+          isCompact
+            ? 'flex h-[54px] shrink-0 items-center justify-between gap-3 px-4'
+            : 'flex h-[52px] shrink-0 items-center justify-between gap-3 px-6'
+        }
         style={{
           zIndex: 'var(--z-chrome)',
           backgroundColor: 'var(--bg-rail)',
@@ -300,21 +257,26 @@ export function HomeView({
         }}
       >
         <div className="flex min-w-0 items-center gap-3">
-          <KeyleafLogo size={20} />
+          <KeyleafLogo size={isCompact ? 20 : 18} />
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           {!isCompact ? (
             <div
-              className="flex min-h-[44px] w-[264px] items-center gap-2 rounded-lg pl-3 pr-1.5"
+              className="kl-focus-ring flex h-[32px] w-[240px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
-                border: '1px solid var(--border-hairline)',
               }}
             >
-              <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
-                <Icon name="search" size={15} />
-              </span>
+              <button
+                type="button"
+                aria-label="Open full search"
+                onClick={() => onOpenGlobalSearch(searchQuery.trim() || undefined)}
+                className="-ml-1 -mr-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <Icon name="search" size={14} />
+              </button>
               <input
                 ref={searchInputRef}
                 id="home-search-input"
@@ -329,74 +291,54 @@ export function HomeView({
                     onOpenGlobalSearch(searchQuery.trim());
                   }
                 }}
-                className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--text-secondary)]"
+                className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-secondary)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {searchQuery.trim().length > 0 ? (
                 <CustomButton
                   variant="icon"
+                  visualSize="xs"
                   aria-label="Clear lecture filter"
+                  className="-mr-2"
                   onClick={() => setSearchQuery('')}
                 >
-                  <Icon name="x" size={14} />
+                  <Icon name="x" size={13} />
                 </CustomButton>
-              ) : (
-                <button
-                  type="button"
-                  aria-label="Open full search"
-                  onClick={() => onOpenGlobalSearch(searchQuery.trim() || undefined)}
-                  className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md px-2 font-mono text-[11px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  Ctrl+K
-                </button>
-              )}
+              ) : null}
             </div>
           ) : null}
 
           <CustomButton
-            variant={isCompact ? 'icon' : 'ghost'}
-            size="sm"
+            variant={isCompact ? 'icon' : 'secondary'}
+            visualSize={isCompact ? 'md' : 'sm'}
             aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
             onClick={onToggleTheme}
+            style={
+              isCompact
+                ? undefined
+                : { backgroundColor: 'var(--bg-subtle)', color: 'var(--text-secondary)' }
+            }
           >
-            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />
+            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={isCompact ? 18 : 14} />
             {!isCompact ? <span>{theme === 'light' ? 'Dark' : 'Light'}</span> : null}
           </CustomButton>
 
-          <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
-            <Icon name="settings" size={17} />
-          </CustomButton>
-
-          <button
-            type="button"
-            aria-label={`Account: ${userProfile.name}`}
-            onClick={onOpenAccount}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-primary)' }}
+          <CustomButton
+            variant="icon"
+            visualSize={isCompact ? 'md' : 'sm'}
+            aria-label="Settings"
+            onClick={onOpenSettings}
           >
-            <span
-              aria-hidden="true"
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
-              style={{
-                backgroundColor: 'var(--accent-soft)',
-                color: 'var(--accent-text)',
-              }}
-            >
-              {userProfile.initials}
-            </span>
-            {!isCompact ? (
-              <span className="max-w-[110px] truncate">{userProfile.name}</span>
-            ) : null}
-          </button>
+            <Icon name="settings" size={isCompact ? 18 : 16} />
+          </CustomButton>
         </div>
       </header>
 
       {/* Scrollable Workspace Body */}
       <main
-        className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-5 pb-[112px]' : 'px-7 py-9 pb-20'}`}
+        className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-[18px] pb-[104px]' : 'px-7 pt-9 pb-[72px]'}`}
       >
-        <div className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[1040px] gap-6'}`}>
+        <div className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-3.5' : 'max-w-[1040px] gap-6'}`}>
           {/* Header Row */}
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div className="min-w-0">
@@ -422,18 +364,20 @@ export function HomeView({
 
             {!isCompact ? (
               <div className="flex flex-wrap items-center gap-2.5">
-                <CustomButton variant="secondary" onClick={handleTriggerImportClick}>
+                <CustomButton
+                  variant="secondary"
+                  visualSize="md"
+                  onClick={handleTriggerImportClick}
+                >
                   <Icon name="upload" size={15} />
                   <span>Import Audio</span>
                 </CustomButton>
-                {onNewBlankNote ? (
-                  <CustomButton variant="secondary" onClick={handleTriggerNewBlankNote}>
-                    <Icon name="pencil" size={15} />
-                    <span>New Blank Note</span>
-                  </CustomButton>
-                ) : null}
-                <CustomButton variant="primary" onClick={handleTriggerNewLecture}>
-                  <Icon name="plus" size={16} />
+                <CustomButton
+                  variant="primary"
+                  visualSize="md"
+                  onClick={handleTriggerNewLecture}
+                >
+                  <Icon name="plus" size={15} />
                   <span>New Lecture</span>
                 </CustomButton>
               </div>
@@ -443,10 +387,9 @@ export function HomeView({
           {/* Mobile Search Bar */}
           {isCompact ? (
             <div
-              className="flex min-h-[44px] items-center gap-2 rounded-[10px] pl-3 pr-1"
+              className="kl-focus-ring flex h-[40px] items-center gap-2 rounded-[10px] border border-transparent px-3"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
-                border: '1px solid var(--border-hairline)',
               }}
             >
               <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
@@ -460,69 +403,32 @@ export function HomeView({
                 placeholder="Search all lectures..."
                 aria-label="Search all lectures"
                 onChange={(event) => setSearchQuery(event.target.value)}
-                className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--text-secondary)]"
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && searchQuery.trim().length > 0) {
+                    event.preventDefault();
+                    onOpenGlobalSearch(searchQuery.trim());
+                  }
+                }}
+                className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--text-secondary)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {searchQuery.trim().length > 0 ? (
                 <CustomButton
                   variant="icon"
+                  visualSize="xs"
                   aria-label="Clear lecture filter"
+                  className="-mr-2"
                   onClick={() => setSearchQuery('')}
                 >
-                  <Icon name="x" size={15} />
+                  <Icon name="x" size={14} />
                 </CustomButton>
-              ) : (
-                <CustomButton
-                  variant="icon"
-                  aria-label="Open full search"
-                  onClick={() => onOpenGlobalSearch(searchQuery.trim() || undefined)}
-                >
-                  <Icon name="arrow-right" size={15} />
-                </CustomButton>
-              )}
+              ) : null}
             </div>
           ) : null}
 
-          {/* Live Ask AI Prompt Bar */}
-          <form
-            onSubmit={handleAskSubmit}
-            aria-label="Ask Keyleaf AI"
-            className="flex items-center gap-2 rounded-[10px] p-1.5 pl-3"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            <span className="shrink-0" style={{ color: 'var(--accent-text)' }}>
-              <Icon name="sparkles" size={16} />
-            </span>
-            <input
-              id="home-ask-ai-input"
-              type="text"
-              value={askPrompt}
-              onChange={(event) => setAskPrompt(event.target.value)}
-              placeholder="Ask AI across your lectures..."
-              aria-label="Ask AI across your lectures"
-              className={`min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${
-                isCompact ? 'text-[16px]' : 'text-[13.5px]'
-              }`}
-              style={{ color: 'var(--text-primary)' }}
-            />
-            <CustomButton
-              type="submit"
-              variant="secondary"
-              size="sm"
-              disabled={askPrompt.trim().length === 0}
-              aria-label="Send AI prompt"
-            >
-              <span>Ask AI</span>
-              <Icon name="arrow-right" size={14} />
-            </CustomButton>
-          </form>
-
           {/* Course Filter Bar */}
           <div
-            className="flex flex-wrap items-center justify-between gap-3 pb-3.5"
+            className={`flex flex-wrap items-center justify-between gap-3 ${isCompact ? 'pb-0.5' : 'pb-3.5'}`}
             style={{
               borderBottom: isCompact ? 'none' : '1px solid var(--border-hairline)',
             }}
@@ -532,8 +438,8 @@ export function HomeView({
               aria-label="Filter by course"
               className={
                 isCompact
-                  ? 'flex w-full items-center gap-2 overflow-x-auto pb-1'
-                  : 'flex flex-wrap items-center gap-1.5'
+                  ? 'flex w-full flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5'
+                  : 'flex flex-wrap items-center gap-1'
               }
             >
               <button
@@ -542,26 +448,28 @@ export function HomeView({
                 aria-selected={selectedFilter === 'all'}
                 data-active={selectedFilter === 'all' ? 'true' : 'false'}
                 onClick={() => setSelectedFilter('all')}
-                className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center gap-2 px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 ${
-                  isCompact ? 'rounded-full' : 'rounded-lg'
-                }`}
-                style={{
-                  backgroundColor:
-                    selectedFilter === 'all'
-                      ? 'var(--accent-soft)'
-                      : isCompact
-                        ? 'var(--bg-subtle)'
-                        : 'transparent',
-                  color: selectedFilter === 'all' ? 'var(--accent-text)' : 'var(--text-secondary)',
-                }}
+                className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0"
               >
-                <span>{isCompact ? 'All' : 'All Courses'}</span>
-                <span className="font-mono text-[11.5px] tabular-nums">{lectures.length}</span>
+                <span
+                  className={`inline-flex h-[32px] items-center px-3 text-[12.5px] font-medium whitespace-nowrap transition-colors duration-150 ${
+                    isCompact ? 'rounded-full px-3.5' : 'rounded-[8px]'
+                  }`}
+                  style={{
+                    backgroundColor:
+                      selectedFilter === 'all'
+                        ? 'var(--accent-soft)'
+                        : isCompact
+                          ? 'var(--bg-subtle)'
+                          : 'transparent',
+                    color: selectedFilter === 'all' ? 'var(--accent-text)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {isCompact ? 'All' : 'All Courses'}
+                </span>
               </button>
 
               {courses.map((course) => {
                 const isSelected = selectedFilter === course.id;
-                const count = lectureCountByCourse.get(course.id) ?? 0;
                 return (
                   <button
                     key={course.id}
@@ -571,75 +479,48 @@ export function HomeView({
                     data-active={isSelected ? 'true' : 'false'}
                     data-course-filter={course.id}
                     onClick={() => setSelectedFilter(course.id)}
-                    className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center gap-2 px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 ${
-                      isCompact ? 'rounded-full' : 'rounded-lg'
-                    }`}
-                    style={{
-                      backgroundColor: isSelected
-                        ? 'var(--accent-soft)'
-                        : isCompact
-                          ? 'var(--bg-subtle)'
-                          : 'transparent',
-                      color: isSelected ? 'var(--accent-text)' : 'var(--text-secondary)',
-                    }}
+                    className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0"
                   >
                     <span
-                      aria-hidden="true"
-                      className="size-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: course.colorHex }}
-                    />
-                    <span className="max-w-[180px] truncate">{course.title}</span>
-                    <span className="font-mono text-[11.5px] tabular-nums">{count}</span>
+                      className={`inline-flex h-[32px] items-center gap-[7px] px-3 text-[12.5px] font-medium whitespace-nowrap transition-colors duration-150 ${
+                        isCompact ? 'rounded-full px-3.5' : 'rounded-[8px]'
+                      }`}
+                      style={{
+                        backgroundColor: isSelected
+                          ? 'var(--accent-soft)'
+                          : isCompact
+                            ? 'var(--bg-subtle)'
+                            : 'transparent',
+                        color: isSelected ? 'var(--accent-text)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="size-[7px] shrink-0 rounded-full"
+                        style={{ backgroundColor: course.colorHex }}
+                      />
+                      <span className="max-w-[180px] truncate">{course.title}</span>
+                    </span>
                   </button>
                 );
               })}
 
-              <button
-                type="button"
-                role="tab"
-                aria-selected={selectedFilter === 'starred'}
-                data-active={selectedFilter === 'starred' ? 'true' : 'false'}
-                onClick={() => setSelectedFilter('starred')}
-                className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center gap-1.5 px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 ${
-                  isCompact ? 'rounded-full' : 'rounded-lg'
-                }`}
-                style={{
-                  backgroundColor:
-                    selectedFilter === 'starred'
-                      ? 'var(--accent-soft)'
-                      : isCompact
-                        ? 'var(--bg-subtle)'
-                        : 'transparent',
-                  color:
-                    selectedFilter === 'starred' ? 'var(--accent-text)' : 'var(--text-secondary)',
-                }}
-              >
-                <Icon name="star" size={14} filled={selectedFilter === 'starred'} />
-                <span>Starred</span>
-                <span className="font-mono text-[11.5px] tabular-nums">{starredCount}</span>
-              </button>
-
-              <button
-                type="button"
+              <CustomButton
+                variant="icon"
+                visualSize="xs"
+                aria-label="New Course"
+                pillClassName={isCompact ? 'rounded-full bg-[var(--bg-subtle)]' : undefined}
                 onClick={onNewCourse}
-                className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center gap-1.5 px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
-                  isCompact ? 'rounded-full' : 'rounded-lg'
-                }`}
-                style={{
-                  color: 'var(--text-secondary)',
-                  border: '1px dashed var(--border-hairline)',
-                }}
               >
                 <Icon name="plus" size={14} />
-                <span>New Course</span>
-              </button>
+              </CustomButton>
             </div>
 
             <div className="flex items-center gap-2">
               {selectedCourseObj ? (
                 <CustomButton
                   variant="ghost"
-                  size="sm"
+                  visualSize="sm"
                   onClick={() => onOpenCourseDetail(selectedCourseObj.id)}
                   style={{ color: 'var(--accent-text)' }}
                 >
@@ -650,7 +531,7 @@ export function HomeView({
               {!isCompact ? (
                 <span
                   data-testid="home-visible-count"
-                  className="text-[12.5px] tabular-nums"
+                  className="text-[12px] tabular-nums"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {visibleCountLabel}
@@ -697,9 +578,7 @@ export function HomeView({
                 No matching lectures
               </p>
               <p className="m-0 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-                {selectedFilter === 'starred'
-                  ? 'Star any lecture to keep it pinned here for quick study.'
-                  : 'Try clearing your search or selecting another course.'}
+                Try clearing your search or selecting another course.
               </p>
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 {(selectedFilter !== 'all' || searchQuery.trim().length > 0) ? (
@@ -724,7 +603,6 @@ export function HomeView({
             >
               {filteredLectures.map((lecture) => {
                 const course = courseById.get(lecture.courseId);
-                const isStarred = starredLectureIds.has(lecture.id);
                 const durationBadge = formatLectureDurationBadge(lecture);
                 const statusLabel = getLectureStatusLabel(lecture);
                 const summaryLine = getLectureSummaryLine(lecture, course);
@@ -733,83 +611,72 @@ export function HomeView({
                   <article
                     key={lecture.id}
                     data-lecture-card={lecture.id}
-                    className="flex flex-col justify-between gap-3 rounded-[12px] p-4 transition-colors duration-150 hover:bg-[var(--bg-rail)]"
+                    className={
+                      isCompact
+                        ? 'flex flex-col justify-between gap-2 rounded-[12px] px-4 py-3.5 transition-colors duration-150 hover:bg-[var(--bg-rail)]'
+                        : 'flex flex-col justify-between gap-3 rounded-[10px] p-[18px] transition-colors duration-150 hover:bg-[var(--bg-rail)]'
+                    }
                     style={{
-                      backgroundColor: 'var(--bg-card)',
+                      backgroundColor: 'var(--bg-canvas)',
                       border: '1px solid var(--border-hairline)',
                     }}
                   >
                     <div className="flex flex-col gap-2">
-                      {/* Card Top Bar: Course link + Duration + Star */}
+                      {/* Card Top Bar: Course link + Duration */}
                       <div className="flex items-center justify-between gap-2">
                         {course ? (
                           <button
                             type="button"
                             onClick={() => onOpenCourseDetail(course.id)}
                             aria-label={`Open course ${course.title}`}
-                            className="inline-flex min-h-[44px] min-w-[44px] max-w-[65%] items-center gap-1.5 rounded-lg px-2 -ml-2 text-left text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                            className="-my-2.5 -ml-2 inline-flex min-h-[44px] min-w-[44px] max-w-[72%] cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[11.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
                             style={{ color: 'var(--text-secondary)' }}
                           >
                             <span
                               aria-hidden="true"
-                              className="size-2 shrink-0 rounded-full"
+                              className="size-1.5 shrink-0 rounded-full"
                               style={{ backgroundColor: course.colorHex }}
                             />
                             <span className="truncate">{course.title}</span>
                           </button>
                         ) : (
                           <span
-                            className="text-[12px] font-medium"
+                            className="text-[11.5px] font-medium"
                             style={{ color: 'var(--text-secondary)' }}
                           >
                             General
                           </span>
                         )}
 
-                        <div className="flex shrink-0 items-center gap-1">
-                          <span
-                            className="rounded-[5px] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums"
-                            style={{
-                              backgroundColor: 'var(--bg-subtle)',
-                              color: 'var(--text-secondary)',
-                            }}
-                          >
-                            {durationBadge}
-                          </span>
-
-                          <button
-                            type="button"
-                            aria-label={
-                              isStarred
-                                ? `Remove star from ${lecture.title}`
-                                : `Star ${lecture.title}`
-                            }
-                            aria-pressed={isStarred}
-                            onClick={() => onToggleStarred(lecture.id)}
-                            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                            style={{
-                              color: isStarred ? 'var(--warning)' : 'var(--text-secondary)',
-                            }}
-                          >
-                            <Icon name="star" size={16} filled={isStarred} />
-                          </button>
-                        </div>
+                        <span
+                          className="shrink-0 rounded-[5px] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums"
+                          style={{
+                            backgroundColor: 'var(--bg-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {durationBadge}
+                        </span>
                       </div>
 
                       {/* Primary Clickable Lecture Body */}
                       <button
                         type="button"
                         onClick={() => onSelectLecture(lecture.id)}
-                        className="flex min-h-[44px] w-full flex-col items-start gap-1.5 rounded-lg p-1 -m-1 text-left transition-colors duration-150"
+                        className="flex min-h-[44px] w-full cursor-pointer flex-col items-start gap-1.5 rounded-lg p-1 -m-1 text-left transition-colors duration-150"
                       >
                         <h2
-                          className="m-0 text-[15.5px] font-semibold leading-[1.35] tracking-[-0.015em]"
+                          className={
+                            isCompact
+                              ? 'm-0 text-[15px] font-semibold leading-[1.35] tracking-[-0.01em]'
+                              : 'm-0 text-[15.5px] font-semibold leading-[1.35] tracking-[-0.01em]'
+                          }
                           style={{ color: 'var(--text-primary)' }}
                         >
                           {lecture.title}
                         </h2>
                         <p
-                          className="m-0 line-clamp-2 text-[13px] leading-[1.5]"
+                          className="m-0 line-clamp-2 text-[13px] leading-[1.55]"
                           style={{ color: 'var(--text-secondary)' }}
                         >
                           {summaryLine}
@@ -819,7 +686,9 @@ export function HomeView({
 
                     {/* Footer Metadata */}
                     <div
-                      className="flex items-center justify-between gap-2 pt-2.5 text-[12px]"
+                      className={`flex items-center justify-between gap-2 text-[11.5px] ${
+                        isCompact ? 'pt-2' : 'pt-2.5'
+                      }`}
                       style={{
                         borderTop: '1px solid var(--border-subtle)',
                         color: 'var(--text-secondary)',

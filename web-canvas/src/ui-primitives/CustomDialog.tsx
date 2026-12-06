@@ -13,6 +13,7 @@ export interface CustomDialogProps {
   footer?: ReactNode;
   initialFocusRef?: RefObject<HTMLElement | null>;
   maxWidthClass?: string;
+  maxHeightStyle?: string;
 }
 
 export function CustomDialog({
@@ -24,6 +25,7 @@ export function CustomDialog({
   footer,
   initialFocusRef,
   maxWidthClass = 'max-w-[480px]',
+  maxHeightStyle = 'calc(var(--vn-viewport-height, 100dvh) * 0.9)',
 }: CustomDialogProps) {
   const titleId = useId();
   const descId = useId();
@@ -82,6 +84,8 @@ export function CustomDialog({
       style={{
         zIndex: 'var(--z-modal)',
         backgroundColor: 'var(--scrim)',
+        backdropFilter: 'blur(4px)',
+        WebkitBackdropFilter: 'blur(4px)',
       }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
@@ -97,29 +101,32 @@ export function CustomDialog({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
         className={cn(
-          'flex w-full flex-col rounded-xl outline-none',
+          'kl-modal-enter flex w-full flex-col overflow-hidden rounded-[16px] outline-none',
           maxWidthClass,
         )}
         style={{
-          maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.9)',
-          backgroundColor: 'var(--bg-elevated)',
+          maxHeight: maxHeightStyle,
+          backgroundColor: 'var(--bg-card)',
           color: 'var(--text-primary)',
           border: '1px solid var(--border-hairline)',
-          boxShadow: 'var(--shadow-popover)',
+          boxShadow: 'var(--shadow-settings)',
         }}
       >
         <div
-          className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 px-5 py-3"
-          style={{ borderBottom: '1px solid var(--border-hairline)' }}
+          className="flex shrink-0 items-center justify-between gap-3 px-[22px] pt-[18px] pb-[14px]"
+          style={{ borderBottom: '1px solid var(--border-subtle)' }}
         >
           <div className="min-w-0">
-            <h2 id={titleId} className="m-0 text-[18px] font-semibold leading-[1.3] text-balance">
+            <h2
+              id={titleId}
+              className="m-0 text-[17px] font-semibold leading-[1.3] tracking-[-0.015em] text-balance"
+            >
               {title}
             </h2>
             {description ? (
               <p
                 id={descId}
-                className="m-0 mt-1 text-[13px] leading-[1.45] text-pretty"
+                className="m-0 mt-1 text-[12.5px] leading-[1.45] text-pretty"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 {description}
@@ -130,19 +137,24 @@ export function CustomDialog({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg hover:bg-[var(--bg-subtle)]"
+            className="group -my-1.5 -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
             style={{ color: 'var(--text-secondary)' }}
           >
-            <Icon name="x" size={18} />
+            <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]">
+              <Icon name="x" size={16} />
+            </span>
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="flex-1 overflow-y-auto px-[22px] py-[18px]">{children}</div>
 
         {footer ? (
           <div
-            className="flex shrink-0 items-center justify-end gap-3 px-5 py-3"
-            style={{ borderTop: '1px solid var(--border-hairline)' }}
+            className="flex shrink-0 items-center justify-end gap-2 px-[22px] pt-[14px] pb-[18px]"
+            style={{
+              backgroundColor: 'var(--bg-rail)',
+              borderTop: '1px solid var(--border-subtle)',
+            }}
           >
             {footer}
           </div>

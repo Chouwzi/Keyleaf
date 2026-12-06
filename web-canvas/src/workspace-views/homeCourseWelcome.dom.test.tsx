@@ -158,11 +158,10 @@ describe('HomeView (PC & Mobile)', () => {
       'Showing 3 lectures',
     );
 
-    // Filter by course pill and verify course counts
+    // Filter by course pill
     const dsaTab = el.querySelector('[data-course-filter="course_dsa"]') as HTMLButtonElement;
     expect(dsaTab.getAttribute('role')).toBe('tab');
     expect(dsaTab.textContent).toContain('Data Structures & Algorithms');
-    expect(dsaTab.textContent).toContain('2');
 
     act(() => {
       dsaTab.click();
@@ -178,16 +177,6 @@ describe('HomeView (PC & Mobile)', () => {
       openCourseBtn.click();
     });
     expect(onOpenCourseDetail).toHaveBeenCalledWith('course_dsa');
-
-    // Filter by Starred
-    const starredTab = Array.from(el.querySelectorAll('[role="tab"]')).find((b) =>
-      b.textContent?.includes('Starred'),
-    ) as HTMLButtonElement;
-    act(() => {
-      starredTab.click();
-    });
-    expect(el.querySelectorAll('[data-lecture-card]')).toHaveLength(1);
-    expect(el.querySelector('[data-lecture-card="lec_avl"]')).not.toBeNull();
 
     // Switch back to All Courses and test live search
     const allTab = el.querySelector('[role="tab"]') as HTMLButtonElement;
@@ -215,16 +204,6 @@ describe('HomeView (PC & Mobile)', () => {
     });
     expect(onOpenGlobalSearch).toHaveBeenCalledTimes(1);
 
-    // Star toggle on a lecture card
-    const starBtn = el.querySelector(
-      'button[aria-label="Star Virtual Memory & Page Tables"]',
-    ) as HTMLButtonElement;
-    expect(starBtn.getAttribute('aria-pressed')).toBe('false');
-    act(() => {
-      starBtn.click();
-    });
-    expect(onToggleStarred).toHaveBeenCalledWith('lec_vm');
-
     // Clicking lecture body opens Lecture Studio
     const openLectureBtn = Array.from(
       el.querySelectorAll('[data-lecture-card="lec_avl"] button'),
@@ -243,7 +222,7 @@ describe('HomeView (PC & Mobile)', () => {
     });
     expect(onOpenCourseDetail).toHaveBeenCalledWith('course_os');
 
-    // New Lecture, New Blank Note, New Course triggers
+    // New Lecture and subtle + New Course triggers
     const newLectureBtn = Array.from(el.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'New Lecture',
     ) as HTMLButtonElement;
@@ -252,17 +231,8 @@ describe('HomeView (PC & Mobile)', () => {
     });
     expect(onStartNewLecture).toHaveBeenCalledWith('course_dsa');
 
-    const newBlankBtn = Array.from(el.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'New Blank Note',
-    ) as HTMLButtonElement;
-    act(() => {
-      newBlankBtn.click();
-    });
-    expect(onNewBlankNote).toHaveBeenCalledWith('course_dsa');
-
-    const newCourseBtn = Array.from(el.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'New Course',
-    ) as HTMLButtonElement;
+    const newCourseBtn = el.querySelector('button[aria-label="New Course"]') as HTMLButtonElement;
+    expect(newCourseBtn).not.toBeNull();
     act(() => {
       newCourseBtn.click();
     });
@@ -285,26 +255,17 @@ describe('HomeView (PC & Mobile)', () => {
     });
     expect(onImportAudioFile).toHaveBeenCalledWith('course_dsa', audioFile);
 
-    // Ask AI prompt bar submission
-    const askInput = el.querySelector('#home-ask-ai-input') as HTMLInputElement;
+    // Theme and Settings buttons in clean Stitch Home Top Bar
     act(() => {
-      setInputValue(askInput, 'Summarize AVL rotations');
-    });
-    const askForm = askInput.closest('form') as HTMLFormElement;
-    act(() => {
-      askForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    expect(onAskAiPrompt).toHaveBeenCalledWith('Summarize AVL rotations');
-
-    // Account, Theme, Settings buttons
-    act(() => {
-      (el.querySelector('button[aria-label="Account: Minh Tran"]') as HTMLButtonElement).click();
       (el.querySelector('button[aria-label="Switch to dark mode"]') as HTMLButtonElement).click();
       (el.querySelector('button[aria-label="Settings"]') as HTMLButtonElement).click();
     });
-    expect(onOpenAccount).toHaveBeenCalledTimes(1);
     expect(onToggleTheme).toHaveBeenCalledTimes(1);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(onToggleStarred).not.toHaveBeenCalled();
+    expect(onNewBlankNote).not.toHaveBeenCalled();
+    expect(onAskAiPrompt).not.toHaveBeenCalled();
+    expect(onOpenAccount).not.toHaveBeenCalled();
   });
 
   it('renders mobile minimalist feed and floating 2-button dock with >=44px controls', () => {
@@ -395,11 +356,10 @@ describe('CourseDetailView (PC & Mobile)', () => {
     expect(statsSummary).toContain('1 with audio');
     expect(statsSummary).toContain('1 note');
 
-    // Filter chips: All (2), Recorded (1), With Audio (1), Starred (1)
+    // Filter chips: All, Recorded, With Audio, Starred (PC Stitch style omits inline counts)
     expect(el.querySelectorAll('[data-course-lecture]')).toHaveLength(2);
     const audioChip = el.querySelector('[data-filter-chip="audio"]') as HTMLButtonElement;
     expect(audioChip.textContent).toContain('With Audio');
-    expect(audioChip.textContent).toContain('(1)');
 
     act(() => {
       audioChip.click();
@@ -550,8 +510,8 @@ describe('CourseDetailView (PC & Mobile)', () => {
     const statsGrid = el.querySelector('[data-testid="course-stats-grid"]');
     expect(statsGrid).not.toBeNull();
     expect(statsGrid?.textContent).toContain('Lectures');
+    expect(statsGrid?.textContent).toContain('Recorded');
     expect(statsGrid?.textContent).toContain('With Audio');
-    expect(statsGrid?.textContent).toContain('Notes');
 
     const exportBtn = Array.from(el.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Export',

@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react';
 import type { AppTheme, PlaybackProgress } from '../bridge-client/types';
-import { formatTimestampMs } from '../living-editor';
+import { formatExportTimestampMs } from '../shared/noteFormatting';
 import { CustomButton, CustomSelect, CustomSlider, Icon } from '../ui-primitives';
-import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 
-export interface AudioPlayerBarProps {
+export type AudioPlayerBarProps = Readonly<{
   playback: PlaybackProgress;
   theme?: AppTheme;
   isCompact?: boolean;
@@ -13,7 +12,7 @@ export interface AudioPlayerBarProps {
   onSeek: (lectureId: string, positionMs: number) => void;
   onChangeSpeed: (speed: number) => void;
   onClose: () => void;
-}
+}>;
 
 const SPEED_OPTIONS = [
   { value: '1', label: '1.0x' },
@@ -31,7 +30,7 @@ function spokenTime(ms: number): string {
 
 export function AudioPlayerBar({
   playback,
-  theme = 'light',
+  theme: _theme = 'light',
   isCompact = false,
   label,
   onTogglePlayPause,
@@ -56,7 +55,7 @@ export function AudioPlayerBar({
 
   const statusText =
     label ??
-    `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatTimestampMs(position)} · Saved audio moment`;
+    `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatExportTimestampMs(position)} · Saved audio moment`;
 
   return (
     <div
@@ -65,8 +64,8 @@ export function AudioPlayerBar({
       data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
       className={
         isCompact
-          ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[56px] shrink-0 items-center gap-2 rounded-[14px] px-2.5 py-1.5'
-          : 'flex min-h-[56px] shrink-0 items-center gap-3 px-5 py-1.5'
+          ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[54px] shrink-0 items-center gap-2 rounded-[14px] px-2.5 py-1'
+          : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
       }
       style={{
         zIndex: 'var(--z-chrome)',
@@ -74,26 +73,21 @@ export function AudioPlayerBar({
         borderTop: isCompact ? undefined : '1px solid var(--border-hairline)',
       }}
     >
-      {!isCompact ? (
-        <FluidSoundVisualizer
-          active={playback.isPlaying}
-          rmsDb={playback.isPlaying ? -20 : -60}
-          theme={theme}
-          variant="inline"
-        />
-      ) : null}
-
       <button
         type="button"
         aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}
         onClick={() => onTogglePlayPause(lectureId)}
-        className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-transform duration-150 ease-out active:scale-[0.97]"
-        style={{
-          backgroundColor: 'var(--accent)',
-          color: 'var(--on-accent)',
-        }}
+        className="group -ml-2 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
       >
-        <Icon name={playback.isPlaying ? 'pause' : 'play'} size={17} />
+        <span
+          className="inline-flex size-7 items-center justify-center rounded-full transition-transform duration-150 ease-out group-active:scale-[0.95]"
+          style={{
+            backgroundColor: 'var(--accent)',
+            color: 'var(--on-accent)',
+          }}
+        >
+          <Icon name={playback.isPlaying ? 'pause' : 'play'} size={14} />
+        </span>
       </button>
 
       {!isCompact ? (
@@ -125,19 +119,25 @@ export function AudioPlayerBar({
         className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
         style={{ color: 'var(--text-secondary)' }}
       >
-        {formatTimestampMs(position)} / {formatTimestampMs(duration)}
+        {formatExportTimestampMs(position)} / {formatExportTimestampMs(duration)}
       </span>
 
       <CustomSelect
         id="playback-speed-select"
         ariaLabel="Playback speed"
+        variant="ghost"
         value={String(playback.speed)}
         options={SPEED_OPTIONS}
         onChange={(val) => onChangeSpeed(Number(val))}
       />
 
-      <CustomButton variant="icon" aria-label="Close audio player" onClick={onClose}>
-        <Icon name="x" size={18} />
+      <CustomButton
+        variant="icon"
+        visualSize="sm"
+        aria-label="Close audio player"
+        onClick={onClose}
+      >
+        <Icon name="x" size={16} />
       </CustomButton>
     </div>
   );

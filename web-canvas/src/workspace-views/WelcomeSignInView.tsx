@@ -258,7 +258,7 @@ export function WelcomeSignInView({
       <div
         role="tablist"
         aria-label="Authentication mode"
-        className="mb-5 grid grid-cols-2 gap-1 rounded-[12px] p-1"
+        className={`mb-5 grid grid-cols-2 gap-1 p-1 ${isCompact ? 'rounded-[12px]' : 'rounded-[10px]'}`}
         style={{ backgroundColor: 'var(--bg-subtle)' }}
       >
         <button
@@ -266,14 +266,22 @@ export function WelcomeSignInView({
           role="tab"
           aria-selected={!isSignUp}
           onClick={() => handleModeChange('signin')}
-          className="min-h-[44px] min-w-[44px] rounded-[9px] px-3 text-[13.5px] font-medium transition-colors duration-150"
-          style={{
-            backgroundColor: !isSignUp ? 'var(--bg-card)' : 'transparent',
-            color: !isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
-            boxShadow: !isSignUp ? 'var(--shadow-toast)' : 'none',
-          }}
+          className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
+            isCompact ? '-my-[3px]' : '-my-[5px]'
+          }`}
         >
-          Sign in
+          <span
+            className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
+              isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
+            }`}
+            style={{
+              backgroundColor: !isSignUp ? 'var(--bg-canvas)' : 'transparent',
+              color: !isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
+              boxShadow: !isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+            }}
+          >
+            Sign in
+          </span>
         </button>
 
         <button
@@ -281,14 +289,22 @@ export function WelcomeSignInView({
           role="tab"
           aria-selected={isSignUp}
           onClick={() => handleModeChange('signup')}
-          className="min-h-[44px] min-w-[44px] rounded-[9px] px-3 text-[13.5px] font-medium transition-colors duration-150"
-          style={{
-            backgroundColor: isSignUp ? 'var(--bg-card)' : 'transparent',
-            color: isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
-            boxShadow: isSignUp ? 'var(--shadow-toast)' : 'none',
-          }}
+          className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
+            isCompact ? '-my-[3px]' : '-my-[5px]'
+          }`}
         >
-          Create account
+          <span
+            className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
+              isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
+            }`}
+            style={{
+              backgroundColor: isSignUp ? 'var(--bg-canvas)' : 'transparent',
+              color: isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
+              boxShadow: isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+            }}
+          >
+            Create account
+          </span>
         </button>
       </div>
 
@@ -312,48 +328,37 @@ export function WelcomeSignInView({
       ) : null}
 
       {/* Quick Sign-In Provider Row */}
-      <div className="mb-4 grid grid-cols-3 gap-2">
-        <button
-          type="button"
-          onClick={() => handleProviderSignIn('google')}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[10px] px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-rail)]"
-          style={{
-            backgroundColor: 'var(--bg-card)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <GoogleMark />
-          <span>Google</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => handleProviderSignIn('facebook')}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[10px] px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-rail)]"
-          style={{
-            backgroundColor: 'var(--bg-card)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <FacebookMark />
-          <span>Facebook</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => handleProviderSignIn('github')}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[10px] px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-rail)]"
-          style={{
-            backgroundColor: 'var(--bg-card)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <GitHubMark />
-          <span>GitHub</span>
-        </button>
+      <div className={`mb-5 grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`}>
+        {(
+          [
+            { id: 'google', label: 'Google', mark: <GoogleMark /> },
+            { id: 'facebook', label: 'Facebook', mark: <FacebookMark /> },
+            { id: 'github', label: 'GitHub', mark: <GitHubMark /> },
+          ] as const
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => handleProviderSignIn(item.id)}
+            className={`group inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
+              isCompact ? '' : '-my-0.5'
+            }`}
+          >
+            <span
+              className={`inline-flex w-full items-center justify-center gap-2 px-2 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-rail)] ${
+                isCompact ? 'h-[44px] rounded-[11px]' : 'h-[40px] rounded-[9px]'
+              }`}
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              {item.mark}
+              <span>{item.label}</span>
+            </span>
+          </button>
+        ))}
       </div>
 
       {/* Divider */}
@@ -378,7 +383,9 @@ export function WelcomeSignInView({
               Full name
             </label>
             <div
-              className="flex min-h-[44px] items-center rounded-[10px] px-3"
+              className={`kl-focus-ring flex items-center px-3 ${
+                isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
+              }`}
               style={{
                 backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
                 border: '1px solid var(--border-hairline)',
@@ -392,7 +399,7 @@ export function WelcomeSignInView({
                 onChange={(event) => setFullName(event.target.value)}
                 placeholder="Your full name"
                 autoComplete="name"
-                className={`min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
+                className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
                 style={{ color: 'var(--text-primary)' }}
               />
             </div>
@@ -405,10 +412,12 @@ export function WelcomeSignInView({
             className="text-[12.5px] font-medium"
             style={{ color: 'var(--text-primary)' }}
           >
-            Email
+            {isCompact ? 'Email' : 'Email address'}
           </label>
           <div
-            className="flex min-h-[44px] items-center rounded-[10px] px-3"
+            className={`kl-focus-ring flex items-center px-3 ${
+              isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
+            }`}
             style={{
               backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
               border: '1px solid var(--border-hairline)',
@@ -426,7 +435,7 @@ export function WelcomeSignInView({
               placeholder="you@university.edu"
               autoComplete="email"
               required
-              className={`min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
+              className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
               style={{ color: 'var(--text-primary)' }}
             />
           </div>
@@ -445,16 +454,18 @@ export function WelcomeSignInView({
               <button
                 type="button"
                 onClick={handleForgotPassword}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-end text-[12px] font-medium"
+                className="-my-2.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end bg-transparent p-0 text-[12px] font-medium"
                 style={{ color: 'var(--accent-text)' }}
               >
-                Forgot password?
+                {isCompact ? 'Forgot?' : 'Forgot password?'}
               </button>
             ) : null}
           </div>
 
           <div
-            className="flex min-h-[44px] items-center gap-1 rounded-[10px] pl-3 pr-1"
+            className={`kl-focus-ring flex items-center gap-1 pl-3 pr-1 ${
+              isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
+            }`}
             style={{
               backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
               border: '1px solid var(--border-hairline)',
@@ -472,17 +483,21 @@ export function WelcomeSignInView({
               placeholder="Enter password"
               autoComplete={isSignUp ? 'new-password' : 'current-password'}
               required
-              className={`min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
+              className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
               style={{ color: 'var(--text-primary)' }}
             />
             <button
               type="button"
               aria-label={showPassword ? 'Hide password' : 'Show password'}
               onClick={() => setShowPassword((prev) => !prev)}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg px-2 text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent px-2 text-[12px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <Icon name={showPassword ? 'eye-off' : 'eye'} size={16} />
+              {isCompact ? (
+                <Icon name={showPassword ? 'eye-off' : 'eye'} size={17} />
+              ) : (
+                <span>{showPassword ? 'Hide' : 'Show'}</span>
+              )}
             </button>
           </div>
         </div>
@@ -500,39 +515,41 @@ export function WelcomeSignInView({
           </div>
         ) : null}
 
-        <CustomButton type="submit" variant="primary" className="mt-1 w-full">
+        <CustomButton
+          type="submit"
+          variant="primary"
+          visualSize={isCompact ? undefined : 'lg'}
+          pillClassName="h-[42px] rounded-[9px] text-[13.5px]"
+          className={isCompact ? 'mt-1 h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold' : 'mt-1 w-full'}
+        >
           <span>
             {isSignUp
               ? isCompact
                 ? 'Create Academic Account'
-                : 'Create Account'
+                : 'Create Keyleaf account'
               : isCompact
                 ? 'Continue to Keyleaf'
                 : 'Sign in to Keyleaf'}
           </span>
-          <Icon name="arrow-right" size={16} />
+          {isCompact ? <Icon name="arrow-right" size={16} /> : null}
         </CustomButton>
       </form>
 
-      {/* Prominent Zero-Friction Offline / Guest Entry */}
-      <div className="mt-3 flex flex-col gap-1.5">
+      {/* Subtle Zero-Friction Offline / Guest Entry */}
+      <div className="mt-2 flex flex-col items-center gap-1">
         <CustomButton
-          variant="secondary"
+          variant="ghost"
+          visualSize="md"
+          pillClassName="text-[12.5px] font-medium"
           className="w-full"
           onClick={handleGuestContinue}
         >
           <span>Continue without an account</span>
         </CustomButton>
-        <p
-          className="m-0 text-center text-[12px]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          Guest Local Workspace keeps all notes and audio saved on this device.
-        </p>
       </div>
 
       <p
-        className="m-0 mt-5 text-center text-[12px] leading-[1.5]"
+        className={`m-0 mt-4 text-center leading-[1.5] ${isCompact ? 'text-[11px]' : 'text-[12px]'}`}
         style={{ color: 'var(--text-secondary)' }}
       >
         By continuing, you agree to Keyleaf&apos;s Terms and Privacy Policy.
@@ -551,33 +568,35 @@ export function WelcomeSignInView({
           color: 'var(--text-primary)',
         }}
       >
-        <header className="flex items-center justify-between gap-2">
-          <KeyleafLogo size={22} />
+        <header className="flex h-[54px] items-center justify-between gap-2">
+          <KeyleafLogo size={20} />
           <CustomButton
             variant="icon"
+            visualSize="md"
+            pillClassName="rounded-full bg-[var(--bg-subtle)]"
             aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
             onClick={onToggleTheme}
           >
-            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={18} />
+            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={17} />
           </CustomButton>
         </header>
 
         <main className="mx-auto flex w-full max-w-[396px] flex-1 flex-col items-center">
-          <section className="my-4 flex flex-col items-center text-center">
+          <section className="pt-2 pb-5 flex flex-col items-center text-center">
             <div className="mb-3">
-              <FluidDropletOrb size="md" theme={theme} interactive />
+              <FluidDropletOrb size="mobile-auth" theme={theme} interactive />
             </div>
             <h1
-              className="m-0 mb-1.5 text-[22px] font-semibold leading-[1.2] tracking-[-0.025em]"
+              className="m-0 mb-1 text-[22px] font-semibold leading-[1.2] tracking-[-0.025em]"
               style={{ color: 'var(--text-primary)' }}
             >
               {isSignUp ? 'Create your Keyleaf account' : 'Welcome back to Keyleaf'}
             </h1>
             <p
-              className="m-0 max-w-[310px] text-[13.5px] leading-[1.45]"
+              className="m-0 max-w-[300px] text-[13.5px] leading-[1.45]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              Capture lectures, live transcripts, and structured study notes in one calm workspace.
+              Structured notes, synced audio, zero friction.
             </p>
           </section>
 
@@ -652,25 +671,30 @@ export function WelcomeSignInView({
           </ul>
         </div>
 
-        <div aria-hidden="true" />
+        <div
+          className="text-[12px]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Keyleaf Academic Studio · Local-first &amp; private
+        </div>
       </section>
 
       {/* Right Interactive Auth Form Pane */}
       <main className="relative flex flex-col items-center justify-center px-10 py-10 lg:px-14">
         <div className="absolute right-7 top-6 flex items-center gap-2">
           <CustomButton
-            variant="ghost"
-            size="sm"
+            variant="secondary"
+            visualSize="sm"
             aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
             onClick={onToggleTheme}
-            style={{ backgroundColor: 'var(--bg-subtle)' }}
+            style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
           >
-            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={15} />
+            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={14} />
             <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
           </CustomButton>
         </div>
 
-        <div className="w-full max-w-[396px] pt-10">{authCardContent}</div>
+        <div className="w-full max-w-[380px] pt-8">{authCardContent}</div>
       </main>
     </div>
   );

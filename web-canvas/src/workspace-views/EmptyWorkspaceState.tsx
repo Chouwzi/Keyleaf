@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ChangeEvent } from 'react';
+import { useEffect } from 'react';
 import type { AppTheme, Course } from '../bridge-client/types';
 import { CustomButton, FluidDropletOrb, Icon, KeyleafLogo } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
@@ -36,12 +36,10 @@ export function EmptyWorkspaceState({
   onNewCourse,
   onStartLecture,
   onNewBlankNote,
-  onImportAudio,
-  onImportAudioFile,
+  onImportAudio: _onImportAudio,
+  onImportAudioFile: _onImportAudioFile,
   onOpenGlobalSearch,
 }: EmptyWorkspaceStateProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
   useEffect(() => {
     if (variant !== 'no-lecture' || isCompact) return;
     if (!onStartLecture && !onNewBlankNote) return;
@@ -66,38 +64,7 @@ export function EmptyWorkspaceState({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [variant, isCompact, onStartLecture, onNewBlankNote]);
 
-  const handleImportClick = () => {
-    if (onImportAudio) {
-      onImportAudio();
-      return;
-    }
-    if (onImportAudioFile) {
-      fileInputRef.current?.click();
-    }
-  };
-
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (file && onImportAudioFile) {
-      onImportAudioFile(file);
-    }
-  };
-
-  const showImportAction = Boolean(onImportAudio || onImportAudioFile);
   const audioLevel = Math.min(1, Math.max(0, (rmsDb + 60) / 50));
-
-  const hiddenFileInput = onImportAudioFile ? (
-    <input
-      ref={fileInputRef}
-      type="file"
-      accept="audio/*"
-      tabIndex={-1}
-      aria-hidden="true"
-      style={{ display: 'none' }}
-      onChange={handleFileChange}
-    />
-  ) : null;
 
   if (variant === 'listening-empty') {
     return (
@@ -130,39 +97,66 @@ export function EmptyWorkspaceState({
 
   if (variant === 'no-lecture') {
     return (
-      <div className="flex flex-1 flex-col overflow-y-auto px-5 py-5 md:px-10 md:py-7">
-        {hiddenFileInput}
-
+      <div className="flex flex-1 flex-col overflow-y-auto px-5 py-4 pb-28 md:px-10 md:py-7">
         {activeCourse ? (
-          <div data-testid="empty-meta-bar" className="kl-empty-meta-bar">
-            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          isCompact ? (
+            <div data-testid="empty-meta-bar" className="kl-empty-meta-bar">
               <span
-                className="inline-flex min-w-0 items-center gap-2 text-[13px] font-medium"
-                style={{ color: 'var(--text-secondary)' }}
+                className="inline-flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
               >
                 <span
                   aria-hidden="true"
-                  className="size-2 shrink-0 rounded-full"
+                  className="size-1.5 shrink-0 rounded-full"
                   style={{ backgroundColor: activeCourse.colorHex }}
                 />
-                <span className="truncate">{activeCourse.title} · Untitled Lecture</span>
+                <span className="max-w-[200px] truncate">{activeCourse.title} · New</span>
               </span>
-              <span className="kl-status-pill">
-                <span
-                  aria-hidden="true"
-                  className="kl-status-dot"
-                  style={{ backgroundColor: 'var(--border-strong)' }}
-                />
-                <span>Empty</span>
+              <span
+                className="shrink-0 font-mono text-[12px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                00:00
               </span>
             </div>
-            <span
-              className="shrink-0 font-mono text-[12px] tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
+          ) : (
+            <header
+              data-studio-header="desktop"
+              data-testid="empty-meta-bar"
+              className="kl-empty-meta-bar"
             >
-              {isCompact ? '00:00' : 'No audio recorded'}
-            </span>
-          </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                <span
+                  className="inline-flex min-w-0 items-center gap-2 text-[12.5px] font-medium"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="size-[7px] shrink-0 rounded-full"
+                    style={{ backgroundColor: activeCourse.colorHex }}
+                  />
+                  <span className="truncate">{activeCourse.title} · Untitled Lecture</span>
+                </span>
+                <span className="kl-status-pill">
+                  <span
+                    aria-hidden="true"
+                    className="kl-status-dot"
+                    style={{ backgroundColor: 'var(--border-strong)' }}
+                  />
+                  <span>Empty</span>
+                </span>
+              </div>
+              <span
+                className="shrink-0 text-[12px]"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                No audio recorded
+              </span>
+            </header>
+          )
         ) : null}
 
         <section className="kl-empty-stage">
@@ -187,17 +181,18 @@ export function EmptyWorkspaceState({
           <div
             className={
               isCompact
-                ? 'mt-5 flex w-full max-w-[260px] flex-col gap-2'
+                ? 'mt-5 flex w-full max-w-[260px] flex-col gap-2.5'
                 : 'mt-6 flex flex-wrap items-center justify-center gap-2.5'
             }
           >
             {onStartLecture ? (
               <CustomButton
                 variant="primary"
-                className={isCompact ? 'w-full' : undefined}
+                visualSize={isCompact ? undefined : 'md'}
+                className={isCompact ? 'w-full rounded-[10px]' : undefined}
                 onClick={onStartLecture}
               >
-                <Icon name="mic" size={16} />
+                <Icon name="play" size={14} />
                 <span>Start Lecture</span>
               </CustomButton>
             ) : null}
@@ -205,22 +200,12 @@ export function EmptyWorkspaceState({
             {onNewBlankNote ? (
               <CustomButton
                 variant="secondary"
-                className={isCompact ? 'w-full' : undefined}
+                visualSize={isCompact ? undefined : 'md'}
+                className={isCompact ? 'w-full rounded-[10px]' : undefined}
                 onClick={onNewBlankNote}
               >
-                <Icon name="pencil" size={15} />
+                <Icon name="pencil" size={14} />
                 <span>New Blank Note</span>
-              </CustomButton>
-            ) : null}
-
-            {showImportAction ? (
-              <CustomButton
-                variant="secondary"
-                className={isCompact ? 'w-full' : undefined}
-                onClick={handleImportClick}
-              >
-                <Icon name="upload" size={15} />
-                <span>Import Audio</span>
               </CustomButton>
             ) : null}
           </div>
@@ -257,8 +242,14 @@ export function EmptyWorkspaceState({
   }
 
   return (
-    <div className="flex flex-1 items-center justify-center overflow-y-auto px-6 py-6">
-      {hiddenFileInput}
+    <div className="flex flex-1 flex-col overflow-y-auto px-6 py-6 md:px-10 md:py-7">
+      {!isCompact ? (
+        <header data-studio-header="desktop" className="kl-empty-meta-bar">
+          <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+            Keyleaf · Lecture Studio
+          </span>
+        </header>
+      ) : null}
       <section className="kl-empty-stage">
         <div className="mb-4">
           <FluidDropletOrb size={isCompact ? 'md' : 'lg'} theme={theme} showRipples interactive />
@@ -290,14 +281,15 @@ export function EmptyWorkspaceState({
         <div
           className={
             isCompact
-              ? 'mt-6 flex w-full max-w-[260px] flex-col gap-2'
+              ? 'mt-6 flex w-full max-w-[260px] flex-col gap-2.5'
               : 'mt-6 flex flex-wrap items-center justify-center gap-2.5'
           }
         >
           {onNewCourse ? (
             <CustomButton
               variant="primary"
-              className={isCompact ? 'w-full' : undefined}
+              visualSize={isCompact ? undefined : 'md'}
+              className={isCompact ? 'w-full rounded-[10px]' : undefined}
               onClick={onNewCourse}
             >
               New Course
@@ -307,10 +299,11 @@ export function EmptyWorkspaceState({
           {onStartLecture ? (
             <CustomButton
               variant={onNewCourse ? 'secondary' : 'primary'}
-              className={isCompact ? 'w-full' : undefined}
+              visualSize={isCompact ? undefined : 'md'}
+              className={isCompact ? 'w-full rounded-[10px]' : undefined}
               onClick={onStartLecture}
             >
-              <Icon name="mic" size={16} />
+              <Icon name="play" size={14} />
               <span>Start Lecture</span>
             </CustomButton>
           ) : null}
@@ -318,22 +311,12 @@ export function EmptyWorkspaceState({
           {onNewBlankNote ? (
             <CustomButton
               variant="secondary"
-              className={isCompact ? 'w-full' : undefined}
+              visualSize={isCompact ? undefined : 'md'}
+              className={isCompact ? 'w-full rounded-[10px]' : undefined}
               onClick={onNewBlankNote}
             >
-              <Icon name="pencil" size={15} />
+              <Icon name="pencil" size={14} />
               <span>New Blank Note</span>
-            </CustomButton>
-          ) : null}
-
-          {showImportAction ? (
-            <CustomButton
-              variant="secondary"
-              className={isCompact ? 'w-full' : undefined}
-              onClick={handleImportClick}
-            >
-              <Icon name="upload" size={15} />
-              <span>Import Audio</span>
             </CustomButton>
           ) : null}
         </div>

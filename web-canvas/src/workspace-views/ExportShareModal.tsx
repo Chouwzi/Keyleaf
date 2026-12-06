@@ -257,10 +257,10 @@ export function ExportShareModal({
       },
       {
         id: 'audio',
-        badge: 'AUDIO',
+        badge: 'M4A',
         name: 'Audio Track',
         description: hasSavedAudio
-          ? `${formatExportTimestampMs(lecture?.durationMs ?? 0)} · Recorded audio`
+          ? `${formatExportTimestampMs(lecture?.durationMs ?? 0)} · Full recording`
           : 'No audio recorded yet',
       },
     ],
@@ -298,6 +298,7 @@ export function ExportShareModal({
       onExportBridge(lecture.id, 'clipboard');
       pushToast({
         kind: 'success',
+        icon: 'copy',
         title: 'Copied to clipboard',
         description: lecture.title,
       });
@@ -313,6 +314,7 @@ export function ExportShareModal({
     if (copied) {
       pushToast({
         kind: 'success',
+        icon: 'copy',
         title: 'Copied to clipboard',
         description: lecture.title,
       });
@@ -324,6 +326,7 @@ export function ExportShareModal({
     onExportBridge(lecture.id, 'clipboard');
     pushToast({
       kind: 'success',
+      icon: 'copy',
       title: 'Copied to clipboard',
       description: lecture.title,
     });
@@ -337,6 +340,7 @@ export function ExportShareModal({
       onExportBridge(lecture.id, 'file');
       pushToast({
         kind: 'info',
+        icon: 'export',
         title: 'Export ready',
         description: toSafeExportFilename(lecture.title, '.md'),
       });
@@ -353,6 +357,7 @@ export function ExportShareModal({
     if (saved) {
       pushToast({
         kind: 'success',
+        icon: 'export',
         title: 'Export ready',
         description: filename,
       });
@@ -363,6 +368,7 @@ export function ExportShareModal({
     onExportBridge(lecture.id, 'file');
     pushToast({
       kind: 'info',
+      icon: 'export',
       title: 'Export ready',
       description: filename,
     });
@@ -401,6 +407,7 @@ export function ExportShareModal({
 
     pushToast({
       kind: 'success',
+      icon: 'export',
       title: 'Printable notes ready',
       description: lecture.title,
     });
@@ -424,6 +431,7 @@ export function ExportShareModal({
       if (ok) {
         pushToast({
           kind: 'success',
+          icon: 'export',
           title: 'Audio export ready',
           description: lecture.title,
         });
@@ -454,6 +462,7 @@ export function ExportShareModal({
       copyTimerRef.current = setTimeout(() => setLinkCopied(false), 1800);
       pushToast({
         kind: 'success',
+        icon: 'copy',
         title: 'Link copied to clipboard',
         description: lecture?.title,
       });
@@ -472,6 +481,7 @@ export function ExportShareModal({
     if (copied) {
       pushToast({
         kind: 'success',
+        icon: 'copy',
         title: shareAllowCopy ? 'Study summary copied' : 'Study link copied',
         description: lecture?.title,
       });
@@ -527,15 +537,29 @@ export function ExportShareModal({
 
   if (!open || typeof document === 'undefined') return null;
 
-  const subtitle = course && lecture
-    ? `${course.title} · ${lecture.title}`
-    : lecture?.title ?? course?.title ?? 'Lecture notes';
+  const subtitle = isCompact
+    ? lecture?.title ?? course?.title ?? 'Lecture notes'
+    : course && lecture
+      ? `${lecture.title} · ${course.title}`
+      : lecture?.title ?? course?.title ?? 'Lecture notes';
 
   const exportPrimaryAction = () => {
+    const mobileClass = isCompact ? 'w-full' : undefined;
+    const mobilePillClass = isCompact
+      ? 'h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold'
+      : undefined;
+
     if (selectedFormat === 'pdf') {
       return (
-        <CustomButton variant="primary" disabled={!lecture} onClick={handlePrintPdf}>
-          <Icon name="file-text" size={16} />
+        <CustomButton
+          variant="primary"
+          visualSize={isCompact ? undefined : 'md'}
+          className={mobileClass}
+          pillClassName={mobilePillClass}
+          disabled={!lecture}
+          onClick={handlePrintPdf}
+        >
+          <Icon name="file-text" size={15} />
           <span>Export PDF</span>
         </CustomButton>
       );
@@ -544,18 +568,28 @@ export function ExportShareModal({
       return (
         <CustomButton
           variant="primary"
+          visualSize={isCompact ? undefined : 'md'}
+          className={mobileClass}
+          pillClassName={mobilePillClass}
           disabled={!lecture || !hasSavedAudio || !onDownloadAudio}
           loading={downloadingAudio}
           onClick={handleDownloadAudio}
         >
-          <Icon name="download" size={16} />
+          <Icon name="download" size={15} />
           <span>Download Audio</span>
         </CustomButton>
       );
     }
     return (
-      <CustomButton variant="primary" disabled={!lecture} onClick={handleSaveNoteFile}>
-        <Icon name="download" size={16} />
+      <CustomButton
+        variant="primary"
+        visualSize={isCompact ? undefined : 'md'}
+        className={mobileClass}
+        pillClassName={mobilePillClass}
+        disabled={!lecture}
+        onClick={handleSaveNoteFile}
+      >
+        <Icon name="download" size={15} />
         <span>Save Note File</span>
       </CustomButton>
     );
@@ -609,19 +643,27 @@ export function ExportShareModal({
         ) : null}
 
         <header
-          className="flex shrink-0 items-center justify-between gap-3 px-5 py-3.5"
-          style={{ borderBottom: '1px solid var(--border-subtle)' }}
+          className={
+            isCompact
+              ? 'flex shrink-0 items-center justify-between gap-3 px-5 pb-3 pt-1.5'
+              : 'flex shrink-0 items-center justify-between gap-3 px-[22px] pb-4 pt-5'
+          }
+          style={isCompact ? { borderBottom: '1px solid var(--border-hairline)' } : undefined}
         >
           <div className="min-w-0">
             <h2
               id={titleId}
-              className="m-0 text-[16px] font-semibold tracking-[-0.015em]"
+              className={
+                isCompact
+                  ? 'm-0 text-[16.5px] font-semibold tracking-[-0.015em]'
+                  : 'm-0 text-[17px] font-semibold tracking-[-0.02em]'
+              }
               style={{ color: 'var(--text-primary)' }}
             >
               {isCompact ? 'Export & Share' : 'Export & Share Lecture'}
             </h2>
             <p
-              className="m-0 mt-0.5 truncate text-[12px]"
+              className="m-0 mt-0.5 truncate text-[12.5px]"
               style={{ color: 'var(--text-secondary)' }}
             >
               {subtitle}
@@ -631,18 +673,31 @@ export function ExportShareModal({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg hover:bg-[var(--bg-subtle)]"
+            className="group -my-1.5 -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
             style={{ color: 'var(--text-secondary)' }}
           >
-            <Icon name="x" size={18} />
+            <span
+              className={
+                isCompact
+                  ? 'inline-flex size-8 items-center justify-center rounded-full transition-colors duration-150 group-hover:text-[var(--text-primary)]'
+                  : 'inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 group-hover:bg-[var(--bg-subtle)] group-hover:text-[var(--text-primary)]'
+              }
+              style={isCompact ? { backgroundColor: 'var(--bg-subtle)' } : undefined}
+            >
+              <Icon name="x" size={16} />
+            </span>
           </button>
         </header>
 
-        <div className="shrink-0 px-5 pt-4">
+        <div className={isCompact ? 'shrink-0 px-5 pt-4' : 'shrink-0 px-[22px] pb-0.5'}>
           <div
             role="tablist"
             aria-label="Export or share"
-            className="grid grid-cols-2 gap-1 rounded-[10px] p-1"
+            className={
+              isCompact
+                ? 'grid grid-cols-2 gap-1 rounded-[12px] p-1'
+                : 'grid grid-cols-2 gap-1 rounded-[10px] p-1'
+            }
             style={{ backgroundColor: 'var(--bg-subtle)' }}
           >
             <button
@@ -653,13 +708,27 @@ export function ExportShareModal({
               aria-controls={exportPanelId}
               onClick={() => setActiveTab('export')}
               onKeyDown={handleTabKeyDown}
-              className="min-h-[44px] min-w-[44px] rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150"
-              style={{
-                backgroundColor: activeTab === 'export' ? 'var(--bg-canvas)' : 'transparent',
-                color: activeTab === 'export' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
+              className={
+                isCompact
+                  ? '-my-[3px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+                  : '-my-[5px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+              }
             >
-              Export File
+              <span
+                className={
+                  isCompact
+                    ? 'inline-flex h-[38px] w-full items-center justify-center rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150'
+                    : 'inline-flex h-[34px] w-full items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150'
+                }
+                style={{
+                  backgroundColor: activeTab === 'export' ? 'var(--bg-canvas)' : 'transparent',
+                  color: activeTab === 'export' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  boxShadow:
+                    activeTab === 'export' ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+                }}
+              >
+                Export File
+              </span>
             </button>
             <button
               id={shareTabId}
@@ -669,36 +738,58 @@ export function ExportShareModal({
               aria-controls={sharePanelId}
               onClick={() => setActiveTab('share')}
               onKeyDown={handleTabKeyDown}
-              className="min-h-[44px] min-w-[44px] rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150"
-              style={{
-                backgroundColor: activeTab === 'share' ? 'var(--bg-canvas)' : 'transparent',
-                color: activeTab === 'share' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
+              className={
+                isCompact
+                  ? '-my-[3px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+                  : '-my-[5px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+              }
             >
-              Share Link
+              <span
+                className={
+                  isCompact
+                    ? 'inline-flex h-[38px] w-full items-center justify-center rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150'
+                    : 'inline-flex h-[34px] w-full items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150'
+                }
+                style={{
+                  backgroundColor: activeTab === 'share' ? 'var(--bg-canvas)' : 'transparent',
+                  color: activeTab === 'share' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  boxShadow:
+                    activeTab === 'share' ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+                }}
+              >
+                Share Link
+              </span>
             </button>
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        <div
+          className={
+            isCompact
+              ? 'flex-1 overflow-y-auto px-5 py-4'
+              : 'flex-1 overflow-y-auto px-[22px] py-[18px]'
+          }
+        >
           {activeTab === 'export' ? (
             <div
               id={exportPanelId}
               role="tabpanel"
               aria-labelledby={exportTabId}
-              className="flex flex-col gap-4"
+              className="flex flex-col gap-[18px]"
             >
               <div className="flex flex-col gap-2">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  Format
-                </span>
+                {isCompact ? (
+                  <span
+                    className="text-[11px] font-semibold uppercase tracking-[0.06em]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Format
+                  </span>
+                ) : null}
                 <div
                   role="radiogroup"
                   aria-label="Export format"
-                  className="grid grid-cols-2 gap-2"
+                  className={isCompact ? 'grid grid-cols-2 gap-[9px]' : 'grid grid-cols-2 gap-2.5'}
                 >
                   {formatOptions.map((fmt, idx) => {
                     const selected = selectedFormat === fmt.id;
@@ -711,30 +802,50 @@ export function ExportShareModal({
                         data-selected={selected ? 'true' : 'false'}
                         onClick={() => setSelectedFormat(fmt.id)}
                         onKeyDown={(e) => handleFormatKeyDown(e, idx)}
-                        className="flex min-h-[44px] min-w-[44px] items-center gap-2.5 rounded-[10px] p-3 text-left transition-colors duration-150"
+                        className={
+                          isCompact
+                            ? 'flex min-h-[44px] min-w-[44px] flex-col items-start gap-[3px] rounded-[12px] p-3 text-left transition-colors duration-150'
+                            : 'flex min-h-[44px] min-w-[44px] items-center gap-2.5 rounded-[10px] px-[13px] py-3 text-left transition-colors duration-150'
+                        }
                         style={{
-                          backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-canvas)',
-                          border: `1px solid ${selected ? 'var(--accent)' : 'var(--border-hairline)'}`,
+                          backgroundColor: selected
+                            ? 'var(--accent-soft)'
+                            : isCompact
+                              ? 'var(--bg-rail)'
+                              : 'var(--bg-canvas)',
+                          border: selected
+                            ? '1.5px solid var(--accent)'
+                            : '1px solid var(--border-hairline)',
                         }}
                       >
-                        <span
-                          className="flex size-8 shrink-0 items-center justify-center rounded-[8px] font-mono text-[10.5px] font-semibold"
-                          style={{
-                            backgroundColor: selected ? 'var(--accent)' : 'var(--bg-subtle)',
-                            color: selected ? 'var(--on-accent)' : 'var(--text-primary)',
-                          }}
-                        >
-                          {fmt.badge}
-                        </span>
+                        {!isCompact ? (
+                          <span
+                            className="flex size-8 shrink-0 items-center justify-center rounded-[8px] font-mono text-[11px] font-semibold"
+                            style={{
+                              backgroundColor: selected ? 'var(--accent)' : 'var(--bg-subtle)',
+                              color: selected ? 'var(--on-accent)' : 'var(--text-primary)',
+                            }}
+                          >
+                            {fmt.badge}
+                          </span>
+                        ) : null}
                         <span className="min-w-0 flex-1">
                           <span
-                            className="block truncate text-[13px] font-semibold leading-[1.3]"
+                            className={
+                              isCompact
+                                ? 'block text-[13.5px] font-semibold leading-[1.3]'
+                                : 'block truncate text-[13px] font-semibold leading-[1.3]'
+                            }
                             style={{ color: 'var(--text-primary)' }}
                           >
                             {fmt.name}
                           </span>
                           <span
-                            className="mt-0.5 block truncate text-[11.5px] leading-[1.35]"
+                            className={
+                              isCompact
+                                ? 'mt-0.5 block text-[11.5px] leading-[1.35]'
+                                : 'mt-0.5 block truncate text-[11.5px] leading-[1.35]'
+                            }
                             style={{ color: 'var(--text-secondary)' }}
                           >
                             {fmt.description}
@@ -746,52 +857,99 @@ export function ExportShareModal({
                 </div>
               </div>
 
-              <div className="flex flex-col gap-2">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  Include in Export
-                </span>
-                <div
-                  className="flex flex-col divide-y rounded-[12px] px-3.5 py-1"
-                  style={{
-                    backgroundColor: 'var(--bg-rail)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
+              {isCompact ? (
+                <div className="flex flex-col gap-2">
+                  <span
+                    className="text-[11px] font-semibold uppercase tracking-[0.06em]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Include in Export
+                  </span>
+                  <div
+                    className="flex flex-col overflow-hidden rounded-[12px]"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    <div
+                      className="px-3.5 py-2.5"
+                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                    >
+                      <CustomSwitch
+                        id="export-include-timestamps"
+                        size="md"
+                        label="Include timestamps"
+                        description="Add timing chips next to lecture notes"
+                        checked={options.includeTimestamps}
+                        onCheckedChange={(checked) =>
+                          setOptions((prev) => ({ ...prev, includeTimestamps: checked }))
+                        }
+                      />
+                    </div>
+                    <div
+                      className="px-3.5 py-2.5"
+                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                    >
+                      <CustomSwitch
+                        id="export-include-outline"
+                        size="md"
+                        label="Include headings & outline"
+                        description="Keep section structure, definitions, and exam tips"
+                        checked={options.includeCallouts}
+                        onCheckedChange={(checked) =>
+                          setOptions((prev) => ({ ...prev, includeCallouts: checked }))
+                        }
+                      />
+                    </div>
+                    <div className="px-3.5 py-2.5">
+                      <CustomSwitch
+                        id="export-include-moments"
+                        size="md"
+                        label="Include saved moments"
+                        description="Append saved audio moments at the end"
+                        checked={options.includeAudioMoments}
+                        onCheckedChange={(checked) =>
+                          setOptions((prev) => ({ ...prev, includeAudioMoments: checked }))
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1">
                   <CustomSwitch
                     id="export-include-timestamps"
+                    size="sm"
                     label="Include timestamps"
-                    description="Add timing chips next to lecture notes"
                     checked={options.includeTimestamps}
                     onCheckedChange={(checked) =>
                       setOptions((prev) => ({ ...prev, includeTimestamps: checked }))
                     }
-                    className="py-2"
+                    className="py-1.5"
                   />
                   <CustomSwitch
                     id="export-include-outline"
+                    size="sm"
                     label="Include headings & outline"
-                    description="Keep section structure, definitions, and exam tips"
                     checked={options.includeCallouts}
                     onCheckedChange={(checked) =>
                       setOptions((prev) => ({ ...prev, includeCallouts: checked }))
                     }
-                    className="py-2"
+                    className="py-1.5"
                   />
                   <CustomSwitch
                     id="export-include-moments"
+                    size="sm"
                     label="Include saved moments"
-                    description="Append saved audio moments at the end"
                     checked={options.includeAudioMoments}
                     onCheckedChange={(checked) =>
                       setOptions((prev) => ({ ...prev, includeAudioMoments: checked }))
                     }
-                    className="py-2"
+                    className="py-1.5"
                   />
                 </div>
-              </div>
+              )}
 
               {selectedFormat === 'audio' && !hasSavedAudio ? (
                 <div
@@ -897,8 +1055,12 @@ export function ExportShareModal({
                   >
                     {shareUrl}
                   </span>
-                  <CustomButton variant="primary" size="sm" onClick={handleCopyShareLink}>
-                    <Icon name={linkCopied ? 'check' : 'copy'} size={15} />
+                  <CustomButton
+                    variant="primary"
+                    visualSize="sm"
+                    onClick={handleCopyShareLink}
+                  >
+                    <Icon name={linkCopied ? 'check' : 'copy'} size={14} />
                     <span>{linkCopied ? 'Copied' : 'Copy Link'}</span>
                   </CustomButton>
                 </div>
@@ -923,60 +1085,131 @@ export function ExportShareModal({
                 </pre>
               </div>
 
-              <div
-                className="flex flex-col rounded-[12px] px-3.5 py-1"
-                style={{
-                  backgroundColor: 'var(--bg-rail)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                <CustomSwitch
-                  id="share-include-timestamps"
-                  label="Include audio timestamps"
-                  description="Keep timing markers inside the copied summary"
-                  checked={shareIncludeTimestamps}
-                  onCheckedChange={setShareIncludeTimestamps}
-                  className="py-2"
-                />
-                <CustomSwitch
-                  id="share-allow-copy"
-                  label="Allow copying notes"
-                  description="Include full note text with the study link"
-                  checked={shareAllowCopy}
-                  onCheckedChange={setShareAllowCopy}
-                  className="py-2"
-                />
-              </div>
+              {isCompact ? (
+                <div
+                  className="flex flex-col overflow-hidden rounded-[12px]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <div
+                    className="px-3.5 py-2.5"
+                    style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                  >
+                    <CustomSwitch
+                      id="share-include-timestamps"
+                      size="md"
+                      label="Include audio timestamps"
+                      description="Keep timing markers inside the copied summary"
+                      checked={shareIncludeTimestamps}
+                      onCheckedChange={setShareIncludeTimestamps}
+                    />
+                  </div>
+                  <div className="px-3.5 py-2.5">
+                    <CustomSwitch
+                      id="share-allow-copy"
+                      size="md"
+                      label="Allow copying notes"
+                      description="Include full note text with the study link"
+                      checked={shareAllowCopy}
+                      onCheckedChange={setShareAllowCopy}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <CustomSwitch
+                    id="share-include-timestamps"
+                    size="sm"
+                    label="Include audio timestamps"
+                    checked={shareIncludeTimestamps}
+                    onCheckedChange={setShareIncludeTimestamps}
+                    className="py-1.5"
+                  />
+                  <CustomSwitch
+                    id="share-allow-copy"
+                    size="sm"
+                    label="Allow copying notes"
+                    checked={shareAllowCopy}
+                    onCheckedChange={setShareAllowCopy}
+                    className="py-1.5"
+                  />
+                </div>
+              )}
             </div>
           )}
         </div>
 
         <footer
-          className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-5 py-3.5"
+          className={
+            isCompact
+              ? 'flex shrink-0 flex-col gap-2 px-5 pt-3 pb-[max(18px,env(safe-area-inset-bottom))]'
+              : 'flex shrink-0 flex-wrap items-center justify-end gap-2 px-[22px] pb-[18px] pt-3.5'
+          }
           style={{
-            backgroundColor: 'var(--bg-rail)',
+            backgroundColor: isCompact ? 'var(--bg-canvas)' : 'var(--bg-rail)',
             borderTop: '1px solid var(--border-subtle)',
           }}
         >
-          {!isCompact ? (
-            <CustomButton variant="ghost" onClick={onClose} className="mr-auto">
-              Cancel
-            </CustomButton>
-          ) : null}
-
-          {activeTab === 'export' ? (
-            <>
-              <CustomButton variant="secondary" disabled={!lecture} onClick={handleCopyNotes}>
-                <Icon name="copy" size={16} />
-                <span>Copy Notes</span>
+          {isCompact ? (
+            activeTab === 'export' ? (
+              <>
+                {exportPrimaryAction()}
+                <CustomButton
+                  variant="secondary"
+                  className="w-full"
+                  pillClassName="h-[42px] w-full rounded-[12px] text-[13.5px] font-medium"
+                  disabled={!lecture}
+                  onClick={handleCopyNotes}
+                >
+                  <Icon name="copy" size={15} />
+                  <span>Copy Notes</span>
+                </CustomButton>
+              </>
+            ) : (
+              <CustomButton
+                variant="primary"
+                className="w-full"
+                pillClassName="h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold"
+                disabled={!lecture}
+                onClick={handleCopyShareableSummary}
+              >
+                <Icon name="share" size={16} />
+                <span>Copy Shareable Summary</span>
               </CustomButton>
-              {exportPrimaryAction()}
-            </>
+            )
           ) : (
-            <CustomButton variant="primary" disabled={!lecture} onClick={handleCopyShareableSummary}>
-              <Icon name="share" size={16} />
-              <span>Copy Shareable Summary</span>
-            </CustomButton>
+            <>
+              <CustomButton variant="secondary" visualSize="md" onClick={onClose}>
+                Cancel
+              </CustomButton>
+
+              {activeTab === 'export' ? (
+                <>
+                  <CustomButton
+                    variant="outline"
+                    visualSize="md"
+                    disabled={!lecture}
+                    onClick={handleCopyNotes}
+                  >
+                    <Icon name="copy" size={15} />
+                    <span>Copy Notes</span>
+                  </CustomButton>
+                  {exportPrimaryAction()}
+                </>
+              ) : (
+                <CustomButton
+                  variant="primary"
+                  visualSize="md"
+                  disabled={!lecture}
+                  onClick={handleCopyShareableSummary}
+                >
+                  <Icon name="share" size={15} />
+                  <span>Copy Shareable Summary</span>
+                </CustomButton>
+              )}
+            </>
           )}
         </footer>
       </div>

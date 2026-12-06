@@ -14,12 +14,12 @@ import {
   type SearchHit,
 } from '../bridge-client';
 import type { QaCitation } from '../bridge-client/transport';
-import { formatTimestampMs, LivingEditor, type EditorMode } from '../living-editor';
+import { LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import {
   CustomDialog,
-  SegmentedControl,
+  Icon,
   ToastViewport,
   useToast,
 } from '../ui-primitives';
@@ -41,7 +41,7 @@ import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
-import { TopCourseStrip } from './TopCourseStrip';
+import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
@@ -118,7 +118,6 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   useVisualViewportHeight();
 
   const isWide = useMediaMinWidth(960, true);
-  const isDesktop = useMediaMinWidth(1280, false);
   const isCompact = !isWide;
 
   const [activeView, setActiveView] = useState<WorkspaceView>(readInitialViewFromLocation);
@@ -160,7 +159,6 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
-  const lastExportFailureRef = useRef<string | null>(null);
 
   useEffect(() => {
     bridge.start();
@@ -247,10 +245,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }, [isCompact]);
 
   useEffect(() => {
-    if (isDesktop || !state.activeLectureId) {
+    if (isWide || !state.activeLectureId) {
       setAskDialogOpen(false);
     }
-  }, [isDesktop, state.activeLectureId]);
+  }, [isWide, state.activeLectureId]);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -286,22 +284,6 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     }
     prevSilencedRef.current = silenced;
   }, [state.audioStatus.isSilenced, pushToast]);
-
-  // Surface failed host export feedback as an error toast
-  useEffect(() => {
-    if (!state.exportResult || state.exportResult.ok) {
-      lastExportFailureRef.current = null;
-      return;
-    }
-    const key = `${state.exportResult.mode}:${state.exportResult.message}`;
-    if (lastExportFailureRef.current === key) return;
-    lastExportFailureRef.current = key;
-    pushToast({
-      kind: 'error',
-      title: 'Export failed',
-      description: sanitizePlainError(state.exportResult.message, 'Please try again.'),
-    });
-  }, [state.exportResult, pushToast]);
 
   const activeCourse = useMemo(
     () => state.courses.find((c) => c.id === state.activeCourseId) ?? null,
@@ -564,6 +546,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       pushToast({
         id: 'recording-status',
         kind: 'info',
+        icon: 'recording',
         title: 'Recording started',
         description: targetCourse?.title,
         livePulse: true,
@@ -579,6 +562,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       pushToast({
         id: 'recording-status',
         kind: 'success',
+        icon: 'check',
         title: 'Recording saved',
         description: target?.title,
       });
@@ -595,6 +579,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         setEditorMode('edit');
         pushToast({
           kind: 'success',
+          icon: 'check',
           title: 'Blank note created',
           description: 'Ready to write your notes.',
         });
@@ -691,13 +676,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       setActiveView('lecture');
       questionSeqRef.current += 1;
       setQueuedQuestion({ id: questionSeqRef.current, text: trimmed });
-      if (isDesktop) {
+      if (isWide) {
         setStudioExternalTab('ask');
       } else {
         setAskDialogOpen(true);
       }
     },
-    [bridge, isDesktop, pushToast],
+    [bridge, isWide, pushToast],
   );
 
   const handleAskAiForCourse = useCallback(
@@ -725,13 +710,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       bridge.selectLecture(latest.id);
       setEditorMode('live');
       setActiveView('lecture');
-      if (isDesktop) {
+      if (isWide) {
         setStudioExternalTab('ask');
       } else {
         setAskDialogOpen(true);
       }
     },
-    [bridge, isDesktop, pushToast],
+    [bridge, isWide, pushToast],
   );
 
   const handleOpenExportForCourse = useCallback(
@@ -916,7 +901,129 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       : null;
 
   const showDesktopInspector =
-    isDesktop && (activeLecture !== null || state.courses.length > 0);
+    isWide && (activeLecture !== null || state.courses.length > 0);
+  const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
+
+  const renderDesktopMetaBar = () => (
+    <LectureHeader
+      isCompact={false}
+      isDesktop={isWide}
+      theme={state.theme}
+      activeCourse={activeCourse}
+      activeLecture={activeLecture}
+      audioStatus={state.audioStatus}
+      isOnline={isOnline}
+      editorMode={editorMode}
+      exportResult={state.exportResult}
+      scrollProgress={scrollProgress}
+      supportsMeetingAudio={supportsMeetingAudio}
+      captureMode={state.captureMode}
+      supportsLectureQa={supportsLectureQa}
+      refinementStatus={state.refinementStatus}
+      isStarred={activeLecture ? isStarred(activeLecture.id) : false}
+      onOpenSidebar={() => setSidebarOpen(true)}
+      onOpenStudioControls={() => setStudioControlsOpen(true)}
+      onOpenCourseDetail={openCourseDetail}
+      onOpenExportModal={() => setExportModalOpen(true)}
+      onToggleStarred={handleToggleStarred}
+      onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+      onStartLecture={handleStartLecture}
+      onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
+      onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+      onRequestStopLecture={(lectureId, requiresConfirm) => {
+        if (requiresConfirm) {
+          setConfirmDialog({ type: 'end-lecture', lectureId });
+        } else {
+          handleStopLectureWithFeedback(lectureId);
+        }
+      }}
+      onChangeEditorMode={setEditorMode}
+      onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+      onOpenAsk={() => setAskDialogOpen(true)}
+      onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+      onClearExportResult={() => bridge.clearExportResult()}
+    />
+  );
+
+  const renderMobileInlineMeta = () => {
+    if (!activeLecture) return null;
+    const isEditing = editorMode === 'edit';
+    const shortDate = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+    }).format(new Date(activeLecture.startedAt));
+    const mins = Math.max(1, Math.round(activeLecture.durationMs / 60_000));
+
+    return (
+      <div
+        data-testid="mobile-lecture-meta"
+        className="mb-3 flex items-center justify-between gap-2 pb-2.5"
+        style={{ borderBottom: '1px solid var(--border-subtle)' }}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {activeCourse ? (
+            <button
+              type="button"
+              onClick={() => openCourseDetail(activeCourse.id)}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center bg-transparent py-1.5 text-left"
+            >
+              <span
+                className="inline-flex max-w-[204px] items-center gap-1.5 truncate rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: activeCourse.colorHex }}
+                />
+                <span className="truncate">
+                  {activeCourse.title} · {shortDate}
+                </span>
+              </span>
+            </button>
+          ) : null}
+          <span
+            className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {mins}m
+          </span>
+        </div>
+
+        {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+          <button
+            type="button"
+            data-testid="mobile-edit-toggle"
+            aria-label={isEditing ? 'Done editing' : 'Edit notes'}
+            aria-pressed={isEditing}
+            onClick={() => setEditorMode(isEditing ? 'live' : 'edit')}
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center bg-transparent py-1.5"
+          >
+            <span
+              className="inline-flex h-[30px] items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition-colors duration-150"
+              style={{
+                backgroundColor: isEditing ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                color: isEditing ? 'var(--accent-text)' : 'var(--text-primary)',
+              }}
+            >
+              <Icon name={isEditing ? 'check' : 'pencil'} size={12} />
+              <span>{isEditing ? 'Done' : 'Edit'}</span>
+            </span>
+          </button>
+        ) : (
+          <span
+            className="shrink-0 font-mono text-[12px] tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {formatLectureShortMeta(activeLecture)}
+          </span>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -1026,11 +1133,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}
+              exportResult={state.exportResult}
               suppressSearchDropdown={globalSearchOpen}
               onOpenHome={openHomeView}
               onOpenCourseDetail={openCourseDetail}
               onOpenGlobalSearch={openGlobalSearch}
-              onOpenExport={!activeLecture ? () => setExportModalOpen(true) : undefined}
+              onOpenExport={() => setExportModalOpen(true)}
+              onClearExportResult={() => bridge.clearExportResult()}
               onOpenAccount={openWelcomeView}
               onOpenSettings={() => setSettingsOpen(true)}
               onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
@@ -1110,45 +1219,53 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           )}
 
           <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-              <LectureHeader
-                isCompact={isCompact}
-                isDesktop={isDesktop}
-                theme={state.theme}
-                activeCourse={activeCourse}
-                activeLecture={activeLecture}
-                audioStatus={state.audioStatus}
-                isOnline={isOnline}
-                editorMode={editorMode}
-                exportResult={state.exportResult}
-                scrollProgress={scrollProgress}
-                supportsMeetingAudio={supportsMeetingAudio}
-                captureMode={state.captureMode}
-                supportsLectureQa={supportsLectureQa}
-                refinementStatus={state.refinementStatus}
-                isStarred={activeLecture ? isStarred(activeLecture.id) : false}
-                onOpenSidebar={() => setSidebarOpen(true)}
-                onOpenStudioControls={() => setStudioControlsOpen(true)}
-                onOpenCourseDetail={openCourseDetail}
-                onOpenExportModal={() => setExportModalOpen(true)}
-                onToggleStarred={handleToggleStarred}
-                onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
-                onStartLecture={handleStartLecture}
-                onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-                onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
-                onRequestStopLecture={(lectureId, requiresConfirm) => {
-                  if (requiresConfirm) {
-                    setConfirmDialog({ type: 'end-lecture', lectureId });
-                  } else {
-                    handleStopLectureWithFeedback(lectureId);
-                  }
-                }}
-                onChangeEditorMode={setEditorMode}
-                onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
-                onOpenAsk={() => setAskDialogOpen(true)}
-                onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
-                onClearExportResult={() => bridge.clearExportResult()}
-              />
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              {isCompact ? (
+                <LectureHeader
+                  isCompact={true}
+                  isDesktop={false}
+                  theme={state.theme}
+                  activeCourse={activeCourse}
+                  activeLecture={activeLecture}
+                  audioStatus={state.audioStatus}
+                  isOnline={isOnline}
+                  editorMode={editorMode}
+                  exportResult={state.exportResult}
+                  scrollProgress={scrollProgress}
+                  supportsMeetingAudio={supportsMeetingAudio}
+                  captureMode={state.captureMode}
+                  supportsLectureQa={supportsLectureQa}
+                  refinementStatus={state.refinementStatus}
+                  isStarred={activeLecture ? isStarred(activeLecture.id) : false}
+                  onOpenSidebar={() => setSidebarOpen(true)}
+                  onOpenStudioControls={() => setStudioControlsOpen(true)}
+                  onOpenCourseDetail={openCourseDetail}
+                  onOpenExportModal={() => setExportModalOpen(true)}
+                  onToggleStarred={handleToggleStarred}
+                  onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+                  onStartLecture={handleStartLecture}
+                  onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
+                  onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                  onRequestStopLecture={(lectureId, requiresConfirm) => {
+                    if (requiresConfirm) {
+                      setConfirmDialog({ type: 'end-lecture', lectureId });
+                    } else {
+                      handleStopLectureWithFeedback(lectureId);
+                    }
+                  }}
+                  onChangeEditorMode={setEditorMode}
+                  onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+                  onOpenAsk={() => setAskDialogOpen(true)}
+                  onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+                  onClearExportResult={() => bridge.clearExportResult()}
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="kl-read-progress kl-read-progress--top"
+                  style={{ transform: `scaleX(${clampedScrollProgress})` }}
+                />
+              )}
 
               <SetupAndAlertBanners
                 permissions={state.permissions}
@@ -1199,63 +1316,24 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   />
                 ) : (
                   <>
-                    {isCompact && !showListeningEmpty ? (
-                      <div
-                        data-testid="mobile-lecture-meta"
-                        className="mx-auto flex w-full max-w-[72ch] shrink-0 flex-wrap items-center justify-between gap-2 px-5 pt-2 pb-1"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          {activeCourse ? (
-                            <button
-                              type="button"
-                              onClick={() => openCourseDetail(activeCourse.id)}
-                              className="inline-flex min-h-[44px] min-w-[44px] max-w-[196px] items-center gap-1.5 truncate rounded-full px-3 text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                              style={{
-                                backgroundColor: 'var(--bg-subtle)',
-                                color: 'var(--text-secondary)',
-                              }}
-                            >
-                              <span
-                                aria-hidden="true"
-                                className="size-1.5 shrink-0 rounded-full"
-                                style={{ backgroundColor: activeCourse.colorHex }}
-                              />
-                              <span className="truncate">{activeCourse.title}</span>
-                            </button>
-                          ) : null}
-                          <span
-                            className="shrink-0 font-mono text-[11.5px] tabular-nums"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {formatTimestampMs(activeLecture.durationMs)} duration
-                          </span>
-                        </div>
-
-                        {!isCapturing && activeLecture.status === 'COMPLETED' ? (
-                          <SegmentedControl<'read' | 'edit'>
-                            ariaLabel="Note mode"
-                            value={editorMode === 'edit' ? 'edit' : 'read'}
-                            onChange={(val) => setEditorMode(val === 'edit' ? 'edit' : 'live')}
-                            options={[
-                              { value: 'read', label: 'Read' },
-                              { value: 'edit', label: 'Edit' },
-                            ]}
-                          />
-                        ) : null}
-                      </div>
-                    ) : null}
-
                     {showListeningEmpty ? (
-                      <EmptyWorkspaceState
-                        variant="listening-empty"
-                        theme={state.theme}
-                        isCompact={isCompact}
-                        rmsDb={state.audioStatus.rmsDb}
-                        isRecordingActive={
-                          state.audioStatus.captureState === 'RECORDING' &&
-                          !state.audioStatus.isSilenced
-                        }
-                      />
+                      <div className="flex flex-1 flex-col overflow-y-auto">
+                        {!isCompact ? (
+                          <div className="mx-auto w-full max-w-[760px] px-10 pt-7">
+                            {renderDesktopMetaBar()}
+                          </div>
+                        ) : null}
+                        <EmptyWorkspaceState
+                          variant="listening-empty"
+                          theme={state.theme}
+                          isCompact={isCompact}
+                          rmsDb={state.audioStatus.rmsDb}
+                          isRecordingActive={
+                            state.audioStatus.captureState === 'RECORDING' &&
+                            !state.audioStatus.isSilenced
+                          }
+                        />
+                      </div>
                     ) : null}
 
                     <div
@@ -1273,6 +1351,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                         activePlaybackMs={activePlaybackMs}
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={state.restoreAnchorBlockId}
+                        headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
                         onAnchorRestored={handleAnchorRestored}
                         onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
                         onEditBlock={(input) => bridge.editBlock(input)}
@@ -1310,7 +1389,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 />
               ) : null}
 
-              {isCompact && activeLecture ? (
+              {isCompact && (activeLecture !== null || activeCourse !== null) ? (
                 <MobileFloatingDock
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
@@ -1318,7 +1397,16 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   exportResult={state.exportResult}
                   supportsLectureQa={supportsLectureQa}
                   onOpenOutline={() => setSidebarOpen(true)}
-                  onOpenAsk={() => setAskDialogOpen(true)}
+                  onOpenAsk={() => {
+                    if (activeLecture) {
+                      setAskDialogOpen(true);
+                    } else {
+                      pushToast({
+                        kind: 'info',
+                        title: 'Record or add notes first to ask AI.',
+                      });
+                    }
+                  }}
                   onStartLecture={handleStartLecture}
                   onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
                   onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
@@ -1351,6 +1439,18 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
                 externalTab={studioExternalTab}
                 onExternalTabConsumed={handleConsumeStudioTab}
+                supportsMeetingAudio={supportsMeetingAudio}
+                onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+                onStartLecture={handleStartLecture}
+                onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
+                onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                onRequestStopLecture={(lectureId, requiresConfirm) => {
+                  if (requiresConfirm) {
+                    setConfirmDialog({ type: 'end-lecture', lectureId });
+                  } else {
+                    handleStopLectureWithFeedback(lectureId);
+                  }
+                }}
                 onSelectHeading={handleSelectHeading}
                 onSelectLecture={handleSelectLecture}
                 onDeleteLecture={(lecture) =>
@@ -1394,10 +1494,12 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         activeLecture={activeLecture}
         isCapturing={isCapturing}
         editorMode={editorMode}
+        isStarred={activeLecture ? isStarred(activeLecture.id) : false}
         supportsMeetingAudio={supportsMeetingAudio}
         captureMode={state.captureMode}
         studioPreferences={preferences}
         onSaveStudioPreferences={savePreferences}
+        onToggleStarred={handleToggleStarred}
         onClose={() => setStudioControlsOpen(false)}
         onChangeEditorMode={setEditorMode}
         onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
@@ -1408,7 +1510,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       <CustomDialog
         open={
           askDialogOpen &&
-          !isDesktop &&
+          !isWide &&
           activeView === 'lecture' &&
           activeLecture !== null &&
           supportsLectureQa

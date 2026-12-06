@@ -85,6 +85,19 @@ function cleanSnippetText(raw: string): string {
     .trim();
 }
 
+function deriveCourseCode(title: string): string {
+  const words = title
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0 && word !== '&');
+  if (words.length === 0) return 'CRS';
+  if (words.length === 1) return words[0]!.slice(0, 6).toUpperCase();
+  return words
+    .slice(0, 3)
+    .map((word) => word[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
 function formatTotalDuration(ms: number): string {
   const safe = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
   const hours = Math.floor(safe / 3600);
@@ -630,19 +643,27 @@ export function GlobalSearchModal({
   flatEntries.forEach((entry, idx) => indexOfKey.set(entry.key, idx));
 
   const renderGroupHeading = (title: string, count: number) => (
-    <div className="flex items-center justify-between px-2 pb-1.5">
+    <div
+      className={
+        isCompact
+          ? 'flex items-center justify-between px-1 pb-1.5 pt-1'
+          : 'flex items-center justify-between px-2.5 pb-1.5 pt-2'
+      }
+    >
       <span
         className="text-[11px] font-semibold uppercase tracking-[0.06em]"
         style={{ color: 'var(--text-secondary)' }}
       >
         {title}
       </span>
-      <span
-        className="font-mono text-[11px] tabular-nums"
-        style={{ color: 'var(--text-secondary)' }}
-      >
-        {count === 1 ? '1 match' : `${count} matches`}
-      </span>
+      {isCompact ? (
+        <span
+          className="font-mono text-[11px] tabular-nums"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          {count === 1 ? '1 match' : `${count} matches`}
+        </span>
+      ) : null}
     </div>
   );
 
@@ -650,6 +671,8 @@ export function GlobalSearchModal({
     const idx = indexOfKey.get(item.key) ?? -1;
     const isSelected = idx === selectedIndex;
     const isTranscript = item.kind === 'transcript';
+    const courseLabel = item.hit.courseTitle || 'Course';
+    const shortCode = deriveCourseCode(courseLabel);
 
     return (
       <button
@@ -666,18 +689,18 @@ export function GlobalSearchModal({
         onClick={() => handleActivateEntry(item)}
         className={
           isCompact
-            ? 'flex min-h-[44px] w-full flex-col gap-2 rounded-[12px] px-3 py-3 text-left transition-colors duration-150'
-            : 'flex min-h-[44px] w-full items-start justify-between gap-3 rounded-[10px] px-3 py-2.5 text-left transition-colors duration-150'
+            ? 'flex min-h-[44px] w-full flex-col gap-2 rounded-[12px] px-[13px] py-3 text-left transition-colors duration-150'
+            : 'flex min-h-[44px] w-full items-start justify-between gap-3 rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150'
         }
         style={{
           backgroundColor: isSelected
             ? 'var(--bg-subtle)'
             : isCompact
-              ? 'var(--bg-elevated)'
+              ? 'var(--bg-canvas)'
               : 'transparent',
           border: isCompact
             ? `1px solid ${isSelected ? 'var(--accent-text)' : 'var(--border-hairline)'}`
-            : `1px solid ${isSelected ? 'var(--border-hairline)' : 'transparent'}`,
+            : '1px solid transparent',
         }}
       >
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -714,21 +737,34 @@ export function GlobalSearchModal({
           }
           style={{ color: 'var(--text-secondary)' }}
         >
-          <span
-            className="inline-flex max-w-[150px] items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-[11px] font-medium"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              border: '1px solid var(--border-hairline)',
-              color: 'var(--text-secondary)',
-            }}
-          >
+          {isCompact ? (
             <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full"
-              style={{ backgroundColor: item.courseColor }}
-            />
-            <span className="truncate">{item.hit.courseTitle || 'Course'}</span>
-          </span>
+              className="inline-flex max-w-[168px] items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: item.courseColor }}
+              />
+              <span className="truncate">{courseLabel}</span>
+            </span>
+          ) : (
+            <span
+              title={courseLabel}
+              className="inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              {shortCode}
+            </span>
+          )}
           <span className="font-mono tabular-nums">{item.timestampLabel}</span>
         </div>
       </button>
@@ -754,18 +790,18 @@ export function GlobalSearchModal({
         onClick={() => handleActivateEntry(item)}
         className={
           isCompact
-            ? 'flex min-h-[44px] w-full flex-col gap-2 rounded-[12px] px-3 py-3 text-left transition-colors duration-150'
-            : 'flex min-h-[44px] w-full items-start justify-between gap-3 rounded-[10px] px-3 py-2.5 text-left transition-colors duration-150'
+            ? 'flex min-h-[44px] w-full flex-col gap-2 rounded-[12px] px-[13px] py-3 text-left transition-colors duration-150'
+            : 'flex min-h-[44px] w-full items-start justify-between gap-3 rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150'
         }
         style={{
           backgroundColor: isSelected
             ? 'var(--bg-subtle)'
             : isCompact
-              ? 'var(--bg-elevated)'
+              ? 'var(--bg-canvas)'
               : 'transparent',
           border: isCompact
             ? `1px solid ${isSelected ? 'var(--accent-text)' : 'var(--border-hairline)'}`
-            : `1px solid ${isSelected ? 'var(--border-hairline)' : 'transparent'}`,
+            : '1px solid transparent',
         }}
       >
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -802,21 +838,33 @@ export function GlobalSearchModal({
           }
           style={{ color: 'var(--text-secondary)' }}
         >
-          <span
-            className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              border: '1px solid var(--border-hairline)',
-              color: 'var(--text-secondary)',
-            }}
-          >
+          {isCompact ? (
             <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full"
-              style={{ backgroundColor: item.course.colorHex }}
-            />
-            <span>{item.lectureCount === 1 ? '1 lecture' : `${item.lectureCount} lectures`}</span>
-          </span>
+              className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: item.course.colorHex }}
+              />
+              <span>{item.lectureCount === 1 ? '1 lecture' : `${item.lectureCount} lectures`}</span>
+            </span>
+          ) : (
+            <span
+              className="inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              {item.lectureCount === 1 ? '1 lecture' : `${item.lectureCount} lectures`}
+            </span>
+          )}
           <span className="font-mono tabular-nums">
             {formatTotalDuration(item.totalDurationMs)}
           </span>
@@ -826,76 +874,108 @@ export function GlobalSearchModal({
   };
 
   const resultsBody = (
-    <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3">
+    <div
+      className={
+        isCompact
+          ? 'flex flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3'
+          : 'flex flex-1 flex-col gap-2 overflow-y-auto px-2.5 pb-3.5 pt-3'
+      }
+    >
       {supportsLectureQa ? (
-        <button
-          type="button"
-          onClick={handleAskAi}
-          className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-colors duration-150"
-          style={{
-            backgroundColor: 'var(--accent-soft)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
+        <div className={isCompact ? '' : 'px-2 pb-1'}>
+          <button
+            type="button"
+            onClick={handleAskAi}
+            className={
+              isCompact
+                ? 'flex min-h-[44px] w-full items-center justify-between gap-3 rounded-[12px] px-[13px] py-3 text-left transition-colors duration-150'
+                : 'flex min-h-[44px] w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-[11px] text-left transition-colors duration-150'
+            }
+            style={{
+              backgroundColor: 'var(--accent-soft)',
+              border: '1px solid rgba(37, 99, 235, 0.2)',
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              {isCompact ? (
+                <span
+                  className="flex size-8 shrink-0 items-center justify-center rounded-[9px]"
+                  style={{
+                    backgroundColor: 'var(--accent)',
+                    color: 'var(--on-accent)',
+                  }}
+                >
+                  <KeyleafLogo size={18} showWordmark={false} decorative />
+                </span>
+              ) : (
+                <span
+                  className="flex size-7 shrink-0 items-center justify-center rounded-[8px]"
+                  style={{
+                    backgroundColor: 'var(--accent)',
+                    color: 'var(--on-accent)',
+                  }}
+                >
+                  <Icon name="sparkles" size={14} />
+                </span>
+              )}
+              {isCompact ? (
+                <div className="min-w-0">
+                  <div
+                    className="truncate text-[13.5px] font-semibold"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {trimmedQuery
+                      ? `Ask Keyleaf AI about "${trimmedQuery}"`
+                      : 'Ask Keyleaf AI across all lectures'}
+                  </div>
+                  <div
+                    className="truncate text-[12px]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {`Synthesize notes & transcripts across ${courseCountLabel}`}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className="min-w-0 truncate text-[13px] font-medium"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {trimmedQuery ? (
+                    <>
+                      <span>Ask Keyleaf AI about &quot;</span>
+                      <strong className="font-semibold">{trimmedQuery}</strong>
+                      <span>&quot; across all {courseCountLabel}</span>
+                    </>
+                  ) : (
+                    <span>
+                      Ask Keyleaf AI across all {lectureCountLabel} in {courseCountLabel}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
             {isCompact ? (
-              <span
-                className="flex size-8 shrink-0 items-center justify-center rounded-[9px]"
-                style={{
-                  backgroundColor: 'var(--accent)',
-                  color: 'var(--on-accent)',
-                }}
-              >
-                <KeyleafLogo size={16} showWordmark={false} decorative />
-              </span>
-            ) : (
               <Icon
-                name="sparkles"
+                name="chevron-right"
                 size={16}
                 className="shrink-0"
                 style={{ color: 'var(--accent-text)' }}
               />
+            ) : (
+              <kbd
+                className="shrink-0 rounded-[6px] px-[7px] py-[3px] font-mono text-[11px] font-medium"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  border: '1px solid rgba(37, 99, 235, 0.28)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                Ctrl+Enter
+              </kbd>
             )}
-            <div className="min-w-0">
-              <div
-                className="truncate text-[13px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {trimmedQuery
-                  ? `Ask Keyleaf AI about "${trimmedQuery}"`
-                  : 'Ask Keyleaf AI across all lectures'}
-              </div>
-              <div
-                className="truncate text-[12px]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                {isCompact
-                  ? `Synthesize across ${lectureCountLabel} and ${courseCountLabel}`
-                  : `Search and synthesize across ${courseCountLabel}`}
-              </div>
-            </div>
-          </div>
-
-          {isCompact ? (
-            <Icon
-              name="chevron-right"
-              size={16}
-              className="shrink-0"
-              style={{ color: 'var(--accent-text)' }}
-            />
-          ) : (
-            <kbd
-              className="shrink-0 rounded-[6px] px-2 py-0.5 font-mono text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-hairline)',
-                color: 'var(--accent-text)',
-              }}
-            >
-              Ctrl+Enter
-            </kbd>
-          )}
-        </button>
+          </button>
+        </div>
       ) : null}
 
       {visibleNotes.length > 0 ? (
@@ -963,15 +1043,23 @@ export function GlobalSearchModal({
     </div>
   );
 
-  const scopeFilterBar = (
+  const renderScopeChips = (compact: boolean) => (
     <div
       role="group"
       aria-label="Search scope"
-      className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-4 py-2"
-      style={{
-        backgroundColor: 'var(--bg-rail)',
-        borderBottom: '1px solid var(--border-subtle)',
-      }}
+      className={
+        compact
+          ? 'flex flex-nowrap items-center gap-1.5 overflow-x-auto pt-1'
+          : 'flex shrink-0 items-center gap-1.5 overflow-x-auto px-[18px] py-1'
+      }
+      style={
+        compact
+          ? undefined
+          : {
+              backgroundColor: 'var(--bg-rail)',
+              borderBottom: '1px solid var(--border-subtle)',
+            }
+      }
     >
       {scopeTabs.map((tab) => {
         const active = scope === tab.id;
@@ -984,21 +1072,30 @@ export function GlobalSearchModal({
               setScope(tab.id);
               setSelectedIndex(0);
             }}
-            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-full px-3 text-[12.5px] font-medium whitespace-nowrap transition-colors duration-150 tabular-nums"
-            style={{
-              backgroundColor: active
-                ? 'var(--accent-soft)'
-                : isCompact
-                  ? 'var(--bg-canvas)'
-                  : 'transparent',
-              color: active ? 'var(--accent-text)' : 'var(--text-secondary)',
-              border: isCompact
-                ? `1px solid ${active ? 'transparent' : 'var(--border-hairline)'}`
-                : '1px solid transparent',
-            }}
+            className={
+              compact
+                ? 'group -my-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 whitespace-nowrap tabular-nums'
+                : 'group -my-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 whitespace-nowrap tabular-nums'
+            }
           >
-            <span>{tab.label}</span>
-            <span>({tab.count})</span>
+            <span
+              className={
+                compact
+                  ? 'inline-flex h-[30px] items-center justify-center gap-1 rounded-full px-3 text-[12.5px] font-medium transition-colors duration-150'
+                  : 'inline-flex h-[28px] items-center justify-center gap-1 rounded-full px-2.5 text-[12px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]'
+              }
+              style={{
+                backgroundColor: active
+                  ? 'var(--accent-soft)'
+                  : compact
+                    ? 'var(--bg-subtle)'
+                    : 'transparent',
+                color: active ? 'var(--accent-text)' : 'var(--text-secondary)',
+              }}
+            >
+              <span>{tab.label}</span>
+              <span>({tab.count})</span>
+            </span>
           </button>
         );
       })}
@@ -1022,9 +1119,9 @@ export function GlobalSearchModal({
         }}
       >
         <header
-          className="flex shrink-0 flex-col gap-2 px-3 py-2.5"
+          className="flex shrink-0 flex-col gap-1.5 px-3 pb-2.5 pt-2.5"
           style={{
-            backgroundColor: 'var(--bg-rail)',
+            backgroundColor: 'var(--bg-canvas)',
             borderBottom: '1px solid var(--border-hairline)',
           }}
         >
@@ -1033,24 +1130,25 @@ export function GlobalSearchModal({
               type="button"
               onClick={onClose}
               aria-label="Back"
-              className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[10px] hover:bg-[var(--bg-subtle)]"
+              className="group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <Icon name="chevron-left" size={20} />
+              <span className="inline-flex size-9 items-center justify-center rounded-[10px] transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]">
+                <Icon name="chevron-left" size={20} />
+              </span>
             </button>
 
             <div
-              className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2 rounded-[12px] pl-3 pr-1"
+              className="kl-focus-ring flex h-[40px] min-w-0 flex-1 items-center gap-2 rounded-[12px] pl-3 pr-1"
               style={{
-                backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-hairline)',
+                backgroundColor: 'var(--bg-subtle)',
               }}
             >
               <Icon
                 name="search"
                 size={16}
                 className="shrink-0"
-                style={{ color: 'var(--text-secondary)' }}
+                style={{ color: trimmedQuery ? 'var(--accent-text)' : 'var(--text-secondary)' }}
               />
               <input
                 ref={inputRef}
@@ -1060,7 +1158,7 @@ export function GlobalSearchModal({
                 onChange={(e) => handleQueryInputChange(e.target.value)}
                 placeholder="Search notes, transcripts, courses..."
                 aria-label="Search Keyleaf"
-                className="min-h-[44px] min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--text-muted)]"
+                className="kl-input-bare -my-0.5 min-h-[44px] min-w-0 flex-1 bg-transparent text-[16px] placeholder:text-[var(--text-muted)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {localQuery.length > 0 ? (
@@ -1068,12 +1166,12 @@ export function GlobalSearchModal({
                   type="button"
                   onClick={handleClearQuery}
                   aria-label="Clear search query"
-                  className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg"
+                  className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   <span
                     className="inline-flex size-6 items-center justify-center rounded-full"
-                    style={{ backgroundColor: 'var(--bg-subtle)' }}
+                    style={{ backgroundColor: 'var(--bg-canvas)' }}
                   >
                     <Icon name="x" size={13} />
                   </span>
@@ -1085,15 +1183,18 @@ export function GlobalSearchModal({
               type="button"
               onClick={onToggleTheme}
               aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-              className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[10px] hover:bg-[var(--bg-subtle)]"
+              className="group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <Icon name={theme === 'light' ? 'moon' : 'sun'} size={18} />
+              <span className="inline-flex size-9 items-center justify-center rounded-[10px] transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]">
+                <Icon name={theme === 'light' ? 'moon' : 'sun'} size={18} />
+              </span>
             </button>
           </div>
+
+          {renderScopeChips(true)}
         </header>
 
-        {scopeFilterBar}
         {resultsBody}
       </div>,
       document.body,
@@ -1132,14 +1233,14 @@ export function GlobalSearchModal({
         }}
       >
         <div
-          className="flex shrink-0 items-center gap-3 px-4 py-2"
+          className="flex shrink-0 items-center gap-3 px-[18px] py-1.5"
           style={{ borderBottom: '1px solid var(--border-hairline)' }}
         >
           <Icon
             name="search"
             size={18}
             className="shrink-0"
-            style={{ color: 'var(--accent-text)' }}
+            style={{ color: trimmedQuery ? 'var(--accent-text)' : 'var(--text-secondary)' }}
           />
           <input
             ref={inputRef}
@@ -1149,7 +1250,7 @@ export function GlobalSearchModal({
             onChange={(e) => handleQueryInputChange(e.target.value)}
             placeholder="Search lectures, transcripts, formulas, or courses..."
             aria-label="Search Keyleaf"
-            className="min-h-[44px] min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--text-muted)]"
+            className="kl-input-bare min-h-[44px] min-w-0 flex-1 bg-transparent text-[16px] placeholder:text-[var(--text-muted)]"
             style={{ color: 'var(--text-primary)' }}
           />
           {localQuery.length > 0 ? (
@@ -1157,32 +1258,34 @@ export function GlobalSearchModal({
               type="button"
               onClick={handleClearQuery}
               aria-label="Clear search query"
-              className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg hover:bg-[var(--bg-subtle)]"
+              className="group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <Icon name="x" size={16} />
+              <span className="inline-flex size-7 items-center justify-center rounded-[7px] transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]">
+                <Icon name="x" size={15} />
+              </span>
             </button>
           ) : null}
           <button
             type="button"
             onClick={onClose}
             aria-label="Close global search"
-            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg px-2 hover:bg-[var(--bg-subtle)]"
+            className="group -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
           >
             <kbd
-              className="rounded-[6px] px-2 py-0.5 font-mono text-[11px] font-medium"
+              className="rounded-[6px] px-[7px] py-[3px] font-mono text-[11px] font-medium uppercase transition-colors duration-150 group-hover:text-[var(--text-primary)]"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
                 border: '1px solid var(--border-hairline)',
                 color: 'var(--text-secondary)',
               }}
             >
-              Esc
+              ESC
             </kbd>
           </button>
         </div>
 
-        {scopeFilterBar}
+        {renderScopeChips(false)}
         {resultsBody}
 
         <footer
@@ -1193,10 +1296,10 @@ export function GlobalSearchModal({
             color: 'var(--text-secondary)',
           }}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3.5">
             <span className="inline-flex items-center gap-1.5">
               <span
-                className="inline-flex items-center gap-0.5 rounded-[6px] px-1.5 py-0.5"
+                className="inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5"
                 style={{
                   backgroundColor: 'var(--bg-subtle)',
                   border: '1px solid var(--border-hairline)',
@@ -1209,7 +1312,7 @@ export function GlobalSearchModal({
             </span>
             <span className="inline-flex items-center gap-1.5">
               <kbd
-                className="rounded-[6px] px-1.5 py-0.5 font-mono text-[11px]"
+                className="rounded-[5px] px-1.5 py-0.5 font-mono text-[11px]"
                 style={{
                   backgroundColor: 'var(--bg-subtle)',
                   border: '1px solid var(--border-hairline)',
@@ -1217,11 +1320,23 @@ export function GlobalSearchModal({
               >
                 Enter
               </kbd>
-              <span>Jump to note</span>
+              <span>Jump to timestamp</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <kbd
+                className="rounded-[5px] px-1.5 py-0.5 font-mono text-[11px]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                Esc
+              </kbd>
+              <span>Close</span>
             </span>
           </div>
           <span className="tabular-nums">
-            {flatEntries.length === 1 ? '1 match' : `${flatEntries.length} matches`} across{' '}
+            {flatEntries.length === 1 ? '1 result' : `${flatEntries.length} results`} across{' '}
             {matchedCourseCount === 1 ? '1 course' : `${matchedCourseCount} courses`}
           </span>
         </footer>

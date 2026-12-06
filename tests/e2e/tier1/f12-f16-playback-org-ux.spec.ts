@@ -594,7 +594,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     }
 
     await page.setViewportSize({ width: 1244, height: 780 });
-    const aside = page.locator('aside').first();
+    const aside = page.locator('aside');
     const findMoreBtn = (scope: typeof aside) =>
       scope
         .getByRole('button', { name: /Options|More|Actions/i })

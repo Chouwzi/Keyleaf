@@ -514,13 +514,14 @@ export function LectureAssistantPanel({
               </p>
             </div>
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1">
               {STARTER_QUESTIONS.map((starter) => (
                 <CustomButton
                   key={starter.label}
                   variant="secondary"
-                  size="sm"
-                  className="w-full justify-start text-left"
+                  visualSize="sm"
+                  className="-my-0.5 w-full"
+                  pillClassName="w-full justify-start text-left"
                   onClick={() => {
                     void submitQuestion(starter.questionValue);
                   }}
@@ -696,7 +697,7 @@ export function LectureAssistantPanel({
         <CustomButton
           type="submit"
           variant="primary"
-          size="sm"
+          visualSize="md"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label="Send question"

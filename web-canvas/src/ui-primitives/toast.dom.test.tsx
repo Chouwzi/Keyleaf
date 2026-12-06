@@ -204,8 +204,8 @@ describe('ToastContext and ToastViewport', () => {
     });
 
     const viewport = document.querySelector('[data-testid="toast-viewport"]') as HTMLElement;
-    expect(viewport.className).toContain('bottom-[88px]');
-    expect(viewport.className).toContain('max-w-[358px]');
+    expect(viewport.className).toContain('top-[64px]');
+    expect(viewport.className).toContain('max-w-[362px]');
 
     const card = viewport.querySelector('[data-toast-kind="info"]') as HTMLElement;
     expect(card).not.toBeNull();

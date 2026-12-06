@@ -60,10 +60,10 @@ export function MobileFloatingDock({
     : null;
 
   return (
-    <div className="kl-floating-dock-shell shrink-0">
+    <div className="kl-floating-dock-shell pointer-events-none">
       <nav
         aria-label="Lecture quick actions"
-        className="kl-floating-dock mx-auto flex w-full max-w-[396px] items-center justify-between gap-1.5 rounded-full p-1.5"
+        className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[358px] items-center justify-between gap-1.5 rounded-full p-1.5"
       >
         <button
           type="button"
@@ -154,16 +154,16 @@ export function MobileFloatingDock({
         ) : activeCourse ? (
           <button
             type="button"
+            aria-label="Start Lecture"
             onClick={() => onStartLecture(activeCourse.id)}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97]"
+            className="inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97]"
             style={{
               backgroundColor: 'var(--accent)',
               color: 'var(--on-accent)',
-              boxShadow: 'var(--shadow-float)',
             }}
           >
-            <Icon name="mic" size={15} />
-            <span>Start Lecture</span>
+            <Icon name="play" size={14} />
+            <span>Record</span>
           </button>
         ) : null}
 

@@ -10,6 +10,7 @@ import {
 } from 'react';
 
 export type ToastKind = 'info' | 'success' | 'warning' | 'error';
+export type ToastIcon = 'recording' | 'check' | 'copy' | 'export' | 'warning' | 'error' | 'info';
 
 export interface ToastAction {
   label: string;
@@ -19,6 +20,7 @@ export interface ToastAction {
 export interface ToastInput {
   id?: string;
   kind: ToastKind;
+  icon?: ToastIcon;
   title: string;
   description?: string;
   action?: ToastAction;

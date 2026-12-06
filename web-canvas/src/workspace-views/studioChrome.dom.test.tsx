@@ -163,7 +163,6 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     );
     expect(el.textContent).toContain('Start Lecture');
     expect(el.textContent).toContain('New Blank Note');
-    expect(el.textContent).toContain('Import Audio');
     expect(el.querySelector('[data-testid="empty-shortcut-hints"]')?.textContent).toContain('Ctrl+K');
 
     // Keyboard shortcuts R and N trigger actions when not typing in an input
@@ -173,15 +172,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     });
     expect(onStartLecture).toHaveBeenCalledTimes(1);
     expect(onNewBlankNote).toHaveBeenCalledTimes(1);
-
-    // Import Audio button triggers callback
-    const importBtn = Array.from(el.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Import Audio'),
-    )!;
-    act(() => {
-      importBtn.click();
-    });
-    expect(onImportAudio).toHaveBeenCalledTimes(1);
+    expect(onImportAudio).not.toHaveBeenCalled();
   });
 
   it('EmptyWorkspaceState preserves no-courses heading and wraps live visualizer in FluidDropletOrb when listening', () => {
@@ -268,11 +259,9 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     act(() => exportBtn.click());
     expect(onOpenExport).toHaveBeenCalledTimes(1);
 
-    const accountBtn = el.querySelector('[data-testid="top-account-trigger"]') as HTMLButtonElement;
-    expect(accountBtn.textContent).toContain('AN');
-    expect(accountBtn.textContent).toContain('Alex Nguyen');
-    act(() => accountBtn.click());
-    expect(onOpenWelcome).toHaveBeenCalledTimes(1);
+    // Stitch Studio TopCourseStrip omits top-right avatar pill (account lives in Settings & Mobile Drawer)
+    expect(el.querySelector('[data-testid="top-account-trigger"]')).toBeNull();
+    expect(onOpenWelcome).not.toHaveBeenCalled();
   });
 
   it('CourseSidebar compact drawer renders Home item, starred lecture indicator, and Account footer while preserving Keyleaf dialog', () => {
@@ -332,10 +321,10 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(onOpenAccount).toHaveBeenCalledTimes(1);
   });
 
-  it('LectureHeader renders clickable course breadcrumb, Star toggle, Export modal delegation, and 2px reading progress bar', () => {
+  it('LectureHeader renders desktop doc-meta-bar with breadcrumb, Star toggle, Edit notes toggle, and mobile 3-item top bar with 2px progress', () => {
     const onOpenCourseDetail = vi.fn();
-    const onOpenExportModal = vi.fn();
     const onToggleStarred = vi.fn();
+    const onChangeEditorMode = vi.fn();
 
     const el = mount(
       <LectureHeader
@@ -352,14 +341,13 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
         isStarred={true}
         onOpenSidebar={vi.fn()}
         onOpenCourseDetail={onOpenCourseDetail}
-        onOpenExportModal={onOpenExportModal}
         onToggleStarred={onToggleStarred}
         onToggleTheme={vi.fn()}
         onStartLecture={vi.fn()}
         onPauseLecture={vi.fn()}
         onResumeLecture={vi.fn()}
         onRequestStopLecture={vi.fn()}
-        onChangeEditorMode={vi.fn()}
+        onChangeEditorMode={onChangeEditorMode}
         onExport={vi.fn()}
         onClearExportResult={vi.fn()}
       />,
@@ -374,12 +362,41 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     act(() => starBtn.click());
     expect(onToggleStarred).toHaveBeenCalledWith('lec_1');
 
-    const exportBtn = Array.from(el.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Export',
-    )!;
-    act(() => exportBtn.click());
-    expect(onOpenExportModal).toHaveBeenCalledTimes(1);
+    const editBtn = el.querySelector('[data-testid="edit-notes-toggle"]') as HTMLButtonElement;
+    expect(editBtn.textContent).toContain('Edit notes');
+    expect(editBtn.getAttribute('aria-pressed')).toBe('false');
+    act(() => editBtn.click());
+    expect(onChangeEditorMode).toHaveBeenCalledWith('edit');
 
+    // Mobile mode renders minimalist 3-item top bar + 2px reading progress bar
+    act(() => {
+      root!.render(
+        <LectureHeader
+          isCompact={true}
+          isDesktop={false}
+          theme="light"
+          activeCourse={SAMPLE_COURSES[0]!}
+          activeLecture={SAMPLE_LECTURE}
+          audioStatus={IDLE_AUDIO}
+          isOnline={true}
+          editorMode="live"
+          exportResult={null}
+          scrollProgress={0.5}
+          isStarred={true}
+          onOpenSidebar={vi.fn()}
+          onOpenCourseDetail={onOpenCourseDetail}
+          onToggleStarred={onToggleStarred}
+          onToggleTheme={vi.fn()}
+          onStartLecture={vi.fn()}
+          onPauseLecture={vi.fn()}
+          onResumeLecture={vi.fn()}
+          onRequestStopLecture={vi.fn()}
+          onChangeEditorMode={onChangeEditorMode}
+          onExport={vi.fn()}
+          onClearExportResult={vi.fn()}
+        />,
+      );
+    });
     const progressBar = el.querySelector('.kl-read-progress') as HTMLElement;
     expect(progressBar.style.transform).toBe('scaleX(0.5)');
   });
@@ -422,7 +439,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(onAskQuestion).toHaveBeenCalledWith('lec_1', 'Explain AVL height balance');
     expect(onQueuedQuestionConsumed).toHaveBeenCalledTimes(1);
 
-    // Empty mode renders cleanly with Outline (0) and Ask AI waiting card without duplicating Start Lecture
+    // Empty mode renders cleanly with 2-tab Outline (0) -> No sections yet & Ask AI -> Ask AI is waiting
     act(() => {
       root!.render(
         <DesktopStudioRail
@@ -438,9 +455,18 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
         />,
       );
     });
-    expect(el.textContent).toContain('Outline (0)');
-    expect(el.textContent).toContain('No sections yet');
+    const outlineEmptyTab = el.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Outline"]',
+    ) as HTMLButtonElement;
+    expect(outlineEmptyTab).not.toBeNull();
+    expect(outlineEmptyTab.textContent).toContain('Outline');
+    expect(outlineEmptyTab.textContent).toContain('0');
     expect(el.textContent).toContain('Ask AI is waiting');
+
+    act(() => {
+      outlineEmptyTab.click();
+    });
+    expect(el.textContent).toContain('No sections yet');
     expect(el.textContent).not.toContain('Start Lecture');
   });
 
