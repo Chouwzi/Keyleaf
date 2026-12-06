@@ -18,7 +18,7 @@ use crate::host_link::{
     StatePatchBody, TelemetryFrame, VaultProjection, VaultStatus, parse_and_validate_intent,
 };
 use crate::storage::{StorageError, StorageSyncEngine};
-use crate::vault::{CredentialVault, ResolvedSecrets, SecretStore, VaultError};
+use crate::vault::{CredentialVault, ResolvedSecrets, SecretStore, VaultError, VaultHealth};
 
 pub const MSG_UNSUPPORTED_ASSISTANT: &str = "Assistant tools are not available on this device yet.";
 pub const MSG_VAULT_CORRUPTED: &str = "Saved access credentials need to be re-entered.";
@@ -559,11 +559,15 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
         self.playback.projection(fallback_available)
     }
 
-    pub fn build_vault_projection(&self) -> VaultProjection {
+    pub fn build_vault_projection_with_health(&self, health: VaultHealth) -> VaultProjection {
         let (theme, endpoint) = self.storage.get_theme_and_endpoint().unwrap_or_default();
         let preferences = self.storage.get_preferences().unwrap_or_default();
         self.vault
-            .project(theme, endpoint, preferences, self.capabilities)
+            .project_with_health(health, theme, endpoint, preferences, self.capabilities)
+    }
+
+    pub fn build_vault_projection(&self) -> VaultProjection {
+        self.build_vault_projection_with_health(self.vault.health())
     }
 
     fn make_notebook_reset(&mut self) -> StatePatch {
@@ -589,10 +593,15 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
         StatePatch::new(generation, None, StatePatchBody::PlaybackReset(projection))
     }
 
-    fn make_vault_reset(&mut self) -> StatePatch {
-        let projection = self.build_vault_projection();
+    fn make_vault_reset_with_health(&mut self, health: VaultHealth) -> StatePatch {
+        let projection = self.build_vault_projection_with_health(health);
         let generation = self.next_generation(HostDomain::Vault);
         StatePatch::new(generation, None, StatePatchBody::VaultReset(projection))
+    }
+
+    fn make_vault_reset(&mut self) -> StatePatch {
+        let health = self.vault.health();
+        self.make_vault_reset_with_health(health)
     }
 
     fn is_capturing_lecture(&self, lecture_id: &str) -> bool {
@@ -1602,21 +1611,34 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             .as_ref()
             .is_some_and(crate::host_link::WriteOnlySecrets::has_any_edit);
 
-        if let Some(secrets) = &payload.write_only_secrets
-            && self.vault.apply_patch(secrets).is_err()
-        {
-            return (
-                IntentReply::err(
-                    intent_id,
-                    HostErrorCode::ValidationError,
-                    MSG_INVALID_REQUEST,
-                ),
-                vec![self.make_vault_reset()],
-            );
-        }
+        let health = match &payload.write_only_secrets {
+            Some(secrets) => match self.vault.apply_patch(secrets) {
+                Ok(health) => health,
+                Err(VaultError::Validation(_)) => {
+                    return (
+                        IntentReply::err(
+                            intent_id,
+                            HostErrorCode::ValidationError,
+                            MSG_INVALID_REQUEST,
+                        ),
+                        vec![self.make_vault_reset()],
+                    );
+                }
+                Err(VaultError::Corrupted | VaultError::Unavailable(_)) => {
+                    return (
+                        IntentReply::err(
+                            intent_id,
+                            HostErrorCode::VaultCorrupted,
+                            MSG_VAULT_CORRUPTED,
+                        ),
+                        vec![self.make_vault_reset_with_health(VaultHealth::corrupted())],
+                    );
+                }
+            },
+            None => self.vault.health(),
+        };
 
-        let health = self.vault.health();
-        let patches = vec![self.make_vault_reset()];
+        let patches = vec![self.make_vault_reset_with_health(health)];
         if attempted_secret_edit && health.vault_status == VaultStatus::Corrupted {
             (
                 IntentReply::err(
@@ -1646,17 +1668,17 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             .resolve_secrets(payload.write_only_secrets.as_ref())
         {
             Ok(secrets) => secrets,
-            Err(VaultError::Corrupted) => {
+            Err(VaultError::Corrupted | VaultError::Unavailable(_)) => {
                 return (
                     IntentReply::err(
                         intent_id,
                         HostErrorCode::VaultCorrupted,
                         MSG_VAULT_CORRUPTED,
                     ),
-                    vec![self.make_vault_reset()],
+                    vec![self.make_vault_reset_with_health(VaultHealth::corrupted())],
                 );
             }
-            Err(_) => {
+            Err(VaultError::Validation(_)) => {
                 return (
                     IntentReply::err(
                         intent_id,
@@ -1677,7 +1699,7 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
 
     fn handle_vault_reset(&mut self, intent_id: String) -> (IntentReply, Vec<StatePatch>) {
         let health = self.vault.reset();
-        let patches = vec![self.make_vault_reset()];
+        let patches = vec![self.make_vault_reset_with_health(health)];
         if health.vault_status == VaultStatus::Corrupted {
             (
                 IntentReply::err(
@@ -2098,5 +2120,148 @@ mod tests {
                 .base_url,
             ""
         );
+    }
+
+    #[test]
+    fn vault_write_delete_and_unavailable_read_failures_emit_corrupted_reply_and_patch_preserving_prefs()
+     {
+        use crate::vault::SecretStoreError;
+
+        #[derive(Default)]
+        struct FaultySecretStore {
+            inner: InMemorySecretStore,
+            fail_writes: bool,
+            fail_reads_unavailable: bool,
+        }
+
+        impl SecretStore for FaultySecretStore {
+            fn get(&self, key: &str) -> Result<Option<String>, SecretStoreError> {
+                if self.fail_reads_unavailable {
+                    return Err(SecretStoreError::Unavailable("keychain locked".to_string()));
+                }
+                self.inner.get(key)
+            }
+
+            fn set(&mut self, key: &str, value: &str) -> Result<(), SecretStoreError> {
+                if self.fail_writes {
+                    return Err(SecretStoreError::Unavailable("keychain locked".to_string()));
+                }
+                self.inner.set(key, value)
+            }
+
+            fn delete(&mut self, key: &str) -> Result<(), SecretStoreError> {
+                if self.fail_writes {
+                    return Err(SecretStoreError::Unavailable("keychain locked".to_string()));
+                }
+                self.inner.delete(key)
+            }
+        }
+
+        let mut store = FaultySecretStore::default();
+        store
+            .set(crate::vault::SECRET_KEY_API_KEY, "existing-secret")
+            .expect("seed secret");
+        let mut router = HostLinkRouter::new(
+            StorageSyncEngine::open_in_memory().unwrap(),
+            CredentialVault::new(store),
+            NullPcmInputPort::default(),
+        );
+
+        // Save non-secret StudioPreferences before triggering vault failures
+        let (pref_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_pref_keep",
+            IntentOp::VaultUpdatePreferences(StudioPreferencesPatch {
+                mic_sensitivity: Some(91),
+                ..Default::default()
+            }),
+        ));
+        assert!(pref_reply.is_ok());
+
+        // 1. Reads succeed, writes/deletes fail: Clear (revocation) MUST fail with VAULT_CORRUPTED + corrupted VaultReset
+        router.vault_mut().store_mut().fail_writes = true;
+        let (clear_reply, clear_patches) = router.handle_intent(IntentRequest::new(
+            "op_clear_fail",
+            IntentOp::VaultUpdateEndpoint(VaultUpdateEndpointPayload {
+                config: EndpointConfigPatch::default(),
+                write_only_secrets: Some(WriteOnlySecrets {
+                    api_key: SecretPatch::Clear,
+                    cf_access_client_secret: SecretPatch::Preserve,
+                }),
+            }),
+        ));
+        assert_eq!(
+            clear_reply.error().expect("clear must fail").code,
+            HostErrorCode::VaultCorrupted
+        );
+        assert_eq!(clear_patches.len(), 1);
+        match &clear_patches[0].body {
+            StatePatchBody::VaultReset(proj) => {
+                assert_eq!(proj.vault_status, VaultStatus::Corrupted);
+                assert!(!proj.has_api_key);
+                assert_eq!(proj.preferences.mic_sensitivity, 91);
+            }
+            other => panic!("expected VaultReset, got {other:?}"),
+        }
+
+        // 2. Overwrite while writes fail MUST also fail with VAULT_CORRUPTED + corrupted VaultReset
+        let (overwrite_reply, overwrite_patches) = router.handle_intent(IntentRequest::new(
+            "op_overwrite_fail",
+            IntentOp::VaultUpdateEndpoint(VaultUpdateEndpointPayload {
+                config: EndpointConfigPatch::default(),
+                write_only_secrets: Some(WriteOnlySecrets {
+                    api_key: SecretPatch::Overwrite("new-secret".to_string()),
+                    cf_access_client_secret: SecretPatch::Preserve,
+                }),
+            }),
+        ));
+        assert_eq!(
+            overwrite_reply.error().expect("overwrite must fail").code,
+            HostErrorCode::VaultCorrupted
+        );
+        match &overwrite_patches[0].body {
+            StatePatchBody::VaultReset(proj) => {
+                assert_eq!(proj.vault_status, VaultStatus::Corrupted);
+                assert!(!proj.has_api_key);
+                assert_eq!(proj.preferences.mic_sensitivity, 91);
+            }
+            other => panic!("expected VaultReset, got {other:?}"),
+        }
+
+        // 3. vault.reset while deletes fail MUST emit VAULT_CORRUPTED + corrupted VaultReset (no contradictory "ok")
+        let (reset_reply, reset_patches) = router.handle_intent(IntentRequest::new(
+            "op_reset_fail",
+            IntentOp::VaultReset(VaultResetPayload {}),
+        ));
+        assert_eq!(
+            reset_reply.error().expect("reset must fail").code,
+            HostErrorCode::VaultCorrupted
+        );
+        match &reset_patches[0].body {
+            StatePatchBody::VaultReset(proj) => {
+                assert_eq!(proj.vault_status, VaultStatus::Corrupted);
+                assert!(!proj.has_api_key);
+                assert_eq!(proj.preferences.mic_sensitivity, 91);
+            }
+            other => panic!("expected VaultReset, got {other:?}"),
+        }
+
+        // 4. vault.testEndpoint when SecretStore::get returns Unavailable MUST return VAULT_CORRUPTED + corrupted VaultReset
+        router.vault_mut().store_mut().fail_reads_unavailable = true;
+        let (test_reply, test_patches) = router.handle_intent(IntentRequest::new(
+            "op_test_unavail",
+            IntentOp::VaultTestEndpoint(crate::host_link::VaultTestEndpointPayload::default()),
+        ));
+        assert_eq!(
+            test_reply.error().expect("test must fail").code,
+            HostErrorCode::VaultCorrupted
+        );
+        assert_eq!(test_patches.len(), 1);
+        match &test_patches[0].body {
+            StatePatchBody::VaultReset(proj) => {
+                assert_eq!(proj.vault_status, VaultStatus::Corrupted);
+                assert_eq!(proj.preferences.mic_sensitivity, 91);
+            }
+            other => panic!("expected VaultReset, got {other:?}"),
+        }
     }
 }

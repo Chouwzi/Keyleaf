@@ -143,6 +143,16 @@ where
     deserialize_non_negative_ms(deserializer).map(Some)
 }
 
+/// Deserializes an optional non-nullable JSON field (`Option<T>`), accepting an omitted key
+/// (via `#[serde(default)]`) or a valid non-null `T`, while strictly rejecting explicit `null`.
+fn deserialize_optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Deserializes an optional arbitrary JSON field (`data` on `IntentReply`), distinguishing:
 /// - omitted key -> `None`
 /// - explicit `null` -> `Some(Value::Null)`
@@ -2223,7 +2233,7 @@ struct RawIntentReply {
     ok: bool,
     #[serde(default, deserialize_with = "deserialize_optional_any")]
     data: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     error: Option<HostError>,
 }
 
@@ -2394,7 +2404,7 @@ struct RawStatePatch {
     kind: StatePatchKind,
     generation: u64,
     domain: HostDomain,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     revision: Option<u64>,
     patch: Value,
 }
@@ -2822,6 +2832,14 @@ mod tests {
             (
                 "intent_res_ok_true_with_error",
                 r#"{"frame":"intent_res","intentId":"op_1","ok":true,"error":{"code":"INTERNAL_ERROR","userMessage":"Oops"}}"#,
+            ),
+            (
+                "intent_res_ok_true_with_null_error",
+                r#"{"frame":"intent_res","intentId":"op_1","ok":true,"error":null}"#,
+            ),
+            (
+                "state_patch_with_null_revision",
+                r#"{"frame":"state_patch","kind":"delta","generation":1,"domain":"vault","revision":null,"patch":{}}"#,
             ),
         ];
 

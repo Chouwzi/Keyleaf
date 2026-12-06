@@ -181,24 +181,23 @@ impl<S: SecretStore> CredentialVault<S> {
     /// - `Preserve`: keeps stored secret untouched
     /// - `Clear`: deletes ONLY that key
     /// - `Overwrite`: replaces stored key (recovering a corrupted entry when write succeeds)
+    ///
+    /// Propagates backend `SecretStoreError` as `Err(VaultError::Corrupted | VaultError::Unavailable)`
+    /// so failed writes or revocations are never silently reported as `Ok`.
     pub fn apply_patch(&mut self, patch: &WriteOnlySecrets) -> Result<VaultHealth, VaultError> {
         patch.validate()?;
         if !patch.has_any_edit() {
             return Ok(self.health());
         }
 
-        if apply_single_secret(&mut self.store, SECRET_KEY_API_KEY, &patch.api_key).is_err() {
-            return Ok(VaultHealth::corrupted());
-        }
-        if apply_single_secret(
+        apply_single_secret(&mut self.store, SECRET_KEY_API_KEY, &patch.api_key)
+            .map_err(map_store_err)?;
+        apply_single_secret(
             &mut self.store,
             SECRET_KEY_CF_ACCESS_CLIENT_SECRET,
             &patch.cf_access_client_secret,
         )
-        .is_err()
-        {
-            return Ok(VaultHealth::corrupted());
-        }
+        .map_err(map_store_err)?;
 
         Ok(self.health())
     }
@@ -213,16 +212,16 @@ impl<S: SecretStore> CredentialVault<S> {
         self.health()
     }
 
-    /// Emits a strictly redacted `VaultProjection` combining vault health flags with
-    /// non-secret configuration read from `StorageSyncEngine`.
-    pub fn project(
+    /// Emits a strictly redacted `VaultProjection` using an explicit `VaultHealth` snapshot
+    /// combined with non-secret configuration read from `StorageSyncEngine`.
+    pub fn project_with_health(
         &self,
+        health: VaultHealth,
         theme: AppTheme,
         endpoint: EndpointConfig,
         preferences: StudioPreferences,
         capabilities: HostCapabilities,
     ) -> VaultProjection {
-        let health = self.health();
         VaultProjection {
             theme,
             endpoint,
@@ -232,6 +231,18 @@ impl<S: SecretStore> CredentialVault<S> {
             preferences,
             capabilities,
         }
+    }
+
+    /// Emits a strictly redacted `VaultProjection` combining current vault health flags with
+    /// non-secret configuration read from `StorageSyncEngine`.
+    pub fn project(
+        &self,
+        theme: AppTheme,
+        endpoint: EndpointConfig,
+        preferences: StudioPreferences,
+        capabilities: HostCapabilities,
+    ) -> VaultProjection {
+        self.project_with_health(self.health(), theme, endpoint, preferences, capabilities)
     }
 
     /// Resolves effective host-side secrets for outbound API requests, applying optional
@@ -262,6 +273,13 @@ impl<S: SecretStore> CredentialVault<S> {
     }
 }
 
+fn map_store_err(err: SecretStoreError) -> VaultError {
+    match err {
+        SecretStoreError::Corrupted => VaultError::Corrupted,
+        SecretStoreError::Unavailable(msg) => VaultError::Unavailable(msg),
+    }
+}
+
 fn apply_single_secret<S: SecretStore>(
     store: &mut S,
     key: &str,
@@ -282,10 +300,7 @@ fn resolve_single_secret<S: SecretStore>(
     match patch {
         Some(SecretPatch::Clear) => Ok(None),
         Some(SecretPatch::Overwrite(value)) => Ok(Some(value.clone())),
-        None | Some(SecretPatch::Preserve) => store.get(key).map_err(|err| match err {
-            SecretStoreError::Corrupted => VaultError::Corrupted,
-            SecretStoreError::Unavailable(msg) => VaultError::Unavailable(msg),
-        }),
+        None | Some(SecretPatch::Preserve) => store.get(key).map_err(map_store_err),
     }
 }
 
@@ -457,5 +472,25 @@ mod tests {
                 .mic_sensitivity,
             88
         );
+
+        // Write/delete failures propagate as Err(VaultError::Unavailable) rather than silent Ok
+        vault
+            .apply_patch(&WriteOnlySecrets {
+                api_key: SecretPatch::Overwrite("seeded-key".to_string()),
+                cf_access_client_secret: SecretPatch::Preserve,
+            })
+            .expect("seed key before write lock");
+        vault.store_mut().fail_writes = true;
+        let revoke_err = vault.apply_patch(&WriteOnlySecrets {
+            api_key: SecretPatch::Clear,
+            cf_access_client_secret: SecretPatch::Preserve,
+        });
+        assert!(matches!(revoke_err, Err(VaultError::Unavailable(_))));
+        let rotate_err = vault.apply_patch(&WriteOnlySecrets {
+            api_key: SecretPatch::Overwrite("rotated-key".to_string()),
+            cf_access_client_secret: SecretPatch::Preserve,
+        });
+        assert!(matches!(rotate_err, Err(VaultError::Unavailable(_))));
+        assert_eq!(vault.reset().vault_status, VaultStatus::Corrupted);
     }
 }

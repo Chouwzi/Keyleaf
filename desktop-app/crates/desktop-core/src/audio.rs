@@ -841,12 +841,17 @@ pub fn seek_ogg_opus<R: Read + Seek>(
                 }
             }
             None => {
-                // No page starts in [probe, hi_byte): either snap linearly or halve hi_byte
-                if byte_span <= 65_536 {
+                // No page starts in [probe, hi_byte): bisect down to <= 8192 before linear snap
+                if byte_span <= 8192 {
+                    let snap_stop = if hi_granule <= target_granule {
+                        hi_byte.saturating_add(1).min(file_len)
+                    } else {
+                        hi_byte
+                    };
                     best_prior = linear_snap_prior_page(
                         reader,
                         best_prior,
-                        hi_byte + 1,
+                        snap_stop,
                         file_len,
                         serial,
                         target_granule,
