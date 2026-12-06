@@ -76,6 +76,42 @@ afterEach(() => {
 });
 
 describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & charts)', () => {
+  it('shows recording duration inside a saved audio card and keeps the seek timestamp beside it', async () => {
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-duration',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bookmark]}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const block = container!.querySelector('[data-block-id="audio-bookmark-duration"]')!;
+    expect(block.querySelector('.vn-block-content')?.textContent).toContain('00:52');
+    expect(block.querySelector('.vn-ts-chip')?.textContent?.trim()).toBe('00:40');
+  });
+
   it('does not keep a saved-audio bookmark highlighted while its timestamp is playing', async () => {
     const bookmark = makeBlock({
       id: 'audio-bookmark-playing',

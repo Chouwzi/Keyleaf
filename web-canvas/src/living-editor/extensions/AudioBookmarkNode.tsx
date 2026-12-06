@@ -12,10 +12,12 @@ export interface AudioBookmarkNodeOptions {
 function AudioBookmarkView({ node, extension }: NodeViewProps) {
   const blockId = String(node.attrs.blockId ?? '');
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
+  const audioEndMs = Number(node.attrs.audioEndMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const note = String(node.attrs.note ?? '');
   const opts = extension.options as AudioBookmarkNodeOptions;
   const formattedTs = formatTimestampMs(audioStartMs);
+  const formattedDuration = formatTimestampMs(audioEndMs);
 
   return (
     <NodeViewWrapper
@@ -48,7 +50,7 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
             className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {formattedTs}
+            {formattedDuration}
           </span>
         </button>
       </div>
