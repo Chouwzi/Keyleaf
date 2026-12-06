@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { sampleLiveAcousticFrame } from '../bridge-client';
 import type { AppTheme } from '../bridge-client/types';
 
@@ -9,9 +9,102 @@ export type FluidSoundVisualizerProps = Readonly<{
   rmsDb: number;
   theme: AppTheme;
   variant?: FluidVisualizerVariant;
+  previewUntilMs?: number;
 }>;
 
-const NODE_COUNT = 10;
+const NODE_COUNT = 24;
+const SPLINE_TENSION = 0.28;
+const STITCH_BASE_RADIUS = 29;
+const STITCH_AURA_BASE_RADIUS = 31.8;
+const AURA_PHASE_SHIFT_RAD = 0.08;
+const EMPTY_BANDS: readonly number[] = [];
+
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function detectReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function getNowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function isPreviewWindowActive(previewUntilMs: number, rafNowMs: number): boolean {
+  if (!Number.isFinite(previewUntilMs) || previewUntilMs <= 0) return false;
+  // Support both performance.now() timestamps and Date.now() epoch timestamps.
+  if (previewUntilMs > 1_000_000_000_000) {
+    return Date.now() < previewUntilMs;
+  }
+  return rafNowMs < previewUntilMs;
+}
+
+function computeDropletKinematics(
+  baseRadius: number,
+  bands: readonly number[],
+  energy: number,
+  phaseSec: number,
+): { bodyRadii: number[]; auraRadii: number[] } {
+  const safeBase = Math.max(1, Number.isFinite(baseRadius) ? baseRadius : STITCH_BASE_RADIUS);
+  const unitScale = safeBase / STITCH_BASE_RADIUS;
+  const auraBaseRadius = safeBase * (STITCH_AURA_BASE_RADIUS / STITCH_BASE_RADIUS);
+  const clampedEnergy = clampUnit(energy);
+
+  let bandMin = Infinity;
+  let bandMax = -Infinity;
+  const bandCount = bands.length;
+  for (let b = 0; b < bandCount; b += 1) {
+    const v = clampUnit(bands[b] ?? 0);
+    if (v < bandMin) bandMin = v;
+    if (v > bandMax) bandMax = v;
+  }
+  const hasDistinctBands = bandCount > 0 && bandMax > 0.01 && bandMax - bandMin > 0.015;
+
+  const bodyRadii: number[] = [];
+  const auraRadii: number[] = [];
+  const halfNodes = NODE_COUNT / 2;
+
+  for (let i = 0; i < NODE_COUNT; i += 1) {
+    const theta = (i / NODE_COUNT) * Math.PI * 2;
+    const waveA = Math.max(0, Math.sin(theta * 3 + phaseSec * 3.4));
+    const waveB = Math.max(0, Math.sin(theta * 5 - phaseSec * 4.6 + 1.3));
+    const waveC = Math.max(0, Math.cos(theta * 7 + phaseSec * 6.1 + 0.7));
+    const idleRipple =
+      (0.65 * Math.sin(theta * 2 + phaseSec * 1.4) +
+        0.45 * Math.cos(theta * 3 - phaseSec * 1.1)) *
+      unitScale;
+
+    let binEnergy = 0;
+    if (hasDistinctBands) {
+      // Smooth mirrored interpolation across each semicircle maps every frequency band
+      // around the full 360-degree perimeter while keeping the droplet centered on its pedestal.
+      const semiPhase = (i % halfNodes) / halfNodes;
+      const mirrorT = semiPhase <= 0.5 ? semiPhase * 2 : (1 - semiPhase) * 2;
+      const bandPos = mirrorT * (bandCount - 1);
+      const lowIdx = Math.floor(bandPos);
+      const highIdx = Math.min(bandCount - 1, lowIdx + 1);
+      const frac = bandPos - lowIdx;
+      const lowVal = clampUnit(bands[lowIdx] ?? 0);
+      const highVal = clampUnit(bands[highIdx] ?? 0);
+      binEnergy = lowVal + (highVal - lowVal) * frac;
+    } else if (clampedEnergy > 0.025) {
+      binEnergy = clampedEnergy * (0.45 + 0.55 * (0.5 * waveA + 0.35 * waveB + 0.25 * waveC));
+    }
+
+    const outwardPush =
+      (binEnergy * 11.5 + clampedEnergy * (3.2 * waveA + 2.4 * waveB + 1.6 * waveC)) * unitScale;
+
+    bodyRadii.push(safeBase + idleRipple + outwardPush);
+    auraRadii.push(auraBaseRadius + idleRipple * 1.1 + outwardPush * 1.28);
+  }
+
+  return { bodyRadii, auraRadii };
+}
 
 export function computeOrganicDropletRadii(
   baseRadius: number,
@@ -19,37 +112,7 @@ export function computeOrganicDropletRadii(
   energy: number,
   phaseSec: number,
 ): number[] {
-  const b0 = ((bands[0] ?? 0) + (bands[1] ?? 0)) * 0.5;
-  const bMid = ((bands[2] ?? 0) + (bands[3] ?? 0) + (bands[4] ?? 0)) / 3;
-  const bHigh = ((bands[5] ?? 0) + (bands[6] ?? 0) + (bands[7] ?? 0)) / 3;
-
-  const radii: number[] = [];
-  const volumeScale = 1 + energy * 0.24 + b0 * 0.12;
-
-  for (let i = 0; i < NODE_COUNT; i += 1) {
-    const theta = (i / NODE_COUNT) * Math.PI * 2;
-    const bandVal = bands[i % bands.length] ?? 0;
-
-    // Natural surface-tension resting asymmetry (pebble-droplet on glass, never a sharp teardrop)
-    const restOrganic =
-      1 +
-      0.048 * Math.sin(theta * 2 + 0.55) +
-      0.034 * Math.cos(theta * 3 - 0.85) +
-      0.018 * Math.sin(theta * 4 + 1.4);
-
-    // Sound-reactive multi-lobe fluid undulation
-    const dynamicWave =
-      b0 * 0.14 * Math.sin(theta * 2 + phaseSec * 2.3) +
-      bMid * 0.17 * Math.cos(theta * 3 - phaseSec * 3.4 + 0.7) +
-      bHigh * 0.09 * Math.sin(theta * 5 + phaseSec * 5.1) +
-      bandVal * 0.11 * Math.cos(theta * 4 + phaseSec * 2.8 + i);
-
-    const idleBreath = 0.018 * Math.sin(phaseSec * 1.6 + theta * 2);
-    const r = baseRadius * (restOrganic * volumeScale + dynamicWave + idleBreath);
-    radii.push(Math.max(baseRadius * 0.58, r));
-  }
-
-  return radii;
+  return computeDropletKinematics(baseRadius, bands, energy, phaseSec).bodyRadii;
 }
 
 interface Point2D {
@@ -57,10 +120,10 @@ interface Point2D {
   y: number;
 }
 
-function radiiToPoints(cx: number, cy: number, radii: readonly number[], rotationRad = 0): Point2D[] {
+function radiiToPoints(cx: number, cy: number, radii: readonly number[], phaseShift = 0): Point2D[] {
   const pts: Point2D[] = [];
   for (let i = 0; i < radii.length; i += 1) {
-    const theta = (i / radii.length) * Math.PI * 2 + rotationRad;
+    const theta = (i / radii.length) * Math.PI * 2 + phaseShift;
     const r = radii[i]!;
     pts.push({
       x: cx + Math.cos(theta) * r,
@@ -82,21 +145,30 @@ function traceClosedCatmullRom(ctx: CanvasRenderingContext2D, pts: readonly Poin
     const p2 = pts[(i + 1) % n]!;
     const p3 = pts[(i + 2) % n]!;
 
-    const cp1x = p1.x + (p2.x - p0.x) / 6;
-    const cp1y = p1.y + (p2.y - p0.y) / 6;
-    const cp2x = p2.x - (p3.x - p1.x) / 6;
-    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    const cp1x = p1.x + (p2.x - p0.x) * SPLINE_TENSION;
+    const cp1y = p1.y + (p2.y - p0.y) * SPLINE_TENSION;
+    const cp2x = p2.x - (p3.x - p1.x) * SPLINE_TENSION;
+    const cp2y = p2.y - (p3.y - p1.y) * SPLINE_TENSION;
 
     ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
   }
   ctx.closePath();
 }
 
-const VARIANT_DIMENSIONS: Record<FluidVisualizerVariant, { boxPx: number; baseRadius: number }> = {
-  hero: { boxPx: 116, baseRadius: 29 },
-  panel: { boxPx: 100, baseRadius: 25 },
-  compact: { boxPx: 50, baseRadius: 14 },
-  inline: { boxPx: 32, baseRadius: 10 },
+interface VariantDimensions {
+  boxPx: number;
+  baseRadius: number;
+  shadowBlur: number;
+  shadowOffsetY: number;
+}
+
+// Generous canvas headroom: boxPx >= (baseRadius + maxOutwardPush) * 2 + aura/shadow padding
+// so peak 360-degree outward lobes never clip into square canvas edges.
+const VARIANT_DIMENSIONS: Record<FluidVisualizerVariant, VariantDimensions> = {
+  hero: { boxPx: 136, baseRadius: 28, shadowBlur: 12, shadowOffsetY: 6 },
+  panel: { boxPx: 116, baseRadius: 24, shadowBlur: 10, shadowOffsetY: 5 },
+  compact: { boxPx: 72, baseRadius: 14, shadowBlur: 7, shadowOffsetY: 4 },
+  inline: { boxPx: 44, baseRadius: 9, shadowBlur: 3.5, shadowOffsetY: 1.5 },
 };
 
 export function FluidSoundVisualizer({
@@ -104,17 +176,39 @@ export function FluidSoundVisualizer({
   rmsDb,
   theme,
   variant = 'panel',
+  previewUntilMs = 0,
 }: FluidSoundVisualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rmsRef = useRef<number>(rmsDb);
   const activeRef = useRef<boolean>(active);
   const themeRef = useRef<AppTheme>(theme);
+  const previewUntilRef = useRef<number>(previewUntilMs);
+
+  const [reducedMotion, setReducedMotion] = useState<boolean>(detectReducedMotion);
 
   rmsRef.current = rmsDb;
   activeRef.current = active;
   themeRef.current = theme;
+  previewUntilRef.current = previewUntilMs;
 
-  const { boxPx, baseRadius } = VARIANT_DIMENSIONS[variant];
+  const { boxPx, baseRadius, shadowBlur, shadowOffsetY } = VARIANT_DIMENSIONS[variant];
+  const auraBaseRadius = baseRadius * (STITCH_AURA_BASE_RADIUS / STITCH_BASE_RADIUS);
+
+  const radiiRef = useRef<number[]>(new Array<number>(NODE_COUNT).fill(baseRadius));
+  const auraRadiiRef = useRef<number[]>(new Array<number>(NODE_COUNT).fill(auraBaseRadius));
+  const smoothedEnergyRef = useRef<number>(0);
+  const rafIdRef = useRef<number>(0);
+  const startLoopRef = useRef<(() => void) | null>(null);
+  const paintRestingRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mql.matches);
+    const handler = (event: MediaQueryListEvent) => setReducedMotion(event.matches);
+    mql.addEventListener?.('change', handler);
+    return () => mql.removeEventListener?.('change', handler);
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -126,77 +220,62 @@ export function FluidSoundVisualizer({
     canvas.width = Math.round(boxPx * dpr);
     canvas.height = Math.round(boxPx * dpr);
 
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    radiiRef.current = new Array<number>(NODE_COUNT).fill(baseRadius);
+    auraRadiiRef.current = new Array<number>(NODE_COUNT).fill(auraBaseRadius);
+    smoothedEnergyRef.current = 0;
 
-    const currentRadii = computeOrganicDropletRadii(
-      baseRadius,
-      [0, 0, 0, 0, 0, 0, 0, 0],
-      0,
-      0,
-    );
-    const velocities = new Array<number>(NODE_COUNT).fill(0);
-    let smoothedEnergy = 0;
-
-    const renderSingleFrame = (phaseSec: number) => {
+    const paintDroplet = (
+      currentRadii: readonly number[],
+      currentAuraRadii: readonly number[],
+      energyLevel: number,
+    ) => {
       const isDark = themeRef.current === 'dark';
-      const isLive = activeRef.current && !reducedMotion;
-      const sample = sampleLiveAcousticFrame(rmsRef.current, isLive, phaseSec);
-      const targetRadii = computeOrganicDropletRadii(
-        baseRadius,
-        sample.bands,
-        sample.energy,
-        phaseSec,
-      );
-
-      smoothedEnergy += (sample.energy - smoothedEnergy) * 0.18;
-
-      for (let i = 0; i < NODE_COUNT; i += 1) {
-        const diff = targetRadii[i]! - currentRadii[i]!;
-        velocities[i] = velocities[i]! * 0.76 + diff * 0.21;
-        currentRadii[i] = currentRadii[i]! + velocities[i]!;
-      }
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, boxPx, boxPx);
 
+      const unitScale = baseRadius / STITCH_BASE_RADIUS;
       const cx = boxPx / 2;
-      const cy = boxPx / 2;
-      const driftRot = reducedMotion ? 0 : phaseSec * 0.16;
-      const avgR = currentRadii.reduce((acc, r) => acc + r, 0) / currentRadii.length;
+      const cy = boxPx / 2 - (reducedMotion ? 0 : energyLevel * 1.8 * unitScale);
 
-      // 1. Soft cobalt acoustic aura halo
-      const auraScale = 1.09 + smoothedEnergy * 0.12;
-      const auraPts = radiiToPoints(
-        cx,
-        cy,
-        currentRadii.map((r) => r * auraScale),
-        driftRot + 0.08,
-      );
+      let sumR = 0;
+      let maxBodyR = baseRadius;
+      let maxAuraR = auraBaseRadius;
+      for (let i = 0; i < currentRadii.length; i += 1) {
+        const r = currentRadii[i]!;
+        const ar = currentAuraRadii[i]!;
+        sumR += r;
+        if (r > maxBodyR) maxBodyR = r;
+        if (ar > maxAuraR) maxAuraR = ar;
+      }
+      const avgR = sumR / currentRadii.length;
+      const gradR = Math.max(avgR, maxBodyR * 0.92);
+
+      // 1. Outer translucent cobalt aura layer (matches Stitch dropletAuraGrad, +0.08 rad phase shift)
+      const auraPts = radiiToPoints(cx, cy, currentAuraRadii, AURA_PHASE_SHIFT_RAD);
       traceClosedCatmullRom(ctx, auraPts);
-      const auraGrad = ctx.createRadialGradient(cx, cy, avgR * 0.55, cx, cy, avgR * auraScale * 1.15);
+      const auraGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, maxAuraR);
       auraGrad.addColorStop(0, isDark ? 'rgba(96, 165, 250, 0.34)' : 'rgba(96, 165, 250, 0.28)');
-      auraGrad.addColorStop(1, 'rgba(37, 99, 235, 0.05)');
+      auraGrad.addColorStop(0.55, isDark ? 'rgba(96, 165, 250, 0.30)' : 'rgba(96, 165, 250, 0.28)');
+      auraGrad.addColorStop(1, isDark ? 'rgba(37, 99, 235, 0.08)' : 'rgba(37, 99, 235, 0.06)');
       ctx.fillStyle = auraGrad;
       ctx.fill();
 
-      // 2. Primary Stitch glossy 3D cobalt droplet body with soft drop shadow
-      const mainPts = radiiToPoints(cx, cy, currentRadii, driftRot);
+      // 2. Primary Stitch 5-stop glossy 3D cobalt droplet body with soft drop shadow
+      const mainPts = radiiToPoints(cx, cy, currentRadii, 0);
       ctx.save();
       ctx.shadowColor = isDark ? 'rgba(37, 99, 235, 0.44)' : 'rgba(37, 99, 235, 0.34)';
-      ctx.shadowBlur = variant === 'inline' ? 4 : variant === 'compact' ? 8 : 14;
+      ctx.shadowBlur = shadowBlur;
       ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = variant === 'inline' ? 2 : variant === 'compact' ? 4 : 8;
+      ctx.shadowOffsetY = shadowOffsetY;
       traceClosedCatmullRom(ctx, mainPts);
       const bodyGrad = ctx.createRadialGradient(
-        cx - avgR * 0.34,
-        cy - avgR * 0.42,
-        avgR * 0.04,
-        cx - avgR * 0.22,
-        cy - avgR * 0.26,
-        avgR * 1.44,
+        cx - gradR * 0.36,
+        cy - gradR * 0.46,
+        gradR * 0.04,
+        cx - gradR * 0.28,
+        cy - gradR * 0.38,
+        gradR * 1.44,
       );
       bodyGrad.addColorStop(0, '#ffffff');
       bodyGrad.addColorStop(0.2, '#dbeafe');
@@ -207,7 +286,7 @@ export function FluidSoundVisualizer({
       ctx.fill();
       ctx.restore();
 
-      // 3. Lower rim bounce & glossy specular highlights clipped inside droplet body
+      // 3. Lower rim bounce & glossy specular highlights clipped cleanly inside morphed body
       ctx.save();
       traceClosedCatmullRom(ctx, mainPts);
       ctx.clip();
@@ -218,65 +297,167 @@ export function FluidSoundVisualizer({
         0,
         cx,
         cy + avgR * 0.72,
-        avgR * 1.08,
+        maxBodyR * 1.12,
       );
       rimGrad.addColorStop(0, 'rgba(191, 219, 254, 0.55)');
       rimGrad.addColorStop(0.7, 'rgba(147, 197, 253, 0)');
       ctx.fillStyle = rimGrad;
-      ctx.fillRect(cx - avgR * 1.4, cy - avgR * 1.4, avgR * 2.8, avgR * 2.8);
+      ctx.fillRect(0, 0, boxPx, boxPx);
+
+      const specUnit = (baseRadius + (avgR - baseRadius) * 0.25) / STITCH_BASE_RADIUS;
 
       // Upper-left specular ellipse
       ctx.save();
-      ctx.translate(cx - avgR * 0.29, cy - avgR * 0.41);
+      ctx.translate(cx - 8.5 * specUnit, cy - 12 * specUnit);
       ctx.rotate((-24 * Math.PI) / 180);
-      const specRy = avgR * 0.19;
+      const specRx = 10 * specUnit;
+      const specRy = 5.5 * specUnit;
       const specGrad = ctx.createLinearGradient(0, -specRy, 0, specRy);
       specGrad.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
       specGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
       ctx.fillStyle = specGrad;
       ctx.beginPath();
-      ctx.ellipse(0, 0, avgR * 0.34, specRy, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, specRx, specRy, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
       // Lower-right caustic reflection ellipse
       ctx.save();
-      ctx.translate(cx + avgR * 0.31, cy + avgR * 0.48);
+      ctx.translate(cx + 9 * specUnit, cy + 14 * specUnit);
       ctx.rotate((-18 * Math.PI) / 180);
       ctx.fillStyle = 'rgba(191, 219, 254, 0.45)';
       ctx.beginPath();
-      ctx.ellipse(0, 0, avgR * 0.29, avgR * 0.12, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 8.5 * specUnit, 3.5 * specUnit, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
       ctx.restore();
     };
 
-    if (!active || reducedMotion) {
-      renderSingleFrame(0);
-      return;
+    const paintResting = () => {
+      radiiRef.current.fill(baseRadius);
+      auraRadiiRef.current.fill(auraBaseRadius);
+      smoothedEnergyRef.current = 0;
+      paintDroplet(radiiRef.current, auraRadiiRef.current, 0);
+    };
+    paintRestingRef.current = paintResting;
+
+    // Strictly honor prefers-reduced-motion: render clean static glossy orb, zero RAF loop.
+    if (reducedMotion) {
+      startLoopRef.current = null;
+      paintResting();
+      return () => {
+        paintRestingRef.current = null;
+      };
     }
 
-    let rafId = 0;
-    const t0 = performance.now();
-    const loop = (now: number) => {
-      const phaseSec = (now - t0) / 1000;
-      renderSingleFrame(phaseSec);
-      rafId = requestAnimationFrame(loop);
+    const tick = (now: number) => {
+      const phaseSec = now * 0.001;
+      const isLive = activeRef.current;
+      const isPreview = isPreviewWindowActive(previewUntilRef.current, now);
+
+      let targetRadii: number[];
+      let targetAuraRadii: number[];
+
+      if (isLive || isPreview) {
+        const sample = isLive
+          ? sampleLiveAcousticFrame(rmsRef.current, true, phaseSec)
+          : { bands: EMPTY_BANDS, energy: 0, active: false, timestampMs: now };
+
+        const hasLiveSignal = isLive && sample.energy > 0.025;
+        let targetEnergy = hasLiveSignal ? sample.energy : 0.04;
+        let activeBands: readonly number[] = hasLiveSignal ? sample.bands : EMPTY_BANDS;
+
+        if (isPreview && !hasLiveSignal) {
+          const voiceEnv =
+            0.52 +
+            0.24 * Math.sin(phaseSec * 5.2) +
+            0.16 * Math.sin(phaseSec * 9.7 + 1.1) +
+            0.08 * Math.cos(phaseSec * 14.3);
+          targetEnergy = Math.max(0.18, Math.min(1, voiceEnv));
+          activeBands = EMPTY_BANDS;
+        }
+
+        smoothedEnergyRef.current += (targetEnergy - smoothedEnergyRef.current) * 0.16;
+        const kinematics = computeDropletKinematics(
+          baseRadius,
+          activeBands,
+          smoothedEnergyRef.current,
+          phaseSec,
+        );
+        targetRadii = kinematics.bodyRadii;
+        targetAuraRadii = kinematics.auraRadii;
+      } else {
+        // Smoothly settle back into resting glossy droplet after recording or preview ends.
+        smoothedEnergyRef.current += (0 - smoothedEnergyRef.current) * 0.16;
+        targetRadii = new Array<number>(NODE_COUNT).fill(baseRadius);
+        targetAuraRadii = new Array<number>(NODE_COUNT).fill(auraBaseRadius);
+      }
+
+      const currentRadii = radiiRef.current;
+      const currentAuraRadii = auraRadiiRef.current;
+      let maxDelta = smoothedEnergyRef.current;
+
+      for (let i = 0; i < NODE_COUNT; i += 1) {
+        currentRadii[i] = currentRadii[i]! + (targetRadii[i]! - currentRadii[i]!) * 0.22;
+        currentAuraRadii[i] =
+          currentAuraRadii[i]! + (targetAuraRadii[i]! - currentAuraRadii[i]!) * 0.16;
+        const bodyDiff = Math.abs(currentRadii[i]! - baseRadius);
+        const auraDiff = Math.abs(currentAuraRadii[i]! - auraBaseRadius);
+        if (bodyDiff > maxDelta) maxDelta = bodyDiff;
+        if (auraDiff > maxDelta) maxDelta = auraDiff;
+      }
+
+      paintDroplet(currentRadii, currentAuraRadii, smoothedEnergyRef.current);
+
+      if (!isLive && !isPreview && maxDelta < 0.08) {
+        paintResting();
+        rafIdRef.current = 0;
+        return;
+      }
+
+      rafIdRef.current = requestAnimationFrame(tick);
     };
-    rafId = requestAnimationFrame(loop);
+
+    const ensureLoop = () => {
+      if (rafIdRef.current !== 0) return;
+      rafIdRef.current = requestAnimationFrame(tick);
+    };
+    startLoopRef.current = ensureLoop;
+
+    paintResting();
+    if (activeRef.current || isPreviewWindowActive(previewUntilRef.current, getNowMs())) {
+      ensureLoop();
+    }
 
     return () => {
-      cancelAnimationFrame(rafId);
+      startLoopRef.current = null;
+      paintRestingRef.current = null;
+      if (rafIdRef.current !== 0) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
     };
-  }, [active, baseRadius, boxPx, theme, variant]);
+  }, [auraBaseRadius, baseRadius, boxPx, reducedMotion, shadowBlur, shadowOffsetY]);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      paintRestingRef.current?.();
+      return;
+    }
+    if (active || isPreviewWindowActive(previewUntilMs, getNowMs())) {
+      startLoopRef.current?.();
+    } else if (rafIdRef.current === 0) {
+      paintRestingRef.current?.();
+    }
+  }, [active, previewUntilMs, reducedMotion, theme]);
 
   return (
     <canvas
       ref={canvasRef}
       data-testid="fluid-sound-visualizer"
       aria-hidden="true"
-      className="shrink-0 select-none pointer-events-none"
+      className="pointer-events-none shrink-0 select-none overflow-visible"
       style={{ width: `${boxPx}px`, height: `${boxPx}px` }}
     />
   );

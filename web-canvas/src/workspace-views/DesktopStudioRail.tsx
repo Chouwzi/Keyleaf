@@ -134,6 +134,7 @@ function StudioVoiceMonitor({
   onToggleSessionMenu: () => void;
 }) {
   const runtime = useOptionalHostRuntime();
+  const [previewUntilMs, setPreviewUntilMs] = useState(0);
   const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
     runtime?.getLatestTelemetry('capture') ?? null,
   );
@@ -227,6 +228,11 @@ function StudioVoiceMonitor({
           : captionTel.text
         : '';
 
+  const handlePreviewVoiceMonitor = () => {
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    setPreviewUntilMs(nowMs + 3200);
+  };
+
   return (
     <>
       <div className="flex items-center gap-3">
@@ -236,12 +242,15 @@ function StudioVoiceMonitor({
           active={visualizerActive}
           audioLevel={orbAudioLevel}
           showRipples={false}
+          interactive
+          onClick={handlePreviewVoiceMonitor}
         >
           <FluidSoundVisualizer
             active={visualizerActive}
             rmsDb={activeRms}
             theme={theme}
             variant="compact"
+            previewUntilMs={previewUntilMs}
           />
         </FluidDropletOrb>
 

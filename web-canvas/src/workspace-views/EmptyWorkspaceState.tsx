@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import type { AppTheme, Course } from '../bridge-client/types';
 import { CustomButton, FluidDropletOrb, Icon, KeyleafLogo } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
@@ -40,6 +40,7 @@ export function EmptyWorkspaceState({
   onImportAudioFile: _onImportAudioFile,
   onOpenGlobalSearch,
 }: EmptyWorkspaceStateProps) {
+  const [previewUntilMs, setPreviewUntilMs] = useState(0);
   useEffect(() => {
     if (variant !== 'no-lecture' || isCompact) return;
     if (!onStartLecture && !onNewBlankNote) return;
@@ -67,6 +68,10 @@ export function EmptyWorkspaceState({
   const audioLevel = Math.min(1, Math.max(0, (rmsDb + 60) / 50));
 
   if (variant === 'listening-empty') {
+    const handlePreviewVoiceMonitor = () => {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      setPreviewUntilMs(nowMs + 3200);
+    };
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-8 text-center">
         <FluidDropletOrb
@@ -75,12 +80,15 @@ export function EmptyWorkspaceState({
           active={isRecordingActive}
           audioLevel={audioLevel}
           showRipples
+          interactive
+          onClick={handlePreviewVoiceMonitor}
         >
           <FluidSoundVisualizer
             active={isRecordingActive}
             rmsDb={rmsDb}
             theme={theme}
             variant={isCompact ? 'panel' : 'hero'}
+            previewUntilMs={previewUntilMs}
           />
         </FluidDropletOrb>
         <div className="flex flex-col items-center gap-1">

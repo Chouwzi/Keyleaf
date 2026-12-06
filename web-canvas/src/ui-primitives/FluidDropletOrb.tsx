@@ -11,6 +11,7 @@ export type FluidDropletOrbProps = Readonly<{
   audioLevel?: number;
   showRipples?: boolean;
   interactive?: boolean;
+  onClick?: () => void;
   children?: ReactNode;
   className?: string;
 }>;
@@ -120,6 +121,7 @@ export function FluidDropletOrb({
   audioLevel = 0,
   showRipples,
   interactive = false,
+  onClick,
   children,
   className,
 }: FluidDropletOrbProps) {
@@ -153,10 +155,12 @@ export function FluidDropletOrb({
   }, []);
 
   const triggerPreviewPulse = useCallback(() => {
-    if (reducedMotion) return;
-    previewUntilRef.current =
-      (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 3200;
-  }, [reducedMotion]);
+    if (!reducedMotion) {
+      previewUntilRef.current =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 3200;
+    }
+    onClick?.();
+  }, [onClick, reducedMotion]);
 
   const hasCustomChildren = children !== undefined && children !== null;
 
@@ -213,9 +217,9 @@ export function FluidDropletOrb({
           : 0;
 
         const outwardPush =
-          lobeEnergy * 10.5 + smoothed * (3.0 * waveA + 2.2 * waveB + 1.4 * waveC);
+          lobeEnergy * 11.5 + smoothed * (3.2 * waveA + 2.4 * waveB + 1.6 * waveC);
         const targetR = BASE_BODY_RADIUS + idleRipple + outwardPush;
-        const targetAuraR = 31.8 + idleRipple * 1.1 + outwardPush * 1.25;
+        const targetAuraR = 31.8 + idleRipple * 1.1 + outwardPush * 1.28;
 
         radii[i] = radii[i]! + (targetR - radii[i]!) * 0.22;
         auraRadii[i] = auraRadii[i]! + (targetAuraR - auraRadii[i]!) * 0.16;
@@ -370,6 +374,7 @@ export function FluidDropletOrb({
   };
 
   if (interactive) {
+    const interactiveSizePx = Math.max(44, stageSizePx);
     return (
       <button
         type="button"
@@ -379,10 +384,13 @@ export function FluidDropletOrb({
         aria-label="Preview voice monitor"
         onClick={triggerPreviewPulse}
         className={cn(
-          'relative inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full bg-transparent p-0 transition-transform duration-150 ease-out active:scale-[0.97]',
+          'relative inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center overflow-visible rounded-full bg-transparent p-0 transition-transform duration-150 ease-out active:scale-[0.97]',
           className,
         )}
-        style={stageStyle}
+        style={{
+          width: `${interactiveSizePx}px`,
+          height: `${interactiveSizePx}px`,
+        }}
       >
         {innerContent}
       </button>
@@ -395,7 +403,7 @@ export function FluidDropletOrb({
       data-orb-size={size}
       data-reduced-motion={reducedMotion ? 'true' : 'false'}
       aria-hidden={hasCustomChildren ? undefined : 'true'}
-      className={cn('relative inline-flex shrink-0 items-center justify-center', className)}
+      className={cn('relative inline-flex shrink-0 items-center justify-center overflow-visible', className)}
       style={stageStyle}
     >
       {innerContent}
