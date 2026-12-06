@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
-import type {
-  AudioCaptureMode,
-  QaCitation,
-  QaTurn,
-  RefinementStatus,
-} from '../bridge-client/transport';
-import type {
-  AppTheme,
-  AudioStatusPayload,
-  Course,
-  Lecture,
-  NoteBlock,
-  PlaybackProgress,
-} from '../bridge-client/types';
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import {
+  useOptionalHostRuntime,
+  type AppTheme,
+  type CaptionTelemetryPayload,
+  type CaptureProjection,
+  type CaptureSourceOption,
+  type CaptureTelemetryPayload,
+  type Course,
+  type Lecture,
+  type NoteBlock,
+  type PlaybackProjection,
+  type PlaybackTelemetryPayload,
+  type QaCitation,
+  type QaTurn,
+  type RefinementStatus,
+} from '../bridge-client';
+import type { AudioCaptureMode } from '../bridge-client/transport';
+import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import {
   CustomButton,
@@ -71,9 +75,9 @@ export type DesktopStudioRailProps = Readonly<{
   activeCourse?: Course | null;
   courseLectures?: readonly Lecture[];
   blocks: readonly NoteBlock[];
-  audioStatus: AudioStatusPayload;
-  playback: PlaybackProgress;
-  liveTranscript: string;
+  audioStatus: CaptureProjection | AudioStatusPayload;
+  playback: PlaybackProjection | PlaybackProgress;
+  liveTranscript?: string;
   highlightedBlockId: string | null;
   emptyMode?: boolean;
   queuedQuestion?: { id: number; text: string } | null;
@@ -81,7 +85,11 @@ export type DesktopStudioRailProps = Readonly<{
   externalTab?: StudioInspectorView | null;
   onExternalTabConsumed?: () => void;
   supportsMeetingAudio?: boolean;
+  captureMode?: AudioCaptureMode;
   onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
+  captureSources?: readonly CaptureSourceOption[];
+  activeSourceId?: string;
+  onSelectSource?: (sourceId: string) => void;
   onStartLecture?: (courseId: string) => void;
   onPauseLecture?: (lectureId: string) => void;
   onResumeLecture?: (lectureId: string) => void;
@@ -91,7 +99,7 @@ export type DesktopStudioRailProps = Readonly<{
   onDeleteLecture?: (lecture: Lecture) => void;
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
-  captureMode?: AudioCaptureMode;
+  isMeetingSource?: boolean;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   refinementStatus?: RefinementStatus;
@@ -101,6 +109,206 @@ export type DesktopStudioRailProps = Readonly<{
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
 }>;
+
+function StudioVoiceMonitor({
+  theme,
+  activeLecture,
+  audioStatus,
+  playback,
+  isMeetingSource,
+  refinementStatus,
+  fallbackTranscript,
+  showSessionUtility,
+  sessionBtnRef,
+  onToggleSessionMenu,
+}: {
+  theme: AppTheme;
+  activeLecture: Lecture | null;
+  audioStatus: CaptureProjection | AudioStatusPayload;
+  playback: PlaybackProjection | PlaybackProgress;
+  isMeetingSource: boolean;
+  refinementStatus?: RefinementStatus;
+  fallbackTranscript?: string;
+  showSessionUtility: boolean;
+  sessionBtnRef: RefObject<HTMLButtonElement | null>;
+  onToggleSessionMenu: () => void;
+}) {
+  const runtime = useOptionalHostRuntime();
+  const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('capture') ?? null,
+  );
+  const [playbackTel, setPlaybackTel] = useState<PlaybackTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('playback') ?? null,
+  );
+  const [captionTel, setCaptionTel] = useState<CaptionTelemetryPayload | null>(() => {
+    const latest = runtime?.getLatestTelemetry('caption') ?? null;
+    if (!latest) return null;
+    if (activeLecture && latest.lectureId && latest.lectureId !== activeLecture.id) return null;
+    return latest;
+  });
+
+  useEffect(() => {
+    if (!runtime) return;
+    setCaptureTel(runtime.getLatestTelemetry('capture'));
+    setPlaybackTel(runtime.getLatestTelemetry('playback'));
+    const latestCaption = runtime.getLatestTelemetry('caption');
+    if (
+      latestCaption &&
+      (!activeLecture || !latestCaption.lectureId || latestCaption.lectureId === activeLecture.id)
+    ) {
+      setCaptionTel(latestCaption);
+    } else {
+      setCaptionTel(null);
+    }
+    const unsubCap = runtime.observeTelemetryKind('capture', (p) => setCaptureTel(p));
+    const unsubPb = runtime.observeTelemetryKind('playback', (p) => setPlaybackTel(p));
+    const unsubTxt = runtime.observeTelemetryKind('caption', (p) => {
+      if (activeLecture && p.lectureId && p.lectureId !== activeLecture.id) return;
+      setCaptionTel(p);
+    });
+    return () => {
+      unsubCap();
+      unsubPb();
+      unsubTxt();
+    };
+  }, [runtime, activeLecture?.id]);
+
+  const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
+  const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
+  const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isPlayingAudio =
+    activeLecture !== null && playback.lectureId === activeLecture.id && playback.isPlaying;
+  const visualizerActive = isRecording || isPlayingAudio;
+  const isRefiningActive =
+    Boolean(refinementStatus && refinementStatus.phase !== 'idle') &&
+    (refinementStatus?.lectureId === null ||
+      (activeLecture !== null && refinementStatus?.lectureId === activeLecture.id));
+
+  const fallbackRms = 'rmsDb' in audioStatus ? audioStatus.rmsDb : -60;
+  const fallbackElapsed = 'elapsedMs' in audioStatus ? audioStatus.elapsedMs : 0;
+  const fallbackPosition = 'positionMs' in playback ? playback.positionMs : 0;
+  const liveRms = captureTel?.rmsDb ?? fallbackRms;
+  const liveElapsed = captureTel?.elapsedMs ?? fallbackElapsed;
+  const livePosition =
+    activeLecture && playbackTel && playbackTel.lectureId === activeLecture.id
+      ? playbackTel.positionMs
+      : fallbackPosition;
+
+  const activeRms = isRecording ? liveRms : isPlayingAudio ? -20 : -60;
+  const normalizedLevel = Math.min(1, Math.max(0.28, (activeRms + 60) / 50));
+  const orbAudioLevel = visualizerActive ? normalizedLevel : 0;
+
+  const statusLabel = isRecording
+    ? isMeetingSource
+      ? 'Listening to meeting'
+      : 'Listening live'
+    : isPaused
+      ? 'Recording paused'
+      : isRefiningActive
+        ? refinementStatus!.label
+        : isPlayingAudio
+          ? 'Playing audio'
+          : 'Voice monitor ready';
+
+  const timerText = isCapturing
+    ? formatTimestampMs(liveElapsed)
+    : activeLecture && playback.lectureId === activeLecture.id
+      ? formatTimestampMs(livePosition)
+      : activeLecture
+        ? formatTimestampMs(activeLecture.durationMs)
+        : '00:00';
+
+  const captionText =
+    fallbackTranscript !== undefined
+      ? fallbackTranscript
+      : captionTel
+        ? captionTel.source === 'meet_caption' && captionTel.speaker
+          ? `${captionTel.speaker}: ${captionTel.text}`
+          : captionTel.text
+        : '';
+
+  return (
+    <>
+      <div className="flex items-center gap-3">
+        <FluidDropletOrb
+          size="sm"
+          theme={theme}
+          active={visualizerActive}
+          audioLevel={orbAudioLevel}
+          showRipples={false}
+        >
+          <FluidSoundVisualizer
+            active={visualizerActive}
+            rmsDb={activeRms}
+            theme={theme}
+            variant="compact"
+          />
+        </FluidDropletOrb>
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span
+            className="truncate text-[13px] font-semibold leading-snug"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {statusLabel}
+          </span>
+          <span
+            className="mt-0.5 font-mono text-[11.5px] font-medium tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {timerText}
+          </span>
+        </div>
+
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {visualizerActive ? (
+            <div aria-hidden="true" className="flex h-3.5 items-end gap-[2.5px]">
+              {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
+                <span
+                  key={idx}
+                  className="vn-wave-bar kl-eq-bar w-[2.5px] rounded-full"
+                  data-paused="false"
+                  style={{
+                    height: `${Math.round(14 * ratio * normalizedLevel)}px`,
+                    minHeight: '4px',
+                    backgroundColor: 'var(--accent-text)',
+                    animationDelay: `${idx * 120}ms`,
+                  }}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {showSessionUtility && activeLecture ? (
+            <CustomButton
+              ref={sessionBtnRef}
+              variant="icon"
+              visualSize="xs"
+              className="-mr-2 opacity-70 hover:opacity-100"
+              aria-label={`Lecture options for ${activeLecture.title}`}
+              onClick={onToggleSessionMenu}
+            >
+              <Icon name="more-horizontal" size={15} />
+            </CustomButton>
+          ) : null}
+        </div>
+      </div>
+
+      {isCapturing && captionText.trim().length > 0 ? (
+        <p
+          data-lecture-content="true"
+          className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
+          style={{
+            backgroundColor: 'var(--bg-rail)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          {captionText.trim()}
+        </p>
+      ) : null}
+    </>
+  );
+}
 
 export function DesktopStudioRail({
   theme,
@@ -118,7 +326,11 @@ export function DesktopStudioRail({
   externalTab = null,
   onExternalTabConsumed,
   supportsMeetingAudio = false,
+  captureMode = 'mic',
   onChangeCaptureMode,
+  captureSources = [],
+  activeSourceId,
+  onSelectSource,
   onStartLecture,
   onPauseLecture,
   onResumeLecture,
@@ -128,7 +340,7 @@ export function DesktopStudioRail({
   onDeleteLecture,
   onPolishLecture,
   onRebuildFromAudio,
-  captureMode = 'mic',
+  isMeetingSource = false,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
   refinementStatus,
@@ -157,47 +369,28 @@ export function DesktopStudioRail({
 
   if (!activeLecture && !emptyMode) return null;
 
-  const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
-  const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
   const isCapturing = audioStatus.captureState !== 'IDLE';
-  const isPlayingAudio =
-    activeLecture !== null && playback.lectureId === activeLecture.id && playback.isPlaying;
-  const visualizerActive = isRecording || isPlayingAudio;
+  const isRecording = audioStatus.captureState === 'RECORDING';
+  const isPaused = audioStatus.captureState === 'PAUSED';
   const isRefiningActive =
     Boolean(refinementStatus && refinementStatus.phase !== 'idle') &&
     (refinementStatus?.lectureId === null ||
       (activeLecture !== null && refinementStatus?.lectureId === activeLecture.id));
 
-  const activeRms = isRecording ? audioStatus.rmsDb : isPlayingAudio ? -20 : -60;
-  const normalizedLevel = Math.min(1, Math.max(0.28, (activeRms + 60) / 50));
-  const orbAudioLevel = visualizerActive ? normalizedLevel : 0;
-
-  const statusLabel = isRecording
-    ? captureMode === 'meeting'
-      ? 'Listening to meeting'
-      : 'Listening live'
-    : isPaused
-      ? 'Recording paused'
-      : isRefiningActive
-        ? refinementStatus!.label
-        : isPlayingAudio
-          ? 'Playing audio'
-          : 'Voice monitor ready';
-
-  const timerText = isCapturing
-    ? formatTimestampMs(audioStatus.elapsedMs)
-    : activeLecture && playback.lectureId === activeLecture.id
-      ? formatTimestampMs(playback.positionMs)
-      : activeLecture
-        ? formatTimestampMs(activeLecture.durationMs)
-        : '00:00';
-
   const outlineItems = extractCleanOutlineItems(blocks);
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = Boolean(activeLecture && onAskQuestion && onClearQa);
   const showEmptyInspector = emptyMode && !activeLecture;
-  const showInlineAudioSource =
-    !isCapturing && activeCourse !== null && supportsMeetingAudio && Boolean(onChangeCaptureMode);
+  const hasHostCaptureSources =
+    !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const hasLegacyCaptureMode =
+    !hasHostCaptureSources &&
+    !isCapturing &&
+    activeCourse !== null &&
+    supportsMeetingAudio &&
+    Boolean(onChangeCaptureMode);
+  const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
+  const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
   const showSessionUtility =
     activeLecture !== null &&
     (Boolean(onSaveStudioPreferences) || courseLectures.length > 1 || Boolean(onDeleteLecture));
@@ -214,73 +407,34 @@ export function DesktopStudioRail({
     >
       {/* Card 1: Unified Recording & Audio Source Card */}
       <section aria-label="Voice recording" className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
-        <div className="flex items-center gap-3">
-          <FluidDropletOrb
-            size="sm"
-            theme={theme}
-            active={visualizerActive}
-            audioLevel={orbAudioLevel}
-            showRipples={false}
-          >
-            <FluidSoundVisualizer
-              active={visualizerActive}
-              rmsDb={activeRms}
-              theme={theme}
-              variant="compact"
-            />
-          </FluidDropletOrb>
-
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span
-              className="truncate text-[13px] font-semibold leading-snug"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              {statusLabel}
-            </span>
-            <span
-              className="mt-0.5 font-mono text-[11.5px] font-medium tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {timerText}
-            </span>
-          </div>
-
-          <div className="ml-auto flex shrink-0 items-center gap-1">
-            {visualizerActive ? (
-              <div aria-hidden="true" className="flex h-3.5 items-end gap-[2.5px]">
-                {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
-                  <span
-                    key={idx}
-                    className="vn-wave-bar kl-eq-bar w-[2.5px] rounded-full"
-                    data-paused="false"
-                    style={{
-                      height: `${Math.round(14 * ratio * normalizedLevel)}px`,
-                      minHeight: '4px',
-                      backgroundColor: 'var(--accent-text)',
-                      animationDelay: `${idx * 120}ms`,
-                    }}
-                  />
-                ))}
-              </div>
-            ) : null}
-
-            {showSessionUtility && activeLecture ? (
-              <CustomButton
-                ref={sessionBtnRef}
-                variant="icon"
-                visualSize="xs"
-                className="-mr-2 opacity-70 hover:opacity-100"
-                aria-label={`Lecture options for ${activeLecture.title}`}
-                onClick={() => setSessionMenuOpen((prev) => !prev)}
-              >
-                <Icon name="more-horizontal" size={15} />
-              </CustomButton>
-            ) : null}
-          </div>
-        </div>
+        <StudioVoiceMonitor
+          theme={theme}
+          activeLecture={activeLecture}
+          audioStatus={audioStatus}
+          playback={playback}
+          isMeetingSource={resolvedIsMeetingSource}
+          refinementStatus={refinementStatus}
+          fallbackTranscript={liveTranscript}
+          showSessionUtility={showSessionUtility}
+          sessionBtnRef={sessionBtnRef}
+          onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
+        />
 
         <div className="flex flex-col gap-2">
-          {showInlineAudioSource ? (
+          {hasHostCaptureSources ? (
+            <SegmentedControl<string>
+              ariaLabel="Audio source"
+              fullWidth
+              size="sm"
+              value={selectedSourceId}
+              onChange={onSelectSource!}
+              options={captureSources.map((src) => ({
+                value: src.id,
+                label: src.kind === 'meeting' ? 'Meeting' : src.label,
+                ariaLabel: src.label,
+              }))}
+            />
+          ) : hasLegacyCaptureMode ? (
             <SegmentedControl<'mic' | 'meeting'>
               ariaLabel="Audio source"
               fullWidth
@@ -355,19 +509,6 @@ export function DesktopStudioRail({
             </p>
           ) : null}
         </div>
-
-        {isCapturing && liveTranscript.trim().length > 0 ? (
-          <p
-            data-lecture-content="true"
-            className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            {liveTranscript.trim()}
-          </p>
-        ) : null}
       </section>
 
       {/* Card 2: Unified Growing 2-Tab Outline / Ask AI Card */}

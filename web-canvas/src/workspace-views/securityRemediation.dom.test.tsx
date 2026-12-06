@@ -2,7 +2,15 @@
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge, type Course, type Lecture, type NoteBlock } from '../bridge-client';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  type Course,
+  type HostRuntime,
+  type Lecture,
+  type NoteBlock,
+} from '../bridge-client';
 import {
   exportPcLectureMarkdown,
   formatLecturePlainText,
@@ -29,7 +37,7 @@ import { WorkspaceShell } from './WorkspaceShell';
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let activeBridge: NativeBridge | null = null;
+let activeRuntime: HostRuntime | null = null;
 
 function mount(node: ReactNode): HTMLElement {
   container = document.createElement('div');
@@ -77,8 +85,8 @@ afterEach(() => {
     });
     root = null;
   }
-  activeBridge?.dispose();
-  activeBridge = null;
+  activeRuntime?.dispose();
+  activeRuntime = null;
   container?.remove();
   container = null;
   document.body.innerHTML = '';
@@ -369,16 +377,20 @@ describe('LOW-1, LOW-3, and MED-01 WorkspaceShell error-handling hardening', () 
     expect(onSearchChange).toHaveBeenLastCalledWith('');
   });
 
-  it('catches bridge.importAudioFile rejections in WorkspaceShell and displays a sanitized error toast', async () => {
+  it('catches runtime.importAudioFile rejections in WorkspaceShell and displays a sanitized error toast', async () => {
     window.history.replaceState({}, '', '/?demo=1&view=home');
-    const mock = new BrowserMockAdapter({ autoInstallHook: false, seedDemo: true });
-    activeBridge = new NativeBridge(mock);
-    activeBridge.start();
-    vi.spyOn(activeBridge, 'importAudioFile').mockRejectedValue(
+    const link = new InMemoryHostLink({ autoInstallHook: false, seedDemo: true });
+    activeRuntime = createHostRuntime(link);
+    activeRuntime.start();
+    vi.spyOn(activeRuntime, 'importAudioFile').mockRejectedValue(
       new Error('SQLite EACCES stacktrace at /secret/path'),
     );
 
-    const el = mount(<WorkspaceShell bridge={activeBridge} />);
+    const el = mount(
+      <HostRuntimeProvider runtime={activeRuntime}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
     const fileInput = el.querySelector(
       'input[data-testid="home-import-audio-input"]',
     ) as HTMLInputElement;

@@ -1,16 +1,29 @@
-import { useEffect } from 'react';
-import type { AudioCaptureMode, RefinementStatus } from '../bridge-client/transport';
-import type {
-  AppTheme,
-  AudioStatusPayload,
-  Course,
-  ExportMode,
-  ExportResultPayload,
-  Lecture,
-} from '../bridge-client/types';
+import { useEffect, useState } from 'react';
+import {
+  useOptionalHostRuntime,
+  type AppTheme,
+  type AudioStatusPayload,
+  type CaptureSourceOption,
+  type CaptureTelemetryPayload,
+  type Course,
+  type ExportMode,
+  type ExportResultPayload,
+  type HostCaptureState,
+  type Lecture,
+  type RefinementStatus,
+} from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
+
+export interface HeaderCaptureSummary {
+  lectureId: string | null;
+  captureState: HostCaptureState;
+  pendingChunks: number;
+  isSilenced: boolean;
+  elapsedMs?: number;
+  rmsDb?: number;
+}
 
 export type LectureHeaderProps = Readonly<{
   isCompact?: boolean;
@@ -18,13 +31,13 @@ export type LectureHeaderProps = Readonly<{
   theme: AppTheme;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
-  audioStatus: AudioStatusPayload;
+  audioStatus: AudioStatusPayload | HeaderCaptureSummary;
   isOnline: boolean;
   editorMode: EditorMode;
   exportResult: ExportResultPayload | null;
   scrollProgress?: number;
-  supportsMeetingAudio?: boolean;
-  captureMode?: AudioCaptureMode;
+  captureSources?: readonly CaptureSourceOption[];
+  activeSourceId?: string;
   supportsLectureQa?: boolean;
   refinementStatus?: RefinementStatus;
   isStarred?: boolean;
@@ -39,14 +52,14 @@ export type LectureHeaderProps = Readonly<{
   onResumeLecture: (lectureId: string) => void;
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onChangeEditorMode: (mode: EditorMode) => void;
-  onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
+  onSelectSource?: (sourceId: string) => void;
   onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onClearExportResult: () => void;
 }>;
 
 export function resolveSyncLabel(
-  audioStatus: AudioStatusPayload,
+  audioStatus: HeaderCaptureSummary,
   activeLecture: Lecture | null,
   isOnline: boolean,
   refinementStatus?: RefinementStatus,
@@ -76,6 +89,44 @@ export function resolveSyncLabel(
     return 'Connected';
   }
   return null;
+}
+
+function useHeaderCaptureTelemetry(fallbackElapsedMs?: number, fallbackRmsDb?: number): {
+  elapsedMs: number;
+  rmsDb: number;
+} {
+  const runtime = useOptionalHostRuntime();
+  const [tel, setTel] = useState<CaptureTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('capture') ?? null,
+  );
+  useEffect(() => {
+    if (!runtime) return;
+    setTel(runtime.getLatestTelemetry('capture'));
+    return runtime.observeTelemetryKind('capture', (payload) => {
+      setTel(payload);
+    });
+  }, [runtime]);
+  return {
+    elapsedMs: tel?.elapsedMs ?? fallbackElapsedMs ?? 0,
+    rmsDb: tel?.rmsDb ?? fallbackRmsDb ?? -60,
+  };
+}
+
+function DesktopCaptureClock({ fallbackElapsedMs }: { fallbackElapsedMs?: number }) {
+  const { elapsedMs } = useHeaderCaptureTelemetry(fallbackElapsedMs, -60);
+  return <>Capturing audio · {formatTimestampMs(elapsedMs)}</>;
+}
+
+function CompactCaptureSubtitle({
+  syncLabel,
+  fallbackElapsedMs,
+}: {
+  syncLabel: string | null;
+  fallbackElapsedMs?: number;
+}) {
+  const { elapsedMs } = useHeaderCaptureTelemetry(fallbackElapsedMs, -60);
+  const label = syncLabel && syncLabel !== 'Connected' ? syncLabel : 'Recording';
+  return <span className="truncate">{`${label} · ${formatTimestampMs(elapsedMs)}`}</span>;
 }
 
 export function LectureHeader({
@@ -117,17 +168,15 @@ export function LectureHeader({
         ? 'Untitled Lecture'
         : 'Keyleaf';
 
-    const mobileSubtitle = isCapturing
-      ? `${syncLabel && syncLabel !== 'Connected' ? syncLabel : 'Recording'} · ${formatTimestampMs(audioStatus.elapsedMs)}`
-      : syncLabel
-        ? syncLabel
-        : activeLecture
-          ? isEditing
-            ? 'Editing notes'
-            : 'Saved · Ready'
-          : activeCourse
-            ? 'Empty · Ready'
-            : 'Spoken flow, living clarity.';
+    const mobileStaticSubtitle = syncLabel
+      ? syncLabel
+      : activeLecture
+        ? isEditing
+          ? 'Editing notes'
+          : 'Saved · Ready'
+        : activeCourse
+          ? 'Empty · Ready'
+          : 'Spoken flow, living clarity.';
 
     const dotColor = isRecording
       ? 'var(--record-dot)'
@@ -170,7 +219,14 @@ export function LectureHeader({
               className={`size-1.5 shrink-0 rounded-full ${isRecording ? 'kl-rec-pulse' : ''}`}
               style={{ backgroundColor: dotColor }}
             />
-            <span className="truncate">{mobileSubtitle}</span>
+            {isCapturing ? (
+              <CompactCaptureSubtitle
+                syncLabel={syncLabel}
+                fallbackElapsedMs={audioStatus.elapsedMs}
+              />
+            ) : (
+              <span className="truncate">{mobileStaticSubtitle}</span>
+            )}
           </span>
         </div>
 
@@ -352,7 +408,7 @@ export function LectureHeader({
             className="font-mono text-[12px] tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
-            Capturing audio · {formatTimestampMs(audioStatus.elapsedMs)}
+            <DesktopCaptureClock fallbackElapsedMs={audioStatus.elapsedMs} />
           </span>
         ) : activeCourse && !activeLecture ? (
           <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>

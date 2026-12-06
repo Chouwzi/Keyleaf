@@ -5,7 +5,9 @@ import {
   MAX_IMPORT_TITLE_LENGTH,
   validateImportedAudioFile,
 } from '../audioImportValidation';
-import { BrowserMockAdapter } from '../browserMockAdapter';
+import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import { InMemoryHostLink } from '../inMemoryHostLink';
+import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcNotebookStore } from './pcStorage';
 
@@ -78,12 +80,12 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
     }
   });
 
-  it('rejects 0-byte, >100MB, text/html, and unknown courseId on BrowserMockAdapter without mutating state', async () => {
-    const mock = new BrowserMockAdapter({ autoInstallHook: false, seedDemo: true });
+  it('rejects 0-byte, >100MB, text/html, and unknown courseId on InMemoryHostLink without mutating state', async () => {
+    const mock = new InMemoryHostLink({ autoInstallHook: false, seedDemo: true });
     let lastLectureCount = 0;
-    mock.subscribe((msg) => {
-      if (msg.type === 'HydrateState') {
-        lastLectureCount = msg.payload.lectures.length;
+    mock.subscribe((frame) => {
+      if (frame.frame === 'state_patch' && frame.domain === 'notebook' && frame.kind === 'reset') {
+        lastLectureCount = frame.patch.lectures.length;
       }
     });
     mock.start();
@@ -103,6 +105,58 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
     expect(lastLectureCount).toBe(initialCount);
 
     mock.dispose();
+  });
+
+  it('rejects invalid files, unknown courseId, decode failure, and mid-import disposal on BrowserLiveHostLink with zero dangling lectures', async () => {
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      seedDemo: false,
+    });
+    const course = store.saveCourse({ title: 'Algorithms', colorHex: '#2563EB', glossaryHint: '' });
+    const live = new BrowserLiveHostLink({ store, audioSessionFactory: vi.fn() });
+
+    const emptyFile = new File([], 'zero.webm', { type: 'audio/webm' });
+    const hugeFile = makeFakeOversizedAudioFile('huge.webm', 'audio/webm', MAX_IMPORT_AUDIO_BYTES + 10);
+    const htmlFile = new File(['<h1>x</h1>'], 'spoof.html', { type: 'text/html' });
+    const validFile = new File([new Uint8Array([1, 2, 3, 4])], 'lecture.webm', {
+      type: 'audio/webm',
+    });
+
+    expect(await live.importAudioFile(course.id, emptyFile)).toBeNull();
+    expect(await live.importAudioFile(course.id, hugeFile)).toBeNull();
+    expect(await live.importAudioFile(course.id, htmlFile)).toBeNull();
+    expect(await live.importAudioFile('unknown_course_id', validFile)).toBeNull();
+    expect(store.getLectures()).toHaveLength(0);
+
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+    class FailingAudioContext {
+      decodeAudioData() {
+        return Promise.reject(new Error('EncodingError'));
+      }
+      close = closeSpy;
+    }
+    vi.stubGlobal('AudioContext', FailingAudioContext);
+    expect(await live.importAudioFile(course.id, validFile)).toBeNull();
+    expect(store.getLectures()).toHaveLength(0);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    let resolveDecode!: (buf: { duration: number }) => void;
+    class DeferredAudioContext {
+      decodeAudioData() {
+        return new Promise<{ duration: number }>((resolve) => {
+          resolveDecode = resolve;
+        });
+      }
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+    vi.stubGlobal('AudioContext', DeferredAudioContext);
+    const pendingImport = live.importAudioFile(course.id, validFile);
+    await Promise.resolve();
+    await Promise.resolve();
+    live.dispose();
+    resolveDecode({ duration: 42 });
+    expect(await pendingImport).toBeNull();
+    expect(store.getLectures()).toHaveLength(0);
   });
 
   it('rejects invalid files, unknown courseId, decode failure, and mid-import disposal on BrowserLiveAdapter with zero dangling lectures', async () => {

@@ -25,6 +25,7 @@ export { CustomDialog, type CustomDialogProps } from './CustomDialog';
 export { CustomAlertDialog, type CustomAlertDialogProps } from './CustomAlertDialog';
 export {
   ToastProvider,
+  useHasToastProvider,
   useToast,
   type ToastAction,
   type ToastContextValue,

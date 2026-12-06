@@ -2,9 +2,15 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge, type Lecture, type NoteBlock } from '../bridge-client';
-import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAdapter';
-import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
+import {
+  BrowserLiveHostLink,
+  createHostRuntime,
+  InMemoryHostLink,
+  InMemoryNotebookPersistence,
+  NotebookStore,
+  type Lecture,
+  type NoteBlock,
+} from '../bridge-client';
 import {
   DEFAULT_EXPORT_OPTIONS,
   formatExportTimestampMs,
@@ -64,24 +70,6 @@ afterEach(() => {
   document.body.innerHTML = '';
   window.localStorage.clear();
 });
-
-function makeMemoryStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear: () => map.clear(),
-    getItem: (key: string) => map.get(key) ?? null,
-    key: (index: number) => Array.from(map.keys())[index] ?? null,
-    removeItem: (key: string) => {
-      map.delete(key);
-    },
-    setItem: (key: string, value: string) => {
-      map.set(key, value);
-    },
-  };
-}
 
 describe('ToastContext and ToastViewport', () => {
   it('renders semantic roles, live pulse, action and dismiss buttons with 44px touch targets, and enforces max 3 visible toasts', () => {
@@ -489,17 +477,17 @@ describe('noteFormatting export helpers and useWorkspaceStorage hooks', () => {
   });
 });
 
-describe('Additive TransportPort methods (createBlankLecture, importAudioFile, getAudioBlob)', () => {
-  it('supports blank lecture creation and audio file import on BrowserMockAdapter via NativeBridge', async () => {
-    const mock = new BrowserMockAdapter({ autoInstallHook: false, seedDemo: true });
-    const bridge = new NativeBridge(mock);
-    bridge.start();
+describe('Additive HostLink/HostRuntime methods (createBlankLecture, importAudioFile, getAudioBlob)', () => {
+  it('supports blank lecture creation and audio file import on InMemoryHostLink via HostRuntime', async () => {
+    const link = new InMemoryHostLink({ autoInstallHook: false, seedDemo: true });
+    const runtime = createHostRuntime(link);
+    runtime.start();
 
-    const courseId = bridge.getSnapshot().activeCourseId!;
-    const blankId = bridge.createBlankLecture(courseId, 'Week 4 Review');
+    const courseId = runtime.read().document.activeCourseId!;
+    const blankId = runtime.createBlankLecture(courseId, 'Week 4 Review');
     expect(blankId).toBeTruthy();
 
-    const snapAfterBlank = bridge.getSnapshot();
+    const snapAfterBlank = runtime.read().document;
     expect(snapAfterBlank.activeLectureId).toBe(blankId);
     const blankLec = snapAfterBlank.lectures.find((l) => l.id === blankId);
     expect(blankLec?.title).toBe('Week 4 Review');
@@ -511,34 +499,37 @@ describe('Additive TransportPort methods (createBlankLecture, importAudioFile, g
     const audioFile = new File([new Uint8Array([1, 2, 3, 4])], 'lecture_05_graphs.wav', {
       type: 'audio/wav',
     });
-    const importedId = await bridge.importAudioFile(courseId, audioFile);
+    const importedId = await runtime.importAudioFile(courseId, audioFile);
     expect(importedId).toBeTruthy();
-    const importedLec = bridge.getSnapshot().lectures.find((l) => l.id === importedId);
+    const importedLec = runtime.read().document.lectures.find((l) => l.id === importedId);
     expect(importedLec?.title).toBe('lecture 05 graphs');
 
-    const retrievedBlob = await bridge.getAudioBlob(importedId!);
+    const retrievedBlob = await runtime.getAudioBlob(importedId!);
     expect(retrievedBlob).toBe(audioFile);
 
-    bridge.dispose();
+    runtime.dispose();
   });
 
-  it('supports blank lecture creation and audio import/retrieval on BrowserLiveAdapter without mic prompt', async () => {
-    const store = new PcNotebookStore({ storage: makeMemoryStorage(), isDevOrTest: false });
+  it('supports blank lecture creation and audio import/retrieval on BrowserLiveHostLink without mic prompt', async () => {
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      seedDemo: false,
+    });
     const course = store.saveCourse({ title: 'Systems', colorHex: '#2563EB', glossaryHint: '' });
     const audioSessionFactory = vi.fn();
 
-    const live = new BrowserLiveAdapter({
+    const live = new BrowserLiveHostLink({
       store,
       audioSessionFactory,
     });
-    const bridge = new NativeBridge(live);
-    bridge.start();
+    const runtime = createHostRuntime(live);
+    runtime.start();
 
-    const blankId = bridge.createBlankLecture(course.id);
+    const blankId = runtime.createBlankLecture(course.id);
     expect(blankId).toBeTruthy();
     expect(audioSessionFactory).not.toHaveBeenCalled();
 
-    const snap = bridge.getSnapshot();
+    const snap = runtime.read().document;
     expect(snap.activeLectureId).toBe(blankId);
     expect(snap.blocks).toHaveLength(1);
     expect(snap.blocks[0]?.status).toBe('user_locked');
@@ -546,12 +537,12 @@ describe('Additive TransportPort methods (createBlankLecture, importAudioFile, g
     const audioFile = new File([new Uint8Array([9, 8, 7, 6])], 'seminar_recording.webm', {
       type: 'audio/webm',
     });
-    const importedId = await bridge.importAudioFile(course.id, audioFile);
+    const importedId = await runtime.importAudioFile(course.id, audioFile);
     expect(importedId).toBeTruthy();
-    const savedBlob = await bridge.getAudioBlob(importedId!);
+    const savedBlob = await runtime.getAudioBlob(importedId!);
     expect(savedBlob).not.toBeNull();
     expect(savedBlob?.size).toBe(4);
 
-    bridge.dispose();
+    runtime.dispose();
   });
 });

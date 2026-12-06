@@ -2,8 +2,13 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
-import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAdapter';
+import {
+  BrowserLiveHostLink,
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  type QaTurn,
+} from '../bridge-client';
 import { PcAudioPlayerController } from '../bridge-client/live-browser/pcAudioEngine';
 import {
   deletePcAudioBlob,
@@ -274,7 +279,7 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     store.setBlocks(lecture.id, seedBlocks);
 
     let capturedMessages: readonly TutorChatMessage[] = [];
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store,
       aiClient: {
         testConnection: vi.fn(),
@@ -318,14 +323,20 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       },
     });
 
-    const bridge = new NativeBridge(adapter);
-    bridge.start();
+    const runtime = createHostRuntime(link);
+    runtime.start();
 
     // System prompt must expose block IDs so AI can target exact blocks
-    const turns = await bridge.askLectureQuestion(
-      lecture.id,
-      'Dịch toàn bộ bài sang tiếng Việt, thêm 1 ví dụ ngắn và xóa dòng nhắc tắt mic.',
+    const askReply = await runtime.submit<'notebook.runAssistant', { qaTurns?: QaTurn[] }>(
+      'notebook.runAssistant',
+      {
+        action: 'ask',
+        lectureId: lecture.id,
+        question: 'Dịch toàn bộ bài sang tiếng Việt, thêm 1 ví dụ ngắn và xóa dòng nhắc tắt mic.',
+      },
     );
+    expect(askReply.ok).toBe(true);
+    const turns = askReply.ok ? (askReply.data?.qaTurns ?? []) : [];
     expect(capturedMessages[0]!.content).toContain('b_h2');
     expect(capturedMessages[0]!.content).toContain('b_locked');
 
@@ -338,8 +349,8 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     expect(assistantTurn.appliedEdit?.changedCount).toBe(4);
     expect(assistantTurn.appliedEdit?.undone).toBe(false);
 
-    // Live blocks on the bridge immediately reflect all 4 edits (including b_locked!)
-    const updatedBlocks = bridge.getSnapshot().blocks;
+    // Live blocks on the runtime immediately reflect all 4 edits (including b_locked!)
+    const updatedBlocks = runtime.read().document.blocks;
     expect(updatedBlocks).toHaveLength(3);
     expect(updatedBlocks[0]!.contentMd).toBe('Hệ số cân bằng cây AVL');
     expect(updatedBlocks[1]!.contentMd).toBe('Mỗi nút giữ độ chênh lệch chiều cao tối đa là 1.');
@@ -347,16 +358,23 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     expect(updatedBlocks.some((b) => b.id === 'b_noise')).toBe(false);
 
     // 1-click Undo restores the exact pre-edit blocks and marks appliedEdit.undone = true
-    const undoneOk = bridge.undoLectureQaEdit(lecture.id, assistantTurn.appliedEdit!.actionId);
-    expect(undoneOk).toBe(true);
-    const restoredBlocks = bridge.getSnapshot().blocks;
+    const undoReply = await runtime.submit<'notebook.runAssistant', { undone?: boolean }>(
+      'notebook.runAssistant',
+      {
+        action: 'undoQa',
+        lectureId: lecture.id,
+        actionId: assistantTurn.appliedEdit!.actionId,
+      },
+    );
+    expect(undoReply.ok && undoReply.data?.undone).toBe(true);
+    const restoredBlocks = runtime.read().document.blocks;
     expect(restoredBlocks).toHaveLength(3);
     expect(restoredBlocks[0]!.contentMd).toBe('AVL Tree Balance Factor');
     expect(restoredBlocks[1]!.contentMd).toBe('Every node keeps height difference at most 1.');
     expect(restoredBlocks[2]!.contentMd).toBe('Host reminder: please mute microphones.');
-    expect(bridge.getSnapshot().qaTurns.at(-1)?.appliedEdit?.undone).toBe(true);
+    expect(runtime.read().document.qaTurns.at(-1)?.appliedEdit?.undone).toBe(true);
 
-    bridge.dispose();
+    runtime.dispose();
   });
 
   it('renders interactive note-editing starter and Undo button in LectureAssistantPanel on Desktop Studio', async () => {
@@ -378,20 +396,24 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       }),
     });
 
-    const adapter = new BrowserMockAdapter({
+    const link = new InMemoryHostLink({
       targetWindow: window,
       autoInstallHook: false,
       seedDemo: true,
     });
-    const bridge = new NativeBridge(adapter);
+    const runtime = createHostRuntime(link);
 
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(<WorkspaceShell bridge={bridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={runtime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
     });
-    const beforeFirstBlock = bridge.getSnapshot().blocks[0]?.contentMd;
+    const beforeFirstBlock = runtime.read().document.blocks[0]?.contentMd;
     expect(beforeFirstBlock).toBeTruthy();
 
     const rail = container.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
@@ -412,8 +434,8 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       translateBtn!.click();
     });
 
-    // Notes changed directly on bridge & Undo button is visible inside Ask panel
-    expect(bridge.getSnapshot().blocks[0]?.contentMd).not.toBe(beforeFirstBlock);
+    // Notes changed directly on runtime & Undo button is visible inside Ask panel
+    expect(runtime.read().document.blocks[0]?.contentMd).not.toBe(beforeFirstBlock);
     const undoBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.trim() === 'Undo',
     );
@@ -422,10 +444,10 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     act(() => {
       undoBtn!.click();
     });
-    expect(bridge.getSnapshot().blocks[0]?.contentMd).toBe(beforeFirstBlock);
+    expect(runtime.read().document.blocks[0]?.contentMd).toBe(beforeFirstBlock);
     expect(rail.textContent).toContain('Restored previous notes');
 
-    bridge.dispose();
+    runtime.dispose();
   });
 
   it('translates 100% of blocks across >20,000-char multi-batch sessions including mixed Vietnamese+English blocks and [id=...] target_ids', async () => {
@@ -481,7 +503,7 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     store.setBlocks(lecture.id, longBlocks);
 
     let callCount = 0;
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store,
       aiClient: {
         testConnection: vi.fn(),
@@ -522,13 +544,17 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       },
     });
 
-    const bridge = new NativeBridge(adapter);
-    bridge.start();
+    const runtime = createHostRuntime(link);
+    runtime.start();
 
-    await bridge.askLectureQuestion(lecture.id, 'Dịch hết sang tiếng Việt');
+    await runtime.submit('notebook.runAssistant', {
+      action: 'ask',
+      lectureId: lecture.id,
+      question: 'Dịch hết sang tiếng Việt',
+    });
     expect(callCount).toBeGreaterThanOrEqual(2);
 
-    const afterBlocks = bridge.getSnapshot().blocks;
+    const afterBlocks = runtime.read().document.blocks;
     expect(afterBlocks).toHaveLength(20);
     expect(afterBlocks[0]!.contentMd).toContain('Giải thích chi tiết bằng tiếng Việt');
     const tail = afterBlocks.find((b) => b.id === 'blk_phd_tail')!;
@@ -537,13 +563,17 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     expect(tail.contentMd).not.toContain('Post-Graduation Plan');
 
     // Single 1-click Undo restores all 20 blocks across all batches!
-    const actionId = bridge.getSnapshot().qaTurns.at(-1)!.appliedEdit!.actionId;
-    bridge.undoLectureQaEdit(lecture.id, actionId);
+    const actionId = runtime.read().document.qaTurns.at(-1)!.appliedEdit!.actionId;
+    await runtime.submit('notebook.runAssistant', {
+      action: 'undoQa',
+      lectureId: lecture.id,
+      actionId,
+    });
     expect(
-      bridge.getSnapshot().blocks.find((b) => b.id === 'blk_phd_tail')!.contentMd,
+      runtime.read().document.blocks.find((b) => b.id === 'blk_phd_tail')!.contentMd,
     ).toContain('Think carefully before stepping into this field');
 
-    bridge.dispose();
+    runtime.dispose();
   });
 
   it('updates LivingEditor DOM immediately when Ask translates notes even while user is in Edit mode', async () => {
@@ -565,17 +595,21 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       }),
     });
 
-    const adapter = new BrowserMockAdapter({
+    const link = new InMemoryHostLink({
       targetWindow: window,
       autoInstallHook: false,
       seedDemo: true,
     });
-    const bridge = new NativeBridge(adapter);
+    const runtime = createHostRuntime(link);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(<WorkspaceShell bridge={bridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={runtime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
     });
 
     // Switch Note mode from Read -> Edit BEFORE running Ask translation!
@@ -605,7 +639,7 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     const prose = container.querySelector('.ProseMirror') as HTMLElement;
     expect(prose.textContent).toContain('Bản dịch tiếng Việt');
 
-    bridge.dispose();
+    runtime.dispose();
   });
 
   it('still runs residual English sweep when note is already 90% Vietnamese and pass 1 emits 0 ops on a mixed Vi+En block', async () => {
@@ -667,7 +701,7 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
     ]);
 
     let callIdx = 0;
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store,
       aiClient: {
         testConnection: vi.fn(),
@@ -712,17 +746,26 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       },
     });
 
-    const bridge = new NativeBridge(adapter);
-    bridge.start();
+    const runtime = createHostRuntime(link);
+    runtime.start();
 
-    const turns = await bridge.askLectureQuestion(lecture.id, 'Dịch hết');
+    const reply = await runtime.submit<'notebook.runAssistant', { qaTurns?: QaTurn[] }>(
+      'notebook.runAssistant',
+      {
+        action: 'ask',
+        lectureId: lecture.id,
+        question: 'Dịch hết',
+      },
+    );
+    expect(reply.ok).toBe(true);
+    const turns = reply.ok ? (reply.data?.qaTurns ?? []) : [];
     expect(callIdx).toBe(2);
     expect(turns.at(-1)!.appliedEdit?.changedCount).toBe(1);
     expect(turns.at(-1)!.contentMd).toBe('Đã dịch nốt phần tiếng Anh còn sót sang tiếng Việt.');
-    const fixed = bridge.getSnapshot().blocks.find((b) => b.id === 'blk_mixed_0108')!;
+    const fixed = runtime.read().document.blocks.find((b) => b.id === 'blk_mixed_0108')!;
     expect(fixed.contentMd).toContain('Hãy suy nghĩ thật kỹ');
     expect(fixed.contentMd).not.toContain('Think carefully');
 
-    bridge.dispose();
+    runtime.dispose();
   });
 });

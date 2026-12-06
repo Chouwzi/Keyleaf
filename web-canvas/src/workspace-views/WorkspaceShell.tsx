@@ -4,23 +4,45 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from 'react';
 import {
-  NativeBridge,
-  type ApplyPatchOpsPayload,
+  createDefaultHostRuntime,
+  HostRuntimeProvider,
+  useCaptureFacet,
+  useCaptureTelemetry,
+  useDocumentFacet,
+  useHostCapabilities,
+  useHostRuntime,
+  useOptionalHostRuntime,
+  usePlaybackFacet,
+  useVaultFacet,
+  type AppSettings,
+  type AppTheme,
+  type AudioStatusPayload,
   type Course,
+  type EndpointConfigPatch,
+  type ExportMode,
+  type ExportResultPayload,
+  type HostRuntime,
+  type IntentReply,
   type Lecture,
+  type QaCitation,
+  type QaTurn,
+  type RefinementStatus,
   type SearchHit,
+  type TestConnectionResultPayload,
+  type VaultProjection,
+  type WriteOnlySecrets,
 } from '../bridge-client';
-import type { QaCitation } from '../bridge-client/transport';
 import { LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import {
   CustomDialog,
   Icon,
+  ToastProvider,
   ToastViewport,
+  useHasToastProvider,
   useToast,
 } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
@@ -43,6 +65,7 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
   useStarredLectures,
@@ -66,9 +89,7 @@ function deriveShortCourseCode(title: string): string {
     .join('');
 }
 
-export type WorkspaceShellProps = Readonly<{
-  bridge: NativeBridge;
-}>;
+export type WorkspaceShellProps = Readonly<Record<string, never>>;
 
 function useMediaMinWidth(minWidthPx: number, ssrFallback: boolean): boolean {
   const query = `(min-width: ${minWidthPx}px)`;
@@ -121,8 +142,112 @@ function findLatestLectureForCourse(
   return latest;
 }
 
-export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
-  const state = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
+function isTestConnectionResultData(data: unknown): data is TestConnectionResultPayload {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const record = data as Record<string, unknown>;
+  return (
+    typeof record.ok === 'boolean' &&
+    typeof record.latencyMs === 'number' &&
+    typeof record.model === 'string'
+  );
+}
+
+function isExportResultData(data: unknown): data is ExportResultPayload {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const record = data as Record<string, unknown>;
+  return (
+    typeof record.ok === 'boolean' &&
+    (record.mode === 'clipboard' || record.mode === 'file') &&
+    typeof record.message === 'string'
+  );
+}
+
+function buildRedactedSettingsForDialog(vault: VaultProjection): AppSettings {
+  return {
+    baseUrl: vault.endpoint.baseUrl,
+    apiKey: '',
+    liveModel: vault.endpoint.liveModel,
+    consolidatorModel: vault.endpoint.consolidatorModel,
+    cfAccessClientId: vault.endpoint.cfAccessClientId,
+    cfAccessClientSecret: '',
+    theme: vault.theme,
+    hasApiKey: vault.hasApiKey,
+    hasCfAccess: vault.hasCfAccess,
+    vaultStatus: vault.vaultStatus,
+    preferences: { ...vault.preferences },
+  };
+}
+
+function mapAppSettingsToVaultUpdate(next: AppSettings): {
+  config: EndpointConfigPatch;
+  writeOnlySecrets: WriteOnlySecrets | undefined;
+} {
+  const config: EndpointConfigPatch = {
+    baseUrl: next.baseUrl,
+    liveModel: next.liveModel,
+    consolidatorModel: next.consolidatorModel,
+    cfAccessClientId: next.cfAccessClientId,
+  };
+  const secrets: WriteOnlySecrets = {};
+  let hasSecretChange = false;
+
+  if (next.clearApiKey) {
+    secrets.apiKey = null;
+    hasSecretChange = true;
+  } else if (next.apiKey.trim().length > 0) {
+    secrets.apiKey = next.apiKey;
+    hasSecretChange = true;
+  }
+
+  if (next.clearCfAccessSecret) {
+    secrets.cfAccessClientSecret = null;
+    hasSecretChange = true;
+  } else if (next.cfAccessClientSecret.trim().length > 0) {
+    secrets.cfAccessClientSecret = next.cfAccessClientSecret;
+    hasSecretChange = true;
+  }
+
+  return {
+    config,
+    writeOnlySecrets: hasSecretChange ? secrets : undefined,
+  };
+}
+
+function toDisplayRefinementStatus(status: RefinementStatus): RefinementStatus {
+  const normalizedProgress =
+    status.progress > 0 && status.progress <= 1
+      ? Math.round(status.progress * 100)
+      : Math.round(status.progress);
+  return {
+    ...status,
+    progress: Math.max(0, Math.min(100, normalizedProgress)),
+  };
+}
+
+function ListeningEmptySlot({
+  theme,
+  isCompact,
+  isRecordingActive,
+}: Readonly<{ theme: AppTheme; isCompact: boolean; isRecordingActive: boolean }>) {
+  const captureTelemetry = useCaptureTelemetry();
+  return (
+    <EmptyWorkspaceState
+      variant="listening-empty"
+      theme={theme}
+      isCompact={isCompact}
+      rmsDb={captureTelemetry?.rmsDb ?? -54}
+      isRecordingActive={isRecordingActive}
+    />
+  );
+}
+
+function WorkspaceShellInner() {
+  const runtime = useHostRuntime();
+  const doc = useDocumentFacet();
+  const capture = useCaptureFacet();
+  const playback = usePlaybackFacet();
+  const vault = useVaultFacet();
+  const capabilities = useHostCapabilities();
   const { preferences, savePreferences } = useStudioPreferences();
   const { profile: userProfile, saveProfile, signOutToGuest } = useUserProfile();
   const { starredIds, isStarred, toggleStarred } = useStarredLectures();
@@ -158,8 +283,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
-  const [patchQueue, setPatchQueue] = useState<ApplyPatchOpsPayload[]>([]);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<ExportResultPayload | null>(null);
+  const [testConnectionResult, setTestConnectionResult] =
+    useState<TestConnectionResultPayload | null>(null);
   const [editorBlocksState, setEditorBlocksState] = useState<{
     lectureId: string | null;
     hasBlocks: boolean;
@@ -173,23 +300,47 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const questionSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
 
+  const {
+    restoreAnchorBlockId,
+    prepareStartAnchor,
+    cancelPendingAnchor,
+    handleSaveAnchor,
+    handleAnchorRestored,
+    clearAnchorForLecture,
+    clearAnchorsForCourse,
+  } = useScrollAnchorSession({
+    runtime,
+    hydrated: doc.hydrated,
+    generation: doc.generation,
+    activeLectureId: doc.state.activeLectureId,
+    blocks: doc.state.blocks,
+  });
+
   useEffect(() => {
-    bridge.start();
-    const unsubPatch = bridge.subscribePatches((patch) => {
-      setPatchQueue((prev) => [...prev, patch]);
+    const initialAnchorBlockId = prepareStartAnchor();
+    runtime.start(initialAnchorBlockId);
+
+    const unsubReply = runtime.observeIntentReply((reply: IntentReply) => {
+      if (reply.ok && isTestConnectionResultData(reply.data)) {
+        setTestConnectionResult(reply.data);
+      } else if (reply.ok && isExportResultData(reply.data)) {
+        setExportResult(reply.data);
+      }
     });
+
     return () => {
-      unsubPatch();
+      unsubReply();
+      cancelPendingAnchor();
       if (highlightTimerRef.current) {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
       }
     };
-  }, [bridge]);
+  }, [runtime, prepareStartAnchor, cancelPendingAnchor]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', state.theme);
-  }, [state.theme]);
+    document.documentElement.setAttribute('data-theme', vault.state.theme);
+  }, [vault.state.theme]);
 
   useEffect(() => {
     saveUiPreferences({ lastActiveView: activeView });
@@ -197,7 +348,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
   // Apply URL deep-link query params once after initial state loads
   useEffect(() => {
-    if (!state.hydrated || deepLinkAppliedRef.current) return;
+    if (!doc.hydrated || deepLinkAppliedRef.current) return;
     deepLinkAppliedRef.current = true;
     if (typeof window === 'undefined') return;
 
@@ -207,10 +358,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     const lectureParam = params.get('lecture')?.trim() ?? '';
 
     const matchedCourse = courseParam
-      ? state.courses.find((c) => c.id === courseParam) ?? null
+      ? doc.state.courses.find((c) => c.id === courseParam) ?? null
       : null;
     const matchedLecture = lectureParam
-      ? state.lectures.find((l) => l.id === lectureParam) ?? null
+      ? doc.state.lectures.find((l) => l.id === lectureParam) ?? null
       : null;
 
     if (viewParam === 'welcome') {
@@ -224,11 +375,12 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     }
 
     if (viewParam === 'course') {
-      const targetCourseId = matchedCourse?.id ?? state.activeCourseId ?? state.courses[0]?.id ?? null;
+      const targetCourseId =
+        matchedCourse?.id ?? doc.state.activeCourseId ?? doc.state.courses[0]?.id ?? null;
       if (targetCourseId) {
         setViewingCourseId(targetCourseId);
-        if (targetCourseId !== state.activeCourseId) {
-          bridge.selectCourse(targetCourseId);
+        if (targetCourseId !== doc.state.activeCourseId) {
+          void doc.selectCourse(targetCourseId);
         }
         setActiveView('course');
       } else {
@@ -238,17 +390,24 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     }
 
     if (matchedLecture) {
-      if (matchedLecture.id !== state.activeLectureId) {
-        bridge.selectLecture(matchedLecture.id);
+      if (matchedLecture.id !== doc.state.activeLectureId) {
+        void doc.selectLecture(matchedLecture.id);
       }
       setActiveView('lecture');
       return;
     }
 
-    if (matchedCourse && matchedCourse.id !== state.activeCourseId) {
-      bridge.selectCourse(matchedCourse.id);
+    if (matchedCourse && matchedCourse.id !== doc.state.activeCourseId) {
+      void doc.selectCourse(matchedCourse.id);
     }
-  }, [state.hydrated, state.courses, state.lectures, state.activeCourseId, state.activeLectureId, bridge]);
+  }, [
+    doc,
+    doc.hydrated,
+    doc.state.courses,
+    doc.state.lectures,
+    doc.state.activeCourseId,
+    doc.state.activeLectureId,
+  ]);
 
   useEffect(() => {
     if (!isCompact) {
@@ -258,10 +417,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }, [isCompact]);
 
   useEffect(() => {
-    if (isWide || !state.activeLectureId) {
+    if (isWide || !doc.state.activeLectureId) {
       setAskDialogOpen(false);
     }
-  }, [isWide, state.activeLectureId]);
+  }, [isWide, doc.state.activeLectureId]);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -275,14 +434,14 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }, []);
 
   useEffect(() => {
-    if (state.audioStatus.captureState !== 'IDLE' && editorMode !== 'live') {
+    if (capture.state.captureState !== 'IDLE' && editorMode !== 'live') {
       setEditorMode('live');
     }
-  }, [state.audioStatus.captureState, editorMode]);
+  }, [capture.state.captureState, editorMode]);
 
   // Surface a helpful warning toast if microphone is paused by another app
   useEffect(() => {
-    const silenced = state.audioStatus.isSilenced;
+    const silenced = capture.state.isSilenced;
     if (silenced && !prevSilencedRef.current) {
       pushToast({
         id: 'mic-silenced',
@@ -296,40 +455,40 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       });
     }
     prevSilencedRef.current = silenced;
-  }, [state.audioStatus.isSilenced, pushToast]);
+  }, [capture.state.isSilenced, pushToast]);
 
   const activeCourse = useMemo(
-    () => state.courses.find((c) => c.id === state.activeCourseId) ?? null,
-    [state.courses, state.activeCourseId],
+    () => doc.state.courses.find((c) => c.id === doc.state.activeCourseId) ?? null,
+    [doc.state.courses, doc.state.activeCourseId],
   );
 
   const activeLecture = useMemo(
-    () => state.lectures.find((l) => l.id === state.activeLectureId) ?? null,
-    [state.lectures, state.activeLectureId],
+    () => doc.state.lectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
+    [doc.state.lectures, doc.state.activeLectureId],
   );
 
   const exportCourse = useMemo(() => {
     if (activeLecture) {
-      return state.courses.find((c) => c.id === activeLecture.courseId) ?? activeCourse;
+      return doc.state.courses.find((c) => c.id === activeLecture.courseId) ?? activeCourse;
     }
     return activeCourse;
-  }, [activeLecture, state.courses, activeCourse]);
+  }, [activeLecture, doc.state.courses, activeCourse]);
 
   const viewedCourse = useMemo(() => {
     if (viewingCourseId) {
-      const found = state.courses.find((c) => c.id === viewingCourseId);
+      const found = doc.state.courses.find((c) => c.id === viewingCourseId);
       if (found) return found;
     }
-    return activeCourse ?? state.courses[0] ?? null;
-  }, [viewingCourseId, state.courses, activeCourse]);
+    return activeCourse ?? doc.state.courses[0] ?? null;
+  }, [viewingCourseId, doc.state.courses, activeCourse]);
 
   // Fall back safely if the viewed course is deleted while on Course Detail
   useEffect(() => {
-    if (activeView === 'course' && state.hydrated && !viewedCourse) {
+    if (activeView === 'course' && doc.hydrated && !viewedCourse) {
       setViewingCourseId(null);
-      setActiveView(state.courses.length > 0 ? 'home' : 'lecture');
+      setActiveView(doc.state.courses.length > 0 ? 'home' : 'lecture');
     }
-  }, [activeView, state.hydrated, viewedCourse, state.courses.length]);
+  }, [activeView, doc.hydrated, viewedCourse, doc.state.courses.length]);
 
   // Check whether recorded/imported audio is available when Export modal opens
   useEffect(() => {
@@ -338,7 +497,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       return;
     }
     let cancelled = false;
-    void bridge.getAudioBlob(activeLecture.id).then((blob) => {
+    void doc.getAudioBlob(activeLecture.id).then((blob) => {
       if (!cancelled) {
         setSavedAudioAvailable(blob !== null);
       }
@@ -346,7 +505,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     return () => {
       cancelled = true;
     };
-  }, [exportModalOpen, activeLecture, bridge]);
+  }, [exportModalOpen, activeLecture, doc]);
 
   const openGlobalSearch = useCallback((initialQuery?: string) => {
     setSidebarOpen(false);
@@ -357,10 +516,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const closeGlobalSearch = useCallback(() => {
     setGlobalSearchOpen(false);
     setGlobalSearchInitialQuery(undefined);
-    if (bridge.getSnapshot().searchQuery.length > 0) {
-      bridge.search('');
+    if ((runtime.read().document.searchQuery ?? '').length > 0) {
+      void doc.search('');
     }
-  }, [bridge]);
+  }, [doc, runtime]);
 
   // Global keyboard shortcuts: Ctrl/Cmd+K opens Global Search; Ctrl/Cmd+F focuses inline search in Lecture Studio
   useEffect(() => {
@@ -375,8 +534,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         setGlobalSearchOpen((wasOpen) => {
           if (wasOpen) {
             setGlobalSearchInitialQuery(undefined);
-            if (bridge.getSnapshot().searchQuery.length > 0) {
-              bridge.search('');
+            if ((runtime.read().document.searchQuery ?? '').length > 0) {
+              void doc.search('');
             }
             return false;
           }
@@ -399,7 +558,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeView, bridge, isCompact]);
+  }, [activeView, doc, isCompact, runtime]);
 
   // Track subtle reading progress bar on .vn-canvas-scroll
   useEffect(() => {
@@ -418,7 +577,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     updateProgress();
     scroller.addEventListener('scroll', updateProgress, { passive: true });
     return () => scroller.removeEventListener('scroll', updateProgress);
-  }, [activeView, state.activeLectureId, state.blocks.length]);
+  }, [activeView, doc.state.activeLectureId, doc.state.blocks.length]);
 
   // Left-edge swipe gesture on compact mobile Lecture Studio viewport
   useEffect(() => {
@@ -451,8 +610,23 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }, [activeView, isCompact, sidebarOpen]);
 
   const courseLectures = useMemo(
-    () => state.lectures.filter((l) => l.courseId === state.activeCourseId),
-    [state.lectures, state.activeCourseId],
+    () => doc.state.lectures.filter((l) => l.courseId === doc.state.activeCourseId),
+    [doc.state.lectures, doc.state.activeCourseId],
+  );
+
+  const redactedSettings = useMemo(
+    () => buildRedactedSettingsForDialog(vault.state),
+    [vault.state],
+  );
+
+  const displayRefinement = useMemo(
+    () => toDisplayRefinementStatus(doc.state.refinement),
+    [doc.state.refinement],
+  );
+
+  const activeCaptureSource = useMemo(
+    () => capture.state.captureSources.find((s) => s.id === capture.state.activeSourceId) ?? null,
+    [capture.state.captureSources, capture.state.activeSourceId],
   );
 
   const openHomeView = useCallback(() => {
@@ -466,12 +640,12 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       setSidebarOpen(false);
       setStudioControlsOpen(false);
       setViewingCourseId(courseId);
-      if (courseId !== bridge.getSnapshot().activeCourseId) {
-        bridge.selectCourse(courseId);
+      if (courseId !== runtime.read().document.activeCourseId) {
+        void doc.selectCourse(courseId);
       }
       setActiveView('course');
     },
-    [bridge],
+    [doc, runtime],
   );
 
   const openWelcomeView = useCallback(() => {
@@ -484,15 +658,15 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   }, [activeView]);
 
   const exitWelcomeView = useCallback(() => {
-    const snap = bridge.getSnapshot();
-    const target = returnViewRef.current ?? (snap.courses.length > 0 ? 'home' : 'lecture');
+    const courses = runtime.read().document.courses;
+    const target = returnViewRef.current ?? (courses.length > 0 ? 'home' : 'lecture');
     returnViewRef.current = null;
-    if (target === 'course' && snap.courses.length === 0) {
+    if (target === 'course' && courses.length === 0) {
       setActiveView('lecture');
       return;
     }
     setActiveView(target);
-  }, [bridge]);
+  }, [runtime]);
 
   const handleCompleteAuth = useCallback(
     (nextProfile: UserProfile) => {
@@ -506,18 +680,26 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     (lectureId: string) => {
       setSidebarOpen(false);
       setEditorMode('live');
-      bridge.selectLecture(lectureId);
+      void doc.selectLecture(lectureId);
       setActiveView('lecture');
     },
-    [bridge],
+    [doc],
   );
 
   const handleAskQuestion = useCallback(
-    async (lectureId: string, question: string) => {
+    async (lectureId: string, question: string): Promise<QaTurn[]> => {
       try {
-        const turns = await bridge.askLectureQuestion(lectureId, question);
+        const reply = await doc.runAssistant({ action: 'ask', lectureId, question });
+        if (!reply.ok) {
+          throw new Error(
+            reply.error?.userMessage ?? 'Session questions are not available right now.',
+          );
+        }
+        const data = reply.data as { qaTurns?: QaTurn[] } | undefined;
+        const turns = Array.isArray(data?.qaTurns)
+          ? data.qaTurns
+          : runtime.read().document.qaTurns;
         if (turns.at(-1)?.appliedEdit) {
-          setPatchQueue([]);
           setEditorMode('live');
         }
         return turns;
@@ -532,19 +714,46 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         throw err;
       }
     },
-    [bridge, pushToast],
+    [doc, pushToast, runtime],
   );
 
   const handleUndoQaEdit = useCallback(
-    (lectureId: string, actionId: string) => {
-      const ok = bridge.undoLectureQaEdit(lectureId, actionId);
-      if (ok) {
-        setPatchQueue([]);
-        setEditorMode('live');
-      }
-      return ok;
+    (lectureId: string, actionId: string): boolean => {
+      void doc.runAssistant({ action: 'undoQa', lectureId, actionId }).then((reply) => {
+        if (reply.ok) {
+          setEditorMode('live');
+        }
+      });
+      return true;
     },
-    [bridge],
+    [doc],
+  );
+
+  const handleClearQa = useCallback(
+    (lectureId: string) => {
+      void doc.runAssistant({ action: 'clearQa', lectureId });
+    },
+    [doc],
+  );
+
+  const handlePolishLecture = useCallback(
+    async (lectureId: string): Promise<boolean> => {
+      const reply = await doc.runAssistant({ action: 'polish', lectureId });
+      if (!reply.ok) return false;
+      const data = reply.data as { updated?: boolean } | undefined;
+      return data?.updated ?? true;
+    },
+    [doc],
+  );
+
+  const handleRebuildFromAudio = useCallback(
+    async (lectureId: string): Promise<boolean> => {
+      const reply = await doc.runAssistant({ action: 'rebuild', lectureId });
+      if (!reply.ok) return false;
+      const data = reply.data as { updated?: boolean } | undefined;
+      return data?.updated ?? true;
+    },
+    [doc],
   );
 
   const handleStartLecture = useCallback(
@@ -554,8 +763,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       }
       setEditorMode('live');
       setActiveView('lecture');
-      bridge.startLecture(courseId);
-      const targetCourse = bridge.getSnapshot().courses.find((c) => c.id === courseId);
+      void capture.start({ courseId, sourceId: capture.state.activeSourceId });
+      const targetCourse = runtime.read().document.courses.find((c) => c.id === courseId);
       pushToast({
         id: 'recording-status',
         kind: 'info',
@@ -565,13 +774,14 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         livePulse: true,
       });
     },
-    [bridge, isCompact, pushToast],
+    [capture, isCompact, pushToast, runtime],
   );
 
   const handleStopLectureWithFeedback = useCallback(
     (lectureId: string) => {
-      const target = bridge.getSnapshot().lectures.find((l) => l.id === lectureId);
-      bridge.stopLecture(lectureId);
+      const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
+      clearAnchorForLecture(lectureId);
+      void capture.stop(lectureId);
       pushToast({
         id: 'recording-status',
         kind: 'success',
@@ -580,12 +790,28 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         description: target?.title,
       });
     },
-    [bridge, pushToast],
+    [capture, clearAnchorForLecture, pushToast, runtime],
+  );
+
+  const handleDeleteLecture = useCallback(
+    (lectureId: string) => {
+      clearAnchorForLecture(lectureId);
+      void doc.deleteLecture(lectureId);
+    },
+    [clearAnchorForLecture, doc],
+  );
+
+  const handleDeleteCourse = useCallback(
+    (courseId: string) => {
+      clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
+      void doc.deleteCourse(courseId);
+    },
+    [clearAnchorsForCourse, doc],
   );
 
   const handleCreateBlankNote = useCallback(
     (courseId: string) => {
-      const createdId = bridge.createBlankLecture(courseId);
+      const createdId = doc.createBlankLecture(courseId);
       if (createdId) {
         setSidebarOpen(false);
         setActiveView('lecture');
@@ -604,13 +830,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         description: 'Live capture creates a new note page on this device.',
       });
     },
-    [bridge, pushToast],
+    [doc, pushToast],
   );
 
   const handleImportAudioFile = useCallback(
     async (courseId: string, file: File) => {
       try {
-        const importedId = await bridge.importAudioFile(courseId, file);
+        const importedId = await doc.importAudioFile(courseId, file);
         if (importedId) {
           setSidebarOpen(false);
           setEditorMode('live');
@@ -638,14 +864,14 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         });
       }
     },
-    [bridge, pushToast],
+    [doc, pushToast],
   );
 
   const handleToggleStarred = useCallback(
     (lectureId: string) => {
       const wasStarred = isStarred(lectureId);
       toggleStarred(lectureId);
-      const target = bridge.getSnapshot().lectures.find((l) => l.id === lectureId);
+      const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
       pushToast({
         id: 'star-toggle',
         kind: 'info',
@@ -653,14 +879,16 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         description: target?.title,
       });
     },
-    [bridge, isStarred, pushToast, toggleStarred],
+    [isStarred, pushToast, runtime, toggleStarred],
   );
+
+  const supportsLectureQa = capabilities.assistantAvailable;
 
   const handleAskAiPrompt = useCallback(
     (prompt: string) => {
       const trimmed = prompt.trim();
       if (!trimmed) return;
-      if (!bridge.supportsLectureQa()) {
+      if (!supportsLectureQa) {
         pushToast({
           kind: 'info',
           title: 'Session questions unavailable',
@@ -668,13 +896,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         });
         return;
       }
-      const snap = bridge.getSnapshot();
-      let targetLectureId = snap.activeLectureId;
-      if (!targetLectureId && snap.lectures.length > 0) {
-        const sorted = [...snap.lectures].sort((a, b) => b.startedAt - a.startedAt);
+      const docSnap = runtime.read().document;
+      let targetLectureId = docSnap.activeLectureId;
+      if (!targetLectureId && docSnap.lectures.length > 0) {
+        const sorted = [...docSnap.lectures].sort((a, b) => b.startedAt - a.startedAt);
         targetLectureId = sorted[0]?.id ?? null;
         if (targetLectureId) {
-          bridge.selectLecture(targetLectureId);
+          void doc.selectLecture(targetLectureId);
         }
       }
       if (!targetLectureId) {
@@ -695,12 +923,12 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         setAskDialogOpen(true);
       }
     },
-    [bridge, isWide, pushToast],
+    [doc, isWide, pushToast, runtime, supportsLectureQa],
   );
 
   const handleAskAiForCourse = useCallback(
     (courseId: string) => {
-      if (!bridge.supportsLectureQa()) {
+      if (!supportsLectureQa) {
         pushToast({
           kind: 'info',
           title: 'Session questions unavailable',
@@ -708,10 +936,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         });
         return;
       }
-      const snap = bridge.getSnapshot();
-      const latest = findLatestLectureForCourse(snap.lectures, courseId);
+      const docSnap = runtime.read().document;
+      const latest = findLatestLectureForCourse(docSnap.lectures, courseId);
       if (!latest) {
-        bridge.selectCourse(courseId);
+        void doc.selectCourse(courseId);
         setActiveView('lecture');
         pushToast({
           kind: 'info',
@@ -720,7 +948,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         });
         return;
       }
-      bridge.selectLecture(latest.id);
+      void doc.selectLecture(latest.id);
       setEditorMode('live');
       setActiveView('lecture');
       if (isWide) {
@@ -729,19 +957,19 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         setAskDialogOpen(true);
       }
     },
-    [bridge, isWide, pushToast],
+    [doc, isWide, pushToast, runtime, supportsLectureQa],
   );
 
   const handleOpenExportForCourse = useCallback(
     (courseId: string) => {
-      const snap = bridge.getSnapshot();
+      const docSnap = runtime.read().document;
       const currentInCourse =
-        snap.activeLectureId !== null
-          ? snap.lectures.find(
-              (l) => l.id === snap.activeLectureId && l.courseId === courseId,
+        docSnap.activeLectureId !== null
+          ? docSnap.lectures.find(
+              (l) => l.id === docSnap.activeLectureId && l.courseId === courseId,
             ) ?? null
           : null;
-      const target = currentInCourse ?? findLatestLectureForCourse(snap.lectures, courseId);
+      const target = currentInCourse ?? findLatestLectureForCourse(docSnap.lectures, courseId);
       if (!target) {
         pushToast({
           kind: 'info',
@@ -750,19 +978,19 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         });
         return;
       }
-      if (target.id !== snap.activeLectureId) {
-        bridge.selectLecture(target.id);
+      if (target.id !== docSnap.activeLectureId) {
+        void doc.selectLecture(target.id);
       }
       setExportModalOpen(true);
     },
-    [bridge, pushToast],
+    [doc, pushToast, runtime],
   );
 
   const handleDownloadAudio = useCallback(
     async (lectureId: string): Promise<boolean> => {
-      const blob = await bridge.getAudioBlob(lectureId);
+      const blob = await doc.getAudioBlob(lectureId);
       if (!blob) return false;
-      const target = bridge.getSnapshot().lectures.find((l) => l.id === lectureId);
+      const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
       const mime = blob.type.toLowerCase();
       const ext = mime.includes('wav')
         ? '.wav'
@@ -801,7 +1029,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         }
       }
     },
-    [bridge],
+    [doc, runtime],
   );
 
   const handleConsumeQueuedQuestion = useCallback(() => {
@@ -829,12 +1057,12 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     (hit: SearchHit) => {
       setEditorMode('live');
       setActiveView('lecture');
-      bridge.selectLecture(hit.lectureId);
+      void doc.selectLecture(hit.lectureId);
       if (hit.blockId) {
         handleSelectHeading(hit.blockId);
       }
     },
-    [bridge, handleSelectHeading],
+    [doc, handleSelectHeading],
   );
 
   const handleSelectCitation = useCallback(
@@ -843,33 +1071,89 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         handleSelectHeading(citation.blockId);
       }
       if (
-        state.activeLectureId &&
+        doc.state.activeLectureId &&
         typeof citation.audioStartMs === 'number' &&
-        state.audioStatus.captureState === 'IDLE'
+        capture.state.captureState === 'IDLE'
       ) {
-        bridge.seekAudio(state.activeLectureId, citation.audioStartMs);
+        void playback.seek(doc.state.activeLectureId, citation.audioStartMs);
       }
       if (askDialogOpen) {
         setAskDialogOpen(false);
       }
     },
-    [askDialogOpen, bridge, handleSelectHeading, state.activeLectureId, state.audioStatus.captureState],
+    [
+      askDialogOpen,
+      capture.state.captureState,
+      doc.state.activeLectureId,
+      handleSelectHeading,
+      playback,
+    ],
   );
 
-  const handleSaveAnchor = useCallback(
-    (lectureId: string, blockId: string | null) => {
-      bridge.saveAnchor(lectureId, blockId);
+  const handleSearchChange = useCallback(
+    (query: string) => {
+      if (query.trim().length === 0 && (doc.state.searchQuery ?? '').trim().length === 0) {
+        return;
+      }
+      void doc.search(query);
     },
-    [bridge],
+    [doc],
   );
 
-  const handleAnchorRestored = useCallback(() => {
-    bridge.clearRestoreAnchor();
-  }, [bridge]);
+  const handleExportMarkdown = useCallback(
+    (lectureId: string, mode: ExportMode) => {
+      void doc.exportMarkdown(lectureId, mode).then((reply) => {
+        if (reply.ok && isExportResultData(reply.data)) {
+          setExportResult(reply.data);
+        } else if (!reply.ok) {
+          setExportResult({
+            ok: false,
+            mode,
+            message:
+              reply.error?.userMessage ??
+              (mode === 'clipboard'
+                ? 'Could not copy notes.'
+                : 'Could not save note file. Please try again.'),
+          });
+        }
+      });
+    },
+    [doc],
+  );
 
-  const handlePatchConsumed = useCallback((revision: number) => {
-    setPatchQueue((prev) => prev.filter((p) => p.revision !== revision));
-  }, []);
+  const handleSaveSettings = useCallback(
+    (next: AppSettings) => {
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(next);
+      void vault.updateEndpoint(config, writeOnlySecrets);
+    },
+    [vault],
+  );
+
+  const handleTestConnection = useCallback(
+    (candidate: AppSettings) => {
+      setTestConnectionResult(null);
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      void vault
+        .testEndpoint(
+          writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+        )
+        .then((reply) => {
+          if (reply.ok && isTestConnectionResultData(reply.data)) {
+            setTestConnectionResult(reply.data);
+          } else if (!reply.ok) {
+            setTestConnectionResult({
+              ok: false,
+              latencyMs: 0,
+              model: candidate.liveModel,
+              error:
+                reply.error?.userMessage ??
+                'Could not reach server. Check the server address or Wi-Fi.',
+            });
+          }
+        });
+    },
+    [vault],
+  );
 
   const handleVisualBlocksChange = useCallback((lectureId: string | null, hasBlocks: boolean) => {
     setEditorBlocksState((prev) => {
@@ -893,56 +1177,64 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     setConfirmDialog(null);
   }, []);
 
-  const isCapturing = state.audioStatus.captureState !== 'IDLE';
-  const supportsMeetingAudio = bridge.supportsMeetingAudio();
-  const supportsLectureQa = bridge.supportsLectureQa();
-  const activePatchQueue = useMemo(
-    () => patchQueue.filter((p) => p.lectureId === state.activeLectureId),
-    [patchQueue, state.activeLectureId],
-  );
+  const isCapturing = capture.state.captureState !== 'IDLE';
   const editorHasVisualBlocks =
-    editorBlocksState.lectureId === state.activeLectureId && editorBlocksState.hasBlocks;
+    editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const showListeningEmpty =
-    isCapturing &&
-    state.blocks.length === 0 &&
-    activePatchQueue.length === 0 &&
-    !editorHasVisualBlocks;
-  const showPlayer = state.playback.lectureId !== null;
-  const activePlaybackMs =
-    showPlayer && state.playback.lectureId === state.activeLectureId
-      ? state.playback.positionMs
-      : null;
+    isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
+  const showPlayer = playback.state.lectureId !== null;
+
+  // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
+  const dockAudioStatus: AudioStatusPayload = useMemo(
+    () => ({
+      lectureId: capture.state.lectureId,
+      captureState:
+        capture.state.captureState === 'FINALIZING' ? 'IDLE' : capture.state.captureState,
+      elapsedMs: 0,
+      rmsDb: -60,
+      pendingChunks: capture.state.pendingChunks,
+      isSilenced: capture.state.isSilenced,
+    }),
+    [
+      capture.state.lectureId,
+      capture.state.captureState,
+      capture.state.pendingChunks,
+      capture.state.isSilenced,
+    ],
+  );
 
   const showDesktopInspector =
-    isWide && (activeLecture !== null || state.courses.length > 0);
+    isWide && (activeLecture !== null || doc.state.courses.length > 0);
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
 
   const renderDesktopMetaBar = () => (
     <LectureHeader
       isCompact={false}
       isDesktop={isWide}
-      theme={state.theme}
+      theme={vault.state.theme}
       activeCourse={activeCourse}
       activeLecture={activeLecture}
-      audioStatus={state.audioStatus}
+      audioStatus={capture.state}
       isOnline={isOnline}
       editorMode={editorMode}
-      exportResult={state.exportResult}
+      exportResult={exportResult}
       scrollProgress={scrollProgress}
-      supportsMeetingAudio={supportsMeetingAudio}
-      captureMode={state.captureMode}
+      captureSources={capture.state.captureSources}
+      activeSourceId={capture.state.activeSourceId}
       supportsLectureQa={supportsLectureQa}
-      refinementStatus={state.refinementStatus}
+      refinementStatus={displayRefinement}
       isStarred={activeLecture ? isStarred(activeLecture.id) : false}
       onOpenSidebar={() => setSidebarOpen(true)}
       onOpenStudioControls={() => setStudioControlsOpen(true)}
       onOpenCourseDetail={openCourseDetail}
       onOpenExportModal={() => setExportModalOpen(true)}
       onToggleStarred={handleToggleStarred}
-      onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+      onToggleTheme={() =>
+        void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+      }
       onStartLecture={handleStartLecture}
-      onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-      onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+      onPauseLecture={(lectureId) => void capture.pause(lectureId)}
+      onResumeLecture={(lectureId) => void capture.resume(lectureId)}
       onRequestStopLecture={(lectureId, requiresConfirm) => {
         if (requiresConfirm) {
           setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -951,10 +1243,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         }
       }}
       onChangeEditorMode={setEditorMode}
-      onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+      onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
       onOpenAsk={() => setAskDialogOpen(true)}
-      onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
-      onClearExportResult={() => bridge.clearExportResult()}
+      onExport={handleExportMarkdown}
+      onClearExportResult={() => setExportResult(null)}
     />
   );
 
@@ -1058,19 +1350,21 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       {activeView === 'welcome' ? (
         <WelcomeSignInView
           isCompact={isCompact}
-          theme={state.theme}
+          theme={vault.state.theme}
           currentProfile={userProfile}
           onCompleteAuth={handleCompleteAuth}
           onContinueGuest={exitWelcomeView}
-          onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+          onToggleTheme={() =>
+            void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+          }
         />
       ) : activeView === 'home' ? (
         <HomeView
           isCompact={isCompact}
-          theme={state.theme}
-          courses={state.courses}
-          lectures={state.lectures}
-          activeCourseId={state.activeCourseId}
+          theme={vault.state.theme}
+          courses={doc.state.courses}
+          lectures={doc.state.lectures}
+          activeCourseId={doc.state.activeCourseId}
           starredLectureIds={starredIds}
           userProfile={userProfile}
           onSelectLecture={handleSelectLecture}
@@ -1087,16 +1381,18 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           onAskAiPrompt={handleAskAiPrompt}
           onToggleStarred={handleToggleStarred}
           onOpenGlobalSearch={openGlobalSearch}
-          onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+          onToggleTheme={() =>
+            void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+          }
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenAccount={openWelcomeView}
         />
       ) : activeView === 'course' && viewedCourse ? (
         <CourseDetailView
           isCompact={isCompact}
-          theme={state.theme}
+          theme={vault.state.theme}
           course={viewedCourse}
-          lectures={state.lectures}
+          lectures={doc.state.lectures}
           starredLectureIds={starredIds}
           supportsLectureQa={supportsLectureQa}
           onBackHome={openHomeView}
@@ -1108,17 +1404,19 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             setCourseDialogOpen(true);
           }}
           onDeleteCourse={(course) => {
-            const remainingCount = state.courses.filter((c) => c.id !== course.id).length;
-            bridge.deleteCourse(course.id);
+            const remainingCount = doc.state.courses.filter((c) => c.id !== course.id).length;
+            handleDeleteCourse(course.id);
             setViewingCourseId(null);
             setActiveView(remainingCount > 0 ? 'home' : 'lecture');
           }}
           onDeleteLecture={(lecture) => {
-            bridge.deleteLecture(lecture.id);
+            handleDeleteLecture(lecture.id);
           }}
           onToggleStarred={handleToggleStarred}
           onOpenExportForCourse={handleOpenExportForCourse}
-          onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+          onToggleTheme={() =>
+            void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+          }
           onOpenSettings={() => setSettingsOpen(true)}
         />
       ) : (
@@ -1138,26 +1436,28 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
           {!isCompact ? (
             <TopCourseStrip
-              courses={state.courses}
-              activeCourseId={state.activeCourseId}
-              lectures={state.lectures}
-              activeLectureId={state.activeLectureId}
-              theme={state.theme}
-              searchQuery={state.searchQuery}
-              searchHits={state.searchHits}
+              courses={doc.state.courses}
+              activeCourseId={doc.state.activeCourseId}
+              lectures={doc.state.lectures}
+              activeLectureId={doc.state.activeLectureId}
+              theme={vault.state.theme}
+              searchQuery={doc.state.searchQuery ?? ''}
+              searchHits={doc.state.searchHits ?? []}
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}
-              exportResult={state.exportResult}
+              exportResult={exportResult}
               suppressSearchDropdown={globalSearchOpen}
               onOpenHome={openHomeView}
               onOpenCourseDetail={openCourseDetail}
               onOpenGlobalSearch={openGlobalSearch}
               onOpenExport={() => setExportModalOpen(true)}
-              onClearExportResult={() => bridge.clearExportResult()}
+              onClearExportResult={() => setExportResult(null)}
               onOpenAccount={openWelcomeView}
               onOpenSettings={() => setSettingsOpen(true)}
-              onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+              onToggleTheme={() =>
+                void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+              }
               onNewCourse={() => {
                 setEditingCourse(null);
                 setCourseDialogOpen(true);
@@ -1169,7 +1469,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
               onDeleteCourse={(course) =>
                 setConfirmDialog({ type: 'delete-course', courseId: course.id, title: course.title })
               }
-              onSelectCourse={(courseId) => bridge.selectCourse(courseId)}
+              onSelectCourse={(courseId) => void doc.selectCourse(courseId)}
               onSelectLecture={handleSelectLecture}
               onDeleteLecture={(lecture) =>
                 setConfirmDialog({
@@ -1178,21 +1478,21 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                   title: lecture.title,
                 })
               }
-              onSearchChange={(q) => bridge.search(q)}
+              onSearchChange={handleSearchChange}
               onSelectSearchHit={handleSelectSearchHit}
             />
           ) : (
             <CourseSidebar
               open={sidebarOpen}
               isCompact={true}
-              courses={state.courses}
-              activeCourseId={state.activeCourseId}
-              lectures={state.lectures}
-              activeLectureId={state.activeLectureId}
-              blocks={state.blocks}
-              theme={state.theme}
-              searchQuery={state.searchQuery}
-              searchHits={state.searchHits}
+              courses={doc.state.courses}
+              activeCourseId={doc.state.activeCourseId}
+              lectures={doc.state.lectures}
+              activeLectureId={doc.state.activeLectureId}
+              blocks={doc.state.blocks}
+              theme={vault.state.theme}
+              searchQuery={doc.state.searchQuery ?? ''}
+              searchHits={doc.state.searchHits ?? []}
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               starredLectureIds={starredIds}
@@ -1204,7 +1504,9 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 setSidebarOpen(false);
                 setSettingsOpen(true);
               }}
-              onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+              onToggleTheme={() =>
+                void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+              }
               onNewCourse={() => {
                 setSidebarOpen(false);
                 setEditingCourse(null);
@@ -1218,7 +1520,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
               onDeleteCourse={(course) =>
                 setConfirmDialog({ type: 'delete-course', courseId: course.id, title: course.title })
               }
-              onSelectCourse={(courseId) => bridge.selectCourse(courseId)}
+              onSelectCourse={(courseId) => void doc.selectCourse(courseId)}
               onSelectLecture={handleSelectLecture}
               onDeleteLecture={(lecture) =>
                 setConfirmDialog({
@@ -1228,7 +1530,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 })
               }
               onSelectHeading={handleSelectHeading}
-              onSearchChange={(q) => bridge.search(q)}
+              onSearchChange={handleSearchChange}
               onSelectSearchHit={handleSelectSearchHit}
             />
           )}
@@ -1239,28 +1541,30 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 <LectureHeader
                   isCompact={true}
                   isDesktop={false}
-                  theme={state.theme}
+                  theme={vault.state.theme}
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
-                  audioStatus={state.audioStatus}
+                  audioStatus={capture.state}
                   isOnline={isOnline}
                   editorMode={editorMode}
-                  exportResult={state.exportResult}
+                  exportResult={exportResult}
                   scrollProgress={scrollProgress}
-                  supportsMeetingAudio={supportsMeetingAudio}
-                  captureMode={state.captureMode}
+                  captureSources={capture.state.captureSources}
+                  activeSourceId={capture.state.activeSourceId}
                   supportsLectureQa={supportsLectureQa}
-                  refinementStatus={state.refinementStatus}
+                  refinementStatus={displayRefinement}
                   isStarred={activeLecture ? isStarred(activeLecture.id) : false}
                   onOpenSidebar={() => setSidebarOpen(true)}
                   onOpenStudioControls={() => setStudioControlsOpen(true)}
                   onOpenCourseDetail={openCourseDetail}
                   onOpenExportModal={() => setExportModalOpen(true)}
                   onToggleStarred={handleToggleStarred}
-                  onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+                  onToggleTheme={() =>
+                    void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+                  }
                   onStartLecture={handleStartLecture}
-                  onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-                  onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                  onPauseLecture={(lectureId) => void capture.pause(lectureId)}
+                  onResumeLecture={(lectureId) => void capture.resume(lectureId)}
                   onRequestStopLecture={(lectureId, requiresConfirm) => {
                     if (requiresConfirm) {
                       setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -1269,10 +1573,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                     }
                   }}
                   onChangeEditorMode={setEditorMode}
-                  onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+                  onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
                   onOpenAsk={() => setAskDialogOpen(true)}
-                  onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
-                  onClearExportResult={() => bridge.clearExportResult()}
+                  onExport={handleExportMarkdown}
+                  onClearExportResult={() => setExportResult(null)}
                 />
               ) : (
                 <div
@@ -1283,24 +1587,26 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
               )}
 
               <SetupAndAlertBanners
-                permissions={state.permissions}
-                audioStatus={state.audioStatus}
+                permissions={capture.state.permissions}
+                lectureId={capture.state.lectureId}
+                isSilenced={capture.state.isSilenced}
+                lastAbnormalTermination={capture.state.lastAbnormalTermination ?? null}
                 batteryDismissed={batteryDismissed}
                 onDismissBattery={() => setBatteryDismissed(true)}
-                onRequestPermission={(kind) => bridge.requestPermissions(kind)}
-                onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                onRequestPermission={(kind) => void capture.requestPermissions(kind)}
+                onResumeLecture={(lectureId) => void capture.resume(lectureId)}
               />
 
               <RefinementStatusBanner
-                status={state.refinementStatus}
-                activeLectureId={state.activeLectureId}
+                status={displayRefinement}
+                activeLectureId={doc.state.activeLectureId}
               />
 
               <main className="flex min-h-0 flex-1 flex-col">
-                {state.courses.length === 0 ? (
+                {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
-                    theme={state.theme}
+                    theme={vault.state.theme}
                     isCompact={isCompact}
                     onNewCourse={() => {
                       setEditingCourse(null);
@@ -1311,7 +1617,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 ) : !activeLecture ? (
                   <EmptyWorkspaceState
                     variant="no-lecture"
-                    theme={state.theme}
+                    theme={vault.state.theme}
                     activeCourse={activeCourse}
                     isCompact={isCompact}
                     onStartLecture={
@@ -1338,14 +1644,11 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                             {renderDesktopMetaBar()}
                           </div>
                         ) : null}
-                        <EmptyWorkspaceState
-                          variant="listening-empty"
-                          theme={state.theme}
+                        <ListeningEmptySlot
+                          theme={vault.state.theme}
                           isCompact={isCompact}
-                          rmsDb={state.audioStatus.rmsDb}
                           isRecordingActive={
-                            state.audioStatus.captureState === 'RECORDING' &&
-                            !state.audioStatus.isSilenced
+                            capture.state.captureState === 'RECORDING' && !capture.state.isSilenced
                           }
                         />
                       </div>
@@ -1356,25 +1659,26 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
                       <LivingEditor
-                        lectureId={state.activeLectureId}
-                        revision={state.revision}
-                        hydrateGeneration={state.hydrateGeneration}
-                        blocks={state.blocks}
-                        pendingPatch={patchQueue[0] ?? null}
+                        lectureId={doc.state.activeLectureId}
+                        revision={doc.state.revision}
+                        hydrateGeneration={doc.generation}
+                        blocks={doc.state.blocks}
+                        attachEditor={doc.attachEditor}
+                        observePlaybackTelemetry={playback.observeTelemetry}
+                        getLatestPlaybackTelemetry={playback.getLatestTelemetry}
                         mode={editorMode}
-                        theme={state.theme}
-                        activePlaybackMs={activePlaybackMs}
+                        theme={vault.state.theme}
+                        activePlaybackMs={null}
                         highlightedBlockId={highlightedBlockId}
-                        restoreAnchorBlockId={state.restoreAnchorBlockId}
+                        restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
                         onAnchorRestored={handleAnchorRestored}
-                        onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
-                        onEditBlock={(input) => bridge.editBlock(input)}
+                        onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                        onEditBlock={(input) => void doc.editBlock(input)}
                         onLockBlock={(lectureId, blockId) =>
-                          bridge.markBlockLocallyLocked(lectureId, blockId)
+                          doc.markBlockLocallyLocked(lectureId, blockId)
                         }
                         onSaveAnchor={handleSaveAnchor}
-                        onPatchConsumed={handlePatchConsumed}
                         onVisualBlocksChange={handleVisualBlocksChange}
                       />
                     </div>
@@ -1384,23 +1688,20 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
               <TranscriptStrip
                 visible={isCapturing && !showPlayer}
-                text={state.liveTranscript}
-                active={
-                  state.audioStatus.captureState === 'RECORDING' && !state.audioStatus.isSilenced
-                }
-                rmsDb={state.audioStatus.rmsDb}
-                theme={state.theme}
+                lectureId={doc.state.activeLectureId}
+                active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
+                theme={vault.state.theme}
               />
 
               {showPlayer ? (
                 <AudioPlayerBar
-                  playback={state.playback}
-                  theme={state.theme}
+                  playback={playback.state}
+                  theme={vault.state.theme}
                   isCompact={isCompact}
-                  onTogglePlayPause={(lectureId) => bridge.togglePlayPause(lectureId)}
-                  onSeek={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
-                  onChangeSpeed={(speed) => bridge.setPlaybackSpeed(speed)}
-                  onClose={() => bridge.togglePlayPause(null)}
+                  onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
+                  onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                  onChangeSpeed={(speed) => void playback.setSpeed(speed)}
+                  onClose={() => void playback.togglePlayPause(null)}
                 />
               ) : null}
 
@@ -1408,8 +1709,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                 <MobileFloatingDock
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
-                  audioStatus={state.audioStatus}
-                  exportResult={state.exportResult}
+                  audioStatus={dockAudioStatus}
+                  exportResult={exportResult}
                   supportsLectureQa={supportsLectureQa}
                   onOpenOutline={() => setSidebarOpen(true)}
                   onOpenAsk={() => {
@@ -1423,8 +1724,8 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                     }
                   }}
                   onStartLecture={handleStartLecture}
-                  onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-                  onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                  onPauseLecture={(lectureId) => void capture.pause(lectureId)}
+                  onResumeLecture={(lectureId) => void capture.resume(lectureId)}
                   onRequestStopLecture={(lectureId, requiresConfirm) => {
                     if (requiresConfirm) {
                       setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -1432,7 +1733,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                       handleStopLectureWithFeedback(lectureId);
                     }
                   }}
-                  onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+                  onExport={handleExportMarkdown}
                   onOpenExportModal={() => setExportModalOpen(true)}
                 />
               ) : null}
@@ -1440,25 +1741,26 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
             {showDesktopInspector ? (
               <DesktopStudioRail
-                theme={state.theme}
+                theme={vault.state.theme}
                 activeLecture={activeLecture}
                 activeCourse={activeCourse}
                 courseLectures={courseLectures}
-                blocks={state.blocks}
-                audioStatus={state.audioStatus}
-                playback={state.playback}
-                liveTranscript={state.liveTranscript}
+                blocks={doc.state.blocks}
+                audioStatus={capture.state}
+                playback={playback.state}
                 highlightedBlockId={highlightedBlockId}
                 emptyMode={activeLecture === null}
                 queuedQuestion={queuedQuestion}
                 onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
                 externalTab={studioExternalTab}
                 onExternalTabConsumed={handleConsumeStudioTab}
-                supportsMeetingAudio={supportsMeetingAudio}
-                onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+                captureSources={capture.state.captureSources}
+                activeSourceId={capture.state.activeSourceId}
+                onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
+                isMeetingSource={activeCaptureSource?.kind === 'meeting'}
                 onStartLecture={handleStartLecture}
-                onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-                onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                onPauseLecture={(lectureId) => void capture.pause(lectureId)}
+                onResumeLecture={(lectureId) => void capture.resume(lectureId)}
                 onRequestStopLecture={(lectureId, requiresConfirm) => {
                   if (requiresConfirm) {
                     setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -1475,26 +1777,15 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
                     title: lecture.title,
                   })
                 }
-                onPolishLecture={
-                  bridge.canRefineNotes()
-                    ? (lectureId) => bridge.polishLecture(lectureId)
-                    : undefined
-                }
-                onRebuildFromAudio={
-                  bridge.canRefineNotes()
-                    ? (lectureId) => bridge.rebuildLectureFromAudio(lectureId)
-                    : undefined
-                }
-                captureMode={state.captureMode}
+                onPolishLecture={supportsLectureQa ? handlePolishLecture : undefined}
+                onRebuildFromAudio={supportsLectureQa ? handleRebuildFromAudio : undefined}
                 studioPreferences={preferences}
                 onSaveStudioPreferences={savePreferences}
-                refinementStatus={state.refinementStatus}
-                qaTurns={state.qaTurns}
+                refinementStatus={displayRefinement}
+                qaTurns={doc.state.qaTurns}
                 onAskQuestion={supportsLectureQa ? handleAskQuestion : undefined}
                 onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
-                onClearQa={
-                  supportsLectureQa ? (lectureId) => bridge.clearLectureQa(lectureId) : undefined
-                }
+                onClearQa={supportsLectureQa ? handleClearQa : undefined}
                 onSelectCitation={handleSelectCitation}
               />
             ) : null}
@@ -1504,21 +1795,21 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
       <MobileStudioControlsSheet
         open={studioControlsOpen && isCompact && activeView === 'lecture'}
-        theme={state.theme}
+        theme={vault.state.theme}
         activeCourse={activeCourse}
         activeLecture={activeLecture}
         isCapturing={isCapturing}
         editorMode={editorMode}
         isStarred={activeLecture ? isStarred(activeLecture.id) : false}
-        supportsMeetingAudio={supportsMeetingAudio}
-        captureMode={state.captureMode}
+        captureSources={capture.state.captureSources}
+        activeSourceId={capture.state.activeSourceId}
         studioPreferences={preferences}
         onSaveStudioPreferences={savePreferences}
         onToggleStarred={handleToggleStarred}
         onClose={() => setStudioControlsOpen(false)}
         onChangeEditorMode={setEditorMode}
-        onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
-        onSetTheme={(theme) => bridge.setTheme(theme)}
+        onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
+        onSetTheme={(theme) => void vault.setTheme(theme)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -1539,10 +1830,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
           <LectureAssistantPanel
             lectureId={activeLecture.id}
             isCapturing={isCapturing}
-            turns={state.qaTurns}
+            turns={doc.state.qaTurns}
             onAskQuestion={handleAskQuestion}
             onUndoEdit={handleUndoQaEdit}
-            onClearChat={(lectureId) => bridge.clearLectureQa(lectureId)}
+            onClearChat={handleClearQa}
             onSelectCitation={handleSelectCitation}
             queuedQuestion={queuedQuestion}
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
@@ -1554,20 +1845,22 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       <GlobalSearchModal
         open={globalSearchOpen}
         isCompact={isCompact}
-        theme={state.theme}
+        theme={vault.state.theme}
         initialQuery={globalSearchInitialQuery}
-        courses={state.courses}
-        lectures={state.lectures}
-        activeBlocks={state.blocks}
-        searchQuery={state.searchQuery}
-        searchHits={state.searchHits}
+        courses={doc.state.courses}
+        lectures={doc.state.lectures}
+        activeBlocks={doc.state.blocks}
+        searchQuery={doc.state.searchQuery ?? ''}
+        searchHits={doc.state.searchHits ?? []}
         supportsLectureQa={supportsLectureQa}
         onClose={closeGlobalSearch}
-        onSearchChange={(q) => bridge.search(q)}
+        onSearchChange={handleSearchChange}
         onSelectHit={handleSelectSearchHit}
         onSelectCourse={openCourseDetail}
         onAskAiWithQuery={handleAskAiPrompt}
-        onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+        onToggleTheme={() =>
+          void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+        }
       />
 
       <ExportShareModal
@@ -1575,10 +1868,10 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         isCompact={isCompact}
         course={exportCourse}
         lecture={activeLecture}
-        blocks={state.blocks}
+        blocks={doc.state.blocks}
         hasSavedAudio={savedAudioAvailable}
         onClose={() => setExportModalOpen(false)}
-        onExportBridge={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+        onExportBridge={handleExportMarkdown}
         onDownloadAudio={handleDownloadAudio}
       />
 
@@ -1588,7 +1881,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         onClose={handleCloseCourseDialog}
         onSave={(input) => {
           const isEdit = Boolean(input.id);
-          bridge.saveCourse(input);
+          void doc.saveCourse(input);
           pushToast({
             kind: 'success',
             title: isEdit ? 'Course updated' : 'Course created',
@@ -1599,18 +1892,18 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
       <SettingsDialog
         open={settingsOpen}
-        settings={state.settings}
-        theme={state.theme}
-        permissions={state.permissions}
+        settings={redactedSettings}
+        theme={vault.state.theme}
+        permissions={capture.state.permissions}
         studioPreferences={preferences}
-        testConnectionResult={state.testConnectionResult}
+        testConnectionResult={testConnectionResult}
         userProfile={userProfile}
         onClose={handleCloseSettings}
-        onSave={(settings) => bridge.saveSettings(settings)}
+        onSave={handleSaveSettings}
         onSaveStudioPreferences={savePreferences}
-        onTestConnection={(settings) => bridge.testConnection(settings)}
-        onSetTheme={(theme) => bridge.setTheme(theme)}
-        onRequestPermission={(kind) => bridge.requestPermissions(kind)}
+        onTestConnection={handleTestConnection}
+        onSetTheme={(theme) => void vault.setTheme(theme)}
+        onRequestPermission={(kind) => void capture.requestPermissions(kind)}
         onOpenAccount={() => {
           setSettingsOpen(false);
           openWelcomeView();
@@ -1628,7 +1921,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         onConfirmDeleteLecture={(lectureId) => {
           const title = confirmDialog?.type === 'delete-lecture' ? confirmDialog.title : undefined;
           setConfirmDialog(null);
-          bridge.deleteLecture(lectureId);
+          handleDeleteLecture(lectureId);
           pushToast({
             kind: 'info',
             title: 'Lecture deleted',
@@ -1638,7 +1931,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         onConfirmDeleteCourse={(courseId) => {
           const title = confirmDialog?.type === 'delete-course' ? confirmDialog.title : undefined;
           setConfirmDialog(null);
-          bridge.deleteCourse(courseId);
+          handleDeleteCourse(courseId);
           pushToast({
             kind: 'info',
             title: 'Course deleted',
@@ -1650,4 +1943,46 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       <ToastViewport isCompact={isCompact} />
     </div>
   );
+}
+
+function StandaloneWorkspaceShell() {
+  const disposedRef = useRef<WeakSet<HostRuntime>>(new WeakSet());
+  const [runtime, setRuntime] = useState<HostRuntime>(() => createDefaultHostRuntime());
+  const hasToastProvider = useHasToastProvider();
+
+  useEffect(() => {
+    if (disposedRef.current.has(runtime)) {
+      setRuntime(createDefaultHostRuntime());
+      return;
+    }
+    const activeRuntime = runtime;
+    return () => {
+      disposedRef.current.add(activeRuntime);
+      activeRuntime.dispose();
+    };
+  }, [runtime]);
+
+  const content = (
+    <HostRuntimeProvider runtime={runtime}>
+      <WorkspaceShellInner />
+    </HostRuntimeProvider>
+  );
+
+  return hasToastProvider ? content : <ToastProvider>{content}</ToastProvider>;
+}
+
+export function WorkspaceShell(_props: WorkspaceShellProps = {}) {
+  const existingRuntime = useOptionalHostRuntime();
+  const hasToastProvider = useHasToastProvider();
+
+  if (existingRuntime) {
+    return hasToastProvider ? (
+      <WorkspaceShellInner />
+    ) : (
+      <ToastProvider>
+        <WorkspaceShellInner />
+      </ToastProvider>
+    );
+  }
+  return <StandaloneWorkspaceShell />;
 }

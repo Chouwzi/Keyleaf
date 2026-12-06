@@ -13,7 +13,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await page.getByRole('button', { name: 'Settings' }).first().click();
     await page.getByRole('button', { name: 'Test Connection' }).click();
     await expect(page.getByText('Connected (2.1s)')).toBeVisible();
-    await page.getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
 
     if (width < 960 && (await page.getByRole('button', { name: 'Hide sidebar' }).isVisible())) {
       await page.getByRole('button', { name: 'Hide sidebar' }).click();

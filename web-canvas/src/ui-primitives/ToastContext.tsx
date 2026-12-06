@@ -217,6 +217,10 @@ export function useToast(): ToastContextValue {
   return useContext(ToastContext);
 }
 
+export function useHasToastProvider(): boolean {
+  return useContext(ToastContext) !== NOOP_CONTEXT;
+}
+
 export function useToastTimerControl(): ToastTimerControl {
   return useContext(ToastTimerControlContext);
 }

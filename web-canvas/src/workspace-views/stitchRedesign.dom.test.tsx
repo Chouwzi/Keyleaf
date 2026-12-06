@@ -2,7 +2,12 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  type HostRuntime,
+} from '../bridge-client';
 import { ToastProvider } from '../ui-primitives';
 import { USER_PROFILE_STORAGE_KEY, WorkspaceShell } from './index';
 
@@ -10,7 +15,7 @@ import { USER_PROFILE_STORAGE_KEY, WorkspaceShell } from './index';
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let activeBridge: NativeBridge | null = null;
+let activeRuntime: HostRuntime | null = null;
 
 function mockViewportWidth(widthPx: number): void {
   Object.defineProperty(window, 'matchMedia', {
@@ -43,29 +48,31 @@ function mountIntegratedShell(options?: {
   seedDemo?: boolean;
   widthPx?: number;
   searchQuery?: string;
-}): { el: HTMLElement; bridge: NativeBridge } {
+}): { el: HTMLElement; runtime: HostRuntime } {
   mockViewportWidth(options?.widthPx ?? 1440);
   if (options?.searchQuery !== undefined) {
     window.history.replaceState({}, '', options.searchQuery ? `/?${options.searchQuery}` : '/');
   }
-  const adapter = new BrowserMockAdapter({
+  const link = new InMemoryHostLink({
     targetWindow: window,
     autoInstallHook: true,
     seedDemo: options?.seedDemo ?? true,
   });
-  const bridge = new NativeBridge(adapter);
-  activeBridge = bridge;
+  const runtime = createHostRuntime(link);
+  activeRuntime = runtime;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
     root!.render(
-      <ToastProvider>
-        <WorkspaceShell bridge={bridge} />
-      </ToastProvider>,
+      <HostRuntimeProvider runtime={runtime}>
+        <ToastProvider>
+          <WorkspaceShell />
+        </ToastProvider>
+      </HostRuntimeProvider>,
     );
   });
-  return { el: container, bridge };
+  return { el: container, runtime };
 }
 
 function unmountShell(): void {
@@ -75,8 +82,8 @@ function unmountShell(): void {
     });
     root = null;
   }
-  activeBridge?.dispose();
-  activeBridge = null;
+  activeRuntime?.dispose();
+  activeRuntime = null;
   container?.remove();
   container = null;
 }
@@ -182,8 +189,8 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
   });
 
   it('opens Global Search via Ctrl+K, searches notes, and routes an Ask Keyleaf AI prompt into the assistant', async () => {
-    const { el, bridge } = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
-    const askSpy = vi.spyOn(bridge, 'askLectureQuestion');
+    const { el, runtime } = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
+    const submitSpy = vi.spyOn(runtime, 'submit');
 
     // Trigger Ctrl+K globally
     act(() => {
@@ -222,16 +229,21 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
 
     // Global Search modal closed and Ask AI executed the routed prompt
     expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
-    expect(askSpy).toHaveBeenCalledTimes(1);
-    expect(askSpy.mock.calls[0]?.[1]).toBe('Dijkstra');
+    const askCalls = submitSpy.mock.calls.filter(
+      ([op, payload]) =>
+        op === 'notebook.runAssistant' &&
+        (payload as { action?: string }).action === 'ask',
+    );
+    expect(askCalls).toHaveLength(1);
+    expect((askCalls[0]?.[1] as { question?: string }).question).toBe('Dijkstra');
     expect(el.querySelector('[data-workspace-view="lecture"]')).not.toBeNull();
     const inspector = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(inspector.getAttribute('data-inspector-mode')).toBe('ask');
   });
 
   it('opens Export & Share modal, switches tabs, copies and saves notes, and displays live Toast notifications', async () => {
-    const { el, bridge } = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
-    const exportSpy = vi.spyOn(bridge, 'exportMarkdown');
+    const { el, runtime } = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
+    const submitSpy = vi.spyOn(runtime, 'submit');
 
     const courseStrip = el.querySelector('aside[data-layout="top-course-strip"]') as HTMLElement;
     const exportBtn = Array.from(courseStrip.querySelectorAll<HTMLButtonElement>('button')).find(
@@ -278,7 +290,13 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
       await Promise.resolve();
     });
 
-    expect(exportSpy).toHaveBeenCalledWith(expect.any(String), 'clipboard');
+    expect(
+      submitSpy.mock.calls.some(
+        ([op, payload]) =>
+          op === 'notebook.exportMarkdown' &&
+          (payload as { mode?: string }).mode === 'clipboard',
+      ),
+    ).toBe(true);
     expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
 
     const toastViewport = el.querySelector('[data-testid="toast-viewport"]') as HTMLElement;
@@ -304,7 +322,12 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
       saveFileBtn!.click();
     });
 
-    expect(exportSpy).toHaveBeenCalledWith(expect.any(String), 'file');
+    expect(
+      submitSpy.mock.calls.some(
+        ([op, payload]) =>
+          op === 'notebook.exportMarkdown' && (payload as { mode?: string }).mode === 'file',
+      ),
+    ).toBe(true);
     expect(el.querySelector('[data-testid="toast-viewport"]')?.textContent).toContain(
       'Export ready',
     );
@@ -391,11 +414,15 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
   });
 
   it('creates a real blank lecture from Empty State New Blank Note button without duplicating Start Lecture', () => {
-    const { el, bridge } = mountIntegratedShell({ seedDemo: false, widthPx: 1440 });
+    const { el, runtime } = mountIntegratedShell({ seedDemo: false, widthPx: 1440 });
 
     // Create a course to enter no-lecture empty state
     act(() => {
-      bridge.saveCourse({ title: 'Calculus II', colorHex: '#2563EB', glossaryHint: 'Series' });
+      void runtime.submit('notebook.saveCourse', {
+        title: 'Calculus II',
+        colorHex: '#2563EB',
+        glossaryHint: 'Series',
+      });
     });
 
     expect(el.textContent).toContain('No lectures yet');
@@ -433,7 +460,7 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
       blankNoteBtn!.click();
     });
 
-    const snap = bridge.getSnapshot();
+    const snap = runtime.read().document;
     expect(snap.lectures).toHaveLength(1);
     expect(snap.activeLectureId).toBe(snap.lectures[0]!.id);
     expect(snap.lectures[0]!.title).toBe('Untitled Note');

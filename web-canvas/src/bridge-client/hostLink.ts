@@ -454,6 +454,9 @@ export interface HostLink {
   subscribe(listener: (frame: HostToWebFrame) => void): () => void;
   start?(): void;
   dispose?(): void;
+  createBlankLecture?(courseId: string, title?: string): string | null;
+  importAudioFile?(courseId: string, file: File): Promise<string | null>;
+  getAudioBlob?(lectureId: string): Promise<Blob | null>;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

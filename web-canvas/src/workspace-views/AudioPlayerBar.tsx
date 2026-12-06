@@ -1,10 +1,16 @@
 import { useEffect, useState } from 'react';
-import type { AppTheme, PlaybackProgress } from '../bridge-client/types';
+import {
+  useOptionalHostRuntime,
+  type AppTheme,
+  type PlaybackProgress,
+  type PlaybackProjection,
+  type PlaybackTelemetryPayload,
+} from '../bridge-client';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import { CustomButton, CustomSelect, CustomSlider, Icon } from '../ui-primitives';
 
 export type AudioPlayerBarProps = Readonly<{
-  playback: PlaybackProgress;
+  playback: (PlaybackProjection | PlaybackProgress) & { positionMs?: number };
   theme?: AppTheme;
   isCompact?: boolean;
   label?: string;
@@ -38,7 +44,19 @@ export function AudioPlayerBar({
   onChangeSpeed,
   onClose,
 }: AudioPlayerBarProps) {
+  const runtime = useOptionalHostRuntime();
+  const [telemetry, setTelemetry] = useState<PlaybackTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('playback') ?? null,
+  );
   const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!runtime) return;
+    setTelemetry(runtime.getLatestTelemetry('playback'));
+    return runtime.observeTelemetryKind('playback', (payload) => {
+      setTelemetry(payload);
+    });
+  }, [runtime]);
 
   useEffect(() => {
     setScrubPositionMs(null);
@@ -47,8 +65,12 @@ export function AudioPlayerBar({
   if (!playback.lectureId) return null;
 
   const lectureId = playback.lectureId;
-  const duration = Math.max(1000, playback.durationMs);
-  const livePosition = Math.min(duration, Math.max(0, playback.positionMs));
+  const matchedTel = telemetry && telemetry.lectureId === lectureId ? telemetry : null;
+  const duration = Math.max(1000, matchedTel?.durationMs ?? playback.durationMs);
+  const livePosition = Math.min(
+    duration,
+    Math.max(0, matchedTel?.positionMs ?? playback.positionMs ?? 0),
+  );
   const position =
     scrubPositionMs !== null ? Math.min(duration, Math.max(0, scrubPositionMs)) : livePosition;
   const valueText = `${spokenTime(position)} of ${spokenTime(duration)}`;

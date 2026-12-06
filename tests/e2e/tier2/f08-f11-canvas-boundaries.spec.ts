@@ -1,13 +1,15 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptionTelemetry,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
-  makeLiveTranscript,
   makeNoteBlock,
-  makePlaybackProgress,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makePlaybackReset,
+  makePlaybackTelemetry,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -32,33 +34,40 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_math_unclosed',
-            lectureId: lecture.id,
-            type: 'math',
-            contentMd: '$$\\frac{a+b',
-            sortKey: 'a0',
-            status: 'draft',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              block: makeNoteBlock({
+                id: 'blk_math_unclosed',
+                lectureId: lecture.id,
+                type: 'math',
+                contentMd: '$$\\frac{a+b',
+                sortKey: 'a0',
+                status: 'draft',
+                revision: 2,
+              }),
+            },
+            {
+              type: 'insert',
+              block: makeNoteBlock({
+                id: 'blk_inline_unclosed',
+                lectureId: lecture.id,
+                type: 'paragraph',
+                contentMd: 'Complexity is $O(n \\log',
+                sortKey: 'a1',
+                status: 'draft',
+                revision: 2,
+              }),
+            },
+          ],
         },
-        {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_inline_unclosed',
-            lectureId: lecture.id,
-            type: 'paragraph',
-            contentMd: 'Complexity is $O(n \\log',
-            sortKey: 'a1',
-            status: 'draft',
-            revision: 2,
-          }),
-        },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     await expect(page.locator('.ProseMirror')).toContainText('\\frac{a+b');
@@ -77,21 +86,28 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     expect(hasRedErrorColor).toBe(false);
 
     // Complete the math block -> valid KaTeX renders cleanly
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_math_unclosed',
-            lectureId: lecture.id,
-            type: 'math',
-            contentMd: '$$\\frac{a+b}{c}$$',
-            sortKey: 'a0',
-            status: 'stable',
-            revision: 3,
-          }),
+          lectureId: lecture.id,
+          revision: 3,
+          mutations: [
+            {
+              type: 'update',
+              block: makeNoteBlock({
+                id: 'blk_math_unclosed',
+                lectureId: lecture.id,
+                type: 'math',
+                contentMd: '$$\\frac{a+b}{c}$$',
+                sortKey: 'a0',
+                status: 'stable',
+                revision: 3,
+              }),
+            },
+          ],
         },
-      ]),
+        { revision: 3 },
+      ),
     );
 
     await expect(page.locator('.ProseMirror .katex')).toHaveCount(1);
@@ -232,7 +248,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await assertPageZeroJargon(page);
 
     const doneBtn = popover.getByRole('button', { name: /^Done$/i });
-    await driver.drainOutbound();
+    await driver.drainIntents();
     if (await doneBtn.isDisabled()) {
       await expect(doneBtn).toBeDisabled();
     } else {
@@ -241,8 +257,8 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       await expect(popover).toBeVisible();
       await expect(popover.getByText(/Check formula syntax/i)).toBeVisible();
     }
-    const afterDone = await driver.drainOutbound();
-    expect(afterDone.some((m) => m.type === 'UserEditBlock')).toBe(false);
+    const afterDone = await driver.drainIntents();
+    expect(afterDone.some((m) => m.op === 'notebook.editBlock')).toBe(false);
 
     await page.keyboard.press('Escape');
     await expect(popover).toBeHidden();
@@ -299,10 +315,10 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await listbox.getByRole('option', { name: /Python/i }).click();
 
     await codeArea.fill('x = 42');
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await popover.getByRole('button', { name: /^Done$/i }).click();
 
-    const editMsg = await driver.waitForOutbound('UserEditBlock');
+    const editMsg = await driver.waitForIntent('notebook.editBlock');
     expect(editMsg.payload.blockId).toBe('blk_code_edit');
     expect(editMsg.payload.codeLang).toBe('python');
     expect(editMsg.payload.contentMd).toBe('x = 42');
@@ -392,21 +408,28 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       ],
     });
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        { type: 'retract', blockId: 'blk_rm_2', reason: 'correction' },
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'insert',
-          afterBlockId: 'blk_rm_1',
-          block: makeNoteBlock({
-            id: 'blk_rm_new',
-            lectureId: lecture.id,
-            sortKey: 'a0V',
-            contentMd: 'Reduced motion replacement',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            { type: 'retract', blockId: 'blk_rm_2', reason: 'correction' },
+            {
+              type: 'insert',
+              afterBlockId: 'blk_rm_1',
+              block: makeNoteBlock({
+                id: 'blk_rm_new',
+                lectureId: lecture.id,
+                sortKey: 'a0V',
+                contentMd: 'Reduced motion replacement',
+                revision: 2,
+              }),
+            },
+          ],
         },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     const motionAudit = await page.evaluate(() => {
@@ -463,35 +486,42 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
 
     await expect(page.locator('.ProseMirror')).toContainText('GPU paragraph 4');
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'insert',
-          afterBlockId: 'blk_gpu_2',
-          block: makeNoteBlock({
-            id: 'blk_gpu_new',
-            lectureId: lecture.id,
-            sortKey: 'a1V',
-            contentMd: 'Inserted mid-lecture note',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'blk_gpu_2',
+              block: makeNoteBlock({
+                id: 'blk_gpu_new',
+                lectureId: lecture.id,
+                sortKey: 'a1V',
+                contentMd: 'Inserted mid-lecture note',
+                revision: 2,
+              }),
+            },
+            {
+              type: 'update',
+              block: makeNoteBlock({
+                id: 'blk_gpu_3',
+                lectureId: lecture.id,
+                sortKey: 'a2',
+                contentMd: 'Updated GPU paragraph 3',
+                revision: 2,
+              }),
+            },
+            {
+              type: 'retract',
+              blockId: 'blk_gpu_4',
+              reason: 'superseded',
+            },
+          ],
         },
-        {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_gpu_3',
-            lectureId: lecture.id,
-            sortKey: 'a2',
-            contentMd: 'Updated GPU paragraph 3',
-            revision: 2,
-          }),
-        },
-        {
-          type: 'retract',
-          blockId: 'blk_gpu_4',
-          reason: 'superseded',
-        },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     await assertZeroLayoutAnimations(page);
@@ -519,14 +549,21 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
 
     await expect(page.locator('.ProseMirror')).toContainText('Time complexity is O(n^2).');
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'retract',
-          blockId: 'blk_ret_2',
-          reason: 'correction',
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'retract',
+              blockId: 'blk_ret_2',
+              reason: 'correction',
+            },
+          ],
         },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     // During strikethrough/hold window (~250ms), the block remains visible briefly before vanishing
@@ -555,24 +592,31 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       ],
     });
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'replace',
-          retractedBlockId: 'blk_rep_1',
-          reason: 'clarified',
-          replacement: makeNoteBlock({
-            id: 'blk_rep_2',
-            lectureId: lecture.id,
-            sortKey: 'a0',
-            type: 'callout',
-            calloutKind: 'definition',
-            contentMd: 'Comparison sort lower bound is $\\Omega(n \\log n)$.',
-            status: 'stable',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: 'blk_rep_1',
+              reason: 'clarified',
+              replacement: makeNoteBlock({
+                id: 'blk_rep_2',
+                lectureId: lecture.id,
+                sortKey: 'a0',
+                type: 'callout',
+                calloutKind: 'definition',
+                contentMd: 'Comparison sort lower bound is $\\Omega(n \\log n)$.',
+                status: 'stable',
+                revision: 2,
+              }),
+            },
+          ],
         },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     await page.waitForTimeout(1_400);
@@ -608,59 +652,94 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     });
 
     const patches = [
-      makeApplyPatchOps(lecture.id, 2, [
+      makeNotebookDelta(
         {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_burst_2',
-            lectureId: lecture.id,
-            sortKey: 'a1',
-            contentMd: 'Burst transient draft',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              block: makeNoteBlock({
+                id: 'blk_burst_2',
+                lectureId: lecture.id,
+                sortKey: 'a1',
+                contentMd: 'Burst transient draft',
+                revision: 2,
+              }),
+            },
+          ],
         },
-      ]),
-      makeApplyPatchOps(lecture.id, 3, [
+        { revision: 2 },
+      ),
+      makeNotebookDelta(
         {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_burst_1',
-            lectureId: lecture.id,
-            sortKey: 'a0',
-            contentMd: 'Burst base updated',
-            revision: 3,
-          }),
+          lectureId: lecture.id,
+          revision: 3,
+          mutations: [
+            {
+              type: 'update',
+              block: makeNoteBlock({
+                id: 'blk_burst_1',
+                lectureId: lecture.id,
+                sortKey: 'a0',
+                contentMd: 'Burst base updated',
+                revision: 3,
+              }),
+            },
+          ],
         },
-      ]),
-      makeApplyPatchOps(lecture.id, 4, [{ type: 'retract', blockId: 'blk_burst_2' }]),
-      makeApplyPatchOps(lecture.id, 5, [
+        { revision: 3 },
+      ),
+      makeNotebookDelta(
         {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_burst_4',
-            lectureId: lecture.id,
-            sortKey: 'a2',
-            contentMd: 'Burst settled block four',
-            revision: 5,
-          }),
+          lectureId: lecture.id,
+          revision: 4,
+          mutations: [{ type: 'retract', blockId: 'blk_burst_2' }],
         },
-      ]),
-      makeApplyPatchOps(lecture.id, 6, [
+        { revision: 4 },
+      ),
+      makeNotebookDelta(
         {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_burst_5',
-            lectureId: lecture.id,
-            sortKey: 'a3',
-            contentMd: 'Burst settled block five',
-            revision: 6,
-          }),
+          lectureId: lecture.id,
+          revision: 5,
+          mutations: [
+            {
+              type: 'insert',
+              block: makeNoteBlock({
+                id: 'blk_burst_4',
+                lectureId: lecture.id,
+                sortKey: 'a2',
+                contentMd: 'Burst settled block four',
+                revision: 5,
+              }),
+            },
+          ],
         },
-      ]),
+        { revision: 5 },
+      ),
+      makeNotebookDelta(
+        {
+          lectureId: lecture.id,
+          revision: 6,
+          mutations: [
+            {
+              type: 'insert',
+              block: makeNoteBlock({
+                id: 'blk_burst_5',
+                lectureId: lecture.id,
+                sortKey: 'a3',
+                contentMd: 'Burst settled block five',
+                revision: 6,
+              }),
+            },
+          ],
+        },
+        { revision: 6 },
+      ),
     ];
 
     for (const p of patches) {
-      await driver.injectEnvelope(p);
+      await driver.injectFrame(p);
       await page.waitForTimeout(40);
     }
 
@@ -705,56 +784,63 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
 
     const scrollSelector = await findScrollableSelector(page);
     await assertZeroScrollJump(page, scrollSelector, async () => {
-      await driver.injectEnvelope(
-        makeApplyPatchOps(lecture.id, 2, [
+      await driver.injectFrame(
+        makeNotebookDelta(
           {
-            type: 'insert',
-            afterBlockId: 'blk_005',
-            block: makeNoteBlock({
-              id: 'blk_mid_a',
-              lectureId: lecture.id,
-              sortKey: 'a004V',
-              contentMd: 'Mid-document insertion A above reading position.',
-              revision: 2,
-            }),
+            lectureId: lecture.id,
+            revision: 2,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: 'blk_005',
+                block: makeNoteBlock({
+                  id: 'blk_mid_a',
+                  lectureId: lecture.id,
+                  sortKey: 'a004V',
+                  contentMd: 'Mid-document insertion A above reading position.',
+                  revision: 2,
+                }),
+              },
+              {
+                type: 'insert',
+                afterBlockId: 'blk_005',
+                block: makeNoteBlock({
+                  id: 'blk_mid_b',
+                  lectureId: lecture.id,
+                  sortKey: 'a004W',
+                  contentMd: 'Mid-document insertion B above reading position.',
+                  revision: 2,
+                }),
+              },
+              {
+                type: 'insert',
+                block: makeNoteBlock({
+                  id: 'blk_tail_a',
+                  lectureId: lecture.id,
+                  sortKey: 'a029',
+                  contentMd: 'Tail insertion A below viewport.',
+                  revision: 2,
+                }),
+              },
+              {
+                type: 'insert',
+                block: makeNoteBlock({
+                  id: 'blk_tail_b',
+                  lectureId: lecture.id,
+                  sortKey: 'a030',
+                  contentMd: 'Tail insertion B below viewport.',
+                  revision: 2,
+                }),
+              },
+              {
+                type: 'retract',
+                blockId: 'blk_025',
+                reason: 'trimmed',
+              },
+            ],
           },
-          {
-            type: 'insert',
-            afterBlockId: 'blk_005',
-            block: makeNoteBlock({
-              id: 'blk_mid_b',
-              lectureId: lecture.id,
-              sortKey: 'a004W',
-              contentMd: 'Mid-document insertion B above reading position.',
-              revision: 2,
-            }),
-          },
-          {
-            type: 'insert',
-            block: makeNoteBlock({
-              id: 'blk_tail_a',
-              lectureId: lecture.id,
-              sortKey: 'a029',
-              contentMd: 'Tail insertion A below viewport.',
-              revision: 2,
-            }),
-          },
-          {
-            type: 'insert',
-            block: makeNoteBlock({
-              id: 'blk_tail_b',
-              lectureId: lecture.id,
-              sortKey: 'a030',
-              contentMd: 'Tail insertion B below viewport.',
-              revision: 2,
-            }),
-          },
-          {
-            type: 'retract',
-            blockId: 'blk_025',
-            reason: 'trimmed',
-          },
-        ]),
+          { revision: 2 },
+        ),
       );
     });
   });
@@ -771,8 +857,10 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       }),
     );
     const { lecture } = await hydrateActiveLecture(driver, { blocks });
-    await driver.injectEnvelope(
-      makeLiveTranscript(lecture.id, 'Currently discussing amortized cost...', 30_000),
+    await driver.injectFrame(
+      makeCaptionTelemetry(lecture.id, 'Currently discussing amortized cost...', {
+        timestampMs: 30_000,
+      }),
     );
 
     const scrollSelector = await findScrollableSelector(page);
@@ -838,17 +926,17 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     const pm = page.locator('.ProseMirror');
     await expect(pm).toHaveAttribute('contenteditable', 'false');
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await pm.getByText('Read-only lecture theorem.').click();
     await page.keyboard.type('abc');
 
     await expect(pm).toContainText('Read-only lecture theorem.');
     await expect(pm).not.toContainText('abc');
-    const outbound = await driver.drainOutbound();
-    expect(outbound.some((m) => m.type === 'UserEditBlock')).toBe(false);
+    const outbound = await driver.drainIntents();
+    expect(outbound.some((m) => m.op === 'notebook.editBlock')).toBe(false);
 
     await driver.tapTimestampUi('01:05');
-    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
     expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(64_000);
   });
@@ -873,7 +961,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await expect(pm).toHaveAttribute('contenteditable', 'true');
     await pm.getByText('Ghi chú:').first().click();
     await page.keyboard.press('End');
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     const cdp = await page.context().newCDPSession(page);
     try {
@@ -885,16 +973,16 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
         });
       }
 
-      // No premature UserEditBlock during active IME composition
-      const midOutbound = await driver.drainOutbound();
-      expect(midOutbound.some((m) => m.type === 'UserEditBlock')).toBe(false);
+      // No premature notebook.editBlock during active IME composition
+      const midOutbound = await driver.drainIntents();
+      expect(midOutbound.some((m) => m.op === 'notebook.editBlock')).toBe(false);
 
       await cdp.send('Input.insertText', { text: 'đường' });
     } finally {
       await cdp.detach().catch(() => null);
     }
 
-    const editMsg = await driver.waitForOutbound('UserEditBlock');
+    const editMsg = await driver.waitForIntent('notebook.editBlock');
     expect(editMsg.payload.contentMd).toContain('đường');
     expect(editMsg.payload.contentMd).not.toMatch(/đđường|đươơng/);
 
@@ -941,7 +1029,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await page.keyboard.press('End');
     await page.keyboard.type(' Edited!');
 
-    const editMsg = await driver.waitForOutbound('UserEditBlock');
+    const editMsg = await driver.waitForIntent('notebook.editBlock');
     expect(editMsg.payload.contentMd).toContain('Edited!');
 
     await driver.setEditorModeUi('Read');
@@ -965,7 +1053,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await expect(page.locator('.ProseMirror')).toContainText('Anchor block 28');
 
     const scrollSelector = await findScrollableSelector(page);
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     await page.evaluate((sel) => {
       const el = document.querySelector(sel) as HTMLElement;
@@ -973,7 +1061,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       el.dispatchEvent(new Event('scroll', { bubbles: true }));
     }, scrollSelector);
 
-    const anchorMsg = await driver.waitForOutbound('SaveAnchor', 3_000);
+    const anchorMsg = await driver.waitForIntent('notebook.saveAnchor', 3_000);
     expect(anchorMsg.payload.lectureId).toBe(lecture.id);
     expect(anchorMsg.payload.blockId).toMatch(/^blk_\d{3}$/);
   });
@@ -992,7 +1080,11 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       'Hôm nay chúng ta phân tích Red-Black Tree với các phép xoay trái xoay phải để giữ chiều cao cân bằng O(log n) ngay cả khi dữ liệu đầu vào có thứ tự tăng dần hoàn toàn trong thực tế hệ thống cơ sở dữ liệu phân tán quy mô lớn nhiều tầng bộ nhớ đệm.';
     expect(longUtterance.length).toBeGreaterThanOrEqual(220);
 
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, longUtterance, 25_000));
+    await driver.injectFrame(
+      makeCaptionTelemetry(lecture.id, longUtterance, {
+        timestampMs: 25_000,
+      }),
+    );
 
     const stripText = page
       .locator('[data-testid="live-transcript-text"]')
@@ -1032,10 +1124,14 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await hydrateActiveLecture(driver, {
       lectures: [completedLecture],
       activeLectureId: completedLecture.id,
-      audioStatus: makeAudioStatus({
+      capture: {
         lectureId: completedLecture.id,
         captureState: 'IDLE',
-      }),
+      },
+      captureTelemetry: {
+        lectureId: completedLecture.id,
+        captureState: 'IDLE',
+      },
     });
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.liveHearingIdle)).toBeHidden();
@@ -1043,23 +1139,34 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
 
     // Switch to active RECORDING lecture
     const liveLecture = makeLecture({ id: 'lec_live', status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [makeCourse()],
-        activeCourseId: 'course_cs101',
-        lectures: [liveLecture],
-        activeLectureId: liveLecture.id,
-        blocks: [],
-        revision: 2,
-        audioStatus: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
           lectureId: liveLecture.id,
           captureState: 'RECORDING',
-        }),
+        },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: liveLecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 3_000,
       }),
-    );
-    await driver.injectEnvelope(
-      makeLiveTranscript(liveLecture.id, 'Now recording live speech', 3_000),
-    );
+      makeNotebookReset(
+        {
+          courses: [makeCourse()],
+          activeCourseId: 'course_cs101',
+          lectures: [liveLecture],
+          activeLectureId: liveLecture.id,
+          blocks: [],
+          revision: 2,
+        },
+        { generation: 2 },
+      ),
+      makeCaptionTelemetry(liveLecture.id, 'Now recording live speech', {
+        timestampMs: 3_000,
+      }),
+    ]);
     await expect(page.getByText('Now recording live speech')).toBeVisible();
   });
 
@@ -1072,7 +1179,11 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.liveHearingIdle)).toBeVisible();
     await expect(page.getByText(APPROVED_CONTROL_TEXT.emptyLectureListening)).toBeVisible();
 
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, '   \t  ', 5_000));
+    await driver.injectFrame(
+      makeCaptionTelemetry(lecture.id, '   \t  ', {
+        timestampMs: 5_000,
+      }),
+    );
     await expect(page.getByText(APPROVED_CONTROL_TEXT.liveHearingIdle)).toBeVisible();
     await assertPageZeroJargon(page);
   });
@@ -1083,7 +1194,8 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver, {
       lectures: [makeLecture({ status: 'PAUSED', durationMs: 90_000 })],
-      audioStatus: makeAudioStatus({ captureState: 'PAUSED', elapsedMs: 20_000 }),
+      capture: { captureState: 'PAUSED' },
+      captureTelemetry: { captureState: 'PAUSED', elapsedMs: 20_000 },
       blocks: [
         makeNoteBlock({
           id: 'blk_bar_1',
@@ -1095,22 +1207,25 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
       ],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.tapTimestampUi('00:12');
-    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
     expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(11_000);
 
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 90_000,
+        isPlaying: true,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 12_000,
         durationMs: 90_000,
         isPlaying: true,
       }),
-    });
+    ]);
 
     await expect(page.getByRole('slider', { name: /Audio position/i })).toBeVisible();
     await expect(page.getByLabel('Live audio text')).toBeHidden();
@@ -1130,22 +1245,24 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     }
   });
 
-  test('F11-T2-22 [UX-1/UX-2]: Live Hearing Strip chrome, aria-label, and SVG icon pass zero-jargon and zero-emoji DOM checks', async ({
+  test('F11-T2-22 [UX-1/UX-2]: Live Hearing Strip chrome, aria-label, and sound visualizer pass zero-jargon and zero-emoji DOM checks', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
 
     // Even when spoken lecture content contains technical terms, chrome/aria-labels remain jargon-free
-    await driver.injectEnvelope(
-      makeLiveTranscript(lecture.id, 'Silero VAD chunk outbox explained in class', 9_000),
+    await driver.injectFrame(
+      makeCaptionTelemetry(lecture.id, 'Silero VAD chunk outbox explained in class', {
+        timestampMs: 9_000,
+      }),
     );
     await expect(page.getByText(/Silero VAD chunk outbox/i)).toBeVisible();
 
-    const stripSvgCount = await page
-      .locator('[aria-label*="Live audio" i] svg, [data-testid="live-transcript-text"]')
-      .count();
-    expect(stripSvgCount).toBeGreaterThanOrEqual(1);
+    await expect(
+      page.locator('[aria-label*="Live audio" i] canvas[data-testid="fluid-sound-visualizer"]'),
+    ).toBeVisible();
+    await expect(page.locator('[data-testid="live-transcript-text"]')).toBeVisible();
 
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);

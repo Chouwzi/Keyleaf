@@ -1,5 +1,9 @@
-import type { AudioCaptureMode } from '../bridge-client/transport';
-import type { AppTheme, Course, Lecture } from '../bridge-client/types';
+import type {
+  AppTheme,
+  CaptureSourceOption,
+  Course,
+  Lecture,
+} from '../bridge-client';
 import type { EditorMode } from '../living-editor';
 import {
   CustomButton,
@@ -24,14 +28,14 @@ export type MobileStudioControlsSheetProps = Readonly<{
   isCapturing: boolean;
   editorMode: EditorMode;
   isStarred?: boolean;
-  supportsMeetingAudio: boolean;
-  captureMode: AudioCaptureMode;
+  captureSources?: readonly CaptureSourceOption[];
+  activeSourceId?: string;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   onToggleStarred?: (lectureId: string) => void;
   onClose: () => void;
   onChangeEditorMode: (mode: EditorMode) => void;
-  onChangeCaptureMode: (mode: AudioCaptureMode) => void;
+  onSelectSource?: (sourceId: string) => void;
   onSetTheme: (theme: AppTheme) => void;
   onOpenSettings: () => void;
 }>;
@@ -44,17 +48,21 @@ export function MobileStudioControlsSheet({
   isCapturing,
   editorMode,
   isStarred = false,
-  supportsMeetingAudio,
-  captureMode,
+  captureSources = [],
+  activeSourceId,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
   onToggleStarred,
   onClose,
   onChangeEditorMode,
-  onChangeCaptureMode,
+  onSelectSource,
   onSetTheme,
   onOpenSettings,
 }: MobileStudioControlsSheetProps) {
+  const showSourcePicker =
+    !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
+
   return (
     <CustomDialog
       open={open}
@@ -84,20 +92,17 @@ export function MobileStudioControlsSheet({
             </CustomButton>
           </div>
         ) : null}
-        {!isCapturing && activeCourse && supportsMeetingAudio ? (
+        {showSourcePicker ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
               Audio Source
             </span>
-            <SegmentedControl<'mic' | 'meeting'>
+            <SegmentedControl<string>
               ariaLabel="Audio source"
-              value={captureMode}
-              onChange={onChangeCaptureMode}
+              value={selectedSourceId}
+              onChange={onSelectSource!}
               className="w-full"
-              options={[
-                { value: 'mic', label: 'Microphone' },
-                { value: 'meeting', label: 'Online meeting' },
-              ]}
+              options={captureSources.map((src) => ({ value: src.id, label: src.label }))}
             />
           </div>
         ) : null}

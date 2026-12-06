@@ -82,12 +82,18 @@ export {
 export {
   DefaultHostRuntime,
   HostRuntimeProvider,
+  createDefaultHostLink,
+  createDefaultHostRuntime,
   createHostRuntime,
+  useCaptionTelemetry,
   useCaptureFacet,
+  useCaptureTelemetry,
   useDocumentFacet,
   useHostCapabilities,
   useHostRuntime,
+  useOptionalHostRuntime,
   usePlaybackFacet,
+  usePlaybackTelemetry,
   useVaultFacet,
   type CaptureFacet,
   type DefaultHostRuntimeOptions,
@@ -99,27 +105,45 @@ export {
   type VaultFacet,
 } from './hostRuntime';
 export {
+  InMemoryNotebookPersistence,
+  NOTEBOOK_SCHEMA_VERSION,
+  NotebookStore,
+  betweenSortKey,
+  createDemoNotebookDataset,
+  foldVietnameseText,
+  migrateBlocksToBase62,
+  nextFractionalSortKey,
+  normalizeStudioPreferences,
+  type NotebookPersistedSnapshot,
+  type NotebookPersistenceAdapter,
+  type NotebookPersistenceDefaults,
+  type NotebookPersistenceLoadResult,
+  type NotebookStoreOptions,
+  type NotebookStoredSecrets,
+} from './notebookStore';
+export {
+  InMemoryHostLink,
+  type InMemoryHostLinkOptions,
+  type InMemoryHostMockHook,
+} from './inMemoryHostLink';
+export {
+  BrowserLiveHostLink,
+  PINNED_MEET_EXTENSION_ID,
+  PINNED_MEET_EXTENSION_ORIGIN,
+  parseMeetCaptionMessage,
+  resolveAllowedMeetExtensionOrigins,
+  type BrowserLiveHostLinkOptions,
+  type ParsedMeetCaptionLine,
+} from './browserLiveHostLink';
+export {
   ANDROID_HOST_LINK_GLOBAL,
   AndroidHostLink,
-  HostLinkLegacyTransportAdapter,
   getAndroidWebMessageObject,
   hasAndroidHostLink,
   type AndroidHostLinkOptions,
   type AndroidWebMessageObject,
 } from './androidHostLink';
 export type { TransportPort } from './transport';
-export { WebMessagePortAdapter, type WebMessagePortAdapterOptions } from './webMessagePortAdapter';
-export {
-  BrowserMockAdapter,
-  type BrowserMockAdapterOptions,
-  type BrowserMockHook,
-} from './browserMockAdapter';
-export {
-  NativeBridge,
-  createDefaultTransport,
-  type BridgeState,
-  type PatchListener,
-} from './nativeBridge';
 export {
   publishAcousticFrame,
   resetAcousticFeed,
@@ -133,3 +157,9 @@ export {
   type QaStreamPhase,
   type QaStreamState,
 } from './live-browser/pcTutorChat';
+export type {
+  AudioCaptureMode,
+  QaCitation,
+  QaTurn,
+  RefinementStatus,
+} from './transport';
