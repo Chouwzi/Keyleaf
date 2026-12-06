@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import type { NoteBlock } from '../types';
-import { isOpenConstructBlock, stitchOverlappingTranscript } from './pcAiPipeline';
+import { describe, expect, it, vi } from 'vitest';
+import type { KotlinToWebMessage, NoteBlock } from '../types';
+import { BrowserLiveAdapter } from './browserLiveAdapter';
+import {
+  isOpenConstructBlock,
+  parseAiPatchJson,
+  stitchOverlappingTranscript,
+} from './pcAiPipeline';
 import { encodePcm16Wav, VadChunkSegmenter } from './pcAudioEngine';
 import {
   buildCompactLiveUserContext,
@@ -8,6 +13,8 @@ import {
   coalesceQueuedWavChunks,
   resolveAliasedOps,
 } from './pcContextOptimizer';
+import { runWindowedConsolidation } from './pcLectureRefiner';
+import { applySanitizedOpsToBlocks } from './pcMediaAndExport';
 import {
   buildConsolidationSystemPrompt,
   buildLiveSystemPrompt,
@@ -15,6 +22,7 @@ import {
   DEFAULT_NOTE_PREFERENCES,
   readStoredNotePreferences,
 } from './pcPromptRecipes';
+import { PcNotebookStore } from './pcStorage';
 
 function makeBlock(overrides: Partial<NoteBlock> & { id: string; contentMd: string }): NoteBlock {
   return {
@@ -359,5 +367,521 @@ describe('Task 4: Prefix-Cache Context Compaction, Aliasing, WAV Coalescing & Ba
       getItem: () => JSON.stringify({ summaryStyle: 'auto', capturePace: 'invalid_pace' }),
     } as unknown as Storage;
     expect(readStoredNotePreferences(badStorage).capturePace).toBe('balanced');
+  });
+});
+
+function makeMemStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() { return map.size; },
+    clear: () => map.clear(),
+    getItem: (k: string) => map.get(k) ?? null,
+    key: (idx: number) => Array.from(map.keys())[idx] ?? null,
+    removeItem: (k: string) => { map.delete(k); },
+    setItem: (k: string, v: string) => { map.set(k, v); },
+  };
+}
+
+describe('Task 5: Pipeline Integration — Visual Aliases, WAV Coalescing, Alias Round-Trip, Filler Suppression & Visual Stub CAS', () => {
+  it('normalizes table/svg/diagram/chart AI type aliases in parseAiPatchJson and guards isOpenConstructBlock for complete SVG & Chart JSON', () => {
+    const parsed = parseAiPatchJson(
+      JSON.stringify({
+        verbatim_heard: 'Bảng so sánh và biểu đồ.',
+        no_lecture_content: false,
+        ops: [
+          {
+            op: 'append_block',
+            type: 'table',
+            content_md: '| Thuật toán | Tối ưu |\n| --- | --- |\n| A* | Có |',
+          },
+          {
+            op: 'append_block',
+            type: 'markdown_table',
+            content_md: '| A | B |\n| --- | --- |\n| 1 | 2 |',
+          },
+          {
+            op: 'append_block',
+            type: 'diagram',
+            content_md: "<svg viewBox='0 0 200 100'><rect x='10' y='10' width='80' height='40'/></svg>",
+          },
+          {
+            op: 'append_block',
+            type: 'svg',
+            content_md: '{"chartType":"bar","labels":["A"],"series":[{"name":"S","values":[1]}]}',
+          },
+          {
+            op: 'append_block',
+            type: 'chart',
+            content_md: '{"chartType":"line","labels":["T1","T2"],"series":[{"name":"Loss","values":[0.8,0.3]}]}',
+          },
+          {
+            op: 'append_block',
+            type: 'chart',
+            content_md: "<svg viewBox='0 0 100 100'><circle cx='50' cy='50' r='20'/></svg>",
+          },
+        ],
+      }),
+    );
+
+    expect(parsed.ops).toHaveLength(6);
+    expect(parsed.ops[0]!.type).toBe('paragraph');
+    expect(parsed.ops[0]!.codeLang).toBeNull();
+    expect(parsed.ops[1]!.type).toBe('paragraph');
+    expect(parsed.ops[2]!.type).toBe('code');
+    expect(parsed.ops[2]!.codeLang).toBe('svg');
+    expect(parsed.ops[3]!.type).toBe('code');
+    expect(parsed.ops[3]!.codeLang).toBe('chart');
+    expect(parsed.ops[4]!.type).toBe('code');
+    expect(parsed.ops[4]!.codeLang).toBe('chart');
+    expect(parsed.ops[5]!.type).toBe('code');
+    expect(parsed.ops[5]!.codeLang).toBe('svg');
+
+    // Complete SVG and valid chart JSON must NOT be treated as open constructs
+    expect(
+      isOpenConstructBlock(
+        makeBlock({
+          id: 'b_svg_done',
+          type: 'code',
+          codeLang: 'svg',
+          contentMd: "<svg viewBox='0 0 200 100'><text x='10' y='20'>f(n) = {g(n)</text></svg>",
+          status: 'draft',
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isOpenConstructBlock(
+        makeBlock({
+          id: 'b_svg_open',
+          type: 'code',
+          codeLang: 'svg',
+          contentMd: "<svg viewBox='0 0 200 100'><circle cx='20'",
+          status: 'draft',
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isOpenConstructBlock(
+        makeBlock({
+          id: 'b_chart_done',
+          type: 'code',
+          codeLang: 'chart',
+          contentMd: LARGE_CHART,
+          status: 'draft',
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isOpenConstructBlock(
+        makeBlock({
+          id: 'b_chart_open',
+          type: 'code',
+          codeLang: 'chart',
+          contentMd: '{"chartType":"bar","labels":["A"',
+          status: 'draft',
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it('coalesces backlogged 16kHz WAV chunks in BrowserLiveAdapter so 3 queued chunks trigger only 2 completeAudioChunk calls', async () => {
+    let emitChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    const receivedCalls: Array<{ ctx: string; wavBytes: Uint8Array }> = [];
+    const completeAudioChunk = vi.fn(async (_s, _sys, ctx: string, wavBytes: Uint8Array) => {
+      receivedCalls.push({ ctx, wavBytes });
+      if (receivedCalls.length === 1) {
+        await firstGate;
+      }
+      return {
+        rawContent: JSON.stringify({
+          verbatim_heard: `Đoạn ${receivedCalls.length}`,
+          no_lecture_content: false,
+          ops: [{ op: 'append_block', type: 'bullet', content_md: `Ý số ${receivedCalls.length}` }],
+        }),
+        latencyMs: 25,
+      };
+    });
+
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk,
+        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 }),
+      },
+    });
+
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    const course = store.saveCourse({ title: 'AI', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Session 1' } });
+    await vi.waitFor(() => expect(emitChunk).not.toBeNull());
+
+    // Enqueue 3 real 16kHz WAV chunks back-to-back while chunk 1 awaits firstGate
+    emitChunk!(makeSineWav(5000, 220), 0, 5000);
+    await vi.waitFor(() => expect(receivedCalls).toHaveLength(1));
+    emitChunk!(makeSineWav(5140, 330), 4360, 9500);
+    emitChunk!(makeSineWav(5140, 440), 8860, 14_000);
+
+    releaseFirst();
+    await vi.waitFor(() => expect(store.getBlocks(store.getActiveLectureId())).toHaveLength(2));
+
+    // Chunks 2 & 3 merged into ONE call -> 2 total API calls instead of 3!
+    expect(completeAudioChunk).toHaveBeenCalledTimes(2);
+    expect(receivedCalls[1]!.ctx).toContain('CLIP_WINDOW_MS: 4360..14000');
+    // Merged duration 9640ms = 154,240 PCM samples (stripped 640ms overlap!)
+    expect((receivedCalls[1]!.wavBytes.byteLength - 44) / 2).toBe(Math.round(9.64 * 16_000));
+    adapter.dispose();
+  });
+
+  it('round-trips short block aliases (b1 -> blk_...) across live chunks in BrowserLiveAdapter', async () => {
+    let emitChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+    const seenContexts: string[] = [];
+    let call = 0;
+
+    const completeAudioChunk = vi.fn(async (_s, _sys, ctx: string) => {
+      seenContexts.push(ctx);
+      call += 1;
+      if (call === 1) {
+        return {
+          rawContent: JSON.stringify({
+            verbatim_heard: 'Trung Đức trả lời mê-ca-nô.',
+            no_lecture_content: false,
+            ops: [{ op: 'append_block', type: 'bullet', content_md: 'Đáp án nghe tạm: mê-ca-nô' }],
+          }),
+          latencyMs: 15,
+        };
+      }
+      return {
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Đáp án chính xác là Methadone.',
+          no_lecture_content: false,
+          ops: [
+            { op: 'update_block', target_id: 'b1', type: 'bullet', content_md: 'Đáp án chính xác: **Methadone**.' },
+            { op: 'retract_block', target_id: 'b99', reason: 'Nonexistent alias drops cleanly' },
+          ],
+        }),
+        latencyMs: 15,
+      };
+    });
+
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk,
+        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 }),
+      },
+    });
+
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    const course = store.saveCourse({ title: 'Olympia', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Session 1' } });
+    await vi.waitFor(() => expect(emitChunk).not.toBeNull());
+    const lecId = store.getActiveLectureId()!;
+
+    emitChunk!(new Uint8Array([1, 2]), 0, 4000);
+    await vi.waitFor(() => expect(store.getBlocks(lecId)).toHaveLength(1));
+    const realId = store.getBlocks(lecId)[0]!.id;
+
+    emitChunk!(new Uint8Array([3, 4]), 3400, 8000);
+    await vi.waitFor(() => expect(store.getBlocks(lecId)[0]!.contentMd).toContain('Methadone'));
+
+    expect(seenContexts[1]).toContain('[b1 bullet]');
+    expect(seenContexts[1]).not.toContain(realId);
+    expect(store.getBlocks(lecId)).toHaveLength(1);
+    expect(store.getBlocks(lecId)[0]!.id).toBe(realId);
+    adapter.dispose();
+  });
+
+  it('strictly honors no_lecture_content:true (0 blocks, 0 FactCoverageLedger entries) while rescuing no_lecture_content:false with empty ops', async () => {
+    let emitChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+    let capturedConsolidatePayload = '';
+
+    const completeAudioChunk = vi
+      .fn()
+      .mockResolvedValueOnce({
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Thì đấy là cái giải về thuật toán A*.',
+          no_lecture_content: true,
+          ops: [],
+        }),
+        latencyMs: 15,
+      })
+      .mockResolvedValueOnce({
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Thuật toán A* mở rộng đỉnh có tổng chi phí nhỏ nhất.',
+          no_lecture_content: false,
+          ops: [],
+        }),
+        latencyMs: 15,
+      });
+
+    const consolidateDrafts = vi.fn(async (_s, _sys, payloadJson: string) => {
+      capturedConsolidatePayload = payloadJson;
+      return { rawContent: '{"ops":[]}', latencyMs: 10 };
+    });
+
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk,
+        consolidateDrafts,
+      },
+    });
+
+    const events: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => events.push(m));
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    const course = store.saveCourse({ title: 'AI', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'A*' } });
+    await vi.waitFor(() => expect(emitChunk).not.toBeNull());
+    const lecId = store.getActiveLectureId()!;
+
+    // 1. 9-word filler with no_lecture_content: true -> 0 ApplyPatchOps, 0 blocks, 0 ledger pollution
+    emitChunk!(new Uint8Array([1, 2]), 0, 3000);
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'LiveTranscript')).toBe(true));
+    expect(events.filter((e) => e.type === 'ApplyPatchOps')).toHaveLength(0);
+    expect(store.getBlocks(lecId)).toHaveLength(0);
+
+    // 2. Substantive sentence with no_lecture_content: false & ops: [] -> rescued as draft paragraph + ledger recorded
+    emitChunk!(new Uint8Array([3, 4]), 3000, 8000);
+    await vi.waitFor(() => expect(store.getBlocks(lecId)).toHaveLength(1));
+    expect(store.getBlocks(lecId)[0]!.contentMd).toContain('tổng chi phí nhỏ nhất');
+
+    // StopLecture -> Pass 3 payload transcript_window must NOT contain the filtered no_lecture_content filler!
+    adapter.send({ type: 'StopLecture', payload: { lectureId: lecId } });
+    await vi.waitFor(() => expect(consolidateDrafts).toHaveBeenCalledTimes(1));
+    expect(capturedConsolidatePayload).toContain('tổng chi phí nhỏ nhất');
+    expect(capturedConsolidatePayload).not.toContain('Thì đấy là cái giải');
+    adapter.dispose();
+  });
+
+  it('enforces minDrafts=3 on idle silence and 25s cooldown on end-of-drain opportunistic Pass 2', async () => {
+    let emitChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+    let emitIdle: ((ms: number) => void) | null = null;
+    let callIdx = 0;
+
+    const completeAudioChunk = vi.fn(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return {
+          rawContent: JSON.stringify({
+            verbatim_heard: 'Hai ý nháp ban đầu.',
+            no_lecture_content: false,
+            ops: [
+              { op: 'append_block', type: 'bullet', content_md: 'Nháp 1' },
+              { op: 'append_block', type: 'bullet', content_md: 'Nháp 2' },
+            ],
+          }),
+          latencyMs: 10,
+        };
+      }
+      if (callIdx === 2) {
+        return {
+          rawContent: JSON.stringify({
+            verbatim_heard: 'Thêm ý nháp thứ ba.',
+            no_lecture_content: false,
+            ops: [{ op: 'append_block', type: 'bullet', content_md: 'Nháp 3' }],
+          }),
+          latencyMs: 10,
+        };
+      }
+      return {
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Thêm ba ý nháp nữa.',
+          no_lecture_content: false,
+          ops: [
+            { op: 'append_block', type: 'bullet', content_md: 'Nháp 4' },
+            { op: 'append_block', type: 'bullet', content_md: 'Nháp 5' },
+            { op: 'append_block', type: 'bullet', content_md: 'Nháp 6' },
+          ],
+        }),
+        latencyMs: 10,
+      };
+    });
+
+    const consolidateDrafts = vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 });
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        emitIdle = (ms) => cb.onIdleSilence(ms);
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts },
+    });
+
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+    const course = store.saveCourse({ title: 'AI', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Cooldown' } });
+    await vi.waitFor(() => expect(emitChunk).not.toBeNull());
+    const lecId = store.getActiveLectureId()!;
+
+    // 2 drafts (< 3) -> idle silence must NOT trigger Pass 2
+    emitChunk!(new Uint8Array([1, 2]), 0, 4000);
+    await vi.waitFor(() => expect(store.getBlocks(lecId)).toHaveLength(2));
+    emitIdle!(5200);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(consolidateDrafts).toHaveBeenCalledTimes(0);
+
+    // 3rd draft arrives -> idle silence DOES trigger Pass 2 (and records lastConsolidationAtMs)
+    emitChunk!(new Uint8Array([3, 4]), 4000, 8000);
+    await vi.waitFor(() => expect(store.getBlocks(lecId)).toHaveLength(3));
+    emitIdle!(5200);
+    await vi.waitFor(() => expect(consolidateDrafts).toHaveBeenCalledTimes(1));
+
+    // Immediately (< 25s later), 3 more drafts arrive (total 6 drafts < 8) -> end-of-drain Pass 2 skipped by 25s cooldown!
+    emitChunk!(new Uint8Array([5, 6]), 8000, 12_000);
+    await vi.waitFor(() => expect(store.getBlocks(lecId)).toHaveLength(6));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(consolidateDrafts).toHaveBeenCalledTimes(1);
+
+    // After 25s elapse, another chunk ending drain with 6..7 drafts DOES trigger end-of-drain Pass 2!
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 26_000);
+    completeAudioChunk.mockResolvedValueOnce({
+      rawContent: JSON.stringify({
+        verbatim_heard: 'Cập nhật nhẹ.',
+        no_lecture_content: false,
+        ops: [{ op: 'update_block', target_id: 'b1', type: 'bullet', content_md: 'Nháp 1 (đã sửa)' }],
+      }),
+      latencyMs: 10,
+    });
+    emitChunk!(new Uint8Array([7, 8]), 12_000, 16_000);
+    await vi.waitFor(() => expect(consolidateDrafts).toHaveBeenCalledTimes(2));
+    nowSpy.mockRestore();
+    adapter.dispose();
+  });
+
+  it('stubs large stable SVG lookback blocks in runWindowedConsolidation and rejects AI attempts to overwrite stubbed visual IDs via CAS exclusion', async () => {
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const course = store.saveCourse({ title: 'AI', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'A* Visual CAS');
+
+    store.setBlocks(lecture.id, [
+      makeBlock({
+        id: 'blk_stable_svg',
+        lectureId: lecture.id,
+        sortKey: 'a0001',
+        type: 'code',
+        codeLang: 'svg',
+        contentMd: LARGE_SVG,
+        status: 'stable',
+        revision: 3,
+      }),
+      makeBlock({
+        id: 'blk_d1',
+        lectureId: lecture.id,
+        sortKey: 'a0002',
+        type: 'bullet',
+        contentMd: 'Ý nháp 1 về heuristic.',
+        status: 'draft',
+        revision: 4,
+      }),
+      makeBlock({
+        id: 'blk_d2',
+        lectureId: lecture.id,
+        sortKey: 'a0003',
+        type: 'bullet',
+        contentMd: 'Ý nháp 2 về tính tối ưu.',
+        status: 'draft',
+        revision: 5,
+      }),
+    ]);
+
+    let sentPayload = '';
+    const consolidateDrafts = vi.fn(async (_s, _sys, payloadJson: string) => {
+      sentPayload = payloadJson;
+      return {
+        rawContent: JSON.stringify({
+          ops: [
+            // Mischievous AI tries to overwrite the stubbed SVG block with stub text!
+            {
+              op: 'update_block',
+              target_id: 'blk_stable_svg',
+              type: 'code',
+              code_lang: 'svg',
+              content_md: '<visual preserved (svg): A* Search Graph>',
+              target_status: 'stable',
+            },
+            {
+              op: 'update_block',
+              target_id: 'blk_d1',
+              type: 'bullet',
+              content_md: 'Heuristic $h(n)$ khả chấp đảm bảo tối ưu.',
+              target_status: 'stable',
+            },
+          ],
+        }),
+        latencyMs: 25,
+      };
+    });
+
+    const applied = await runWindowedConsolidation(
+      lecture.id,
+      {
+        store,
+        aiClient: { testConnection: vi.fn(), completeAudioChunk: vi.fn(), consolidateDrafts },
+        commitSanitizedOps: (lecId, ops) => {
+          const { blocks } = applySanitizedOpsToBlocks(lecId, store.getBlocks(lecId), store.getRevision() + 1, ops);
+          store.setBlocks(lecId, blocks);
+        },
+        onStatusUpdate: vi.fn(),
+        onHydrate: vi.fn(),
+        onToast: vi.fn(),
+        isDisposed: () => false,
+      },
+      { onlyDrafts: true, minCandidates: 2 },
+    );
+
+    expect(applied).toBe(1);
+    expect(sentPayload).not.toContain('<marker');
+    expect(sentPayload).toContain('A* Search Graph');
+
+    const finalBlocks = store.getBlocks(lecture.id);
+    // Full original SVG preserved untouched!
+    expect(finalBlocks.find((b) => b.id === 'blk_stable_svg')?.contentMd).toBe(LARGE_SVG);
+    // Valid draft update succeeded!
+    expect(finalBlocks.find((b) => b.id === 'blk_d1')?.contentMd).toContain('Heuristic $h(n)$');
   });
 });

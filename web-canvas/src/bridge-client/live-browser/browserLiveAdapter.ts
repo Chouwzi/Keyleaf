@@ -3,8 +3,8 @@ import type {
   AudioStatusPayload, BlockDelta, KotlinToWebMessage, NoteBlock, PermissionStatus, WebToKotlinMessage,
 } from '../types';
 import {
-  buildLiveSystemPrompt, buildLiveUserContext, parseAiPatchJson, PcAiClient, type PcAiClientLike,
-  sanitizeAiOps, type SanitizedPcOp, stitchOverlappingTranscript,
+  buildLiveSystemPrompt, buildLiveUserContext, coalesceQueuedWavChunks, parseAiPatchJson, PcAiClient,
+  type PcAiClientLike, resolveAliasedOps, sanitizeAiOps, type SanitizedPcOp, stitchOverlappingTranscript,
 } from './pcAiPipeline';
 import {
   type BrowserAudioSession, type BrowserAudioSessionFactory, createRealBrowserAudioSession,
@@ -57,6 +57,7 @@ export class BrowserLiveAdapter implements TransportPort {
   private activeDrain: Promise<void> | null = null;
   private consolidating = false;
   private activeConsolidation: Promise<void> | null = null;
+  private lastConsolidationAtMs = 0;
   private pendingIdleConsolidationLectureId: string | null = null;
   private sseCaptionLockUntilMs = 0;
   private disposed = false;
@@ -231,11 +232,7 @@ export class BrowserLiveAdapter implements TransportPort {
     }
   }
 
-  private async handleStartLecture(
-    courseId: string,
-    title: string | null,
-    requestId: string | null,
-  ): Promise<void> {
+  private async handleStartLecture(courseId: string, title: string | null, requestId: string | null): Promise<void> {
     if (this.recordingLectureId) await this.stopRecordingSession(this.recordingLectureId, false);
     this.player.reset();
     this.sseCaptionLockUntilMs = 0;
@@ -267,7 +264,7 @@ export class BrowserLiveAdapter implements TransportPort {
       onIdleSilence: (silenceMs) => {
         if (silenceMs < 5000) return;
         if (this.drainingQueue || this.consolidating) this.pendingIdleConsolidationLectureId = lecture.id;
-        else void this.tryIdleConsolidation(lecture.id, 2);
+        else void this.tryIdleConsolidation(lecture.id, 3);
       },
       onInterimSpeech: (interimText) => {
         if (this.recordingLectureId !== lecture.id || this.audioStatus.captureState !== 'RECORDING') return;
@@ -442,13 +439,10 @@ export class BrowserLiveAdapter implements TransportPort {
   private async runDrainLoop(): Promise<void> {
     let lastProcessedLectureId: string | null = null;
     while (this.chunkQueue.length > 0 && !this.disposed) {
-      const chunk = this.chunkQueue[0]!;
+      const { merged: chunk, consumedCount } = coalesceQueuedWavChunks(this.chunkQueue);
       lastProcessedLectureId = chunk.lectureId;
       const lecture = this.store.getLectures().find((l) => l.id === chunk.lectureId);
-      if (!lecture) {
-        this.chunkQueue.shift();
-        continue;
-      }
+      if (!lecture) { this.chunkQueue.splice(0, consumedCount); continue; }
 
       const settings = this.store.getSettings();
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
@@ -459,22 +453,14 @@ export class BrowserLiveAdapter implements TransportPort {
 
       try {
         const raw = await this.aiClient.completeAudioChunk(
-          settings,
-          systemPrompt,
-          ctx.userContext,
-          chunk.wavBytes,
+          settings, systemPrompt, ctx.userContext, chunk.wavBytes,
           (partialVerbatim) => {
             if (this.disposed) return;
             this.sseCaptionLockUntilMs = Date.now() + 1800;
             const prevFinal = this.lastChunkFinalTranscript.get(chunk.lectureId) ?? '';
-            const display = prevFinal
-              ? stitchOverlappingTranscript(prevFinal, partialVerbatim)
-              : partialVerbatim.trim();
+            const display = prevFinal ? stitchOverlappingTranscript(prevFinal, partialVerbatim) : partialVerbatim.trim();
             if (display.length > 0) {
-              this.emit({
-                type: 'LiveTranscript', requestId: null,
-                payload: { lectureId: chunk.lectureId, text: display, timestampMs: chunk.endMs },
-              });
+              this.emit({ type: 'LiveTranscript', requestId: null, payload: { lectureId: chunk.lectureId, text: display, timestampMs: chunk.endMs } });
             }
           },
         );
@@ -487,19 +473,19 @@ export class BrowserLiveAdapter implements TransportPort {
           this.lastChunkFinalTranscript.set(chunk.lectureId, heard);
           this.sseCaptionLockUntilMs = Date.now() + 3500;
           this.recentTranscripts.set(chunk.lectureId, [...transcripts, displayHeard].slice(-6));
-          this.coverageLedger.recordSegment(chunk.lectureId, { startMs: chunk.startMs, endMs: chunk.endMs, verbatimHeard: heard });
-          this.emit({
-            type: 'LiveTranscript', requestId: null,
-            payload: { lectureId: chunk.lectureId, text: displayHeard, timestampMs: chunk.endMs },
-          });
+          if (!parsed.noLectureContent) {
+            this.coverageLedger.recordSegment(chunk.lectureId, { startMs: chunk.startMs, endMs: chunk.endMs, verbatimHeard: heard });
+          }
+          this.emit({ type: 'LiveTranscript', requestId: null, payload: { lectureId: chunk.lectureId, text: displayHeard, timestampMs: chunk.endMs } });
         }
 
         if (!parsed.noLectureContent && parsed.ops.length > 0) {
+          const resolvedOps = resolveAliasedOps(parsed.ops, ctx.aliasToBlockId);
           this.commitSanitizedOps(
             chunk.lectureId,
-            sanitizeAiOps(parsed.ops, this.store.getBlocks(chunk.lectureId), ctx.openConstructTargetId, chunk.startMs, chunk.endMs),
+            sanitizeAiOps(resolvedOps, this.store.getBlocks(chunk.lectureId), ctx.openConstructTargetId, chunk.startMs, chunk.endMs),
           );
-        } else {
+        } else if (!parsed.noLectureContent) {
           const cleanedSpeech = parsed.verbatimHeard.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').trim();
           if (cleanedSpeech.split(/[\s.,;:!?"'…—–-]+/).filter((w) => w.length > 0).length >= 5) {
             this.commitSanitizedOps(chunk.lectureId, [{
@@ -509,7 +495,7 @@ export class BrowserLiveAdapter implements TransportPort {
           }
         }
 
-        this.chunkQueue.shift();
+        this.chunkQueue.splice(0, consumedCount);
         this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
         this.emitAudioStatus();
 
@@ -518,13 +504,15 @@ export class BrowserLiveAdapter implements TransportPort {
           void this.tryIdleConsolidation(chunk.lectureId, 6, 1);
         }
       } catch {
-        chunk.retries += 1;
-        if (chunk.retries >= 3) {
+        const head = this.chunkQueue[0]!;
+        head.retries += 1;
+        if (head.retries >= 3) {
           this.emitPatch(chunk.lectureId, this.store.insertAudioBookmark(chunk.lectureId, chunk.startMs, chunk.endMs));
-          this.chunkQueue.shift();
+          this.chunkQueue.splice(0, consumedCount);
           this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
           this.emitAudioStatus();
         } else {
+          if (consumedCount > 1) this.chunkQueue.splice(0, consumedCount, { ...chunk, retries: head.retries });
           await new Promise((r) => setTimeout(r, 1200));
         }
       }
@@ -534,23 +522,25 @@ export class BrowserLiveAdapter implements TransportPort {
     const deferredId = this.pendingIdleConsolidationLectureId;
     if (deferredId && this.recordingLectureId === deferredId) {
       this.pendingIdleConsolidationLectureId = null;
-      await this.tryIdleConsolidation(deferredId, 2, 0);
+      await this.tryIdleConsolidation(deferredId, 3, 0);
     } else if (lastProcessedLectureId && this.recordingLectureId === lastProcessedLectureId) {
-      await this.tryIdleConsolidation(lastProcessedLectureId, 6, 2);
+      const drafts = this.store.getBlocks(lastProcessedLectureId).filter((b) => b.status === 'draft').length;
+      if (Date.now() - this.lastConsolidationAtMs >= 25_000 || drafts >= 8) {
+        await this.tryIdleConsolidation(lastProcessedLectureId, 4, 2);
+      }
     }
   }
 
   private async tryIdleConsolidation(lectureId: string, minDrafts = 3, excludeTrailingCount = 0): Promise<void> {
-    if (this.consolidating || this.disposed) {
-      this.pendingIdleConsolidationLectureId = lectureId;
-      return;
-    }
+    if (this.consolidating || this.disposed) { this.pendingIdleConsolidationLectureId = lectureId; return; }
     this.consolidating = true;
-    const showWindowStatus =
-      this.refinementStatus.phase === 'idle' &&
+    const eligible =
       this.store.getBlocks(lectureId).filter((b) => b.status === 'draft').length - excludeTrailingCount >= minDrafts;
-    if (showWindowStatus) {
-      this.setRefinementStatus({ lectureId, phase: 'refining_window', label: 'Organizing recent notes...', progress: 45 });
+    if (eligible) {
+      this.lastConsolidationAtMs = Date.now();
+      if (this.refinementStatus.phase === 'idle') {
+        this.setRefinementStatus({ lectureId, phase: 'refining_window', label: 'Organizing recent notes...', progress: 45 });
+      }
     }
     const task = (async () => {
       await runWindowedConsolidation(lectureId, this.makeRefinerCallbacks(), {
@@ -558,11 +548,7 @@ export class BrowserLiveAdapter implements TransportPort {
       });
     })();
     this.activeConsolidation = task.catch(() => {});
-    try {
-      await task;
-    } catch {
-      // Opportunistic background pass
-    } finally {
+    try { await task; } catch { /* Opportunistic background pass */ } finally {
       this.consolidating = false;
       this.activeConsolidation = null;
       if (this.refinementStatus.phase === 'refining_window') {

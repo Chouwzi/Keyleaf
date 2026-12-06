@@ -4,11 +4,13 @@ import {
   buildLiveUserContext,
   parseAiPatchJson,
   type PcAiClientLike,
+  resolveAliasedOps,
   sanitizeAiOps,
   type SanitizedPcOp,
   stitchOverlappingTranscript,
 } from './pcAiPipeline';
 import { slicePcmIntoOverlappingSpeechChunks } from './pcAudioDsp';
+import { buildCompactRefinerPayload } from './pcContextOptimizer';
 import { extractSalientFacts, type FactCoverageLedger } from './pcCoverageLedger';
 import {
   buildConsolidationSystemPrompt,
@@ -97,18 +99,14 @@ async function consolidateSlice(
   const sectionContext = buildReadOnlySectionContext(latestActive, slice[0]!.id, candidateIds);
   const coverage = cb.coverageLedger?.buildWindowCoverage(lectureId, slice, latestActive);
 
-  const payloadJson = JSON.stringify({
-    ...extraPayload,
-    section_context: sectionContext,
-    draft_blocks: slice.map((b) => ({
-      id: b.id, type: b.type, status: b.status, content_md: b.contentMd,
-      code_lang: b.codeLang, callout_kind: b.calloutKind,
-      audio_start_ms: b.audioStartMs, audio_end_ms: b.audioEndMs,
-    })),
-    ...(coverage && coverage.transcriptWindow.length > 0
-      ? { transcript_window: coverage.transcriptWindow, potentially_missed_facts: coverage.potentiallyMissedFacts }
-      : {}),
+  const { payloadJson, stubbedIds } = buildCompactRefinerPayload({
+    slice,
+    sectionContext,
+    coverage,
+    extraPayload,
+    stubStableVisuals: !extraPayload?.global_session_overview,
   });
+  for (const id of stubbedIds) expectedRevisions.delete(id);
 
   const raw = await cb.aiClient.consolidateDrafts(cb.store.getSettings(), systemPrompt, payloadJson, modelOverride);
   const parsed = parseAiPatchJson(raw.rawContent);
@@ -318,11 +316,13 @@ export async function rebuildLectureFromSavedAudio(
       );
       const parsed = parseAiPatchJson(raw.rawContent);
       if (parsed.verbatimHeard.trim()) {
-        cb.coverageLedger?.recordSegment(lectureId, {
-          startMs: chunk.startMs,
-          endMs: chunk.endMs,
-          verbatimHeard: parsed.verbatimHeard,
-        });
+        if (!parsed.noLectureContent) {
+          cb.coverageLedger?.recordSegment(lectureId, {
+            startMs: chunk.startMs,
+            endMs: chunk.endMs,
+            verbatimHeard: parsed.verbatimHeard,
+          });
+        }
         const prev = recentTranscripts[recentTranscripts.length - 1] ?? '';
         const deduped = prev
           ? stitchOverlappingTranscript(prev, parsed.verbatimHeard)
@@ -335,7 +335,7 @@ export async function rebuildLectureFromSavedAudio(
 
       if (!parsed.noLectureContent && parsed.ops.length > 0) {
         const sanitized = sanitizeAiOps(
-          parsed.ops,
+          resolveAliasedOps(parsed.ops, ctx.aliasToBlockId),
           cb.store.getBlocks(lectureId),
           ctx.openConstructTargetId,
           chunk.startMs,

@@ -1,15 +1,14 @@
 import type { BlockStatus, BlockType, CalloutKind, NoteBlock } from '../types';
+import {
+  buildCompactLiveUserContext, coalesceQueuedWavChunks, type CompactLiveContextResult, resolveAliasedOps,
+} from './pcContextOptimizer';
 
 export { PcAiClient, type PcAiClientLike } from './pcAiClient';
+export { coalesceQueuedWavChunks, type CompactLiveContextResult, resolveAliasedOps };
 export {
-  buildConsolidationSystemPrompt,
-  buildLiveSystemPrompt,
-  buildMasterReviewSystemPrompt,
-  type FinalReviewDepth,
-  type NoteCapturePreferences,
-  type NoteSummaryStyle,
-  readStoredNotePreferences,
-  resolveMasterReviewModel,
+  buildConsolidationSystemPrompt, buildLiveSystemPrompt, buildMasterReviewSystemPrompt,
+  type CapturePace, type FinalReviewDepth, type NoteCapturePreferences, type NoteSummaryStyle,
+  readStoredNotePreferences, resolveMasterReviewModel,
 } from './pcPromptRecipes';
 
 export const ACOUSTIC_OVERLAP_MS = 640;
@@ -91,6 +90,16 @@ export function isOpenConstructBlock(block: NoteBlock): boolean {
   if (!text) return false;
 
   if (block.type === 'code') {
+    if (block.codeLang === 'svg') return !/<\/svg\s*>/i.test(text);
+    if (block.codeLang === 'chart') {
+      const stripped = text.replace(/^```(?:json|chart)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+      try {
+        const parsed: unknown = JSON.parse(stripped);
+        if (parsed && typeof parsed === 'object') return false;
+      } catch {
+        // Incomplete JSON falls through to bracket balance check
+      }
+    }
     let braces = 0, parens = 0, brackets = 0;
     let inStr: string | null = null;
     for (let i = 0; i < text.length; i += 1) {
@@ -123,54 +132,11 @@ export function isOpenConstructBlock(block: NoteBlock): boolean {
 }
 
 export function buildLiveUserContext(
-  blocks: NoteBlock[],
-  recentTranscripts: string[],
-  chunkStartMs: number,
-  chunkEndMs: number,
-): { userContext: string; openConstruct: boolean; openConstructTargetId: string | null } {
-  const active = blocks.filter((b) => b.status !== 'retracted');
-  const last = active[active.length - 1];
-  const openConstruct = Boolean(last && isOpenConstructBlock(last));
-  const openConstructTargetId = openConstruct && last ? last.id : null;
-
-  const lines: string[] = [
-    `CLIP_WINDOW_MS: ${Math.max(0, chunkStartMs)}..${Math.max(chunkStartMs, chunkEndMs)}`,
-    `ACOUSTIC_OVERLAP_MS: ${ACOUSTIC_OVERLAP_MS}`,
-    `open_construct: ${openConstruct}`,
-  ];
-  if (openConstructTargetId) lines.push(`open_construct_target_id: ${openConstructTargetId}`);
-
-  const headings = active.filter((b) => b.type === 'h1' || b.type === 'h2' || b.type === 'h3');
-  if (headings.length > 0) {
-    lines.push('OUTLINE:');
-    for (const h of headings.slice(-20)) {
-      lines.push(`- [${h.id}] ${h.type}: ${h.contentMd.replace(/\n/g, ' ').slice(0, 80)}`);
-    }
-  }
-
-  const recentBlocks = active.slice(-20);
-  if (recentBlocks.length > 0) {
-    lines.push('RECENT_BLOCKS:');
-    for (const b of recentBlocks) {
-      const lang = b.codeLang ? ` lang=${b.codeLang}` : '';
-      lines.push(`[id=${b.id} type=${b.type} status=${b.status}${lang}] ${b.contentMd}`);
-    }
-  }
-
-  if (recentTranscripts.length > 0) {
-    const deduped: string[] = [];
-    for (const raw of recentTranscripts.slice(-5)) {
-      const prev = deduped[deduped.length - 1] ?? '';
-      const stitched = prev ? stitchOverlappingTranscript(prev, raw) : raw.trim();
-      if (stitched) deduped.push(stitched);
-    }
-    const lastTail = recentTranscripts[recentTranscripts.length - 1]!.replace(/\n/g, ' ').trim();
-    if (lastTail) lines.push(`LAST_BOUNDARY_TAIL: "${lastTail.slice(-90)}"`);
-    lines.push('RECENT_TRANSCRIPTS:');
-    deduped.forEach((t, idx) => lines.push(`${idx + 1}. ${t.replace(/\n/g, ' ').slice(0, 500)}`));
-  }
-
-  return { userContext: lines.join('\n').slice(0, 7500), openConstruct, openConstructTargetId };
+  blocks: NoteBlock[], recentTranscripts: string[], chunkStartMs: number, chunkEndMs: number,
+): CompactLiveContextResult {
+  return buildCompactLiveUserContext(
+    blocks, recentTranscripts, chunkStartMs, chunkEndMs, isOpenConstructBlock, stitchOverlappingTranscript,
+  );
 }
 
 const LATEX_R_CMDS = new Set(['right', 'rightarrow', 'Rightarrow', 'rceil', 'rfloor', 'rangle', 'rho', 'rm']);
@@ -320,10 +286,11 @@ const BLOCK_TYPE_MAP: Record<string, BlockType> = {
   h1: 'h1', heading1: 'h1', heading_1: 'h1',
   h2: 'h2', heading2: 'h2', heading_2: 'h2',
   h3: 'h3', heading3: 'h3', heading_3: 'h3',
-  paragraph: 'paragraph', text: 'paragraph', p: 'paragraph',
+  paragraph: 'paragraph', text: 'paragraph', p: 'paragraph', table: 'paragraph', markdown_table: 'paragraph',
   bullet: 'bullet', bullet_list: 'bullet', ul: 'bullet',
   numbered: 'numbered', numbered_list: 'numbered', ol: 'numbered',
   callout: 'callout', code: 'code', code_block: 'code',
+  svg: 'code', diagram: 'code', visual: 'code', chart: 'code', flowchart: 'code', graph: 'code',
   math: 'math', latex: 'math', equation: 'math', divider: 'divider', hr: 'divider',
 };
 
@@ -335,7 +302,11 @@ const CALLOUT_KIND_MAP: Record<string, CalloutKind> = {
 const CODE_LANG_ALIASES: Record<string, string> = {
   'c++': 'cpp', cxx: 'cpp', cc: 'cpp', py: 'python',
   js: 'javascript', ts: 'typescript', sh: 'bash', zsh: 'bash', shell: 'bash',
+  'svg+xml': 'svg', 'xml+svg': 'svg', diagram: 'svg', flowchart: 'svg',
+  'chart-json': 'chart', chartjs: 'chart', 'graph-json': 'chart',
 };
+
+const SVG_RAW_TYPES = new Set(['svg', 'diagram', 'visual', 'flowchart', 'graph']);
 
 function normalizeBlockType(raw: unknown): BlockType | undefined {
   return typeof raw === 'string' ? BLOCK_TYPE_MAP[raw.trim().toLowerCase()] : undefined;
@@ -348,6 +319,22 @@ function normalizeCalloutKind(raw: unknown): CalloutKind | null {
 function normalizeCodeLang(raw: string | null | undefined): string | null {
   const cleaned = raw?.trim().toLowerCase();
   return cleaned ? (CODE_LANG_ALIASES[cleaned] ?? cleaned) : null;
+}
+
+function resolveVisualCodeLang(rawType: unknown, rawLang: unknown, contentMd: string): string | null {
+  const rawTypeStr = typeof rawType === 'string' ? rawType.trim().toLowerCase() : '';
+  const explicit = typeof rawLang === 'string' ? normalizeCodeLang(rawLang) : null;
+  const trimmed = contentMd.replace(/^```(?:svg|json|chart|xml)?\s*/i, '').trim();
+  const looksLikeSvg = /^<svg[\s>]/i.test(trimmed);
+  const looksLikeChartJson = trimmed.startsWith('{') && /"chartType"\s*:/.test(trimmed);
+  if (explicit) {
+    if (rawTypeStr === 'chart' && explicit === 'json') return 'chart';
+    if (SVG_RAW_TYPES.has(rawTypeStr) && explicit === 'xml') return 'svg';
+    return explicit;
+  }
+  if (rawTypeStr === 'chart') return looksLikeSvg ? 'svg' : 'chart';
+  if (SVG_RAW_TYPES.has(rawTypeStr)) return looksLikeChartJson ? 'chart' : 'svg';
+  return null;
 }
 
 export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
@@ -405,14 +392,14 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
       op, tempId: typeof obj.temp_id === 'string' ? obj.temp_id : undefined, targetId, afterId,
       type: normalizeBlockType(obj.type ?? obj.block_type), contentMd,
       appendedMd: String(obj.appended_md ?? contentMd),
-      codeLang: typeof rawLang === 'string' ? normalizeCodeLang(rawLang) : null,
+      codeLang: resolveVisualCodeLang(obj.type ?? obj.block_type, rawLang, contentMd),
       calloutKind: normalizeCalloutKind(obj.callout_kind ?? obj.kind),
       targetStatus: obj.target_status === 'stable' ? 'stable' : 'draft',
       reason: typeof obj.reason === 'string' ? obj.reason : undefined,
       replacement: repObj && repMd ? {
         tempId: typeof repObj.temp_id === 'string' ? repObj.temp_id : undefined,
         type: normalizeBlockType(repObj.type ?? repObj.block_type) ?? 'paragraph',
-        contentMd: repMd, codeLang: typeof repLang === 'string' ? normalizeCodeLang(repLang) : null,
+        contentMd: repMd, codeLang: resolveVisualCodeLang(repObj.type ?? repObj.block_type, repLang, repMd),
         calloutKind: normalizeCalloutKind(repObj.callout_kind ?? repObj.kind),
         targetStatus: repObj.target_status === 'draft' ? 'draft' : 'stable',
       } : undefined,
