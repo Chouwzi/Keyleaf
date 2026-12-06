@@ -38,6 +38,9 @@ import {
 import { useBlockEditSync } from './sync/useBlockEditSync';
 import type { LivingEditorProps } from './types';
 
+const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
+const DEFERRED_COMPOSITION_FLUSH_RETRIES = 20;
+
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
   return `${lectureId ?? ''}:${blocks
     .map(
@@ -280,6 +283,9 @@ export function LivingEditor({
   const deferredCompositionPatchesRef = useRef<Array<{ lectureId: string; delta: BlockDelta }>>([]);
   const deferredCompositionIdsRef = useRef<Set<string>>(new Set());
   const deferredFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleFlushDeferredPatchesRef = useRef<
+    ((retriesLeft: number, deferFirstTick?: boolean) => void) | null
+  >(null);
   const applyMutationsRef = useRef<
     ((ed: Editor, targetLectureId: string, mutations: readonly BlockDelta[]) => void) | null
   >(null);
@@ -341,6 +347,13 @@ export function LivingEditor({
     },
     onUpdate: ({ editor: ed, transaction }) => {
       editSync.handleUpdate(ed, transaction);
+      if (
+        !isComposingRef.current &&
+        !ed.view.composing &&
+        deferredCompositionPatchesRef.current.length > 0
+      ) {
+        scheduleFlushDeferredPatchesRef.current?.(DEFERRED_COMPOSITION_FLUSH_RETRIES, false);
+      }
     },
   });
   editorRef.current = editor;
@@ -353,11 +366,7 @@ export function LivingEditor({
     if (!editor) return;
     const dom = editor.view.dom;
 
-    const scheduleFlushDeferredPatches = (retriesLeft: number) => {
-      if (deferredFlushTimerRef.current !== null) {
-        clearTimeout(deferredFlushTimerRef.current);
-        deferredFlushTimerRef.current = null;
-      }
+    const flushOrRetry = (retriesLeft: number) => {
       if (editor.isDestroyed) {
         clearDeferredCompositionPatches();
         return;
@@ -366,8 +375,8 @@ export function LivingEditor({
         if (retriesLeft > 0) {
           deferredFlushTimerRef.current = setTimeout(() => {
             deferredFlushTimerRef.current = null;
-            scheduleFlushDeferredPatches(retriesLeft - 1);
-          }, 30);
+            flushOrRetry(retriesLeft - 1);
+          }, DEFERRED_COMPOSITION_FLUSH_DELAY_MS);
         }
         return;
       }
@@ -385,6 +394,22 @@ export function LivingEditor({
       }
     };
 
+    const scheduleFlushDeferredPatches = (retriesLeft: number, deferFirstTick = false) => {
+      if (deferredFlushTimerRef.current !== null) {
+        clearTimeout(deferredFlushTimerRef.current);
+        deferredFlushTimerRef.current = null;
+      }
+      if (deferFirstTick) {
+        deferredFlushTimerRef.current = setTimeout(() => {
+          deferredFlushTimerRef.current = null;
+          flushOrRetry(retriesLeft);
+        }, DEFERRED_COMPOSITION_FLUSH_DELAY_MS);
+        return;
+      }
+      flushOrRetry(retriesLeft);
+    };
+    scheduleFlushDeferredPatchesRef.current = scheduleFlushDeferredPatches;
+
     const handleCompositionStart = () => {
       isComposingRef.current = true;
       composingBlockIdRef.current = resolveSelectionBlockId(editor);
@@ -397,13 +422,14 @@ export function LivingEditor({
     const handleCompositionEnd = () => {
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
-      scheduleFlushDeferredPatches(4);
+      // Defer initial flush by 1 tick so WebKit DOMObserver/input commits & locks via editSync first
+      scheduleFlushDeferredPatches(DEFERRED_COMPOSITION_FLUSH_RETRIES, true);
     };
 
     const handleBlur = () => {
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
-      scheduleFlushDeferredPatches(4);
+      scheduleFlushDeferredPatches(DEFERRED_COMPOSITION_FLUSH_RETRIES, false);
     };
 
     dom.addEventListener('compositionstart', handleCompositionStart);
@@ -413,6 +439,7 @@ export function LivingEditor({
       dom.removeEventListener('compositionstart', handleCompositionStart);
       dom.removeEventListener('compositionend', handleCompositionEnd);
       dom.removeEventListener('blur', handleBlur);
+      scheduleFlushDeferredPatchesRef.current = null;
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
       clearDeferredCompositionPatches();
@@ -452,29 +479,17 @@ export function LivingEditor({
         } else {
           scrollAnchorRef.current?.notifyContentMutated(true);
         }
-      } else if (
-        !editor.view.composing &&
-        (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current)
-      ) {
+      } else if (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current) {
         isComposingRef.current = false;
         composingBlockIdRef.current = null;
-        if (deferredFlushTimerRef.current !== null) {
+        if (deferredCompositionPatchesRef.current.length > 0) {
+          scheduleFlushDeferredPatchesRef.current?.(
+            DEFERRED_COMPOSITION_FLUSH_RETRIES,
+            editor.view.composing,
+          );
+        } else if (deferredFlushTimerRef.current !== null) {
           clearTimeout(deferredFlushTimerRef.current);
           deferredFlushTimerRef.current = null;
-        }
-        const queued = deferredCompositionPatchesRef.current;
-        if (queued.length > 0) {
-          deferredCompositionPatchesRef.current = [];
-          deferredCompositionIdsRef.current.clear();
-          const activeLecture = lectureIdRef.current;
-          if (activeLecture) {
-            const matching = queued
-              .filter((entry) => entry.lectureId === activeLecture)
-              .map((entry) => entry.delta);
-            if (matching.length > 0) {
-              applyMutationsRef.current?.(editor, activeLecture, matching);
-            }
-          }
         }
       }
     }
