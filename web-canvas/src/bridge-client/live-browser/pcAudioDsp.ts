@@ -1,4 +1,102 @@
-import { downsampleTo16kHz, encodePcm16Wav, VadChunkSegmenter } from './pcAudioEngine';
+export function downsampleTo16kHz(
+  samples: Float32Array,
+  inputSampleRate: number,
+): Float32Array {
+  const targetRate = 16_000;
+  if (inputSampleRate <= 0 || samples.length === 0) {
+    return new Float32Array(0);
+  }
+  if (inputSampleRate === targetRate) {
+    return samples.slice();
+  }
+
+  const ratio = inputSampleRate / targetRate;
+  const outputLength = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outputLength);
+
+  if (ratio > 1) {
+    let offsetResult = 0;
+    let offsetBuffer = 0;
+    while (offsetResult < out.length) {
+      const nextOffsetBuffer = Math.min(
+        samples.length,
+        Math.round((offsetResult + 1) * ratio),
+      );
+      let accum = 0;
+      let count = 0;
+      for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
+        accum += samples[i]!;
+        count += 1;
+      }
+      out[offsetResult] = count > 0 ? accum / count : 0;
+      offsetResult += 1;
+      offsetBuffer = nextOffsetBuffer;
+    }
+    return out;
+  }
+
+  for (let i = 0; i < outputLength; i += 1) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = samples[Math.min(idx, samples.length - 1)] ?? 0;
+    const b = samples[Math.min(idx + 1, samples.length - 1)] ?? a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+export function encodePcm16Wav(
+  samples: Float32Array,
+  sampleRate = 16_000,
+): Uint8Array {
+  const numSamples = samples.length;
+  const dataByteLength = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // Bits per sample
+  writeAscii(36, 'data');
+  view.setUint32(40, dataByteLength, true);
+
+  let byteOffset = 44;
+  for (let i = 0; i < numSamples; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]!));
+    const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(byteOffset, int16, true);
+    byteOffset += 2;
+  }
+
+  return new Uint8Array(buffer);
+}
+
+export function computeRmsDb(samples: Float32Array): number {
+  if (samples.length === 0) return -60;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i]!;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  if (rms <= 1e-5) return -60;
+  return Math.max(-60, Math.min(0, Math.round(20 * Math.log10(rms))));
+}
 
 const FFT_SIZE = 512;
 const HALF_FFT = FFT_SIZE >> 1;
@@ -602,6 +700,216 @@ export function buildStudioVoiceGraph(audioCtx: AudioContext, sourceNode: AudioN
       }
     },
   };
+}
+
+export interface SegmentedAudioChunk {
+  samples: Float32Array;
+  startMs: number;
+  endMs: number;
+}
+
+export type VadCadence = 'responsive' | 'balanced';
+
+export interface VadChunkSegmenterOptions {
+  sampleRate?: number;
+  cadence?: VadCadence;
+  onChunk: (chunk: SegmentedAudioChunk) => void;
+  onIdleSilence?: (silenceDurationMs: number) => void;
+}
+
+export class VadChunkSegmenter {
+  private readonly sampleRate: number;
+  private readonly cadence: VadCadence;
+  private readonly onChunk: (chunk: SegmentedAudioChunk) => void;
+  private readonly onIdleSilence?: (silenceDurationMs: number) => void;
+  private readonly classifier = new ClassroomVadClassifier();
+
+  private readonly preRollFrames: Float32Array[] = [];
+  private readonly maxPreRollFrames = 20; // ~640ms (20 * 32ms) acoustic boundary overlap
+  private activeBuffers: Float32Array[] = [];
+  private activeSamplesCount = 0;
+  private chunkStartMs = 0;
+  private totalSamplesProcessed = 0;
+  private inSpeech = false;
+  private fastHorizonArmed = true;
+  private voicedSpeechMs = 0;
+  private trailingSilenceMs = 0;
+  private continuousSilenceMs = 0;
+  private idleSilenceFired = false;
+
+  constructor(options: VadChunkSegmenterOptions) {
+    this.sampleRate = options.sampleRate ?? 16_000;
+    this.cadence = options.cadence ?? 'responsive';
+    this.onChunk = options.onChunk;
+    this.onIdleSilence = options.onIdleSilence;
+  }
+
+  getElapsedMs(): number {
+    return Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
+  }
+
+  pushFrame(frame: Float32Array): void {
+    if (frame.length === 0) return;
+    const frameCopy = frame.slice();
+    const frameMs = (frameCopy.length / this.sampleRate) * 1000;
+    const frameStartMs = Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
+    this.totalSamplesProcessed += frameCopy.length;
+
+    const { isSpeech } = this.classifier.evaluateFrame(
+      frameCopy,
+      this.sampleRate,
+      this.inSpeech,
+      this.trailingSilenceMs,
+    );
+
+    if (!this.inSpeech) {
+      if (isSpeech) {
+        this.inSpeech = true;
+        this.voicedSpeechMs =
+          frameMs * Math.max(1, this.classifier.getConsecutiveSpeechFrames());
+        this.trailingSilenceMs = 0;
+        this.continuousSilenceMs = 0;
+        this.idleSilenceFired = false;
+        const preRollSamples = this.preRollFrames.reduce((acc, f) => acc + f.length, 0);
+        const preRollMs = Math.round((preRollSamples / this.sampleRate) * 1000);
+        this.chunkStartMs = Math.max(0, frameStartMs - preRollMs);
+        this.activeBuffers = [...this.preRollFrames, frameCopy];
+        this.activeSamplesCount = preRollSamples + frameCopy.length;
+        this.preRollFrames.length = 0;
+      } else {
+        this.preRollFrames.push(frameCopy);
+        this.trimPreRoll();
+        this.continuousSilenceMs += frameMs;
+        const rearmSilenceMs = this.cadence === 'balanced' ? 6000 : 4000;
+        if (this.continuousSilenceMs >= rearmSilenceMs) {
+          this.fastHorizonArmed = true;
+        }
+        if (!this.idleSilenceFired && this.continuousSilenceMs >= 5000) {
+          this.idleSilenceFired = true;
+          this.onIdleSilence?.(Math.round(this.continuousSilenceMs));
+        }
+      }
+      return;
+    }
+
+    // Currently inside a buffered speech chunk
+    this.activeBuffers.push(frameCopy);
+    this.activeSamplesCount += frameCopy.length;
+    const chunkDurationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
+
+    if (isSpeech) {
+      this.voicedSpeechMs += frameMs;
+      this.trailingSilenceMs = 0;
+      this.continuousSilenceMs = 0;
+      this.idleSilenceFired = false;
+    } else {
+      this.trailingSilenceMs += frameMs;
+      this.continuousSilenceMs += frameMs;
+      if (this.voicedSpeechMs < 110 && this.trailingSilenceMs >= 380) {
+        this.activeBuffers = [];
+        this.activeSamplesCount = 0;
+        this.inSpeech = false;
+        this.voicedSpeechMs = 0;
+        this.trailingSilenceMs = 0;
+        return;
+      }
+    }
+
+    const isBalanced = this.cadence === 'balanced';
+    const shouldCutFastFirstChunk =
+      this.fastHorizonArmed &&
+      chunkDurationMs >= (isBalanced ? 3200 : 2400) &&
+      this.voicedSpeechMs >= (isBalanced ? 1100 : 900) &&
+      this.trailingSilenceMs >= (isBalanced ? 450 : 320);
+    const steadyPauseThresholdMs = isBalanced
+      ? chunkDurationMs >= 14_000
+        ? 320
+        : chunkDurationMs >= 11_000
+          ? 420
+          : 560
+      : chunkDurationMs >= 9000
+        ? 280
+        : chunkDurationMs >= 6000
+          ? 360
+          : 420;
+    const shouldCutOnNaturalPause =
+      chunkDurationMs >= (isBalanced ? 7500 : 3600) &&
+      this.trailingSilenceMs >= steadyPauseThresholdMs;
+    const shouldFlushShortUtteranceOnLongPause =
+      chunkDurationMs >= (isBalanced ? 1100 : 520) &&
+      this.voicedSpeechMs >= (isBalanced ? 380 : 140) &&
+      this.trailingSilenceMs >= (isBalanced ? 1400 : 780);
+    const shouldHardCut = chunkDurationMs >= (isBalanced ? 15_000 : 12_500);
+
+    if (
+      shouldCutFastFirstChunk ||
+      shouldCutOnNaturalPause ||
+      shouldFlushShortUtteranceOnLongPause ||
+      shouldHardCut
+    ) {
+      this.flushCurrentChunk();
+    }
+  }
+
+  flushRemaining(): void {
+    if (!this.inSpeech || this.activeSamplesCount === 0) return;
+    const durationMs = (this.activeSamplesCount / this.sampleRate) * 1000;
+    if (durationMs >= 360 && this.voicedSpeechMs >= 120) {
+      this.flushCurrentChunk();
+    } else {
+      this.activeBuffers = [];
+      this.activeSamplesCount = 0;
+      this.inSpeech = false;
+      this.voicedSpeechMs = 0;
+    }
+  }
+
+  private trimPreRoll(): void {
+    const maxSamples = Math.round(this.sampleRate * 0.64);
+    let total = 0;
+    for (let i = 0; i < this.preRollFrames.length; i += 1) {
+      total += this.preRollFrames[i]!.length;
+    }
+    while (
+      this.preRollFrames.length > this.maxPreRollFrames ||
+      (this.preRollFrames.length > 1 && total > maxSamples)
+    ) {
+      total -= this.preRollFrames.shift()!.length;
+    }
+  }
+
+  private flushCurrentChunk(): void {
+    const merged = new Float32Array(this.activeSamplesCount);
+    let offset = 0;
+    for (const buf of this.activeBuffers) {
+      merged.set(buf, offset);
+      offset += buf.length;
+    }
+    const endMs = Math.max(
+      this.chunkStartMs + 1,
+      Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000),
+    );
+    const startMs = this.chunkStartMs;
+
+    const overlapFrames = this.activeBuffers.slice(-this.maxPreRollFrames);
+    this.preRollFrames.length = 0;
+    this.preRollFrames.push(...overlapFrames);
+    this.trimPreRoll();
+
+    this.activeBuffers = [];
+    this.activeSamplesCount = 0;
+    this.inSpeech = false;
+    this.fastHorizonArmed = false;
+    this.classifier.resetConsecutiveSpeech();
+    this.voicedSpeechMs = 0;
+    this.trailingSilenceMs = 0;
+
+    this.onChunk({
+      samples: merged,
+      startMs,
+      endMs,
+    });
+  }
 }
 
 export function slicePcmIntoOverlappingSpeechChunks(

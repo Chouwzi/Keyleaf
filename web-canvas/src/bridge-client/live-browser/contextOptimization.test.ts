@@ -2,27 +2,24 @@ import { describe, expect, it, vi } from 'vitest';
 import type { KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import {
-  isOpenConstructBlock,
-  parseAiPatchJson,
-  stitchOverlappingTranscript,
-} from './pcAiPipeline';
-import { encodePcm16Wav, VadChunkSegmenter } from './pcAudioEngine';
-import {
-  buildCompactLiveUserContext,
+  applySanitizedOpsToBlocks,
   buildCompactRefinerPayload,
-  coalesceQueuedWavChunks,
-  resolveAliasedOps,
-} from './pcContextOptimizer';
-import { runWindowedConsolidation } from './pcLectureRefiner';
-import { applySanitizedOpsToBlocks } from './pcMediaAndExport';
-import {
   buildConsolidationSystemPrompt,
   buildLiveSystemPrompt,
+  buildLiveUserContext,
   buildMasterReviewSystemPrompt,
   DEFAULT_NOTE_PREFERENCES,
-  readStoredNotePreferences,
-} from './pcPromptRecipes';
-import { PcNotebookStore } from './pcStorage';
+  isOpenConstructBlock,
+  LiveNoteSynthesisEngine,
+  parseAiPatchJson,
+  resolveAliasedOps,
+} from './pcAiPipeline';
+import {
+  coalesceQueuedWavChunks,
+  encodePcm16Wav,
+  VadChunkSegmenter,
+} from './pcAudioEngine';
+import { PcNotebookStore, readStoredNotePreferences } from './pcStorage';
 
 function makeBlock(overrides: Partial<NoteBlock> & { id: string; contentMd: string }): NoteBlock {
   return {
@@ -100,13 +97,11 @@ describe('Task 4: Prefix-Cache Context Compaction, Aliasing, WAV Coalescing & Ba
     ];
 
     const livePrompt = buildLiveSystemPrompt('');
-    const ctx = buildCompactLiveUserContext(
+    const ctx = buildLiveUserContext(
       twentyBlocks,
       fiveTranscripts,
       366_656,
       369_664,
-      isOpenConstructBlock,
-      stitchOverlappingTranscript,
     );
 
     const combinedLen = livePrompt.length + ctx.userContext.length;
@@ -138,7 +133,7 @@ describe('Task 4: Prefix-Cache Context Compaction, Aliasing, WAV Coalescing & Ba
     expect(ctx.userContext).not.toContain('RECENT_TRANSCRIPTS:');
 
     // Uncovered trailing transcript IS included (max 1 item, <= 220 chars)
-    const uncoveredCtx = buildCompactLiveUserContext(
+    const uncoveredCtx = buildLiveUserContext(
       twentyBlocks,
       [
         ...fiveTranscripts,
@@ -146,8 +141,6 @@ describe('Task 4: Prefix-Cache Context Compaction, Aliasing, WAV Coalescing & Ba
       ],
       370_000,
       375_000,
-      isOpenConstructBlock,
-      stitchOverlappingTranscript,
     );
     expect(uncoveredCtx.userContext).toContain('RECENT_TRANSCRIPTS:');
     const transcriptLines = uncoveredCtx.userContext
@@ -165,13 +158,11 @@ describe('Task 4: Prefix-Cache Context Compaction, Aliasing, WAV Coalescing & Ba
       contentMd: 'def a_star(start, goal):\n  if not start: {\n',
       status: 'draft',
     });
-    const openCtx = buildCompactLiveUserContext(
+    const openCtx = buildLiveUserContext(
       [...twentyBlocks, openBlock],
       [],
       375_000,
       380_000,
-      isOpenConstructBlock,
-      stitchOverlappingTranscript,
     );
     expect(openCtx.openConstruct).toBe(true);
     expect(openCtx.openConstructTargetId).toBe('blk_1796000100021_open');
@@ -857,22 +848,27 @@ describe('Task 5: Pipeline Integration — Visual Aliases, WAV Coalescing, Alias
       };
     });
 
-    const applied = await runWindowedConsolidation(
-      lecture.id,
-      {
-        store,
-        aiClient: { testConnection: vi.fn(), completeAudioChunk: vi.fn(), consolidateDrafts },
-        commitSanitizedOps: (lecId, ops) => {
-          const { blocks } = applySanitizedOpsToBlocks(lecId, store.getBlocks(lecId), store.getRevision() + 1, ops);
-          store.setBlocks(lecId, blocks);
-        },
-        onStatusUpdate: vi.fn(),
-        onHydrate: vi.fn(),
-        onToast: vi.fn(),
-        isDisposed: () => false,
+    const synthesis = new LiveNoteSynthesisEngine({
+      aiClient: { testConnection: vi.fn(), completeAudioChunk: vi.fn(), consolidateDrafts },
+    });
+    const applied = await synthesis.consolidateWindow({
+      lectureId: lecture.id,
+      glossaryHint: '',
+      settings: store.getSettings(),
+      preferences: DEFAULT_NOTE_PREFERENCES,
+      getCurrentBlocks: () => store.getBlocks(lecture.id),
+      commitOps: (ops) => {
+        const { blocks } = applySanitizedOpsToBlocks(
+          lecture.id,
+          store.getBlocks(lecture.id),
+          store.getRevision() + 1,
+          ops,
+        );
+        store.setBlocks(lecture.id, blocks);
       },
-      { onlyDrafts: true, minCandidates: 2 },
-    );
+      onlyDrafts: true,
+      minCandidates: 2,
+    });
 
     expect(applied).toBe(1);
     expect(sentPayload).not.toContain('<marker');

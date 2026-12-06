@@ -3,7 +3,7 @@ import type {
   CapturePace,
   FinalReviewDepth,
   NoteSummaryStyle,
-} from '../bridge-client/live-browser/pcPromptRecipes';
+} from '../shared/noteFormatting';
 import type { SelectOption } from '../ui-primitives';
 
 export type { CapturePace, FinalReviewDepth, NoteSummaryStyle };

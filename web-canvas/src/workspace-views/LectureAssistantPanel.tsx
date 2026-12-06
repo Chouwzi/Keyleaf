@@ -1,11 +1,14 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
-import { parseFormattedAnswerSegments } from '../bridge-client/live-browser/pcTutorChat';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
 import type { AppTheme } from '../bridge-client/types';
 import { renderKatexSafe, RichInlineText } from '../living-editor';
-import { extractVisualTitle, renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
+import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
-import type { ParsedMarkdownTable } from '../living-editor/visual/tableParser';
+import {
+  extractVisualTitle,
+  parseFormattedAnswerSegments,
+  type ParsedMarkdownTable,
+} from '../shared/noteFormatting';
 import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 

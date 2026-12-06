@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
 import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAdapter';
-import { PcAudioPlayerController } from '../bridge-client/live-browser/pcMediaAndExport';
+import { PcAudioPlayerController } from '../bridge-client/live-browser/pcAudioEngine';
 import {
   deletePcAudioBlob,
   PcNotebookStore,

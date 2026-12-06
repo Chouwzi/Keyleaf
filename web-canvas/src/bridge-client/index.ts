@@ -12,3 +12,10 @@ export {
   type BridgeState,
   type PatchListener,
 } from './nativeBridge';
+export {
+  publishAcousticFrame,
+  resetAcousticFeed,
+  sampleLiveAcousticFrame,
+  subscribeAcousticSpectrum,
+  type AcousticSpectrumFrame,
+} from './live-browser/acousticFeed';
