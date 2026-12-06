@@ -1,3 +1,4 @@
+import { validateImportedAudioFile } from './audioImportValidation';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
 import type { AudioCaptureMode, QaTurn, TransportPort } from './transport';
 import {
@@ -184,20 +185,20 @@ export class BrowserMockAdapter implements TransportPort {
 
   async importAudioFile(courseId: string, file: File): Promise<string | null> {
     if (this.disposed || !courseId.trim()) return null;
+    if (!this.courses.some((c) => c.id === courseId)) return null;
+
+    const validated = validateImportedAudioFile(file);
+    if (!validated.ok) return null;
+
     const now = Date.now();
-    const cleanTitle =
-      (file.name ?? '')
-        .replace(/\.[^/.]+$/, '')
-        .replace(/[_-]+/g, ' ')
-        .trim() || 'Imported Audio';
     const lecture: Lecture = {
       id: `lec_${now}_${Math.floor(Math.random() * 1000)}`,
       courseId,
-      title: cleanTitle,
+      title: validated.title,
       startedAt: now,
       endedAt: now,
       durationMs: 60_000,
-      audioPath: file.name || 'imported_audio.webm',
+      audioPath: validated.filename,
       status: 'COMPLETED',
     };
     const starterBlock = makeMockBlock(

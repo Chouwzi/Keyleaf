@@ -49,6 +49,13 @@ const VALID_PROVIDERS: ReadonlySet<string> = new Set([
 ]);
 
 const VALID_VIEWS: ReadonlySet<string> = new Set(['lecture', 'home', 'course', 'welcome']);
+const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const MAX_STARRED_LECTURE_IDS = 500;
+const MAX_STARRED_ID_LENGTH = 128;
+
+function sanitizeStoredText(value: string): string {
+  return value.replace(CONTROL_AND_BIDI_RE, '').trim();
+}
 
 function resolveStorage(explicit?: Storage | null): Storage | null {
   if (explicit !== undefined) return explicit;
@@ -63,7 +70,7 @@ function resolveStorage(explicit?: Storage | null): Storage | null {
 }
 
 export function deriveProfileInitials(name: string, email?: string): string {
-  const cleanedName = name.trim();
+  const cleanedName = sanitizeStoredText(name);
   if (cleanedName.length > 0) {
     const parts = cleanedName.split(/\s+/).filter(Boolean);
     if (parts.length >= 2) {
@@ -71,7 +78,7 @@ export function deriveProfileInitials(name: string, email?: string): string {
     }
     return cleanedName.slice(0, 2).toUpperCase();
   }
-  const cleanedEmail = (email ?? '').trim();
+  const cleanedEmail = sanitizeStoredText(email ?? '');
   if (cleanedEmail.length > 0) {
     return cleanedEmail.slice(0, 2).toUpperCase();
   }
@@ -81,23 +88,21 @@ export function deriveProfileInitials(name: string, email?: string): string {
 export function normalizeUserProfile(
   raw: Partial<UserProfile> | null | undefined,
 ): UserProfile {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ...GUEST_USER_PROFILE };
   }
   const provider: ProfileProvider = VALID_PROVIDERS.has(String(raw.provider))
     ? (raw.provider as ProfileProvider)
     : 'guest';
-  const name =
-    typeof raw.name === 'string' && raw.name.trim().length > 0
-      ? raw.name.trim().slice(0, 80)
-      : GUEST_USER_PROFILE.name;
-  const email =
-    typeof raw.email === 'string' && raw.email.trim().length > 0
-      ? raw.email.trim().slice(0, 120)
-      : GUEST_USER_PROFILE.email;
+  const cleanedName = typeof raw.name === 'string' ? sanitizeStoredText(raw.name) : '';
+  const name = cleanedName.length > 0 ? cleanedName.slice(0, 80) : GUEST_USER_PROFILE.name;
+  const cleanedEmail = typeof raw.email === 'string' ? sanitizeStoredText(raw.email) : '';
+  const email = cleanedEmail.length > 0 ? cleanedEmail.slice(0, 254) : GUEST_USER_PROFILE.email;
+  const cleanedInitials =
+    typeof raw.initials === 'string' ? sanitizeStoredText(raw.initials) : '';
   const initials =
-    typeof raw.initials === 'string' && raw.initials.trim().length > 0
-      ? raw.initials.trim().slice(0, 2).toUpperCase()
+    cleanedInitials.length > 0
+      ? cleanedInitials.slice(0, 2).toUpperCase()
       : deriveProfileInitials(name, email);
   const plan: 'Academic' | 'Local' =
     raw.plan === 'Academic' || raw.plan === 'Local'
@@ -156,8 +161,12 @@ export function readStarredLectureIds(storage?: Storage | null): string[] {
     if (!Array.isArray(parsed)) return [];
     const unique = new Set<string>();
     for (const item of parsed) {
-      if (typeof item === 'string' && item.trim().length > 0) {
-        unique.add(item);
+      if (typeof item === 'string') {
+        const clean = sanitizeStoredText(item);
+        if (clean.length > 0 && clean.length <= MAX_STARRED_ID_LENGTH) {
+          unique.add(clean);
+          if (unique.size >= MAX_STARRED_LECTURE_IDS) break;
+        }
       }
     }
     return Array.from(unique);
@@ -173,7 +182,17 @@ export function writeStarredLectureIds(
   const target = resolveStorage(storage);
   if (!target) return;
   try {
-    const unique = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)));
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (typeof id !== 'string') continue;
+      const clean = sanitizeStoredText(id);
+      if (clean.length > 0 && clean.length <= MAX_STARRED_ID_LENGTH && !seen.has(clean)) {
+        seen.add(clean);
+        unique.push(clean);
+        if (unique.length >= MAX_STARRED_LECTURE_IDS) break;
+      }
+    }
     target.setItem(STARRED_LECTURES_STORAGE_KEY, JSON.stringify(unique));
   } catch {
     // Ignore restricted storage environments
@@ -198,8 +217,20 @@ export function readWorkspaceUiPreferences(
         lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
       };
     }
-    const parsed = JSON.parse(raw) as Partial<WorkspaceUiPreferences>;
-    const rawExport = parsed.exportOptions;
+    const parsedRaw: unknown = JSON.parse(raw);
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      return {
+        exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
+        lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+      };
+    }
+    const parsed = parsedRaw as Partial<WorkspaceUiPreferences>;
+    const rawExport =
+      parsed.exportOptions &&
+      typeof parsed.exportOptions === 'object' &&
+      !Array.isArray(parsed.exportOptions)
+        ? parsed.exportOptions
+        : undefined;
     const exportOptions: LectureExportOptions = {
       includeTimestamps:
         typeof rawExport?.includeTimestamps === 'boolean'

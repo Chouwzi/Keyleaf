@@ -24,7 +24,15 @@ export type WelcomeSignInViewProps = Readonly<{
 
 type AuthMode = 'signin' | 'signup';
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_NAME_LENGTH = 80;
+const MAX_EMAIL_LENGTH = 254;
+const MAX_PASSWORD_LENGTH = 128;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+
+export function isValidEmailAddress(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_EMAIL_LENGTH && EMAIL_PATTERN.test(trimmed);
+}
 
 const FEATURE_HIGHLIGHTS = [
   'Live audio transcription synced to every note block',
@@ -108,7 +116,7 @@ export function WelcomeSignInView({
     currentProfile.provider !== 'guest' ? currentProfile.name : '',
   );
   const [email, setEmail] = useState(
-    currentProfile.provider !== 'guest' && EMAIL_PATTERN.test(currentProfile.email)
+    currentProfile.provider !== 'guest' && isValidEmailAddress(currentProfile.email)
       ? currentProfile.email
       : '',
   );
@@ -127,9 +135,9 @@ export function WelcomeSignInView({
   const handleProviderSignIn = (provider: Exclude<ProfileProvider, 'guest' | 'email'>) => {
     const providerTitle =
       provider === 'google' ? 'Google' : provider === 'facebook' ? 'Facebook' : 'GitHub';
-    const existingValidEmail = EMAIL_PATTERN.test(email.trim())
+    const existingValidEmail = isValidEmailAddress(email)
       ? email.trim()
-      : currentProfile.provider !== 'guest' && EMAIL_PATTERN.test(currentProfile.email)
+      : currentProfile.provider !== 'guest' && isValidEmailAddress(currentProfile.email)
         ? currentProfile.email
         : `${provider}@keyleaf.local`;
     const resolvedName =
@@ -148,6 +156,7 @@ export function WelcomeSignInView({
       signedInAt: Date.now(),
     };
 
+    setPassword('');
     pushToast({
       kind: 'success',
       title: `Signed in with ${providerTitle}`,
@@ -168,6 +177,7 @@ export function WelcomeSignInView({
   };
 
   const handleGuestContinue = () => {
+    setPassword('');
     pushToast({
       kind: 'info',
       title: 'Local workspace ready',
@@ -185,7 +195,7 @@ export function WelcomeSignInView({
       setErrorMessage('Enter at least 2 characters for your name.');
       return;
     }
-    if (!trimmedEmail || !EMAIL_PATTERN.test(trimmedEmail)) {
+    if (!isValidEmailAddress(trimmedEmail)) {
       setErrorMessage('Enter a valid email address to continue.');
       return;
     }
@@ -195,6 +205,7 @@ export function WelcomeSignInView({
     }
 
     setErrorMessage(null);
+    setPassword('');
     const resolvedName =
       isSignUp && trimmedName.length > 0
         ? trimmedName
@@ -377,6 +388,7 @@ export function WelcomeSignInView({
                 id="welcome-name-input"
                 type="text"
                 value={fullName}
+                maxLength={MAX_NAME_LENGTH}
                 onChange={(event) => setFullName(event.target.value)}
                 placeholder="Your full name"
                 autoComplete="name"
@@ -406,6 +418,7 @@ export function WelcomeSignInView({
               id="welcome-email-input"
               type="email"
               value={email}
+              maxLength={MAX_EMAIL_LENGTH}
               onChange={(event) => {
                 setEmail(event.target.value);
                 if (errorMessage) setErrorMessage(null);
@@ -451,6 +464,7 @@ export function WelcomeSignInView({
               id="welcome-password-input"
               type={showPassword ? 'text' : 'password'}
               value={password}
+              maxLength={MAX_PASSWORD_LENGTH}
               onChange={(event) => {
                 setPassword(event.target.value);
                 if (errorMessage) setErrorMessage(null);

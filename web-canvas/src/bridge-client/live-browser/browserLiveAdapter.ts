@@ -2,6 +2,7 @@ import {
   exportPcLectureMarkdown,
   type NoteCapturePreferences,
 } from '../../shared/noteFormatting';
+import { validateImportedAudioFile } from '../audioImportValidation';
 import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from '../transport';
 import type {
   AudioStatusPayload,
@@ -202,12 +203,11 @@ export class BrowserLiveAdapter implements TransportPort {
 
   async importAudioFile(courseId: string, file: File): Promise<string | null> {
     if (this.disposed || !courseId.trim()) return null;
-    const cleanTitle =
-      (file.name ?? '')
-        .replace(/\.[^/.]+$/, '')
-        .replace(/[_-]+/g, ' ')
-        .trim() || 'Imported Audio';
-    const lecture = this.store.createLecture(courseId, cleanTitle);
+    if (!this.store.getCourses().some((c) => c.id === courseId)) return null;
+
+    const validated = validateImportedAudioFile(file);
+    if (!validated.ok) return null;
+
     let durationMs = 0;
 
     if (typeof window !== 'undefined') {
@@ -218,25 +218,44 @@ export class BrowserLiveAdapter implements TransportPort {
         const ctx = new AudioCtxCtor();
         try {
           const buf = await file.arrayBuffer();
-          const decoded = await ctx.decodeAudioData(buf.slice(0));
+          if (this.disposed) return null;
+          const decoded = await ctx.decodeAudioData(buf);
+          if (this.disposed) return null;
           if (Number.isFinite(decoded.duration) && decoded.duration > 0) {
             durationMs = Math.round(decoded.duration * 1000);
           }
         } catch {
-          durationMs = 0;
+          return null;
         } finally {
           await ctx.close().catch(() => undefined);
         }
       }
     }
 
-    await savePcAudioBlob(lecture.id, file);
-    this.store.updateLecture(lecture.id, {
-      status: 'COMPLETED',
-      endedAt: Date.now(),
-      durationMs,
-      audioPath: file.name || lecture.audioPath,
-    });
+    if (this.disposed || !this.store.getCourses().some((c) => c.id === courseId)) {
+      return null;
+    }
+
+    const lecture = this.store.createLecture(courseId, validated.title);
+    try {
+      await savePcAudioBlob(lecture.id, file);
+      if (this.disposed) {
+        this.store.deleteLecture(lecture.id);
+        await deletePcAudioBlob(lecture.id).catch(() => undefined);
+        return null;
+      }
+      this.store.updateLecture(lecture.id, {
+        status: 'COMPLETED',
+        endedAt: Date.now(),
+        durationMs,
+        audioPath: validated.filename,
+      });
+    } catch {
+      this.store.deleteLecture(lecture.id);
+      await deletePcAudioBlob(lecture.id).catch(() => undefined);
+      return null;
+    }
+
     this.emitHydrate(null);
 
     const settings = this.store.getSettings();

@@ -1315,16 +1315,32 @@ export function formatExportTimestampMs(ms: number): string {
   return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+const MAX_EXPORT_FILENAME_BASE_LENGTH = 80;
+const WINDOWS_RESERVED_FILENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const EXPORT_CONTROL_AND_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
 export function toSafeExportFilename(
   title: string | undefined,
   extension: string,
 ): string {
-  const base = (title ?? 'keyleaf-notes')
+  const base = String(title ?? 'keyleaf-notes')
+    .replace(EXPORT_CONTROL_AND_BIDI_RE, '')
     .toLowerCase()
     .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
-    .replace(/^-+|-+$/g, '');
-  const cleanExt = extension.replace(/^\.+/, '').trim() || 'txt';
-  return `${base || 'keyleaf-notes'}.${cleanExt}`;
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_EXPORT_FILENAME_BASE_LENGTH)
+    .replace(/-+$/g, '');
+  const normalizedBase = base || 'keyleaf-notes';
+  const safeBase = WINDOWS_RESERVED_FILENAME_RE.test(normalizedBase)
+    ? `note-${normalizedBase}`
+    : normalizedBase;
+  const cleanExt =
+    String(extension ?? '')
+      .replace(/[^a-z0-9]+/gi, '')
+      .toLowerCase()
+      .slice(0, 12) || 'txt';
+  return `${safeBase}.${cleanExt}`;
 }
 
 function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
@@ -1334,7 +1350,7 @@ function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
 
 function stripInlineFormatting(text: string): string {
   return normalizeHighlightsForExport(text)
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')
+    .replace(/\[([^[\]\n]+)\]\(([^)\n]+)\)/g, '$1 ($2)')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/~~([^~]+)~~/g, '$1')
@@ -1344,8 +1360,8 @@ function stripInlineFormatting(text: string): string {
     .replace(/`([^`]+)`/g, '$1');
 }
 
-function escapeHtml(text: string): string {
-  return text
+function escapeHtml(text: string | null | undefined): string {
+  return String(text ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -1595,6 +1611,7 @@ export function formatLecturePrintableHtml(
     '<html lang="en">',
     '<head>',
     '<meta charset="UTF-8" />',
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />`,
     `<title>${title}</title>`,
     '<style>',
     'body{font-family:"IBM Plex Sans",system-ui,-apple-system,sans-serif;color:#0f172a;background:#ffffff;max-width:740px;margin:0 auto;padding:32px 24px;line-height:1.65;}',
@@ -1633,18 +1650,32 @@ export async function exportPcLectureMarkdown(
     }
   }
 
+  let url: string | null = null;
+  let anchor: HTMLAnchorElement | null = null;
   try {
     const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = toSafeExportFilename(lecture?.title, 'md');
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    url = URL.createObjectURL(blob);
+    anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = toSafeExportFilename(lecture?.title, 'md');
+    document.body.appendChild(anchor);
+    anchor.click();
     return { ok: true, mode, message: 'Saved notes file.' };
   } catch {
     return { ok: false, mode, message: 'Could not save file.' };
+  } finally {
+    if (anchor && anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
+    if (url) {
+      const toRevoke = url;
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL?.(toRevoke);
+        } catch {
+          // Ignore teardown errors
+        }
+      }, 1000);
+    }
   }
 }

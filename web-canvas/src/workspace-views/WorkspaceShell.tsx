@@ -611,23 +611,34 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
   const handleImportAudioFile = useCallback(
     async (courseId: string, file: File) => {
-      const importedId = await bridge.importAudioFile(courseId, file);
-      if (importedId) {
-        setSidebarOpen(false);
-        setEditorMode('live');
-        setActiveView('lecture');
+      try {
+        const importedId = await bridge.importAudioFile(courseId, file);
+        if (importedId) {
+          setSidebarOpen(false);
+          setEditorMode('live');
+          setActiveView('lecture');
+          pushToast({
+            kind: 'success',
+            title: 'Audio imported',
+            description: file.name,
+          });
+          return;
+        }
         pushToast({
-          kind: 'success',
-          title: 'Audio imported',
-          description: file.name,
+          kind: 'error',
+          title: 'Could not import audio',
+          description: 'Choose a valid audio file up to 100 MB in desktop mode.',
         });
-        return;
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: 'Could not import audio',
+          description: sanitizePlainError(
+            err instanceof Error ? err.message : String(err),
+            'Could not import audio file. Choose a valid audio file up to 100 MB.',
+          ),
+        });
       }
-      pushToast({
-        kind: 'info',
-        title: 'Audio import unavailable',
-        description: 'Audio file import is available in desktop browser mode.',
-      });
     },
     [bridge, pushToast],
   );
@@ -764,18 +775,32 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             : '.webm';
       const filename = toSafeExportFilename(target?.title ?? 'lecture-audio', ext);
       if (typeof document === 'undefined' || typeof URL === 'undefined') return false;
+      let url: string | null = null;
+      let anchor: HTMLAnchorElement | null = null;
       try {
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
+        url = URL.createObjectURL(blob);
+        anchor = document.createElement('a');
         anchor.href = url;
         anchor.download = filename;
         document.body.appendChild(anchor);
         anchor.click();
-        document.body.removeChild(anchor);
-        URL.revokeObjectURL(url);
         return true;
       } catch {
         return false;
+      } finally {
+        if (anchor && anchor.parentNode) {
+          anchor.parentNode.removeChild(anchor);
+        }
+        if (url) {
+          const toRevoke = url;
+          setTimeout(() => {
+            try {
+              URL.revokeObjectURL?.(toRevoke);
+            } catch {
+              // Ignore teardown errors
+            }
+          }, 1000);
+        }
       }
     },
     [bridge],

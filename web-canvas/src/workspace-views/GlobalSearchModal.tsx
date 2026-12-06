@@ -179,6 +179,7 @@ export function GlobalSearchModal({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const wasOpenRef = useRef(false);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [localQuery, setLocalQuery] = useState<string>(initialQuery ?? searchQuery);
   const [scope, setScope] = useState<GlobalSearchScope>('all');
@@ -203,8 +204,25 @@ export function GlobalSearchModal({
   }, [open, initialQuery, searchQuery, onSearchChange]);
 
   useEffect(() => {
+    if (!open && searchDebounceRef.current !== null) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+    };
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
-    if (searchQuery !== localQuery && initialQuery === undefined) {
+    if (
+      searchDebounceRef.current === null &&
+      searchQuery !== localQuery &&
+      initialQuery === undefined
+    ) {
       setLocalQuery(searchQuery);
     }
     // Keep external query clears synchronized without overriding active typing
@@ -493,12 +511,22 @@ export function GlobalSearchModal({
     (next: string) => {
       setLocalQuery(next);
       setSelectedIndex(0);
-      onSearchChange(next);
+      if (searchDebounceRef.current !== null) {
+        clearTimeout(searchDebounceRef.current);
+      }
+      searchDebounceRef.current = setTimeout(() => {
+        searchDebounceRef.current = null;
+        onSearchChange(next);
+      }, 180);
     },
     [onSearchChange],
   );
 
   const handleClearQuery = useCallback(() => {
+    if (searchDebounceRef.current !== null) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
     setLocalQuery('');
     setSelectedIndex(0);
     onSearchChange('');
@@ -1094,8 +1122,9 @@ export function GlobalSearchModal({
         aria-label="Global Search"
         tabIndex={-1}
         onKeyDown={handleKeyDown}
-        className="kl-modal-enter flex max-h-[76dvh] w-full max-w-[680px] flex-col overflow-hidden rounded-[16px] outline-none"
+        className="kl-modal-enter flex w-full max-w-[680px] flex-col overflow-hidden rounded-[16px] outline-none"
         style={{
+          maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.76)',
           backgroundColor: 'var(--bg-canvas)',
           color: 'var(--text-primary)',
           border: '1px solid var(--border-hairline)',

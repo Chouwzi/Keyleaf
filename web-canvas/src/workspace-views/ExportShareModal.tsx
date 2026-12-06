@@ -100,19 +100,33 @@ function buildLocalShareUrl(course: Course | null, lecture: Lecture | null): str
 
 function triggerBrowserFileDownload(content: string, filename: string, mimeType: string): boolean {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return false;
+  let url: string | null = null;
+  let anchor: HTMLAnchorElement | null = null;
   try {
     const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
+    url = URL.createObjectURL(blob);
+    anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = filename;
     document.body.appendChild(anchor);
     anchor.click();
-    document.body.removeChild(anchor);
-    URL.revokeObjectURL(url);
     return true;
   } catch {
     return false;
+  } finally {
+    if (anchor && anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
+    if (url) {
+      const toRevoke = url;
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL?.(toRevoke);
+        } catch {
+          // Ignore teardown errors
+        }
+      }, 1000);
+    }
   }
 }
 
@@ -574,10 +588,11 @@ export function ExportShareModal({
         tabIndex={-1}
         className={
           isCompact
-            ? 'flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[22px] outline-none'
-            : 'kl-modal-enter flex max-h-[88dvh] w-full max-w-[490px] flex-col overflow-hidden rounded-[16px] outline-none'
+            ? 'flex w-full flex-col overflow-hidden rounded-t-[22px] outline-none'
+            : 'kl-modal-enter flex w-full max-w-[490px] flex-col overflow-hidden rounded-[16px] outline-none'
         }
         style={{
+          maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.88)',
           backgroundColor: 'var(--bg-canvas)',
           color: 'var(--text-primary)',
           border: '1px solid var(--border-hairline)',
