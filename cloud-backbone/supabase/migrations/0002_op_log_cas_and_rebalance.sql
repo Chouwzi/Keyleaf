@@ -260,6 +260,9 @@ BEGIN
       RETURN;
     END IF;
 
+    -- Gate RLS-protected writes to note_blocks and sync_ops via transaction-local GUC.
+    PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
+
     INSERT INTO public.note_blocks (
       id,
       user_id,
@@ -335,11 +338,13 @@ BEGIN
     v_next_rev := v_block.revision + 1;
 
     IF p_op_kind = 'delete_block' THEN
+      PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
       DELETE FROM public.note_blocks
       WHERE user_id = v_uid
         AND lecture_id = p_lecture_id
         AND id = p_entity_id;
     ELSIF p_op_kind = 'retract_block' THEN
+      PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
       UPDATE public.note_blocks
       SET status = 'retracted',
           superseded_by = v_superseded_by,
@@ -349,6 +354,7 @@ BEGIN
         AND lecture_id = p_lecture_id
         AND id = p_entity_id;
     ELSIF p_op_kind = 'unlock_block' THEN
+      PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
       UPDATE public.note_blocks
       SET status = 'stable',
           revision = v_next_rev,
@@ -357,6 +363,7 @@ BEGIN
         AND lecture_id = p_lecture_id
         AND id = p_entity_id;
     ELSIF p_op_kind = 'user_edit_block' THEN
+      PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
       UPDATE public.note_blocks
       SET type = COALESCE(p_payload->>'type', v_block.type),
           content_md = COALESCE(p_payload->>'contentMd', v_block.content_md),
@@ -388,6 +395,7 @@ BEGIN
         v_target_status := v_block.status;
       END IF;
 
+      PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
       UPDATE public.note_blocks
       SET type = COALESCE(p_payload->>'type', v_block.type),
           content_md = COALESCE(p_payload->>'contentMd', v_block.content_md),
@@ -485,6 +493,8 @@ BEGIN
 
     v_next_rev := v_block.revision + 1;
 
+    PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
+
     UPDATE public.note_blocks
     SET status = 'retracted',
         superseded_by = v_replacement_id,
@@ -557,6 +567,8 @@ BEGIN
     COALESCE(p_payload, '{}'::jsonb)
   )
   RETURNING sync_ops.server_seq INTO v_seq;
+
+  PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '', true);
 
   RETURN QUERY SELECT 'APPLIED'::text, v_seq, v_next_rev, NULL::text, v_needs_rebalance;
 END;
@@ -637,6 +649,9 @@ BEGIN
   END LOOP;
   v_effective_width := GREATEST(v_width, 4);
 
+  -- Gate RLS-protected writes to note_blocks and sync_ops via transaction-local GUC.
+  PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true);
+
   -- Assign evenly spaced base-62 keys ending with MID_CHAR 'V' (preserving status & content_md).
   FOR v_idx IN 1..v_count LOOP
     v_new_key := public.encode_base62_fixed(v_idx::bigint, v_effective_width) || 'V';
@@ -685,6 +700,8 @@ BEGIN
     )
   )
   RETURNING sync_ops.server_seq INTO v_seq;
+
+  PERFORM pg_catalog.set_config('keyleaf.in_sync_rpc', '', true);
 
   RETURN QUERY SELECT v_next_epoch, v_seq, v_count, v_key_map;
 END;

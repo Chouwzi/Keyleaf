@@ -150,13 +150,23 @@ CREATE POLICY note_blocks_select_own ON public.note_blocks
 
 CREATE POLICY note_blocks_insert_own ON public.note_blocks
   FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() = user_id);
+  WITH CHECK (
+    auth.uid() = user_id
+    AND COALESCE(current_setting('keyleaf.in_sync_rpc', true), '') = '1'
+  );
 
 CREATE POLICY note_blocks_update_own ON public.note_blocks
   FOR UPDATE TO authenticated
-  USING (auth.uid() = user_id)
-  WITH CHECK (auth.uid() = user_id);
+  USING (
+    auth.uid() = user_id
+    AND COALESCE(current_setting('keyleaf.in_sync_rpc', true), '') = '1'
+  )
+  WITH CHECK (
+    auth.uid() = user_id
+    AND COALESCE(current_setting('keyleaf.in_sync_rpc', true), '') = '1'
+  );
 
+-- Un-gated by keyleaf.in_sync_rpc so ON DELETE CASCADE from courses/lectures works under FORCE RLS.
 CREATE POLICY note_blocks_delete_own ON public.note_blocks
   FOR DELETE TO authenticated
   USING (auth.uid() = user_id);
@@ -167,7 +177,9 @@ CREATE POLICY note_blocks_delete_own ON public.note_blocks
 CREATE TABLE public.sync_ops (
   server_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   user_id uuid NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
-  client_op_id text NOT NULL CHECK (char_length(client_op_id) BETWEEN 1 AND 128),
+  -- Client-supplied ops are capped at 128 chars in apply_sync_op; 160 chars accommodates
+  -- server-synthesized 'rebalance:<128-char-lecture-id>:<epoch>' keys (up to 149 chars).
+  client_op_id text NOT NULL CHECK (char_length(client_op_id) BETWEEN 1 AND 160),
   lecture_id text CHECK (lecture_id IS NULL OR lecture_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'),
   entity_type text NOT NULL CHECK (
     entity_type IN ('course', 'lecture', 'note_block', 'studio_preferences', 'rebalance')
@@ -219,7 +231,10 @@ CREATE POLICY sync_ops_select_own ON public.sync_ops
 
 CREATE POLICY sync_ops_insert_own ON public.sync_ops
   FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() = user_id);
+  WITH CHECK (
+    auth.uid() = user_id
+    AND COALESCE(current_setting('keyleaf.in_sync_rpc', true), '') = '1'
+  );
 
 -- Append-only enforcement: Op-Log rows are immutable once written (auth.uid() = user_id checked AND denied).
 CREATE POLICY sync_ops_update_denied ON public.sync_ops

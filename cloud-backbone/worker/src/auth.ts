@@ -357,6 +357,11 @@ export async function verifySupabaseJwt(
     }
   }
 
+  // Match Postgres `TO authenticated` RLS: reject anon/service/non-authenticated role claims.
+  if (payload['role'] !== undefined && payload['role'] !== 'authenticated') {
+    throw new JwtAuthError('INVALID_CLAIMS');
+  }
+
   return {
     sub,
     iss: payload['iss'],

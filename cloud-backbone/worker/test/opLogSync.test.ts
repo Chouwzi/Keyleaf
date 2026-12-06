@@ -464,5 +464,29 @@ describe('OpLogSyncEngine — Idempotency, user_locked CAS, Cross-Tenant Isolati
 
     const rebalanced = await engine.rebalanceLecture(USER_A, LECTURE_1);
     expect(rebalanced.rebalanceEpoch).toBe(1);
+
+    // Security-critic F2 regression: max-length 128-char lectureId rebalance fits within 160-char sync_ops.client_op_id cap
+    const maxLenLectureId = `lec_${'a'.repeat(124)}`;
+    expect(maxLenLectureId).toHaveLength(128);
+    backend.seedLecture({ userId: USER_A, id: maxLenLectureId, title: 'Max Length Lecture' });
+    await engine.pushOps(USER_A, [
+      {
+        clientOpId: 'op-maxlen-1',
+        lectureId: maxLenLectureId,
+        entityId: 'blk-maxlen-1',
+        opKind: 'insert_block',
+        actor: 'user',
+        payload: { sortKey: 'V', contentMd: 'Block under 128-char lecture ID' },
+      },
+    ]);
+    const maxRebalanced = await engine.rebalanceLecture(USER_A, maxLenLectureId);
+    expect(maxRebalanced.rebalanceEpoch).toBe(1);
+    const pulled = await engine.pullOps(USER_A, 0, 50);
+    const maxRebalanceOp = pulled.ops.find(
+      (op) => op.opKind === 'rebalance_lecture_keys' && op.lectureId === maxLenLectureId,
+    );
+    expect(maxRebalanceOp).toBeDefined();
+    expect(maxRebalanceOp!.clientOpId).toBe(`rebalance:${maxLenLectureId}:1`);
+    expect(maxRebalanceOp!.clientOpId.length).toBeLessThanOrEqual(160);
   });
 });

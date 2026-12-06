@@ -65,12 +65,30 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain("status IN ('draft', 'stable', 'retracted', 'user_locked')");
     expect(sql).toContain('revision integer NOT NULL DEFAULT 1 CHECK (revision >= 1)');
 
-    // sync_ops invariants: UNIQUE (user_id, client_op_id), reserved rebalance: prefix CHECK, + append-only GRANTs
+    // sync_ops invariants: UNIQUE (user_id, client_op_id), 160-char rebalance headroom, reserved prefix CHECK, RPC-gated RLS, + append-only GRANTs
+    expect(sql).toContain('char_length(client_op_id) BETWEEN 1 AND 160');
     expect(sql).toMatch(/UNIQUE\s*\(\s*user_id\s*,\s*client_op_id\s*\)/i);
     expect(sql).toContain("client_op_id LIKE 'rebalance:%'");
     expect(sql).toContain("client_op_id NOT LIKE 'rebalance:%'");
     expect(sql).toMatch(/GRANT\s+SELECT,\s+INSERT\s+ON\s+public\.sync_ops\s+TO\s+authenticated;/i);
     expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.sync_ops/i);
+
+    // Direct PostgREST write bypass prevention (security-critic F1): gate sync_ops INSERT + note_blocks INSERT/UPDATE
+    // with transaction-local keyleaf.in_sync_rpc GUC, leaving note_blocks DELETE un-gated for ON DELETE CASCADE.
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+sync_ops_insert_own\s+ON\s+public\.sync_ops[\s\S]*?current_setting\('keyleaf\.in_sync_rpc',\s*true\)/i,
+    );
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+note_blocks_insert_own\s+ON\s+public\.note_blocks[\s\S]*?current_setting\('keyleaf\.in_sync_rpc',\s*true\)/i,
+    );
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+note_blocks_update_own\s+ON\s+public\.note_blocks[\s\S]*?current_setting\('keyleaf\.in_sync_rpc',\s*true\)/i,
+    );
+    const deleteBlockPolicy = sql.match(
+      /CREATE\s+POLICY\s+note_blocks_delete_own\s+ON\s+public\.note_blocks[\s\S]*?;/i,
+    )?.[0];
+    expect(deleteBlockPolicy).toBeDefined();
+    expect(deleteBlockPolicy!).not.toContain('keyleaf.in_sync_rpc');
 
     // audio_objects invariants: tenant-scoped r2_key, size_bytes, sha256_hex, duration_ms
     expect(sql).toContain("r2_key = 'audio/' || user_id::text || '/' || lecture_id || '.ogg'");
@@ -106,9 +124,11 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(invokerCount).toBe(fnCount);
     expect(searchPathCount).toBe(fnCount);
 
-    // Required RPCs & invariants (including F1 reserved prefix guard & F2 safe bigint parser)
+    // Required RPCs & invariants (including F1 RPC-gated GUC, reserved prefix guard, & F2 safe bigint parser)
     expect(sql).toContain('CREATE OR REPLACE FUNCTION public.is_valid_optional_non_negative_bigint');
     expect(sql).toContain("p_client_op_id LIKE 'rebalance:%'");
+    expect(sql).toContain("pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true)");
+    expect(sql).toContain("pg_catalog.set_config('keyleaf.in_sync_rpc', '', true)");
     expect(sql).toContain('CREATE OR REPLACE FUNCTION public.apply_sync_op');
     expect(sql).toContain('CREATE OR REPLACE FUNCTION public.rebalance_lecture_sort_keys');
     expect(sql).toContain('pg_advisory_xact_lock');

@@ -335,6 +335,25 @@ describe('verifySupabaseJwt (Web Crypto SubtleCrypto ES256 & RS256)', () => {
       verifySupabaseJwt(missingSub, cfg, () => FIXED_NOW_MS),
       'INVALID_SUBJECT',
     );
+
+    const anonRole = await signJwt(
+      { alg: 'ES256', kid: 'ec-key-1' },
+      { iss: TEST_ISSUER, aud: TEST_AUDIENCE, sub: USER_A, role: 'anon', exp: FIXED_NOW_SEC + 600 },
+      ec.privateKey,
+      'ES256',
+    );
+    await expectAuthReason(verifySupabaseJwt(anonRole, cfg, () => FIXED_NOW_MS), 'INVALID_CLAIMS');
+
+    const badRoleType = await signJwt(
+      { alg: 'ES256', kid: 'ec-key-1' },
+      { iss: TEST_ISSUER, aud: TEST_AUDIENCE, sub: USER_A, role: 123, exp: FIXED_NOW_SEC + 600 },
+      ec.privateKey,
+      'ES256',
+    );
+    await expectAuthReason(
+      verifySupabaseJwt(badRoleType, cfg, () => FIXED_NOW_MS),
+      'INVALID_CLAIMS',
+    );
   });
 
   test('rejects unknown kid, crit header extensions, and malformed Bearer headers', async () => {
