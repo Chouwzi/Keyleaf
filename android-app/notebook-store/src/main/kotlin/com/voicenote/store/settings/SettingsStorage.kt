@@ -22,6 +22,7 @@ import com.google.crypto.tink.integration.android.AndroidKeysetManager
 import com.google.crypto.tink.shaded.protobuf.InvalidProtocolBufferException
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
+import com.voicenote.core.model.StudioPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -58,13 +59,25 @@ internal data class PlainSettingsConfig(
     val consolidatorModel: String,
     val cfAccessClientId: String,
     val theme: AppTheme,
+    val preferences: StudioPreferences = StudioPreferences(),
 ) {
+    init {
+        require(
+            preferences.micSensitivity in
+                StudioPreferences.MIN_MIC_SENSITIVITY..StudioPreferences.MAX_MIC_SENSITIVITY,
+        ) { "micSensitivity out of bounds: ${preferences.micSensitivity}" }
+        require(preferences.customSummaryPrompt.length <= StudioPreferences.MAX_CUSTOM_SUMMARY_PROMPT_LENGTH) {
+            "customSummaryPrompt exceeds ${StudioPreferences.MAX_CUSTOM_SUMMARY_PROMPT_LENGTH} characters"
+        }
+    }
+
     fun toAppSettings(defaults: AppSettings): AppSettings = defaults.copy(
         baseUrl = baseUrl,
         liveModel = liveModel,
         consolidatorModel = consolidatorModel,
         cfAccessClientId = cfAccessClientId,
         theme = theme,
+        preferences = preferences,
     )
 
     companion object {
@@ -74,6 +87,7 @@ internal data class PlainSettingsConfig(
             consolidatorModel = settings.consolidatorModel,
             cfAccessClientId = settings.cfAccessClientId,
             theme = settings.theme,
+            preferences = settings.preferences,
         )
     }
 }

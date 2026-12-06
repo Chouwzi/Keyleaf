@@ -21,9 +21,77 @@ export type CalloutKind = 'definition' | 'warning' | 'exam_tip' | 'note';
 
 export type CaptureState = 'IDLE' | 'RECORDING' | 'PAUSED';
 
+export type HostCaptureState = 'IDLE' | 'RECORDING' | 'PAUSED' | 'FINALIZING';
+
 export type AppTheme = 'light' | 'dark';
 
 export type VaultStatus = 'ok' | 'corrupted';
+
+export type NoteSummaryStyle = 'auto' | 'study' | 'meeting' | 'concise' | 'custom';
+
+export type FinalReviewDepth = 'thorough' | 'standard' | 'off';
+
+export type CapturePace = 'balanced' | 'fast';
+
+export type CaptureSourceKind = 'mic' | 'meeting' | 'system' | 'app';
+
+export type HostDomain = 'notebook' | 'capture' | 'playback' | 'vault';
+
+export type HostErrorCode =
+  | 'UNSUPPORTED_CAPABILITY'
+  | 'VALIDATION_ERROR'
+  | 'CONFLICT'
+  | 'VAULT_CORRUPTED'
+  | 'PERMISSION_DENIED'
+  | 'NOT_FOUND'
+  | 'NETWORK_ERROR'
+  | 'INTERNAL_ERROR';
+
+export interface HostError {
+  code: HostErrorCode;
+  userMessage: string;
+}
+
+export interface StudioPreferences {
+  summaryStyle: NoteSummaryStyle;
+  customSummaryPrompt: string;
+  finalReviewDepth: FinalReviewDepth;
+  capturePace: CapturePace;
+  micSensitivity: number;
+  noiseSuppression: boolean;
+  autoRecordMeetings: boolean;
+  saveLocalAudioBackup: boolean;
+}
+
+export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
+  summaryStyle: 'auto',
+  customSummaryPrompt: '',
+  finalReviewDepth: 'thorough',
+  capturePace: 'balanced',
+  micSensitivity: 75,
+  noiseSuppression: true,
+  autoRecordMeetings: true,
+  saveLocalAudioBackup: false,
+};
+
+export interface CaptureSourceOption {
+  id: string;
+  label: string;
+  kind: CaptureSourceKind;
+}
+
+export interface AbnormalTerminationInfo {
+  occurredAtMs: number;
+  lectureId?: string | null;
+  reason: string;
+  oemGuidanceAvailable: boolean;
+}
+
+export interface HostCapabilities {
+  cloudSync: boolean;
+  byokMode: boolean;
+  assistantAvailable: boolean;
+}
 
 export type ExportMode = 'clipboard' | 'file';
 
@@ -92,6 +160,7 @@ export interface AppSettings {
   vaultStatus?: VaultStatus;
   clearApiKey?: boolean;
   clearCfAccessSecret?: boolean;
+  preferences?: StudioPreferences;
 }
 
 export interface PermissionStatus {
@@ -347,6 +416,15 @@ const CAPTURE_STATE_SET: ReadonlySet<string> = new Set([
 const APP_THEME_SET: ReadonlySet<string> = new Set(['light', 'dark']);
 const VAULT_STATUS_SET: ReadonlySet<string> = new Set(['ok', 'corrupted']);
 const EXPORT_MODE_SET: ReadonlySet<string> = new Set(['clipboard', 'file']);
+const NOTE_SUMMARY_STYLE_SET: ReadonlySet<string> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+const FINAL_REVIEW_DEPTH_SET: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
+const CAPTURE_PACE_SET: ReadonlySet<string> = new Set(['balanced', 'fast']);
 
 function isString(value: unknown): value is string {
   return typeof value === 'string';
@@ -445,6 +523,24 @@ function isSearchHit(value: unknown): value is SearchHit {
   );
 }
 
+function isStudioPreferencesValue(value: unknown): value is StudioPreferences {
+  if (!isPlainObject(value)) return false;
+  return (
+    isOneOf<NoteSummaryStyle>(value.summaryStyle, NOTE_SUMMARY_STYLE_SET) &&
+    isString(value.customSummaryPrompt) &&
+    value.customSummaryPrompt.length <= 600 &&
+    isOneOf<FinalReviewDepth>(value.finalReviewDepth, FINAL_REVIEW_DEPTH_SET) &&
+    isOneOf<CapturePace>(value.capturePace, CAPTURE_PACE_SET) &&
+    typeof value.micSensitivity === 'number' &&
+    Number.isInteger(value.micSensitivity) &&
+    value.micSensitivity >= 0 &&
+    value.micSensitivity <= 100 &&
+    isBoolean(value.noiseSuppression) &&
+    isBoolean(value.autoRecordMeetings) &&
+    isBoolean(value.saveLocalAudioBackup)
+  );
+}
+
 function isAppSettings(value: unknown): value is AppSettings {
   if (!isPlainObject(value)) return false;
   return (
@@ -459,7 +555,8 @@ function isAppSettings(value: unknown): value is AppSettings {
     isOptionalBoolean(value.hasCfAccess) &&
     (value.vaultStatus === undefined || isOneOf<VaultStatus>(value.vaultStatus, VAULT_STATUS_SET)) &&
     isOptionalBoolean(value.clearApiKey) &&
-    isOptionalBoolean(value.clearCfAccessSecret)
+    isOptionalBoolean(value.clearCfAccessSecret) &&
+    (value.preferences === undefined || isStudioPreferencesValue(value.preferences))
   );
 }
 
