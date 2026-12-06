@@ -16,7 +16,7 @@ import kotlinx.coroutines.Dispatchers
         ChunkOutboxEntity::class,
     ],
     version = 1,
-    exportSchema = false,
+    exportSchema = true,
 )
 abstract class NotebookDatabase : RoomDatabase() {
     internal abstract fun notebookDao(): NotebookDao

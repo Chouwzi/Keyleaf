@@ -25,6 +25,8 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Autonomous lecture audio capture engine implementing [LectureAudioEngine]:
@@ -48,6 +50,8 @@ class SileroOpusAudioEngine(
     )
 
     private val lifecycleMutex = Mutex()
+    private val pauseLock = ReentrantLock()
+    private val pauseCondition = pauseLock.newCondition()
     private val captureState = AtomicReference(CaptureState.IDLE)
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
@@ -122,7 +126,15 @@ class SileroOpusAudioEngine(
                                 ack.complete(Unit)
                             }
                         }
-                        Thread.sleep(10L)
+                        pauseLock.withLock {
+                            while (running.get() && paused.get() && pendingPauseAck.get() == null) {
+                                try {
+                                    pauseCondition.await()
+                                } catch (_: InterruptedException) {
+                                    if (!running.get()) break
+                                }
+                            }
+                        }
                         continue
                     }
 
@@ -366,7 +378,10 @@ class SileroOpusAudioEngine(
                 session.pendingPauseAck.compareAndSet(ack, null)
                 return
             }
-            paused.set(true)
+            pauseLock.withLock {
+                paused.set(true)
+                pauseCondition.signalAll()
+            }
             session.inputSource.pause()
             ack.await()
         }
@@ -377,7 +392,10 @@ class SileroOpusAudioEngine(
             val session = activeSession ?: return
             if (!captureState.compareAndSet(CaptureState.PAUSED, CaptureState.RECORDING)) return
             session.inputSource.resume()
-            paused.set(false)
+            pauseLock.withLock {
+                paused.set(false)
+                pauseCondition.signalAll()
+            }
         }
     }
 
@@ -386,9 +404,12 @@ class SileroOpusAudioEngine(
             val session = activeSession
                 ?: error("stopCapture() called while no capture session is active")
             try {
-                paused.set(false)
+                pauseLock.withLock {
+                    paused.set(false)
+                    running.set(false)
+                    pauseCondition.signalAll()
+                }
                 session.pendingPauseAck.getAndSet(null)?.complete(Unit)
-                running.set(false)
                 session.inputSource.stop()
                 val summary = session.stopSummary.await()
                 session.workerThread?.join(2000L)

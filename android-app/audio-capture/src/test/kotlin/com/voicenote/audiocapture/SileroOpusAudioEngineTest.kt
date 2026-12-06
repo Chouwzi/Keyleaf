@@ -568,4 +568,92 @@ class SileroOpusAudioEngineTest {
         assertEquals(1, segments.size, "Expected trailing vadFill flush to push segment >= 1500 ms and emit")
         assertTrue(segments.single().endMs <= summary.totalDurationMs)
     }
+
+    @Test
+    fun pauseParksWorkerWithoutBusySpinAndWakesImmediatelyOnResumeAndStop(): Unit = runBlocking {
+        val blocks = ArrayDeque<ShortArray>().apply {
+            repeat(8) { addLast(sineSamples(320, freqHz = 350.0, amplitude = 4000.0)) }
+        }
+        val input = ScriptedAudioInputSource(blocks)
+        val vad = ScriptedVadEngine { 0.1f }
+        val opus = FakeOpusEncoder()
+
+        val engine = SileroOpusAudioEngine(
+            inputSourceFactory = { input },
+            vadEngineFactory = { vad },
+            opusEncoderFactory = { opus },
+        )
+
+        engine.startCapture(
+            lectureId = "lec-pause-park",
+            outputDir = tempFolder.newFolder("pause_park"),
+            onSegmentReady = {},
+            onTelemetry = {},
+            onSilencedChanged = {},
+        )
+        var stopped = false
+        try {
+            val consumeDeadline = System.currentTimeMillis() + 3_000L
+            while (synchronized(blocks) { blocks.isNotEmpty() } && System.currentTimeMillis() < consumeDeadline) {
+                Thread.sleep(5)
+            }
+            val framesBeforePause = opus.encodedFrames
+            assertTrue(framesBeforePause >= 8, "Expected initial frames encoded before pause, got $framesBeforePause")
+
+            input.setPaused(true)
+            engine.pauseCapture()
+
+            val workerParkedFirst = waitForAudioWorkerState(Thread.State.WAITING, timeoutMs = 500L)
+            assertTrue(
+                workerParkedFirst,
+                "Paused worker thread must park in Thread.State.WAITING (Condition.await), not busy-spin in TIMED_WAITING",
+            )
+
+            // Resume and verify immediate sample processing
+            repeat(6) {
+                synchronized(blocks) { blocks.addLast(sineSamples(320, freqHz = 350.0, amplitude = 4000.0)) }
+            }
+            input.setPaused(false)
+            engine.resumeCapture()
+
+            val resumeDeadline = System.currentTimeMillis() + 1_000L
+            while (opus.encodedFrames < framesBeforePause + 6 && System.currentTimeMillis() < resumeDeadline) {
+                Thread.sleep(5)
+            }
+            assertTrue(
+                opus.encodedFrames >= framesBeforePause + 6,
+                "Expected resumed worker to encode new frames promptly (${opus.encodedFrames} vs ${framesBeforePause + 6})",
+            )
+
+            // Pause a second time, confirm WAITING again, then stopCapture() directly while paused within 500 ms
+            input.setPaused(true)
+            engine.pauseCapture()
+            val workerParkedSecond = waitForAudioWorkerState(Thread.State.WAITING, timeoutMs = 500L)
+            assertTrue(workerParkedSecond, "Worker thread must park in Thread.State.WAITING on second pause")
+
+            val summary = withTimeout(500L) {
+                engine.stopCapture()
+            }
+            stopped = true
+            assertEquals("lec-pause-park", summary.lectureId)
+        } finally {
+            if (!stopped) {
+                runCatching { engine.stopCapture() }
+            }
+        }
+    }
+
+    private fun waitForAudioWorkerState(target: Thread.State, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val worker = Thread.getAllStackTraces().keys.firstOrNull {
+                it.name == "VoiceNote-AudioCapture" && it.isAlive
+            }
+            if (worker != null && worker.state == target) {
+                return true
+            }
+            Thread.sleep(5)
+        }
+        return false
+    }
 }
