@@ -10,9 +10,21 @@ import type {
 const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MIN_OGG_PAGE_HEADER_BYTES = 28;
 const DEFAULT_MAX_AUDIO_BYTES = 50 * 1024 * 1024; // 50 MiB matching cloud-backbone r2Audio.ts
+export const DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB raw -> < 8 MiB Base64/JSON Worker cap
 const DEFAULT_MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded JSON response cap
 const MAX_PUSH_BATCH_SIZE = 100;
 const MAX_PULL_LIMIT = 500;
+const RESERVED_REBALANCE_OP_PREFIX = 'rebalance:';
+
+const VALID_CLIENT_SYNC_OP_KINDS: ReadonlySet<string> = new Set([
+  'insert_block',
+  'update_block',
+  'retract_block',
+  'replace_block',
+  'delete_block',
+  'user_edit_block',
+  'unlock_block',
+]);
 
 const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const;
 
@@ -453,6 +465,7 @@ async function readResponseBytesLimited(
   if (lenHeader !== null && /^\d+$/.test(lenHeader.trim())) {
     const declared = Number.parseInt(lenHeader.trim(), 10);
     if (Number.isSafeInteger(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
       throw new CloudSyncError({
         status: 413,
         hostErrorCode: 'VALIDATION_ERROR',
@@ -508,12 +521,73 @@ async function readResponseBytesLimited(
   return out;
 }
 
-function parseContentRangeTotal(header: string | null): number | null {
+interface ParsedContentRange {
+  start: number;
+  end: number;
+  totalBytes: number | null;
+}
+
+function parseContentRangeHeader(header: string | null): ParsedContentRange | null {
   if (!header) return null;
-  const match = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(header.trim());
-  if (!match || !match[1]) return null;
-  const total = Number.parseInt(match[1], 10);
-  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim());
+  if (!match || !match[1] || !match[2] || !match[3]) return null;
+  const start = Number.parseInt(match[1], 10);
+  const end = Number.parseInt(match[2], 10);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+    return null;
+  }
+  if (match[3] === '*') {
+    return { start, end, totalBytes: null };
+  }
+  const totalBytes = Number.parseInt(match[3], 10);
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= end) {
+    return null;
+  }
+  return { start, end, totalBytes };
+}
+
+function validatePushOpInput(op: unknown): op is CloudSyncOpInput {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) return false;
+  const candidate = op as Record<string, unknown>;
+  const clientOpId = candidate['clientOpId'];
+  if (
+    typeof clientOpId !== 'string' ||
+    clientOpId.length < 1 ||
+    clientOpId.length > 128 ||
+    clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX)
+  ) {
+    return false;
+  }
+  if (
+    typeof candidate['lectureId'] !== 'string' ||
+    !ENTITY_ID_REGEX.test(candidate['lectureId']) ||
+    typeof candidate['entityId'] !== 'string' ||
+    !ENTITY_ID_REGEX.test(candidate['entityId'])
+  ) {
+    return false;
+  }
+  if (
+    typeof candidate['opKind'] !== 'string' ||
+    !VALID_CLIENT_SYNC_OP_KINDS.has(candidate['opKind'])
+  ) {
+    return false;
+  }
+  if (candidate['actor'] !== 'user' && candidate['actor'] !== 'ai_synthesis') {
+    return false;
+  }
+  const payload = candidate['payload'];
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return false;
+  }
+  const baseRevision = candidate['baseRevision'];
+  if (
+    baseRevision !== undefined &&
+    baseRevision !== null &&
+    (typeof baseRevision !== 'number' || !Number.isSafeInteger(baseRevision) || baseRevision < 0)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export interface CloudSyncClientOptions {
@@ -528,6 +602,7 @@ export interface CloudSyncClientOptions {
   useCookieAuth?: boolean;
   fetchFn?: typeof fetch;
   maxAudioBytes?: number;
+  maxSynthesisAudioBytes?: number;
 }
 
 /**
@@ -549,6 +624,7 @@ export class CloudSyncClient {
   private readonly useCookieAuth: boolean;
   private readonly fetchFn: typeof fetch;
   private readonly maxAudioBytes: number;
+  private readonly maxSynthesisAudioBytes: number;
 
   constructor(options: CloudSyncClientOptions) {
     this.baseUrl = validateCloudBaseUrl(options.baseUrl);
@@ -556,6 +632,11 @@ export class CloudSyncClient {
     this.useCookieAuth = options.useCookieAuth ?? false;
     this.fetchFn = options.fetchFn ?? fetch;
     this.maxAudioBytes = options.maxAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES;
+    const rawSynthesisCap = options.maxSynthesisAudioBytes ?? DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES;
+    this.maxSynthesisAudioBytes =
+      typeof rawSynthesisCap === 'number' && Number.isFinite(rawSynthesisCap) && rawSynthesisCap > 0
+        ? Math.min(this.maxAudioBytes, Math.trunc(rawSynthesisCap))
+        : Math.min(this.maxAudioBytes, DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES);
   }
 
   async pushOps(ops: readonly CloudSyncOpInput[], signal?: AbortSignal): Promise<CloudPushOpsResponse> {
@@ -566,6 +647,16 @@ export class CloudSyncClient {
         reason: 'INVALID_INPUT',
         userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
       });
+    }
+    for (const op of ops) {
+      if (!validatePushOpInput(op)) {
+        throw new CloudSyncError({
+          status: 400,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'INVALID_INPUT',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+        });
+      }
     }
 
     const res = await this.authorizedFetch('/v1/sync/ops', {
@@ -699,7 +790,52 @@ export class CloudSyncClient {
       signal,
     });
 
+    if (range !== undefined) {
+      // Ranged audio seeks MUST receive 206 Partial Content with a verified matching Content-Range
+      // so a misconfigured server/proxy ignoring Range can never cause a 50 MiB RAM spike or offset drift.
+      if (res.status !== 206) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new CloudSyncError({
+          status: res.status,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'AUDIO_RANGE_INVALID',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_RANGE_INVALID,
+        });
+      }
+      const contentRange = res.headers.get('content-range');
+      const parsedRange = parseContentRangeHeader(contentRange);
+      if (
+        !parsedRange ||
+        parsedRange.start !== range.start ||
+        (range.end !== undefined && parsedRange.end > range.end)
+      ) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new CloudSyncError({
+          status: 206,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'AUDIO_RANGE_INVALID',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_RANGE_INVALID,
+        });
+      }
+      const rangeByteCap = Math.min(this.maxAudioBytes, parsedRange.end - parsedRange.start + 1);
+      const bytes = await readResponseBytesLimited(
+        res,
+        rangeByteCap,
+        'AUDIO_TOO_LARGE',
+        CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+      );
+      return {
+        lectureId: safeId,
+        bytes,
+        status: 206,
+        contentRange,
+        totalBytes: parsedRange.totalBytes,
+        etag: res.headers.get('etag'),
+      };
+    }
+
     if (res.status !== 200 && res.status !== 206) {
+      await res.body?.cancel().catch(() => undefined);
       throw new CloudSyncError({
         status: res.status,
         hostErrorCode: 'INTERNAL_ERROR',
@@ -708,24 +844,20 @@ export class CloudSyncClient {
       });
     }
 
-    const expectedRangeCap =
-      res.status === 206 && range !== undefined && range.end !== undefined
-        ? Math.min(this.maxAudioBytes, range.end - range.start + 1)
-        : this.maxAudioBytes;
-
     const bytes = await readResponseBytesLimited(
       res,
-      expectedRangeCap,
+      this.maxAudioBytes,
       'AUDIO_TOO_LARGE',
       CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
     );
     const contentRange = res.headers.get('content-range');
+    const parsedRange = parseContentRangeHeader(contentRange);
     return {
       lectureId: safeId,
       bytes,
       status: res.status === 206 ? 206 : 200,
       contentRange,
-      totalBytes: parseContentRangeTotal(contentRange) ?? (res.status === 200 ? bytes.byteLength : null),
+      totalBytes: parsedRange?.totalBytes ?? (res.status === 200 ? bytes.byteLength : null),
       etag: res.headers.get('etag'),
     };
   }
@@ -763,7 +895,7 @@ export class CloudSyncClient {
           userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO,
         });
       }
-      if (request.audioOggBytes.byteLength > this.maxAudioBytes) {
+      if (request.audioOggBytes.byteLength > this.maxSynthesisAudioBytes) {
         throw new CloudSyncError({
           status: 413,
           hostErrorCode: 'VALIDATION_ERROR',
@@ -801,7 +933,19 @@ export class CloudSyncClient {
     authorization?: string;
     credentials: RequestCredentials;
   }> {
-    const rawToken = this.getAuthToken ? await this.getAuthToken() : null;
+    let rawToken: string | null = null;
+    if (this.getAuthToken) {
+      try {
+        rawToken = await this.getAuthToken();
+      } catch {
+        throw new CloudSyncError({
+          status: 401,
+          hostErrorCode: 'PERMISSION_DENIED',
+          reason: 'AUTH_REQUIRED',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
+        });
+      }
+    }
     const token = typeof rawToken === 'string' ? rawToken.trim() : '';
     if (token.length > 0) {
       // Strictly allow visible ASCII non-whitespace (0x21..0x7E) to prevent header injection or Fetch TypeError.

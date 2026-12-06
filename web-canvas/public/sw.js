@@ -37,6 +37,10 @@ function isSensitiveApiPath(pathname) {
     return true;
   }
   const lowerDecoded = decoded.toLowerCase();
+  if (lowerDecoded.includes('%')) {
+    // Reject double-percent-encoded path smuggling (e.g. /assets/%252e%252e/v1/...)
+    return true;
+  }
   const candidates = [lowerRaw, lowerDecoded];
   for (const path of candidates) {
     if (
@@ -96,6 +100,9 @@ function shouldBypassCache(request, selfOrigin) {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     return true;
   }
+  if (url.username !== '' || url.password !== '') {
+    return true;
+  }
   if (url.origin !== selfOrigin) {
     return true;
   }
@@ -126,6 +133,16 @@ function isResponseSafeToCache(response) {
     }
     const cacheControl = (response.headers.get('cache-control') || '').toLowerCase();
     if (cacheControl.includes('no-store') || cacheControl.includes('private')) {
+      return false;
+    }
+    const varyValues = (response.headers.get('vary') || '')
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase());
+    if (
+      varyValues.includes('cookie') ||
+      varyValues.includes('authorization') ||
+      varyValues.includes('*')
+    ) {
       return false;
     }
   }
@@ -174,7 +191,12 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (isShellEntry && isResponseSafeToCache(response)) {
             const copy = response.clone();
-            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy)));
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put('/index.html', copy))
+                .catch(() => undefined),
+            );
           }
           return response;
         })
@@ -200,7 +222,12 @@ self.addEventListener('fetch', (event) => {
       return fetch(request).then((response) => {
         if (isResponseSafeToCache(response)) {
           const copy = response.clone();
-          event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)));
+          event.waitUntil(
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, copy))
+              .catch(() => undefined),
+          );
         }
         return response;
       });

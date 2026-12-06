@@ -13,19 +13,18 @@ const MAX_TRACKED_PENDING_INTENTS = 1_024;
 
 const FORBIDDEN_SECRET_KEYS: ReadonlySet<string> = new Set([
   'apikey',
-  'api_key',
+  'xapikey',
   'cfaccessclientsecret',
-  'cf_access_client_secret',
   'accesstoken',
-  'access_token',
   'refreshtoken',
-  'refresh_token',
   'bearertoken',
-  'bearer_token',
+  'idtoken',
+  'sessiontoken',
   'authorization',
   'password',
   'clientsecret',
-  'client_secret',
+  'privatekey',
+  'secretkey',
 ]);
 
 export interface WorkerMessagePortLike {
@@ -94,7 +93,8 @@ function containsForbiddenSecretKey(
     return false;
   }
   for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-    if (FORBIDDEN_SECRET_KEYS.has(key.toLowerCase())) {
+    const canonicalKey = key.toLowerCase().replace(/[-_]/g, '');
+    if (FORBIDDEN_SECRET_KEYS.has(canonicalKey)) {
       return true;
     }
     if (containsForbiddenSecretKey(nested, seen, depth + 1)) {

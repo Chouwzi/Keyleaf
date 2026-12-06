@@ -250,34 +250,45 @@ describe('WorkerHostLink (Dedicated Worker MessagePort HostLink)', () => {
     });
     link.start();
 
-    // 1. Worker attempts to leak apiKey inside intent_res.data -> sanitized to INTERNAL_ERROR!
-    link.send(createIntentRequest('vault.reset', {}, 'op_secret_reply'));
-    pair.emitFromWorker({
-      frame: 'intent_res',
-      intentId: 'op_secret_reply',
-      ok: true,
-      data: { nested: { apiKey: secretMarker } },
-    });
+    // 1. Worker attempts to leak apiKey / hyphenated secret keys inside intent_res.data -> sanitized to INTERNAL_ERROR!
+    const secretPayloads = [
+      { id: 'op_secret_reply', data: { nested: { apiKey: secretMarker } } },
+      { id: 'op_hyphen_api_key', data: { headers: { 'x-api-key': secretMarker } } },
+      { id: 'op_cf_secret', data: { 'cf-access-client-secret': secretMarker } },
+      { id: 'op_private_key', data: { 'private-key': secretMarker } },
+    ];
+    for (const item of secretPayloads) {
+      link.send(createIntentRequest('vault.reset', {}, item.id));
+      pair.emitFromWorker({
+        frame: 'intent_res',
+        intentId: item.id,
+        ok: true,
+        data: item.data,
+      });
+    }
 
-    expect(replies).toHaveLength(1);
-    expect(replies[0]!.ok).toBe(false);
-    if (!replies[0]!.ok) {
-      expect(replies[0]!.error.code).toBe('INTERNAL_ERROR');
-      expect(replies[0]!.error.userMessage).not.toContain(secretMarker);
-      assertCleanUserMessage(replies[0]!.error.userMessage);
+    expect(replies).toHaveLength(secretPayloads.length);
+    for (const reply of replies) {
+      expect(reply.ok).toBe(false);
+      if (!reply.ok) {
+        expect(reply.error.code).toBe('INTERNAL_ERROR');
+        expect(reply.error.userMessage).not.toContain(secretMarker);
+        assertCleanUserMessage(reply.error.userMessage);
+      }
     }
 
     // 2. Sync throw on port.postMessage -> correlated jargon-free INTERNAL_ERROR
     throwNext = true;
     link.send(createIntentRequest('vault.reset', {}, 'op_post_throw'));
-    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    await vi.waitFor(() => expect(replies).toHaveLength(secretPayloads.length + 1));
 
-    expect(replies[1]!.intentId).toBe('op_post_throw');
-    expect(replies[1]!.ok).toBe(false);
-    if (!replies[1]!.ok) {
-      expect(replies[1]!.error.code).toBe('INTERNAL_ERROR');
-      expect(replies[1]!.error.userMessage).not.toContain(secretMarker);
-      assertCleanUserMessage(replies[1]!.error.userMessage);
+    const throwReply = replies[secretPayloads.length]!;
+    expect(throwReply.intentId).toBe('op_post_throw');
+    expect(throwReply.ok).toBe(false);
+    if (!throwReply.ok) {
+      expect(throwReply.error.code).toBe('INTERNAL_ERROR');
+      expect(throwReply.error.userMessage).not.toContain(secretMarker);
+      assertCleanUserMessage(throwReply.error.userMessage);
     }
 
     link.dispose();

@@ -263,6 +263,7 @@ export {
   CLOUD_SYNC_USER_MESSAGES,
   CloudSyncClient,
   CloudSyncError,
+  DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES,
   isValidOggSBlob,
   validateCloudBaseUrl,
   type CloudAudioByteRange,

@@ -420,10 +420,12 @@ describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () =>
     await vi.waitFor(() => expect(onReleaseLock).toHaveBeenCalledTimes(1));
     expect(persistence.isLockReleased()).toBe(true);
 
-    // Tab becomes visible again -> lazily reacquires OPFS lock
+    // Tab becomes visible again -> lazily reacquires OPFS lock cleanly
     targetDocument.setVisibility('visible');
-    await vi.waitFor(() => expect(openCalls).toHaveLength(2));
-    expect(persistence.isLockReleased()).toBe(false);
+    await vi.waitFor(() => {
+      expect(openCalls).toHaveLength(2);
+      expect(persistence.isLockReleased()).toBe(false);
+    });
 
     // Trigger visibilitychange hidden -> releases OPFS lock again
     targetDocument.setVisibility('hidden');
@@ -604,5 +606,146 @@ describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () =>
     expect(reloadedStore.hasCfAccess()).toBe(false);
 
     await reopened.close();
+  });
+
+  it('coalesces concurrent ensureOpenDriver calls, defers writes during releaseLock, and keeps writeQueue self-healing after a failed flush()', async () => {
+    const db = new InMemoryWebSqliteDatabase();
+    const { targetDocument, targetWindow } = createFakeLifecycleTargets();
+    let opfsOpenCount = 0;
+    let resolveResumeOpen: ((driver: WebSqliteDriver) => void) | null = null;
+    let failNextTransaction = false;
+
+    const wrapDriver = (vfs: PwaSqliteVfsKind): WebSqliteDriver => {
+      const inner = db.createDriver(vfs);
+      return {
+        ...inner,
+        get isOpen() {
+          return inner.isOpen;
+        },
+        async transaction<T>(fn: (tx: WebSqliteTransaction) => Promise<T>): Promise<T> {
+          if (failNextTransaction) {
+            failNextTransaction = false;
+            throw new Error('Transient SQLite I/O failure');
+          }
+          return inner.transaction(fn);
+        },
+      };
+    };
+
+    const factory: WebSqliteDriverFactory = {
+      open(vfs) {
+        if (vfs === PWA_OPFS_VFS_NAME) {
+          opfsOpenCount += 1;
+          if (opfsOpenCount === 2) {
+            return new Promise<WebSqliteDriver>((resolve) => {
+              resolveResumeOpen = resolve;
+            });
+          }
+        }
+        return Promise.resolve(wrapDriver(vfs));
+      },
+    };
+
+    const persistence = new PwaSqliteNotebookPersistence({
+      driverFactory: factory,
+      targetDocument,
+      targetWindow,
+    });
+    await persistence.init(DEFAULT_PERSISTENCE_DEFAULTS);
+    expect(opfsOpenCount).toBe(1);
+
+    const store = new NotebookStore({
+      persistence,
+      defaultEndpoint: DEFAULT_PERSISTENCE_DEFAULTS.endpoint,
+      clock: () => 1_700_000_005_000,
+    });
+
+    // Scenario A: saveSnapshot arriving WHILE releaseLock() is awaiting in-flight writeQueue
+    // MUST defer cleanly and NOT re-acquire OPFS while hidden.
+    const dbA = new InMemoryWebSqliteDatabase();
+    const targetsA = createFakeLifecycleTargets();
+    let openCallsA = 0;
+    let releaseTxGate!: () => void;
+    let blockNextTx = false;
+    const releaseSpyA = vi.fn();
+
+    const persistenceA = new PwaSqliteNotebookPersistence({
+      driverFactory: {
+        async open(vfs) {
+          openCallsA += 1;
+          const inner = dbA.createDriver(vfs, { onReleaseLock: releaseSpyA });
+          return {
+            ...inner,
+            get isOpen() {
+              return inner.isOpen;
+            },
+            async transaction<T>(fn: (tx: WebSqliteTransaction) => Promise<T>): Promise<T> {
+              if (blockNextTx) {
+                blockNextTx = false;
+                await new Promise<void>((r) => {
+                  releaseTxGate = r;
+                });
+              }
+              return inner.transaction(fn);
+            },
+          };
+        },
+      },
+      targetDocument: targetsA.targetDocument,
+      targetWindow: targetsA.targetWindow,
+    });
+    await persistenceA.init(DEFAULT_PERSISTENCE_DEFAULTS);
+    const storeA = new NotebookStore({
+      persistence: persistenceA,
+      defaultEndpoint: DEFAULT_PERSISTENCE_DEFAULTS.endpoint,
+    });
+
+    blockNextTx = true;
+    storeA.setTheme('dark'); // In-flight write blocked on gate
+    await vi.waitFor(() => expect(typeof releaseTxGate).toBe('function'));
+    const releasePromise = persistenceA.releaseLock();
+    // Lock is already marked released before writeQueue finishes -> new save defers instead of re-acquiring OPFS!
+    expect(persistenceA.isLockReleased()).toBe(true);
+    storeA.updatePreferences({ summaryStyle: 'concise' });
+    releaseTxGate();
+    await releasePromise;
+
+    expect(releaseSpyA).toHaveBeenCalledTimes(1);
+    expect(openCallsA).toBe(1); // Did NOT re-open OPFS while hidden!
+    expect(dbA.studioPreferences?.['summary_style']).not.toBe('concise');
+
+    // Resuming to visible re-opens OPFS once and flushes deferred snapshot
+    targetsA.targetDocument.setVisibility('visible');
+    await vi.waitFor(() => expect(dbA.studioPreferences?.['summary_style']).toBe('concise'));
+    expect(openCallsA).toBe(2);
+    await persistenceA.close();
+
+    // Scenario B: Concurrent visibilitychange -> visible + searchBlocks() + saveSnapshot()
+    // MUST coalesce onto a single OPFS open call (zero duplicate opens / zero spurious IDB fallback).
+    await persistence.releaseLock();
+    targetDocument.setVisibility('visible');
+    const searchPromise = persistence.searchBlocks('avl');
+    store.setTheme('dark');
+
+    await vi.waitFor(() => expect(resolveResumeOpen).not.toBeNull());
+    expect(opfsOpenCount).toBe(2); // Strictly 1 open for all 3 concurrent callers!
+    resolveResumeOpen!(wrapDriver(PWA_OPFS_VFS_NAME));
+    await searchPromise;
+    await persistence.flush();
+    expect(opfsOpenCount).toBe(2);
+    expect(persistence.getActiveVfs()).toBe(PWA_OPFS_VFS_NAME);
+
+    // Scenario C: Failed deferred flush() rejects to caller, and subsequent saveSnapshot() still persists!
+    await persistence.releaseLock();
+    store.updatePreferences({ summaryStyle: 'meeting' }); // Deferred while OPFS lock released
+    failNextTransaction = true;
+    await expect(persistence.flush()).rejects.toThrow(/Transient SQLite I\/O failure/);
+
+    // Next write must NOT be silently dropped by a poisoned writeQueue!
+    store.updatePreferences({ summaryStyle: 'study' });
+    await persistence.flush();
+    expect(db.studioPreferences?.['summary_style']).toBe('study');
+
+    await persistence.close();
   });
 });

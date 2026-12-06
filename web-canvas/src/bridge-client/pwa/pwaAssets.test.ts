@@ -220,6 +220,8 @@ describe('PWA Manifest & Safe Service Worker invariants', () => {
         headers: { Range: 'bytes=0-63' },
       }),
       new Request('https://app.keyleaf.example/%761/sync/ops', { method: 'GET' }),
+      new Request('https://app.keyleaf.example/assets/%252e%252e/v1/sync/ops.js', { method: 'GET' }),
+      new Request('https://app.keyleaf.example/assets/%252fsecret.js', { method: 'GET' }),
       new Request('https://app.keyleaf.example/V1/synthesis/ask', { method: 'GET' }),
       new Request('https://app.keyleaf.example/__ai_proxy', { method: 'POST', body: '{}' }),
       new Request('https://app.keyleaf.example/__ai_proxy', { method: 'GET' }),
@@ -273,19 +275,43 @@ describe('PWA Manifest & Safe Service Worker invariants', () => {
     expect(second.intercepted).toBe(true);
     expect(sw.fetchMock).toHaveBeenCalledTimes(1); // Cache hit, no second network call
 
-    // Response with Cache-Control: private, no-store MUST NOT be written to Cache Storage
-    const putCountBefore = sw.putCalls.length;
-    sw.fetchMock.mockResolvedValueOnce(
-      new Response('sensitive-script', {
-        status: 200,
-        headers: { 'Cache-Control': 'private, no-store' },
-      }),
+    // Response with Cache-Control: private, no-store OR Vary: Cookie / Authorization / * MUST NOT be cached
+    for (const [label, resHeaders] of [
+      ['private-check.js', { 'Cache-Control': 'private, no-store' }],
+      ['vary-cookie.js', { Vary: 'Accept-Encoding, Cookie' }],
+      ['vary-auth.js', { Vary: 'Authorization' }],
+      ['vary-star.js', { Vary: '*' }],
+    ] as const) {
+      const putCountBefore = sw.putCalls.length;
+      sw.fetchMock.mockResolvedValueOnce(
+        new Response('sensitive-script', {
+          status: 200,
+          headers: resHeaders,
+        }),
+      );
+      const res = await sw.dispatchFetch(
+        new Request(`https://app.keyleaf.example/assets/${label}`, { method: 'GET' }),
+      );
+      expect(res.intercepted).toBe(true);
+      expect(sw.putCalls.length, `Expected ${label} not to be cached`).toBe(putCountBefore);
+    }
+
+    // Runtime cache.put quota failure must not cause unhandled waitUntil rejection
+    const origOpen = sw.cachesMock.open;
+    sw.cachesMock.open = async () => ({
+      async put() {
+        throw new Error('QuotaExceededError');
+      },
+      async match() {
+        return undefined;
+      },
+    });
+    const quotaRes = await sw.dispatchFetch(
+      new Request('https://app.keyleaf.example/assets/quota-resilient.js', { method: 'GET' }),
     );
-    const privateRes = await sw.dispatchFetch(
-      new Request('https://app.keyleaf.example/assets/private-check.js', { method: 'GET' }),
-    );
-    expect(privateRes.intercepted).toBe(true);
-    expect(sw.putCalls.length).toBe(putCountBefore);
+    expect(quotaRes.intercepted).toBe(true);
+    expect(await quotaRes.response?.text()).toContain('quota-resilient.js');
+    sw.cachesMock.open = origOpen;
 
     // Offline navigation falls back to cached /index.html
     sw.fetchMock.mockRejectedValueOnce(new Error('Offline'));

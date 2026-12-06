@@ -449,7 +449,10 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
   private needsSaveSnapshotAfterLoad = false;
   private pendingDeferredSnapshot: NotebookPersistedSnapshot | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
+  private openDriverPromise: Promise<WebSqliteDriver> | null = null;
+  private openGeneration = 0;
   private lockReleased = false;
+  private reacquiring = false;
   private closed = false;
   private lifecycleAttached = false;
 
@@ -461,11 +464,16 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
   constructor(options: PwaSqliteNotebookPersistenceOptions) {
     this.driverFactory = options.driverFactory;
     this.dbName = options.dbName ?? PWA_SQLITE_DB_NAME;
-    this.opfsLockTimeoutMs = Math.max(10, options.opfsLockTimeoutMs ?? PWA_OPFS_LOCK_TIMEOUT_MS);
-    this.idbMaxRowsPerTx = Math.max(
-      1,
-      Math.min(PWA_IDB_MAX_ROWS_PER_TX, Math.trunc(options.idbMaxRowsPerTx ?? PWA_IDB_MAX_ROWS_PER_TX)),
-    );
+    const rawTimeout = options.opfsLockTimeoutMs;
+    this.opfsLockTimeoutMs =
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+        ? Math.max(10, Math.trunc(rawTimeout))
+        : PWA_OPFS_LOCK_TIMEOUT_MS;
+    const rawMaxRows = options.idbMaxRowsPerTx;
+    this.idbMaxRowsPerTx =
+      typeof rawMaxRows === 'number' && Number.isFinite(rawMaxRows)
+        ? Math.max(1, Math.min(PWA_IDB_MAX_ROWS_PER_TX, Math.trunc(rawMaxRows)))
+        : PWA_IDB_MAX_ROWS_PER_TX;
     this.targetDocument =
       options.targetDocument !== undefined
         ? options.targetDocument
@@ -496,12 +504,13 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
    */
   async init(defaults?: NotebookPersistenceDefaults): Promise<PwaSqliteVfsKind> {
     this.closed = false;
-    const vfs = await this.acquireDriver();
+    this.lockReleased = false;
+    const driver = await this.ensureOpenDriver();
     this.attachLifecycleHandlers();
     if (defaults) {
       await this.hydrateCacheFromDriver(defaults);
     }
-    return vfs;
+    return driver.vfs;
   }
 
   /**
@@ -544,11 +553,9 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       return;
     }
     this.pendingDeferredSnapshot = null;
-    this.writeQueue = this.writeQueue
-      .then(() => this.persistSnapshotToSqlite(clean))
-      .catch(() => {
-        // Swallow background write errors on sync fire-and-forget path; callers may inspect via flush().
-      });
+    void this.enqueueWrite(() => this.persistSnapshotToSqlite(clean)).catch(() => {
+      // Swallow background write errors on sync fire-and-forget path; writeQueue remains self-healing.
+    });
   }
 
   /**
@@ -569,7 +576,9 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     if (this.pendingDeferredSnapshot && !this.closed) {
       const deferred = this.pendingDeferredSnapshot;
       this.pendingDeferredSnapshot = null;
-      this.writeQueue = this.writeQueue.then(() => this.persistSnapshotToSqlite(deferred));
+      this.reacquiring = true;
+      await this.enqueueWrite(() => this.persistSnapshotToSqlite(deferred, true));
+      return;
     }
     await this.writeQueue;
   }
@@ -584,6 +593,9 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     const stmt = buildFts5SearchQuery(rawQuery, limit);
     if (!stmt) return [];
     await this.writeQueue;
+    if (this.lockReleased && !this.closed) {
+      this.reacquiring = true;
+    }
     const driver = await this.ensureOpenDriver();
     const rows = await driver.query(stmt.sql, stmt.params);
     return rows.slice(0, PWA_FTS5_MAX_LIMIT).map((row) => ({
@@ -604,18 +616,25 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
    * and when `document.visibilityState === 'hidden'`).
    */
   async releaseLock(): Promise<void> {
+    // Mark released and invalidate any in-flight open BEFORE awaiting writeQueue so concurrent writes defer.
+    this.lockReleased = true;
+    this.reacquiring = false;
+    this.openGeneration += 1;
+    this.openDriverPromise = null;
+
     await this.writeQueue;
-    const active = this.driver;
-    if (!active || !active.isOpen) {
-      this.lockReleased = true;
+    if (!this.lockReleased || this.reacquiring || this.closed) {
       return;
     }
-    this.lockReleased = true;
+    const active = this.driver;
+    if (!active || !active.isOpen) {
+      return;
+    }
+    this.driver = null;
     if (typeof active.releaseLock === 'function') {
       await active.releaseLock();
     } else {
       await active.close();
-      this.driver = null;
     }
   }
 
@@ -626,12 +645,16 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.lockReleased = true;
+    this.reacquiring = false;
+    this.openGeneration += 1;
+    this.openDriverPromise = null;
+    this.pendingDeferredSnapshot = null;
     this.detachLifecycleHandlers();
     this.memorySecrets = { apiKey: '', cfAccessClientSecret: '' };
     await this.writeQueue;
     const active = this.driver;
     this.driver = null;
-    this.lockReleased = true;
     if (active && active.isOpen) {
       await active.close();
     }
@@ -644,6 +667,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
         void this.releaseLock();
       }
     } else if (this.targetDocument?.visibilityState === 'visible' && this.lockReleased) {
+      this.reacquiring = true;
       void this.ensureOpenDriver()
         .then(() => this.flush())
         .catch(() => undefined);
@@ -671,48 +695,91 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     this.targetWindow?.removeEventListener('pagehide', this.handlePageHide);
   }
 
-  private async acquireDriver(): Promise<PwaSqliteVfsKind> {
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const run = this.writeQueue.then(task);
+    // Keep stored queue resolved so one failed write never poisons or drops subsequent writes.
+    this.writeQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async acquireDriver(gen: number): Promise<WebSqliteDriver> {
+    let candidate: WebSqliteDriver;
     try {
-      const opfsDriver = await openWithTimeout(
+      candidate = await openWithTimeout(
         this.driverFactory.open(PWA_OPFS_VFS_NAME, this.dbName),
         this.opfsLockTimeoutMs,
         (lateDriver) => {
           void lateDriver.close().catch(() => undefined);
         },
       );
-      this.driver = opfsDriver;
-      this.activeVfs = PWA_OPFS_VFS_NAME;
-      this.lockReleased = false;
-      await this.initializeSchema(opfsDriver);
-      return PWA_OPFS_VFS_NAME;
     } catch (err) {
+      if (this.closed || this.openGeneration !== gen) {
+        throw new Error('SQLite driver acquisition superseded');
+      }
       this.onVfsFallback?.(err);
-      const idbDriver = await this.driverFactory.open(PWA_IDB_VFS_NAME, this.dbName);
-      this.driver = idbDriver;
-      this.activeVfs = PWA_IDB_VFS_NAME;
-      this.lockReleased = false;
-      await this.initializeSchema(idbDriver);
-      return PWA_IDB_VFS_NAME;
+      candidate = await this.driverFactory.open(PWA_IDB_VFS_NAME, this.dbName);
     }
+
+    if (
+      this.closed ||
+      this.openGeneration !== gen ||
+      (!this.reacquiring && this.lockReleased && candidate.vfs === PWA_OPFS_VFS_NAME)
+    ) {
+      await candidate.close().catch(() => undefined);
+      throw new Error('SQLite driver acquisition cancelled during lock release or close');
+    }
+
+    try {
+      await this.initializeSchema(candidate);
+    } catch (err) {
+      await candidate.close().catch(() => undefined);
+      throw err;
+    }
+
+    if (
+      this.closed ||
+      this.openGeneration !== gen ||
+      (!this.reacquiring && this.lockReleased && candidate.vfs === PWA_OPFS_VFS_NAME)
+    ) {
+      await candidate.close().catch(() => undefined);
+      throw new Error('SQLite driver acquisition cancelled during lock release or close');
+    }
+
+    this.driver = candidate;
+    this.activeVfs = candidate.vfs;
+    this.lockReleased = false;
+    this.reacquiring = false;
+    return candidate;
   }
 
-  private async ensureOpenDriver(): Promise<WebSqliteDriver> {
+  private ensureOpenDriver(): Promise<WebSqliteDriver> {
     if (this.closed) {
-      throw new Error('PwaSqliteNotebookPersistence is closed');
+      return Promise.reject(new Error('PwaSqliteNotebookPersistence is closed'));
     }
     if (this.driver && this.driver.isOpen && !this.lockReleased) {
-      return this.driver;
+      return Promise.resolve(this.driver);
     }
-    if (this.driver && this.driver.isOpen) {
-      const prev = this.driver;
-      this.driver = null;
-      await prev.close().catch(() => undefined);
+    if (this.openDriverPromise) {
+      return this.openDriverPromise;
     }
-    await this.acquireDriver();
-    if (!this.driver) {
-      throw new Error('Failed to acquire SQLite driver');
-    }
-    return this.driver;
+
+    const gen = ++this.openGeneration;
+    const pending = (async () => {
+      if (this.driver && this.driver.isOpen) {
+        const prev = this.driver;
+        this.driver = null;
+        await prev.close().catch(() => undefined);
+      }
+      return this.acquireDriver(gen);
+    })();
+
+    const tracked = pending.finally(() => {
+      if (this.openDriverPromise === tracked) {
+        this.openDriverPromise = null;
+      }
+    });
+    this.openDriverPromise = tracked;
+    return tracked;
   }
 
   private async initializeSchema(driver: WebSqliteDriver): Promise<void> {
@@ -1103,8 +1170,15 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     return { operations, nextCourseIds, nextLectureIds, nextBlockIds, nextQaIds };
   }
 
-  private async persistSnapshotToSqlite(snapshot: NotebookPersistedSnapshot): Promise<void> {
+  private async persistSnapshotToSqlite(
+    snapshot: NotebookPersistedSnapshot,
+    allowReacquire = false,
+  ): Promise<void> {
     if (this.closed) return;
+    if (!allowReacquire && this.lockReleased && !this.reacquiring && this.activeVfs === PWA_OPFS_VFS_NAME) {
+      this.pendingDeferredSnapshot = snapshot;
+      return;
+    }
     const driver = await this.ensureOpenDriver();
     const { operations, nextCourseIds, nextLectureIds, nextBlockIds, nextQaIds } =
       this.buildSnapshotOperations(snapshot);

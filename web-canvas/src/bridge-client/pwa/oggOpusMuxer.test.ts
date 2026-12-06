@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  BrowserIndexedDbAudioChunkStore,
   buildOpusHead,
   buildOpusTags,
   createAudioChunkSink,
@@ -448,5 +449,145 @@ describe('AudioChunkSink (OPFS Primary -> IndexedDB Fallback) & OggOpusStreamWri
     await expect(sink.appendChunk(new Uint8Array(250))).rejects.toThrow(/maximum allowed storage size/i);
     await sink.abort();
     expect(fakeIdb.records.size).toBe(0);
+  });
+
+  it('closes OPFS syncHandle when truncate(0) throws and rejects non-finite readChunkRange bounds', async () => {
+    const closeSpy = vi.fn();
+    const brokenOpfsDir: OpfsDirectoryHandleLike = {
+      async getFileHandle() {
+        return {
+          async createSyncAccessHandle(): Promise<OpfsSyncAccessHandleLike> {
+            return {
+              write: () => 0,
+              read: () => 0,
+              flush: () => undefined,
+              close: closeSpy,
+              getSize: () => 0,
+              truncate() {
+                throw new Error('OPFS truncate quota failure');
+              },
+            };
+          },
+        };
+      },
+    };
+
+    await expect(
+      OpfsAudioChunkSink.open({ lectureId: 'lec_trunc_fail', directory: brokenOpfsDir }),
+    ).rejects.toThrow(/OPFS truncate quota failure/);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    const fakeOpfs = createFakeOpfsDirectory();
+    const opfsSink = await OpfsAudioChunkSink.open({
+      lectureId: 'lec_nan_opfs',
+      directory: fakeOpfs.directory,
+    });
+    await opfsSink.appendChunk(new Uint8Array([1, 2, 3, 4]));
+    await expect(opfsSink.readChunkRange(Number.NaN, 4)).rejects.toThrow(RangeError);
+    await expect(opfsSink.readChunkRange(0, Number.NaN)).rejects.toThrow(RangeError);
+    await expect(opfsSink.readChunkRange(0, Number.POSITIVE_INFINITY)).rejects.toThrow(RangeError);
+    await opfsSink.finalize();
+
+    const fakeIdb = createFakeIdbChunkStore();
+    const idbSink = new IndexedDbAudioChunkSink({
+      lectureId: 'lec_nan_idb',
+      store: fakeIdb.store,
+    });
+    await idbSink.appendChunk(new Uint8Array([1, 2, 3, 4]));
+    await expect(idbSink.readChunkRange(Number.NaN, 4)).rejects.toThrow(RangeError);
+    await expect(idbSink.readChunkRange(0, Number.NaN)).rejects.toThrow(RangeError);
+    await expect(idbSink.readChunkRange(0, Number.NEGATIVE_INFINITY)).rejects.toThrow(RangeError);
+    await idbSink.finalize();
+  });
+
+  it('rejects cleanly and closes IDBDatabase on tx.onabort and synchronous db.transaction throws in BrowserIndexedDbAudioChunkStore', async () => {
+    const closeSpy = vi.fn();
+
+    // 1. Transaction abort (e.g. Private Mode QuotaExceededError) must reject and close db once
+    const abortingIndexedDb = {
+      open() {
+        const openReq: Record<string, unknown> = {
+          result: {
+            objectStoreNames: { contains: () => true },
+            close: closeSpy,
+            transaction() {
+              const tx: Record<string, unknown> = {
+                error: new Error('QuotaExceededError: Private mode abort'),
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                objectStore() {
+                  return {
+                    put() {
+                      const req: Record<string, unknown> = { onerror: null };
+                      queueMicrotask(() => (tx.onabort as (() => void) | null)?.());
+                      return req;
+                    },
+                    get() {
+                      const req: Record<string, unknown> = { onsuccess: null, onerror: null };
+                      queueMicrotask(() => (tx.onabort as (() => void) | null)?.());
+                      return req;
+                    },
+                    index() {
+                      return {
+                        openKeyCursor() {
+                          const req: Record<string, unknown> = { onsuccess: null, onerror: null };
+                          queueMicrotask(() => (tx.onabort as (() => void) | null)?.());
+                          return req;
+                        },
+                      };
+                    },
+                  };
+                },
+              };
+              return tx;
+            },
+          },
+          onsuccess: null,
+          onerror: null,
+          onupgradeneeded: null,
+        };
+        queueMicrotask(() => (openReq.onsuccess as (() => void) | null)?.());
+        return openReq;
+      },
+    };
+
+    vi.stubGlobal('indexedDB', abortingIndexedDb);
+    vi.stubGlobal('IDBKeyRange', { only: (v: unknown) => v });
+    try {
+      const store = new BrowserIndexedDbAudioChunkStore('test_abort_db');
+      await expect(
+        store.putChunk({ lectureId: 'lec_1', seq: 0, startByte: 0, bytes: new Uint8Array([1]) }),
+      ).rejects.toThrow(/QuotaExceededError/);
+      await expect(store.getChunk('lec_1', 0)).rejects.toThrow(/QuotaExceededError/);
+      await expect(store.deleteLecture('lec_1')).rejects.toThrow(/QuotaExceededError/);
+      expect(closeSpy).toHaveBeenCalledTimes(3);
+
+      // 2. Synchronous throw from db.transaction() must reject and close db once
+      const throwCloseSpy = vi.fn();
+      vi.stubGlobal('indexedDB', {
+        open() {
+          const openReq: Record<string, unknown> = {
+            result: {
+              objectStoreNames: { contains: () => true },
+              close: throwCloseSpy,
+              transaction() {
+                throw new Error('InvalidStateError: database closing');
+              },
+            },
+            onsuccess: null,
+            onerror: null,
+          };
+          queueMicrotask(() => (openReq.onsuccess as (() => void) | null)?.());
+          return openReq;
+        },
+      });
+      await expect(
+        store.putChunk({ lectureId: 'lec_1', seq: 0, startByte: 0, bytes: new Uint8Array([1]) }),
+      ).rejects.toThrow(/InvalidStateError/);
+      expect(throwCloseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

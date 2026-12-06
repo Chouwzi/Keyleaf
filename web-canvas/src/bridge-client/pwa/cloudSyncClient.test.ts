@@ -7,8 +7,10 @@ import {
   CLOUD_SYNC_USER_MESSAGES,
   CloudSyncClient,
   CloudSyncError,
+  DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES,
   isValidOggSBlob,
   validateCloudBaseUrl,
+  type CloudSyncOpInput,
 } from './cloudSyncClient';
 import { OggOpusMuxer } from './oggOpusMuxer';
 
@@ -119,6 +121,26 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
         hostErrorCode: 'PERMISSION_DENIED',
         reason: 'AUTH_REQUIRED',
       });
+    }
+    // 1c. Throwing getAuthToken callback is caught and mapped to sanitized AUTH_REQUIRED without leaking internals
+    const throwingTokenClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: async () => {
+        throw new Error('Keychain stacktrace Bearer sk-secret-crash');
+      },
+      fetchFn: fetchMock,
+    });
+    try {
+      await throwingTokenClient.pullOps(0, 50);
+      expect.unreachable('Expected AUTH_REQUIRED on throwing token provider');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudSyncError);
+      const syncErr = err as CloudSyncError;
+      expect(syncErr.status).toBe(401);
+      expect(syncErr.hostErrorCode).toBe('PERMISSION_DENIED');
+      expect(syncErr.reason).toBe('AUTH_REQUIRED');
+      expect(syncErr.userMessage).not.toContain('sk-secret-crash');
+      assertCleanUserMessage(syncErr.userMessage);
     }
     expect(fetchMock).not.toHaveBeenCalled();
 
@@ -435,5 +457,156 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
       expect(syncErr.hostErrorCode).toBe('NETWORK_ERROR');
       assertCleanUserMessage(syncErr.userMessage);
     }
+  });
+
+  it('rejects ranged 200 OK, mismatched Content-Range offsets, oversized Content-Length (cancelling streams), oversized synthesis audio, and invalid pushOps envelopes before network', async () => {
+    const oggBytes = makeValidOggBytes();
+
+    // 1. Range request receiving 200 OK -> rejected and stream body cancelled
+    const cancel200 = vi.fn(async () => undefined);
+    const body200 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(oggBytes);
+      },
+      cancel: cancel200,
+    });
+    const fetch200 = vi.fn(async () => new Response(body200, { status: 200 })) as unknown as typeof fetch;
+    const client200 = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-token',
+      fetchFn: fetch200,
+    });
+    await expect(client200.downloadAudio('lec_1', { start: 10, end: 31 })).rejects.toMatchObject({
+      reason: 'AUDIO_RANGE_INVALID',
+    });
+    expect(cancel200).toHaveBeenCalledTimes(1);
+
+    // 2. Range request receiving 206 with mismatched Content-Range start or end > requested -> rejected and cancelled
+    for (const badRangeHeader of [null, 'bytes 0-31/1000', 'bytes 10-40/1000', 'bytes invalid']) {
+      const cancel206 = vi.fn(async () => undefined);
+      const body206 = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(22));
+        },
+        cancel: cancel206,
+      });
+      const headers = new Headers();
+      if (badRangeHeader !== null) headers.set('Content-Range', badRangeHeader);
+      const fetch206 = vi.fn(
+        async () => new Response(body206, { status: 206, headers }),
+      ) as unknown as typeof fetch;
+      const client206 = new CloudSyncClient({
+        baseUrl: 'https://cloud.keyleaf.app',
+        getAuthToken: () => 'jwt-token',
+        fetchFn: fetch206,
+      });
+      await expect(
+        client206.downloadAudio('lec_1', { start: 10, end: 31 }),
+        `Expected rejected Content-Range: ${String(badRangeHeader)}`,
+      ).rejects.toMatchObject({
+        reason: 'AUDIO_RANGE_INVALID',
+      });
+      expect(cancel206).toHaveBeenCalledTimes(1);
+    }
+
+    // 3. Declared Content-Length > maxAudioBytes -> rejected and response.body cancelled immediately
+    const cancelHuge = vi.fn(async () => undefined);
+    const bodyHuge = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(16));
+      },
+      cancel: cancelHuge,
+    });
+    const fetchHuge = vi.fn(
+      async () =>
+        new Response(bodyHuge, {
+          status: 200,
+          headers: { 'Content-Length': String(100 * 1024 * 1024) },
+        }),
+    ) as unknown as typeof fetch;
+    const clientHuge = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-token',
+      fetchFn: fetchHuge,
+      maxAudioBytes: 1024,
+    });
+    await expect(clientHuge.downloadAudio('lec_1')).rejects.toMatchObject({
+      status: 413,
+      reason: 'AUDIO_TOO_LARGE',
+    });
+    expect(cancelHuge).toHaveBeenCalledTimes(1);
+
+    // 4. Synthesis audio > maxSynthesisAudioBytes (default 5 MiB) rejected BEFORE fetch/base64
+    const neverFetch = vi.fn() as unknown as typeof fetch;
+    const strictClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-token',
+      fetchFn: neverFetch,
+      maxSynthesisAudioBytes: 64,
+    });
+    expect(DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES).toBe(5 * 1024 * 1024);
+    expect(oggBytes.byteLength).toBeGreaterThan(64);
+    await expect(
+      strictClient.runSynthesis('chunk_synthesis', {
+        lectureId: 'lec_1',
+        audioOggBytes: oggBytes,
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({
+      status: 413,
+      reason: 'AUDIO_TOO_LARGE',
+    });
+
+    // 5. Malformed pushOps envelopes rejected fail-closed BEFORE fetch
+    const badOps: CloudSyncOpInput[] = [
+      {
+        clientOpId: 'rebalance:lec_1:1',
+        lectureId: 'lec_1',
+        entityId: 'blk_1',
+        opKind: 'update_block',
+        actor: 'user',
+        payload: {},
+      },
+      {
+        clientOpId: 'op_1',
+        lectureId: '../escape',
+        entityId: 'blk_1',
+        opKind: 'update_block',
+        actor: 'user',
+        payload: {},
+      },
+      {
+        clientOpId: 'op_2',
+        lectureId: 'lec_1',
+        entityId: 'blk_1',
+        opKind: 'rebalance_lecture_keys' as CloudSyncOpInput['opKind'],
+        actor: 'user',
+        payload: {},
+      },
+      {
+        clientOpId: 'op_3',
+        lectureId: 'lec_1',
+        entityId: 'blk_1',
+        opKind: 'update_block',
+        actor: 'system_rebalance' as CloudSyncOpInput['actor'],
+        payload: {},
+      },
+      {
+        clientOpId: 'op_4',
+        lectureId: 'lec_1',
+        entityId: 'blk_1',
+        opKind: 'update_block',
+        actor: 'user',
+        baseRevision: -1,
+        payload: {},
+      },
+    ];
+    for (const badOp of badOps) {
+      await expect(strictClient.pushOps([badOp])).rejects.toMatchObject({
+        status: 400,
+        reason: 'INVALID_INPUT',
+      });
+    }
+    expect(neverFetch).not.toHaveBeenCalled();
   });
 });

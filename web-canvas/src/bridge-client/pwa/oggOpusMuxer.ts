@@ -793,7 +793,16 @@ export class OpfsAudioChunkSink implements AudioChunkSink {
 
     if (typeof fileHandle.createSyncAccessHandle === 'function') {
       syncHandle = await fileHandle.createSyncAccessHandle();
-      syncHandle.truncate?.(0);
+      try {
+        syncHandle.truncate?.(0);
+      } catch (err) {
+        try {
+          syncHandle.close();
+        } catch {
+          // Ignore close error while propagating truncate failure
+        }
+        throw err;
+      }
     } else if (typeof fileHandle.createWritable === 'function') {
       writable = await fileHandle.createWritable({ keepExistingData: false });
     } else {
@@ -875,6 +884,9 @@ export class OpfsAudioChunkSink implements AudioChunkSink {
   }
 
   async readChunkRange(startByte: number, endByteExclusive: number): Promise<Uint8Array> {
+    if (!Number.isFinite(startByte) || !Number.isFinite(endByteExclusive)) {
+      throw new RangeError('readChunkRange bounds must be finite numbers');
+    }
     const start = Math.max(0, Math.min(this.totalBytes, Math.trunc(startByte)));
     const end = Math.max(start, Math.min(this.totalBytes, Math.trunc(endByteExclusive)));
     const len = end - start;
@@ -977,72 +989,139 @@ export class BrowserIndexedDbAudioChunkStore implements IndexedDbAudioChunkStore
   async putChunk(record: StoredAudioChunkRecord): Promise<void> {
     const db = await this.openDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(IDB_AUDIO_CHUNKS_STORE, 'readwrite');
-      tx.objectStore(IDB_AUDIO_CHUNKS_STORE).put({
-        lectureId: record.lectureId,
-        seq: record.seq,
-        startByte: record.startByte,
-        bytes: record.bytes.slice(),
-      });
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
+      let settled = false;
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors during teardown
+        }
+        if (err !== undefined) {
+          reject(err);
+        } else {
+          resolve();
+        }
       };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('Failed to persist IndexedDB audio chunk'));
-      };
+
+      try {
+        const tx = db.transaction(IDB_AUDIO_CHUNKS_STORE, 'readwrite');
+        tx.oncomplete = () => finish();
+        tx.onerror = () => finish(tx.error ?? new Error('Failed to persist IndexedDB audio chunk'));
+        tx.onabort = () =>
+          finish(tx.error ?? new Error('IndexedDB audio chunk transaction aborted'));
+        const req = tx.objectStore(IDB_AUDIO_CHUNKS_STORE).put({
+          lectureId: record.lectureId,
+          seq: record.seq,
+          startByte: record.startByte,
+          bytes: record.bytes.slice(),
+        });
+        req.onerror = () => finish(req.error ?? new Error('Failed to persist IndexedDB audio chunk'));
+      } catch (err) {
+        finish(err);
+      }
     });
   }
 
   async getChunk(lectureId: string, seq: number): Promise<StoredAudioChunkRecord | null> {
     const db = await this.openDb();
     return new Promise<StoredAudioChunkRecord | null>((resolve, reject) => {
-      const tx = db.transaction(IDB_AUDIO_CHUNKS_STORE, 'readonly');
-      const req = tx.objectStore(IDB_AUDIO_CHUNKS_STORE).get([lectureId, seq]);
-      req.onsuccess = () => {
-        db.close();
-        const res = req.result as StoredAudioChunkRecord | undefined;
-        if (!res || !(res.bytes instanceof Uint8Array)) {
-          resolve(null);
-          return;
+      let settled = false;
+      let loaded: StoredAudioChunkRecord | null = null;
+      const finishResolve = (value: StoredAudioChunkRecord | null) => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors during teardown
         }
-        resolve({
-          lectureId: res.lectureId,
-          seq: res.seq,
-          startByte: res.startByte,
-          bytes: res.bytes,
-        });
+        resolve(value);
       };
-      req.onerror = () => {
-        db.close();
-        reject(req.error ?? new Error('Failed to read IndexedDB audio chunk'));
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors during teardown
+        }
+        reject(err);
       };
+
+      try {
+        const tx = db.transaction(IDB_AUDIO_CHUNKS_STORE, 'readonly');
+        tx.oncomplete = () => finishResolve(loaded);
+        tx.onerror = () =>
+          finishReject(tx.error ?? new Error('Failed to read IndexedDB audio chunk'));
+        tx.onabort = () =>
+          finishReject(tx.error ?? new Error('IndexedDB audio read transaction aborted'));
+        const req = tx.objectStore(IDB_AUDIO_CHUNKS_STORE).get([lectureId, seq]);
+        req.onsuccess = () => {
+          const res = req.result as StoredAudioChunkRecord | undefined;
+          if (res && res.bytes instanceof Uint8Array) {
+            loaded = {
+              lectureId: res.lectureId,
+              seq: res.seq,
+              startByte: res.startByte,
+              bytes: res.bytes,
+            };
+          } else {
+            loaded = null;
+          }
+          // If the mock/runtime doesn't fire tx.oncomplete on readonly gets without explicit listeners,
+          // keep resolution tied to tx.oncomplete when present, or resolve immediately if already completed.
+        };
+        req.onerror = () =>
+          finishReject(req.error ?? new Error('Failed to read IndexedDB audio chunk'));
+      } catch (err) {
+        finishReject(err);
+      }
     });
   }
 
   async deleteLecture(lectureId: string): Promise<void> {
     const db = await this.openDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(IDB_AUDIO_CHUNKS_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_AUDIO_CHUNKS_STORE);
-      const index = store.index('by_lecture');
-      const cursorReq = index.openKeyCursor(IDBKeyRange.only(lectureId));
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor) {
-          store.delete(cursor.primaryKey);
-          cursor.continue();
+      let settled = false;
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors during teardown
+        }
+        if (err !== undefined) {
+          reject(err);
+        } else {
+          resolve();
         }
       };
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('Failed to delete IndexedDB audio chunks'));
-      };
+
+      try {
+        const tx = db.transaction(IDB_AUDIO_CHUNKS_STORE, 'readwrite');
+        tx.oncomplete = () => finish();
+        tx.onerror = () =>
+          finish(tx.error ?? new Error('Failed to delete IndexedDB audio chunks'));
+        tx.onabort = () =>
+          finish(tx.error ?? new Error('IndexedDB audio delete transaction aborted'));
+        const store = tx.objectStore(IDB_AUDIO_CHUNKS_STORE);
+        const index = store.index('by_lecture');
+        const cursorReq = index.openKeyCursor(IDBKeyRange.only(lectureId));
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (cursor) {
+            store.delete(cursor.primaryKey);
+            cursor.continue();
+          }
+        };
+        cursorReq.onerror = () =>
+          finish(cursorReq.error ?? new Error('Failed to delete IndexedDB audio chunks'));
+      } catch (err) {
+        finish(err);
+      }
     });
   }
 }
@@ -1129,6 +1208,9 @@ export class IndexedDbAudioChunkSink implements AudioChunkSink {
   }
 
   async readChunkRange(startByte: number, endByteExclusive: number): Promise<Uint8Array> {
+    if (!Number.isFinite(startByte) || !Number.isFinite(endByteExclusive)) {
+      throw new RangeError('readChunkRange bounds must be finite numbers');
+    }
     const start = Math.max(0, Math.min(this.totalBytes, Math.trunc(startByte)));
     const end = Math.max(start, Math.min(this.totalBytes, Math.trunc(endByteExclusive)));
     const len = end - start;
