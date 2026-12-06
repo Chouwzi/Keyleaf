@@ -1,6 +1,6 @@
 import type { AudioCaptureMode, QaTurn, TransportPort } from '../transport';
 import type {
-  AudioStatusPayload, BlockDelta, KotlinToWebMessage, NoteBlock, PermissionStatus, WebToKotlinMessage,
+  AudioStatusPayload, BlockDelta, KotlinToWebMessage, PermissionStatus, WebToKotlinMessage,
 } from '../types';
 import {
   buildLiveSystemPrompt, buildLiveUserContext, parseAiPatchJson, PcAiClient, type PcAiClientLike,
@@ -10,6 +10,7 @@ import {
   type BrowserAudioSession, type BrowserAudioSessionFactory, createRealBrowserAudioSession,
 } from './pcAudioEngine';
 import { FactCoverageLedger } from './pcCoverageLedger';
+import { deriveLectureTitle } from './pcLectureTitle';
 import { rebuildLectureFromSavedAudio, type RefinerCallbacks, runWindowedConsolidation } from './pcLectureRefiner';
 import { applySanitizedOpsToBlocks, exportPcLectureMarkdown, PcAudioPlayerController } from './pcMediaAndExport';
 import { deletePcAudioBlob, PcNotebookStore, savePcAudioBlob } from './pcStorage';
@@ -26,18 +27,6 @@ interface QueuedAudioChunk {
 export interface BrowserLiveAdapterOptions {
   store?: PcNotebookStore; audioSessionFactory?: BrowserAudioSessionFactory;
   aiClient?: PcAiClientLike; targetWindow?: Window;
-}
-
-function findHeadingTitleCandidate(existing: NoteBlock[], ops: SanitizedPcOp[]): string | null {
-  const existingHeading = existing.find((b) => b.status !== 'retracted' && (b.type === 'h1' || b.type === 'h2'));
-  if (existingHeading) return existingHeading.contentMd;
-  for (const op of ops) {
-    if ((op.kind === 'append' || op.kind === 'insert_after' || op.kind === 'update') && (op.type === 'h1' || op.type === 'h2')) {
-      return op.contentMd;
-    }
-    if (op.kind === 'replace' && (op.replacement.type === 'h1' || op.replacement.type === 'h2')) return op.replacement.contentMd;
-  }
-  return null;
 }
 
 export class BrowserLiveAdapter implements TransportPort {
@@ -573,19 +562,11 @@ export class BrowserLiveAdapter implements TransportPort {
     if (ops.length === 0) return;
     const existing = this.store.getBlocks(lectureId);
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (lecture && /^Session \d+$/i.test(lecture.title.trim())) {
-      const headingMd = findHeadingTitleCandidate(existing, ops);
-      if (headingMd) {
-        const cleanTitle = headingMd
-          .replace(/\$\$?([^$]+)\$\$?/g, '$1')
-          .replace(/[*_`~#]+/g, '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 72);
-        if (cleanTitle.length >= 3) {
-          this.store.updateLecture(lectureId, { title: cleanTitle });
-          this.emitHydrate(null);
-        }
+    if (lecture) {
+      const nextTitle = deriveLectureTitle(lecture.title, existing, ops);
+      if (nextTitle) {
+        this.store.updateLecture(lectureId, { title: nextTitle });
+        this.emitHydrate(null);
       }
     }
 
