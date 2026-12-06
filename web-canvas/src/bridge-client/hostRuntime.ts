@@ -10,6 +10,8 @@ import {
 } from 'react';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
+import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
+import { WebKitHostLink, hasWebKitHostLink } from './webkitHostLink';
 import {
   createIntentRequest,
   type AppTheme,
@@ -221,6 +223,12 @@ export function createDefaultHostLink(targetWindow?: Window): HostLink {
   }
   if (hasAndroidHostLink(win)) {
     return new AndroidHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  if (hasWebKitHostLink(win)) {
+    return new WebKitHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  if (hasTauriHostLink(win)) {
+    return new TauriHostLink({ targetWindow: win, autoSendReady: false });
   }
   const search = win.location?.search ?? '';
   if (search.includes('live=1')) {
