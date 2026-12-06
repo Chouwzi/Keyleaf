@@ -59,6 +59,64 @@ class SerializationContractTest {
         assertTrue(encodedSettings.contains("\"thinkingEffortMode\":\"custom\""))
         assertTrue(encodedSettings.contains("\"customThinkingEffort\":\"xhigh\""))
         assertEquals(settings, json.decodeFromString<AppSettings>(encodedSettings))
+
+        // Release defaults must never ship hardcoded loopback URL or sk-test key
+        val releaseDefaults = AppSettings.default(isDebugBuild = false)
+        assertEquals("", releaseDefaults.baseUrl)
+        assertEquals("", releaseDefaults.apiKey)
+        val debugDefaults = AppSettings.default(isDebugBuild = true)
+        assertEquals(AppSettings.DEFAULT_BASE_URL, debugDefaults.baseUrl)
+        assertEquals(AppSettings.DEFAULT_API_KEY, debugDefaults.apiKey)
+
+        // Redaction strips raw secrets while emitting accurate boolean + vaultStatus flags
+        val vaulted = AppSettings(
+            baseUrl = "https://notes.example.com/v1",
+            apiKey = "sk-live-secret",
+            cfAccessClientId = "cf-id",
+            cfAccessClientSecret = "cf-live-secret",
+            theme = AppTheme.DARK,
+            vaultStatus = VaultStatus.OK,
+        )
+        val redacted = vaulted.redactedForWeb()
+        assertEquals("", redacted.apiKey)
+        assertEquals("", redacted.cfAccessClientSecret)
+        assertEquals(true, redacted.hasApiKey)
+        assertEquals(true, redacted.hasCfAccess)
+        assertEquals(VaultStatus.OK, redacted.vaultStatus)
+        val encodedRedacted = json.encodeToString(redacted)
+        assertTrue(!encodedRedacted.contains("sk-live-secret"))
+        assertTrue(!encodedRedacted.contains("cf-live-secret"))
+        assertTrue(encodedRedacted.contains("\"hasApiKey\":true"))
+        assertTrue(encodedRedacted.contains("\"vaultStatus\":\"ok\""))
+        assertTrue(!encodedRedacted.contains("clearApiKey"))
+        assertEquals(redacted, json.decodeFromString<AppSettings>(encodedRedacted))
+
+        // Partial-secret merge preserves vaulted secrets when blank, clears when clear*==true, overwrites when non-blank
+        val kept = vaulted.mergeIncoming(
+            AppSettings(
+                baseUrl = "https://updated.example.com/v1",
+                apiKey = "",
+                cfAccessClientId = "cf-id-2",
+                cfAccessClientSecret = "",
+                theme = AppTheme.LIGHT,
+            ),
+        )
+        assertEquals("sk-live-secret", kept.apiKey)
+        assertEquals("cf-live-secret", kept.cfAccessClientSecret)
+        assertEquals("https://updated.example.com/v1", kept.baseUrl)
+
+        val clearedOne = vaulted.mergeIncoming(
+            AppSettings(
+                baseUrl = vaulted.baseUrl,
+                apiKey = "",
+                cfAccessClientSecret = "",
+                clearApiKey = true,
+            ),
+        )
+        assertEquals("", clearedOne.apiKey)
+        assertEquals("cf-live-secret", clearedOne.cfAccessClientSecret)
+        assertEquals(false, clearedOne.hasApiKey)
+        assertEquals(true, clearedOne.hasCfAccess)
     }
 
     @Test

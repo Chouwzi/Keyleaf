@@ -16,6 +16,7 @@ import com.voicenote.core.model.Lecture
 import com.voicenote.core.model.LectureStatus
 import com.voicenote.core.model.PermissionStatus
 import com.voicenote.core.model.SanitizedBlockMutation
+import com.voicenote.core.model.VaultStatus
 import com.voicenote.core.port.NotebookRepository
 import com.voicenote.core.testutil.FakeAiCompletionPort
 import com.voicenote.core.testutil.FakeLecturePlayer
@@ -1008,6 +1009,376 @@ class WebBridgeTest {
         val patch = outbound.last { it.type == BridgeMessageType.APPLY_PATCH_OPS }
         val blockPayload = patch.payload["mutations"]!!.jsonArray[0].jsonObject["block"]!!.jsonObject
         assertEquals(JsonNull, blockPayload["codeLang"], "Expected echoed ApplyPatchOps codeLang to be null")
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun hydrateStateRedactsRawSecretsAndEmitsVaultFlags() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(
+            AppSettings(
+                baseUrl = "https://notes.example.edu/v1",
+                apiKey = "sk-top-secret-key",
+                liveModel = "gemini-4-hydrogen-low",
+                consolidatorModel = "gemini-4-hydrogen-medium",
+                cfAccessClientId = "cf-client-123",
+                cfAccessClientSecret = "cf-top-secret-value",
+                theme = AppTheme.DARK,
+                vaultStatus = VaultStatus.OK,
+            ),
+        )
+        val rawOutbound = mutableListOf<String>()
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw ->
+                rawOutbound.add(raw)
+                outbound.add(wireJson.decodeFromString(raw))
+            },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(BridgeMessageType.READY, "r-redact", buildJsonObject { put("anchorBlockId", JsonNull) }),
+            ),
+        )
+        advanceUntilIdle()
+
+        val rawHydrate = rawOutbound.last()
+        assertFalse(rawHydrate.contains("sk-top-secret-key"), "HydrateState wire JSON must never leak apiKey")
+        assertFalse(rawHydrate.contains("cf-top-secret-value"), "HydrateState wire JSON must never leak cfAccessClientSecret")
+
+        val hydrateSettings = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }
+            .payload["settings"]!!.jsonObject
+        assertEquals("", hydrateSettings["apiKey"]!!.jsonPrimitive.content)
+        assertEquals("", hydrateSettings["cfAccessClientSecret"]!!.jsonPrimitive.content)
+        assertEquals(true, hydrateSettings["hasApiKey"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(true, hydrateSettings["hasCfAccess"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals("ok", hydrateSettings["vaultStatus"]!!.jsonPrimitive.content)
+        assertEquals("cf-client-123", hydrateSettings["cfAccessClientId"]!!.jsonPrimitive.content)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun saveSettingsPartialSecretMergePreservesClearsOverwritesAndRecoversCorruptedVault() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(
+            AppSettings(
+                baseUrl = "https://initial.example.edu/v1",
+                apiKey = "sk-keep-me",
+                cfAccessClientId = "cf-id",
+                cfAccessClientSecret = "cf-keep-me",
+                theme = AppTheme.LIGHT,
+                vaultStatus = VaultStatus.OK,
+            ),
+        )
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        fun saveSettingsPayload(
+            baseUrl: String,
+            apiKey: String = "",
+            cfSecret: String = "",
+            clearApiKey: Boolean? = null,
+            clearCfSecret: Boolean? = null,
+        ) {
+            bridge.onRawMessage(
+                wireJson.encodeToString(
+                    BridgeEnvelope(
+                        BridgeMessageType.SAVE_SETTINGS,
+                        null,
+                        buildJsonObject {
+                            put(
+                                "settings",
+                                buildJsonObject {
+                                    put("baseUrl", baseUrl)
+                                    put("apiKey", apiKey)
+                                    put("liveModel", AppSettings.DEFAULT_LIVE_MODEL)
+                                    put("consolidatorModel", AppSettings.DEFAULT_CONSOLIDATOR_MODEL)
+                                    put("cfAccessClientId", "cf-id")
+                                    put("cfAccessClientSecret", cfSecret)
+                                    put("theme", "dark")
+                                    if (clearApiKey != null) put("clearApiKey", clearApiKey)
+                                    if (clearCfSecret != null) put("clearCfAccessSecret", clearCfSecret)
+                                },
+                            )
+                        },
+                    ),
+                ),
+            )
+        }
+
+        // 1. Blank incoming secrets without clear flags preserve vaulted secrets
+        saveSettingsPayload(baseUrl = "https://updated.example.edu/v1")
+        advanceUntilIdle()
+        assertEquals("https://updated.example.edu/v1", settingsRepo.getSettings().baseUrl)
+        assertEquals("sk-keep-me", settingsRepo.getSettings().apiKey)
+        assertEquals("cf-keep-me", settingsRepo.getSettings().cfAccessClientSecret)
+        val afterKeep = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }.payload["settings"]!!.jsonObject
+        assertEquals("", afterKeep["apiKey"]!!.jsonPrimitive.content)
+        assertEquals(true, afterKeep["hasApiKey"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(true, afterKeep["hasCfAccess"]!!.jsonPrimitive.booleanOrNull)
+
+        // 2. Explicit clearApiKey clears only apiKey while keeping cfAccessClientSecret
+        saveSettingsPayload(baseUrl = "https://updated.example.edu/v1", clearApiKey = true)
+        advanceUntilIdle()
+        assertEquals("", settingsRepo.getSettings().apiKey)
+        assertEquals("cf-keep-me", settingsRepo.getSettings().cfAccessClientSecret)
+        val afterClearApi = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }.payload["settings"]!!.jsonObject
+        assertEquals(false, afterClearApi["hasApiKey"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(true, afterClearApi["hasCfAccess"]!!.jsonPrimitive.booleanOrNull)
+
+        // 3. Overwrite apiKey and clear cfAccessClientSecret
+        saveSettingsPayload(
+            baseUrl = "https://updated.example.edu/v1",
+            apiKey = "sk-rotated",
+            clearCfSecret = true,
+        )
+        advanceUntilIdle()
+        assertEquals("sk-rotated", settingsRepo.getSettings().apiKey)
+        assertEquals("", settingsRepo.getSettings().cfAccessClientSecret)
+
+        // 4. Corrupted vault recovery via full reset (clearApiKey=true && clearCfAccessSecret=true)
+        settingsRepo.saveSettings(
+            settingsRepo.getSettings().copy(
+                apiKey = "",
+                cfAccessClientSecret = "",
+                hasApiKey = false,
+                hasCfAccess = false,
+                vaultStatus = VaultStatus.CORRUPTED,
+            ),
+        )
+        saveSettingsPayload(
+            baseUrl = "https://updated.example.edu/v1",
+            clearApiKey = true,
+            clearCfSecret = true,
+        )
+        advanceUntilIdle()
+        assertEquals(1, settingsRepo.resetVaultCalls)
+        assertEquals(VaultStatus.OK, settingsRepo.getSettings().vaultStatus)
+        assertEquals("https://updated.example.edu/v1", settingsRepo.getSettings().baseUrl)
+        val afterReset = outbound.last { it.type == BridgeMessageType.HYDRATE_STATE }.payload["settings"]!!.jsonObject
+        assertEquals("ok", afterReset["vaultStatus"]!!.jsonPrimitive.content)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun testConnectionMergesTransientNonSecretEditsWithVaultedSecrets() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(
+            AppSettings(
+                baseUrl = "https://prod.example.edu/v1",
+                apiKey = "sk-vaulted-auth",
+                cfAccessClientId = "cf-prod",
+                cfAccessClientSecret = "cf-vaulted-secret",
+                theme = AppTheme.LIGHT,
+                vaultStatus = VaultStatus.OK,
+            ),
+        )
+        val capturedSettings = mutableListOf<AppSettings>()
+        val aiPort = FakeAiCompletionPort(
+            onTest = { settings ->
+                capturedSettings.add(settings)
+                EndpointHealth(ok = true, latencyMs = 25L, model = settings.liveModel)
+            },
+        )
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        // 1. Transient baseUrl edit with blank apiKey merges with vaulted secrets
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.TEST_CONNECTION,
+                    "tc-merge",
+                    buildJsonObject {
+                        put(
+                            "settings",
+                            buildJsonObject {
+                                put("baseUrl", "https://staging.example.edu/v1")
+                                put("apiKey", "")
+                                put("liveModel", "gemini-4-hydrogen-fast")
+                                put("consolidatorModel", AppSettings.DEFAULT_CONSOLIDATOR_MODEL)
+                                put("cfAccessClientId", "cf-staging")
+                                put("cfAccessClientSecret", "")
+                                put("theme", "light")
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(1, capturedSettings.size)
+        assertEquals("https://staging.example.edu/v1", capturedSettings[0].baseUrl)
+        assertEquals("sk-vaulted-auth", capturedSettings[0].apiKey)
+        assertEquals("cf-staging", capturedSettings[0].cfAccessClientId)
+        assertEquals("cf-vaulted-secret", capturedSettings[0].cfAccessClientSecret)
+        // Stored settings must remain untouched by transient TestConnection
+        assertEquals("https://prod.example.edu/v1", settingsRepo.getSettings().baseUrl)
+
+        // 2. TestConnection with clearApiKey=true tests with empty apiKey while keeping vaulted cfSecret
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.TEST_CONNECTION,
+                    "tc-clear",
+                    buildJsonObject {
+                        put(
+                            "settings",
+                            buildJsonObject {
+                                put("baseUrl", "https://staging.example.edu/v1")
+                                put("apiKey", "")
+                                put("liveModel", AppSettings.DEFAULT_LIVE_MODEL)
+                                put("consolidatorModel", AppSettings.DEFAULT_CONSOLIDATOR_MODEL)
+                                put("cfAccessClientId", "cf-staging")
+                                put("cfAccessClientSecret", "")
+                                put("theme", "light")
+                                put("clearApiKey", true)
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(2, capturedSettings.size)
+        assertEquals("", capturedSettings[1].apiKey)
+        assertEquals("cf-vaulted-secret", capturedSettings[1].cfAccessClientSecret)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun saveSettingsAndTestConnectionWithOmittedSecretFieldsPreserveVaultedSecrets() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(
+            AppSettings(
+                baseUrl = "https://vaulted.example.edu/v1",
+                apiKey = "sk-real-vaulted",
+                liveModel = "gemini-4-hydrogen-low",
+                consolidatorModel = "gemini-4-hydrogen-medium",
+                cfAccessClientId = "cf-id-vaulted",
+                cfAccessClientSecret = "cf-real-vaulted",
+                theme = AppTheme.LIGHT,
+                vaultStatus = VaultStatus.OK,
+            ),
+        )
+        val capturedTestSettings = mutableListOf<AppSettings>()
+        val aiPort = FakeAiCompletionPort(
+            onTest = { settings ->
+                capturedTestSettings.add(settings)
+                EndpointHealth(ok = true, latencyMs = 15L, model = settings.liveModel)
+            },
+        )
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        // 1. SaveSettings JSON omitting apiKey & cfAccessClientSecret must NOT inject AppSettings.DEFAULT_API_KEY ("sk-test")
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.SAVE_SETTINGS,
+                    "save-omitted",
+                    buildJsonObject {
+                        put(
+                            "settings",
+                            buildJsonObject {
+                                put("baseUrl", "https://updated.example.edu/v1")
+                                put("theme", "dark")
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val storedAfterSave = settingsRepo.getSettings()
+        assertEquals("https://updated.example.edu/v1", storedAfterSave.baseUrl)
+        assertEquals("sk-real-vaulted", storedAfterSave.apiKey)
+        assertEquals("cf-real-vaulted", storedAfterSave.cfAccessClientSecret)
+        assertEquals("cf-id-vaulted", storedAfterSave.cfAccessClientId)
+        assertEquals(AppTheme.DARK, storedAfterSave.theme)
+
+        // 2. TestConnection JSON omitting baseUrl & apiKey must merge with vaulted settings, never "sk-test" / loopback
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.TEST_CONNECTION,
+                    "tc-omitted",
+                    buildJsonObject {
+                        put(
+                            "settings",
+                            buildJsonObject {
+                                put("liveModel", "gemini-4-hydrogen-fast")
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(1, capturedTestSettings.size)
+        assertEquals("https://updated.example.edu/v1", capturedTestSettings[0].baseUrl)
+        assertEquals("sk-real-vaulted", capturedTestSettings[0].apiKey)
+        assertEquals("cf-real-vaulted", capturedTestSettings[0].cfAccessClientSecret)
+        assertEquals("gemini-4-hydrogen-fast", capturedTestSettings[0].liveModel)
         bridge.stopObserving()
     }
 

@@ -62,12 +62,23 @@ export function SettingsDialog({
   const [prefsDraft, setPrefsDraft] = useState<StudioPreferences>(studioPreferences);
   const [privateOpen, setPrivateOpen] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
+  const [vaultResetPending, setVaultResetPending] = useState(false);
 
   useEffect(() => {
     if (!open) return;
-    setDraft({ ...settings, theme });
+    setDraft({
+      ...settings,
+      theme,
+      clearApiKey: undefined,
+      clearCfAccessSecret: undefined,
+    });
     setPrefsDraft(studioPreferences);
     setTesting(false);
+    setClearApiKey(false);
+    setClearCfAccessSecret(false);
+    setVaultResetPending(false);
   }, [open, settings, studioPreferences, theme]);
 
   useEffect(() => {
@@ -76,14 +87,65 @@ export function SettingsDialog({
     }
   }, [testConnectionResult]);
 
+  const isVaultCorrupted = !vaultResetPending && settings.vaultStatus === 'corrupted';
+  const hasSavedApiKey =
+    !isVaultCorrupted &&
+    !vaultResetPending &&
+    settings.hasApiKey === true &&
+    settings.apiKey.length === 0;
+  const hasSavedCfSecret =
+    !isVaultCorrupted &&
+    !vaultResetPending &&
+    settings.hasCfAccess === true &&
+    settings.cfAccessClientSecret.length === 0;
+
+  const buildOutboundSettings = (): AppSettings => {
+    const next: AppSettings = {
+      ...draft,
+      theme,
+    };
+    delete next.clearApiKey;
+    delete next.clearCfAccessSecret;
+    if (clearApiKey && draft.apiKey.trim().length === 0) {
+      next.clearApiKey = true;
+    }
+    if (clearCfAccessSecret && draft.cfAccessClientSecret.trim().length === 0) {
+      next.clearCfAccessSecret = true;
+    }
+    return next;
+  };
+
+  const handleResetSavedKeys = () => {
+    setVaultResetPending(true);
+    setClearApiKey(false);
+    setClearCfAccessSecret(false);
+    const resetPayload: AppSettings = {
+      ...draft,
+      apiKey: '',
+      cfAccessClientSecret: '',
+      hasApiKey: false,
+      hasCfAccess: false,
+      vaultStatus: 'ok',
+      clearApiKey: true,
+      clearCfAccessSecret: true,
+      theme,
+    };
+    setDraft({
+      ...resetPayload,
+      clearApiKey: undefined,
+      clearCfAccessSecret: undefined,
+    });
+    onSave(resetPayload);
+  };
+
   const handleTest = () => {
     setTesting(true);
-    onTestConnection({ ...draft, theme });
+    onTestConnection(buildOutboundSettings());
   };
 
   const handleSave = () => {
     onSaveStudioPreferences?.(prefsDraft);
-    onSave({ ...draft, theme });
+    onSave(buildOutboundSettings());
     onClose();
   };
 
@@ -353,6 +415,31 @@ export function SettingsDialog({
             Note Server
           </h3>
 
+          {isVaultCorrupted ? (
+            <div
+              role="alert"
+              className="flex flex-col gap-2.5 rounded-lg p-3.5"
+              style={{
+                backgroundColor: 'var(--bg-sidebar)',
+                border: '1px solid var(--danger-text)',
+              }}
+            >
+              <div className="flex flex-col gap-1">
+                <span className="text-[14px] font-semibold" style={{ color: 'var(--danger-text)' }}>
+                  Could not unlock saved keys
+                </span>
+                <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                  Enter a new access key or reset saved keys to continue.
+                </span>
+              </div>
+              <div>
+                <CustomButton variant="secondary" size="sm" onClick={handleResetSavedKeys}>
+                  Reset saved keys
+                </CustomButton>
+              </div>
+            </div>
+          ) : null}
+
           <CustomInput
             id="settings-server-address"
             label="Server Address"
@@ -362,15 +449,53 @@ export function SettingsDialog({
             onChange={(e) => setDraft((prev) => ({ ...prev, baseUrl: e.target.value }))}
           />
 
-          <CustomInput
-            id="settings-access-key"
-            label="Access Key"
-            type="password"
-            revealToggle
-            monospace
-            value={draft.apiKey}
-            onChange={(e) => setDraft((prev) => ({ ...prev, apiKey: e.target.value }))}
-          />
+          <div className="flex flex-col gap-1.5">
+            <CustomInput
+              id="settings-access-key"
+              label="Access Key"
+              type="password"
+              revealToggle
+              monospace
+              placeholder={
+                hasSavedApiKey && !clearApiKey ? 'Saved securely on this device' : undefined
+              }
+              helperText={
+                hasSavedApiKey
+                  ? clearApiKey
+                    ? 'Will be removed when you save'
+                    : 'Leave blank to keep saved key'
+                  : undefined
+              }
+              value={draft.apiKey}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                if (nextVal.length > 0 && clearApiKey) {
+                  setClearApiKey(false);
+                }
+                setDraft((prev) => ({ ...prev, apiKey: nextVal }));
+              }}
+            />
+            {hasSavedApiKey && draft.apiKey.length === 0 ? (
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className="text-[12px] font-medium"
+                  style={{
+                    color: clearApiKey ? 'var(--danger-text)' : 'var(--success-text)',
+                  }}
+                >
+                  {clearApiKey ? 'Marked for removal' : 'Saved securely on this device'}
+                </span>
+                <CustomButton
+                  variant="ghost"
+                  size="sm"
+                  aria-label={clearApiKey ? 'Keep saved access key' : 'Clear saved access key'}
+                  onClick={() => setClearApiKey((prev) => !prev)}
+                >
+                  {clearApiKey ? 'Keep' : 'Clear'}
+                </CustomButton>
+              </div>
+            ) : null}
+          </div>
 
           <CustomInput
             id="settings-fast-mode"
@@ -460,17 +585,63 @@ export function SettingsDialog({
                     setDraft((prev) => ({ ...prev, cfAccessClientId: e.target.value }))
                   }
                 />
-                <CustomInput
-                  id="settings-service-secret"
-                  label="Service Secret"
-                  type="password"
-                  revealToggle
-                  monospace
-                  value={draft.cfAccessClientSecret}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, cfAccessClientSecret: e.target.value }))
-                  }
-                />
+                <div className="flex flex-col gap-1.5">
+                  <CustomInput
+                    id="settings-service-secret"
+                    label="Service Secret"
+                    type="password"
+                    revealToggle
+                    monospace
+                    placeholder={
+                      hasSavedCfSecret && !clearCfAccessSecret
+                        ? 'Saved securely on this device'
+                        : undefined
+                    }
+                    helperText={
+                      hasSavedCfSecret
+                        ? clearCfAccessSecret
+                          ? 'Will be removed when you save'
+                          : 'Leave blank to keep saved secret'
+                        : undefined
+                    }
+                    value={draft.cfAccessClientSecret}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      if (nextVal.length > 0 && clearCfAccessSecret) {
+                        setClearCfAccessSecret(false);
+                      }
+                      setDraft((prev) => ({ ...prev, cfAccessClientSecret: nextVal }));
+                    }}
+                  />
+                  {hasSavedCfSecret && draft.cfAccessClientSecret.length === 0 ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-[12px] font-medium"
+                        style={{
+                          color: clearCfAccessSecret
+                            ? 'var(--danger-text)'
+                            : 'var(--success-text)',
+                        }}
+                      >
+                        {clearCfAccessSecret
+                          ? 'Marked for removal'
+                          : 'Saved securely on this device'}
+                      </span>
+                      <CustomButton
+                        variant="ghost"
+                        size="sm"
+                        aria-label={
+                          clearCfAccessSecret
+                            ? 'Keep saved service secret'
+                            : 'Clear saved service secret'
+                        }
+                        onClick={() => setClearCfAccessSecret((prev) => !prev)}
+                      >
+                        {clearCfAccessSecret ? 'Keep' : 'Clear'}
+                      </CustomButton>
+                    </div>
+                  ) : null}
+                </div>
               </div>
             ) : null}
           </div>

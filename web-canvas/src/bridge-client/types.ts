@@ -23,6 +23,8 @@ export type CaptureState = 'IDLE' | 'RECORDING' | 'PAUSED';
 
 export type AppTheme = 'light' | 'dark';
 
+export type VaultStatus = 'ok' | 'corrupted';
+
 export type ExportMode = 'clipboard' | 'file';
 
 export type PermissionKind = 'microphone' | 'notifications' | 'battery' | 'all';
@@ -87,6 +89,11 @@ export interface AppSettings {
   theme: AppTheme;
   thinkingEffortMode?: ThinkingEffortMode;
   customThinkingEffort?: string;
+  hasApiKey?: boolean;
+  hasCfAccess?: boolean;
+  vaultStatus?: VaultStatus;
+  clearApiKey?: boolean;
+  clearCfAccessSecret?: boolean;
 }
 
 export type ThinkingEffortMode = 'model-default' | 'low' | 'medium' | 'high' | 'custom';
@@ -349,6 +356,7 @@ const THINKING_EFFORT_MODE_SET: ReadonlySet<string> = new Set([
   'high',
   'custom',
 ]);
+const VAULT_STATUS_SET: ReadonlySet<string> = new Set(['ok', 'corrupted']);
 const EXPORT_MODE_SET: ReadonlySet<string> = new Set(['clipboard', 'file']);
 
 function isString(value: unknown): value is string {
@@ -361,6 +369,10 @@ function isNonBlankString(value: unknown): value is string {
 
 function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean';
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === 'boolean';
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -456,7 +468,12 @@ function isAppSettings(value: unknown): value is AppSettings {
     (value.thinkingEffortMode === undefined ||
       isOneOf<ThinkingEffortMode>(value.thinkingEffortMode, THINKING_EFFORT_MODE_SET)) &&
     (value.customThinkingEffort === undefined || isString(value.customThinkingEffort)) &&
-    isOneOf<AppTheme>(value.theme, APP_THEME_SET)
+    isOneOf<AppTheme>(value.theme, APP_THEME_SET) &&
+    isOptionalBoolean(value.hasApiKey) &&
+    isOptionalBoolean(value.hasCfAccess) &&
+    (value.vaultStatus === undefined || isOneOf<VaultStatus>(value.vaultStatus, VAULT_STATUS_SET)) &&
+    isOptionalBoolean(value.clearApiKey) &&
+    isOptionalBoolean(value.clearCfAccessSecret)
   );
 }
 

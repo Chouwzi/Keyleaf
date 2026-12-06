@@ -6,6 +6,7 @@ import androidx.core.content.ContextCompat
 import com.voicenote.aipipeline.LecturePatchPipeline
 import com.voicenote.aipipeline.OggCoalescer
 import com.voicenote.aipipeline.OkHttpAiAdapter
+import com.voicenote.app.BuildConfig
 import com.voicenote.app.bridge.SessionStateStore
 import com.voicenote.app.bridge.SharedPrefsKeyValueStorage
 import com.voicenote.app.capture.AndroidAbnormalExitProvider
@@ -55,7 +56,10 @@ class AppGraph(context: Context) {
     }
 
     val settingsRepository: SettingsRepository by lazy {
-        PersistentSettingsRepository(appContext)
+        PersistentSettingsRepository(
+            context = appContext,
+            isDebugBuild = BuildConfig.DEBUG,
+        )
     }
 
     val okHttpClient: OkHttpClient by lazy {
