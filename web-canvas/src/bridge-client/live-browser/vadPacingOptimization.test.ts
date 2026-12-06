@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { BrowserLiveAdapter } from './browserLiveAdapter';
 import {
   analyzeSpeechFrame,
+  type BrowserAudioSessionCallbacks,
   ClassroomVadClassifier,
   coalesceQueuedWavChunks,
   computeMicSensitivityThresholdScale,
@@ -11,6 +13,7 @@ import {
   type SegmentedAudioChunk,
   VadChunkSegmenter,
 } from './pcAudioEngine';
+import { PcNotebookStore, readStoredStudioCapturePreferences } from './pcStorage';
 
 const SR = 16_000;
 const FRAME_LEN = 512; // 32ms @ 16kHz
@@ -613,6 +616,74 @@ describe('Track A — Balanced VAD Pacing, Colored-Noise Filtering & micSensitiv
 
       await session.stop();
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reads clamped micSensitivity from studio preferences and forwards it dynamically through BrowserLiveAdapter to audioSessionFactory', async () => {
+    const backing = new Map<string, string>();
+    const memoryStorage: Storage = {
+      get length() {
+        return backing.size;
+      },
+      clear: () => backing.clear(),
+      getItem: (k: string) => backing.get(k) ?? null,
+      key: (i: number) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+    };
+
+    // Default and clamping behavior in readStoredStudioCapturePreferences
+    expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(75);
+    memoryStorage.setItem('voicenote_studio_preferences_v1', JSON.stringify({ micSensitivity: -15 }));
+    expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(0);
+    memoryStorage.setItem('voicenote_studio_preferences_v1', JSON.stringify({ micSensitivity: 140 }));
+    expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(100);
+    memoryStorage.setItem('voicenote_studio_preferences_v1', JSON.stringify({ micSensitivity: 'invalid' }));
+    expect(readStoredStudioCapturePreferences(memoryStorage).micSensitivity).toBe(75);
+
+    // Live wiring through BrowserLiveAdapter into audioSessionFactory's getMicSensitivity()
+    memoryStorage.setItem(
+      'voicenote_studio_preferences_v1',
+      JSON.stringify({ micSensitivity: 35, noiseSuppression: true }),
+    );
+    vi.stubGlobal('localStorage', memoryStorage);
+
+    let capturedCallbacks: BrowserAudioSessionCallbacks | null = null;
+    const store = new PcNotebookStore({ storage: memoryStorage });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        capturedCallbacks = cb;
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+
+    try {
+      const course = store.saveCourse({ title: 'Acoustics', colorHex: '#2563EB', glossaryHint: '' });
+      adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Mic Wiring' } });
+      await vi.waitFor(() => expect(capturedCallbacks).not.toBeNull());
+
+      expect(typeof capturedCallbacks!.getMicSensitivity).toBe('function');
+      expect(capturedCallbacks!.getMicSensitivity!()).toBe(35);
+
+      // Updating stored studio preferences mid-recording is read dynamically
+      memoryStorage.setItem(
+        'voicenote_studio_preferences_v1',
+        JSON.stringify({ micSensitivity: 92, noiseSuppression: true }),
+      );
+      expect(capturedCallbacks!.getMicSensitivity!()).toBe(92);
+    } finally {
+      adapter.dispose();
       vi.unstubAllGlobals();
     }
   });

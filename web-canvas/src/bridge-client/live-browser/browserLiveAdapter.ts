@@ -394,6 +394,7 @@ export class BrowserLiveAdapter implements TransportPort {
     const session = this.audioSessionFactory({
       captureMode: this.captureMode,
       capturePace: initialPrefs.capturePace,
+      getMicSensitivity: () => this.readStudioPreferences().micSensitivity,
       isDenoiseEnabled: () => this.readStudioPreferences().noiseSuppression,
       useBrowserSpeechPreview: this.enableWebSpeechPreview,
       onLevel: (rmsDb, elapsedMs) => {
