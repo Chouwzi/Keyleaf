@@ -19,7 +19,7 @@ ANDROID_BUILD_TOOLS_VERSION="36.0.0"
 ANDROID_PLATFORM_VERSION="android-36"
 
 SUDO=""
-if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
 fi
 
@@ -42,7 +42,7 @@ if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; 
   MISSING_APT+=(ffmpeg)
 fi
 
-if [ "${#MISSING_APT[@]}" -gt 0 ]; then
+if [[ "${#MISSING_APT[@]}" -gt 0 ]]; then
   if command -v apt-get >/dev/null 2>&1; then
     echo "[setup] Installing system packages: ${MISSING_APT[*]}"
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -58,11 +58,11 @@ fi
 BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
 BUN_BIN="$BUN_INSTALL/bin/bun"
 CURRENT_BUN_VERSION=""
-if [ -x "$BUN_BIN" ]; then
+if [[ -x "$BUN_BIN" ]]; then
   CURRENT_BUN_VERSION="$("$BUN_BIN" --version 2>/dev/null || true)"
 fi
 
-if [ "$CURRENT_BUN_VERSION" != "$BUN_VERSION" ]; then
+if [[ "$CURRENT_BUN_VERSION" != "$BUN_VERSION" ]]; then
   ARCH="$(uname -m)"
   case "$ARCH" in
     x86_64)
@@ -84,7 +84,9 @@ if [ "$CURRENT_BUN_VERSION" != "$BUN_VERSION" ]; then
   echo "[setup] Installing Bun v${BUN_VERSION} (${BUN_ASSET}) into ${BUN_INSTALL}/bin"
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}" -o "$TMP_DIR/bun.zip"
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}" \
+    -o "$TMP_DIR/bun.zip"
   unzip -qo "$TMP_DIR/bun.zip" -d "$TMP_DIR"
   mkdir -p "$BUN_INSTALL/bin"
   install -m 755 "$TMP_DIR"/*/bun "$BUN_BIN"
@@ -95,7 +97,7 @@ ln -sfn "$BUN_BIN" "$BUN_INSTALL/bin/bunx"
 
 export BUN_INSTALL
 export PATH="$BUN_INSTALL/bin:$PATH"
-if [ "$BUN_INSTALL" = "$HOME/.bun" ]; then
+if [[ "$BUN_INSTALL" = "$HOME/.bun" ]]; then
   ensure_bashrc_line 'export BUN_INSTALL="$HOME/.bun"'
   ensure_bashrc_line 'export PATH="$HOME/.bun/bin:$PATH"'
 else
@@ -140,9 +142,9 @@ playwright_missing_marker() {
   ' "$pw_dir" "$browsers_json" "$marker"
 }
 
-if [ -x "$PW_BIN" ] && [ -f "$PW_BROWSERS_JSON" ]; then
+if [[ -x "$PW_BIN" && -f "$PW_BROWSERS_JSON" ]]; then
   PW_MISSING_BROWSERS="$(playwright_missing_marker "$PW_DIR" "$PW_BROWSERS_JSON" "INSTALLATION_COMPLETE")"
-  if [ -n "$PW_MISSING_BROWSERS" ]; then
+  if [[ -n "$PW_MISSING_BROWSERS" ]]; then
     echo "[setup] Installing Playwright browsers ($PW_MISSING_BROWSERS) into $PW_DIR"
     "$PW_BIN" install chromium webkit
   else
@@ -150,7 +152,7 @@ if [ -x "$PW_BIN" ] && [ -f "$PW_BROWSERS_JSON" ]; then
   fi
 
   PW_MISSING_DEPS="$(playwright_missing_marker "$PW_DIR" "$PW_BROWSERS_JSON" "DEPENDENCIES_VALIDATED")"
-  if [ -n "$PW_MISSING_DEPS" ] && command -v apt-get >/dev/null 2>&1; then
+  if [[ -n "$PW_MISSING_DEPS" ]] && command -v apt-get >/dev/null 2>&1; then
     echo "[setup] Installing Playwright OS dependencies ($PW_MISSING_DEPS)"
     env DEBIAN_FRONTEND=noninteractive "$PW_BIN" install-deps chromium webkit
   fi
@@ -158,25 +160,25 @@ fi
 
 # 6. Install pinned Android SDK, Build Tools, NDK, and CMake packages if sdkmanager exists.
 SDK_MANAGER=""
-if [ -x "$ANDROID_SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+if [[ -x "$ANDROID_SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]]; then
   SDK_MANAGER="$ANDROID_SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
 elif command -v sdkmanager >/dev/null 2>&1; then
   SDK_MANAGER="$(command -v sdkmanager)"
 fi
 
-if [ -n "$SDK_MANAGER" ]; then
+if [[ -n "$SDK_MANAGER" ]]; then
   export ANDROID_HOME="$ANDROID_SDK_DIR"
   export ANDROID_SDK_ROOT="$ANDROID_SDK_DIR"
   ensure_bashrc_line "export ANDROID_HOME=\"\${ANDROID_HOME:-$ANDROID_SDK_DIR}\""
   ensure_bashrc_line "export ANDROID_SDK_ROOT=\"\${ANDROID_HOME:-$ANDROID_SDK_DIR}\""
 
   MISSING_SDK=()
-  [ -d "$ANDROID_SDK_DIR/platforms/$ANDROID_PLATFORM_VERSION" ] || MISSING_SDK+=("platforms;$ANDROID_PLATFORM_VERSION")
-  [ -d "$ANDROID_SDK_DIR/build-tools/$ANDROID_BUILD_TOOLS_VERSION" ] || MISSING_SDK+=("build-tools;$ANDROID_BUILD_TOOLS_VERSION")
-  [ -d "$ANDROID_SDK_DIR/ndk/$ANDROID_NDK_VERSION" ] || MISSING_SDK+=("ndk;$ANDROID_NDK_VERSION")
-  [ -d "$ANDROID_SDK_DIR/cmake/$ANDROID_CMAKE_VERSION" ] || MISSING_SDK+=("cmake;$ANDROID_CMAKE_VERSION")
+  [[ -d "$ANDROID_SDK_DIR/platforms/$ANDROID_PLATFORM_VERSION" ]] || MISSING_SDK+=("platforms;$ANDROID_PLATFORM_VERSION")
+  [[ -d "$ANDROID_SDK_DIR/build-tools/$ANDROID_BUILD_TOOLS_VERSION" ]] || MISSING_SDK+=("build-tools;$ANDROID_BUILD_TOOLS_VERSION")
+  [[ -d "$ANDROID_SDK_DIR/ndk/$ANDROID_NDK_VERSION" ]] || MISSING_SDK+=("ndk;$ANDROID_NDK_VERSION")
+  [[ -d "$ANDROID_SDK_DIR/cmake/$ANDROID_CMAKE_VERSION" ]] || MISSING_SDK+=("cmake;$ANDROID_CMAKE_VERSION")
 
-  if [ "${#MISSING_SDK[@]}" -gt 0 ]; then
+  if [[ "${#MISSING_SDK[@]}" -gt 0 ]]; then
     echo "[setup] Installing Android SDK packages: ${MISSING_SDK[*]}"
     (yes || true) | "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --licenses >/dev/null 2>&1 || true
     "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --install "${MISSING_SDK[@]}"
@@ -189,16 +191,16 @@ fi
 
 # 7. Clone pinned xiph/opus source for offline Android :audio-capture native builds.
 NEED_OPUS_CLONE=0
-if [ ! -f "$OPUS_DIR/CMakeLists.txt" ]; then
+if [[ ! -f "$OPUS_DIR/CMakeLists.txt" ]]; then
   NEED_OPUS_CLONE=1
-elif [ -d "$OPUS_DIR/.git" ]; then
+elif [[ -d "$OPUS_DIR/.git" ]]; then
   CURRENT_OPUS_TAG="$(git -C "$OPUS_DIR" describe --tags --exact-match 2>/dev/null || true)"
-  if [ "$CURRENT_OPUS_TAG" != "$OPUS_TAG" ]; then
+  if [[ "$CURRENT_OPUS_TAG" != "$OPUS_TAG" ]]; then
     NEED_OPUS_CLONE=1
   fi
 fi
 
-if [ "$NEED_OPUS_CLONE" -eq 1 ]; then
+if [[ "$NEED_OPUS_CLONE" -eq 1 ]]; then
   echo "[setup] Cloning xiph/opus ${OPUS_TAG} into ${OPUS_DIR}"
   mkdir -p "$(dirname "$OPUS_DIR")"
   rm -rf "$OPUS_DIR"
@@ -208,7 +210,7 @@ else
 fi
 
 export OPUS_SOURCE_DIR="$OPUS_DIR"
-if [ "$OPUS_DIR" = "$DEFAULT_OPUS_DIR" ]; then
+if [[ "$OPUS_DIR" = "$DEFAULT_OPUS_DIR" ]]; then
   ensure_bashrc_line 'export OPUS_SOURCE_DIR="$HOME/.local/src/opus"'
 else
   ensure_bashrc_line "export OPUS_SOURCE_DIR=\"$OPUS_DIR\""
