@@ -87,6 +87,16 @@ describe('WebKitHostLink', () => {
             data: { query: 'fft', hits: [] },
           });
         }
+        if (req.op === 'notebook.selectCourse') {
+          // Mismatched intentId on direct postMessage reply must be dropped
+          return Promise.resolve(
+            JSON.stringify({
+              frame: 'intent_res',
+              intentId: 'op_ios_wrong_id',
+              ok: true,
+            }),
+          );
+        }
         return Promise.resolve('{invalid-reply-json');
       },
     };
@@ -101,13 +111,17 @@ describe('WebKitHostLink', () => {
 
     link.send(createIntentRequest('vault.setTheme', { theme: 'dark' }, 'op_ios_1'));
     link.send(createIntentRequest('notebook.search', { query: 'fft' }, 'op_ios_2'));
+    link.send(createIntentRequest('notebook.selectCourse', { courseId: 'c_1' }, 'op_ios_mismatch'));
     link.send(createIntentRequest('notebook.saveAnchor', { lectureId: 'l_1', blockId: null }, 'op_ios_bad'));
 
     await vi.waitFor(() => {
       expect(received).toHaveLength(2);
     });
+    await Promise.resolve();
+    await Promise.resolve();
 
-    expect(handler.seenThis).toEqual([handler, handler, handler]);
+    expect(handler.seenThis).toEqual([handler, handler, handler, handler]);
+    expect(received).toHaveLength(2);
     expect(received[0]).toEqual({
       frame: 'intent_res',
       intentId: 'op_ios_1',

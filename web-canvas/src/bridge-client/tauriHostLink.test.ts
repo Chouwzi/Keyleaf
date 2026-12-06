@@ -84,6 +84,14 @@ describe('TauriHostLink', () => {
           data: { hits: [] },
         };
       }
+      if (parsed.op === 'notebook.selectCourse') {
+        // Mismatched intentId on direct invoke reply must be dropped
+        return JSON.stringify({
+          frame: 'intent_res',
+          intentId: 'op_other_mismatched',
+          ok: true,
+        });
+      }
       return { bad: 'malformed-reply' };
     });
 
@@ -94,13 +102,17 @@ describe('TauriHostLink', () => {
 
     link.send(createIntentRequest('vault.setTheme', { theme: 'dark' }, 'op_theme_1'));
     link.send(createIntentRequest('notebook.search', { query: 'dijkstra' }, 'op_search_1'));
+    link.send(createIntentRequest('notebook.selectCourse', { courseId: 'c_1' }, 'op_mismatch_1'));
     link.send(createIntentRequest('notebook.saveAnchor', { lectureId: 'l_1', blockId: null }, 'op_bad_reply'));
 
     await vi.waitFor(() => {
       expect(received).toHaveLength(2);
     });
+    await Promise.resolve();
+    await Promise.resolve();
 
-    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenCalledTimes(4);
+    expect(received).toHaveLength(2);
     expect(received[0]).toEqual({
       frame: 'intent_res',
       intentId: 'op_theme_1',
@@ -447,5 +459,57 @@ describe('TauriHostLink', () => {
     });
     expect(received).toHaveLength(1);
     link.dispose();
+  });
+
+  it('prevents stale async listen callbacks from double-delivering after dispose() -> start() remount', async () => {
+    const handlers: Array<(e: unknown) => void> = [];
+    const resolvers: Array<(u: () => void) => void> = [];
+    const unlistens = [vi.fn(), vi.fn()];
+
+    const listen = vi.fn((_event: string, handler: (e: unknown) => void) => {
+      handlers.push(handler);
+      return new Promise<() => void>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const link = new TauriHostLink({
+      targetWindow: window,
+      invoke: vi.fn().mockResolvedValue(undefined),
+      listen,
+      autoSendReady: false,
+    });
+
+    link.start();
+    link.dispose();
+    // Remount before first async listen() resolves
+    link.start();
+    const received: HostToWebFrame[] = [];
+    link.subscribe((f) => received.push(f));
+
+    expect(handlers).toHaveLength(2);
+    const framePayload = {
+      payload: JSON.stringify({
+        frame: 'telemetry',
+        kind: 'caption',
+        payload: { lectureId: 'l_1', text: 'Single delivery', timestampMs: 250, source: 'live_audio' },
+      }),
+    };
+
+    // Firing BOTH old (stale) handler and active handler must deliver only once
+    handlers[0]!(framePayload);
+    handlers[1]!(framePayload);
+    expect(received).toHaveLength(1);
+
+    // Late resolution of first listen immediately invokes its unlisten
+    resolvers[0]!(unlistens[0]!);
+    resolvers[1]!(unlistens[1]!);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(unlistens[0]).toHaveBeenCalledTimes(1);
+    expect(unlistens[1]).not.toHaveBeenCalled();
+
+    link.dispose();
+    expect(unlistens[1]).toHaveBeenCalledTimes(1);
   });
 });

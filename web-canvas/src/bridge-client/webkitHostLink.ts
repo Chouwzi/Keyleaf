@@ -219,7 +219,7 @@ export class WebKitHostLink implements HostLink {
         if (this.disposed || this.lifecycleGeneration !== gen) return;
         if (rawReply === undefined || rawReply === null) return;
         const parsed = parseHostToWebFrame(rawReply);
-        if (parsed && parsed.frame === 'intent_res') {
+        if (parsed && parsed.frame === 'intent_res' && parsed.intentId === item.intentId) {
           this.emit(parsed);
         }
       },

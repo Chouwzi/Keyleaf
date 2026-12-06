@@ -232,7 +232,7 @@ jobs:
         run: node scripts/verify.mjs --harness
 
       - name: Run harness & hook unit tests
-        run: node --test scripts/harness.test.mjs
+        run: node --test scripts/harness.test.mjs scripts/surface-guards.test.mjs
 
   web-canvas:
     name: Web Canvas (Typecheck, Vitest, Build)
@@ -498,18 +498,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f desktop-app/Cargo.toml ]; then
-            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "desktop-app/Cargo.toml not present yet; skipping Desktop Rust Core checks."
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping Desktop Rust Core checks."
             echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          elif [ ! -f desktop-app/Cargo.toml ]; then
+            echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+            exit 1
+          else
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Set up Rust stable toolchain
+      - name: Set up Rust stable toolchain via preinstalled rustup
         if: steps.presence.outputs.has_cargo == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
 
       - name: Cache Cargo registry and target directory
         if: steps.presence.outputs.has_cargo == 'true'
@@ -549,27 +556,42 @@ jobs:
           HAS_CARGO="false"
           HAS_SHELL="false"
           HAS_MACOS_TAP="false"
-          if [ -f desktop-app/Cargo.toml ]; then
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping macOS Desktop checks."
+          else
+            if [ ! -f desktop-app/Cargo.toml ]; then
+              echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+              exit 1
+            fi
             HAS_CARGO="true"
-          fi
-          if [ -f desktop-app/crates/desktop-shell/Cargo.toml ]; then
-            HAS_SHELL="true"
-          fi
-          if [ -f desktop-app/macos-audio-tap/Package.swift ]; then
-            HAS_MACOS_TAP="true"
-          fi
-          if [ "$HAS_CARGO" = "false" ] && [ "$HAS_MACOS_TAP" = "false" ]; then
-            echo "desktop-app/Cargo.toml and desktop-app/macos-audio-tap/Package.swift not present yet; skipping macOS Desktop checks."
+            if [ -d desktop-app/crates/desktop-shell ]; then
+              if [ ! -f desktop-app/crates/desktop-shell/Cargo.toml ]; then
+                echo "::error::desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing."
+                exit 1
+              fi
+              HAS_SHELL="true"
+            fi
+            if [ -d desktop-app/macos-audio-tap ]; then
+              if [ ! -f desktop-app/macos-audio-tap/Package.swift ]; then
+                echo "::error::desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing."
+                exit 1
+              fi
+              HAS_MACOS_TAP="true"
+            fi
           fi
           echo "has_cargo=$HAS_CARGO" >> "$GITHUB_OUTPUT"
           echo "has_shell=$HAS_SHELL" >> "$GITHUB_OUTPUT"
           echo "has_macos_tap=$HAS_MACOS_TAP" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Rust stable toolchain
+      - name: Set up Rust stable toolchain via preinstalled rustup
         if: steps.presence.outputs.has_cargo == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
 
       - name: Cache Cargo registry and target directory
         if: steps.presence.outputs.has_cargo == 'true'
@@ -620,13 +642,20 @@ jobs:
           set -euo pipefail
           HAS_CORE="false"
           HAS_PROJECT="false"
-          if [ -f apple-app/KeyleafCore/Package.swift ]; then
+          if [ ! -d apple-app ]; then
+            echo "apple-app/ does not exist yet; skipping Apple iOS Swift 6 checks."
+          else
+            if [ ! -f apple-app/KeyleafCore/Package.swift ]; then
+              echo "::error::apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing."
+              exit 1
+            fi
             HAS_CORE="true"
             if [ -f apple-app/project.yml ]; then
               HAS_PROJECT="true"
+            elif [ -d apple-app/KeyleafIOS ]; then
+              echo "::error::apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing."
+              exit 1
             fi
-          else
-            echo "apple-app/KeyleafCore/Package.swift not present yet; skipping Apple iOS Swift 6 checks."
           fi
           echo "has_core=$HAS_CORE" >> "$GITHUB_OUTPUT"
           echo "has_project=$HAS_PROJECT" >> "$GITHUB_OUTPUT"

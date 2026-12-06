@@ -1275,10 +1275,10 @@ function runAndroidPreflight(reporter) {
   return true;
 }
 
-function runDesktopChecks(reporter) {
-  const cargoToml = path.join(REPO_ROOT, 'desktop-app', 'Cargo.toml');
-  if (!fs.existsSync(cargoToml)) {
-    const msg = 'desktop-app/Cargo.toml not found; skipping Desktop Rust checks.';
+export function runDesktopChecks(reporter, repoRoot = REPO_ROOT) {
+  const desktopDir = path.join(repoRoot, 'desktop-app');
+  if (!fs.existsSync(desktopDir)) {
+    const msg = 'desktop-app/ directory not present yet; skipping Desktop Rust checks.';
     reporter.warn(`[WARN] ${msg}`);
     reporter.record({
       name: 'desktop:rust',
@@ -1289,6 +1289,48 @@ function runDesktopChecks(reporter) {
     return true;
   }
 
+  const cargoToml = path.join(desktopDir, 'Cargo.toml');
+  if (!fs.existsSync(cargoToml)) {
+    const msg = 'desktop-app/ exists but desktop-app/Cargo.toml is missing.';
+    reporter.error(`[FAIL] ${msg}`);
+    reporter.record({
+      name: 'desktop:rust',
+      status: 'fail',
+      durationMs: 0,
+      exitCode: 1,
+      message: msg,
+    });
+    return false;
+  }
+
+  const desktopShellDir = path.join(desktopDir, 'crates', 'desktop-shell');
+  if (fs.existsSync(desktopShellDir) && !fs.existsSync(path.join(desktopShellDir, 'Cargo.toml'))) {
+    const msg = 'desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing.';
+    reporter.error(`[FAIL] ${msg}`);
+    reporter.record({
+      name: 'desktop:rust',
+      status: 'fail',
+      durationMs: 0,
+      exitCode: 1,
+      message: msg,
+    });
+    return false;
+  }
+
+  const macosTapDir = path.join(desktopDir, 'macos-audio-tap');
+  if (fs.existsSync(macosTapDir) && !fs.existsSync(path.join(macosTapDir, 'Package.swift'))) {
+    const msg = 'desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing.';
+    reporter.error(`[FAIL] ${msg}`);
+    reporter.record({
+      name: 'desktop:macos-tap',
+      status: 'fail',
+      durationMs: 0,
+      exitCode: 1,
+      message: msg,
+    });
+    return false;
+  }
+
   let ok = true;
   ok =
     runStep(
@@ -1296,7 +1338,7 @@ function runDesktopChecks(reporter) {
       'desktop:cargo-test',
       'cargo',
       ['test', '--manifest-path', 'desktop-app/Cargo.toml', '--workspace'],
-      REPO_ROOT,
+      repoRoot,
       reporter,
     ) && ok;
   ok =
@@ -1305,16 +1347,16 @@ function runDesktopChecks(reporter) {
       'desktop:cargo-clippy',
       'cargo',
       ['clippy', '--manifest-path', 'desktop-app/Cargo.toml', '--all-targets', '--', '-D', 'warnings'],
-      REPO_ROOT,
+      repoRoot,
       reporter,
     ) && ok;
   return ok;
 }
 
-function runAppleChecks(reporter) {
-  const packageSwift = path.join(REPO_ROOT, 'apple-app', 'KeyleafCore', 'Package.swift');
-  if (!fs.existsSync(packageSwift)) {
-    const msg = 'apple-app/KeyleafCore/Package.swift not found; skipping Apple Swift checks.';
+export function runAppleChecks(reporter, repoRoot = REPO_ROOT, platform = process.platform) {
+  const appleDir = path.join(repoRoot, 'apple-app');
+  if (!fs.existsSync(appleDir)) {
+    const msg = 'apple-app/ directory not present yet; skipping Apple Swift checks.';
     reporter.warn(`[WARN] ${msg}`);
     reporter.record({
       name: 'apple:swift-test',
@@ -1325,8 +1367,36 @@ function runAppleChecks(reporter) {
     return true;
   }
 
-  if (process.platform !== 'darwin') {
-    const msg = `Apple Swift checks require macOS (current host: ${process.platform}); skipping local swift test (verified on macos-15 CI).`;
+  const packageSwift = path.join(appleDir, 'KeyleafCore', 'Package.swift');
+  if (!fs.existsSync(packageSwift)) {
+    const msg = 'apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing.';
+    reporter.error(`[FAIL] ${msg}`);
+    reporter.record({
+      name: 'apple:swift-test',
+      status: 'fail',
+      durationMs: 0,
+      exitCode: 1,
+      message: msg,
+    });
+    return false;
+  }
+
+  const iosAppDir = path.join(appleDir, 'KeyleafIOS');
+  if (fs.existsSync(iosAppDir) && !fs.existsSync(path.join(appleDir, 'project.yml'))) {
+    const msg = 'apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing.';
+    reporter.error(`[FAIL] ${msg}`);
+    reporter.record({
+      name: 'apple:project-spec',
+      status: 'fail',
+      durationMs: 0,
+      exitCode: 1,
+      message: msg,
+    });
+    return false;
+  }
+
+  if (platform !== 'darwin') {
+    const msg = `Apple Swift checks require macOS (current host: ${platform}); skipping local swift test (verified on macos-15 CI).`;
     reporter.warn(`[WARN] ${msg}`);
     reporter.record({
       name: 'apple:swift-test',
@@ -1355,7 +1425,7 @@ function runAppleChecks(reporter) {
     'apple:swift-test',
     'swift',
     ['test', '--package-path', 'apple-app/KeyleafCore'],
-    REPO_ROOT,
+    repoRoot,
     reporter,
   );
 }

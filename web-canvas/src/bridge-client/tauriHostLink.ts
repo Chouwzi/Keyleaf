@@ -10,6 +10,7 @@ import {
 
 export const TAURI_INTERNALS_GLOBAL = '__TAURI_INTERNALS__';
 export const KEYLEAF_TAURI_HOST_GLOBAL = '__KEYLEAF_TAURI_HOST__';
+/** Push sink for Tauri v2 Channel / webview.eval frame delivery when global __TAURI__.event.listen is unavailable. */
 export const TAURI_HOST_LINK_RECEIVE_GLOBAL = '__keyleafTauriHostLinkReceive';
 export const TAURI_HOST_INTENT_COMMAND = 'host_intent';
 export const TAURI_HOST_FRAME_EVENT = 'keyleaf://host-frame';
@@ -276,8 +277,12 @@ export class TauriHostLink implements HostLink {
 
     this.eventAttached = true;
     const gen = this.lifecycleGeneration;
+    const scopedHandler = (rawEvent: TauriEventPayload | unknown): void => {
+      if (this.disposed || this.lifecycleGeneration !== gen) return;
+      this.handleTauriEvent(rawEvent);
+    };
     try {
-      const maybeUnlisten = listen(this.eventName, this.handleTauriEvent);
+      const maybeUnlisten = listen(this.eventName, scopedHandler);
       if (typeof maybeUnlisten === 'function') {
         if (this.disposed || this.lifecycleGeneration !== gen) {
           this.safeCallUnlisten(maybeUnlisten);
@@ -350,7 +355,7 @@ export class TauriHostLink implements HostLink {
         if (this.disposed || this.lifecycleGeneration !== gen) return;
         if (rawReply === undefined || rawReply === null) return;
         const parsed = parseHostToWebFrame(rawReply);
-        if (parsed && parsed.frame === 'intent_res') {
+        if (parsed && parsed.frame === 'intent_res' && parsed.intentId === item.intentId) {
           this.emit(parsed);
         }
       },
