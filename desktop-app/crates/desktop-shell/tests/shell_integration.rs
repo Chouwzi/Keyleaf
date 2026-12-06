@@ -9,14 +9,15 @@ use desktop_core::{
     PcmFrame, StatePatchBody, StorageSyncEngine, parse_and_validate_frame,
 };
 use desktop_shell::{
-    ALL_SHELL_USER_MESSAGES, ALL_TRAY_USER_STRINGS, AppLoopbackTarget, DesktopAppRuntime,
-    InMemoryOsSecretStore, KEYLEAF_AUDIO_TAP_HARDWARE_UNAVAILABLE, KEYLEAF_AUDIO_TAP_IDLE,
+    ALL_SHELL_USER_MESSAGES, ALL_TRAY_USER_STRINGS, AUDCLNT_E_DEVICE_INVALIDATED,
+    AppLoopbackTarget, DesktopAppRuntime, InMemoryOsSecretStore,
+    KEYLEAF_AUDIO_TAP_HARDWARE_UNAVAILABLE, KEYLEAF_AUDIO_TAP_IDLE,
     KEYLEAF_AUDIO_TAP_INVALID_ARGUMENT, KEYLEAF_AUDIO_TAP_INVALID_HANDLE, KEYLEAF_AUDIO_TAP_OK,
     KEYLEAF_AUDIO_TAP_TCC_SILENT_FRAME_DENIED, KeychainSecretStore, MAIN_WINDOW_LABEL,
-    MSG_MACOS_AUDIO_CAPTURE_DENIED, MacosAudioTapPort, MockAudioTapBackend, MockWasapiBackend,
-    RecordingMainWindowEmitter, SOURCE_ID_MACOS_PROCESS_TAP, ShellCaptureError,
-    TAURI_HOST_FRAME_EVENT, TrayAction, TrayState, UpdaterPolicy, WindowsWasapiPort,
-    handle_host_intent, is_direct_updater_enabled,
+    MSG_MACOS_AUDIO_CAPTURE_DENIED, MSG_WINDOWS_DEVICE_REMOVED, MacosAudioTapPort,
+    MockAudioTapBackend, MockWasapiBackend, RecordingMainWindowEmitter,
+    SOURCE_ID_MACOS_PROCESS_TAP, ShellCaptureError, TAURI_HOST_FRAME_EVENT, TrayAction, TrayState,
+    UpdaterPolicy, WasapiError, WindowsWasapiPort, handle_host_intent, is_direct_updater_enabled,
 };
 use serde_json::Value;
 
@@ -426,6 +427,63 @@ fn windows_wasapi_app_loopback_end_to_end_and_window_isolation() {
         runtime.emitter().frames()[0].target_window,
         MAIN_WINDOW_LABEL
     );
+
+    // Mid-capture AUDCLNT_E_DEVICE_INVALIDATED must stop the active lecture, resync tray to Idle,
+    // emit CaptureReset strictly to "main", and allow starting a fresh lecture afterwards.
+    runtime
+        .router_mut()
+        .pcm_input_mut()
+        .backend_mut()
+        .set_poll_error(Some(WasapiError::from_hresult(
+            AUDCLNT_E_DEVICE_INVALIDATED,
+        )));
+    runtime.emitter_mut().drain();
+    let err = runtime
+        .poll_and_emit_capture_telemetry()
+        .expect_err("device removal must return error");
+    assert_eq!(
+        err,
+        ShellCaptureError::Audio(MSG_WINDOWS_DEVICE_REMOVED.to_string())
+    );
+    assert_eq!(runtime.tray_menu().state, TrayState::Idle);
+    assert_eq!(
+        runtime.router().build_capture_projection().capture_state,
+        CaptureState::Idle
+    );
+
+    let mut saw_idle_reset = false;
+    for emitted in runtime.emitter().frames() {
+        assert_eq!(emitted.target_window, MAIN_WINDOW_LABEL);
+        if let HostLinkFrame::StatePatch(patch) =
+            parse_and_validate_frame(&emitted.frame_json).expect("valid patch")
+            && let StatePatchBody::CaptureReset(proj) = &patch.body
+            && proj.capture_state == CaptureState::Idle
+        {
+            saw_idle_reset = true;
+        }
+    }
+    assert!(
+        saw_idle_reset,
+        "expected CaptureReset transitioning router to Idle after AUDCLNT_E_DEVICE_INVALIDATED"
+    );
+
+    // Subsequent capture starts cleanly (router is not stuck in Recording)
+    let restart_json = serde_json::to_string(&IntentRequest::new(
+        "op_win_restart",
+        IntentOp::CaptureStart(CaptureStartPayload {
+            course_id: runtime
+                .router_mut()
+                .build_document_projection()
+                .active_course_id
+                .expect("active course"),
+            title: Some(Some("Recovered Session".to_string())),
+            source_id: Some(Some("app_loopback:4242".to_string())),
+        }),
+    ))
+    .unwrap();
+    let restart_reply = runtime.handle_host_intent(MAIN_WINDOW_LABEL, &restart_json);
+    assert!(restart_reply.contains("\"ok\":true"));
+    assert_eq!(runtime.tray_menu().state, TrayState::Recording);
 }
 
 #[test]

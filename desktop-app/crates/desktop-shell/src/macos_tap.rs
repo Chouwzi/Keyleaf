@@ -255,11 +255,8 @@ impl<B: AudioTapBackend> PcmInputPort for MacosAudioTapPort<B> {
 
         match self.backend.read_pcm_frame() {
             Ok(Some(raw)) => {
-                let samples = if raw.sample_rate_hz == TARGET_SAMPLE_RATE_HZ && raw.channels == 1 {
-                    raw.samples
-                } else {
-                    normalize_to_16khz_mono(&raw.samples, raw.sample_rate_hz, raw.channels)?
-                };
+                let samples =
+                    normalize_to_16khz_mono(&raw.samples, raw.sample_rate_hz, raw.channels)?;
                 Ok(Some(PcmFrame {
                     samples,
                     sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
@@ -330,5 +327,36 @@ mod tests {
             port.start("unknown_source"),
             Err(AudioError::UnknownSource(_))
         ));
+    }
+
+    #[test]
+    fn sanitizes_16khz_mono_non_finite_clamping_and_enforces_frame_bounds() {
+        let mut backend = MockAudioTapBackend::new(2);
+        backend.push_frame(PcmFrame {
+            samples: vec![f32::NAN, f32::INFINITY, -f32::INFINITY, 2.5, -2.5, 0.25],
+            sample_rate_hz: 16_000,
+            channels: 1,
+            timestamp_ms: 20,
+        });
+        backend.push_frame(PcmFrame {
+            samples: vec![0.1; crate::windows_wasapi::MAX_FRAME_SAMPLES + 1],
+            sample_rate_hz: 16_000,
+            channels: 1,
+            timestamp_ms: 40,
+        });
+
+        let mut port = MacosAudioTapPort::new(backend);
+        port.start(SOURCE_ID_MACOS_PROCESS_TAP).expect("start");
+
+        let sanitized = port
+            .poll_frame()
+            .expect("sanitized 16k mono frame")
+            .expect("some frame");
+        assert_eq!(sanitized.samples, vec![0.0, 0.0, 0.0, 1.0, -1.0, 0.25]);
+
+        let oversized_err = port
+            .poll_frame()
+            .expect_err("oversized 16k mono frame must be rejected");
+        assert!(matches!(oversized_err, AudioError::Io(_)));
     }
 }

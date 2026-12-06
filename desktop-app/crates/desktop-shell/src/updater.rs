@@ -212,14 +212,49 @@ mod direct {
         pub pub_date: String,
     }
 
-    /// Structurally validated and cryptographically verified update descriptor.
+    /// Structurally validated (but NOT yet cryptographically verified) update manifest.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct VerifiedUpdate {
+    pub struct ParsedUpdateManifest {
         pub version: SemVer,
         pub download_url: String,
         pub sha256_hex: String,
         pub signature: [u8; ED25519_SIGNATURE_LEN],
         pub pub_date: String,
+    }
+
+    /// Cryptographically verified update descriptor.
+    ///
+    /// All fields are private so a `VerifiedUpdate` can ONLY be constructed by
+    /// [`verify_update_manifest`] after [`Ed25519Verifier::verify`] succeeds.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct VerifiedUpdate {
+        version: SemVer,
+        download_url: String,
+        sha256_hex: String,
+        signature: [u8; ED25519_SIGNATURE_LEN],
+        pub_date: String,
+    }
+
+    impl VerifiedUpdate {
+        pub fn version(&self) -> &SemVer {
+            &self.version
+        }
+
+        pub fn download_url(&self) -> &str {
+            &self.download_url
+        }
+
+        pub fn sha256_hex(&self) -> &str {
+            &self.sha256_hex
+        }
+
+        pub fn signature(&self) -> &[u8; ED25519_SIGNATURE_LEN] {
+            &self.signature
+        }
+
+        pub fn pub_date(&self) -> &str {
+            &self.pub_date
+        }
     }
 
     /// Cryptographic Ed25519 verification seam injected by the packaged desktop binary.
@@ -465,7 +500,7 @@ mod direct {
         raw_json: &str,
         current_version: &SemVer,
         trusted_hosts: &[&str],
-    ) -> Result<VerifiedUpdate, UpdateError> {
+    ) -> Result<ParsedUpdateManifest, UpdateError> {
         let manifest: UpdateManifest = serde_json::from_str(raw_json)
             .map_err(|err| UpdateError::InvalidJson(err.to_string()))?;
 
@@ -482,7 +517,7 @@ mod direct {
         let signature = decode_ed25519_signature_base64(&manifest.signature_base64)?;
         let pub_date = validate_pub_date(&manifest.pub_date)?;
 
-        Ok(VerifiedUpdate {
+        Ok(ParsedUpdateManifest {
             version: candidate_version,
             download_url: manifest.download_url,
             sha256_hex,
@@ -511,14 +546,20 @@ mod direct {
             &parsed.pub_date,
         );
         verifier.verify(pinned_public_key, &payload, &parsed.signature)?;
-        Ok(parsed)
+        Ok(VerifiedUpdate {
+            version: parsed.version,
+            download_url: parsed.download_url,
+            sha256_hex: parsed.sha256_hex,
+            signature: parsed.signature,
+            pub_date: parsed.pub_date,
+        })
     }
 }
 
 #[cfg(feature = "direct-updater")]
 pub use direct::{
     DEFAULT_TRUSTED_UPDATE_HOSTS, DenyAllVerifier, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
-    Ed25519Verifier, SemVer, UpdateError, UpdateManifest, VerifiedUpdate,
+    Ed25519Verifier, ParsedUpdateManifest, SemVer, UpdateError, UpdateManifest, VerifiedUpdate,
     canonical_signing_payload, decode_ed25519_signature_base64, parse_and_validate_manifest,
     verify_update_manifest,
 };
@@ -587,7 +628,19 @@ mod tests {
             },
         )
         .expect("verified manifest");
-        assert_eq!(verified.version.to_string(), "1.6.0");
+        assert_eq!(verified.version().to_string(), "1.6.0");
+        assert_eq!(
+            verified.download_url(),
+            "https://releases.keyleaf.app/v1.6.0/Keyleaf_1.6.0_universal.dmg"
+        );
+        assert_eq!(verified.sha256_hex(), valid_sha);
+        assert_eq!(verified.pub_date(), "2026-12-07T00:00:00Z");
+        assert_eq!(verified.signature()[0], 0x04);
+
+        let unverified_parsed: ParsedUpdateManifest =
+            parse_and_validate_manifest(&valid_json, &current, DEFAULT_TRUSTED_UPDATE_HOSTS)
+                .expect("structural parse returns distinct ParsedUpdateManifest");
+        assert_eq!(unverified_parsed.version, *verified.version());
 
         // Reject HTTP, untrusted host, userinfo spoofing, downgrade, bad sha256, non-canonical base64
         let invalid_cases = [

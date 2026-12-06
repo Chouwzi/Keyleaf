@@ -37,7 +37,7 @@ pub use tray::{ALL_TRAY_USER_STRINGS, TrayAction, TrayMenuItem, TrayMenuModel, T
 #[cfg(feature = "direct-updater")]
 pub use updater::{
     DEFAULT_TRUSTED_UPDATE_HOSTS, DenyAllVerifier, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
-    Ed25519Verifier, SemVer, UpdateError, UpdateManifest, VerifiedUpdate,
+    Ed25519Verifier, ParsedUpdateManifest, SemVer, UpdateError, UpdateManifest, VerifiedUpdate,
     canonical_signing_payload, decode_ed25519_signature_base64, parse_and_validate_manifest,
     verify_update_manifest,
 };

@@ -20,7 +20,8 @@ use thiserror::Error;
 use crate::macos_tap::{MSG_MACOS_AUDIO_CAPTURE_DENIED, SOURCE_ID_MACOS_PROCESS_TAP};
 use crate::tray::TrayMenuModel;
 use crate::windows_wasapi::{
-    APP_LOOPBACK_PREFIX, MSG_WINDOWS_AUDIO_DENIED, SOURCE_ID_SYSTEM_LOOPBACK,
+    APP_LOOPBACK_PREFIX, MSG_WINDOWS_AUDIO_DENIED, MSG_WINDOWS_DEVICE_REMOVED,
+    SOURCE_ID_SYSTEM_LOOPBACK,
 };
 
 /// Canonical Tauri window label permitted to invoke `host_intent` and receive `HostToWebFrame`s.
@@ -268,6 +269,35 @@ impl<S: SecretStore, P: PcmInputPort, E: MainWindowEmitter> DesktopAppRuntime<S,
                     let _ = self.emit_host_frame(&HostToWebFrame::from(delta));
                 }
                 Err(ShellCaptureError::PermissionDenied(denial_message))
+            }
+            Err(AudioError::Io(io_err)) => {
+                let is_fatal_disconnect = matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::NotFound
+                );
+                if is_fatal_disconnect {
+                    if let Some(lecture_id) = self.router.build_capture_projection().lecture_id {
+                        self.internal_intent_seq = self.internal_intent_seq.saturating_add(1);
+                        let stop_id = format!("host_device_stop_{}", self.internal_intent_seq);
+                        let (_, patches) = self.router.handle_intent(IntentRequest::new(
+                            stop_id,
+                            IntentOp::CaptureStop(LectureIdPayload { lecture_id }),
+                        ));
+                        for patch in patches {
+                            let _ = self.emit_host_frame(&HostToWebFrame::from(patch));
+                        }
+                    } else {
+                        let _ = self.router.pcm_input_mut().stop();
+                    }
+                }
+                let msg = if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                    MSG_WINDOWS_DEVICE_REMOVED.to_string()
+                } else {
+                    io_err.to_string()
+                };
+                Err(ShellCaptureError::Audio(msg))
             }
             Err(err) => Err(ShellCaptureError::Audio(err.to_string())),
         }

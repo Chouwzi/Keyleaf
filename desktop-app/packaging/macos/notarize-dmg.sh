@@ -67,7 +67,7 @@ rm -f "$OUTPUT_DMG_PATH"
 STAGING_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 
-cp -R "$APP_BUNDLE_PATH" "$STAGING_DIR/Keyleaf.app"
+ditto "$APP_BUNDLE_PATH" "$STAGING_DIR/Keyleaf.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 hdiutil create \
