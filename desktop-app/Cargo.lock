@@ -29,6 +29,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "desktop-shell"
+version = "1.5.0"
+dependencies = [
+ "desktop-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
