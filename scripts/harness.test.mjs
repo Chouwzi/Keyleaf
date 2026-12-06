@@ -5,6 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { bumpVersionContent } from './bump-version.mjs';
+import {
+  checkWireContractSync,
+  readVersionFromContent,
+  runContractsAudit,
+} from './verify.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -115,16 +121,115 @@ test('commit-msg hook accepts Conventional Commits and Merge commits, rejects va
   assert.notEqual(runCommitMsg('WIP\n'), 0);
 });
 
-test('bump-version.mjs --dry-run validates 4 files without mutating disk', () => {
+test('bump-version.mjs --dry-run validates all 5 lockstep files including contracts/manifest.json', () => {
   const out = execFileSync(
     process.execPath,
     [path.join(REPO_ROOT, 'scripts', 'bump-version.mjs'), '1.6.0', '--dry-run'],
     { cwd: REPO_ROOT, encoding: 'utf8' },
   );
+  assert.ok(out.includes('contracts/manifest.json'));
   assert.ok(out.includes('web-canvas/package.json'));
   assert.ok(out.includes('tests/e2e/package.json'));
   assert.ok(out.includes('chrome-extension/manifest.json'));
   assert.ok(out.includes('android-app/app/build.gradle.kts'));
+});
+
+test('verify.mjs and bump-version.mjs parse and update Cargo.toml (toml) without corrupting [dependencies]', () => {
+  const cargoToml = [
+    '# VoiceNote Desktop Workspace',
+    '[dependencies]',
+    'serde = { version = "1.0.219", features = ["derive"] }',
+    '',
+    '[package]',
+    'name = "voicenote-desktop"',
+    'version = "1.5.0" # lockstep',
+    'edition = "2024"',
+    '',
+  ].join('\n');
+
+  const spec = { path: 'desktop-app/Cargo.toml', type: 'toml', field: 'version' };
+  assert.deepEqual(readVersionFromContent(cargoToml, spec), { version: '1.5.0', error: null });
+
+  const { updated, summary } = bumpVersionContent(cargoToml, spec, '1.6.0');
+  assert.ok(summary.includes('1.5.0 -> 1.6.0'));
+  assert.ok(updated.includes('serde = { version = "1.0.219", features = ["derive"] }'));
+  assert.ok(updated.includes('version = "1.6.0" # lockstep'));
+  assert.deepEqual(readVersionFromContent(updated, spec), { version: '1.6.0', error: null });
+
+  const workspaceToml = '[workspace.package]\nversion = "1.5.0"\n';
+  assert.deepEqual(readVersionFromContent(workspaceToml, spec), { version: '1.5.0', error: null });
+  const wsBumped = bumpVersionContent(workspaceToml, spec, '2.0.0');
+  assert.deepEqual(readVersionFromContent(wsBumped.updated, spec), { version: '2.0.0', error: null });
+});
+
+test('verify.mjs and bump-version.mjs parse and update Apple .xcconfig MARKETING_VERSION + CURRENT_PROJECT_VERSION', () => {
+  const xcconfig = [
+    '// VoiceNote iOS Release Config',
+    '// MARKETING_VERSION = 0.0.0',
+    'PRODUCT_BUNDLE_IDENTIFIER = com.voicenote.ios',
+    'MARKETING_VERSION = 1.5.0 // synced',
+    'CURRENT_PROJECT_VERSION = 1500',
+    '',
+  ].join('\n');
+
+  const spec = { path: 'apple-app/Config/Version.xcconfig', type: 'xcconfig', field: 'MARKETING_VERSION' };
+  assert.deepEqual(readVersionFromContent(xcconfig, spec), { version: '1.5.0', error: null });
+
+  const { updated, summary } = bumpVersionContent(xcconfig, spec, '1.6.0');
+  assert.ok(summary.includes('1.5.0 -> 1.6.0'));
+  assert.ok(summary.includes('build 1500 -> 1501'));
+  assert.ok(updated.includes('// MARKETING_VERSION = 0.0.0'));
+  assert.ok(updated.includes('MARKETING_VERSION = 1.6.0 // synced'));
+  assert.ok(updated.includes('CURRENT_PROJECT_VERSION = 1501'));
+  assert.deepEqual(readVersionFromContent(updated, spec), { version: '1.6.0', error: null });
+
+  // Re-bumping to same version preserves CURRENT_PROJECT_VERSION
+  const same = bumpVersionContent(updated, spec, '1.6.0');
+  assert.ok(same.updated.includes('CURRENT_PROJECT_VERSION = 1501'));
+});
+
+test('verify.mjs --contracts passes on repository and hard-fails on wire-contract drift or malformed contracts JSON', () => {
+  const cli = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--contracts'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  assert.equal(cli.status, 0, `verify.mjs --contracts failed:\n${cli.stdout}\n${cli.stderr}`);
+  assert.ok(cli.stdout.includes('[PASS] Contracts audit passed'));
+
+  // Hard-fail checks for unpaired wire-contract edits
+  assert.equal(checkWireContractSync(['web-canvas/src/bridge-client/types.ts']).length, 1);
+  assert.equal(
+    checkWireContractSync(['android-app/core-model/src/main/kotlin/com/voicenote/core/model/BridgeModels.kt']).length,
+    1,
+  );
+  // Paired wire-contract edits pass
+  assert.equal(
+    checkWireContractSync([
+      'web-canvas/src/bridge-client/types.ts',
+      'android-app/core-model/src/main/kotlin/com/voicenote/core/model/BridgeModels.kt',
+    ]).length,
+    0,
+  );
+  // Test-only or port-only core-model edits do not false-positive
+  assert.equal(
+    checkWireContractSync([
+      'android-app/core-model/src/test/kotlin/com/voicenote/core/model/SerializationContractTest.kt',
+      'android-app/core-model/src/main/kotlin/com/voicenote/core/port/LecturePlayer.kt',
+    ]).length,
+    0,
+  );
+
+  // Malformed JSON inside contracts/ fails audit cleanly
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'voicenote-contracts-audit-'));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, 'contracts'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'contracts', 'manifest.json'), '{invalid-json', 'utf8');
+    const badReport = runContractsAudit(tmpRepo, []);
+    assert.equal(badReport.ok, false);
+    assert.ok(badReport.failures.some((f) => f.includes('Invalid JSON syntax')));
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });
 
 console.log(`\nAll ${passed} harness & hooks self-tests passed.`);

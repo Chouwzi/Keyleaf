@@ -12,6 +12,7 @@ import {
   SECRET_PATTERNS,
   SEMVER_REGEX,
   VERSION_FILES,
+  readVersionFromContent,
 } from './hooks/gitflow-rules.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -65,9 +66,14 @@ const BINARY_EXTENSIONS = new Set([
   '.so', '.dll', '.dylib', '.apk', '.aab', '.lock',
 ]);
 
+const EXPECTED_HOST_LINK_FRAMES = ['intent_req', 'intent_res', 'state_patch', 'telemetry'];
+const EXPECTED_HOST_LINK_DOMAINS = ['notebook', 'capture', 'playback', 'vault'];
+const KOTLIN_WIRE_MODELS_PREFIX = 'android-app/core-model/src/main/kotlin/com/voicenote/core/model/';
+
 function parseArgs(argv) {
   const opts = {
     harness: false,
+    contracts: false,
     all: false,
     web: false,
     ext: false,
@@ -79,6 +85,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--harness') opts.harness = true;
+    else if (arg === '--contracts') opts.contracts = true;
     else if (arg === '--all') opts.all = true;
     else if (arg === '--web') opts.web = true;
     else if (arg === '--ext' || arg === '--extension') opts.ext = true;
@@ -92,11 +99,12 @@ function parseArgs(argv) {
       console.log(`VoiceNote Unified Verification Harness
 
 Usage:
-  node scripts/verify.mjs                  Diff-aware checks + harness lint
-  node scripts/verify.mjs --harness        Fast architectural & agent-doc lint (<1s)
-  node scripts/verify.mjs --all            Harness + Web + Extension + E2E typecheck
+  node scripts/verify.mjs                  Diff-aware checks + harness & contracts lint
+  node scripts/verify.mjs --harness        Fast architectural, contracts & agent-doc lint (<1s)
+  node scripts/verify.mjs --contracts      Validate contracts/** JSON, manifest, schemas & hard-fail wire-contract parity
+  node scripts/verify.mjs --all            Harness + Contracts + Web + Extension + E2E typecheck
   node scripts/verify.mjs --all --android  Include Android Gradle unit tests
-  node scripts/verify.mjs --release vX.Y.Z Validate SemVer tag & 4-file version lockstep
+  node scripts/verify.mjs --release vX.Y.Z Validate SemVer tag & ${VERSION_FILES.length}-file version lockstep
   node scripts/verify.mjs --check-gitflow  Validate current Gitflow branch name
   node scripts/verify.mjs --web --ext --e2e --android`);
       process.exit(0);
@@ -108,10 +116,10 @@ Usage:
   return opts;
 }
 
-function runGit(args) {
+function runGit(args, repoRoot = REPO_ROOT) {
   try {
     return execFileSync('git', args, {
-      cwd: REPO_ROOT,
+      cwd: repoRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
@@ -141,29 +149,22 @@ function runStep(label, command, args, cwd = REPO_ROOT) {
   return true;
 }
 
-function readVersions() {
+export function readVersions(repoRoot = REPO_ROOT, versionFiles = VERSION_FILES) {
   const results = [];
-  for (const spec of VERSION_FILES) {
-    const abs = path.join(REPO_ROOT, spec.path);
+  for (const spec of versionFiles) {
+    const abs = path.join(repoRoot, spec.path);
     if (!fs.existsSync(abs)) {
       results.push({ ...spec, version: null, error: 'File missing' });
       continue;
     }
     const content = fs.readFileSync(abs, 'utf8');
-    if (spec.type === 'json') {
-      try {
-        const parsed = JSON.parse(content);
-        results.push({ ...spec, version: parsed[spec.field] ?? null, error: null });
-      } catch (err) {
-        results.push({ ...spec, version: null, error: `Invalid JSON: ${err.message}` });
-      }
-    } else {
-      const m = content.match(/versionName\s*=\s*"([^"]+)"/);
-      results.push({ ...spec, version: m ? m[1] : null, error: m ? null : 'versionName not found' });
-    }
+    const parsed = readVersionFromContent(content, spec);
+    results.push({ ...spec, version: parsed.version, error: parsed.error });
   }
   return results;
 }
+
+export { readVersionFromContent };
 
 function extractBacktickedRepoPaths(markdownContent) {
   const found = new Set();
@@ -172,6 +173,7 @@ function extractBacktickedRepoPaths(markdownContent) {
     'AGENTS.md',
     'CLAUDE.md',
     'README.md',
+    'contracts/',
     'web-canvas/',
     'android-app/',
     'chrome-extension/',
@@ -199,12 +201,193 @@ function extractBacktickedRepoPaths(markdownContent) {
   return [...found];
 }
 
+function collectJsonFilesRecursive(dir) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectJsonFilesRecursive(full));
+    } else if (entry.isFile() && entry.name.endsWith('.json')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+export function checkWireContractSync(changedFiles) {
+  const failures = [];
+  const touchedWebTypes = changedFiles.includes('web-canvas/src/bridge-client/types.ts');
+  const touchedKotlinWireModels = changedFiles.some((f) => f.startsWith(KOTLIN_WIRE_MODELS_PREFIX));
+
+  if (touchedWebTypes && !touchedKotlinWireModels) {
+    failures.push(
+      `Wire-contract drift: web-canvas/src/bridge-client/types.ts changed without paired ${KOTLIN_WIRE_MODELS_PREFIX} updates.`,
+    );
+  } else if (touchedKotlinWireModels && !touchedWebTypes) {
+    failures.push(
+      `Wire-contract drift: ${KOTLIN_WIRE_MODELS_PREFIX} changed without paired web-canvas/src/bridge-client/types.ts updates.`,
+    );
+  }
+  return failures;
+}
+
+export function runContractsAudit(repoRoot = REPO_ROOT, changedFiles = null) {
+  const failures = [];
+  const contractsDir = path.join(repoRoot, 'contracts');
+
+  if (!fs.existsSync(contractsDir)) {
+    failures.push('contracts/ directory is missing.');
+    return { ok: false, failures, jsonFilesChecked: 0 };
+  }
+
+  // 1. Strict JSON syntax validation for every contracts/**/*.json file
+  const jsonFiles = collectJsonFilesRecursive(contractsDir);
+  if (jsonFiles.length === 0) {
+    failures.push('No JSON files found under contracts/.');
+  }
+  const parsedByRel = new Map();
+  for (const abs of jsonFiles) {
+    const rel = path.relative(repoRoot, abs).replace(/\\/g, '/');
+    try {
+      parsedByRel.set(rel, JSON.parse(fs.readFileSync(abs, 'utf8')));
+    } catch (err) {
+      failures.push(`Invalid JSON syntax in ${rel}: ${err.message}`);
+    }
+  }
+
+  // 2. Validate contracts/manifest.json structure and references
+  const manifest = parsedByRel.get('contracts/manifest.json');
+  if (!manifest || typeof manifest !== 'object') {
+    failures.push('contracts/manifest.json is missing or invalid.');
+  } else {
+    if (typeof manifest.version !== 'string' || !SEMVER_REGEX.test(manifest.version)) {
+      failures.push(`contracts/manifest.json has invalid SemVer version: "${manifest.version}"`);
+    }
+    if (manifest.protocolVersion !== 2) {
+      failures.push(`contracts/manifest.json protocolVersion must be 2, got ${manifest.protocolVersion}`);
+    }
+    if (
+      !Array.isArray(manifest.frames) ||
+      manifest.frames.length !== EXPECTED_HOST_LINK_FRAMES.length ||
+      EXPECTED_HOST_LINK_FRAMES.some((f) => !manifest.frames.includes(f))
+    ) {
+      failures.push(
+        `contracts/manifest.json frames must equal [${EXPECTED_HOST_LINK_FRAMES.join(', ')}]`,
+      );
+    }
+    if (
+      !Array.isArray(manifest.domains) ||
+      manifest.domains.length !== EXPECTED_HOST_LINK_DOMAINS.length ||
+      EXPECTED_HOST_LINK_DOMAINS.some((d) => !manifest.domains.includes(d))
+    ) {
+      failures.push(
+        `contracts/manifest.json domains must equal [${EXPECTED_HOST_LINK_DOMAINS.join(', ')}]`,
+      );
+    }
+
+    const referenced = [];
+    if (typeof manifest.lexicon === 'string') referenced.push(manifest.lexicon);
+    if (manifest.schemas && typeof manifest.schemas === 'object') {
+      referenced.push(...Object.values(manifest.schemas).filter((v) => typeof v === 'string'));
+    }
+    if (manifest.goldenVectors && typeof manifest.goldenVectors === 'object') {
+      referenced.push(...Object.values(manifest.goldenVectors).filter((v) => typeof v === 'string'));
+    }
+    for (const relToContracts of referenced) {
+      const target = path.join(contractsDir, relToContracts);
+      if (!fs.existsSync(target)) {
+        failures.push(`contracts/manifest.json references missing file: contracts/${relToContracts}`);
+      }
+    }
+  }
+
+  // 3. Validate canonical UX lexicon
+  const uxRules = parsedByRel.get('contracts/lexicon/ux-rules.json');
+  if (!uxRules || typeof uxRules !== 'object') {
+    failures.push('contracts/lexicon/ux-rules.json is missing or invalid.');
+  } else {
+    if (!Array.isArray(uxRules.bannedJargon) || uxRules.bannedJargon.length < 90) {
+      failures.push(
+        `contracts/lexicon/ux-rules.json must contain >= 90 bannedJargon rules, got ${uxRules.bannedJargon?.length ?? 0}`,
+      );
+    } else {
+      for (const entry of uxRules.bannedJargon) {
+        if (!entry || typeof entry.term !== 'string' || typeof entry.source !== 'string' || typeof entry.flags !== 'string') {
+          failures.push('contracts/lexicon/ux-rules.json contains malformed bannedJargon rule');
+          break;
+        }
+        try {
+          // eslint-disable-next-line no-new
+          new RegExp(entry.source, entry.flags);
+        } catch (err) {
+          failures.push(`Invalid regex for UX rule "${entry.term}": ${err.message}`);
+        }
+      }
+    }
+    if (!uxRules.bannedEmoji || typeof uxRules.bannedEmoji.source !== 'string' || typeof uxRules.bannedEmoji.flags !== 'string') {
+      failures.push('contracts/lexicon/ux-rules.json missing valid bannedEmoji definition');
+    } else {
+      try {
+        // eslint-disable-next-line no-new
+        new RegExp(uxRules.bannedEmoji.source, uxRules.bannedEmoji.flags);
+      } catch (err) {
+        failures.push(`Invalid bannedEmoji regex in contracts/lexicon/ux-rules.json: ${err.message}`);
+      }
+    }
+  }
+
+  // 4. Validate domain-split schemas exist & preserve security/seam invariants
+  const requiredSchemas = [
+    'contracts/seam/host-link.schema.json',
+    'contracts/seam/notebook.schema.json',
+    'contracts/seam/capture.schema.json',
+    'contracts/seam/playback.schema.json',
+    'contracts/seam/vault.schema.json',
+  ];
+  for (const rel of requiredSchemas) {
+    const schema = parsedByRel.get(rel);
+    if (!schema || typeof schema !== 'object' || !schema.$schema || !schema.$defs) {
+      failures.push(`Contract schema missing required $schema/$defs: ${rel}`);
+    }
+  }
+  const vaultSchema = parsedByRel.get('contracts/seam/vault.schema.json');
+  const vaultProjProps = vaultSchema?.$defs?.VaultProjection?.properties ?? {};
+  if ('apiKey' in vaultProjProps || 'cfAccessClientSecret' in vaultProjProps) {
+    failures.push('contracts/seam/vault.schema.json VaultProjection must not expose raw secret fields');
+  }
+  const capProps = vaultSchema?.$defs?.HostCapabilities?.properties ?? {};
+  if ('nativePlayback' in capProps || 'backgroundCapture' in capProps) {
+    failures.push('contracts/seam/vault.schema.json HostCapabilities must not expose nativePlayback/backgroundCapture');
+  }
+
+  // 5. Validate golden vectors presence & basic completeness
+  const bridgeVectors = parsedByRel.get('contracts/golden-vectors/bridge-roundtrip.json');
+  if (!bridgeVectors || !Array.isArray(bridgeVectors.kotlinToWeb) || bridgeVectors.kotlinToWeb.length < 8) {
+    failures.push('contracts/golden-vectors/bridge-roundtrip.json must contain >= 8 kotlinToWeb vectors');
+  }
+  const hostLinkVectors = parsedByRel.get('contracts/golden-vectors/host-link-v2.json');
+  if (!hostLinkVectors || !Array.isArray(hostLinkVectors.validFrames) || hostLinkVectors.validFrames.length < 12) {
+    failures.push('contracts/golden-vectors/host-link-v2.json must contain >= 12 validFrames vectors');
+  }
+
+  // 6. Hard-fail wire-contract drift check when types.ts and Kotlin core-model DTOs diverge
+  const activeChanged = changedFiles ?? getChangedFiles(repoRoot);
+  failures.push(...checkWireContractSync(activeChanged));
+
+  return {
+    ok: failures.length === 0,
+    failures,
+    jsonFilesChecked: jsonFiles.length,
+  };
+}
+
 function runHarnessAudit(releaseTag) {
-  console.log('\n=== Architectural & Agent-First Harness Audit ===');
+  console.log('\n=== Architectural, Contracts & Agent-First Harness Audit ===');
   const failures = [];
   const warnings = [];
 
-  // 1. Version parity check across 4 files
+  // 1. Version parity check across all lockstep files
   const versions = readVersions();
   for (const item of versions) {
     if (item.error || !item.version) {
@@ -216,7 +399,7 @@ function runHarnessAudit(releaseTag) {
   const uniqueVersions = [...new Set(versions.map((v) => v.version).filter(Boolean))];
   if (uniqueVersions.length > 1) {
     const detail = versions.map((v) => `${v.path}=${v.version}`).join(', ');
-    failures.push(`4-file version lockstep drift detected (${detail}). Run: node scripts/bump-version.mjs <X.Y.Z>`);
+    failures.push(`${VERSION_FILES.length}-file version lockstep drift detected (${detail}). Run: node scripts/bump-version.mjs <X.Y.Z>`);
   } else if (uniqueVersions.length === 1) {
     const currentVersion = uniqueVersions[0];
     if (releaseTag !== null) {
@@ -228,10 +411,10 @@ function runHarnessAudit(releaseTag) {
           `Release tag "${releaseTag}" does not match repo version "${currentVersion}". Run: node scripts/bump-version.mjs ${normalized}`,
         );
       } else {
-        console.log(`[PASS] Release tag "${releaseTag}" matches all 4 version files (${currentVersion})`);
+        console.log(`[PASS] Release tag "${releaseTag}" matches all ${VERSION_FILES.length} version files (${currentVersion})`);
       }
     } else {
-      console.log(`[PASS] 4-file SemVer lockstep verified (${currentVersion})`);
+      console.log(`[PASS] ${VERSION_FILES.length}-file SemVer lockstep verified (${currentVersion})`);
     }
   }
 
@@ -350,18 +533,14 @@ function runHarnessAudit(releaseTag) {
     console.log(`[PASS] Security & conflict hygiene clean (${scannedTextFiles} tracked text files scanned)`);
   }
 
-  // 6. Wire-contract advisory warning on active diff
-  const changed = getChangedFiles();
-  const touchedWebTypes = changed.includes('web-canvas/src/bridge-client/types.ts');
-  const touchedKotlinCore = changed.some((f) => f.startsWith('android-app/core-model/'));
-  if (touchedWebTypes && !touchedKotlinCore) {
-    warnings.push(
-      'web-canvas/src/bridge-client/types.ts changed without android-app/core-model/ edits — verify Kotlin/TS wire-contract parity!',
+  // 6. Contracts manifest, JSON syntax, lexicon/schema invariants & hard-fail wire-contract parity
+  const contractsReport = runContractsAudit(REPO_ROOT);
+  if (contractsReport.ok) {
+    console.log(
+      `[PASS] Contracts manifest, schemas, lexicon & wire-contract parity verified (${contractsReport.jsonFilesChecked} JSON files)`,
     );
-  } else if (touchedKotlinCore && !touchedWebTypes) {
-    warnings.push(
-      'android-app/core-model/ changed without web-canvas/src/bridge-client/types.ts edits — verify Kotlin/TS wire-contract parity!',
-    );
+  } else {
+    failures.push(...contractsReport.failures);
   }
 
   for (const warn of warnings) {
@@ -373,22 +552,22 @@ function runHarnessAudit(releaseTag) {
   return failures.length === 0;
 }
 
-function getChangedFiles() {
+function getChangedFiles(repoRoot = REPO_ROOT) {
   const files = new Set();
   const queries = [
     ['diff', '--name-only', '--cached'],
     ['diff', '--name-only'],
     ['ls-files', '--others', '--exclude-standard'],
   ];
-  const branch = runGit(['rev-parse', '--abbrev-ref', 'HEAD']);
+  const branch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot);
   if (branch && branch !== 'HEAD' && branch !== 'main' && branch !== 'develop') {
-    const baseExists = runGit(['rev-parse', '--verify', 'origin/develop']);
+    const baseExists = runGit(['rev-parse', '--verify', 'origin/develop'], repoRoot);
     if (baseExists) {
       queries.push(['diff', '--name-only', 'origin/develop...HEAD']);
     }
   }
   for (const args of queries) {
-    const out = runGit(args);
+    const out = runGit(args, repoRoot);
     if (!out) continue;
     for (const line of out.split(/\r?\n/)) {
       if (line.trim()) files.add(line.trim());
@@ -421,6 +600,20 @@ function main() {
     ok = checkGitflowBranch() && ok;
   }
 
+  if (opts.contracts && !opts.harness && !opts.all && opts.releaseTag === null) {
+    console.log('\n=== Contracts Manifest, JSON Syntax & Wire-Contract Parity ===');
+    const report = runContractsAudit(REPO_ROOT);
+    if (report.ok) {
+      console.log(`[PASS] Contracts audit passed (${report.jsonFilesChecked} JSON files verified)`);
+    } else {
+      for (const fail of report.failures) {
+        console.error(`[FAIL] ${fail}`);
+      }
+      ok = false;
+    }
+    process.exit(ok ? 0 : 1);
+  }
+
   ok = runHarnessAudit(opts.releaseTag) && ok;
 
   if (opts.harness || opts.releaseTag !== null) {
@@ -436,11 +629,14 @@ function main() {
   if (!opts.all && !explicitSurface) {
     const changed = getChangedFiles();
     console.log(`\nChanged files detected: ${changed.length}`);
-    runWeb = changed.some((f) => f.startsWith('web-canvas/'));
-    runExt = changed.some(
-      (f) => f.startsWith('chrome-extension/') || f === 'tests/e2e/fixtures/lexicon/ux-rules.ts',
-    );
-    runE2e = changed.some((f) => f.startsWith('tests/e2e/'));
+    const contractsTouched = changed.some((f) => f.startsWith('contracts/'));
+    runWeb = contractsTouched || changed.some((f) => f.startsWith('web-canvas/'));
+    runExt =
+      contractsTouched ||
+      changed.some(
+        (f) => f.startsWith('chrome-extension/') || f === 'tests/e2e/fixtures/lexicon/ux-rules.ts',
+      );
+    runE2e = contractsTouched || changed.some((f) => f.startsWith('tests/e2e/'));
     const androidTouched = changed.some((f) => f.startsWith('android-app/'));
     if (androidTouched && !runAndroid) {
       console.warn(
@@ -489,4 +685,6 @@ function main() {
   process.exit(ok ? 0 : 1);
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}
