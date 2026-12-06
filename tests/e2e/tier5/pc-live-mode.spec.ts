@@ -234,11 +234,11 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
         osc1.frequency.value = 240;
         osc2.frequency.value = 480;
 
-        // 5.25s speech burst -> 1.1s natural pause (clears balanced 600ms fast-first + VAD hangover) -> gentle live energy for visualizer
+        // 6.2s speech burst -> 2.6s natural pause (guarantees balanced fast-first or short-utterance flush even under worker CPU jitter) -> gentle live energy for visualizer
         const now = ctx.currentTime;
         gain.gain.setValueAtTime(0.22, now);
-        gain.gain.setValueAtTime(0.00001, now + 5.25);
-        gain.gain.setValueAtTime(0.14, now + 6.35);
+        gain.gain.setValueAtTime(0.00001, now + 6.2);
+        gain.gain.setValueAtTime(0.14, now + 8.8);
 
         osc1.connect(gain);
         osc2.connect(gain);
@@ -264,7 +264,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
         const gain = ctx.createGain();
         osc.frequency.value = 310;
         gain.gain.setValueAtTime(0.05, ctx.currentTime);
-        gain.gain.setValueAtTime(0.00001, ctx.currentTime + 5.25);
+        gain.gain.setValueAtTime(0.00001, ctx.currentTime + 6.2);
         osc.connect(gain);
         gain.connect(dest);
         osc.start();
