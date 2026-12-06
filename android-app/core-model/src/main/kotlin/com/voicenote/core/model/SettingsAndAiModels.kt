@@ -1,5 +1,7 @@
 package com.voicenote.core.model
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -13,6 +15,16 @@ enum class AppTheme {
 }
 
 @Serializable
+enum class VaultStatus {
+    @SerialName("ok")
+    OK,
+
+    @SerialName("corrupted")
+    CORRUPTED,
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
 data class AppSettings(
     val baseUrl: String = DEFAULT_BASE_URL,
     val apiKey: String = DEFAULT_API_KEY,
@@ -21,13 +33,87 @@ data class AppSettings(
     val cfAccessClientId: String = "",
     val cfAccessClientSecret: String = "",
     val theme: AppTheme = AppTheme.LIGHT,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val hasApiKey: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val hasCfAccess: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val vaultStatus: VaultStatus? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val clearApiKey: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val clearCfAccessSecret: Boolean? = null,
 ) {
+    /**
+     * Returns a wire-safe copy for HydrateState with zero raw secrets and explicit vault flags.
+     */
+    fun redactedForWeb(): AppSettings {
+        val effectiveStatus = vaultStatus ?: VaultStatus.OK
+        val corrupted = effectiveStatus == VaultStatus.CORRUPTED
+        return copy(
+            apiKey = "",
+            cfAccessClientSecret = "",
+            hasApiKey = !corrupted && apiKey.isNotBlank(),
+            hasCfAccess = !corrupted && cfAccessClientSecret.isNotBlank(),
+            vaultStatus = effectiveStatus,
+            clearApiKey = null,
+            clearCfAccessSecret = null,
+        )
+    }
+
+    /**
+     * Merges an incoming settings update from WebView against vaulted credentials:
+     * - Non-blank incoming secret overwrites stored secret.
+     * - Blank incoming secret with explicit clear flag clears stored secret.
+     * - Blank incoming secret without clear flag preserves stored secret (unless vault is corrupted).
+     */
+    fun mergeIncoming(incoming: AppSettings): AppSettings {
+        val currentCorrupted = vaultStatus == VaultStatus.CORRUPTED
+        val nextApiKey = when {
+            incoming.apiKey.isNotBlank() -> incoming.apiKey
+            incoming.clearApiKey == true -> ""
+            currentCorrupted -> ""
+            else -> apiKey
+        }
+        val nextCfSecret = when {
+            incoming.cfAccessClientSecret.isNotBlank() -> incoming.cfAccessClientSecret
+            incoming.clearCfAccessSecret == true -> ""
+            currentCorrupted -> ""
+            else -> cfAccessClientSecret
+        }
+        val explicitlyModifiedSecret =
+            incoming.apiKey.isNotBlank() ||
+                incoming.cfAccessClientSecret.isNotBlank() ||
+                incoming.clearApiKey == true ||
+                incoming.clearCfAccessSecret == true
+        val nextVaultStatus = if (currentCorrupted && !explicitlyModifiedSecret) {
+            VaultStatus.CORRUPTED
+        } else {
+            VaultStatus.OK
+        }
+        return AppSettings(
+            baseUrl = incoming.baseUrl,
+            apiKey = nextApiKey,
+            liveModel = incoming.liveModel,
+            consolidatorModel = incoming.consolidatorModel,
+            cfAccessClientId = incoming.cfAccessClientId,
+            cfAccessClientSecret = nextCfSecret,
+            theme = incoming.theme,
+            hasApiKey = nextVaultStatus != VaultStatus.CORRUPTED && nextApiKey.isNotBlank(),
+            hasCfAccess = nextVaultStatus != VaultStatus.CORRUPTED && nextCfSecret.isNotBlank(),
+            vaultStatus = nextVaultStatus,
+            clearApiKey = null,
+            clearCfAccessSecret = null,
+        )
+    }
+
     override fun toString(): String {
         val maskedApiKey = if (apiKey.isBlank()) "" else "***"
         val maskedCfSecret = if (cfAccessClientSecret.isBlank()) "" else "***"
         return "AppSettings(baseUrl=$baseUrl, apiKey=$maskedApiKey, liveModel=$liveModel, " +
             "consolidatorModel=$consolidatorModel, cfAccessClientId=$cfAccessClientId, " +
-            "cfAccessClientSecret=$maskedCfSecret, theme=$theme)"
+            "cfAccessClientSecret=$maskedCfSecret, theme=$theme, hasApiKey=$hasApiKey, " +
+            "hasCfAccess=$hasCfAccess, vaultStatus=$vaultStatus)"
     }
 
     companion object {
@@ -35,6 +121,18 @@ data class AppSettings(
         const val DEFAULT_API_KEY = "sk-test"
         const val DEFAULT_LIVE_MODEL = "gemini-4-hydrogen-low"
         const val DEFAULT_CONSOLIDATOR_MODEL = "gemini-4-hydrogen-medium"
+
+        fun default(isDebugBuild: Boolean = true): AppSettings = if (isDebugBuild) {
+            AppSettings(
+                baseUrl = DEFAULT_BASE_URL,
+                apiKey = DEFAULT_API_KEY,
+            )
+        } else {
+            AppSettings(
+                baseUrl = "",
+                apiKey = "",
+            )
+        }
     }
 }
 
