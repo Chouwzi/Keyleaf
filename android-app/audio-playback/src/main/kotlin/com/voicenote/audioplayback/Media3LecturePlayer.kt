@@ -27,19 +27,16 @@ class Media3LecturePlayer internal constructor(
     private val engine: PlayerEngine,
     private val scope: CoroutineScope,
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
-    private val lectureIdResolver: (String) -> String? = { null },
     private val ownsScope: Boolean = false,
 ) : LecturePlayer {
 
     constructor(
         context: Context,
         coroutineDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-        lectureIdResolver: (String) -> String? = { null },
     ) : this(
         engine = Media3PlayerEngine(context.applicationContext),
         scope = CoroutineScope(SupervisorJob() + coroutineDispatcher),
         pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
-        lectureIdResolver = lectureIdResolver,
         ownsScope = true,
     )
 
@@ -151,21 +148,12 @@ class Media3LecturePlayer internal constructor(
         engine.setListener(engineListener)
     }
 
-    override fun playAt(audioPath: String, startMs: Long) {
-        playInternal(lectureId = null, audioPath = audioPath, startMs = startMs)
-    }
-
-    fun playAt(lectureId: String, audioPath: String, startMs: Long) {
-        playInternal(lectureId = lectureId, audioPath = audioPath, startMs = startMs)
-    }
-
-    private fun playInternal(lectureId: String?, audioPath: String, startMs: Long) {
+    override fun playAt(lectureId: String, audioPath: String, startMs: Long) {
         synchronized(stateLock) {
             if (released) return
-            val fallbackLectureId = lectureId ?: lectureIdResolver(audioPath)
             val file = resolvePlayableFile(audioPath)
             if (file == null) {
-                handlePlaybackFailureLocked(audioPath, fallbackLectureId)
+                handlePlaybackFailureLocked(audioPath, targetLectureId = lectureId)
                 return
             }
 
@@ -173,12 +161,11 @@ class Media3LecturePlayer internal constructor(
             hasError = false
 
             val preRolledMs = (startMs.coerceAtLeast(0L) - PRE_ROLL_MS).coerceAtLeast(0L)
-            val resolvedLectureId = lectureId ?: lectureIdResolver(file.absolutePath)
             val engineState = engine.playbackState()
             val isSameActiveFile = currentAudioPath == file.absolutePath
 
             if (isSameActiveFile) {
-                currentLectureId = resolvedLectureId
+                currentLectureId = lectureId
                 desiredPlaying = true
                 val duration = engine.durationMs().coerceAtLeast(0L)
                 if (engineState == EnginePlaybackState.READY || (engineState == EnginePlaybackState.ENDED && duration > 0L)) {
@@ -200,7 +187,7 @@ class Media3LecturePlayer internal constructor(
             } else {
                 stopPollingLocked()
                 currentAudioPath = file.absolutePath
-                currentLectureId = resolvedLectureId
+                currentLectureId = lectureId
                 pendingSeekMs = preRolledMs
                 desiredPlaying = true
                 awaitingLoad = true

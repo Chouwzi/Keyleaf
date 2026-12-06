@@ -30,8 +30,8 @@ export function Popover({
     if (!open || !anchorRef.current || !panelRef.current) return;
     const anchorRect = anchorRef.current.getBoundingClientRect();
     const panelRect = panelRef.current.getBoundingClientRect();
-    const vw = window.innerWidth || 1024;
-    const vh = window.innerHeight || 768;
+    const vw = window.visualViewport?.width || window.innerWidth || 1024;
+    const vh = window.visualViewport?.height || window.innerHeight || 768;
     const margin = 12;
     const width = panelRect.width || 240;
     const height = panelRect.height || 120;
@@ -98,7 +98,7 @@ export function Popover({
         top: `${coords.top}px`,
         left: `${coords.left}px`,
         maxWidth: 'calc(100vw - 24px)',
-        maxHeight: 'calc(100dvh - 24px)',
+        maxHeight: 'calc(var(--vn-viewport-height, 100dvh) - 24px)',
         overflowY: 'auto',
         zIndex: 'var(--z-popover)',
         backgroundColor: 'var(--bg-elevated)',

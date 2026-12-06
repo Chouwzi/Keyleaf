@@ -16,6 +16,7 @@ import {
   CustomSwitch,
   CustomTextarea,
   Icon,
+  KeyleafLogo,
   SegmentedControl,
 } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
@@ -496,6 +497,15 @@ export function SettingsDialog({
             ) : null}
           </div>
         </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <KeyleafLogo size={18} />
+          <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            Spoken flow, living clarity.
+          </span>
+        </div>
       </div>
     </CustomDialog>
   );

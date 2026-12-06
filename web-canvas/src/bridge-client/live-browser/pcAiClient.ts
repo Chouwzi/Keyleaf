@@ -57,11 +57,53 @@ function extractMessageContentText(content: unknown): string {
   return '';
 }
 
+export interface AskStreamEvent {
+  phase: 'thinking' | 'content';
+  text: string;
+}
+
+export interface ConsolidateStreamEvent {
+  phase: 'thinking' | 'content';
+  chars: number;
+}
+
+function isEmptyOrHeaderOnlyWav(wavBytes: Uint8Array | null | undefined): boolean {
+  if (!wavBytes || wavBytes.byteLength <= 44) return true;
+  if (
+    wavBytes[0] === 0x52 && // R
+    wavBytes[1] === 0x49 && // I
+    wavBytes[2] === 0x46 && // F
+    wavBytes[3] === 0x46 && // F
+    wavBytes[8] === 0x57 && // W
+    wavBytes[9] === 0x41 && // A
+    wavBytes[10] === 0x56 && // V
+    wavBytes[11] === 0x45 && // E
+    wavBytes[36] === 0x64 && // d
+    wavBytes[37] === 0x61 && // a
+    wavBytes[38] === 0x74 && // t
+    wavBytes[39] === 0x61 // a
+  ) {
+    const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+    if (view.getUint32(40, true) === 0) return true;
+  }
+  return false;
+}
+
 interface SseStreamState {
   accumulated: string;
   lastVerbatim: string;
   verbatimClosed: boolean;
+  thinkingChars: number;
   onPartialVerbatim?: (text: string) => void;
+  onReasoningChunk?: (text: string, totalThinkingChars: number) => void;
+  onContentChunk?: (piece: string, accumulated: string) => void;
+}
+
+interface StreamingRequestOptions {
+  useResponseFormat?: boolean;
+  onPartialVerbatim?: (text: string) => void;
+  onReasoningChunk?: (text: string, totalThinkingChars: number) => void;
+  onContentChunk?: (piece: string, accumulated: string) => void;
 }
 
 function processSseDataLine(rawLine: string, state: SseStreamState): void {
@@ -84,11 +126,22 @@ function processSseDataLine(rawLine: string, state: SseStreamState): void {
   const choices = Array.isArray(chunkJson.choices) ? chunkJson.choices : [];
   const first = (choices[0] ?? null) as Record<string, unknown> | null;
   const delta = (first?.delta ?? first?.message ?? null) as Record<string, unknown> | null;
-  // Explicitly ignore delta.reasoning_content / delta.thinking
+
+  // Track reasoning tokens strictly for streaming progress without ever appending them to rawContent
+  const reasoningPiece =
+    extractMessageContentText(delta?.reasoning_content) ||
+    extractMessageContentText(delta?.thinking) ||
+    extractMessageContentText(delta?.reasoning);
+  if (reasoningPiece) {
+    state.thinkingChars += reasoningPiece.length;
+    state.onReasoningChunk?.(reasoningPiece, state.thinkingChars);
+  }
+
   const piece = extractMessageContentText(delta?.content);
   if (!piece) return;
 
   state.accumulated += piece;
+  state.onContentChunk?.(piece, state.accumulated);
   if (state.onPartialVerbatim && !state.verbatimClosed) {
     const v = extractStreamingVerbatimHeard(state.accumulated);
     if (v.text.trim().length > 0 && v.text !== state.lastVerbatim) {
@@ -130,10 +183,12 @@ export interface PcAiClientLike {
     systemPrompt: string,
     draftsJson: string,
     modelOverride?: { primary: string; fallback: string },
+    onStreamEvent?: (ev: ConsolidateStreamEvent) => void,
   ): Promise<{ rawContent: string; latencyMs: number }>;
   askLectureQuestion?(
     settings: AppSettings,
     messages: readonly TutorChatMessage[],
+    onStreamEvent?: (ev: AskStreamEvent) => void,
   ): Promise<{ answerMd: string; latencyMs: number }>;
 }
 
@@ -215,10 +270,10 @@ export class PcAiClient implements PcAiClientLike {
     targetUrl: string,
     settings: AppSettings,
     buildPayload: (withJsonFormat: boolean, withStream: boolean) => Record<string, unknown>,
-    onPartialVerbatim?: (text: string) => void,
+    options: StreamingRequestOptions = {},
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const t0 = performance.now();
-    let withFormat = true;
+    let withFormat = options.useResponseFormat ?? true;
     let withStream = true;
     let res = await this.sendViaProxyOrDirect(
       targetUrl,
@@ -229,9 +284,11 @@ export class PcAiClient implements PcAiClientLike {
 
     if (res.status === 400) {
       const errText = await res.text();
-      if (/response_format|stream/i.test(errText)) {
-        if (/response_format/i.test(errText)) withFormat = false;
-        if (/stream/i.test(errText)) withStream = false;
+      const rejectFormat = withFormat && /response_format/i.test(errText);
+      const rejectStream = withStream && /stream|sse/i.test(errText);
+      if (rejectFormat || rejectStream) {
+        if (rejectFormat) withFormat = false;
+        if (rejectStream) withStream = false;
         res = await this.sendViaProxyOrDirect(
           targetUrl,
           settings,
@@ -258,7 +315,10 @@ export class PcAiClient implements PcAiClientLike {
       accumulated: '',
       lastVerbatim: '',
       verbatimClosed: false,
-      onPartialVerbatim,
+      thinkingChars: 0,
+      onPartialVerbatim: options.onPartialVerbatim,
+      onReasoningChunk: options.onReasoningChunk,
+      onContentChunk: options.onContentChunk,
     };
 
     if (
@@ -299,9 +359,10 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     const rawContent = parseJsonCompletionBody(rawText);
-    if (onPartialVerbatim) {
+    options.onContentChunk?.(rawContent, rawContent);
+    if (options.onPartialVerbatim) {
       const v = extractStreamingVerbatimHeard(rawContent);
-      if (v.text.trim().length > 0) onPartialVerbatim(v.text);
+      if (v.text.trim().length > 0) options.onPartialVerbatim(v.text);
     }
     return { rawContent, latencyMs };
   }
@@ -350,6 +411,9 @@ export class PcAiClient implements PcAiClientLike {
     if (!url) throw new Error('Enter a valid server address.');
     const model = settings.liveModel.trim();
     if (!model) throw new Error('Enter a fast note mode name.');
+    if (isEmptyOrHeaderOnlyWav(wavBytes)) {
+      throw new Error('Recorded audio clip was empty.');
+    }
     const b64 = uint8ToBase64(wavBytes);
 
     return this.executeStreamingWithFallback(
@@ -377,7 +441,10 @@ export class PcAiClient implements PcAiClientLike {
           },
         ],
       }),
-      onPartialVerbatim,
+      {
+        useResponseFormat: true,
+        onPartialVerbatim,
+      },
     );
   }
 
@@ -386,6 +453,7 @@ export class PcAiClient implements PcAiClientLike {
     systemPrompt: string,
     draftsJson: string,
     modelOverride?: { primary: string; fallback: string },
+    onStreamEvent?: (ev: ConsolidateStreamEvent) => void,
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
     if (!url) throw new Error('Enter a valid server address.');
@@ -395,15 +463,33 @@ export class PcAiClient implements PcAiClientLike {
     if (!primary) throw new Error('Enter a deep summary mode name.');
 
     const runWithModel = (chosenModel: string) =>
-      this.executeWithFormatFallback(url, settings, (withFormat) => ({
-        model: chosenModel,
-        temperature: 0.2,
-        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: draftsJson },
-        ],
-      }));
+      this.executeStreamingWithFallback(
+        url,
+        settings,
+        (withFormat, withStream) => ({
+          model: chosenModel,
+          temperature: 0.2,
+          ...(withStream ? { stream: true } : {}),
+          ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: draftsJson },
+          ],
+        }),
+        {
+          useResponseFormat: true,
+          onReasoningChunk: onStreamEvent
+            ? (_piece, totalThinkingChars) => {
+                onStreamEvent({ phase: 'thinking', chars: totalThinkingChars });
+              }
+            : undefined,
+          onContentChunk: onStreamEvent
+            ? (_piece, accumulated) => {
+                onStreamEvent({ phase: 'content', chars: accumulated.length });
+              }
+            : undefined,
+        },
+      );
 
     try {
       return await runWithModel(primary);
@@ -419,18 +505,51 @@ export class PcAiClient implements PcAiClientLike {
   async askLectureQuestion(
     settings: AppSettings,
     messages: readonly TutorChatMessage[],
+    onStreamEvent?: (ev: AskStreamEvent) => void,
   ): Promise<{ answerMd: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
     if (!url) throw new Error('Enter a valid server address.');
     const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
     if (!model) throw new Error('Enter a fast note mode name.');
 
+    let emittedContent = false;
     try {
-      const result = await this.executeWithFormatFallback(url, settings, () => ({
-        model,
-        temperature: 0.25,
-        messages: messages.map((m) => ({ role: m.role, content: m.content })),
-      }));
+      const result = await this.executeStreamingWithFallback(
+        url,
+        settings,
+        (_withFormat, withStream) => ({
+          model,
+          temperature: 0.25,
+          ...(withStream ? { stream: true } : {}),
+          messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        }),
+        {
+          useResponseFormat: false,
+          onReasoningChunk: onStreamEvent
+            ? () => {
+                if (!emittedContent) {
+                  onStreamEvent({ phase: 'thinking', text: '' });
+                }
+              }
+            : undefined,
+          onContentChunk: onStreamEvent
+            ? (_piece, accumulated) => {
+                const stripped = accumulated.replace(/<think>[\s\S]*?<\/think>/gi, '');
+                if (/<think>/i.test(stripped)) {
+                  if (!emittedContent) {
+                    onStreamEvent({ phase: 'thinking', text: '' });
+                  }
+                  return;
+                }
+                const visible = stripped.trimStart();
+                if (visible.length > 0) {
+                  emittedContent = true;
+                  onStreamEvent({ phase: 'content', text: visible });
+                }
+              }
+            : undefined,
+        },
+      );
       const answerMd = cleanTutorAnswer(result.rawContent);
       if (!answerMd) {
         throw new Error('Server returned an unexpected response.');

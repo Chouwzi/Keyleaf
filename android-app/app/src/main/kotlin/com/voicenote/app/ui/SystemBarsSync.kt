@@ -5,10 +5,16 @@ import android.view.Window
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.graphics.toColorInt
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.voicenote.core.model.AppTheme
 
 object SystemBarsSync {
+    internal val INSET_TYPES: Int =
+        WindowInsetsCompat.Type.systemBars() or
+            WindowInsetsCompat.Type.displayCutout() or
+            WindowInsetsCompat.Type.ime()
+
     private val LIGHT_CHROME_BG = "#F8F9FB".toColorInt()
     private val DARK_CHROME_BG = "#101217".toColorInt()
 
@@ -29,11 +35,6 @@ object SystemBarsSync {
         val chromeColor = if (isLight) LIGHT_CHROME_BG else DARK_CHROME_BG
 
         rootView.setBackgroundColor(chromeColor)
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = chromeColor
-            window.navigationBarColor = chromeColor
-        }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {

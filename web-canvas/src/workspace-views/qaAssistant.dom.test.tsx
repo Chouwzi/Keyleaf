@@ -149,11 +149,10 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
     expect(messages[0]!.content).toContain('Data Structures & Algorithms');
     expect(messages[0]!.content).toContain('AVL tree, rotation, balance factor');
     expect(messages[0]!.content).toContain('[01:08]');
-    expect(messages[0]!.content).toContain('Right rotation restores height balance');
-    expect(messages.at(-1)).toEqual({
-      role: 'user',
-      content: 'Why is search logarithmic?',
-    });
+    expect(messages[0]!.content).not.toContain('Right rotation restores height balance');
+    expect(messages.at(-1)!.role).toBe('user');
+    expect(messages.at(-1)!.content).toContain('Right rotation restores height balance');
+    expect(messages.at(-1)!.content).toContain('Why is search logarithmic?');
   });
 
   it('extracts timestamp citations matched to note blocks and parses math, code, and bullet segments', () => {

@@ -270,48 +270,50 @@ describe('Task 4: Prefix-Cache Context Compaction, Aliasing, WAV Coalescing & Ba
     expect(pass3.payloadJson).toContain('<marker');
   });
 
-  it('uses balanced VAD cadence thresholds (no 3.6s cut, cuts at >=7.5s+560ms, 1.4s short-utterance pause, 15s hard cut with 600..640ms overlap)', () => {
+  it('uses balanced VAD cadence thresholds (4.5s+600ms fast first, 13.5s+720ms steady, 2.2s short-utterance pause, 22s hard cut with 600..640ms overlap)', () => {
     const speech = new Float32Array(512).fill(0.05); // 32ms
     const silence = new Float32Array(512).fill(0.0004); // 32ms
 
-    // 1. Steady 3.6s + 420ms pause must NOT cut in balanced mode; cuts at >=7.5s + 560ms pause
+    // 1. Fast-first chunk waits for >=4.5s + 600ms pause; steady mode waits for >=13.5s + 720ms pause
     const chunks1: Array<{ startMs: number; endMs: number }> = [];
     const vad1 = new VadChunkSegmenter({ sampleRate: 16_000, cadence: 'balanced', onChunk: (c) => chunks1.push(c) });
-    // Trigger initial fast-first chunk (>=3.2s + 450ms pause) to enter steady mode
     for (let i = 0; i < 6; i += 1) vad1.pushFrame(silence);
-    for (let i = 0; i < 105; i += 1) vad1.pushFrame(speech); // 3.36s
-    for (let i = 0; i < 15; i += 1) vad1.pushFrame(silence); // 480ms >= 450ms
+    for (let i = 0; i < 105; i += 1) vad1.pushFrame(speech); // 3.36s (< 4.5s fast-first floor)
+    for (let i = 0; i < 15; i += 1) vad1.pushFrame(silence); // 480ms -> must NOT cut!
+    expect(chunks1).toHaveLength(0);
+    for (let i = 0; i < 40; i += 1) vad1.pushFrame(speech); // total > 5.0s
+    for (let i = 0; i < 19; i += 1) vad1.pushFrame(silence); // 608ms >= 600ms -> fast-first cuts!
     expect(chunks1).toHaveLength(1);
 
-    // Next utterance: 3.6s speech + 420ms pause -> must NOT cut in balanced mode!
-    for (let i = 0; i < 113; i += 1) vad1.pushFrame(speech); // 3.616s
-    for (let i = 0; i < 13; i += 1) vad1.pushFrame(silence); // 416ms
+    // Steady utterance: 8.5s speech + 576ms pause -> must NOT cut in calm balanced mode!
+    for (let i = 0; i < 266; i += 1) vad1.pushFrame(speech); // 8.512s
+    for (let i = 0; i < 18; i += 1) vad1.pushFrame(silence); // 576ms
     expect(chunks1).toHaveLength(1);
 
-    // Continue speech past 7.5s total and pause 576ms (18 frames >= 560ms) -> cuts cleanly!
-    for (let i = 0; i < 130; i += 1) vad1.pushFrame(speech);
-    for (let i = 0; i < 18; i += 1) vad1.pushFrame(silence);
+    // Continue speech past 13.5s total and pause 736ms (23 frames >= 720ms) -> cuts cleanly!
+    for (let i = 0; i < 170; i += 1) vad1.pushFrame(speech);
+    for (let i = 0; i < 23; i += 1) vad1.pushFrame(silence);
     expect(chunks1).toHaveLength(2);
 
-    // 2. Short utterance (1.2s with >=450ms voiced) waits for 1.4s silence (not 780ms)
+    // 2. Short utterance (>=1.6s with >=550ms voiced) waits for 2.2s silence (not 1.4s)
     const chunks2: Array<{ startMs: number; endMs: number }> = [];
     const vad2 = new VadChunkSegmenter({ sampleRate: 16_000, cadence: 'balanced', onChunk: (c) => chunks2.push(c) });
     for (let i = 0; i < 6; i += 1) vad2.pushFrame(silence);
-    for (let i = 0; i < 16; i += 1) vad2.pushFrame(speech); // 512ms voiced
-    for (let i = 0; i < 25; i += 1) vad2.pushFrame(silence); // 800ms pause (> 780ms, < 1400ms) -> must NOT cut!
+    for (let i = 0; i < 20; i += 1) vad2.pushFrame(speech); // 640ms voiced (>= 550ms)
+    for (let i = 0; i < 45; i += 1) vad2.pushFrame(silence); // 1440ms pause (< 2200ms) -> must NOT cut!
     expect(chunks2).toHaveLength(0);
-    for (let i = 0; i < 20; i += 1) vad2.pushFrame(silence); // +640ms = 1440ms >= 1400ms -> cuts!
+    for (let i = 0; i < 25; i += 1) vad2.pushFrame(silence); // +800ms = 2240ms >= 2200ms -> cuts!
     expect(chunks2).toHaveLength(1);
 
-    // 3. Hard-cut at 15_000ms with 600..640ms overlap
+    // 3. Hard-cut at 22_000ms with 600..640ms overlap
     const chunks3: Array<{ startMs: number; endMs: number }> = [];
     const vad3 = new VadChunkSegmenter({ sampleRate: 16_000, cadence: 'balanced', onChunk: (c) => chunks3.push(c) });
-    for (let i = 0; i < 460; i += 1) vad3.pushFrame(speech); // 14.72s < 15s
+    for (let i = 0; i < 675; i += 1) vad3.pushFrame(speech); // 21.6s < 22s
     expect(chunks3).toHaveLength(0);
-    for (let i = 0; i < 20; i += 1) vad3.pushFrame(speech); // crosses 15s
+    for (let i = 0; i < 20; i += 1) vad3.pushFrame(speech); // crosses 22s
     expect(chunks3).toHaveLength(1);
-    expect(chunks3[0]!.endMs - chunks3[0]!.startMs).toBeGreaterThanOrEqual(15_000);
-    for (let i = 0; i < 460; i += 1) vad3.pushFrame(speech); // triggers 2nd chunk
+    expect(chunks3[0]!.endMs - chunks3[0]!.startMs).toBeGreaterThanOrEqual(22_000);
+    for (let i = 0; i < 680; i += 1) vad3.pushFrame(speech); // triggers 2nd chunk
     vad3.flushRemaining();
     expect(chunks3.length).toBeGreaterThanOrEqual(2);
     const overlapMs = chunks3[0]!.endMs - chunks3[1]!.startMs;

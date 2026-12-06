@@ -1,4 +1,8 @@
 import {
+  FRACTIONAL_INDEX_MID_CHAR,
+  FractionalIndex,
+} from '../../shared/fractionalIndex';
+import {
   DEFAULT_NOTE_PREFERENCES,
   normalizeNoteCapturePreferences,
   type NoteCapturePreferences,
@@ -15,19 +19,39 @@ import type {
   SearchHit,
 } from '../types';
 
-const STORAGE_KEY = 'voicenote:pc:notebook:v1';
+export const PC_NOTEBOOK_STORAGE_KEY = 'voicenote:pc:notebook:v1';
+export const PC_SECRETS_SESSION_KEY = 'voicenote:pc:secrets:v1';
+export const PC_NOTEBOOK_SCHEMA_VERSION = 2;
+
+const STORAGE_KEY = PC_NOTEBOOK_STORAGE_KEY;
 const STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
 const AUDIO_DB_NAME = 'voicenote_pc_audio';
 const AUDIO_STORE_NAME = 'lecture_audio';
+const DEFAULT_MIC_SENSITIVITY = 75;
 
 export interface StudioCapturePreferences extends NoteCapturePreferences {
+  micSensitivity: number;
   noiseSuppression: boolean;
+}
+
+function resolveSafeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window[kind]) return window[kind];
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function resolveDefaultStorage(storage?: Storage | null): Storage | null {
   if (storage !== undefined) return storage;
-  if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
-  if (typeof localStorage !== 'undefined') return localStorage;
+  const winStorage = resolveSafeBrowserStorage('localStorage');
+  if (winStorage) return winStorage;
+  try {
+    if (typeof localStorage !== 'undefined') return localStorage;
+  } catch {
+    return null;
+  }
   return null;
 }
 
@@ -49,33 +73,61 @@ export function readStoredStudioCapturePreferences(
   const target = resolveDefaultStorage(storage);
   const notePrefs = readStoredNotePreferences(target);
   let noiseSuppression = true;
+  let micSensitivity = DEFAULT_MIC_SENSITIVITY;
   if (target) {
     try {
       const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as { noiseSuppression?: unknown };
+        const parsed = JSON.parse(raw) as {
+          noiseSuppression?: unknown;
+          micSensitivity?: unknown;
+        };
         noiseSuppression = parsed.noiseSuppression !== false;
+        if (typeof parsed.micSensitivity === 'number' && Number.isFinite(parsed.micSensitivity)) {
+          micSensitivity = Math.min(100, Math.max(0, Math.round(parsed.micSensitivity)));
+        }
       }
     } catch {
       noiseSuppression = true;
+      micSensitivity = DEFAULT_MIC_SENSITIVITY;
     }
   }
-  return { ...notePrefs, noiseSuppression };
+  return { ...notePrefs, micSensitivity, noiseSuppression };
 }
 
-export const DEFAULT_PC_SETTINGS: AppSettings = {
-  baseUrl: 'http://127.0.0.1:8045/v1',
-  apiKey: 'sk-test',
-  liveModel: 'gemini-4-hydrogen-low',
-  consolidatorModel: 'gemini-4-hydrogen-medium',
-  cfAccessClientId: '',
-  cfAccessClientSecret: '',
-  theme: 'light',
-  thinkingEffortMode: 'model-default',
-  customThinkingEffort: '',
-};
+const IS_DEV_OR_TEST_BUILD =
+  import.meta.env.DEV || import.meta.env.MODE === 'test';
+
+export const DEFAULT_BASE_URL = IS_DEV_OR_TEST_BUILD ? 'http://127.0.0.1:8045/v1' : '';
+export const DEFAULT_API_KEY = IS_DEV_OR_TEST_BUILD ? 'sk-test' : '';
+
+export function createDefaultPcSettings(
+  devOrTest: boolean = IS_DEV_OR_TEST_BUILD,
+): AppSettings {
+  return {
+    baseUrl: devOrTest ? DEFAULT_BASE_URL : '',
+    apiKey: devOrTest ? DEFAULT_API_KEY : '',
+    liveModel: 'gemini-4-hydrogen-low',
+    consolidatorModel: 'gemini-4-hydrogen-medium',
+    cfAccessClientId: '',
+    cfAccessClientSecret: '',
+    theme: 'light',
+    thinkingEffortMode: 'model-default',
+    customThinkingEffort: '',
+  };
+}
+
+export const DEFAULT_PC_SETTINGS: AppSettings = createDefaultPcSettings();
+
+type NonSecretAppSettings = Omit<AppSettings, 'apiKey' | 'cfAccessClientSecret'>;
+
+interface SessionSecrets {
+  apiKey: string;
+  cfAccessClientSecret: string;
+}
 
 interface PersistedNotebookState {
+  schemaVersion: number;
   courses: Course[];
   lectures: Lecture[];
   blocksByLecture: Record<string, NoteBlock[]>;
@@ -84,6 +136,74 @@ interface PersistedNotebookState {
   activeLectureId: string | null;
   settings: AppSettings;
   revision: number;
+}
+
+interface StoredNotebookPayload extends Omit<PersistedNotebookState, 'settings'> {
+  settings: NonSecretAppSettings;
+}
+
+function stripSettingsSecrets(settings: AppSettings): NonSecretAppSettings {
+  return {
+    baseUrl: settings.baseUrl,
+    liveModel: settings.liveModel,
+    consolidatorModel: settings.consolidatorModel,
+    cfAccessClientId: settings.cfAccessClientId,
+    theme: settings.theme,
+    thinkingEffortMode: settings.thinkingEffortMode ?? 'model-default',
+    customThinkingEffort: settings.customThinkingEffort ?? '',
+  };
+}
+
+function readSessionSecrets(secretStorage: Storage | null): Partial<SessionSecrets> {
+  if (!secretStorage) return {};
+  try {
+    const raw = secretStorage.getItem(PC_SECRETS_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<SessionSecrets>;
+    return {
+      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : undefined,
+      cfAccessClientSecret:
+        typeof parsed.cfAccessClientSecret === 'string'
+          ? parsed.cfAccessClientSecret
+          : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionSecrets(
+  secretStorage: Storage | null,
+  secrets: SessionSecrets,
+): void {
+  if (!secretStorage) return;
+  try {
+    if (!secrets.apiKey && !secrets.cfAccessClientSecret) {
+      secretStorage.removeItem(PC_SECRETS_SESSION_KEY);
+      return;
+    }
+    secretStorage.setItem(PC_SECRETS_SESSION_KEY, JSON.stringify(secrets));
+  } catch {
+    // Gracefully degrade to in-memory secrets when sessionStorage is unavailable
+  }
+}
+
+function migrateBlocksToBase62(
+  blocksByLecture: Record<string, NoteBlock[]>,
+): Record<string, NoteBlock[]> {
+  const migrated: Record<string, NoteBlock[]> = {};
+  for (const [lectureId, blocks] of Object.entries(blocksByLecture)) {
+    if (!Array.isArray(blocks) || blocks.length === 0) {
+      migrated[lectureId] = [];
+      continue;
+    }
+    const keys = FractionalIndex.generateEvenKeys(blocks.length);
+    migrated[lectureId] = blocks.map((block, index) => ({
+      ...block,
+      sortKey: keys[index]!,
+    }));
+  }
+  return migrated;
 }
 
 export function foldVietnameseText(input: string): string {
@@ -95,55 +215,149 @@ export function foldVietnameseText(input: string): string {
 }
 
 export function nextFractionalSortKey(lastKey: string | null): string {
-  if (!lastKey) return 'm000001';
-  const match = lastKey.match(/^([a-z]+)(\d+)$/);
-  if (!match) return `${lastKey}_1`;
-  const prefix = match[1]!;
-  const num = Number.parseInt(match[2]!, 10) + 1;
-  return `${prefix}${String(num).padStart(6, '0')}`;
+  if (!lastKey) return FractionalIndex.initialKey();
+  return FractionalIndex.between(lastKey, null) ?? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`;
 }
 
 export function betweenSortKey(afterKey: string, beforeKey: string | null): string {
   if (!beforeKey) return nextFractionalSortKey(afterKey);
-  return `${afterKey}m`;
+  return (
+    FractionalIndex.between(afterKey, beforeKey) ??
+    FractionalIndex.between(afterKey, null) ??
+    `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
+  );
 }
 
 export interface PcNotebookStoreOptions {
   storage?: Storage | null;
+  secretStorage?: Storage | null;
+  isDevOrTest?: boolean;
 }
 
 export class PcNotebookStore {
   private readonly storage: Storage | null;
+  private readonly secretStorage: Storage | null;
+  private readonly defaultSettings: AppSettings;
   private state: PersistedNotebookState;
 
   constructor(options: PcNotebookStoreOptions = {}) {
     this.storage =
       options.storage !== undefined
         ? options.storage
-        : typeof window !== 'undefined' && window.localStorage
-          ? window.localStorage
-          : null;
-    this.state = this.loadInitialState();
+        : resolveSafeBrowserStorage('localStorage');
+    this.secretStorage =
+      options.secretStorage !== undefined
+        ? options.secretStorage
+        : options.storage !== undefined
+          ? null
+          : resolveSafeBrowserStorage('sessionStorage');
+    this.defaultSettings = createDefaultPcSettings(options.isDevOrTest);
+    const { state, needsPersist, needsSecretPersist } = this.loadInitialState();
+    this.state = state;
+    if (needsSecretPersist) {
+      this.persistSecrets();
+    }
+    if (needsPersist) {
+      this.persist();
+    }
   }
 
-  private loadInitialState(): PersistedNotebookState {
+  private loadInitialState(): {
+    state: PersistedNotebookState;
+    needsPersist: boolean;
+    needsSecretPersist: boolean;
+  } {
+    const sessionSecrets = readSessionSecrets(this.secretStorage);
+
     if (this.storage) {
       try {
         const raw = this.storage.getItem(STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<PersistedNotebookState>;
           if (parsed && Array.isArray(parsed.courses) && Array.isArray(parsed.lectures)) {
+            const storedVersion =
+              typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
+            const needsSchemaMigration = storedVersion < PC_NOTEBOOK_SCHEMA_VERSION;
+            const rawSettings = (parsed.settings ?? {}) as Partial<AppSettings>;
+            const hasLegacyLocalSecrets =
+              Object.prototype.hasOwnProperty.call(rawSettings, 'apiKey') ||
+              Object.prototype.hasOwnProperty.call(rawSettings, 'cfAccessClientSecret');
+
+            const legacyApiKey =
+              typeof rawSettings.apiKey === 'string' ? rawSettings.apiKey : '';
+            const legacyCfSecret =
+              typeof rawSettings.cfAccessClientSecret === 'string'
+                ? rawSettings.cfAccessClientSecret
+                : '';
+
+            const resolvedApiKey =
+              sessionSecrets.apiKey !== undefined
+                ? sessionSecrets.apiKey
+                : legacyApiKey || this.defaultSettings.apiKey;
+            const resolvedCfSecret =
+              sessionSecrets.cfAccessClientSecret !== undefined
+                ? sessionSecrets.cfAccessClientSecret
+                : legacyCfSecret || this.defaultSettings.cfAccessClientSecret;
+
+            const needsSecretPersist =
+              (legacyApiKey.length > 0 && sessionSecrets.apiKey === undefined) ||
+              (legacyCfSecret.length > 0 && sessionSecrets.cfAccessClientSecret === undefined);
+
+            const rawBlocks = parsed.blocksByLecture ?? {};
+            const blocksByLecture = needsSchemaMigration
+              ? migrateBlocksToBase62(rawBlocks)
+              : rawBlocks;
+
             return {
-              courses: parsed.courses,
-              lectures: parsed.lectures.map((lec) =>
-                lec.status === 'RECORDING' ? { ...lec, status: 'PAUSED' } : lec,
-              ),
-              blocksByLecture: parsed.blocksByLecture ?? {},
-              qaByLecture: parsed.qaByLecture ?? {},
-              activeCourseId: parsed.activeCourseId ?? parsed.courses[0]?.id ?? null,
-              activeLectureId: parsed.activeLectureId ?? null,
-              settings: { ...DEFAULT_PC_SETTINGS, ...(parsed.settings ?? {}) },
-              revision: typeof parsed.revision === 'number' ? parsed.revision : 1,
+              state: {
+                schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
+                courses: parsed.courses,
+                lectures: parsed.lectures.map((lec) =>
+                  lec.status === 'RECORDING' ? { ...lec, status: 'PAUSED' } : lec,
+                ),
+                blocksByLecture,
+                qaByLecture: parsed.qaByLecture ?? {},
+                activeCourseId: parsed.activeCourseId ?? parsed.courses[0]?.id ?? null,
+                activeLectureId: parsed.activeLectureId ?? null,
+                settings: {
+                  ...this.defaultSettings,
+                  baseUrl:
+                    typeof rawSettings.baseUrl === 'string'
+                      ? rawSettings.baseUrl
+                      : this.defaultSettings.baseUrl,
+                  liveModel:
+                    typeof rawSettings.liveModel === 'string'
+                      ? rawSettings.liveModel
+                      : this.defaultSettings.liveModel,
+                  consolidatorModel:
+                    typeof rawSettings.consolidatorModel === 'string'
+                      ? rawSettings.consolidatorModel
+                      : this.defaultSettings.consolidatorModel,
+                  cfAccessClientId:
+                    typeof rawSettings.cfAccessClientId === 'string'
+                      ? rawSettings.cfAccessClientId
+                      : this.defaultSettings.cfAccessClientId,
+                  theme:
+                    rawSettings.theme === 'dark' || rawSettings.theme === 'light'
+                      ? rawSettings.theme
+                      : this.defaultSettings.theme,
+                  thinkingEffortMode:
+                    ['model-default', 'low', 'medium', 'high', 'custom'].includes(
+                      String(rawSettings.thinkingEffortMode),
+                    )
+                      ? rawSettings.thinkingEffortMode as AppSettings['thinkingEffortMode']
+                      : this.defaultSettings.thinkingEffortMode,
+                  customThinkingEffort:
+                    typeof rawSettings.customThinkingEffort === 'string'
+                      ? rawSettings.customThinkingEffort
+                      : this.defaultSettings.customThinkingEffort,
+                  apiKey: resolvedApiKey,
+                  cfAccessClientSecret: resolvedCfSecret,
+                },
+                revision: typeof parsed.revision === 'number' ? parsed.revision : 1,
+              },
+              needsPersist: needsSchemaMigration || hasLegacyLocalSecrets,
+              needsSecretPersist,
             };
           }
         }
@@ -153,21 +367,54 @@ export class PcNotebookStore {
     }
 
     return {
-      courses: [],
-      lectures: [],
-      blocksByLecture: {},
-      qaByLecture: {},
-      activeCourseId: null,
-      activeLectureId: null,
-      settings: { ...DEFAULT_PC_SETTINGS },
-      revision: 1,
+      state: {
+        schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
+        courses: [],
+        lectures: [],
+        blocksByLecture: {},
+        qaByLecture: {},
+        activeCourseId: null,
+        activeLectureId: null,
+        settings: {
+          ...this.defaultSettings,
+          apiKey:
+            sessionSecrets.apiKey !== undefined
+              ? sessionSecrets.apiKey
+              : this.defaultSettings.apiKey,
+          cfAccessClientSecret:
+            sessionSecrets.cfAccessClientSecret !== undefined
+              ? sessionSecrets.cfAccessClientSecret
+              : this.defaultSettings.cfAccessClientSecret,
+        },
+        revision: 1,
+      },
+      needsPersist: false,
+      needsSecretPersist: false,
     };
+  }
+
+  private persistSecrets(): void {
+    writeSessionSecrets(this.secretStorage, {
+      apiKey: this.state.settings.apiKey,
+      cfAccessClientSecret: this.state.settings.cfAccessClientSecret,
+    });
   }
 
   private persist(): void {
     if (!this.storage) return;
     try {
-      this.storage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+      const sanitized: StoredNotebookPayload = {
+        schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
+        courses: this.state.courses,
+        lectures: this.state.lectures,
+        blocksByLecture: this.state.blocksByLecture,
+        qaByLecture: this.state.qaByLecture,
+        activeCourseId: this.state.activeCourseId,
+        activeLectureId: this.state.activeLectureId,
+        settings: stripSettingsSecrets(this.state.settings),
+        revision: this.state.revision,
+      };
+      this.storage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
     } catch {
       // Ignore quota errors
     }
@@ -440,6 +687,7 @@ export class PcNotebookStore {
   saveSettings(settings: AppSettings): void {
     this.state.settings = { ...settings };
     this.state.revision += 1;
+    this.persistSecrets();
     this.persist();
   }
 

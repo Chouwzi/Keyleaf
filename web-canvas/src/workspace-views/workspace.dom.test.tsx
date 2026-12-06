@@ -416,7 +416,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const drawerDialog = el.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
     expect(drawerDialog).not.toBeNull();
-    expect(drawerDialog.getAttribute('aria-label')).toBe('Lecture Notes');
+    expect(drawerDialog.getAttribute('aria-label')).toBe('Keyleaf');
     expect(drawerDialog.querySelector('button[aria-label="New course"]')).not.toBeNull();
 
     // Tab wraps within drawer dialog

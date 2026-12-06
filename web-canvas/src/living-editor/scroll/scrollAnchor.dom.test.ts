@@ -432,4 +432,111 @@ describe('ScrollAnchorController smooth scroll & followingBottom', () => {
 
     ctrl.dispose();
   });
+
+  it('settles interrupted smooth scroll in ~180ms on Safari < 26.2 when onscrollend is absent (instead of 1500ms)', () => {
+    vi.useFakeTimers();
+    const hadOnScrollEnd = 'onscrollend' in window;
+    const prevDescriptor = Object.getOwnPropertyDescriptor(window, 'onscrollend');
+    delete (window as unknown as Record<string, unknown>).onscrollend;
+    expect('onscrollend' in window).toBe(false);
+
+    try {
+      const fixture = createScrollFixture(2400, 500);
+      const onPinnedChange = vi.fn();
+      const ctrl = new ScrollAnchorController({
+        scrollElement: fixture.scrollEl,
+        contentElement: fixture.contentEl,
+        liveMode: true,
+        onPinnedChange,
+      });
+
+      fixture.setScrollTop(40);
+      fixture.scrollEl.dispatchEvent(new Event('scroll'));
+      expect(ctrl.isPinned()).toBe(false);
+      onPinnedChange.mockClear();
+
+      // Start smooth scroll to bottom; emit frames at t=0, t=60, t=120 then stall mid-page at y=400
+      ctrl.scrollToBottom('smooth');
+      expect(ctrl.isPinned()).toBe(true);
+      onPinnedChange.mockClear();
+
+      fixture.setScrollTop(160);
+      fixture.scrollEl.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(60);
+
+      fixture.setScrollTop(280);
+      fixture.scrollEl.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(60);
+
+      fixture.setScrollTop(400);
+      fixture.scrollEl.dispatchEvent(new Event('scroll'));
+
+      // 170ms after final scroll frame -> still debouncing, not prematurely unpinned
+      vi.advanceTimersByTime(170);
+      expect(ctrl.isPinned()).toBe(true);
+      expect(onPinnedChange).not.toHaveBeenCalledWith(false);
+
+      // At 180ms idle (t=300ms total, well before 1500ms fallback) -> settles and unpins cleanly
+      vi.advanceTimersByTime(15);
+      expect(ctrl.isPinned()).toBe(false);
+      expect(onPinnedChange).toHaveBeenCalledWith(false);
+
+      ctrl.dispose();
+    } finally {
+      if (hadOnScrollEnd && prevDescriptor) {
+        Object.defineProperty(window, 'onscrollend', prevDescriptor);
+      } else if (hadOnScrollEnd) {
+        (window as unknown as Record<string, unknown>).onscrollend = null;
+      }
+    }
+  });
+
+  it('does not trigger 180ms scrollend fallback when native onscrollend is supported', () => {
+    vi.useFakeTimers();
+    const hadOnScrollEnd = 'onscrollend' in window;
+    const prevDescriptor = Object.getOwnPropertyDescriptor(window, 'onscrollend');
+    Object.defineProperty(window, 'onscrollend', {
+      value: null,
+      configurable: true,
+      writable: true,
+    });
+    expect('onscrollend' in window).toBe(true);
+
+    try {
+      const fixture = createScrollFixture(2400, 500);
+      const onPinnedChange = vi.fn();
+      const ctrl = new ScrollAnchorController({
+        scrollElement: fixture.scrollEl,
+        contentElement: fixture.contentEl,
+        liveMode: true,
+        onPinnedChange,
+      });
+
+      fixture.setScrollTop(40);
+      fixture.scrollEl.dispatchEvent(new Event('scroll'));
+      ctrl.scrollToBottom('smooth');
+      onPinnedChange.mockClear();
+
+      fixture.setScrollTop(300);
+      fixture.scrollEl.dispatchEvent(new Event('scroll'));
+
+      // Native scrollend supported -> 250ms idle does NOT prematurely abort smooth scroll
+      vi.advanceTimersByTime(250);
+      expect(ctrl.isPinned()).toBe(true);
+      expect(onPinnedChange).not.toHaveBeenCalledWith(false);
+
+      // Native scrollend event settles immediately
+      fixture.scrollEl.dispatchEvent(new Event('scrollend'));
+      expect(ctrl.isPinned()).toBe(false);
+      expect(onPinnedChange).toHaveBeenCalledWith(false);
+
+      ctrl.dispose();
+    } finally {
+      if (hadOnScrollEnd && prevDescriptor) {
+        Object.defineProperty(window, 'onscrollend', prevDescriptor);
+      } else {
+        delete (window as unknown as Record<string, unknown>).onscrollend;
+      }
+    }
+  });
 });

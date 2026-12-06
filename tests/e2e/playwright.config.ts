@@ -53,5 +53,9 @@ export default defineConfig({
         url: baseURL,
         reuseExistingServer: !process.env.CI,
         timeout: 60_000,
+        env:
+          cfg.webMode === 'preview'
+            ? { E2E_ALLOW_LOCAL_AI_PROXY: '1' }
+            : undefined,
       },
 });

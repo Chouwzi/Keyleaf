@@ -46,7 +46,7 @@ const MASTER_REVIEW_WINDOW_SIZE = 24;
 
 export function resolveMasterReviewModel(
   settings: AppSettings,
-  depth: FinalReviewDepth = 'thorough',
+  depth: FinalReviewDepth = DEFAULT_NOTE_PREFERENCES.finalReviewDepth,
 ): { primary: string; fallback: string } {
   const fallback = settings.consolidatorModel.trim() || settings.liveModel.trim();
   if (!fallback || depth !== 'thorough') {
@@ -66,34 +66,34 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
   switch (style) {
     case 'study':
       lines.push(
-        'STYLE (CORNELL & STUDY GUIDE): Use h2/h3 sections, definition/exam_tip/warning callouts, step-by-step formulas/code, and Q&A -> Verified Answer -> Reasoning.',
+        'STYLE (CORNELL STUDY): h2/h3 sections, definition/exam_tip/warning callouts, step-by-step formulas/code, Q&A -> Verified Answer -> Reasoning.',
       );
       break;
     case 'meeting':
       lines.push(
-        'STYLE (DECISIONS & ACTIONS): Use h2/h3 agenda headings; prioritize decisions (note/warning callouts), risks, and action items with owners, targets, and deadlines.',
+        'STYLE (MEETING): h2/h3 agenda headings; prioritize decisions (note/warning callouts), risks, and action items (owner, target, deadline).',
       );
       break;
     case 'concise':
       lines.push(
-        'STYLE (EXECUTIVE BRIEF): Distill core conclusions, verified facts, key formulas/numbers, and final decisions into crisp h2 sections and tight bullets.',
+        'STYLE (CONCISE): Distill conclusions, verified facts, key formulas/numbers, and decisions into crisp h2 sections and tight bullets.',
       );
       break;
     case 'custom':
       lines.push(
-        'STYLE (CUSTOM): Follow the user custom note instruction below with top priority while preserving factual accuracy and strict JSON.',
+        'STYLE (CUSTOM): Prioritize the user instruction below while keeping factual accuracy and strict JSON.',
       );
       break;
     case 'auto':
     default:
       lines.push(
-        'STYLE (AUTO KNOWLEDGE-FIRST): Adapt to lectures (h2/h3, definitions, exam_tip), Q&A (Question -> Verified Answer -> Reasoning), or meetings (decisions, owner/deadline action items).',
+        'STYLE (AUTO): Adapt to lectures (h2/h3, definitions, exam_tip), Q&A (Question -> Verified Answer -> Reasoning), or meetings (decisions, owner/deadline action items).',
       );
       break;
   }
 
   if (custom) {
-    lines.push(`USER CUSTOM INSTRUCTION: "${custom}"`);
+    lines.push(`USER INSTRUCTION: "${custom}"`);
   }
   return lines.join('\n');
 }
@@ -102,23 +102,21 @@ export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  const hint = glossaryHint.trim()
-    ? `\nVOCABULARY (exact spelling): ${glossaryHint.trim()}\n`
-    : '';
+  const hint = glossaryHint.trim() ? `\nVOCAB (exact): ${glossaryHint.trim()}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
 
-  return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Emit strict JSON patches for a living notebook (Vietnamese with diacritics + English technical terms).
+  return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).
 ${styleBlock}
 
 TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,python,java,typescript,sql,bash)|math($...$/$$...$$)|divider.
 Inline: **bold**, *italic*, ==highlight== (key terms only), ~~strike~~, <u>underline</u>, \`code\`, $math$, [label](https://url).
 
 RULES:
-1. Filter: Never invent facts. Set "no_lecture_content":true,"ops":[] ONLY for silence, noise, empty MC/host filler, or trivial small talk. For any substantive concept, derivation, decision, action item, or meaningful conversational point, set "no_lecture_content":false (emit h2/h3 on new topics; group related steps into coherent bullets/paragraphs, not 1-sentence micro-bullets).
-2. Fidelity: Keep exact numbers, coordinates, inequalities (<= vs <), formulas, Big-O bounds, exam traps, decisions, and action items (owners, targets, deadlines). Fuse Q&A into Question -> Answer -> Reasoning.
-3. Self-Heal RECENT_BLOCKS: Use short IDs (b1,b2...) as "target_id"/"after_id". When speech clarifies an earlier misheard word, proper noun, or incomplete thought, emit "update_block" in place or "retract_block" for duplicates. Never edit locked blocks.
-4. Overlap (640ms): Check LAST_BOUNDARY_TAIL and RECENT_BLOCKS to avoid repeating tail words or inventing words from mid-word cuts. Complete unfinished blocks or open_construct_target_id via "update_block"/"append_lines" without "...".
-5. Bilingual: Keep spoken English terms ("machine learning", "code", "debug", "API") in exact English — NEVER phonetically transliterate English into Vietnamese.
+1. Filter: Never invent facts. Use "no_lecture_content":true,"ops":[] ONLY for silence, noise, MC/host filler, or small talk. For any substantive concept, derivation, decision, action item, or conversational point, set false (h2/h3 on topic shifts; group related steps into coherent bullets/paragraphs).
+2. Fidelity: Preserve exact numbers, coordinates, inequalities (<= vs <), formulas, Big-O bounds, exam traps, decisions, and action items (owners/deadlines). Fuse Q&A -> Answer -> Reasoning.
+3. Self-Heal RECENT_BLOCKS: Reference short IDs (b1,b2...) in "target_id"/"after_id". Fix misheard terms, proper nouns, or unfinished thoughts via "update_block"; drop duplicates via "retract_block". Never edit locked blocks.
+4. Overlap (640ms): Use LAST_BOUNDARY_TAIL/RECENT_BLOCKS to skip repeated boundary words and avoid mid-word cut hallucinations. Complete open blocks or open_construct_target_id via "update_block"/"append_lines" without "...".
+5. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese.
 
 JSON ONLY:
 {"verbatim_heard":"transcript","no_lecture_content":false,"ops":[{"op":"append_block|insert_after|append_lines|update_block|retract_block","target_id":"b1","after_id":"b1","type":"...","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt","replacement":{"type":"...","content_md":"...","code_lang":"opt"}}]}${hint}`;
@@ -128,26 +126,27 @@ export function buildConsolidationSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  const hint = glossaryHint.trim() ? `\nCOURSE VOCABULARY:\n${glossaryHint.trim()}\n` : '';
+  const hint = glossaryHint.trim() ? `\nVOCAB:\n${glossaryHint.trim()}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
 
-  return `You are consolidating live notes into comprehensive, crystal-clear, publication-grade Notion notes with Chain-of-Density Zero-Omission fidelity and active retroactive error correction.
+  return `Consolidate live notes into publication-grade Notion notes with Zero-Omission fidelity and retroactive error correction.
 ${styleBlock}
-Only modify, extend, or retract blocks listed in draft_blocks (or insert a missing heading/callout/table/visual right after an anchor from draft_blocks via "insert_after"), using section_context purely as read-only structural context so you respect existing headings and user anchors without duplicating them.
-Preserve 100% of spoken facts, problem hypotheses, numbers/coordinates, boundary inequalities (<= vs <), explanations, formulas, time and space Big-O bounds, code, Q&A conclusions, meeting decisions, action items (with owners/deadlines), and bilingual Vietnamese/English terms.
-HOW TO POLISH, SELF-HEAL & SYNTHESIZE RICH VISUALS:
-1. RETROACTIVE ENTITY & ASR SELF-CORRECTION: Cross-check draft_blocks against each other and transcript_window. Whenever a later block or transcript confirms the true spelling/identity of an earlier phonetic guess, wrong proper noun, or dangling "..." fragment (e.g. "mê-ca-nô..." -> "Methadone", "Trung Đức" -> "Trung Thực"), fix it via "update_block" and retract redundant fragments via "retract_block".
-2. ZERO-OMISSION COVERAGE AUDIT: Cross-check draft_blocks against transcript_window and potentially_missed_facts. Recover 100% of any skipped formula, boundary condition, number, complexity bound, decision, or action item via "update_block", "append_lines", or "insert_after". Never invent facts absent from transcript_window and draft_blocks.
-3. KNOWLEDGE SYNTHESIS & NOISE PRUNING: Fuse fragmented multi-turn Q&A or micro-bullets into cohesive blocks or callouts (definition | warning | exam_tip | note), and retract merged fragments, procedural MC/host filler, and duplicate small talk. Add a concise "h2" or "h3" heading if a section lacks one.
-4. RICH VISUAL SYNTHESIS (USE PURPOSEFULLY, NEVER FABRICATE DATA):
-   - Inline Highlights: Use ==highlight== (or semantic ==[amber|blue|green|rose|purple]text==) sparingly for key terms, exam traps, verified answers, and core decisions (never highlight whole paragraphs); ~~strike~~ and <u>underline</u> are also supported.
-   - GFM Markdown Tables: Synthesize multi-row comparisons, step-by-step algorithm trace tables (e.g. A* frontier iterations), pros/cons, and schedules into GFM pipe tables ("type": "paragraph" with standard | header | and | --- | delimiter rows, or "type": "table").
-   - SVG Diagrams ("type": "code", "code_lang": "svg"): When a spoken concept genuinely benefits from a diagram (weighted graph, tree, flowchart, timeline, architecture, geometry, state machine), emit clean standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> using single-quoted attributes ('...'), a <title>...</title>, transparent background, legible font-size='13', and semantic colors (#2563eb, #059669, #d97706, #dc2626, #7c3aed, currentColor). Never emit <script>, <style>, <foreignObject>, or <image>.
-   - Data Charts ("type": "code", "code_lang": "chart"): When spoken quantitative data warrants a chart, emit strictly valid JSON matching {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter) using ONLY spoken numbers.
-   - Never modify or overwrite blocks whose content is "<visual preserved ...>".
-5. Preserve exact standard English spelling for code-switched English technical terms (e.g. "machine learning", "code", "feature extraction", "API", "stress") — NEVER phonetically transliterate English terms into Vietnamese sound-alikes, while keeping native Vietnamese terms consistent (e.g. "vectơ").
-6. Promote cleaned blocks to "target_status": "stable".
-Return strictly JSON matching: {"ops": [{"op": "update_block | retract_block | append_lines | insert_after", "target_id": "<exact id from draft_blocks>", "after_id": "<exact anchor id from draft_blocks when op is insert_after>", "type": "optional block type", "code_lang": "optional code/svg/chart lang", "callout_kind": "optional definition | warning | exam_tip | note", "content_md": "cleaned markdown", "target_status": "stable"}]}${hint}`;
+SCOPE: Modify/extend/retract ONLY blocks in draft_blocks (or insert_after an anchor from draft_blocks). Treat section_context as read-only structure; never duplicate headings/locked anchors. Never modify blocks whose content is "<visual preserved ...>".
+FIDELITY: Keep 100% of spoken facts, hypotheses, numbers/coordinates, inequalities (<= vs <), formulas, time/space Big-O bounds, code, Q&A conclusions, meeting decisions, and action items (owners/deadlines). Never invent facts absent from transcript_window and draft_blocks.
+
+RULES:
+1. SELF-HEAL: Cross-check draft_blocks with transcript_window. Fix earlier phonetic guesses, wrong proper nouns, or dangling "..." fragments (e.g. "mê-ca-nô..." -> "Methadone") via "update_block"; retract redundant fragments via "retract_block".
+2. ZERO-OMISSION AUDIT: Cross-check draft_blocks against transcript_window and potentially_missed_facts. Recover every skipped formula, bound, number, decision, or action item via "update_block", "append_lines", or "insert_after".
+3. SYNTHESIZE & PRUNE: Fuse fragmented Q&A or micro-bullets into cohesive blocks or callouts (definition|warning|exam_tip|note); add missing h2/h3 headings; retract merged duplicates and MC/host filler.
+4. VISUALS (GROUNDED ONLY — NEVER FABRICATE DATA):
+   - Inline: ==highlight== or ==[amber|blue|green|rose|purple]text== sparingly on key terms/traps/decisions (never whole paragraphs); ~~strike~~ and <u>underline</u> supported.
+   - GFM Tables: Use GFM pipe tables (| col | + | --- |, type:"paragraph" or "table") for multi-row comparisons, traces, pros/cons, schedules.
+   - SVG ("type":"code","code_lang":"svg"): Only when a concept truly needs a diagram (graph, tree, flowchart, timeline, architecture, state machine). Emit standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', semantic colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
+   - Charts ("type":"code","code_lang":"chart"): Only from spoken numbers. Strict JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter).
+5. BILINGUAL: Keep English technical terms ("machine learning", "code", "API") in exact English — NEVER phonetically transliterate into Vietnamese; keep native Vietnamese consistent ("vectơ").
+6. Promote cleaned blocks to "target_status":"stable".
+
+JSON ONLY: {"ops":[{"op":"update_block|retract_block|append_lines|insert_after","target_id":"<id from draft_blocks>","after_id":"<anchor id for insert_after>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"cleaned markdown","target_status":"stable"}]}${hint}`;
 }
 
 export function buildMasterReviewSystemPrompt(
@@ -156,7 +155,7 @@ export function buildMasterReviewSystemPrompt(
 ): string {
   return `${buildConsolidationSystemPrompt(glossaryHint, prefs)}
 FULL-SESSION MASTER REVIEW DIRECTIVE:
-Recording has ended. Use global_session_overview (full-session headings and recurring entity names) together with transcript_window to harmonize proper nouns, technical terminology, section hierarchy (h2/h3), and semantic ==highlight== emphasis consistently from start to finish, eliminating any remaining duplicates, host banter, or unfinished "..." fragments. Also evaluate whether the session merits a concise summary comparison GFM table, quantitative chart ("code_lang": "chart"), or high-level overview SVG diagram ("code_lang": "svg") grounded strictly in verified session facts, while preserving any existing accurate visuals.`;
+Recording ended. Use global_session_overview (headings + recurring entities) and transcript_window to harmonize proper nouns, terminology, h2/h3 hierarchy, and ==highlight== consistently end-to-end, pruning duplicates, banter, and "..." fragments. Add a grounded summary GFM table, chart ("code_lang":"chart"), or overview SVG ("code_lang":"svg") only if genuinely warranted by verified facts; preserve accurate existing visuals.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +503,7 @@ export function buildLiveUserContext(
   // 3. Deduplicated boundary continuity
   const cleanedTranscripts = recentTranscripts
     .map((t) => t.replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
+    .filter(isMeaningfulTranscript);
   if (cleanedTranscripts.length > 0) {
     const lastRaw = cleanedTranscripts[cleanedTranscripts.length - 1]!;
     lines.push(`LAST_BOUNDARY_TAIL: "${lastRaw.slice(-90)}"`);
@@ -1374,12 +1373,55 @@ export interface WindowCoveragePayload {
   potentiallyMissedFacts: string[];
 }
 
-const COMMON_SENTENCE_STARTERS = new Set([
-  'tìm', 'để', 'ta', 'giả', 'xét', 'trong', 'khi', 'nếu', 'với', 'vậy', 'do', 'từ', 'cho',
-  'định', 'ví', 'bài', 'chương', 'phần', 'bước', 'tuy', 'nhưng', 'ngoài', 'hôm', 'nhóm',
-  'chúng', 'các', 'một', 'hai', 'ba', 'mọi', 'trên', 'dưới', 'theo', 'sau', 'trước',
-  'the', 'in', 'for', 'if', 'when', 'let', 'suppose', 'given', 'note', 'we', 'this',
-  'that', 'by', 'since', 'because', 'however', 'therefore', 'first', 'next', 'finally',
+function isMeaningfulTranscript(raw: string): boolean {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return false;
+  return /[\p{L}\p{N}]/u.test(cleaned);
+}
+
+const COMMON_NON_ENTITY_WORDS = new Set([
+  // Spoken Vietnamese pronouns, function words, fillers, and common non-entity nouns
+  'không', 'tui', 'tôi', 'mình', 'bạn', 'chúng', 'ta', 'nó', 'họ',
+  'cái', 'lỗi', 'gọi', 'nguyên', 'chi', 'hàm', 'khác',
+  'thì', 'là', 'đó', 'này', 'đây', 'kia', 'đấy', 'vậy', 'thế',
+  'rồi', 'xong', 'được', 'bị', 'phải', 'cần', 'muốn', 'nghĩ', 'thấy', 'biết',
+  'nhưng', 'tuy', 'mà', 'với', 'của', 'trong', 'ngoài', 'trên', 'dưới', 'trước', 'sau', 'giữa', 'theo',
+  'cho', 'về', 'để', 'khi', 'nếu', 'vì', 'do', 'từ', 'tại', 'bởi', 'nên', 'qua', 'đến', 'tới',
+  'hoặc', 'hay', 'và', 'cũng', 'còn', 'đều', 'chỉ', 'rất', 'quá', 'như', 'hơn', 'nhất',
+  'một', 'hai', 'ba', 'bốn', 'năm', 'mọi', 'tất', 'nhiều', 'ít', 'vài', 'các', 'những',
+  'phần', 'bước', 'mục', 'chương', 'bài', 'câu', 'ví', 'dụ', 'chú', 'ý', 'tóm', 'tắt', 'kết', 'luận',
+  'tìm', 'giả', 'xét', 'định', 'hôm', 'nhóm', 'việc', 'điều', 'cách', 'dùng', 'làm', 'xem', 'hãy',
+  'nhé', 'nha', 'ừ', 'ờ', 'à', 'ủa', 'ok', 'okay',
+  // Common English function & generic structure words
+  'the', 'a', 'an', 'in', 'on', 'at', 'to', 'for', 'of', 'by', 'from', 'with', 'about', 'into', 'as',
+  'if', 'when', 'while', 'where', 'let', 'suppose', 'given', 'assume', 'note', 'we', 'you', 'they',
+  'it', 'this', 'that', 'these', 'those', 'here', 'there', 'then', 'now',
+  'and', 'or', 'but', 'so', 'yet', 'since', 'because', 'however', 'therefore', 'thus', 'hence', 'also',
+  'first', 'second', 'third', 'next', 'finally', 'part', 'step', 'section', 'example', 'summary',
+  'conclusion', 'error', 'call', 'function', 'other', 'details', 'reason', 'cause',
+  'is', 'are', 'was', 'were', 'be', 'has', 'have', 'had', 'does', 'did', 'can', 'could', 'will', 'would', 'should',
+]);
+
+const CLAUSE_START_COMMON_WORDS = new Set([
+  // Vietnamese heading/bullet/callout starters that should only be filtered at clause/Markdown boundaries
+  'lưu', 'thuật', 'bảng', 'biểu', 'hình', 'sơ', 'đồ', 'cấu', 'trúc', 'giải', 'pháp',
+  'phân', 'tích', 'tổng', 'quan', 'hợp', 'nhận', 'kiểm', 'tra', 'thử', 'cài', 'đặt',
+  'khởi', 'tạo', 'cập', 'nhật', 'xử', 'lý', 'so', 'sánh', 'ưu', 'nhược', 'điểm',
+  'quyết', 'ứng', 'hệ', 'thống', 'dữ', 'liệu', 'trường', 'triển', 'khai', 'kế', 'hoạch',
+  'mô', 'tả', 'đặc', 'tính', 'nhiệm', 'vụ', 'yêu', 'cầu', 'mở', 'rộng', 'chọn', 'thêm',
+  'xóa', 'sửa', 'toán', 'chạy', 'trả', 'lời', 'hỏi', 'đáp', 'án', 'kiến', 'thức',
+  'nội', 'dung', 'khái', 'niệm', 'quy', 'tắc', 'nguy', 'cơ', 'rủi', 'ro', 'hạn', 'chót',
+  'người', 'phụ', 'trách', 'công', 'chứng', 'suy', 'ra', 'nhớ', 'tránh', 'tiếp', 'chuyển',
+  'biến', 'mảng', 'chuỗi', 'đỉnh', 'cạnh', 'nút', 'cây', 'vòng', 'lặp', 'kiện', 'giá', 'trị',
+  'quả', 'đầu', 'vào', 'tối', 'đa', 'thiểu', 'ngắn', 'lớn', 'nhỏ',
+  // English heading/bullet starters
+  'algorithm', 'overview', 'introduction', 'definition', 'theorem', 'lemma', 'proof',
+  'corollary', 'warning', 'important', 'tip', 'question', 'answer', 'reasoning',
+  'decision', 'decisions', 'action', 'actions', 'risk', 'risks', 'owner', 'deadline',
+  'result', 'results', 'output', 'input', 'examples', 'comparison', 'analysis',
+  'complexity', 'implementation', 'problem', 'solution', 'method', 'approach',
+  'using', 'check', 'use', 'add', 'update', 'remove', 'return', 'find', 'compute',
+  'create', 'define', 'compare', 'avoid', 'ensure', 'verify', 'keep', 'set', 'run',
 ]);
 
 export function normalizeForFactMatch(input: string): string {
@@ -1400,6 +1442,7 @@ export function normalizeForFactMatch(input: string): string {
 }
 
 export function extractSalientFacts(transcriptText: string): string[] {
+  const normalizedText = transcriptText.normalize('NFC');
   const claimed: Array<[number, number]> = [];
   const candidates: string[] = [];
   const seenNorm = new Set<string>();
@@ -1432,30 +1475,43 @@ export function extractSalientFacts(transcriptText: string): string[] {
         /\b\d{1,2}:\d{2}\b|\b\d{1,3}(?:[.,]\d{3})+\b|\b\d+(?:[./]\d+)?\s*(?:%|ms|s|h|hz|khz|mb|gb|bit|-bit)\b|\b\d{2,}(?:\.\d+)?\b/gi,
     },
     {
-      regex: /\b[a-z]+[A-Z][a-zA-Z0-9]*\b|\b[a-zA-Z]+_[a-zA-Z0-9_]+\b|\b[A-Z]{2,}[a-z0-9]*\b/g,
+      regex:
+        /(?<![\p{L}\p{N}_])(?:[a-z]+[A-Z][a-zA-Z0-9]*|[a-zA-Z]+_[a-zA-Z0-9_]+|[A-Z]{2,}[a-z0-9]*)(?![\p{L}\p{N}_])/gu,
+      filter: (m) => !COMMON_NON_ENTITY_WORDS.has(m[0]!.toLowerCase()),
     },
     {
-      regex: /\b\p{Lu}\p{Ll}{1,20}\b/gu,
+      regex: /(?<![\p{L}\p{N}_])\p{Lu}\p{Ll}{1,20}(?![\p{L}\p{N}_])/gu,
       filter: (m) => {
         const word = m[0]!;
-        const idx = m.index;
-        const before = transcriptText.slice(Math.max(0, idx - 3), idx);
-        const atSentenceStart = idx === 0 || /[.!?]\s*$/.test(before);
-        if (atSentenceStart && COMMON_SENTENCE_STARTERS.has(word.toLowerCase())) {
+        const lower = word.toLowerCase();
+        if (COMMON_NON_ENTITY_WORDS.has(lower)) {
           return false;
         }
-        return !COMMON_SENTENCE_STARTERS.has(word.toLowerCase());
+        const idx = m.index;
+        const after = normalizedText.slice(idx + word.length, idx + word.length + 10);
+        if (lower === 'lưu' && /^\s+ý(?![\p{L}\p{N}_])/iu.test(after)) {
+          return false;
+        }
+        const before = normalizedText.slice(Math.max(0, idx - 16), idx);
+        const atClauseStart =
+          idx === 0 ||
+          /(?:^|\n)\s*(?:#{1,6}\s+|[-*+>]\s+|\d+[.)]\s+)?(?:[*_~`"'(\[]\s*)*$/.test(before) ||
+          /(?:[.!?;:…—–]|(?:\*\*|__))\s*(?:[*_~`"'(\[]\s*)*$/.test(before);
+        if (atClauseStart && CLAUSE_START_COMMON_WORDS.has(lower)) {
+          return false;
+        }
+        return true;
       },
     },
   ];
 
   for (const { regex, filter } of patterns) {
-    let match: RegExpExecArray | null = regex.exec(transcriptText);
+    let match: RegExpExecArray | null = regex.exec(normalizedText);
     while (match !== null) {
       if (!filter || filter(match)) {
         tryAdd(match[0], match.index, match.index + match[0].length);
       }
-      match = regex.exec(transcriptText);
+      match = regex.exec(normalizedText);
     }
   }
 
@@ -1764,13 +1820,15 @@ export class LiveNoteSynthesisEngine {
     const parsed = parseAiPatchJson(raw.rawContent);
     let displayTranscript: string | null = null;
 
-    if (parsed.verbatimHeard.trim()) {
+    if (isMeaningfulTranscript(parsed.verbatimHeard)) {
       const heard = parsed.verbatimHeard.trim();
       const prevFinal = this.lastChunkFinalTranscript.get(input.lectureId) ?? '';
       const displayHeard =
         (prevFinal ? stitchOverlappingTranscript(prevFinal, heard) : heard) || heard;
       this.lastChunkFinalTranscript.set(input.lectureId, heard);
-      this.recentTranscripts.set(input.lectureId, [...transcripts, displayHeard].slice(-6));
+      if (!parsed.noLectureContent && isMeaningfulTranscript(displayHeard)) {
+        this.recentTranscripts.set(input.lectureId, [...transcripts, displayHeard].slice(-6));
+      }
       if (!parsed.noLectureContent) {
         this.coverageLedger.recordSegment(input.lectureId, {
           startMs: input.startMs,

@@ -74,6 +74,8 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     const courseStrip = el.querySelector('aside[aria-label="Course navigation"]') as HTMLElement;
     expect(courseStrip).not.toBeNull();
     expect(courseStrip.getAttribute('data-layout')).toBe('top-course-strip');
+    expect(courseStrip.textContent).toContain('Keyleaf');
+    expect(courseStrip.querySelector('[data-brand-logo="keyleaf"] svg path')).not.toBeNull();
 
     const courseTabs = courseStrip.querySelectorAll('[data-course-tab="true"]');
     expect(courseTabs.length).toBeGreaterThanOrEqual(2);
@@ -163,7 +165,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       outlineBtn.click();
     });
     const drawer = el.querySelector(
-      '[role="dialog"][aria-label="Lecture Notes"]',
+      '[role="dialog"][aria-label="Keyleaf"]',
     ) as HTMLElement;
     expect(drawer).not.toBeNull();
     expect(drawer.textContent).toContain('Sections');

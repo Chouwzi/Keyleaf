@@ -27,7 +27,7 @@ interface RawUxRulesFile {
   };
   tabletViewports: ReadonlyArray<TabletViewport>;
   approvedControlText: {
-    readonly appTitle: 'Lecture Notes';
+    readonly appTitle: 'Keyleaf';
     readonly emptyHeadline: 'Ready for your first lecture';
     readonly emptySubtitle: 'Your notes and audio stay saved on this tablet.';
     readonly emptyCourseHeadline: 'No lectures yet';

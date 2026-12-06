@@ -1,8 +1,9 @@
 import { useCallback, useState } from 'react';
-import type {
-  CapturePace,
-  FinalReviewDepth,
-  NoteSummaryStyle,
+import {
+  DEFAULT_NOTE_PREFERENCES,
+  type CapturePace,
+  type FinalReviewDepth,
+  type NoteSummaryStyle,
 } from '../shared/noteFormatting';
 import type { SelectOption } from '../ui-primitives';
 
@@ -30,12 +31,12 @@ export interface StudioPreferences {
 export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
   micSensitivity: 75,
   noiseSuppression: true,
-  capturePace: 'balanced',
+  capturePace: DEFAULT_NOTE_PREFERENCES.capturePace ?? 'balanced',
   autoRecordMeetings: true,
   saveLocalAudioBackup: false,
-  summaryStyle: 'auto',
-  customSummaryPrompt: '',
-  finalReviewDepth: 'thorough',
+  summaryStyle: DEFAULT_NOTE_PREFERENCES.summaryStyle,
+  customSummaryPrompt: DEFAULT_NOTE_PREFERENCES.customSummaryPrompt,
+  finalReviewDepth: DEFAULT_NOTE_PREFERENCES.finalReviewDepth,
 };
 
 const STORAGE_KEY = 'voicenote_studio_preferences_v1';

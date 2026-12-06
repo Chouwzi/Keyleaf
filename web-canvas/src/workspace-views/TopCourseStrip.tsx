@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { AppTheme, Course, Lecture, SearchHit } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { CustomButton, Icon, KeyleafLogo, Popover } from '../ui-primitives';
 
 export type TopCourseStripProps = Readonly<{
   courses: readonly Course[];
@@ -142,14 +142,7 @@ export function TopCourseStrip({
       }}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
-        <span className="flex shrink-0 items-center gap-2 pr-1 text-[14px] font-semibold tracking-tight">
-          <span
-            aria-hidden="true"
-            className="size-2 shrink-0 rounded-full"
-            style={{ backgroundColor: 'var(--accent)' }}
-          />
-          <span>Lecture Notes</span>
-        </span>
+        <KeyleafLogo size={22} className="pr-2" />
 
         <div className="flex items-center gap-1">
           {courses.map((course) => {
@@ -258,8 +251,9 @@ export function TopCourseStrip({
         <div
           role="region"
           aria-label="Search results"
-          className="absolute right-4 top-[54px] max-h-[68dvh] w-[368px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-xl p-2.5"
+          className="absolute right-4 top-[54px] w-[368px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-xl p-2.5"
           style={{
+            maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.68)',
             zIndex: 'var(--z-popover)',
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-hairline)',

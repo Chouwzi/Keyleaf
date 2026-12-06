@@ -5,9 +5,8 @@ import com.voicenote.core.model.BlockStatus
 import com.voicenote.core.model.BlockType
 import com.voicenote.core.model.CasCommitStatus
 import com.voicenote.core.model.SanitizedBlockMutation
-import com.voicenote.core.port.SettingsRepository
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
+import com.voicenote.core.testutil.FakeSettingsRepository
+import com.voicenote.core.testutil.InMemoryNotebookRepository
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -97,7 +96,7 @@ class LiveAiEndpointIntegrationTest {
 
     @Test
     fun liveConsolidationWithMediumModelCommitsViaCas() = runBlocking {
-        val repo = LecturePatchPipelineTest.InMemoryNotebookRepository()
+        val repo = InMemoryNotebookRepository()
         val course = repo.createCourse("Algorithms", "#2563EB", "Binary Search Tree, O(log n)")
         val lecture = repo.createLecture(course.id, "BST Lecture", "master.ogg")
 
@@ -126,12 +125,7 @@ class LiveAiEndpointIntegrationTest {
             "Binary search tree...",
         )
 
-        val settingsRepo = object : SettingsRepository {
-            private val flow = MutableStateFlow(settings)
-            override fun observeSettings(): Flow<AppSettings> = flow
-            override suspend fun getSettings(): AppSettings = flow.value
-            override suspend fun saveSettings(settings: AppSettings) { flow.value = settings }
-        }
+        val settingsRepo = FakeSettingsRepository(settings)
 
         val pipeline = LecturePatchPipeline(
             repository = repo,

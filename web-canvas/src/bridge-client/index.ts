@@ -19,3 +19,9 @@ export {
   subscribeAcousticSpectrum,
   type AcousticSpectrumFrame,
 } from './live-browser/acousticFeed';
+export {
+  getQaStreamState,
+  subscribeQaStream,
+  type QaStreamPhase,
+  type QaStreamState,
+} from './live-browser/pcTutorChat';

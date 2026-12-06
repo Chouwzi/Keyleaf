@@ -1,9 +1,6 @@
 package com.voicenote.app.bridge
 
 import com.voicenote.aipipeline.PipelineEvent
-import com.voicenote.app.testutil.FakeAiCompletionPort
-import com.voicenote.app.testutil.FakeSettingsRepository
-import com.voicenote.app.testutil.InMemoryNotebookRepository
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
 import com.voicenote.core.model.AudioStatusPayload
@@ -18,10 +15,12 @@ import com.voicenote.core.model.ExportMode
 import com.voicenote.core.model.Lecture
 import com.voicenote.core.model.LectureStatus
 import com.voicenote.core.model.PermissionStatus
-import com.voicenote.core.model.PlaybackProgress
 import com.voicenote.core.model.SanitizedBlockMutation
-import com.voicenote.core.port.LecturePlayer
 import com.voicenote.core.port.NotebookRepository
+import com.voicenote.core.testutil.FakeAiCompletionPort
+import com.voicenote.core.testutil.FakeLecturePlayer
+import com.voicenote.core.testutil.FakeSettingsRepository
+import com.voicenote.core.testutil.InMemoryNotebookRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -78,7 +77,6 @@ class WebBridgeTest {
         val platform = FakePlatformActions()
         val outbound = mutableListOf<BridgeEnvelope>()
         val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
-        val playAtCalls = mutableListOf<Triple<String, String, Long>>()
 
         val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
         val bridge = WebBridge(
@@ -93,10 +91,6 @@ class WebBridgeTest {
             pipelineEvents = pipelineEvents,
             scope = workScope,
             ioDispatcher = dispatcher,
-            playLectureAt = { lecId, path, ms ->
-                playAtCalls.add(Triple(lecId, path, ms))
-                player.playAtLecture(lecId, path, ms)
-            },
         )
         bridge.startObserving()
 
@@ -225,9 +219,9 @@ class WebBridgeTest {
         // 11. SeekAudio, TogglePlayPause(non-null), SetPlaybackSpeed, TogglePlayPause(null -> stop!)
         send(BridgeMessageType.SEEK_AUDIO, payload = buildJsonObject { put("lectureId", lectureId); put("positionMs", 4_200L) })
         advanceUntilIdle()
-        assertEquals(1, playAtCalls.size)
-        assertEquals(lectureId, playAtCalls[0].first)
-        assertEquals(4_200L, playAtCalls[0].third)
+        assertEquals(1, player.playAtCalls.size)
+        assertEquals(lectureId, player.playAtCalls[0].first)
+        assertEquals(4_200L, player.playAtCalls[0].third)
 
         send(BridgeMessageType.SET_PLAYBACK_SPEED, payload = buildJsonObject { put("speed", 1.5f) })
         advanceUntilIdle()
@@ -336,7 +330,6 @@ class WebBridgeTest {
         val platform = FakePlatformActions()
         val outbound = mutableListOf<BridgeEnvelope>()
         val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 8)
-        val playAtCalls = mutableListOf<Triple<String, String, Long>>()
 
         val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
         val bridge = WebBridge(
@@ -351,10 +344,6 @@ class WebBridgeTest {
             pipelineEvents = pipelineEvents,
             scope = workScope,
             ioDispatcher = dispatcher,
-            playLectureAt = { lecId, path, ms ->
-                playAtCalls.add(Triple(lecId, path, ms))
-                player.playAtLecture(lecId, path, ms)
-            },
         )
         bridge.startObserving()
 
@@ -421,8 +410,9 @@ class WebBridgeTest {
             ),
         )
         advanceUntilIdle()
-        assertEquals(1, playAtCalls.size)
-        assertEquals(0L, playAtCalls[0].third)
+        assertEquals(1, player.playAtCalls.size)
+        assertEquals(activeLectureId, player.playAtCalls[0].first)
+        assertEquals(0L, player.playAtCalls[0].third)
         bridge.stopObserving()
     }
 
@@ -543,7 +533,7 @@ class WebBridgeTest {
         val activeId = capture.activeLectureId()!!
 
         // Case 3: StartLecture while already capturing must NOT stop active playback
-        player.playAt("/tmp/other.ogg", 1_000L)
+        player.playAt("other-lecture", "/tmp/other.ogg", 1_000L)
         val stopsBeforeRejectedStart = player.stopCalls
         bridge.onRawMessage(
             wireJson.encodeToString(
@@ -1026,39 +1016,6 @@ class WebBridgeTest {
         override fun getString(key: String): String? = map[key]
         override fun putString(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
-        }
-    }
-
-    private class FakeLecturePlayer : LecturePlayer {
-        private val flow = MutableStateFlow(PlaybackProgress())
-        override val progressFlow: StateFlow<PlaybackProgress> = flow
-        var stopCalls = 0
-        var toggleCalls = 0
-
-        fun playAtLecture(lectureId: String, audioPath: String, startMs: Long) {
-            flow.value = flow.value.copy(lectureId = lectureId, positionMs = startMs, durationMs = 60_000L, isPlaying = true)
-        }
-
-        override fun playAt(audioPath: String, startMs: Long) {
-            flow.value = flow.value.copy(lectureId = "playing", positionMs = startMs, durationMs = 60_000L, isPlaying = true)
-        }
-
-        override fun togglePlayPause() {
-            toggleCalls++
-            flow.value = flow.value.copy(isPlaying = !flow.value.isPlaying)
-        }
-
-        override fun seekTo(ms: Long) {
-            flow.value = flow.value.copy(positionMs = ms)
-        }
-
-        override fun setPlaybackSpeed(speed: Float) {
-            flow.value = flow.value.copy(speed = speed)
-        }
-
-        override fun stop() {
-            stopCalls++
-            flow.value = PlaybackProgress(lectureId = null, positionMs = 0L, durationMs = 0L, isPlaying = false, speed = flow.value.speed)
         }
     }
 

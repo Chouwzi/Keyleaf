@@ -4,7 +4,7 @@ import android.app.ApplicationExitInfo
 import com.voicenote.app.bridge.KeyValueStorage
 import com.voicenote.app.bridge.SessionStateStore
 import com.voicenote.app.service.CaptureNotificationCopy
-import com.voicenote.app.testutil.InMemoryNotebookRepository
+import com.voicenote.core.testutil.InMemoryNotebookRepository
 import com.voicenote.app.worker.OutboxDrainScheduler
 import com.voicenote.core.model.Lecture
 import com.voicenote.core.model.LectureStatus

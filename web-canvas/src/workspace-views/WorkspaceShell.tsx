@@ -14,6 +14,7 @@ import {
 } from '../bridge-client';
 import type { QaCitation } from '../bridge-client/transport';
 import { formatTimestampMs, LivingEditor, type EditorMode } from '../living-editor';
+import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import { CustomDialog, SegmentedControl } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
@@ -60,6 +61,7 @@ function useMediaMinWidth(minWidthPx: number, ssrFallback: boolean): boolean {
 export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const state = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
   const { preferences, savePreferences } = useStudioPreferences();
+  useVisualViewportHeight();
 
   const isWide = useMediaMinWidth(960, true);
   const isDesktop = useMediaMinWidth(1280, false);
@@ -353,8 +355,9 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   return (
     <div
       ref={shellRootRef}
-      className="flex h-dvh w-full flex-col overflow-hidden"
+      className="flex w-full flex-col overflow-hidden"
       style={{
+        height: 'var(--vn-viewport-height, 100dvh)',
         backgroundColor: 'var(--bg-canvas)',
         color: 'var(--text-primary)',
         paddingTop: 'env(safe-area-inset-top)',
@@ -735,7 +738,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             onUndoEdit={handleUndoQaEdit}
             onClearChat={(lectureId) => bridge.clearLectureQa(lectureId)}
             onSelectCitation={handleSelectCitation}
-            className="max-h-[65dvh]"
+            className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}
       </CustomDialog>

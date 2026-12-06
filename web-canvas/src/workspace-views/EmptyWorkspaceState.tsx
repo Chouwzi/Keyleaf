@@ -1,5 +1,5 @@
 import type { AppTheme } from '../bridge-client/types';
-import { CustomButton } from '../ui-primitives';
+import { CustomButton, KeyleafLogo } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 
 export interface EmptyWorkspaceStateProps {
@@ -39,6 +39,7 @@ export function EmptyWorkspaceState({
     return (
       <div className="flex flex-1 items-center justify-center px-6">
         <section className="flex max-w-[400px] flex-col items-center text-center">
+          <KeyleafLogo size={36} showWordmark={false} decorative className="mb-4" />
           <h1 className="m-0 text-[24px] font-semibold leading-[1.25] text-balance">
             No lectures yet
           </h1>
@@ -57,6 +58,7 @@ export function EmptyWorkspaceState({
   return (
     <div className="flex flex-1 items-center justify-center px-6">
       <section className="flex max-w-[420px] flex-col items-center text-center">
+        <KeyleafLogo size={30} className="mb-5" />
         <h1 className="m-0 text-[24px] font-semibold leading-[1.25] text-balance">
           Ready for your first lecture
         </h1>
@@ -65,6 +67,12 @@ export function EmptyWorkspaceState({
           style={{ color: 'var(--text-secondary)' }}
         >
           Your notes and audio stay saved on this tablet.
+        </p>
+        <p
+          className="m-0 mt-1 text-[13px] leading-[1.5]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Spoken flow, living clarity.
         </p>
         {onNewCourse ? (
           <div className="mt-6">

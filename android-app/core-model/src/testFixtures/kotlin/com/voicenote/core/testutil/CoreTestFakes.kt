@@ -1,4 +1,4 @@
-package com.voicenote.app.testutil
+package com.voicenote.core.testutil
 
 import com.voicenote.core.model.AiRawResponse
 import com.voicenote.core.model.AppSettings
@@ -16,15 +16,18 @@ import com.voicenote.core.model.LectureSnapshot
 import com.voicenote.core.model.LectureStatus
 import com.voicenote.core.model.NoteBlock
 import com.voicenote.core.model.PatchCommitResult
+import com.voicenote.core.model.PlaybackProgress
 import com.voicenote.core.model.SanitizedBlockMutation
 import com.voicenote.core.model.SearchHit
 import com.voicenote.core.port.AiCompletionPort
+import com.voicenote.core.port.LecturePlayer
 import com.voicenote.core.port.NotebookRepository
 import com.voicenote.core.port.SettingsRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
-class FakeSettingsRepository(initial: AppSettings) : SettingsRepository {
+class FakeSettingsRepository(initial: AppSettings = AppSettings()) : SettingsRepository {
     private val flow = MutableStateFlow(initial)
     override fun observeSettings(): Flow<AppSettings> = flow
     override suspend fun getSettings(): AppSettings = flow.value
@@ -58,6 +61,48 @@ class FakeAiCompletionPort(
     ): AiRawResponse = onConsolidate(systemPrompt, draftsJson)
 
     override suspend fun testConnection(settings: AppSettings): EndpointHealth = onTest(settings)
+}
+
+class FakeLecturePlayer : LecturePlayer {
+    private val flow = MutableStateFlow(PlaybackProgress())
+    override val progressFlow: StateFlow<PlaybackProgress> = flow
+    val playAtCalls = mutableListOf<Triple<String, String, Long>>()
+    var stopCalls = 0
+    var toggleCalls = 0
+
+    override fun playAt(lectureId: String, audioPath: String, startMs: Long) {
+        playAtCalls.add(Triple(lectureId, audioPath, startMs))
+        flow.value = flow.value.copy(
+            lectureId = lectureId,
+            positionMs = startMs,
+            durationMs = 60_000L,
+            isPlaying = true,
+        )
+    }
+
+    override fun togglePlayPause() {
+        toggleCalls++
+        flow.value = flow.value.copy(isPlaying = !flow.value.isPlaying)
+    }
+
+    override fun seekTo(ms: Long) {
+        flow.value = flow.value.copy(positionMs = ms)
+    }
+
+    override fun setPlaybackSpeed(speed: Float) {
+        flow.value = flow.value.copy(speed = speed)
+    }
+
+    override fun stop() {
+        stopCalls++
+        flow.value = PlaybackProgress(
+            lectureId = null,
+            positionMs = 0L,
+            durationMs = 0L,
+            isPlaying = false,
+            speed = flow.value.speed,
+        )
+    }
 }
 
 class InMemoryNotebookRepository : NotebookRepository {
