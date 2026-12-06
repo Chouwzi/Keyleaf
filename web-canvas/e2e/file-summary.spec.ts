@@ -1,6 +1,8 @@
-import { expect, test } from '@playwright/test';
+import { createServer, request } from 'node:http';
+import { expect, test, type Page } from '@playwright/test';
+import { FILE_SUMMARY_PATH, FILE_SUMMARY_STREAM, type FileSummaryEvent } from '../src/shared/fileSummary.ts';
 
-test('imports files from Export, retries failures, and preserves the existing notes', async ({ page }) => {
+async function seedSession(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const key = 'voicenote:pc:notebook:v1';
     if (localStorage.getItem(key)) return;
@@ -18,6 +20,10 @@ test('imports files from Export, retries failures, and preserves the existing no
       },
     }));
   });
+}
+
+test('imports files from Export, retries failures, and preserves the existing notes', async ({ page }) => {
+  await seedSession(page);
   const uploads: string[] = [];
   await page.route('**/__file_summary', (route) => {
     const extension = route.request().headers()['x-keyleaf-file-extension'] ?? '';
@@ -82,4 +88,77 @@ test('imports files from Export, retries failures, and preserves the existing no
   await expect(main.getByText('Original note kept')).toBeVisible();
   await expect(main.getByText('Canceled note')).toHaveCount(0);
   expect(canceledUploads).toEqual(['pdf']);
+});
+
+test('shows live PDF and video progress before the summaries finish', async ({ page, baseURL }) => {
+  test.setTimeout(45_000);
+  if (!baseURL) throw new Error('Expected a local web URL.');
+  const appOrigin = new URL(baseURL).origin;
+  let finishPdf!: () => void;
+  let finishVideo!: () => void;
+  const pdfReady = new Promise<void>((resolve) => { finishPdf = resolve; });
+  const videoReady = new Promise<void>((resolve) => { finishVideo = resolve; });
+  const proxy = createServer((req, res) => {
+    if (req.url !== FILE_SUMMARY_PATH) {
+      const target = new URL(req.url ?? '/', appOrigin);
+      if (target.origin !== appOrigin) {
+        res.writeHead(400).end();
+        return;
+      }
+      const upstream = request(target, { method: req.method, headers: { ...req.headers, host: target.host } }, (result) => {
+        res.writeHead(result.statusCode ?? 502, result.headers);
+        result.pipe(res);
+      });
+      upstream.on('error', () => res.destroy());
+      req.pipe(upstream);
+      return;
+    }
+    req.resume();
+    req.once('end', () => {
+      const video = req.headers['x-keyleaf-file-extension'] === 'mp4';
+      const event: FileSummaryEvent = video
+        ? { type: 'progress', progress: { stage: 'extracting', percent: 38 } }
+        : { type: 'progress', progress: { stage: 'summarizing' } };
+      res.writeHead(200, { 'Content-Type': FILE_SUMMARY_STREAM, 'X-Content-Type-Options': 'nosniff' });
+      res.write(JSON.stringify(event) + '\n');
+      void (video ? videoReady : pdfReady).then(() => {
+        const summary: FileSummaryEvent = {
+          type: 'result', summary: { overview: video ? 'Video audio summary' : 'PDF summary', points: [] },
+        };
+        if (!res.destroyed) res.end(JSON.stringify(summary) + '\n');
+      });
+    });
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = proxy.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a browser test port.');
+    await seedSession(page);
+    await page.goto('http://127.0.0.1:' + address.port + '/?live=1');
+    await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+    await page.getByRole('button', { name: 'Up File and Video' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
+    await dialog.locator('input[type=file]').setInputFiles([
+      { name: 'lecture.pdf', mimeType: 'application/pdf', buffer: Buffer.from('pdf') },
+      { name: 'lecture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video') },
+    ]);
+    await dialog.getByRole('button', { name: 'Summarize' }).click();
+    const pdfProgress = dialog.getByRole('progressbar', { name: 'Gemini is summarizing: lecture.pdf' });
+    await expect(pdfProgress).toBeVisible();
+    await expect(pdfProgress).not.toHaveAttribute('value');
+    await expect(dialog.getByText('Queued', { exact: true })).toBeVisible();
+    finishPdf();
+    const videoProgress = dialog.getByRole('progressbar', { name: 'Extracting audio: lecture.mp4' });
+    await expect(videoProgress).toHaveAttribute('value', '38');
+    await expect(dialog.getByText('Extracting audio · 38%')).toBeVisible();
+    finishVideo();
+    await expect(dialog.getByText('Added to notes', { exact: true })).toHaveCount(2);
+  } finally {
+    finishPdf();
+    finishVideo();
+    await new Promise<void>((resolve) => {
+      proxy.close(() => resolve());
+      proxy.closeAllConnections();
+    });
+  }
 });

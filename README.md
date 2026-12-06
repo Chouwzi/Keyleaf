@@ -38,12 +38,21 @@ bun run dev
 ### Summarize a File or Video
 
 Open a session in the local web app, then choose **Export → Up File and Video**.
-Select up to 10 Word (.doc or .docx), PDF, audio, or video files, up to 50 MB per
-file. **Summarize** sends the selected files to Gemini and adds the Vietnamese
-summaries to the session's notes. The notes are saved locally.
+Select up to 10 files. Word (.doc or .docx), PDF, and audio files can be up to
+50 MB each. Videos can be up to 2 GB each. Keyleaf extracts video audio on
+the local server and sends only the compressed audio to Gemini. A video
+without audio or with more than 50 MB of extracted audio needs a different
+or shorter source.
+
+**Summarize** shows upload, audio extraction when applicable, and summary
+stages for each file. Gemini's stage stays active until it responds. The
+Vietnamese summaries are added to the session's notes and saved locally.
 
 To enable uploads, copy .env.example to .env at the repository root, set
 GEMINI_API_KEY to your Google AI Studio key, and restart the local web server.
+For video files, install FFmpeg and FFprobe on the machine running Keyleaf.
+Put both on PATH, or set KEYLEAF_FFMPEG_PATH and KEYLEAF_FFPROBE_PATH in .env
+to the full paths of the executables. Restart the local web server after setup.
 
 ### Unified Verification Harness (Local & CI)
 ```bash

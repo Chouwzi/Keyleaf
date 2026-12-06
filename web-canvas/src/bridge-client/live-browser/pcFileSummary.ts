@@ -1,34 +1,105 @@
 import {
   FILE_SUMMARY_PATH,
+  FILE_SUMMARY_STREAM,
   readFileSummary,
+  readFileSummaryProgress,
   summaryFileExtension,
   validateSummaryFile,
+  type FileSummary,
+  type FileSummaryEvent,
+  type FileSummaryProgress,
 } from '../../shared/fileSummary';
 import type { SanitizedPcOp } from './pcAiPipeline';
 
 const FAILURE_MESSAGE = 'Could not summarize this file. Please try again.';
+const STAGES: FileSummaryProgress['stage'][] = ['uploading', 'preparing', 'extracting', 'summarizing', 'saving'];
 
-export async function summarizeFileAsNotes(file: File, signal: AbortSignal): Promise<SanitizedPcOp[]> {
+function requestSummary(
+  file: File,
+  signal: AbortSignal,
+  onProgress?: (progress: FileSummaryProgress) => void,
+): Promise<FileSummary> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let cursor = 0;
+    let summary: FileSummary | null = null;
+    let error: string | undefined;
+    let currentStage = 0;
+    const report = (progress: FileSummaryProgress) => {
+      const stage = STAGES.indexOf(progress.stage);
+      if (signal.aborted || stage < currentStage) return;
+      currentStage = stage;
+      onProgress?.(progress);
+    };
+    const abort = () => xhr.abort();
+    const isStream = () => xhr.getResponseHeader('content-type')?.startsWith(FILE_SUMMARY_STREAM);
+    const consume = () => {
+      if (!isStream()) return;
+      const data = xhr.responseText;
+      for (let end = data.indexOf('\n', cursor); end !== -1; end = data.indexOf('\n', cursor)) {
+        const line = data.slice(cursor, end);
+        cursor = end + 1;
+        try {
+          const event = JSON.parse(line) as FileSummaryEvent;
+          if (event.type === 'progress') {
+            const progress = readFileSummaryProgress(event.progress);
+            if (progress) report(progress);
+          }
+          if (event.type === 'result') summary = readFileSummary(event.summary);
+          if (event.type === 'error') error = event.error;
+        } catch {
+          error = FAILURE_MESSAGE;
+        }
+      }
+    };
+
+    xhr.open('POST', FILE_SUMMARY_PATH);
+    xhr.setRequestHeader('Accept', FILE_SUMMARY_STREAM);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Keyleaf-File-Extension', summaryFileExtension(file.name));
+    xhr.setRequestHeader('X-Keyleaf-File-Kind', file.type.startsWith('audio/') ? 'audio' : 'auto');
+    xhr.upload.onprogress = (event) => {
+      const percent = event.lengthComputable && event.total > 0
+        ? Math.min(100, Math.floor(100 * event.loaded / event.total))
+        : null;
+      report({ stage: 'uploading', percent });
+    };
+    xhr.upload.onload = () => report({ stage: 'preparing' });
+    xhr.onprogress = consume;
+    xhr.onload = () => {
+      if (isStream()) {
+        consume();
+      } else {
+        try {
+          const body: unknown = JSON.parse(xhr.responseText);
+          summary = readFileSummary(body);
+          const message = (body as { error?: unknown } | null)?.error;
+          if (typeof message === 'string') error = message;
+        } catch {
+          error = FAILURE_MESSAGE;
+        }
+      }
+      if (!error && summary && xhr.status >= 200 && xhr.status < 300) resolve(summary);
+      else reject(new Error(error ?? FAILURE_MESSAGE));
+    };
+    xhr.onerror = () => reject(new Error(FAILURE_MESSAGE));
+    xhr.onabort = () => reject(signal.reason ?? new DOMException('Upload canceled.', 'AbortError'));
+    xhr.onloadend = () => signal.removeEventListener('abort', abort);
+    signal.addEventListener('abort', abort, { once: true });
+    xhr.send(file);
+  });
+}
+
+export async function summarizeFileAsNotes(
+  file: File,
+  signal: AbortSignal,
+  onProgress?: (progress: FileSummaryProgress) => void,
+): Promise<SanitizedPcOp[]> {
   const validation = validateSummaryFile(file);
   if (validation) throw new Error(validation);
 
-  const response = await fetch(FILE_SUMMARY_PATH, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-Keyleaf-File-Extension': summaryFileExtension(file.name),
-      'X-Keyleaf-File-Kind': file.type.startsWith('audio/') ? 'audio' : 'auto',
-    },
-    body: file,
-    signal,
-  });
-  const result: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    const message = (result as { error?: unknown } | null)?.error;
-    throw new Error(typeof message === 'string' ? message : FAILURE_MESSAGE);
-  }
-  const summary = readFileSummary(result);
-  if (!summary) throw new Error(FAILURE_MESSAGE);
+  const summary = await requestSummary(file, signal, onProgress);
 
   const name = file.name.replace(/[^\p{L}\p{N} ._()-]/gu, ' ').trim().slice(0, 160);
   const append = (type: 'h2' | 'paragraph' | 'bullet', contentMd: string): SanitizedPcOp => ({

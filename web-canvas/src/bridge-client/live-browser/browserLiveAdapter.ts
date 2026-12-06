@@ -38,6 +38,7 @@ import {
 } from './pcStorage';
 import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './pcTutorChat';
 import { summarizeFileAsNotes } from './pcFileSummary';
+import type { FileSummaryProgress } from '../../shared/fileSummary';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
 const PASS2_COOLDOWN_MS = 25_000;
@@ -161,12 +162,18 @@ export class BrowserLiveAdapter implements TransportPort {
     return true;
   }
 
-  async importLectureFile(lectureId: string, file: File, signal: AbortSignal): Promise<void> {
+  async importLectureFile(
+    lectureId: string,
+    file: File,
+    signal: AbortSignal,
+    onProgress?: (progress: FileSummaryProgress) => void,
+  ): Promise<void> {
     const lectureExists = () => this.store.getLectures().some((lecture) => lecture.id === lectureId);
     if (!lectureExists()) throw new Error('This session is no longer available.');
-    const notes = await summarizeFileAsNotes(file, signal);
+    const notes = await summarizeFileAsNotes(file, signal, onProgress);
     signal.throwIfAborted();
     if (this.disposed || !lectureExists()) throw new Error('This session is no longer available.');
+    onProgress?.({ stage: 'saving' });
     this.commitSanitizedOps(lectureId, notes, { renameSession: false });
   }
   getCaptureMode(): AudioCaptureMode {

@@ -1,7 +1,36 @@
 export const FILE_SUMMARY_PATH = '/__file_summary';
+export const FILE_SUMMARY_STREAM = 'application/x-ndjson';
 export const MAX_SUMMARY_FILE_BYTES = 50 * 1024 * 1024;
+export const MAX_SUMMARY_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_SUMMARY_FILES = 10;
 export const SUMMARY_FILE_SIZE_MESSAGE = 'Choose a file that is 50 MB or smaller.';
+export const SUMMARY_VIDEO_SIZE_MESSAGE = 'Choose a video that is 2 GB or smaller.';
+
+export type FileSummaryProgress =
+  | { stage: 'uploading' | 'extracting'; percent: number | null }
+  | { stage: 'preparing' | 'summarizing' | 'saving' };
+
+export type FileSummaryEvent =
+  | { type: 'progress'; progress: FileSummaryProgress }
+  | { type: 'result'; summary: FileSummary }
+  | { type: 'error'; error: string };
+
+export function readFileSummaryProgress(value: unknown): FileSummaryProgress | null {
+  if (!value || typeof value !== 'object') return null;
+  const { stage, percent } = value as { stage?: unknown; percent?: unknown };
+  switch (stage) {
+    case 'uploading':
+    case 'extracting':
+      return percent === null || (typeof percent === 'number' && Number.isFinite(percent) &&
+        percent >= 0 && percent <= 100) ? { stage, percent } : null;
+    case 'preparing':
+    case 'summarizing':
+    case 'saving':
+      return { stage };
+    default:
+      return null;
+  }
+}
 
 type FileFormat = { type: 'document' | 'audio' | 'video'; mimeType: string };
 
@@ -19,6 +48,9 @@ const fileFormats = new Map<string, FileFormat>([
   ['aiff', { type: 'audio', mimeType: 'audio/aiff' }],
   ['mp4', { type: 'video', mimeType: 'video/mp4' }],
   ['mov', { type: 'video', mimeType: 'video/mov' }],
+  ['m4v', { type: 'video', mimeType: 'video/mp4' }],
+  ['mkv', { type: 'video', mimeType: 'video/x-matroska' }],
+  ['3gp', { type: 'video', mimeType: 'video/3gpp' }],
   ['webm', { type: 'video', mimeType: 'video/webm' }],
   ['avi', { type: 'video', mimeType: 'video/avi' }],
   ['mpeg', { type: 'video', mimeType: 'video/mpeg' }],
@@ -38,11 +70,15 @@ export function summaryFileFormat(extension: string, isWebmAudio: boolean): File
   return fileFormats.get(extension);
 }
 
-export function validateSummaryFile(file: Pick<File, 'name' | 'size'>): string | null {
-  if (!summaryFileFormat(summaryFileExtension(file.name), false)) {
+export function validateSummaryFile(file: Pick<File, 'name' | 'size' | 'type'>): string | null {
+  const format = summaryFileFormat(summaryFileExtension(file.name), file.type.startsWith('audio/'));
+  if (!format) {
     return 'Choose a supported Word, PDF, audio, or video file.';
   }
   if (file.size === 0) return 'This file is empty.';
+  if (format.type === 'video') {
+    return file.size > MAX_SUMMARY_VIDEO_BYTES ? SUMMARY_VIDEO_SIZE_MESSAGE : null;
+  }
   if (file.size > MAX_SUMMARY_FILE_BYTES) return SUMMARY_FILE_SIZE_MESSAGE;
   return null;
 }

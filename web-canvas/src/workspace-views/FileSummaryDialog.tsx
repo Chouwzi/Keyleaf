@@ -4,6 +4,7 @@ import {
   MAX_SUMMARY_FILES,
   SUMMARY_FILE_ACCEPT,
   validateSummaryFile,
+  type FileSummaryProgress,
 } from '../shared/fileSummary';
 import { CustomButton, CustomDialog, Icon } from '../ui-primitives';
 
@@ -19,10 +20,19 @@ interface FileSummaryDialogProps {
   onClose: () => void;
 }
 
+const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
+  uploading: 'Uploading to Keyleaf',
+  preparing: 'Preparing file',
+  extracting: 'Extracting audio',
+  summarizing: 'Gemini is summarizing',
+  saving: 'Saving notes',
+};
+
 export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialogProps) {
   const [files, setFiles] = useState<SelectedFile[]>([]);
   const [selectionError, setSelectionError] = useState('');
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [progress, setProgress] = useState<FileSummaryProgress | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
@@ -51,9 +61,12 @@ export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialo
         if (controller.signal.aborted) break;
         if (item.saved || validateSummaryFile(item.file)) continue;
         setActiveIndex(index);
+        setProgress({ stage: 'uploading', percent: null });
         let error: string | null = null;
         try {
-          await bridge.importLectureFile(lecture.id, item.file, controller.signal);
+          await bridge.importLectureFile(lecture.id, item.file, controller.signal, (update) => {
+            if (!controller.signal.aborted) setProgress(update);
+          });
         } catch (cause) {
           if (controller.signal.aborted) break;
           error = cause instanceof Error && cause.name !== 'TypeError'
@@ -66,6 +79,7 @@ export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialo
     } finally {
       request.current = null;
       setActiveIndex(null);
+      setProgress(null);
     }
   };
 
@@ -108,27 +122,44 @@ export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialo
           Choose Files
         </CustomButton>
         <p className="m-0 text-sm text-[var(--text-secondary)]">
-          Word, PDF, audio, or video. Up to 10 files, 50 MB each. Files are sent to Gemini for summarization.
+          Up to 10 files. Word, PDF, and audio can be up to 50 MB each. Videos can be up to 2 GB.
+          Keyleaf extracts video audio on this computer and sends only the audio to Gemini.
         </p>
         {selectionError ? <p role="alert" className="m-0 text-sm">{selectionError}</p> : null}
         {files.length ? (
           <ul className="m-0 list-none divide-y divide-[var(--border-hairline)] p-0">
-            {files.map((item, index) => (
-              <li key={index} className="flex flex-col gap-0.5 py-2 text-sm">
-                <span className="break-all font-medium">{item.file.name}</span>
-                <span
-                  role={item.error && activeIndex !== index ? 'alert' : undefined}
-                  className={item.error && activeIndex !== index
-                    ? 'text-[var(--danger-text)]' : 'text-[var(--text-secondary)]'}
-                >
-                  {activeIndex === index ? 'Summarizing…' : item.saved ? 'Added to notes' : item.error ?? 'Ready'}
-                </span>
-              </li>
-            ))}
+            {files.map((item, index) => {
+              const activeProgress = activeIndex === index ? progress : null;
+              const stage = activeProgress ? PROGRESS_LABELS[activeProgress.stage] : undefined;
+              const percent = activeProgress && 'percent' in activeProgress ? activeProgress.percent : null;
+              const error = activeProgress ? null : item.error;
+              return (
+                <li key={index} className="flex flex-col gap-1 py-2 text-sm">
+                  <span className="break-all font-medium">{item.file.name}</span>
+                  <span
+                    role={error ? 'alert' : undefined}
+                    className={error ? 'text-[var(--danger-text)]' : 'text-[var(--text-secondary)]'}
+                  >
+                    {stage ?? (item.saved ? 'Added to notes' : error ?? (isWorking ? 'Queued' : 'Ready'))}
+                    {percent !== null ? ' · ' + percent + '%' : null}
+                  </span>
+                  {stage ? (
+                    <progress
+                      className="h-1.5 w-full accent-[var(--accent)]"
+                      aria-label={stage + ': ' + item.file.name}
+                      max={100}
+                      value={percent ?? undefined}
+                    />
+                  ) : null}
+                </li>
+              );
+            })}
           </ul>
         ) : null}
         <div role="status" className="text-sm text-[var(--text-secondary)]">
-          {isWorking ? 'Gemini is reading your file.' : savedCount > 0 ? savedCount + ' added to notes.' : ''}
+          {progress && activeIndex !== null
+            ? PROGRESS_LABELS[progress.stage] + ': ' + files[activeIndex]?.file.name
+            : savedCount > 0 ? savedCount + ' added to notes.' : ''}
         </div>
       </div>
     </CustomDialog>

@@ -1,6 +1,7 @@
 import { clearSavedAnchor, readSavedAnchor, writeSavedAnchor } from './anchorStorage';
 import { BrowserMockAdapter } from './browserMockAdapter';
 import { BrowserLiveAdapter } from './live-browser/browserLiveAdapter';
+import type { FileSummaryProgress } from '../shared/fileSummary';
 import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from './transport';
 import type {
   AppSettings,
@@ -498,9 +499,14 @@ export class NativeBridge {
     return Boolean(this.transport.importLectureFile);
   }
 
-  async importLectureFile(lectureId: string, file: File, signal: AbortSignal): Promise<void> {
+  async importLectureFile(
+    lectureId: string,
+    file: File,
+    signal: AbortSignal,
+    onProgress?: (progress: FileSummaryProgress) => void,
+  ): Promise<void> {
     if (!this.transport.importLectureFile) throw new Error('File summaries are unavailable here.');
-    await this.transport.importLectureFile(lectureId, file, signal);
+    await this.transport.importLectureFile(lectureId, file, signal, onProgress);
   }
 
   setCaptureMode(mode: AudioCaptureMode): void {

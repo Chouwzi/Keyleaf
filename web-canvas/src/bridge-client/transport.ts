@@ -1,4 +1,5 @@
 import type { KotlinToWebMessage, WebToKotlinMessage } from './types';
+import type { FileSummaryProgress } from '../shared/fileSummary';
 
 export type AudioCaptureMode = 'mic' | 'meeting';
 
@@ -46,7 +47,12 @@ export interface TransportPort {
   dispose?(): void;
   polishLecture?(lectureId: string): Promise<boolean>;
   rebuildLectureFromAudio?(lectureId: string): Promise<boolean>;
-  importLectureFile?(lectureId: string, file: File, signal: AbortSignal): Promise<void>;
+  importLectureFile?(
+    lectureId: string,
+    file: File,
+    signal: AbortSignal,
+    onProgress?: (progress: FileSummaryProgress) => void,
+  ): Promise<void>;
   supportsLectureQa?(): boolean;
   getLectureQaTurns?(lectureId: string): QaTurn[];
   askLectureQuestion?(lectureId: string, question: string): Promise<QaTurn[]>;

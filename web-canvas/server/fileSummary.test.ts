@@ -1,13 +1,29 @@
-import { createServer, type Server } from 'node:http';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { openAsBlob } from 'node:fs';
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { createServer, request, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FILE_SUMMARY_PATH } from '../src/shared/fileSummary.ts';
+import {
+  FILE_SUMMARY_PATH,
+  FILE_SUMMARY_STREAM,
+  MAX_SUMMARY_FILE_BYTES,
+  MAX_SUMMARY_VIDEO_BYTES,
+} from '../src/shared/fileSummary.ts';
 import { createFileSummaryMiddleware } from './fileSummary.ts';
+import type { VideoAudioTools } from './videoAudio.ts';
 
 const summary = { overview: 'Sample lecture', points: ['First takeaway'] };
 let server: Server | undefined;
 
-async function listen(fetchImpl: typeof fetch, key: string | undefined = 'test-key'): Promise<string> {
-  const middleware = createFileSummaryMiddleware(key, fetchImpl);
+const ffmpeg = process.env.KEYLEAF_FFMPEG_PATH ?? 'ffmpeg';
+const ffprobe = process.env.KEYLEAF_FFPROBE_PATH ?? 'ffprobe';
+const hasMediaTools = [ffmpeg, ffprobe].every((tool) =>
+  spawnSync(tool, ['-version'], { stdio: 'ignore', timeout: 5_000 }).status === 0);
+
+async function listen(fetchImpl: typeof fetch, tools: VideoAudioTools = { ffmpeg, ffprobe }): Promise<string> {
+  const middleware = createFileSummaryMiddleware('test-key', fetchImpl, tools);
   const localServer = createServer((req, res) => middleware(req, res, () => {
     res.writeHead(404).end();
   }));
@@ -29,7 +45,6 @@ describe('file summary middleware', () => {
     ['docx', 'document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
     ['pdf', 'document', 'application/pdf'],
     ['wav', 'audio', 'audio/wav'],
-    ['mp4', 'video', 'video/mp4'],
   ])('sends %s to Gemini as %s and returns only the summary', async (extension, type, mime) => {
     const upstream = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
       status: 'completed',
@@ -56,6 +71,142 @@ describe('file summary middleware', () => {
     });
   });
 
+  it('streams a summarizing phase before Gemini finishes, followed by the validated result', async () => {
+    let respond!: (response: Response) => void;
+    const upstream = vi.fn<typeof fetch>().mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
+    const url = await listen(upstream);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Accept: FILE_SUMMARY_STREAM,
+        'Content-Type': 'application/octet-stream',
+        'X-Keyleaf-File-Extension': 'pdf',
+      },
+      body: 'sample',
+    });
+    expect(response.headers.get('content-type')).toContain(FILE_SUMMARY_STREAM);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(JSON.parse(new TextDecoder().decode(first.value)))
+      .toEqual({ type: 'progress', progress: { stage: 'summarizing' } });
+    respond(Response.json({
+      status: 'completed',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(summary) }] }],
+    }));
+    const chunks: Uint8Array[] = [];
+    for (let part = await reader.read(); !part.done; part = await reader.read()) chunks.push(part.value);
+    expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({ type: 'result', summary });
+  });
+
+  it('rejects oversized documents and videos from their declared sizes', async () => {
+    const upstream = vi.fn<typeof fetch>();
+    const url = await listen(upstream);
+    for (const [extension, limit] of [['pdf', MAX_SUMMARY_FILE_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES]] as const) {
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        const req = request(url, {
+          method: 'POST',
+          headers: {
+            Connection: 'close',
+            'Content-Length': limit + 1,
+            'Content-Type': 'application/octet-stream',
+            'X-Keyleaf-File-Extension': extension,
+          },
+        }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', reject);
+        req.end();
+      });
+      expect(status).toBe(413);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('reports missing FFmpeg tools without sending the original video to Gemini', async () => {
+    const upstream = vi.fn<typeof fetch>();
+    const url = await listen(upstream, { ffprobe: join(tmpdir(), 'keyleaf-nonexistent-ffprobe') });
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'mp4' },
+      body: 'video',
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: expect.stringContaining('FFmpeg and FFprobe') });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!hasMediaTools)('extracts only MP3 audio from a video bigger than 50 MB', { timeout: 30_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-video-test-'));
+    try {
+      const input = join(dir, 'video.mp4');
+      execFileSync(ffmpeg, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=32x32:r=4',
+        '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '1', '-c:v', 'mpeg4', '-c:a', 'aac', input,
+      ]);
+      const padded = await open(input, 'r+');
+      try {
+        const { size } = await padded.stat();
+        const box = Buffer.alloc(8);
+        box.writeUInt32BE(MAX_SUMMARY_FILE_BYTES);
+        box.write('free', 4);
+        await padded.write(box, 0, box.length, size);
+        await padded.truncate(size + MAX_SUMMARY_FILE_BYTES);
+      } finally {
+        await padded.close();
+      }
+      const upstream = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+        status: 'completed',
+        steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(summary) }] }],
+      }));
+      const url = await listen(upstream);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { Accept: FILE_SUMMARY_STREAM, 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'mp4' },
+        body: await openAsBlob(input),
+      });
+      expect(response.status).toBe(200);
+      const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line));
+      expect(events[0]).toEqual({ type: 'progress', progress: { stage: 'extracting', percent: null } });
+      expect(events).toContainEqual({ type: 'progress', progress: { stage: 'extracting', percent: 100 } });
+      expect(events.slice(-2)).toEqual([
+        { type: 'progress', progress: { stage: 'summarizing' } }, { type: 'result', summary },
+      ]);
+      expect(upstream).toHaveBeenCalledTimes(1);
+      const { input: [, sentAudio] } = JSON.parse(String(upstream.mock.calls[0]?.[1]?.body));
+      expect(sentAudio).toMatchObject({ type: 'audio', mime_type: 'audio/mp3' });
+      const audio = Buffer.from(sentAudio.data, 'base64');
+      expect(audio.byteLength).toBeLessThan(20_000);
+      const output = join(dir, 'sent.mp3');
+      await writeFile(output, audio);
+      const { streams } = JSON.parse(execFileSync(ffprobe, [
+        '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', output,
+      ], { encoding: 'utf8' }));
+      expect(streams).toEqual([{ codec_name: 'mp3', codec_type: 'audio' }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
+  it.skipIf(!hasMediaTools)('rejects a real video with no audio track', { timeout: 20_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-silent-video-'));
+    try {
+      const input = join(dir, 'silent.mp4');
+      execFileSync(ffmpeg, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=32x32:r=4', '-t', '1', '-c:v', 'mpeg4', input,
+      ]);
+      const upstream = vi.fn<typeof fetch>();
+      const url = await listen(upstream);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'mp4' },
+        body: await openAsBlob(input),
+      });
+      expect(response.status).toBe(422);
+      expect(await response.json()).toEqual({ error: 'This video does not have an audio track.' });
+      expect(upstream).not.toHaveBeenCalled();
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
   it('rejects unsupported, empty, and cross-origin uploads before calling Gemini', async () => {
     const upstream = vi.fn<typeof fetch>();
     const url = await listen(upstream);
@@ -71,13 +222,14 @@ describe('file summary middleware', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('retries once when Gemini is temporarily unavailable', async () => {
-    const upstream = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(null, { status: 503 }))
-      .mockResolvedValueOnce(Response.json({
+  it.each([502, 503, 'network'] as const)('retries once when Gemini temporarily fails (%s)', async (failure) => {
+    const upstream = vi.fn<typeof fetch>();
+    if (failure === 'network') upstream.mockRejectedValueOnce(new TypeError('fetch failed'));
+    else upstream.mockResolvedValueOnce(new Response(null, { status: failure }));
+    upstream.mockResolvedValueOnce(Response.json({
         status: 'completed',
         steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(summary) }] }],
-      }));
+    }));
     const url = await listen(upstream);
     const response = await fetch(url, {
       method: 'POST',

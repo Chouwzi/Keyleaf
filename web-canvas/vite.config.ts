@@ -359,8 +359,11 @@ export function pcAiProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
   };
 }
 
-function fileSummaryPlugin(apiKey: string | undefined): Plugin {
-  const summarize = createFileSummaryMiddleware(apiKey);
+function fileSummaryPlugin(env: NodeJS.ProcessEnv): Plugin {
+  const summarize = createFileSummaryMiddleware(env.GEMINI_API_KEY, fetch, {
+    ffmpeg: env.KEYLEAF_FFMPEG_PATH,
+    ffprobe: env.KEYLEAF_FFPROBE_PATH,
+  });
   return {
     name: 'keyleaf-file-summary',
     configureServer(server) {
@@ -373,14 +376,14 @@ function fileSummaryPlugin(apiKey: string | undefined): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-  const { GEMINI_API_KEY } = loadEnv(mode, path.resolve(__dirname, '..'), 'GEMINI_');
+  const env = loadEnv(mode, path.resolve(__dirname, '..'), ['GEMINI_', 'KEYLEAF_FF']);
   return {
     base: './',
     plugins: [
       react(),
       tailwindcss(),
       pcAiProxyPlugin(),
-      fileSummaryPlugin(GEMINI_API_KEY),
+      fileSummaryPlugin(env),
       mirrorDistBundle(),
     ],
     server: {
