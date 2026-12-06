@@ -34,7 +34,7 @@ import {
 } from '../helpers/ui-audit';
 
 const AUDIO_FIXTURES_DIR = path.join(E2E_ROOT, 'fixtures', 'audio');
-const GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'voicenote-gradle-e2e.lock');
+const GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'keyleaf-gradle-e2e.lock');
 
 interface JunitSummary {
   xmlFiles: number;

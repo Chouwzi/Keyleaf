@@ -1,0 +1,10 @@
+---
+description: Keyleaf Agent-First Constitution pointer for Cursor (Single Source of Truth in AGENTS.md)
+alwaysApply: true
+---
+
+# Keyleaf Cursor Rule Pointer
+
+Follow `AGENTS.md` at the repository root as the single source of truth; Cursor also loads nested surface `AGENTS.md` guides (`web-canvas/AGENTS.md`, `android-app/AGENTS.md`, `chrome-extension/AGENTS.md`, `tests/e2e/AGENTS.md`) automatically.
+
+Run `node scripts/verify.mjs` and inspect fresh output before claiming completion or pushing a branch.

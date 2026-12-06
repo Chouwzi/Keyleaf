@@ -1,4 +1,4 @@
-// Shared Gitflow, Conventional Commit, version lockstep, and security hygiene patterns.
+// Shared Keyleaf Gitflow, Conventional Commit, version lockstep, and security hygiene patterns.
 // Single source of truth consumed by scripts/verify.mjs, scripts/bump-version.mjs, .githooks/, and .agents/hooks/.
 
 export const PROTECTED_BRANCHES = new Set(['main', 'develop']);

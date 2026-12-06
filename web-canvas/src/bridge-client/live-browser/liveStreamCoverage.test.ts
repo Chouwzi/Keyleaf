@@ -637,11 +637,29 @@ describe('5. BrowserLiveAdapter — 3-tier real-time caption priority & end-to-e
       for (const m of code.matchAll(/(?:import|export)\s+(?:type\s+)?[\s\S]*?\sfrom\s+['"]([^'"]+)['"]/g)) {
         if (m[1]) specs.push(m[1]);
       }
+      for (const m of code.matchAll(/(?:^|;)\s*import\s+['"]([^'"]+)['"]/gm)) {
+        if (m[1]) specs.push(m[1]);
+      }
       for (const m of code.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+        if (m[1]) specs.push(m[1]);
+      }
+      for (const m of code.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
         if (m[1]) specs.push(m[1]);
       }
       return specs;
     };
+
+    expect(
+      extractSpecifiers(
+        [
+          "import foo from './a';",
+          "export { bar } from './b';",
+          "import './c';",
+          "const d = import('./d');",
+          "const e = require('./e');",
+        ].join('\n'),
+      ),
+    ).toEqual(['./a', './b', './c', './d', './e']);
 
     // Gate 1: Zero imports from living-editor/ or workspace-views/ inside src/bridge-client/ (all files)
     const bridgeFiles = collectTsFiles(path.join(srcRoot, 'bridge-client'), true);
@@ -682,7 +700,35 @@ describe('5. BrowserLiveAdapter — 3-tier real-time caption priority & end-to-e
       }
     }
 
-    // Gate 4: Deepened synthesis & audio/media modules contain zero hidden localStorage reads,
+    // Gate 4: src/living-editor/ production files never import bridge-client/live-browser/ or workspace-views/
+    const livingEditorFiles = collectTsFiles(path.join(srcRoot, 'living-editor'), false);
+    expect(livingEditorFiles.length).toBeGreaterThan(0);
+    for (const file of livingEditorFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(
+          spec,
+          `${rel} must not import from bridge-client/live-browser/ or workspace-views/`,
+        ).not.toMatch(/(?:^|\/)(?:bridge-client\/live-browser|live-browser|workspace-views)(?:\/|$)/);
+      }
+    }
+
+    // Gate 5: src/ui-primitives/ production files stay pure (never import bridge-client/, living-editor/, or workspace-views/)
+    const uiPrimitiveFiles = collectTsFiles(path.join(srcRoot, 'ui-primitives'), false);
+    expect(uiPrimitiveFiles.length).toBeGreaterThan(0);
+    for (const file of uiPrimitiveFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(
+          spec,
+          `${rel} must not import from bridge-client/, living-editor/, or workspace-views/`,
+        ).not.toMatch(/(?:^|\/)(?:bridge-client|living-editor|workspace-views)(?:\/|$)/);
+      }
+    }
+
+    // Gate 6: Deepened synthesis & audio/media modules contain zero hidden localStorage reads,
     // zero dynamic import('./pcAudioEngine'), zero RefinerCallbacks bags, and acyclic pcAudioDsp
     const synthesisSrc = fs.readFileSync(path.resolve(HERE, './pcAiPipeline.ts'), 'utf8');
     const audioEngineSrc = fs.readFileSync(path.resolve(HERE, './pcAudioEngine.ts'), 'utf8');

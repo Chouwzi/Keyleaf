@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://voicenote.local/contracts/seam/host-link.schema.json",
-  "title": "VoiceNote 4-Frame HostLink Wire Seam (v2)",
+  "$id": "https://keyleaf.local/contracts/seam/host-link.schema.json",
+  "title": "Keyleaf 4-Frame HostLink Wire Seam (v2)",
   "description": "Canonical 4-frame process wire seam between web-canvas ProjectionCore and every native/worker Host (Android, Windows/macOS Tauri, iOS WKWebView, Website Worker, InMemory Test).",
   "oneOf": [
     { "$ref": "#/$defs/IntentRequest" },

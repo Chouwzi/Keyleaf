@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Canonical VoiceNote UX lexicon: zero banned internal jargon, zero emojis, standard tablet viewports, and approved plain-language UI control copy.",
+  "description": "Canonical Keyleaf UX lexicon: zero banned internal jargon, zero emojis, standard tablet viewports, and approved plain-language UI control copy.",
   "bannedJargon": [
     { "term": "VAD", "source": "\\bVAD\\b", "flags": "i", "category": "capture" },
     { "term": "Silero", "source": "\\bSilero\\b", "flags": "i", "category": "capture" },

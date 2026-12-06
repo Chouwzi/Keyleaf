@@ -3,8 +3,26 @@
 
   const WORKSPACE_ORIGIN = 'http://127.0.0.1:5173';
   const WORKSPACE_URL = `${WORKSPACE_ORIGIN}/?live=1&meet=1`;
-  const THEME_STORAGE_KEY = 'voicenote_sidepanel_theme_v1';
+  const THEME_STORAGE_KEY = 'keyleaf_sidepanel_theme_v1';
+  const LEGACY_THEME_STORAGE_KEY = 'voicenote_sidepanel_theme_v1';
   const POLL_INTERVAL_MS = 4000;
+
+  async function readThemeWithLegacyFallback(storageArea) {
+    if (!storageArea || typeof storageArea.get !== 'function') {
+      return null;
+    }
+    const primaryRes = await Promise.resolve(storageArea.get(THEME_STORAGE_KEY));
+    const primary = primaryRes && primaryRes[THEME_STORAGE_KEY];
+    if (primary === 'dark' || primary === 'light') {
+      return primary;
+    }
+    const legacyRes = await Promise.resolve(storageArea.get(LEGACY_THEME_STORAGE_KEY));
+    const legacy = legacyRes && legacyRes[LEGACY_THEME_STORAGE_KEY];
+    if (legacy === 'dark' || legacy === 'light') {
+      return legacy;
+    }
+    return null;
+  }
 
   function formatClockTime(timestampMs) {
     try {
@@ -103,9 +121,8 @@
 
     if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
       try {
-        Promise.resolve(chromeApi.storage.local.get(THEME_STORAGE_KEY))
-          .then((res) => {
-            const saved = res && res[THEME_STORAGE_KEY];
+        void readThemeWithLegacyFallback(chromeApi.storage.local)
+          .then((saved) => {
             if (saved === 'dark' || saved === 'light') {
               applyTheme(saved);
             } else {
@@ -144,7 +161,7 @@
       try {
         frameEl.contentWindow.postMessage(
           {
-            source: 'voicenote-meet-extension',
+            source: 'keyleaf-meet-extension',
             type: 'MEET_CAPTION_LINE',
             line,
           },
@@ -405,13 +422,16 @@
   }
 
   if (typeof globalThis !== 'undefined') {
-    globalThis.__VoiceNoteSidePanelInternals = {
+    globalThis.__KeyleafSidePanelInternals = {
       WORKSPACE_URL,
+      THEME_STORAGE_KEY,
+      LEGACY_THEME_STORAGE_KEY,
       probeWorkspaceReachable,
       formatCaptionsForCopy,
       formatClockTime,
+      readThemeWithLegacyFallback,
     };
-    if (!globalThis.__VoiceNoteDisableAutoMount && typeof document !== 'undefined') {
+    if (!globalThis.__KeyleafDisableAutoMount && typeof document !== 'undefined') {
       initSidePanel();
     }
   }
