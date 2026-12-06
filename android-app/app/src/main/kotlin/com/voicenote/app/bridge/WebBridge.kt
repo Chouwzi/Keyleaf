@@ -1,25 +1,27 @@
 package com.voicenote.app.bridge
 
 import com.voicenote.aipipeline.PipelineEvent
-import com.voicenote.core.model.AppSettings
-import com.voicenote.core.model.AppTheme
-import com.voicenote.core.model.ApplyPatchOpsPayload
+import com.voicenote.core.model.AbnormalTerminationInfo
 import com.voicenote.core.model.BlockDelta
-import com.voicenote.core.model.BlockStatus
-import com.voicenote.core.model.BlockType
-import com.voicenote.core.model.BridgeEnvelope
-import com.voicenote.core.model.BridgeMessageType
-import com.voicenote.core.model.CalloutKind
+import com.voicenote.core.model.CaptionSource
+import com.voicenote.core.model.CaptionTelemetryPayload
+import com.voicenote.core.model.CaptureTelemetryPayload
 import com.voicenote.core.model.CasCommitStatus
-import com.voicenote.core.model.EndpointHealth
-import com.voicenote.core.model.ExportMode
-import com.voicenote.core.model.ExportResultPayload
-import com.voicenote.core.model.HydrateStatePayload
-import com.voicenote.core.model.LiveTranscriptPayload
-import com.voicenote.core.model.PlaybackProgress
-import com.voicenote.core.model.SanitizedBlockMutation
-import com.voicenote.core.model.SearchResultsPayload
-import com.voicenote.core.model.VaultStatus
+import com.voicenote.core.model.DocumentProjection
+import com.voicenote.core.model.HostDomain
+import com.voicenote.core.model.HostErrorCode
+import com.voicenote.core.model.HostIntentOp
+import com.voicenote.core.model.HostLinkCodec
+import com.voicenote.core.model.HostLinkFrame
+import com.voicenote.core.model.IntentReplyFrame
+import com.voicenote.core.model.IntentRequestFrame
+import com.voicenote.core.model.NotebookDeltaPatch
+import com.voicenote.core.model.PlaybackTelemetryPayload
+import com.voicenote.core.model.StatePatchFrame
+import com.voicenote.core.model.StatePatchKind
+import com.voicenote.core.model.TelemetryFrame
+import com.voicenote.core.model.TelemetryKind
+import com.voicenote.core.model.toHostCaptureState
 import com.voicenote.core.port.AiCompletionPort
 import com.voicenote.core.port.LecturePlayer
 import com.voicenote.core.port.NotebookRepository
@@ -31,23 +33,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.floatOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.longOrNull
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
+
+internal interface HostBridgeEmitter {
+    fun nextGeneration(domain: HostDomain): Long
+    fun currentGeneration(domain: HostDomain): Long
+    fun emitStatePatch(frame: StatePatchFrame)
+    fun emitReply(reply: IntentReplyFrame)
+    fun emitTelemetry(frame: TelemetryFrame)
+    fun clearSentRevision(lectureId: String)
+    suspend fun emitNotebookReset(): DocumentProjection
+    suspend fun emitPlaybackReset()
+    suspend fun emitAllDomainResets(): DocumentProjection
+    fun emitNotebookBlockDeltaOrResync(lectureId: String, revision: Long, mutations: List<BlockDelta>)
+}
 
 class WebBridge(
     private val repository: NotebookRepository,
@@ -62,46 +70,177 @@ class WebBridge(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val lastAbnormalTerminationFlow: StateFlow<AbnormalTerminationInfo?> = MutableStateFlow(null),
 ) {
-    private val wireJson = Json {
-        encodeDefaults = true
-        ignoreUnknownKeys = true
-    }
-
     private val observing = AtomicBoolean(false)
-    private val pendingFileExportRequestId = AtomicReference<String?>(null)
-    private val notificationPromptedInSession = AtomicBoolean(false)
     private val actorLock = Any()
     private val sendOrderLock = Any()
     private val lastSentRevisionByLecture = mutableMapOf<String, Long>()
+    private val generations: Map<HostDomain, AtomicLong> =
+        HostDomain.entries.associateWith { AtomicLong(0L) }
     private val mutationQueue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private var mutationActorJob: Job? = null
     private var observerJobs: List<Job> = emptyList()
+
+    private val emitter: HostBridgeEmitter = object : HostBridgeEmitter {
+        override fun nextGeneration(domain: HostDomain): Long =
+            generations.getValue(domain).incrementAndGet()
+
+        override fun currentGeneration(domain: HostDomain): Long =
+            generations.getValue(domain).get()
+
+        override fun emitStatePatch(frame: StatePatchFrame) {
+            sendFrame(frame)
+        }
+
+        override fun emitReply(reply: IntentReplyFrame) {
+            sendFrame(reply)
+        }
+
+        override fun emitTelemetry(frame: TelemetryFrame) {
+            sendFrame(frame)
+        }
+
+        override fun clearSentRevision(lectureId: String) {
+            synchronized(sendOrderLock) {
+                lastSentRevisionByLecture.remove(lectureId)
+            }
+        }
+
+        override suspend fun emitNotebookReset(): DocumentProjection =
+            this@WebBridge.emitNotebookResetInternal()
+
+        override suspend fun emitPlaybackReset() {
+            playbackHandler.emitPlaybackReset()
+        }
+
+        override suspend fun emitAllDomainResets(): DocumentProjection {
+            vaultHandler.emitVaultReset()
+            captureHandler.emitCaptureReset()
+            playbackHandler.emitPlaybackReset()
+            val doc = emitNotebookResetInternal()
+            if (captureController.audioStatusFlow.value.lectureId != null) {
+                captureHandler.emitCurrentTelemetry()
+            }
+            if (player.progressFlow.value.lectureId != null) {
+                playbackHandler.emitCurrentTelemetry()
+            }
+            return doc
+        }
+
+        override fun emitNotebookBlockDeltaOrResync(
+            lectureId: String,
+            revision: Long,
+            mutations: List<BlockDelta>,
+        ) {
+            this@WebBridge.emitNotebookBlockDeltaOrResyncInternal(lectureId, revision, mutations)
+        }
+    }
+
+    private val notebookHandler: NotebookHostHandler = NotebookHostHandler(
+        repository = repository,
+        settingsRepository = settingsRepository,
+        player = player,
+        captureController = captureController,
+        sessionStateStore = sessionStateStore,
+        platformActions = platformActions,
+        emitter = emitter,
+        ioDispatcher = ioDispatcher,
+        clock = clock,
+    )
+
+    private val captureHandler: CaptureHostHandler = CaptureHostHandler(
+        captureController = captureController,
+        player = player,
+        sessionStateStore = sessionStateStore,
+        platformActions = platformActions,
+        lastAbnormalTerminationProvider = { lastAbnormalTerminationFlow.value },
+        emitter = emitter,
+    )
+
+    private val playbackHandler: PlaybackHostHandler = PlaybackHostHandler(
+        repository = repository,
+        player = player,
+        sessionStateStore = sessionStateStore,
+        emitter = emitter,
+        ioDispatcher = ioDispatcher,
+    )
+
+    private val vaultHandler: VaultHostHandler = VaultHostHandler(
+        settingsRepository = settingsRepository,
+        aiPort = aiPort,
+        sessionStateStore = sessionStateStore,
+        platformActions = platformActions,
+        emitter = emitter,
+        ioDispatcher = ioDispatcher,
+    )
 
     fun startObserving() {
         if (!observing.compareAndSet(false, true)) return
         observerJobs = listOf(
             scope.launch {
-                captureController.audioStatusFlow.drop(1).collect { statusValue ->
-                    sendToWeb(
-                        type = BridgeMessageType.AUDIO_STATUS,
-                        requestId = null,
-                        payload = wireJson.encodeToJsonElement(statusValue).jsonObject,
+                var prevColdKey = captureColdKey(captureController.audioStatusFlow.value)
+                captureController.audioStatusFlow.drop(1).collect { status ->
+                    val telemetry = CaptureTelemetryPayload(
+                        lectureId = status.lectureId,
+                        captureState = status.captureState.toHostCaptureState(),
+                        elapsedMs = status.elapsedMs,
+                        rmsDb = status.rmsDb,
+                        pendingChunks = status.pendingChunks,
+                        isSilenced = status.isSilenced,
                     )
+                    sendFrame(
+                        TelemetryFrame(
+                            kind = TelemetryKind.CAPTURE,
+                            payload = HostLinkCodec.encodeObject(telemetry),
+                        ),
+                    )
+                    val nextColdKey = captureColdKey(status)
+                    if (nextColdKey != prevColdKey) {
+                        prevColdKey = nextColdKey
+                        enqueueMutation {
+                            captureHandler.emitCaptureReset()
+                        }
+                    }
                 }
             },
             scope.launch {
+                var prevColdKey = playbackColdKey(player.progressFlow.value)
                 player.progressFlow.drop(1).collect { progress ->
-                    sendToWeb(
-                        type = BridgeMessageType.PLAYBACK_PROGRESS,
-                        requestId = null,
-                        payload = wireJson.encodeToJsonElement(progress).jsonObject,
+                    val telemetry = PlaybackTelemetryPayload(
+                        lectureId = progress.lectureId,
+                        positionMs = progress.positionMs,
+                        durationMs = progress.durationMs,
+                        isPlaying = progress.isPlaying,
+                        speed = progress.speed,
                     )
+                    sendFrame(
+                        TelemetryFrame(
+                            kind = TelemetryKind.PLAYBACK,
+                            payload = HostLinkCodec.encodeObject(telemetry),
+                        ),
+                    )
+                    val nextColdKey = playbackColdKey(progress)
+                    if (nextColdKey != prevColdKey) {
+                        prevColdKey = nextColdKey
+                        enqueueMutation {
+                            playbackHandler.emitPlaybackReset()
+                        }
+                    }
                 }
             },
             scope.launch {
                 pipelineEvents.collect { event ->
                     handlePipelineEvent(event)
+                }
+            },
+            scope.launch {
+                lastAbnormalTerminationFlow.drop(1).collect { info ->
+                    if (info != null) {
+                        enqueueMutation {
+                            captureHandler.emitCaptureReset()
+                        }
+                    }
                 }
             },
         )
@@ -119,45 +258,52 @@ class WebBridge(
 
     fun refreshPermissions() {
         enqueueMutation {
-            emitHydrate(requestId = null)
+            captureHandler.emitCaptureReset()
         }
     }
 
     fun onFileExportCompleted(ok: Boolean) {
-        val reqId = pendingFileExportRequestId.getAndSet(null)
-        val resultText = if (ok) "Saved" else "Could not save file on this tablet."
-        val payload = ExportResultPayload(
-            ok = ok,
-            mode = ExportMode.FILE,
-            message = resultText,
-        )
-        sendToWeb(
-            type = BridgeMessageType.EXPORT_RESULT,
-            requestId = reqId,
-            payload = wireJson.encodeToJsonElement(payload).jsonObject,
-        )
+        notebookHandler.onFileExportCompleted(ok)
     }
 
     fun onRawMessage(rawJson: String) {
-        val envelope = runCatching {
-            wireJson.decodeFromString<BridgeEnvelope>(rawJson)
-        }.getOrNull() ?: return
+        val frame = try {
+            HostLinkCodec.decodeAndValidate(rawJson)
+        } catch (_: Throwable) {
+            extractFallbackIntentId(rawJson)?.let { intentId ->
+                sendFrame(
+                    IntentReplyFrame.failure(
+                        intentId = intentId,
+                        code = HostErrorCode.VALIDATION_ERROR,
+                        userMessage = "Request could not be processed.",
+                    ),
+                )
+            }
+            return
+        }
+        val request = frame as? IntentRequestFrame ?: return
 
         if (
-            envelope.type == BridgeMessageType.TEST_CONNECTION ||
-            envelope.type == BridgeMessageType.SEARCH_QUERY
+            request.op == HostIntentOp.VAULT_TEST_ENDPOINT ||
+            request.op == HostIntentOp.NOTEBOOK_SEARCH
         ) {
             scope.launch {
                 runCatching {
-                    dispatchEnvelope(envelope)
+                    dispatchIntent(request)
                 }.onFailure { t ->
                     if (t is CancellationException) throw t
-                    t.printStackTrace()
+                    sendFrame(
+                        IntentReplyFrame.failure(
+                            intentId = request.intentId,
+                            code = HostErrorCode.INTERNAL_ERROR,
+                            userMessage = "Something went wrong. Please try again.",
+                        ),
+                    )
                 }
             }
         } else {
             enqueueMutation {
-                dispatchEnvelope(envelope)
+                dispatchIntent(request)
             }
         }
     }
@@ -180,550 +326,55 @@ class WebBridge(
         }
     }
 
-    private suspend fun dispatchEnvelope(envelope: BridgeEnvelope) {
-        val p = envelope.payload
-        val reqId = envelope.requestId
-        when (envelope.type) {
-            BridgeMessageType.READY -> handleReady(reqId, p)
-            BridgeMessageType.SELECT_COURSE -> handleSelectCourse(reqId, p)
-            BridgeMessageType.SAVE_COURSE -> handleSaveCourse(reqId, p)
-            BridgeMessageType.DELETE_COURSE -> handleDeleteCourse(reqId, p)
-            BridgeMessageType.SELECT_LECTURE -> handleSelectLecture(reqId, p)
-            BridgeMessageType.DELETE_LECTURE -> handleDeleteLecture(reqId, p)
-            BridgeMessageType.START_LECTURE -> handleStartLecture(reqId, p)
-            BridgeMessageType.PAUSE_LECTURE -> handlePauseLecture(p)
-            BridgeMessageType.RESUME_LECTURE -> handleResumeLecture(p)
-            BridgeMessageType.STOP_LECTURE -> handleStopLecture(p)
-            BridgeMessageType.USER_EDIT_BLOCK -> handleUserEditBlock(p)
-            BridgeMessageType.USER_CREATE_BLOCK -> handleUserCreateBlock(p)
-            BridgeMessageType.USER_DELETE_BLOCK -> handleUserDeleteBlock(p)
-            BridgeMessageType.SEEK_AUDIO -> handleSeekAudio(p)
-            BridgeMessageType.TOGGLE_PLAY_PAUSE -> handleTogglePlayPause(p)
-            BridgeMessageType.SET_PLAYBACK_SPEED -> handleSetPlaybackSpeed(p)
-            BridgeMessageType.SEARCH_QUERY -> handleSearchQuery(reqId, p)
-            BridgeMessageType.SAVE_SETTINGS -> handleSaveSettings(reqId, p)
-            BridgeMessageType.TEST_CONNECTION -> handleTestConnection(reqId, p)
-            BridgeMessageType.SET_THEME -> handleSetTheme(reqId, p)
-            BridgeMessageType.EXPORT_MARKDOWN -> handleExportMarkdown(reqId, p)
-            BridgeMessageType.SAVE_ANCHOR -> handleSaveAnchor(p)
-            BridgeMessageType.REQUEST_PERMISSIONS -> handleRequestPermissions(p)
-        }
-    }
-
-    private suspend fun handleReady(requestId: String?, payload: JsonObject) {
-        val hydrate = emitHydrate(requestId)
-        sessionStateStore.lastTheme = hydrate.theme
-        platformActions.onThemeChanged(hydrate.theme)
-
-        val explicitAnchor = payload.strOrNull("anchorBlockId")
-        val targetLectureId = hydrate.activeLectureId
-        val anchorToRestore = explicitAnchor ?: targetLectureId?.let { sessionStateStore.anchorForLecture(it) }
-        if (anchorToRestore != null) {
-            platformActions.restoreAnchor(anchorToRestore)
-        }
-
-        val currentPlayback = player.progressFlow.value
-        if (currentPlayback.lectureId != null) {
-            sendToWeb(
-                type = BridgeMessageType.PLAYBACK_PROGRESS,
-                requestId = null,
-                payload = wireJson.encodeToJsonElement(currentPlayback).jsonObject,
-            )
-        }
-    }
-
-    private suspend fun handleSelectCourse(requestId: String?, payload: JsonObject) {
-        val courseId = payload.strOrNull("courseId") ?: return
-        sessionStateStore.activeCourseId = courseId
-        val firstLectureId = withContext(ioDispatcher) {
-            repository.listLectures(courseId).firstOrNull()?.id
-        }
-        sessionStateStore.activeLectureId = firstLectureId
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleSaveCourse(requestId: String?, payload: JsonObject) {
-        val courseName = payload.strOrNull("title")?.trim() ?: return
-        val colorHex = payload.strOrNull("colorHex")?.trim()?.ifBlank { "#2563EB" } ?: "#2563EB"
-        val keywords = payload.strOrNull("glossaryHint")?.trim().orEmpty()
-        val id = payload.strOrNull("id")
-
-        withContext(ioDispatcher) {
-            if (id == null) {
-                val created = repository.createCourse(courseName, colorHex, keywords)
-                sessionStateStore.activeCourseId = created.id
-                sessionStateStore.activeLectureId = null
-            } else {
-                val existing = repository.listCourses().firstOrNull { it.id == id }
-                if (existing != null) {
-                    repository.updateCourse(
-                        existing.copy(
-                            title = courseName,
-                            colorHex = colorHex,
-                            glossaryHint = keywords,
-                            updatedAt = clock(),
-                        ),
-                    )
-                }
-            }
-        }
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleDeleteCourse(requestId: String?, payload: JsonObject) {
-        val courseId = payload.strOrNull("courseId") ?: return
-        val lecturesInCourse = withContext(ioDispatcher) {
-            repository.listLectures(courseId)
-        }
-        if (lecturesInCourse.any { captureController.isActivelyCapturing(it.id) }) {
-            emitHydrate(requestId)
-            return
-        }
-        val playingId = player.progressFlow.value.lectureId
-        if (playingId != null && lecturesInCourse.any { it.id == playingId }) {
-            player.stop()
-        }
-        withContext(ioDispatcher) {
-            lecturesInCourse.forEach { lecture ->
-                sessionStateStore.clearAnchorIfMatches(lecture.id)
-                platformActions.deleteAudioDirectory(lecture.audioPath)
-                synchronized(sendOrderLock) {
-                    lastSentRevisionByLecture.remove(lecture.id)
-                }
-            }
-            repository.deleteCourse(courseId)
-        }
-        if (sessionStateStore.activeCourseId == courseId) {
-            sessionStateStore.activeCourseId = null
-            sessionStateStore.activeLectureId = null
-        }
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleSelectLecture(requestId: String?, payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val snapshot = withContext(ioDispatcher) {
-            runCatching { repository.getLectureSnapshot(lectureId) }.getOrNull()
-        } ?: return
-        sessionStateStore.activeCourseId = snapshot.lecture.courseId
-        sessionStateStore.activeLectureId = snapshot.lecture.id
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleDeleteLecture(requestId: String?, payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        if (captureController.isActivelyCapturing(lectureId)) {
-            emitHydrate(requestId)
-            return
-        }
-        if (player.progressFlow.value.lectureId == lectureId) {
-            player.stop()
-        }
-        withContext(ioDispatcher) {
-            val snapshot = runCatching { repository.getLectureSnapshot(lectureId) }.getOrNull()
-            repository.deleteLecture(lectureId)
-            sessionStateStore.clearAnchorIfMatches(lectureId)
-            if (snapshot != null) {
-                platformActions.deleteAudioDirectory(snapshot.lecture.audioPath)
-            }
-        }
-        if (sessionStateStore.activeLectureId == lectureId) {
-            sessionStateStore.activeLectureId = null
-        }
-        synchronized(sendOrderLock) {
-            lastSentRevisionByLecture.remove(lectureId)
-        }
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleStartLecture(requestId: String?, payload: JsonObject) {
-        val courseId = payload.strOrNull("courseId") ?: return
-        if (captureController.activeLectureId() != null) {
-            emitHydrate(requestId)
-            return
-        }
-        val perms = platformActions.currentPermissions()
-        if (!perms.microphoneGranted) {
-            val kind = if (!perms.notificationsGranted) {
-                PermissionKind.ALL
-            } else {
-                PermissionKind.MICROPHONE
-            }
-            platformActions.requestPermissions(kind)
-            emitHydrate(requestId)
-            return
-        }
-        if (!perms.notificationsGranted && notificationPromptedInSession.compareAndSet(false, true)) {
-            platformActions.requestPermissions(PermissionKind.NOTIFICATIONS)
-        }
-        player.stop()
-        val lecture = captureController.startLecture(courseId, payload.strOrNull("title"))
-        sessionStateStore.activeCourseId = courseId
-        sessionStateStore.activeLectureId = lecture.id
-        emitHydrate(requestId)
-        sendToWeb(
-            type = BridgeMessageType.AUDIO_STATUS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(captureController.audioStatusFlow.value).jsonObject,
-        )
-    }
-
-    private suspend fun handlePauseLecture(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        captureController.pauseLecture(lectureId)
-        sendToWeb(
-            type = BridgeMessageType.AUDIO_STATUS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(captureController.audioStatusFlow.value).jsonObject,
-        )
-        emitHydrate(requestId = null)
-    }
-
-    private suspend fun handleResumeLecture(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        captureController.resumeLecture(lectureId)
-        sendToWeb(
-            type = BridgeMessageType.AUDIO_STATUS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(captureController.audioStatusFlow.value).jsonObject,
-        )
-        emitHydrate(requestId = null)
-    }
-
-    private suspend fun handleStopLecture(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        captureController.stopLecture(lectureId)
-        sendToWeb(
-            type = BridgeMessageType.AUDIO_STATUS,
-            requestId = null,
-            payload = wireJson.encodeToJsonElement(captureController.audioStatusFlow.value).jsonObject,
-        )
-        emitHydrate(requestId = null)
-    }
-
-    private suspend fun handleUserEditBlock(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val blockId = payload.strOrNull("blockId") ?: return
-        val contentMd = payload.rawStrOrNull("contentMd") ?: return
-        val type = payload.strOrNull("type")?.let { BlockType.fromWire(it) }
-        val hasCodeLangField = payload.containsKey("codeLang")
-        val rawCodeLang = payload.rawStrOrNull("codeLang")?.trim()
-        val clearCodeLang = hasCodeLangField && (
-            payload["codeLang"] is JsonNull ||
-                rawCodeLang == null ||
-                rawCodeLang.isEmpty() ||
-                rawCodeLang.equals("plaintext", ignoreCase = true)
-            )
-        val codeLang = if (clearCodeLang) null else rawCodeLang?.takeIf { it.isNotEmpty() }
-
-        val updated = try {
-            withContext(ioDispatcher) {
-                repository.applyUserEdit(lectureId, blockId, type, contentMd, codeLang, clearCodeLang)
+    private suspend fun dispatchIntent(request: IntentRequestFrame) {
+        try {
+            when (request.domain) {
+                HostDomain.NOTEBOOK -> notebookHandler.handle(request)
+                HostDomain.CAPTURE -> captureHandler.handle(request)
+                HostDomain.PLAYBACK -> playbackHandler.handle(request)
+                HostDomain.VAULT -> vaultHandler.handle(request)
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: IllegalArgumentException) {
-            emitHydrate(requestId = null)
-            return
-        } catch (_: NoSuchElementException) {
-            emitHydrate(requestId = null)
-            return
-        }
-        sendPatchOpsOrResync(
-            lectureId = lectureId,
-            revision = updated.revision,
-            mutations = listOf(BlockDelta.Update(updated)),
-        )
-    }
-
-    private suspend fun handleUserCreateBlock(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val typeWire = payload.strOrNull("type") ?: return
-        val blockType = BlockType.fromWire(typeWire)
-        val contentMd = payload.rawStrOrNull("contentMd").orEmpty()
-        val afterBlockId = payload.strOrNull("afterBlockId")
-        val codeLang = payload.strOrNull("codeLang")?.trim()?.takeIf {
-            it.isNotEmpty() && !it.equals("plaintext", ignoreCase = true)
-        }
-        val calloutKind = payload.strOrNull("calloutKind")?.let { CalloutKind.fromWire(it) }
-        val elapsedMs = if (captureController.activeLectureId() == lectureId) {
-            captureController.audioStatusFlow.value.elapsedMs.coerceAtLeast(0L)
-        } else {
-            0L
-        }
-
-        val mutation = if (afterBlockId == null) {
-            SanitizedBlockMutation.AppendBlock(
-                type = blockType,
-                contentMd = contentMd,
-                codeLang = codeLang,
-                calloutKind = calloutKind,
-                audioStartMs = elapsedMs,
-                audioEndMs = elapsedMs,
-                targetStatus = BlockStatus.USER_LOCKED,
+            sendFrame(
+                IntentReplyFrame.failure(
+                    intentId = request.intentId,
+                    code = HostErrorCode.VALIDATION_ERROR,
+                    userMessage = "Request could not be processed.",
+                ),
             )
-        } else {
-            SanitizedBlockMutation.InsertAfter(
-                afterBlockId = afterBlockId,
-                type = blockType,
-                contentMd = contentMd,
-                codeLang = codeLang,
-                calloutKind = calloutKind,
-                audioStartMs = elapsedMs,
-                audioEndMs = elapsedMs,
-                targetStatus = BlockStatus.USER_LOCKED,
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            sendFrame(
+                IntentReplyFrame.failure(
+                    intentId = request.intentId,
+                    code = HostErrorCode.INTERNAL_ERROR,
+                    userMessage = "Something went wrong. Please try again.",
+                ),
             )
         }
-
-        val commitResult = try {
-            withContext(ioDispatcher) {
-                repository.commitLivePatchBatch(lectureId, listOf(mutation), rawTranscript = "")
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: IllegalArgumentException) {
-            emitHydrate(requestId = null)
-            return
-        } catch (_: NoSuchElementException) {
-            emitHydrate(requestId = null)
-            return
-        }
-        sendPatchOpsOrResync(
-            lectureId = lectureId,
-            revision = commitResult.newRevision,
-            mutations = commitResult.deltas,
-        )
-    }
-
-    private suspend fun handleUserDeleteBlock(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val blockId = payload.strOrNull("blockId") ?: return
-        val revision = try {
-            withContext(ioDispatcher) {
-                repository.deleteUserBlock(lectureId, blockId)
-                repository.getLectureSnapshot(lectureId).latestRevision
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: IllegalArgumentException) {
-            emitHydrate(requestId = null)
-            return
-        } catch (_: NoSuchElementException) {
-            emitHydrate(requestId = null)
-            return
-        }
-        sendPatchOpsOrResync(
-            lectureId = lectureId,
-            revision = revision,
-            mutations = listOf(BlockDelta.Retract(blockId = blockId)),
-        )
-    }
-
-    private suspend fun handleSeekAudio(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val positionMs = (
-            (payload["positionMs"]?.takeUnless { it is JsonNull } as? JsonPrimitive)?.longOrNull ?: 0L
-        ).coerceAtLeast(0L)
-        val lecture = withContext(ioDispatcher) {
-            runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
-        } ?: return
-        player.playAt(lecture.id, lecture.audioPath, positionMs)
-    }
-
-    private suspend fun handleTogglePlayPause(payload: JsonObject) {
-        val rawElement = payload["lectureId"]?.takeUnless { it is JsonNull }
-        if (rawElement == null) {
-            player.stop()
-            return
-        }
-        val lectureId = (rawElement as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-        if (lectureId == null) {
-            player.stop()
-            return
-        }
-        val currentLectureId = player.progressFlow.value.lectureId
-        if (currentLectureId != lectureId) {
-            val lecture = withContext(ioDispatcher) {
-                runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
-            } ?: return
-            player.playAt(lecture.id, lecture.audioPath, 0L)
-        } else {
-            player.togglePlayPause()
-        }
-    }
-
-    private fun handleSetPlaybackSpeed(payload: JsonObject) {
-        val speed = (payload["speed"]?.takeUnless { it is JsonNull } as? JsonPrimitive)?.floatOrNull ?: return
-        if (speed.isFinite() && speed > 0f) {
-            player.setPlaybackSpeed(speed)
-        }
-    }
-
-    private suspend fun handleSearchQuery(requestId: String?, payload: JsonObject) {
-        val query = payload.rawStrOrNull("query").orEmpty()
-        val hits = withContext(ioDispatcher) {
-            repository.searchBlocks(query)
-        }
-        val resultsPayload = SearchResultsPayload(query = query, hits = hits)
-        sendToWeb(
-            type = BridgeMessageType.SEARCH_RESULTS,
-            requestId = requestId,
-            payload = wireJson.encodeToJsonElement(resultsPayload).jsonObject,
-        )
-    }
-
-    private suspend fun handleSaveSettings(requestId: String?, payload: JsonObject) {
-        val settingsObj = payload["settings"]?.takeUnless { it is JsonNull } ?: return
-        val incomingRaw = runCatching {
-            wireJson.decodeFromJsonElement<IncomingSettingsPayload>(settingsObj)
-        }.getOrNull() ?: return
-        val merged = withContext(ioDispatcher) {
-            val current = settingsRepository.getSettings()
-            val incoming = incomingRaw.toMergeCandidate(current)
-            val next = current.mergeIncoming(incoming)
-            val isFullVaultReset =
-                incoming.clearApiKey == true &&
-                    incoming.clearCfAccessSecret == true &&
-                    incoming.apiKey.isBlank() &&
-                    incoming.cfAccessClientSecret.isBlank()
-            if (isFullVaultReset && current.vaultStatus == VaultStatus.CORRUPTED) {
-                settingsRepository.resetVault()
-            }
-            settingsRepository.saveSettings(next)
-            next
-        }
-        sessionStateStore.lastTheme = merged.theme
-        platformActions.onThemeChanged(merged.theme)
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleTestConnection(requestId: String?, payload: JsonObject) {
-        val storedSettings = withContext(ioDispatcher) { settingsRepository.getSettings() }
-        val incomingSettings = payload["settings"]?.takeUnless { it is JsonNull }?.let {
-            runCatching { wireJson.decodeFromJsonElement<IncomingSettingsPayload>(it) }.getOrNull()
-        }
-        val targetSettings = if (incomingSettings != null) {
-            storedSettings.mergeIncoming(incomingSettings.toMergeCandidate(storedSettings))
-        } else {
-            storedSettings
-        }
-
-        val rawHealth = withContext(ioDispatcher) {
-            runCatching { aiPort.testConnection(targetSettings) }.getOrElse {
-                EndpointHealth(
-                    ok = false,
-                    latencyMs = 0L,
-                    model = targetSettings.liveModel,
-                    error = CONNECTION_FALLBACK_TEXT,
-                )
-            }
-        }
-        val cleanHealth = if (rawHealth.ok) {
-            rawHealth.copy(error = null)
-        } else {
-            rawHealth.copy(error = sanitizeConnectionFailure(rawHealth.error))
-        }
-        sendToWeb(
-            type = BridgeMessageType.TEST_CONNECTION_RESULT,
-            requestId = requestId,
-            payload = wireJson.encodeToJsonElement(cleanHealth).jsonObject,
-        )
-    }
-
-    private suspend fun handleSetTheme(requestId: String?, payload: JsonObject) {
-        val themeEl = payload["theme"]?.takeUnless { it is JsonNull } ?: return
-        val nextTheme = runCatching {
-            wireJson.decodeFromJsonElement<AppTheme>(themeEl)
-        }.getOrNull() ?: return
-        withContext(ioDispatcher) {
-            val current = settingsRepository.getSettings()
-            settingsRepository.saveSettings(current.copy(theme = nextTheme))
-        }
-        sessionStateStore.lastTheme = nextTheme
-        platformActions.onThemeChanged(nextTheme)
-        emitHydrate(requestId)
-    }
-
-    private suspend fun handleExportMarkdown(requestId: String?, payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val modeEl = payload["mode"]?.takeUnless { it is JsonNull } ?: return
-        val mode = runCatching {
-            wireJson.decodeFromJsonElement<ExportMode>(modeEl)
-        }.getOrNull() ?: return
-        val pair = try {
-            withContext(ioDispatcher) {
-                val snapshot = repository.getLectureSnapshot(lectureId)
-                val content = repository.exportLectureMarkdown(lectureId)
-                snapshot.lecture.title to content
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            val failPayload = ExportResultPayload(
-                ok = false,
-                mode = mode,
-                message = when (mode) {
-                    ExportMode.CLIPBOARD -> "Could not copy notes."
-                    ExportMode.FILE -> "Could not save file on this tablet."
-                },
-            )
-            sendToWeb(
-                type = BridgeMessageType.EXPORT_RESULT,
-                requestId = requestId,
-                payload = wireJson.encodeToJsonElement(failPayload).jsonObject,
-            )
-            return
-        }
-        when (mode) {
-            ExportMode.CLIPBOARD -> {
-                val ok = platformActions.copyToClipboard(pair.second)
-                val outPayload = ExportResultPayload(
-                    ok = ok,
-                    mode = ExportMode.CLIPBOARD,
-                    message = if (ok) "Copied" else "Could not copy notes.",
-                )
-                sendToWeb(
-                    type = BridgeMessageType.EXPORT_RESULT,
-                    requestId = requestId,
-                    payload = wireJson.encodeToJsonElement(outPayload).jsonObject,
-                )
-            }
-            ExportMode.FILE -> {
-                pendingFileExportRequestId.set(requestId)
-                val safeFileName = sanitizeFileName(pair.first) + ".md"
-                platformActions.launchFileExport(safeFileName, pair.second)
-            }
-        }
-    }
-
-    private fun handleSaveAnchor(payload: JsonObject) {
-        val lectureId = payload.strOrNull("lectureId") ?: return
-        val blockId = payload.strOrNull("blockId")
-        sessionStateStore.saveAnchor(lectureId, blockId)
-    }
-
-    private fun handleRequestPermissions(payload: JsonObject) {
-        val kind = PermissionKind.fromWire(payload.strOrNull("kind"))
-        platformActions.requestPermissions(kind)
     }
 
     private fun handlePipelineEvent(event: PipelineEvent) {
         when (event) {
             is PipelineEvent.TranscriptUpdated -> {
-                val payload = LiveTranscriptPayload(
+                val payload = CaptionTelemetryPayload(
                     lectureId = event.lectureId,
                     text = event.text,
                     timestampMs = event.timestampMs,
+                    source = CaptionSource.LIVE_AUDIO,
                 )
-                sendToWeb(
-                    type = BridgeMessageType.LIVE_TRANSCRIPT,
-                    requestId = null,
-                    payload = wireJson.encodeToJsonElement(payload).jsonObject,
+                sendFrame(
+                    TelemetryFrame(
+                        kind = TelemetryKind.CAPTION,
+                        payload = HostLinkCodec.encodeObject(payload),
+                    ),
                 )
             }
             is PipelineEvent.PatchCommitted -> {
                 if (event.result.deltas.isEmpty()) return
-                sendPatchOpsOrResync(
+                emitNotebookBlockDeltaOrResyncInternal(
                     lectureId = event.lectureId,
                     revision = event.result.newRevision,
                     mutations = event.result.deltas,
@@ -734,55 +385,59 @@ class WebBridge(
                 if (event.result.status != CasCommitStatus.COMMITTED || event.result.deltas.isEmpty()) {
                     return
                 }
-                sendPatchOpsOrResync(
+                emitNotebookBlockDeltaOrResyncInternal(
                     lectureId = event.lectureId,
                     revision = rev,
                     mutations = event.result.deltas,
                 )
             }
             is PipelineEvent.ChunkBookmarked,
-            is PipelineEvent.SyncStateChanged -> Unit
+            is PipelineEvent.SyncStateChanged,
+            -> Unit
         }
     }
 
-    private suspend fun emitHydrate(requestId: String?): HydrateStatePayload {
+    private suspend fun emitNotebookResetInternal(): DocumentProjection {
         var attempt = 0
         while (true) {
-            val hydrate = buildHydratePayload()
+            val projection = notebookHandler.buildProjection()
             val sent = synchronized(sendOrderLock) {
-                val activeLecId = hydrate.activeLectureId
+                val activeLecId = projection.activeLectureId
                 val prev = if (activeLecId != null) {
                     lastSentRevisionByLecture[activeLecId] ?: -1L
                 } else {
                     -1L
                 }
-                if (activeLecId == null || hydrate.revision >= prev) {
+                if (activeLecId == null || projection.revision >= prev) {
                     if (activeLecId != null) {
-                        lastSentRevisionByLecture[activeLecId] = hydrate.revision
+                        lastSentRevisionByLecture[activeLecId] = projection.revision
                     }
-                    sendToWeb(
-                        type = BridgeMessageType.HYDRATE_STATE,
-                        requestId = requestId,
-                        payload = wireJson.encodeToJsonElement(hydrate).jsonObject,
+                    val frame = StatePatchFrame(
+                        kind = StatePatchKind.RESET,
+                        generation = emitter.nextGeneration(HostDomain.NOTEBOOK),
+                        domain = HostDomain.NOTEBOOK,
+                        revision = projection.revision,
+                        patch = HostLinkCodec.encodeObject(projection),
                     )
+                    transport.sendToWeb(HostLinkCodec.encodeFrame(frame))
                     true
                 } else {
                     false
                 }
             }
-            if (sent) return hydrate
+            if (sent) return projection
             attempt++
             if (attempt >= MAX_HYDRATE_SYNC_RETRIES) {
                 enqueueMutation {
-                    emitHydrate(requestId = requestId)
+                    emitNotebookResetInternal()
                 }
-                return hydrate
+                return projection
             }
-            kotlinx.coroutines.yield()
+            yield()
         }
     }
 
-    private fun sendPatchOpsOrResync(
+    private fun emitNotebookBlockDeltaOrResyncInternal(
         lectureId: String,
         revision: Long,
         mutations: List<BlockDelta>,
@@ -791,16 +446,19 @@ class WebBridge(
             val prev = lastSentRevisionByLecture[lectureId] ?: -1L
             if (revision > prev) {
                 lastSentRevisionByLecture[lectureId] = revision
-                val patchPayload = ApplyPatchOpsPayload(
+                val delta = NotebookDeltaPatch(
                     lectureId = lectureId,
                     revision = revision,
                     mutations = mutations,
                 )
-                sendToWeb(
-                    type = BridgeMessageType.APPLY_PATCH_OPS,
-                    requestId = null,
-                    payload = wireJson.encodeToJsonElement(patchPayload).jsonObject,
+                val frame = StatePatchFrame(
+                    kind = StatePatchKind.DELTA,
+                    generation = emitter.currentGeneration(HostDomain.NOTEBOOK),
+                    domain = HostDomain.NOTEBOOK,
+                    revision = revision,
+                    patch = HostLinkCodec.encodeObject(delta),
                 )
+                transport.sendToWeb(HostLinkCodec.encodeFrame(frame))
                 true
             } else {
                 false
@@ -808,121 +466,34 @@ class WebBridge(
         }
         if (!inOrder && sessionStateStore.activeLectureId == lectureId) {
             enqueueMutation {
-                emitHydrate(requestId = null)
+                emitNotebookResetInternal()
             }
         }
     }
 
-    private suspend fun buildHydratePayload(): HydrateStatePayload = withContext(ioDispatcher) {
-        val courses = repository.listCourses()
-        val storedSettings = settingsRepository.getSettings()
-        val redactedSettings = storedSettings.redactedForWeb()
-
-        val savedCourseId = sessionStateStore.activeCourseId
-        val activeCourseId = when {
-            savedCourseId != null && courses.any { it.id == savedCourseId } -> savedCourseId
-            else -> courses.firstOrNull()?.id
-        }
-        sessionStateStore.activeCourseId = activeCourseId
-
-        val lectures = courses.flatMap { course -> repository.listLectures(course.id) }
-        val savedLectureId = sessionStateStore.activeLectureId
-        val activeLectureId = when {
-            savedLectureId != null && lectures.any { it.id == savedLectureId } -> savedLectureId
-            activeCourseId != null -> lectures.firstOrNull { it.courseId == activeCourseId }?.id
-            else -> null
-        }
-        sessionStateStore.activeLectureId = activeLectureId
-
-        val snapshot = if (activeLectureId != null) {
-            runCatching { repository.getLectureSnapshot(activeLectureId) }.getOrNull()
-        } else {
-            null
-        }
-
-        HydrateStatePayload(
-            courses = courses,
-            activeCourseId = activeCourseId,
-            lectures = lectures,
-            activeLectureId = activeLectureId,
-            blocks = snapshot?.blocks ?: emptyList(),
-            revision = snapshot?.latestRevision ?: 0L,
-            theme = storedSettings.theme,
-            settings = redactedSettings,
-            audioStatus = captureController.audioStatusFlow.value,
-            permissions = platformActions.currentPermissions(),
-        )
-    }
-
-    private fun sendToWeb(type: String, requestId: String?, payload: JsonObject) {
-        val envelope = BridgeEnvelope(type = type, requestId = requestId, payload = payload)
-        val encoded = wireJson.encodeToString(envelope)
+    private fun sendFrame(frame: HostLinkFrame) {
+        val encoded = HostLinkCodec.encodeFrame(frame)
         synchronized(sendOrderLock) {
             transport.sendToWeb(encoded)
         }
     }
 
-    private fun JsonObject.rawStrOrNull(key: String): String? {
-        val el = this[key]?.takeUnless { it is JsonNull } ?: return null
-        return (el as? JsonPrimitive)?.contentOrNull
+    private fun extractFallbackIntentId(rawJson: String): String? {
+        val obj = runCatching {
+            HostLinkCodec.strictJson.parseToJsonElement(rawJson) as? JsonObject
+        }.getOrNull() ?: return null
+        val frameKind = (obj["frame"] as? JsonPrimitive)?.contentOrNull
+        if (frameKind != "intent_req") return null
+        return (obj["intentId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
     }
 
-    private fun JsonObject.strOrNull(key: String): String? =
-        rawStrOrNull(key)?.takeIf { it.isNotBlank() }
+    private fun captureColdKey(status: com.voicenote.core.model.AudioStatusPayload): List<Any?> =
+        listOf(status.lectureId, status.captureState, status.pendingChunks, status.isSilenced)
 
-    private fun sanitizeFileName(raw: String): String {
-        val cleaned = raw.trim().replace(Regex("""[\\/:*?"<>|]"""), "-")
-        return cleaned.ifBlank { "lecture-notes" }
-    }
-
-    private fun sanitizeConnectionFailure(raw: String?): String {
-        val trimmed = raw?.trim().orEmpty()
-        return if (trimmed in APPROVED_CONNECTION_FAILURES) trimmed else CONNECTION_FALLBACK_TEXT
-    }
-
-    @Serializable
-    private data class IncomingSettingsPayload(
-        val baseUrl: String? = null,
-        val apiKey: String = "",
-        val liveModel: String? = null,
-        val consolidatorModel: String? = null,
-        val cfAccessClientId: String? = null,
-        val cfAccessClientSecret: String = "",
-        val theme: AppTheme? = null,
-        val clearApiKey: Boolean? = null,
-        val clearCfAccessSecret: Boolean? = null,
-    ) {
-        fun toMergeCandidate(current: AppSettings): AppSettings = AppSettings(
-            baseUrl = baseUrl ?: current.baseUrl,
-            apiKey = apiKey,
-            liveModel = liveModel ?: current.liveModel,
-            consolidatorModel = consolidatorModel ?: current.consolidatorModel,
-            cfAccessClientId = cfAccessClientId ?: current.cfAccessClientId,
-            cfAccessClientSecret = cfAccessClientSecret,
-            theme = theme ?: current.theme,
-            clearApiKey = clearApiKey,
-            clearCfAccessSecret = clearCfAccessSecret,
-        )
-    }
+    private fun playbackColdKey(progress: com.voicenote.core.model.PlaybackProgress): List<Any?> =
+        listOf(progress.lectureId, progress.durationMs, progress.isPlaying, progress.speed)
 
     companion object {
         private const val MAX_HYDRATE_SYNC_RETRIES = 16
-        private const val CONNECTION_FALLBACK_TEXT =
-            "Could not reach server. Check the server address or Wi-Fi."
-
-        private val APPROVED_CONNECTION_FAILURES = setOf(
-            "Enter a valid server address.",
-            "Enter a fast note mode name.",
-            "Invalid access key.",
-            "Access denied. Check your access key.",
-            "Access denied. Check your access key or private access settings.",
-            "Selected note mode was not found on the server.",
-            "Server is busy right now. Please try again shortly.",
-            "Server had a temporary problem. Please try again.",
-            "Server returned an unexpected response.",
-            "Secure connection failed. Check your server address.",
-            "Server took too long to respond.",
-            CONNECTION_FALLBACK_TEXT,
-        )
     }
 }

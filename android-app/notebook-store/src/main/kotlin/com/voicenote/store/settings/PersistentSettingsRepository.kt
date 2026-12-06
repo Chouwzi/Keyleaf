@@ -3,6 +3,8 @@ package com.voicenote.store.settings
 import android.content.Context
 import androidx.datastore.dataStoreFile
 import com.voicenote.core.model.AppSettings
+import com.voicenote.core.model.StudioPreferences
+import com.voicenote.core.model.StudioPreferencesPatch
 import com.voicenote.core.model.VaultStatus
 import com.voicenote.core.port.SettingsRepository
 import kotlinx.coroutines.CancellationException
@@ -62,6 +64,7 @@ class PersistentSettingsRepository internal constructor(
     }
 
     override suspend fun saveSettings(settings: AppSettings) {
+        validateStudioPreferences(settings.preferences)
         mutex.withLock {
             val plain = PlainSettingsConfig.fromAppSettings(settings)
             withContext(ioDispatcher) {
@@ -163,6 +166,15 @@ class PersistentSettingsRepository internal constructor(
         stateFlow.value = next
         loadedFromStorage = true
         next
+    }
+
+    suspend fun updatePreferences(patch: StudioPreferencesPatch): AppSettings {
+        val current = getSettings()
+        val nextPrefs = current.preferences.applyPatch(patch)
+        validateStudioPreferences(nextPrefs)
+        val updated = current.copy(preferences = nextPrefs)
+        saveSettings(updated)
+        return getSettings()
     }
 
     internal suspend fun close() {
@@ -304,5 +316,20 @@ class PersistentSettingsRepository internal constructor(
     companion object {
         internal const val PLAIN_CONFIG_FILE_NAME = "voicenote_settings_config.json"
         internal const val SECRET_VAULT_FILE_NAME = "voicenote_secret_vault.bin"
+
+        internal fun validateStudioPreferences(preferences: StudioPreferences) {
+            require(
+                preferences.micSensitivity in
+                    StudioPreferences.MIN_MIC_SENSITIVITY..StudioPreferences.MAX_MIC_SENSITIVITY,
+            ) {
+                "micSensitivity must be in 0..100, got ${preferences.micSensitivity}"
+            }
+            require(
+                preferences.customSummaryPrompt.length <=
+                    StudioPreferences.MAX_CUSTOM_SUMMARY_PROMPT_LENGTH,
+            ) {
+                "customSummaryPrompt must be <= ${StudioPreferences.MAX_CUSTOM_SUMMARY_PROMPT_LENGTH} characters"
+            }
+        }
     }
 }

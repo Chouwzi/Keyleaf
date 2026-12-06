@@ -21,6 +21,7 @@ import com.voicenote.app.worker.OutboxDrainWorker
 import com.voicenote.audiocapture.SileroOpusAudioEngine
 import com.voicenote.audiocapture.ogg.OggOpusCoalescer
 import com.voicenote.audioplayback.Media3LecturePlayer
+import com.voicenote.core.model.AbnormalTerminationInfo
 import com.voicenote.core.port.AiCompletionPort
 import com.voicenote.core.port.LectureAudioEngine
 import com.voicenote.core.port.NotebookRepository
@@ -31,6 +32,9 @@ import com.voicenote.store.settings.PersistentSettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -149,6 +153,10 @@ class AppGraph(context: Context) {
         )
     }
 
+    private val _lastAbnormalTerminationFlow = MutableStateFlow<AbnormalTerminationInfo?>(null)
+    val lastAbnormalTerminationFlow: StateFlow<AbnormalTerminationInfo?> =
+        _lastAbnormalTerminationFlow.asStateFlow()
+
     val interruptedLectureReconciler: InterruptedLectureReconciler by lazy {
         InterruptedLectureReconciler(
             repository = repository,
@@ -165,6 +173,9 @@ class AppGraph(context: Context) {
             runCatching { settingsRepository.getSettings() }
             runCatching { repository.listCourses() }
             val report = runCatching { interruptedLectureReconciler.reconcile() }.getOrNull()
+            if (report?.abnormalTermination != null) {
+                _lastAbnormalTerminationFlow.value = report.abnormalTermination
+            }
             if (report?.shouldShowOemRecoveryGuidance == true) {
                 runCatching { CaptureNotificationFactory.postOemRecoveryNotification(appContext) }
             }

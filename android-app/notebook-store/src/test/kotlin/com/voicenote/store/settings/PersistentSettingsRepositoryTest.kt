@@ -8,6 +8,11 @@ import androidx.datastore.core.StorageConnection
 import androidx.datastore.core.WriteScope
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
+import com.voicenote.core.model.CapturePace
+import com.voicenote.core.model.FinalReviewDepth
+import com.voicenote.core.model.NoteSummaryStyle
+import com.voicenote.core.model.StudioPreferences
+import com.voicenote.core.model.StudioPreferencesPatch
 import com.voicenote.core.model.VaultStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -483,5 +488,89 @@ class PersistentSettingsRepositoryTest {
         assertEquals("", fromMinimalEncrypted.settings.baseUrl)
         assertEquals("", fromMinimalEncrypted.settings.apiKey)
         assertEquals(AppTheme.DARK, fromMinimalEncrypted.settings.theme)
+    }
+
+    @Test
+    fun persistsAll8StudioPreferencesInPlainDataStorePreservesAcrossCorruptionAndEnforcesBounds() = runTest {
+        val plainFile = File(tempFolder.root, "studio_prefs_plain.json")
+        val vaultFile = File(tempFolder.root, "studio_prefs_vault.bin")
+        val aeadProvider = JvmTinkAeadProvider()
+
+        val customPrefs = StudioPreferences(
+            summaryStyle = NoteSummaryStyle.CUSTOM,
+            customSummaryPrompt = "Focus on proofs and complexity bounds.",
+            finalReviewDepth = FinalReviewDepth.STANDARD,
+            capturePace = CapturePace.FAST,
+            micSensitivity = 92,
+            noiseSuppression = false,
+            autoRecordMeetings = false,
+            saveLocalAudioBackup = true,
+        )
+
+        val repo1 = PersistentSettingsRepository(
+            plainStorage = DataStorePlainConfigStorage(plainFile),
+            secretStorage = DataStoreTinkSecretVaultStorage(vaultFile, aeadProvider),
+            isDebugBuild = false,
+        )
+        repo1.saveSettings(
+            AppSettings(
+                baseUrl = "https://notes.example.edu/v1",
+                apiKey = "sk-prefs-vault-secret",
+                theme = AppTheme.DARK,
+                preferences = customPrefs,
+            ),
+        )
+
+        // All 8 StudioPreferences MUST live in plain JSON DataStore (NEVER in Tink secret vault)
+        val plainText = plainFile.readText(Charsets.UTF_8)
+        assertTrue(plainText.contains("\"summaryStyle\":\"custom\""))
+        assertTrue(plainText.contains("Focus on proofs and complexity bounds."))
+        assertTrue(plainText.contains("\"finalReviewDepth\":\"standard\""))
+        assertTrue(plainText.contains("\"capturePace\":\"fast\""))
+        assertTrue(plainText.contains("\"micSensitivity\":92"))
+        assertTrue(plainText.contains("\"noiseSuppression\":false"))
+        assertTrue(plainText.contains("\"autoRecordMeetings\":false"))
+        assertTrue(plainText.contains("\"saveLocalAudioBackup\":true"))
+        assertFalse(plainText.contains("sk-prefs-vault-secret"))
+
+        repo1.close()
+
+        // Corrupt Keystore -> all 8 StudioPreferences survive intact without WebView
+        aeadProvider.rotateKeyWithoutReencrypting()
+        val repo2 = PersistentSettingsRepository(
+            plainStorage = DataStorePlainConfigStorage(plainFile),
+            secretStorage = DataStoreTinkSecretVaultStorage(vaultFile, aeadProvider),
+            isDebugBuild = false,
+        )
+        val afterCorrupt = repo2.getSettings()
+        assertEquals(VaultStatus.CORRUPTED, afterCorrupt.vaultStatus)
+        assertEquals(customPrefs, afterCorrupt.preferences)
+
+        // Partial updatePreferences works while vault is corrupted and preserves CORRUPTED flag
+        val patched = repo2.updatePreferences(
+            StudioPreferencesPatch(micSensitivity = 40, noiseSuppression = true),
+        )
+        assertEquals(VaultStatus.CORRUPTED, patched.vaultStatus)
+        assertEquals(40, patched.preferences.micSensitivity)
+        assertTrue(patched.preferences.noiseSuppression)
+        assertEquals(NoteSummaryStyle.CUSTOM, patched.preferences.summaryStyle)
+
+        // resetVault() heals vault while preserving all 8 StudioPreferences
+        val afterReset = repo2.resetVault()
+        assertEquals(VaultStatus.OK, afterReset.vaultStatus)
+        assertEquals(40, afterReset.preferences.micSensitivity)
+        assertEquals("Focus on proofs and complexity bounds.", afterReset.preferences.customSummaryPrompt)
+        repo2.close()
+
+        // Bounds validation rejects out-of-range micSensitivity and >600-char customSummaryPrompt
+        assertFailsWith<IllegalArgumentException> {
+            StudioPreferencesPatch(micSensitivity = 101)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            StudioPreferencesPatch(micSensitivity = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            StudioPreferencesPatch(customSummaryPrompt = "a".repeat(601))
+        }
     }
 }

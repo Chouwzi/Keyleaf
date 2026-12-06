@@ -43,6 +43,8 @@ data class AppSettings(
     val clearApiKey: Boolean? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val clearCfAccessSecret: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val preferences: StudioPreferences = StudioPreferences(),
 ) {
     /**
      * Returns a wire-safe copy for HydrateState with zero raw secrets and explicit vault flags.
@@ -104,6 +106,67 @@ data class AppSettings(
             vaultStatus = nextVaultStatus,
             clearApiKey = null,
             clearCfAccessSecret = null,
+            preferences = preferences,
+        )
+    }
+
+    fun toVaultProjection(capabilities: HostCapabilities = HostCapabilities()): VaultProjection {
+        val effectiveStatus = vaultStatus ?: VaultStatus.OK
+        val corrupted = effectiveStatus == VaultStatus.CORRUPTED
+        return VaultProjection(
+            theme = theme,
+            endpoint = EndpointConfig(
+                baseUrl = baseUrl,
+                liveModel = liveModel,
+                consolidatorModel = consolidatorModel,
+                cfAccessClientId = cfAccessClientId,
+            ),
+            hasApiKey = !corrupted && apiKey.isNotBlank(),
+            hasCfAccess = !corrupted && cfAccessClientSecret.isNotBlank(),
+            vaultStatus = effectiveStatus,
+            preferences = preferences,
+            capabilities = capabilities,
+        )
+    }
+
+    fun mergeEndpointUpdate(
+        config: EndpointConfigPatch?,
+        writeOnlySecrets: WriteOnlySecrets?,
+    ): AppSettings {
+        val currentCorrupted = vaultStatus == VaultStatus.CORRUPTED
+        val apiUpdate = writeOnlySecrets?.apiKey ?: SecretUpdate.Preserve
+        val cfUpdate = writeOnlySecrets?.cfAccessClientSecret ?: SecretUpdate.Preserve
+
+        val nextApiKey = when (apiUpdate) {
+            is SecretUpdate.Overwrite -> apiUpdate.value
+            SecretUpdate.Clear -> ""
+            SecretUpdate.Preserve -> if (currentCorrupted) "" else apiKey
+        }
+        val nextCfSecret = when (cfUpdate) {
+            is SecretUpdate.Overwrite -> cfUpdate.value
+            SecretUpdate.Clear -> ""
+            SecretUpdate.Preserve -> if (currentCorrupted) "" else cfAccessClientSecret
+        }
+        val modifiedSecrets = apiUpdate != SecretUpdate.Preserve || cfUpdate != SecretUpdate.Preserve
+        val nextVaultStatus = if (currentCorrupted && !modifiedSecrets) {
+            VaultStatus.CORRUPTED
+        } else {
+            VaultStatus.OK
+        }
+        return AppSettings(
+            baseUrl = config?.baseUrl ?: baseUrl,
+            apiKey = nextApiKey,
+            liveModel = config?.liveModel ?: liveModel,
+            consolidatorModel = config?.consolidatorModel ?: consolidatorModel,
+            cfAccessClientId = config?.cfAccessClientId ?: cfAccessClientId,
+            cfAccessClientSecret = nextCfSecret,
+            theme = theme,
+            hasApiKey = nextVaultStatus != VaultStatus.CORRUPTED && nextApiKey.isNotBlank(),
+            hasCfAccess = nextVaultStatus != VaultStatus.CORRUPTED && nextCfSecret.isNotBlank(),
+            vaultStatus = nextVaultStatus,
+            clearApiKey = if (apiUpdate == SecretUpdate.Clear) true else null,
+            clearCfAccessSecret = if (cfUpdate == SecretUpdate.Clear) true else null,
+            preferences = preferences,
         )
     }
 

@@ -65,7 +65,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        bridgeTransport = WebMessageBridgeTransport { rawJson ->
+        bridgeTransport = WebMessageBridgeTransport(
+            isDebugBuild = BuildConfig.DEBUG,
+        ) { rawJson ->
             webBridge.onRawMessage(rawJson)
         }
         webViewHost = WebViewHost(
@@ -118,6 +120,7 @@ class MainActivity : AppCompatActivity() {
             transport = bridgeTransport,
             pipelineEvents = appGraph.pipeline.events,
             scope = lifecycleScope,
+            lastAbnormalTerminationFlow = appGraph.lastAbnormalTerminationFlow,
         )
         webBridge.startObserving()
         webViewHost.mount()
