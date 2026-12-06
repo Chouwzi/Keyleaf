@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ANDROID_HOST_LINK_GLOBAL,
   AndroidHostLink,
-  HostLinkLegacyTransportAdapter,
   type AndroidWebMessageObject,
 } from './androidHostLink';
 import type {
@@ -16,9 +15,11 @@ import type {
   IntentRequest,
   NoteBlock,
   PlaybackTelemetryPayload,
+  SearchHit,
 } from './hostLink';
 import {
   HostRuntimeProvider,
+  createDefaultHostLink,
   createHostRuntime,
   useCaptureFacet,
   useDocumentFacet,
@@ -26,7 +27,7 @@ import {
   usePlaybackFacet,
   useVaultFacet,
 } from './hostRuntime';
-import { NativeBridge, createDefaultTransport } from './nativeBridge';
+import { InMemoryHostLink } from './inMemoryHostLink';
 import {
   INITIAL_CAPTURE_PROJECTION,
   INITIAL_DOCUMENT_PROJECTION,
@@ -491,6 +492,358 @@ describe('ProjectionCore', () => {
 
     core.dispose();
   });
+
+  it('maintains ordered blocks across insert/replace deltas, ignores wrong-lecture and stale revisions, and increments notebook generation only on reset', () => {
+    const core = new ProjectionCore();
+    const editorPatches: number[] = [];
+    const handle = core.attachEditor({
+      isComposingBlock: () => false,
+      applyBlockDeltas: (p) => editorPatches.push(p.revision),
+    });
+
+    expect(core.read().generations.notebook).toBe(-1);
+
+    const b1 = makeBlock({ id: 'b_1', sortKey: 'a0', contentMd: 'Rev 5', revision: 5 });
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 5,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: 'l_1',
+        blocks: [b1],
+        revision: 5,
+      },
+    });
+    expect(core.read().generations.notebook).toBe(1);
+
+    // Wrong-lecture delta is ignored
+    const wrongLecture = core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 6,
+      patch: {
+        lectureId: 'l_other',
+        revision: 6,
+        mutations: [{ type: 'insert', block: makeBlock({ id: 'b_x', lectureId: 'l_other', revision: 6 }) }],
+      },
+    });
+    expect(wrongLecture.accepted).toBe(false);
+    expect(core.read().document.blocks.map((b) => b.id)).toEqual(['b_1']);
+
+    // Insert after b_1 + replace b_1 with b_3 does NOT bump notebook generation
+    const b2 = makeBlock({ id: 'b_2', sortKey: 'a1', contentMd: 'Second', revision: 6 });
+    const b3 = makeBlock({ id: 'b_3', sortKey: 'a2', contentMd: 'Third', revision: 6 });
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 6,
+      patch: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [
+          { type: 'insert', block: b2, afterBlockId: 'b_1' },
+          { type: 'replace', retractedBlockId: 'b_1', reason: 'Corrected', replacement: b3 },
+        ],
+      },
+    });
+    expect(core.read().generations.notebook).toBe(1);
+    expect(core.read().document.blocks.map((b) => b.id)).toEqual(['b_3', 'b_2']);
+    expect(core.read().document.revision).toBe(6);
+    expect(editorPatches).toEqual([6]);
+
+    // Stale revision <= hydratedRevision (4) and duplicate revision (6) are rejected
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 4,
+      patch: {
+        lectureId: 'l_1',
+        revision: 4,
+        mutations: [{ type: 'update', block: makeBlock({ id: 'b_3', contentMd: 'STALE v4', revision: 4 }) }],
+      },
+    });
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 6,
+      patch: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [{ type: 'update', block: makeBlock({ id: 'b_3', contentMd: 'DUP v6', revision: 6 }) }],
+      },
+    });
+    expect(core.read().document.blocks[0]?.contentMd).toBe('Third');
+    expect(editorPatches).toEqual([6]);
+
+    // Second reset increments notebook generation to 2
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 2,
+      domain: 'notebook',
+      revision: 6,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: 'l_1',
+        blocks: [b3, b2],
+        revision: 6,
+      },
+    });
+    expect(core.read().generations.notebook).toBe(2);
+
+    handle.detach();
+    core.dispose();
+  });
+
+  it('rejects replace colliding with an existing user_locked block and emits nothing to editorSink on all-protected batches', () => {
+    const core = new ProjectionCore();
+    const editorBatches: Array<{ revision: number; types: string[] }> = [];
+    const handle = core.attachEditor({
+      isComposingBlock: () => false,
+      applyBlockDeltas: (p) => {
+        editorBatches.push({ revision: p.revision, types: p.mutations.map((m) => m.type) });
+      },
+    });
+
+    const bLocked = makeBlock({
+      id: 'b_locked',
+      sortKey: 'a0',
+      contentMd: 'Locked',
+      status: 'user_locked',
+      revision: 1,
+    });
+    const bOther = makeBlock({
+      id: 'b_other',
+      sortKey: 'a1',
+      contentMd: 'Other draft',
+      status: 'draft',
+      revision: 1,
+    });
+
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 1,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: 'l_1',
+        blocks: [bLocked, bOther],
+        revision: 1,
+      },
+    });
+
+    // Replace whose replacement.id collides with existing user_locked block MUST be rejected
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 2,
+      patch: {
+        lectureId: 'l_1',
+        revision: 2,
+        mutations: [
+          {
+            type: 'replace',
+            retractedBlockId: 'b_other',
+            replacement: makeBlock({
+              id: 'b_locked',
+              sortKey: 'a1',
+              contentMd: 'Overwritten via replace!',
+              status: 'draft',
+              revision: 2,
+            }),
+          },
+        ],
+      },
+    });
+    expect(core.read().document.blocks).toEqual([bLocked, bOther]);
+    expect(editorBatches).toEqual([]);
+
+    // Batch containing ONLY protected retract emits nothing to editorSink
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 3,
+      patch: {
+        lectureId: 'l_1',
+        revision: 3,
+        mutations: [{ type: 'retract', blockId: 'b_locked', reason: 'AI retract' }],
+      },
+    });
+    expect(core.read().document.blocks).toEqual([bLocked, bOther]);
+    expect(editorBatches).toEqual([]);
+
+    // Mixed batch filters out protected mutations and forwards only safe insert
+    const bNew = makeBlock({ id: 'b_new', sortKey: 'a2', contentMd: 'Fresh AI block', revision: 4 });
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 4,
+      patch: {
+        lectureId: 'l_1',
+        revision: 4,
+        mutations: [
+          { type: 'retract', blockId: 'b_locked', reason: 'AI retract' },
+          { type: 'insert', afterBlockId: 'b_other', block: bNew },
+        ],
+      },
+    });
+    expect(core.read().document.blocks.map((b) => b.id)).toEqual(['b_locked', 'b_other', 'b_new']);
+    expect(editorBatches).toEqual([{ revision: 4, types: ['insert'] }]);
+
+    handle.detach();
+    core.dispose();
+  });
+
+  it('applies disjoint out-of-order notebook deltas (rev=7 then rev=6) while protecting newer block revisions and rejecting <= hydratedRevision', () => {
+    const core = new ProjectionCore();
+    const editorEvents: Array<{ revision: number; ids: string[] }> = [];
+    const handle = core.attachEditor({
+      isComposingBlock: () => false,
+      applyBlockDeltas: (p) => {
+        editorEvents.push({
+          revision: p.revision,
+          ids: p.mutations.map((m) =>
+            m.type === 'insert' || m.type === 'update'
+              ? m.block.id
+              : m.type === 'replace'
+                ? m.replacement.id
+                : m.blockId,
+          ),
+        });
+      },
+    });
+
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 5,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: 'l_1',
+        blocks: [makeBlock({ id: 'b_1', sortKey: 'a0', contentMd: 'Hydrated rev 5', revision: 5 })],
+        revision: 5,
+      },
+    });
+
+    // User edit commits rev=7 first
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 7,
+      patch: {
+        lectureId: 'l_1',
+        revision: 7,
+        mutations: [
+          {
+            type: 'update',
+            block: makeBlock({
+              id: 'b_1',
+              sortKey: 'a0',
+              contentMd: 'User edit rev 7',
+              status: 'user_locked',
+              revision: 7,
+            }),
+          },
+        ],
+      },
+    });
+
+    // Late pipeline delta rev=6 arrives after rev=7 with disjoint insert b_2 AND stale update on b_1
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 6,
+      patch: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [
+          {
+            type: 'update',
+            block: makeBlock({
+              id: 'b_1',
+              sortKey: 'a0',
+              contentMd: 'Stale rev 6 overwrite',
+              status: 'draft',
+              revision: 6,
+            }),
+          },
+          {
+            type: 'insert',
+            afterBlockId: 'b_1',
+            block: makeBlock({
+              id: 'b_2',
+              sortKey: 'a1',
+              contentMd: 'Disjoint AI block rev 6',
+              status: 'draft',
+              revision: 6,
+            }),
+          },
+        ],
+      },
+    });
+
+    // Duplicate rev=6 and <= hydratedRevision rev=5 must still be rejected
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 6,
+      patch: {
+        lectureId: 'l_1',
+        revision: 6,
+        mutations: [{ type: 'insert', block: makeBlock({ id: 'b_dup', sortKey: 'a2', revision: 6 }) }],
+      },
+    });
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 5,
+      patch: {
+        lectureId: 'l_1',
+        revision: 5,
+        mutations: [{ type: 'insert', block: makeBlock({ id: 'b_old', sortKey: 'a3', revision: 5 }) }],
+      },
+    });
+
+    expect(core.read().document.blocks.map((b) => b.id)).toEqual(['b_1', 'b_2']);
+    expect(core.read().document.blocks[0]?.contentMd).toBe('User edit rev 7');
+    expect(core.read().document.revision).toBe(7);
+    expect(editorEvents).toEqual([
+      { revision: 7, ids: ['b_1'] },
+      { revision: 6, ids: ['b_2'] },
+    ]);
+
+    handle.detach();
+    core.dispose();
+  });
 });
 
 describe('HostRuntime & React Facet Hooks', () => {
@@ -631,6 +984,295 @@ describe('HostRuntime & React Facet Hooks', () => {
     runtime.dispose();
     expect(link.disposed).toBe(true);
   });
+
+  it('optimistically clears playback on playback.togglePlayPause(null) while preserving speed and sending the intent', () => {
+    const link = new MemoryHostLink();
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    link.emit({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'playback',
+      patch: {
+        lectureId: 'l_1',
+        durationMs: 60_000,
+        isPlaying: true,
+        speed: 1.25,
+        available: true,
+      },
+    });
+    expect(runtime.read().playback.lectureId).toBe('l_1');
+    expect(runtime.read().playback.isPlaying).toBe(true);
+
+    void runtime.submit('playback.togglePlayPause', { lectureId: null });
+
+    expect(runtime.read().playback.lectureId).toBeNull();
+    expect(runtime.read().playback.isPlaying).toBe(false);
+    expect(runtime.read().playback.speed).toBe(1.25);
+    expect(link.sent.at(-1)).toMatchObject({
+      frame: 'intent_req',
+      domain: 'playback',
+      op: 'playback.togglePlayPause',
+      payload: { lectureId: null },
+    });
+
+    runtime.dispose();
+  });
+
+  it('markBlockLocallyLocked protects active edit block from incoming deltas without emitting wire intents', () => {
+    const link = new MemoryHostLink();
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const b1 = makeBlock({ id: 'b_1', contentMd: 'Draft', status: 'draft', revision: 1 });
+    link.emit({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 1,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: 'l_1',
+        blocks: [b1],
+        revision: 1,
+      },
+    });
+
+    const sentBefore = link.sent.length;
+    runtime.markBlockLocallyLocked('l_1', 'b_1');
+    expect(link.sent.length).toBe(sentBefore);
+    expect(runtime.read().document.blocks[0]?.status).toBe('user_locked');
+
+    link.emit({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 2,
+      patch: {
+        lectureId: 'l_1',
+        revision: 2,
+        mutations: [{ type: 'retract', blockId: 'b_1', reason: 'Retracted' }],
+      },
+    });
+    expect(runtime.read().document.blocks).toHaveLength(1);
+    expect(runtime.read().document.blocks[0]?.id).toBe('b_1');
+
+    runtime.dispose();
+  });
+
+  it('suppresses whitespace-only notebook.search when inactive and rejects whitespace, stale, and trimmed-equal search deltas', () => {
+    const link = new MemoryHostLink();
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const freshHit: SearchHit = {
+      blockId: 'blk_fresh',
+      lectureId: 'l_1',
+      courseId: 'c_1',
+      lectureTitle: 'Lec 1',
+      courseTitle: 'CS',
+      blockType: 'paragraph',
+      snippet: 'Fresh binary search hit',
+      audioStartMs: 1000,
+      rank: -1,
+    };
+    const staleHit: SearchHit = {
+      ...freshHit,
+      blockId: 'blk_stale',
+      snippet: 'Stale single letter hit',
+    };
+
+    // Whitespace when searchQuery is empty does NOT send notebook.search
+    void runtime.submit('notebook.search', { query: '   ' });
+    expect(link.sent.filter((m) => m.op === 'notebook.search')).toHaveLength(0);
+
+    // Unsolicited whitespace search delta must NOT pollute empty search state
+    link.emit({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 0,
+      domain: 'notebook',
+      patch: { searchQuery: '   ', searchHits: [staleHit] },
+    });
+    expect(runtime.read().document.searchQuery).toBe('');
+    expect(runtime.read().document.searchHits).toEqual([]);
+
+    // Active search sends query; stale earlier response is ignored
+    void runtime.submit('notebook.search', { query: 'binary' });
+    expect(link.sent.filter((m) => m.op === 'notebook.search').map((m) => m.payload)).toEqual([
+      { query: 'binary' },
+    ]);
+
+    link.emit({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 0,
+      domain: 'notebook',
+      patch: { searchQuery: 'binary', searchHits: [freshHit] },
+    });
+    link.emit({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 0,
+      domain: 'notebook',
+      patch: { searchQuery: 'b', searchHits: [staleHit] },
+    });
+    expect(runtime.read().document.searchQuery).toBe('binary');
+    expect(runtime.read().document.searchHits).toEqual([freshHit]);
+
+    // Clearing active search emits '' once, and repeat whitespace emits nothing
+    void runtime.submit('notebook.search', { query: '   ' });
+    void runtime.submit('notebook.search', { query: '' });
+    expect(link.sent.filter((m) => m.op === 'notebook.search').map((m) => m.payload)).toEqual([
+      { query: 'binary' },
+      { query: '' },
+    ]);
+    expect(runtime.read().document.searchQuery).toBe('');
+    expect(runtime.read().document.searchHits).toEqual([]);
+
+    // Active query 'b ' rejects trimmed-equal delta ('b') and accepts exact match ('b ')
+    void runtime.submit('notebook.search', { query: 'b ' });
+    link.emit({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 0,
+      domain: 'notebook',
+      patch: { searchQuery: 'b', searchHits: [staleHit] },
+    });
+    expect(runtime.read().document.searchQuery).toBe('b ');
+    expect(runtime.read().document.searchHits).toEqual([]);
+
+    link.emit({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 0,
+      domain: 'notebook',
+      patch: { searchQuery: 'b ', searchHits: [staleHit] },
+    });
+    expect(runtime.read().document.searchHits).toEqual([staleHit]);
+
+    void runtime.submit('notebook.search', { query: '' });
+    expect(runtime.read().document.searchQuery).toBe('');
+    expect(runtime.read().document.searchHits).toEqual([]);
+
+    runtime.dispose();
+  });
+});
+
+describe('InMemoryHostLink lifecycle', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (window as unknown as Record<string, unknown>).__keyleafMock;
+  });
+
+  it('starts in clean empty state, runs create/start/pause/resume/stop + live stream, Vietnamese search, and endpoint test', async () => {
+    const link = new InMemoryHostLink({ targetWindow: window, autoInstallHook: true });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((f) => frames.push(f));
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    expect(runtime.read().hydrated).toBe(true);
+    expect(runtime.read().document.courses).toEqual([]);
+
+    await runtime.submit('notebook.saveCourse', {
+      title: 'Data Structures',
+      colorHex: '#2563EB',
+      glossaryHint: 'AVL tree, Big-O',
+    });
+    expect(runtime.read().document.courses).toHaveLength(1);
+    const courseId = runtime.read().document.courses[0]!.id;
+
+    await runtime.submit('capture.start', { courseId });
+    expect(runtime.read().capture.captureState).toBe('RECORDING');
+
+    vi.advanceTimersByTime(1500);
+    expect(frames.some((f) => f.frame === 'telemetry' && f.kind === 'caption')).toBe(true);
+    expect(runtime.read().document.blocks.length).toBeGreaterThanOrEqual(1);
+
+    const lectureId = runtime.read().document.activeLectureId!;
+    expect(lectureId).not.toBe('');
+
+    await runtime.submit('capture.pause', { lectureId });
+    expect(runtime.read().capture.captureState).toBe('PAUSED');
+
+    await runtime.submit('capture.resume', { lectureId });
+    expect(runtime.read().capture.captureState).toBe('RECORDING');
+
+    await runtime.submit('capture.stop', { lectureId });
+    expect(runtime.read().capture.captureState).toBe('IDLE');
+
+    const hook = (window as unknown as { __keyleafMock?: { seedDemoWorkspace: () => void } })
+      .__keyleafMock;
+    expect(hook).toBeDefined();
+    hook?.seedDemoWorkspace();
+
+    await runtime.submit('notebook.search', { query: 'duong di' });
+    expect((runtime.read().document.searchHits ?? []).length).toBeGreaterThan(0);
+
+    const badConn = await runtime.submit<'vault.testEndpoint', { ok: boolean }>('vault.testEndpoint', {
+      config: {
+        baseUrl: 'http://invalid-host:9999/v1',
+        liveModel: 'gemini-4-hydrogen-low',
+        consolidatorModel: 'gemini-4-hydrogen-medium',
+        cfAccessClientId: '',
+      },
+      writeOnlySecrets: { apiKey: 'sk-test' },
+    });
+    expect(badConn.ok).toBe(true);
+    if (badConn.ok) {
+      expect(badConn.data?.ok).toBe(false);
+    }
+
+    const goodConn = await runtime.submit<'vault.testEndpoint', { ok: boolean }>('vault.testEndpoint', {
+      config: {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        liveModel: 'gemini-4-hydrogen-low',
+        consolidatorModel: 'gemini-4-hydrogen-medium',
+        cfAccessClientId: '',
+      },
+      writeOnlySecrets: { apiKey: 'sk-test' },
+    });
+    expect(goodConn.ok).toBe(true);
+    if (goodConn.ok) {
+      expect(goodConn.data?.ok).toBe(true);
+    }
+
+    runtime.dispose();
+  });
+
+  it('clears playback.lectureId=null immediately on capture.start when a previous lecture was playing back', async () => {
+    const link = new InMemoryHostLink({
+      targetWindow: window,
+      autoInstallHook: false,
+      seedDemo: true,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const courseId = runtime.read().document.activeCourseId!;
+    const prevLectureId = runtime.read().document.activeLectureId!;
+    expect(courseId).toBeTruthy();
+    expect(prevLectureId).toBeTruthy();
+
+    await runtime.submit('playback.seek', { lectureId: prevLectureId, positionMs: 14_000 });
+    expect(runtime.read().playback.lectureId).toBe(prevLectureId);
+    expect(runtime.read().playback.isPlaying).toBe(true);
+
+    await runtime.submit('capture.start', { courseId, title: 'New Live Lecture' });
+    expect(runtime.read().playback.lectureId).toBeNull();
+    expect(runtime.read().playback.isPlaying).toBe(false);
+
+    runtime.dispose();
+  });
 });
 
 function createFakeAndroidWebMessageObject(): AndroidWebMessageObject & {
@@ -659,7 +1301,7 @@ function createFakeAndroidWebMessageObject(): AndroidWebMessageObject & {
   };
 }
 
-describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
+describe('AndroidHostLink & HostRuntime Integration', () => {
   afterEach(() => {
     delete (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL];
   });
@@ -708,17 +1350,67 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
     expect(hostObj.listenerCount()).toBe(0);
   });
 
-  it('routes createDefaultTransport() through AndroidHostLink when __keyleafHostLink is present so NativeBridge works end-to-end', () => {
+  it('queues outbound frames before start() and recovers cleanly across dispose() -> start()', () => {
+    const link = new AndroidHostLink({ targetWindow: window, autoSendReady: false });
+    link.send({
+      frame: 'intent_req',
+      intentId: 'op_queued',
+      domain: 'notebook',
+      op: 'notebook.ready',
+      payload: { anchorBlockId: 'b_1' },
+    });
+
     const hostObj = createFakeAndroidWebMessageObject();
     (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL] = hostObj;
 
-    const transport = createDefaultTransport(window);
-    expect(transport).toBeInstanceOf(HostLinkLegacyTransportAdapter);
+    const received: HostToWebFrame[] = [];
+    link.subscribe((f) => received.push(f));
+    link.start();
 
-    const bridge = new NativeBridge(transport);
-    bridge.start();
+    expect(hostObj.posted).toHaveLength(1);
+    expect(JSON.parse(hostObj.posted[0] ?? '{}')).toMatchObject({
+      intentId: 'op_queued',
+      op: 'notebook.ready',
+      payload: { anchorBlockId: 'b_1' },
+    });
 
-    // NativeBridge.start() sends notebook.ready once via HostLink
+    link.dispose();
+    expect(hostObj.listenerCount()).toBe(0);
+
+    link.start();
+    link.subscribe((f) => received.push(f));
+    hostObj.emitFromAndroid(
+      JSON.stringify({
+        frame: 'telemetry',
+        kind: 'caption',
+        payload: {
+          lectureId: 'l_1',
+          text: 'After remount',
+          timestampMs: 2000,
+          source: 'live_audio',
+        },
+      }),
+    );
+    expect(
+      received.some(
+        (f) => f.frame === 'telemetry' && f.kind === 'caption' && f.payload.text === 'After remount',
+      ),
+    ).toBe(true);
+
+    link.dispose();
+  });
+
+  it('routes createDefaultHostLink() through AndroidHostLink when __keyleafHostLink is present so HostRuntime works end-to-end', async () => {
+    const hostObj = createFakeAndroidWebMessageObject();
+    (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL] = hostObj;
+
+    const link = createDefaultHostLink(window);
+    expect(link).toBeInstanceOf(AndroidHostLink);
+
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    // HostRuntime.start() sends notebook.ready once via AndroidHostLink
     expect(hostObj.posted).toHaveLength(1);
     expect(JSON.parse(hostObj.posted[0] ?? '{}')).toMatchObject({
       frame: 'intent_req',
@@ -769,20 +1461,17 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
       }),
     );
 
-    const snap = bridge.getSnapshot();
+    const snap = runtime.read();
     expect(snap.hydrated).toBe(true);
-    expect(snap.theme).toBe('dark');
-    expect(snap.settings.hasApiKey).toBe(true);
-    expect(snap.settings.apiKey).toBe('');
-    expect(snap.audioStatus.captureState).toBe('RECORDING');
+    expect(snap.vault.theme).toBe('dark');
+    expect(snap.vault.hasApiKey).toBe(true);
+    expect(snap.capture.captureState).toBe('RECORDING');
 
-    // Outbound SaveSettings translates to partial-secret vault.updateEndpoint
+    // Outbound vault.updateEndpoint sends partial-secret update cleanly
     hostObj.posted.length = 0;
-    bridge.saveSettings({
-      ...snap.settings,
-      baseUrl: 'https://notes.example.com/v1',
-      apiKey: '',
-      clearApiKey: true,
+    void runtime.submit('vault.updateEndpoint', {
+      config: { baseUrl: 'https://notes.example.com/v1' },
+      writeOnlySecrets: { apiKey: null },
     });
     const epReq = hostObj.posted.map((s) => JSON.parse(s)).find((f) => f.op === 'vault.updateEndpoint');
     expect(epReq).toMatchObject({
@@ -795,9 +1484,12 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
       },
     });
 
-    // Outbound ExportMarkdown correlates IntentReply back to ExportResult
+    // Outbound notebook.exportMarkdown correlates IntentReply cleanly
     hostObj.posted.length = 0;
-    bridge.exportMarkdown('l_1', 'clipboard');
+    const exportPromise = runtime.submit('notebook.exportMarkdown', {
+      lectureId: 'l_1',
+      mode: 'clipboard',
+    });
     const expReq = JSON.parse(hostObj.posted[0] ?? '{}');
     expect(expReq.op).toBe('notebook.exportMarkdown');
     hostObj.emitFromAndroid(
@@ -808,13 +1500,14 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
         data: { ok: true, mode: 'clipboard', message: 'Copied' },
       }),
     );
-    expect(bridge.getSnapshot().exportResult).toEqual({
+    await expect(exportPromise).resolves.toEqual({
+      frame: 'intent_res',
+      intentId: expReq.intentId,
       ok: true,
-      mode: 'clipboard',
-      message: 'Copied',
+      data: { ok: true, mode: 'clipboard', message: 'Copied' },
     });
 
-    // Live notebook delta followed by a vault theme update preserves live blocks in legacy HydrateState
+    // Live notebook delta followed by a vault theme update preserves live blocks
     hostObj.emitFromAndroid(
       JSON.stringify({
         frame: 'state_patch',
@@ -838,15 +1531,12 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
         patch: { theme: 'light' },
       }),
     );
-    expect(bridge.getSnapshot().theme).toBe('light');
-    expect(bridge.getSnapshot().blocks.map((b) => b.id)).toEqual(['b_live']);
+    expect(runtime.read().vault.theme).toBe('light');
+    expect(runtime.read().document.blocks.map((b) => b.id)).toEqual(['b_live']);
 
-    // Stale generation / duplicate revision / wrong-lecture / user_locked mutations are gated out of legacy emissions
-    const legacyEvents: string[] = [];
-    const unsubLegacy = transport.subscribe((msg) => {
-      legacyEvents.push(msg.type);
-    });
-    // Stale vault generation (1 < 2) -> ignored (no HydrateState)
+    // Stale generation / duplicate revision / wrong-lecture mutations are gated out
+    const coldEvents = vi.fn();
+    const unsubCold = runtime.observe(coldEvents);
     hostObj.emitFromAndroid(
       JSON.stringify({
         frame: 'state_patch',
@@ -856,7 +1546,6 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
         patch: { theme: 'dark' },
       }),
     );
-    // Duplicate notebook revision 4 -> ignored (no ApplyPatchOps)
     hostObj.emitFromAndroid(
       JSON.stringify({
         frame: 'state_patch',
@@ -871,7 +1560,6 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
         },
       }),
     );
-    // Wrong lecture -> ignored
     hostObj.emitFromAndroid(
       JSON.stringify({
         frame: 'state_patch',
@@ -886,12 +1574,12 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
         },
       }),
     );
-    expect(legacyEvents).toEqual([]);
-    expect(bridge.getSnapshot().theme).toBe('light');
-    expect(bridge.getSnapshot().blocks.map((b) => b.id)).toEqual(['b_live']);
-    unsubLegacy();
+    expect(coldEvents).not.toHaveBeenCalled();
+    expect(runtime.read().vault.theme).toBe('light');
+    expect(runtime.read().document.blocks.map((b) => b.id)).toEqual(['b_live']);
+    unsubCold();
 
-    bridge.dispose();
+    runtime.dispose();
   });
 
   it('sends exactly one notebook.ready frame with the requested anchorBlockId when DefaultHostRuntime wraps AndroidHostLink', () => {

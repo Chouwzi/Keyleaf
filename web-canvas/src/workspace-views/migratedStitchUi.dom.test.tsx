@@ -2,14 +2,19 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  type HostRuntime,
+} from '../bridge-client';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let activeBridge: NativeBridge | null = null;
+let activeRuntime: HostRuntime | null = null;
 
 function mockViewportWidth(widthPx: number): void {
   Object.defineProperty(window, 'matchMedia', {
@@ -31,21 +36,25 @@ function mockViewportWidth(widthPx: number): void {
   });
 }
 
-function mountDemoShell(): { el: HTMLElement; bridge: NativeBridge } {
-  const adapter = new BrowserMockAdapter({
+function mountDemoShell(): { el: HTMLElement; runtime: HostRuntime } {
+  const link = new InMemoryHostLink({
     targetWindow: window,
     autoInstallHook: true,
     seedDemo: true,
   });
-  const b = new NativeBridge(adapter);
-  activeBridge = b;
+  const runtime = createHostRuntime(link);
+  activeRuntime = runtime;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(<WorkspaceShell bridge={b} />);
+    root!.render(
+      <HostRuntimeProvider runtime={runtime}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
   });
-  return { el: container, bridge: b };
+  return { el: container, runtime };
 }
 
 afterEach(() => {
@@ -55,8 +64,8 @@ afterEach(() => {
     });
     root = null;
   }
-  activeBridge?.dispose();
-  activeBridge = null;
+  activeRuntime?.dispose();
+  activeRuntime = null;
   container?.remove();
   container = null;
   document.body.innerHTML = '';
@@ -68,7 +77,7 @@ afterEach(() => {
 describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and Settings Overlay', () => {
   it('renders PC Split Studio (>=1280px) with top course strip, contextual sub-header, and simultaneous Outline + Ask Split Inspector', () => {
     mockViewportWidth(1440);
-    const { el, bridge } = mountDemoShell();
+    const { el, runtime } = mountDemoShell();
 
     // 1. Top horizontal course strip with course tabs + search + theme + settings
     const courseStrip = el.querySelector('aside[aria-label="Course navigation"]') as HTMLElement;
@@ -109,7 +118,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     act(() => {
       osTab!.click();
     });
-    expect(bridge.getSnapshot().activeCourseId).not.toBeNull();
+    expect(runtime.read().document.activeCourseId).not.toBeNull();
   });
 
   it('renders Minimalist Mobile Lecture View (<960px) with centered status bar, metadata row, floating action dock, and studio controls sheet', () => {

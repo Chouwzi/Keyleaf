@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultTransport } from '../nativeBridge';
+import { createDefaultHostLink } from '../hostRuntime';
 import type { KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import {
@@ -222,7 +222,7 @@ describe('pcAiPipeline — JSON repair, open-construct coalescing & Jaccard anti
   });
 });
 
-describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flow', () => {
+describe('BrowserLiveAdapter & createDefaultHostLink — end-to-end live PC flow', () => {
   it('persists courses/lectures/blocks, folds Vietnamese search, and streams live AI patches from mic chunks', async () => {
     const memoryMap = new Map<string, string>();
     const storageLike: Storage = {
@@ -330,7 +330,7 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
     expect(reloadedStore.getBlocks(savedLec.id)).toHaveLength(2);
   });
 
-  it('selects BrowserLiveAdapter for normal PC browser and BrowserMockAdapter for ?demo=1 or webdriver', () => {
+  it('selects BrowserLiveHostLink for normal PC browser and InMemoryHostLink for ?demo=1 or webdriver', () => {
     const realPcWin = {
       location: { search: '' },
       navigator: { webdriver: false },
@@ -344,9 +344,9 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
       navigator: { webdriver: true },
     } as unknown as Window;
 
-    expect(createDefaultTransport(realPcWin).constructor.name).toBe('BrowserLiveAdapter');
-    expect(createDefaultTransport(demoWin).constructor.name).toBe('BrowserMockAdapter');
-    expect(createDefaultTransport(playwrightWin).constructor.name).toBe('BrowserMockAdapter');
+    expect(createDefaultHostLink(realPcWin).constructor.name).toBe('BrowserLiveHostLink');
+    expect(createDefaultHostLink(demoWin).constructor.name).toBe('InMemoryHostLink');
+    expect(createDefaultHostLink(playwrightWin).constructor.name).toBe('InMemoryHostLink');
   });
 
   it('prompts AI to capture conversational speech, suppresses no_lecture_content:true filler, and rescues no_lecture_content:false empty ops', async () => {
