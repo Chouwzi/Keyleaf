@@ -381,7 +381,7 @@ jobs:
           yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
           "$SDK_MANAGER" --install \
             "platforms;android-36" \
-            "build-tools;35.0.0" \
+            "build-tools;36.0.0" \
             "ndk;27.0.12077973" \
             "cmake;3.22.1"
 
@@ -414,6 +414,42 @@ jobs:
             :app:testDebugUnitTest \
             :app:assembleDebug \
             --no-daemon --stacktrace
+
+      - name: Verify 16 KB ELF alignment in APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          READELF="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -q "$APK_PATH" 'lib/arm64-v8a/*.so' -d "$TMP_DIR"
+          shopt -s nullglob
+          SO_FILES=("$TMP_DIR"/lib/arm64-v8a/*.so)
+          if [ "${#SO_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No arm64-v8a .so libraries found in $APK_PATH"
+            exit 1
+          fi
+          FAILED=0
+          for so in "${SO_FILES[@]}"; do
+            name="$(basename "$so")"
+            loads=0
+            while read -r align; do
+              loads=$((loads + 1))
+              dec_align=$((align))
+              if [ "$dec_align" -lt 16384 ]; then
+                echo "FAIL: $name has LOAD segment with Align=$align (< 0x4000 / 16 KB)"
+                FAILED=1
+              fi
+            done < <("$READELF" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+            if [ "$loads" -eq 0 ]; then
+              echo "FAIL: $name has no ELF LOAD segments"
+              FAILED=1
+            else
+              echo "PASS: $name ($loads LOAD segments verified >= 16 KB)"
+            fi
+          done
+          exit "$FAILED"
 
   ci-gate:
     name: CI Gate

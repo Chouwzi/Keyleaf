@@ -8,7 +8,7 @@ plugins {
 android {
     namespace = "com.voicenote.audiocapture"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    buildToolsVersion = "36.0.0"
     ndkVersion = "27.0.12077973"
 
     defaultConfig {
@@ -18,10 +18,14 @@ android {
         }
         externalNativeBuild {
             cmake {
-                val opusSourceDir = (System.getenv("OPUS_SOURCE_DIR") ?: "D:/Caches/refs/opus")
-                    .replace('\\', '/')
+                val opusSourceDir = System.getenv("OPUS_SOURCE_DIR")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.replace('\\', '/')
+                if (opusSourceDir != null) {
+                    arguments += "-DOPUS_SOURCE_DIR=$opusSourceDir"
+                }
                 arguments += listOf(
-                    "-DOPUS_SOURCE_DIR=$opusSourceDir",
                     "-DANDROID_STL=c++_static",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                 )
@@ -64,5 +68,5 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.20.0")
+    testImplementation(libs.onnxruntime.jvm)
 }

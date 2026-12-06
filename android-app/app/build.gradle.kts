@@ -9,17 +9,44 @@ plugins {
 android {
     namespace = "com.voicenote.app"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.voicenote.app"
         minSdk = 29
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 6
         versionName = "1.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    val releaseKeystorePath = System.getenv("VOICENOTE_KEYSTORE_PATH")?.trim().orEmpty()
+
+    signingConfigs {
+        create("release") {
+            if (releaseKeystorePath.isNotEmpty()) {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("VOICENOTE_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("VOICENOTE_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("VOICENOTE_KEY_PASSWORD").orEmpty()
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            if (releaseKeystorePath.isNotEmpty()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
