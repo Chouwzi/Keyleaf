@@ -206,27 +206,73 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
            let data = defaults.data(forKey: KeyleafSharedConstants.controlRequestDefaultsKey),
            let request = try? JSONDecoder().decode(ControlWidgetRecordingRequest.self, from: data) {
             defaults.removeObject(forKey: KeyleafSharedConstants.controlRequestDefaultsKey)
-            if request.action == .stop, let activeId = activeCaptureLectureId, let router {
-                let stopIntent = IntentRequest(
-                    intentId: "ctrl_stop_\(request.requestedAtMs)",
-                    op: .captureStop(LectureIdPayload(lectureId: activeId))
-                )
-                let (reply, patches) = await router.handleIntent(stopIntent)
-                await applyNativeSideEffects(for: stopIntent, reply: reply, patches: patches)
-                for patch in patches {
-                    if let json = try? HostLinkCodec.encode(.statePatch(patch)) {
-                        pushSink?(json)
+            switch request.action {
+            case .stop:
+                if let activeId = activeCaptureLectureId, let router {
+                    let stopIntent = IntentRequest(
+                        intentId: "ctrl_stop_\(request.requestedAtMs)",
+                        op: .captureStop(LectureIdPayload(lectureId: activeId))
+                    )
+                    let (reply, patches) = await router.handleIntent(stopIntent)
+                    await applyNativeSideEffects(for: stopIntent, reply: reply, patches: patches)
+                    for patch in patches {
+                        if let json = try? HostLinkCodec.encode(.statePatch(patch)) {
+                            pushSink?(json)
+                        }
                     }
+                } else {
+                    await liveActivity.end()
+                }
+
+            case .start:
+                if activeCaptureLectureId == nil,
+                   let router,
+                   IOSAudioCaptureEngine.currentMicrophonePermissionGranted(),
+                   let courseId = (try? storage?.listCourses())?.first?.id {
+                    await router.setPermissions(
+                        PermissionStatus(
+                            microphoneGranted: true,
+                            notificationsGranted: true,
+                            batteryUnrestricted: true
+                        )
+                    )
+                    let startIntent = IntentRequest(
+                        intentId: "ctrl_start_\(request.requestedAtMs)",
+                        op: .captureStart(
+                            CaptureStartPayload(
+                                courseId: courseId,
+                                title: .value(NativeCopyCatalog.quickLectureTitle)
+                            )
+                        )
+                    )
+                    let (reply, patches) = await router.handleIntent(startIntent)
+                    if reply.isOk {
+                        // Replace placeholder Live Activity created in extension with active capture lecture.
+                        await liveActivity.end()
+                        await applyNativeSideEffects(for: startIntent, reply: reply, patches: patches)
+                        for patch in patches {
+                            if let json = try? HostLinkCodec.encode(.statePatch(patch)) {
+                                pushSink?(json)
+                            }
+                        }
+                    } else {
+                        await liveActivity.end()
+                    }
+                } else if activeCaptureLectureId == nil {
+                    // Clean up orphaned placeholder Live Activity if recording cannot start.
+                    await liveActivity.end()
                 }
             }
         }
 
         // 2. Inspect validated Share Extension inbox manifest inside App Group container
-        guard let inboxDir = ShareInboxValidator.appGroupInboxDirectoryURL() else { return }
-        let manifestURL = inboxDir.appendingPathComponent(KeyleafSharedConstants.shareManifestFilename)
-        guard FileManager.default.fileExists(atPath: manifestURL.path),
-              let data = try? Data(contentsOf: manifestURL),
-              let items = try? JSONDecoder().decode([ShareInboxItem].self, from: data),
+        //    (canonical non-symlink containment + <= 1 MiB byte cap).
+        guard let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: KeyleafSharedConstants.appGroupIdentifier
+        ) else {
+            return
+        }
+        guard let items = try? ShareInboxValidator.readValidatedManifest(containerURL: containerURL),
               !items.isEmpty else {
             return
         }

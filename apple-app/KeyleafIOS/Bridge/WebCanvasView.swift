@@ -131,12 +131,10 @@ public struct WebCanvasView: UIViewRepresentable {
 
         public func userContentController(
             _ userContentController: WKUserContentController,
-            didReceive message: WKScriptMessage,
-            replyHandler: @escaping @MainActor (Any?, String?) -> Void
-        ) {
+            didReceive message: WKScriptMessage
+        ) async -> (Any?, String?) {
             guard message.name == KeyleafSharedConstants.hostLinkHandlerName else {
-                replyHandler(nil, HostErrorCode.permissionDenied.rawValue)
-                return
+                return (nil, HostErrorCode.permissionDenied.rawValue)
             }
 
             // Security boundary (#119): enforce main-frame + exact loopback origin + launch token.
@@ -151,27 +149,26 @@ public struct WebCanvasView: UIViewRepresentable {
                 expectedOrigin: loopbackOrigin
             )
             guard trusted else {
-                replyHandler(nil, HostErrorCode.permissionDenied.rawValue)
-                return
+                return (nil, HostErrorCode.permissionDenied.rawValue)
             }
 
             guard let rawJSON = message.body as? String else {
-                replyHandler(nil, HostErrorCode.validationError.rawValue)
-                return
+                return (nil, HostErrorCode.validationError.rawValue)
             }
 
             guard let delegate = bridgeDelegate else {
-                replyHandler(nil, HostErrorCode.internalError.rawValue)
-                return
+                return (nil, HostErrorCode.internalError.rawValue)
             }
 
-            Task { @MainActor [weak self] in
-                let (replyJSON, statePatchJSONs) = await delegate.handleInboundIntentJSON(rawJSON)
-                replyHandler(replyJSON, nil)
-                for patchJSON in statePatchJSONs {
-                    self?.pushFrameJSON(patchJSON)
+            let (replyJSON, statePatchJSONs) = await delegate.handleInboundIntentJSON(rawJSON)
+            if !statePatchJSONs.isEmpty {
+                Task { @MainActor [weak self] in
+                    for patchJSON in statePatchJSONs {
+                        self?.pushFrameJSON(patchJSON)
+                    }
                 }
             }
+            return (replyJSON, nil)
         }
 
         // MARK: - WKNavigationDelegate

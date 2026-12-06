@@ -15,7 +15,7 @@ public enum KeyleafControlWidgetKinds: Sendable {
     public static let recordingControl = "com.keyleaf.app.controls.recording"
 }
 
-@available(iOS 18.0, *)
+@available(iOS 18.0, iOSApplicationExtension 18.0, *)
 public struct KeyleafAudioRecordingIntent: AudioRecordingIntent {
     public static let title: LocalizedStringResource = "Start Lecture"
     public static let description = IntentDescription("Start or stop recording a Keyleaf lecture.")

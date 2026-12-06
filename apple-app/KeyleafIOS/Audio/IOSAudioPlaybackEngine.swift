@@ -95,11 +95,22 @@ public final class IOSAudioPlaybackEngine {
         let clampedMs = durationMs > 0 ? min(requestedPositionMs, durationMs) : requestedPositionMs
         let preRollMs = clampedMs >= OggConstants.seekPreRollMs ? (clampedMs - OggConstants.seekPreRollMs) : 0
         let sampleRate = audioFile.processingFormat.sampleRate
-        let targetFrame = min(
-            audioFile.length,
-            AVAudioFramePosition((Double(preRollMs) / 1000.0) * sampleRate)
-        )
-        let remainingFrames = max(0, audioFile.length - targetFrame)
+        let maxFrames = max(0, audioFile.length)
+        let targetFrame: AVAudioFramePosition
+        if sampleRate > 0 && sampleRate.isFinite && maxFrames > 0 {
+            let maxFramesDouble = Double(maxFrames)
+            let rawFrames = (Double(preRollMs) / 1000.0) * sampleRate
+            if !rawFrames.isFinite || rawFrames >= maxFramesDouble {
+                targetFrame = maxFrames
+            } else if rawFrames <= 0 {
+                targetFrame = 0
+            } else {
+                targetFrame = min(maxFrames, AVAudioFramePosition(rawFrames))
+            }
+        } else {
+            targetFrame = 0
+        }
+        let remainingFrames = max(0, maxFrames - targetFrame)
 
         playerNode.stop()
         playStartFrame = targetFrame
@@ -318,7 +329,11 @@ public final class IOSAudioPlaybackEngine {
             let targetSec = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime
             Task { @MainActor [weak self] in
                 guard let self, let targetSec, targetSec.isFinite, targetSec >= 0 else { return }
-                _ = try? self.seekLocal(positionMs: UInt64((targetSec * 1000.0).rounded()))
+                let maxSafeMs = Double(max(self.durationMs, UInt64(Int64.max / 2)))
+                let rawMs = (targetSec * 1000.0).rounded()
+                guard rawMs.isFinite, rawMs >= 0 else { return }
+                let clampedMs = UInt64(min(rawMs, maxSafeMs))
+                _ = try? self.seekLocal(positionMs: clampedMs)
             }
             return .success
         }

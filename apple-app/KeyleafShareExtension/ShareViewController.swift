@@ -100,6 +100,7 @@ public final class ShareViewController: UIViewController {
     private func ingest(provider: NSItemProvider, type: UTType, containerURL: URL) {
         let suggestedName = provider.suggestedName
         let preferredExt = type.preferredFilenameExtension
+        let isPlainTextType = type.conforms(to: .plainText)
 
         provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] sourceURL, error in
             let outcome: Result<ShareInboxItem, ShareInboxValidationError>
@@ -110,6 +111,7 @@ public final class ShareViewController: UIViewController {
                     from: sourceURL,
                     suggestedName: suggestedName,
                     preferredExtension: preferredExt,
+                    isPlainTextType: isPlainTextType,
                     containerURL: containerURL
                 )
             } else {
@@ -148,6 +150,7 @@ public final class ShareViewController: UIViewController {
         from sourceURL: URL,
         suggestedName: String?,
         preferredExtension: String?,
+        isPlainTextType: Bool,
         containerURL: URL
     ) -> Result<ShareInboxItem, ShareInboxValidationError> {
         let fm = FileManager.default
@@ -161,27 +164,14 @@ public final class ShareViewController: UIViewController {
             return .failure(.emptyFile)
         }
 
-        let candidateName: String
-        let rawLastComponent = sourceURL.lastPathComponent
-        if !rawLastComponent.isEmpty, rawLastComponent.contains(".") {
-            candidateName = rawLastComponent
-        } else if let suggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !suggested.isEmpty {
-            if suggested.contains(".") {
-                candidateName = suggested
-            } else if let ext = preferredExtension, !ext.isEmpty {
-                candidateName = "\(suggested).\(ext)"
-            } else {
-                candidateName = "\(suggested).txt"
-            }
-        } else if let ext = preferredExtension, !ext.isEmpty {
-            candidateName = "shared_file.\(ext)"
-        } else {
-            return .failure(.unsupportedExtension(""))
-        }
-
         let target: ValidatedShareInboxTarget
         do {
+            let candidateName = try ShareInboxValidator.resolveCandidateFilename(
+                sourceLastPathComponent: sourceURL.lastPathComponent,
+                suggestedName: suggestedName,
+                preferredExtension: preferredExtension,
+                isPlainTextType: isPlainTextType
+            )
             target = try ShareInboxValidator.validate(
                 filename: candidateName,
                 byteSize: UInt64(fileSizeInt),
@@ -228,9 +218,34 @@ public final class ShareViewController: UIViewController {
     }
 
     nonisolated private static func appendManifest(item: ShareInboxItem, inboxDir: URL) throws {
-        let manifestURL = inboxDir.appendingPathComponent(KeyleafSharedConstants.shareManifestFilename)
+        let fm = FileManager.default
+        let canonicalInbox = inboxDir.standardizedFileURL.resolvingSymlinksInPath()
+        let inboxPrefix = canonicalInbox.path.hasSuffix("/") ? canonicalInbox.path : canonicalInbox.path + "/"
+        let manifestURL = canonicalInbox
+            .appendingPathComponent(KeyleafSharedConstants.shareManifestFilename, isDirectory: false)
+            .standardizedFileURL
+
+        if fm.fileExists(atPath: manifestURL.path) {
+            let vals = try? manifestURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+            guard vals?.isSymbolicLink != true, vals?.isRegularFile == true else {
+                throw ShareInboxValidationError.containerEscape
+            }
+            let resolvedManifest = manifestURL.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedManifest.path.hasPrefix(inboxPrefix),
+                  resolvedManifest.deletingLastPathComponent().standardizedFileURL.path == canonicalInbox.path else {
+                throw ShareInboxValidationError.containerEscape
+            }
+            if let fileSize = vals?.fileSize, fileSize > ShareInboxValidator.maxManifestBytes {
+                throw ShareInboxValidationError.fileTooLarge(
+                    bytes: UInt64(max(0, fileSize)),
+                    maxBytes: UInt64(ShareInboxValidator.maxManifestBytes)
+                )
+            }
+        }
+
         var existing: [ShareInboxItem] = []
         if let raw = try? Data(contentsOf: manifestURL),
+           raw.count <= ShareInboxValidator.maxManifestBytes,
            let decoded = try? JSONDecoder().decode([ShareInboxItem].self, from: raw) {
             existing = decoded
         }
@@ -239,6 +254,12 @@ public final class ShareViewController: UIViewController {
             existing.removeFirst(existing.count - maxManifestItems)
         }
         let encoded = try JSONEncoder().encode(existing)
+        guard encoded.count <= ShareInboxValidator.maxManifestBytes else {
+            throw ShareInboxValidationError.fileTooLarge(
+                bytes: UInt64(encoded.count),
+                maxBytes: UInt64(ShareInboxValidator.maxManifestBytes)
+            )
+        }
         try encoded.write(to: manifestURL, options: [.atomic])
     }
 }

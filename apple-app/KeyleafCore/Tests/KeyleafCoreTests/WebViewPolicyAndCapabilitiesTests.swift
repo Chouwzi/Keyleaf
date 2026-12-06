@@ -86,9 +86,15 @@ final class WebViewPolicyAndCapabilitiesTests: XCTestCase {
             ("traversal_percent_encoded", URL(string: "http://127.0.0.1:49152/\(validToken)/%2e%2e/secret")),
             ("traversal_nul_byte", URL(string: "http://127.0.0.1:49152/\(validToken)/index.html%00.png")),
             ("https_loopback_ip", URL(string: "https://127.0.0.1/index.html")),
+            ("https_loopback_ip_trailing_dot", URL(string: "https://127.0.0.1./index.html")),
             ("https_localhost", URL(string: "https://localhost/index.html")),
+            ("https_localhost_trailing_dot", URL(string: "https://localhost./index.html")),
             ("https_subdomain_localhost", URL(string: "https://evil.localhost/index.html")),
             ("https_ipv6_loopback", URL(string: "https://[::1]/index.html")),
+            ("https_link_local_metadata", URL(string: "https://169.254.169.254/latest/meta-data/")),
+            ("https_ipv6_link_local", URL(string: "https://[fe80::1]/")),
+            ("https_aws_ipv6_metadata", URL(string: "https://[fd00:ec2::254]/latest/meta-data/")),
+            ("https_gcp_metadata", URL(string: "https://metadata.google.internal/computeMetadata/v1/")),
             ("https_with_credentials", URL(string: "https://user:pass@example.com/docs")),
             ("file_scheme", URL(string: "file:///etc/passwd")),
             ("javascript_scheme", URL(string: "javascript:alert(1)")),
@@ -376,6 +382,79 @@ final class WebViewPolicyAndCapabilitiesTests: XCTestCase {
                 containerURL: container
             )
         ) { err in
+            XCTAssertEqual(err as? ShareInboxValidationError, .containerEscape)
+        }
+    }
+
+    func testShareCandidateFilenameResolutionRejectsExtensionlessBinariesAndReadsValidatedManifest() throws {
+        // Extensionless .fileURL binary MUST NOT be renamed to .txt
+        XCTAssertThrowsError(
+            try ShareInboxValidator.resolveCandidateFilename(
+                sourceLastPathComponent: "binary_blob",
+                suggestedName: "macho_payload",
+                preferredExtension: nil,
+                isPlainTextType: false
+            )
+        ) { err in
+            XCTAssertEqual(err as? ShareInboxValidationError, .unsupportedExtension(""))
+        }
+
+        // Extensionless plainText DOES fall back to .txt
+        let plainTextName = try ShareInboxValidator.resolveCandidateFilename(
+            sourceLastPathComponent: "tmpfile",
+            suggestedName: "Meeting Notes",
+            preferredExtension: nil,
+            isPlainTextType: true
+        )
+        XCTAssertEqual(plainTextName, "Meeting Notes.txt")
+
+        // Preferred extension from UTType is honored
+        let audioName = try ShareInboxValidator.resolveCandidateFilename(
+            sourceLastPathComponent: "tmpaudio",
+            suggestedName: "Lecture 1",
+            preferredExtension: "m4a",
+            isPlainTextType: false
+        )
+        XCTAssertEqual(audioName, "Lecture 1.m4a")
+
+        // Validated manifest reader: symlink & >1 MiB manifest must fail closed
+        let container = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyleaf-manifest-test-\(UUID().uuidString)", isDirectory: true)
+        let inboxDir = container.appendingPathComponent(KeyleafSharedConstants.shareInboxDirectoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: container) }
+
+        let manifestURL = inboxDir.appendingPathComponent(KeyleafSharedConstants.shareManifestFilename)
+        let sampleItem = ShareInboxItem(
+            id: "item_ok",
+            sanitizedFilename: "notes.md",
+            fileExtension: "md",
+            kind: .noteDocument,
+            byteSize: 42,
+            relativeInboxPath: "ShareInbox/item_ok-notes.md",
+            createdAtMs: 1_700_000_000_000
+        )
+        try JSONEncoder().encode([sampleItem]).write(to: manifestURL)
+        let loaded = try ShareInboxValidator.readValidatedManifest(containerURL: container)
+        XCTAssertEqual(loaded, [sampleItem])
+
+        // Oversized (> 1 MiB) manifest rejected
+        try Data(repeating: 0x20, count: ShareInboxValidator.maxManifestBytes + 1).write(to: manifestURL)
+        XCTAssertThrowsError(try ShareInboxValidator.readValidatedManifest(containerURL: container)) { err in
+            guard case .fileTooLarge = err as? ShareInboxValidationError else {
+                XCTFail("Expected .fileTooLarge, got \(err)")
+                return
+            }
+        }
+
+        // Symlinked manifest rejected
+        try FileManager.default.removeItem(at: manifestURL)
+        let externalFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyleaf-external-manifest-\(UUID().uuidString).json")
+        try Data("[]".utf8).write(to: externalFile)
+        defer { try? FileManager.default.removeItem(at: externalFile) }
+        try FileManager.default.createSymbolicLink(at: manifestURL, withDestinationURL: externalFile)
+        XCTAssertThrowsError(try ShareInboxValidator.readValidatedManifest(containerURL: container)) { err in
             XCTAssertEqual(err as? ShareInboxValidationError, .containerEscape)
         }
     }

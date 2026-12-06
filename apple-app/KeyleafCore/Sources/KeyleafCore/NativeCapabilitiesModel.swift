@@ -297,7 +297,108 @@ public enum ShareInboxValidator: Sendable {
     public static let noteExtensions: Set<String> = ["md", "txt"]
     public static let allowedExtensions: Set<String> = audioExtensions.union(noteExtensions)
     public static let maxFileBytes: UInt64 = 256 * 1024 * 1024 // 256 MiB
+    public static let maxManifestBytes: Int = 1_048_576 // 1 MiB
     public static let maxFilenameUTF8Bytes: Int = 180
+
+    /// Resolves a candidate filename from Share Extension inputs fail-closed.
+    /// Extensionless files NEVER receive a `.txt` fallback unless `isPlainTextType == true`.
+    public static func resolveCandidateFilename(
+        sourceLastPathComponent: String,
+        suggestedName: String?,
+        preferredExtension: String?,
+        isPlainTextType: Bool
+    ) throws -> String {
+        let rawComponent = sourceLastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawComponent.isEmpty, rawComponent.contains(".") {
+            return rawComponent
+        }
+
+        let cleanPreferredExt = preferredExtension?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if let suggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !suggested.isEmpty {
+            if suggested.contains(".") {
+                return suggested
+            }
+            if let ext = cleanPreferredExt, !ext.isEmpty {
+                return "\(suggested).\(ext)"
+            }
+            if isPlainTextType {
+                return "\(suggested).txt"
+            }
+            throw ShareInboxValidationError.unsupportedExtension("")
+        }
+
+        if let ext = cleanPreferredExt, !ext.isEmpty {
+            return "shared_file.\(ext)"
+        }
+        if isPlainTextType {
+            return "shared_file.txt"
+        }
+        throw ShareInboxValidationError.unsupportedExtension("")
+    }
+
+    /// Reads `ShareInbox/pending-imports.json` fail-closed, verifying canonical containment,
+    /// non-symlink status for both `ShareInbox` and manifest file, and `<= 1 MiB` byte cap.
+    public static func readValidatedManifest(containerURL: URL) throws -> [ShareInboxItem] {
+        let fm = FileManager.default
+        let canonicalContainer = containerURL.standardizedFileURL.resolvingSymlinksInPath()
+        let containerPrefix = canonicalContainer.path.hasSuffix("/")
+            ? canonicalContainer.path
+            : canonicalContainer.path + "/"
+        let rawInboxDir = canonicalContainer
+            .appendingPathComponent(KeyleafSharedConstants.shareInboxDirectoryName, isDirectory: true)
+            .standardizedFileURL
+        guard fm.fileExists(atPath: rawInboxDir.path) else {
+            return []
+        }
+        let inboxVals = try? rawInboxDir.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        guard inboxVals?.isSymbolicLink != true, inboxVals?.isDirectory == true else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        let canonicalInbox = rawInboxDir.resolvingSymlinksInPath().standardizedFileURL
+        guard canonicalInbox.path.hasPrefix(containerPrefix),
+              canonicalInbox.deletingLastPathComponent().standardizedFileURL.path == canonicalContainer.path else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        let inboxPrefix = canonicalInbox.path.hasSuffix("/") ? canonicalInbox.path : canonicalInbox.path + "/"
+
+        let manifestURL = canonicalInbox
+            .appendingPathComponent(KeyleafSharedConstants.shareManifestFilename, isDirectory: false)
+            .standardizedFileURL
+        guard fm.fileExists(atPath: manifestURL.path) else {
+            return []
+        }
+        let manifestVals = try? manifestURL.resourceValues(
+            forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+        )
+        guard manifestVals?.isSymbolicLink != true,
+              manifestVals?.isRegularFile == true else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        let canonicalManifest = manifestURL.resolvingSymlinksInPath().standardizedFileURL
+        guard canonicalManifest.path.hasPrefix(inboxPrefix),
+              canonicalManifest.deletingLastPathComponent().standardizedFileURL.path == canonicalInbox.path else {
+            throw ShareInboxValidationError.containerEscape
+        }
+        if let fileSize = manifestVals?.fileSize, fileSize > maxManifestBytes {
+            throw ShareInboxValidationError.fileTooLarge(
+                bytes: UInt64(max(0, fileSize)),
+                maxBytes: UInt64(maxManifestBytes)
+            )
+        }
+
+        let data = try Data(contentsOf: canonicalManifest)
+        guard data.count <= maxManifestBytes else {
+            throw ShareInboxValidationError.fileTooLarge(
+                bytes: UInt64(data.count),
+                maxBytes: UInt64(maxManifestBytes)
+            )
+        }
+        return try JSONDecoder().decode([ShareInboxItem].self, from: data)
+    }
 
     /// Resolves `<appGroupContainer>/ShareInbox` for `group.com.keyleaf.shared`.
     public static func appGroupInboxDirectoryURL(

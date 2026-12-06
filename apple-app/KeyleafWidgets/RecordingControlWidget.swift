@@ -6,7 +6,7 @@ import WidgetKit
 import ActivityKit
 #endif
 
-@available(iOS 18.0, *)
+@available(iOS 18.0, iOSApplicationExtension 18.0, *)
 struct RecordingControlWidget: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: KeyleafControlWidgetKinds.recordingControl) {

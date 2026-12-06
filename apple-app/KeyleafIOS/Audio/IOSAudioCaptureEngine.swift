@@ -499,6 +499,10 @@ public final class IOSAudioCaptureEngine: CaptureInputPort, @unchecked Sendable 
         "vad", "silero", "opus", "ogg", "pcm", "codec", "bitrate", "khz", "dbfs", "rms",
         "buffer", "muxer", "bridge", "loopback", "webrtc", "pipeline", "worker", "daemon",
         "telemetry", "latency", "sqlite", "outbox", "token", "endpoint", "payload",
+        "blackhole", "soundflower", "vb-cable", "vbcable", "virtual", "aggregate",
+        "multi-output", "multioutput", "ndi", "whisper", "onnx", "coreml", "rpc", "ipc",
+        "hostlink", "webview", "keychain", "wal", "fts5", "fallback", "subframe", "wasm",
+        "websocket",
     ]
 
     private static func sanitizeDeviceLabel(_ raw: String) -> String {
@@ -521,10 +525,14 @@ public final class IOSAudioCaptureEngine: CaptureInputPort, @unchecked Sendable 
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
         guard !collapsed.isEmpty else { return "" }
+        let lower = collapsed.lowercased()
         let words = Set(
-            collapsed.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         )
-        if disallowedLabelTerms.contains(where: { words.contains($0) }) {
+        let hyphenWords = Set(
+            lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" }).map(String.init)
+        )
+        if disallowedLabelTerms.contains(where: { words.contains($0) || hyphenWords.contains($0) }) {
             return "External Microphone"
         }
         return String(collapsed.prefix(48))

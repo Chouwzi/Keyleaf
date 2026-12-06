@@ -151,17 +151,41 @@ public enum WebViewNavigationPolicy: Sendable {
     }
 
     private static func isLoopbackOrUnspecifiedHost(_ host: String) -> Bool {
-        if host == "localhost"
-            || host.hasSuffix(".localhost")
-            || host == "127.0.0.1"
-            || host.hasPrefix("127.")
-            || host == "::1"
-            || host == "[::1]"
-            || host == "0.0.0.0"
-            || host == "::"
-            || host == "[::]"
-            || host.hasPrefix("::ffff:127.")
-            || host.hasPrefix("[::ffff:127.") {
+        var normalized = host.lowercased()
+        while normalized.hasSuffix(".") {
+            normalized.removeLast()
+        }
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") {
+            normalized = String(normalized.dropFirst().dropLast())
+        }
+        guard !normalized.isEmpty else {
+            return true
+        }
+        if normalized == "localhost"
+            || normalized.hasSuffix(".localhost")
+            || normalized == "127.0.0.1"
+            || normalized.hasPrefix("127.")
+            || normalized == "::1"
+            || normalized == "0:0:0:0:0:0:0:1"
+            || normalized == "0.0.0.0"
+            || normalized == "::"
+            || normalized == "0:0:0:0:0:0:0:0"
+            || normalized.hasPrefix("::ffff:127.")
+            || normalized.hasPrefix("::ffff:0.0.0.0")
+            || normalized.hasPrefix("169.254.")
+            || normalized.hasPrefix("::ffff:169.254.")
+            || normalized == "fd00:ec2::254"
+            || normalized == "metadata.google.internal"
+            || normalized == "metadata.goog"
+            || normalized == "metadata" {
+            return true
+        }
+        // IPv6 link-local range fe80::/10 (fe80..febf)
+        if normalized.contains(":"),
+           normalized.hasPrefix("fe8")
+            || normalized.hasPrefix("fe9")
+            || normalized.hasPrefix("fea")
+            || normalized.hasPrefix("feb") {
             return true
         }
         return false
