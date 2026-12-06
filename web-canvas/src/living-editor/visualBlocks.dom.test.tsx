@@ -76,6 +76,41 @@ afterEach(() => {
 });
 
 describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & charts)', () => {
+  it('does not keep a saved-audio bookmark highlighted while its timestamp is playing', async () => {
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-playing',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bookmark]}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={40_500}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(container!.querySelector('[data-block-id="audio-bookmark-playing"]')?.getAttribute('data-active-playback'))
+      .toBeNull();
+  });
+
   it('exports TableBlockNode and VisualBlockNode extensions and highlights xml/svg/json/chart synchronously', () => {
     expect(TableBlockNode.name).toBe('tableBlock');
     expect(VisualBlockNode.name).toBe('visualBlock');

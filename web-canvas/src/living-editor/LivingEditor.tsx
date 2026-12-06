@@ -1043,6 +1043,7 @@ export function LivingEditor({
       const isPlaybackMatch =
         activePlaybackMs !== null &&
         block !== undefined &&
+        block.type !== 'audio_bookmark' &&
         activePlaybackMs >= block.audioStartMs &&
         activePlaybackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
       if (isPlaybackMatch) {
