@@ -138,26 +138,12 @@ export {
 export {
   ANDROID_HOST_LINK_GLOBAL,
   AndroidHostLink,
-  HostLinkLegacyTransportAdapter,
   getAndroidWebMessageObject,
   hasAndroidHostLink,
   type AndroidHostLinkOptions,
   type AndroidWebMessageObject,
 } from './androidHostLink';
 export type { TransportPort } from './transport';
-export { WebMessagePortAdapter, type WebMessagePortAdapterOptions } from './webMessagePortAdapter';
-export {
-  BrowserMockAdapter,
-  type BrowserMockAdapterOptions,
-  type BrowserMockHook,
-} from './browserMockAdapter';
-export {
-  NativeBridge,
-  createDefaultTransport,
-  createHostRuntimeFromLegacyBridge,
-  type BridgeState,
-  type PatchListener,
-} from './nativeBridge';
 export {
   publishAcousticFrame,
   resetAcousticFeed,

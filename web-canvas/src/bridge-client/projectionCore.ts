@@ -474,6 +474,45 @@ export class ProjectionCore {
     });
   }
 
+  applyOptimisticSearchQuery(query: string): boolean {
+    const doc = this.snapshot.document;
+    const currentQuery = doc.searchQuery ?? '';
+    if (query.trim().length === 0) {
+      if (currentQuery.trim().length === 0 && (doc.searchHits?.length ?? 0) === 0) {
+        return false;
+      }
+      this.commitColdUpdate('notebook', {
+        document: {
+          ...doc,
+          searchQuery: '',
+          searchHits: [],
+        },
+      });
+      return true;
+    }
+    if (currentQuery !== query) {
+      this.commitColdUpdate('notebook', {
+        document: {
+          ...doc,
+          searchQuery: query,
+        },
+      });
+    }
+    return true;
+  }
+
+  applyOptimisticClearPlayback(): void {
+    const prev = this.snapshot.playback;
+    if (prev.lectureId === null && !prev.isPlaying) return;
+    this.commitColdUpdate('playback', {
+      playback: {
+        ...prev,
+        lectureId: null,
+        isPlaying: false,
+      },
+    });
+  }
+
   pushNotice(input: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice {
     const notice: HostNotice = {
       ...input,
@@ -734,6 +773,39 @@ export class ProjectionCore {
       nextRevision = Math.max(prevDoc.revision, patchRevision);
     }
 
+    let nextSearchQuery = prevDoc.searchQuery;
+    let nextSearchHits = prevDoc.searchHits;
+    const hasSearchUpdate = patch.searchQuery !== undefined || patch.searchHits !== undefined;
+    let searchAccepted = false;
+    if (hasSearchUpdate) {
+      const activeQuery = prevDoc.searchQuery ?? '';
+      if (patch.searchQuery !== undefined) {
+        if (patch.searchQuery.trim().length > 0 && patch.searchQuery === activeQuery) {
+          nextSearchQuery = patch.searchQuery;
+          if (patch.searchHits !== undefined) {
+            nextSearchHits = patch.searchHits;
+          }
+          searchAccepted = true;
+        }
+      } else if (patch.searchHits !== undefined && activeQuery.trim().length > 0) {
+        nextSearchHits = patch.searchHits;
+        searchAccepted = true;
+      }
+    }
+
+    const hasOtherPatchFields =
+      (patch.mutations !== undefined && patch.mutations.length > 0) ||
+      patch.courses !== undefined ||
+      patch.activeCourseId !== undefined ||
+      patch.lectures !== undefined ||
+      patch.activeLectureId !== undefined ||
+      patch.qaTurns !== undefined ||
+      patch.refinement !== undefined;
+
+    if (hasSearchUpdate && !searchAccepted && !hasOtherPatchFields) {
+      return { accepted: false };
+    }
+
     const nextDoc: DocumentProjection = {
       courses: patch.courses ?? prevDoc.courses,
       activeCourseId: patch.activeCourseId !== undefined ? patch.activeCourseId : prevDoc.activeCourseId,
@@ -744,8 +816,8 @@ export class ProjectionCore {
       revision: nextRevision,
       qaTurns: patch.qaTurns ?? prevDoc.qaTurns,
       refinement: patch.refinement ?? prevDoc.refinement,
-      searchQuery: patch.searchQuery !== undefined ? patch.searchQuery : prevDoc.searchQuery,
-      searchHits: patch.searchHits !== undefined ? patch.searchHits : prevDoc.searchHits,
+      searchQuery: nextSearchQuery,
+      searchHits: nextSearchHits,
     };
 
     this.commitColdUpdate('notebook', {
