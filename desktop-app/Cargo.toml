@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/desktop-core",
+    "crates/desktop-shell",
 ]
 
 [workspace.package]
