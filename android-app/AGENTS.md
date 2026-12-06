@@ -9,7 +9,7 @@ Read root `AGENTS.md` first. These rules apply to every change inside `android-a
 ## Toolchain & Native Build Requirements
 - **JDK:** Standard HotSpot Temurin **JDK 21+** (`sourceCompatibility` / `targetCompatibility` = Java 21). Avoid GraalVM/Liberica NIK builds that fail AGP `JdkImageTransform`.
 - **Gradle:** Wrapper `8.14`, AGP `8.13.1`, Kotlin `2.2.21`, `compileSdk = 36`, `buildToolsVersion = "35.0.0"`, `minSdk = 29`, `targetSdk = 35`, ABI `arm64-v8a`.
-- **Native Audio (`:audio-capture`):** Requires Android NDK `27.0.12077973`, CMake `3.22.1`, and `xiph/opus` tag `v1.5.2` pointed to by `OPUS_SOURCE_DIR` (or placed at `android-app/audio-capture/src/main/cpp/third_party/opus`).
+- **Native Audio (`:audio-capture`):** Requires Android NDK `27.0.12077973`, CMake `3.22.1`, `ffmpeg`/`ffprobe` on `PATH` (used by `OggOpusMuxerAndCoalescerTest`), and `xiph/opus` tag `v1.5.2` pointed to by `OPUS_SOURCE_DIR` (or placed at `android-app/audio-capture/src/main/cpp/third_party/opus`).
 - **WebView Bundle Coupling:** `web-canvas/` builds static assets into `android-app/app/src/main/assets/web/` (gitignored). Run `bun run build` inside `web-canvas/` before building a full APK.
 
 ## Module Boundaries

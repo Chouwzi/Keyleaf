@@ -1,0 +1,29 @@
+# Enforce consistent line endings across Windows, macOS, and Linux teammates
+* text=auto eol=lf
+
+# Shell scripts & Gradle wrapper MUST always be LF
+.githooks/* text eol=lf
+*.sh text eol=lf
+gradlew text eol=lf
+
+# Windows batch & PowerShell scripts use CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.jar binary
+*.onnx binary
+*.wav binary
+*.ogg binary
+*.opus binary
+*.zip binary
+*.apk binary

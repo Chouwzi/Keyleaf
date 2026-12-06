@@ -45,6 +45,7 @@ function main() {
     { name: 'bun', cmd: 'bun', args: ['--version'], required: true },
     { name: 'gh', cmd: 'gh', args: ['--version'], required: false },
     { name: 'java', cmd: 'java', args: ['-version'], required: false },
+    { name: 'ffmpeg', cmd: 'ffmpeg', args: ['-version'], required: false },
   ];
 
   console.log('\n=== Toolchain Readiness ===');
