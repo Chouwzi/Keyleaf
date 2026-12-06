@@ -553,7 +553,7 @@ test('getChangedFiles detects three-dot diff on detached HEAD with GITHUB_BASE_R
   }
 });
 
-test('bump-version.mjs --dry-run validates all 5 lockstep files including contracts/manifest.json', () => {
+test('bump-version.mjs --dry-run validates all 6 lockstep files including contracts/manifest.json and desktop-app/Cargo.toml', () => {
   const out = execFileSync(
     process.execPath,
     [path.join(REPO_ROOT, 'scripts', 'bump-version.mjs'), '1.6.0', '--dry-run'],
@@ -564,6 +564,7 @@ test('bump-version.mjs --dry-run validates all 5 lockstep files including contra
   assert.ok(out.includes('tests/e2e/package.json'));
   assert.ok(out.includes('chrome-extension/manifest.json'));
   assert.ok(out.includes('android-app/app/build.gradle.kts'));
+  assert.ok(out.includes('desktop-app/Cargo.toml'));
 });
 
 test('verify.mjs and bump-version.mjs parse and update Cargo.toml (toml) without corrupting [dependencies]', () => {
