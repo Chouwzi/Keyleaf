@@ -1,6 +1,9 @@
 import { expect, type Page } from '@playwright/test';
 import type {
   AppTheme,
+  HostToWebFrame,
+  IntentOp,
+  IntentRequest,
   KotlinToWebMessage,
   WebMessageType,
   WebToKotlinMessage,
@@ -15,6 +18,10 @@ interface E2eHostLinkObject {
   removeEventListener: (type: 'message', listener: MessageListener) => void;
 }
 
+interface E2eHostLinkController {
+  injectFrame: (frame: HostToWebFrame) => void;
+}
+
 interface E2eHostLinkShimController {
   injectLegacyEnvelope: (envelope: KotlinToWebMessage) => void;
 }
@@ -22,9 +29,11 @@ interface E2eHostLinkShimController {
 interface E2eWindowHooks extends Window {
   __e2eInitInstalled?: boolean;
   __e2eNativeDialogCalls?: string[];
+  __e2eOutboundIntents?: IntentRequest[];
   __e2eOutboundMessages?: WebToKotlinMessage[];
   __e2eCapturedPorts?: MessagePort[];
   __keyleafHostLink?: E2eHostLinkObject;
+  __e2eHostLink?: E2eHostLinkController;
   __e2eHostLinkShim?: E2eHostLinkShimController;
   __keyleafNative?: {
     postMessage: (raw: string) => void;
@@ -51,6 +60,7 @@ export class BridgeDriver {
       if (w.__e2eInitInstalled) return;
       w.__e2eInitInstalled = true;
       w.__e2eNativeDialogCalls = [];
+      w.__e2eOutboundIntents = [];
       w.__e2eOutboundMessages = [];
       w.__e2eCapturedPorts = [];
 
@@ -102,6 +112,8 @@ export class BridgeDriver {
         vault: 0,
       };
       let lastTheme: AppTheme = 'light';
+      let lastHasApiKey = false;
+      let lastHasCfAccess = false;
       let lastSettings = {
         baseUrl: '',
         apiKey: '',
@@ -137,7 +149,94 @@ export class BridgeDriver {
       let lastTestIntentId: string | null = null;
       let lastExportIntentId: string | null = null;
 
+      const syncStateFromEmittedFrame = (frame: Record<string, unknown>) => {
+        if (frame.frame !== 'state_patch') return;
+        const domain = frame.domain;
+        const gen = frame.generation;
+        if (
+          typeof domain === 'string' &&
+          domain in generations &&
+          typeof gen === 'number' &&
+          Number.isInteger(gen)
+        ) {
+          const key = domain as keyof typeof generations;
+          if (gen > generations[key]) {
+            generations[key] = gen;
+          }
+        }
+        const patch =
+          frame.patch && typeof frame.patch === 'object'
+            ? (frame.patch as Record<string, unknown>)
+            : null;
+        if (!patch) return;
+
+        if (domain === 'vault') {
+          if (patch.theme === 'light' || patch.theme === 'dark') {
+            lastTheme = patch.theme;
+            lastSettings = { ...lastSettings, theme: patch.theme };
+          }
+          if (typeof patch.hasApiKey === 'boolean') {
+            lastHasApiKey = patch.hasApiKey;
+          }
+          if (typeof patch.hasCfAccess === 'boolean') {
+            lastHasCfAccess = patch.hasCfAccess;
+          }
+          if (patch.endpoint && typeof patch.endpoint === 'object') {
+            const ep = patch.endpoint as Record<string, unknown>;
+            lastSettings = {
+              ...lastSettings,
+              baseUrl: typeof ep.baseUrl === 'string' ? ep.baseUrl : lastSettings.baseUrl,
+              liveModel: typeof ep.liveModel === 'string' ? ep.liveModel : lastSettings.liveModel,
+              consolidatorModel:
+                typeof ep.consolidatorModel === 'string'
+                  ? ep.consolidatorModel
+                  : lastSettings.consolidatorModel,
+              cfAccessClientId:
+                typeof ep.cfAccessClientId === 'string'
+                  ? ep.cfAccessClientId
+                  : lastSettings.cfAccessClientId,
+            };
+          }
+          if (patch.preferences && typeof patch.preferences === 'object') {
+            lastPreferences = {
+              ...lastPreferences,
+              ...(patch.preferences as Record<string, unknown>),
+            };
+          }
+        } else if (domain === 'capture') {
+          lastCapture = {
+            lectureId:
+              patch.lectureId === null || typeof patch.lectureId === 'string'
+                ? patch.lectureId
+                : lastCapture.lectureId,
+            captureState:
+              typeof patch.captureState === 'string'
+                ? patch.captureState
+                : lastCapture.captureState,
+            pendingChunks:
+              typeof patch.pendingChunks === 'number'
+                ? patch.pendingChunks
+                : lastCapture.pendingChunks,
+            isSilenced:
+              typeof patch.isSilenced === 'boolean' ? patch.isSilenced : lastCapture.isSilenced,
+          };
+        } else if (domain === 'playback') {
+          lastPlayback = {
+            lectureId:
+              patch.lectureId === null || typeof patch.lectureId === 'string'
+                ? patch.lectureId
+                : lastPlayback.lectureId,
+            durationMs:
+              typeof patch.durationMs === 'number' ? patch.durationMs : lastPlayback.durationMs,
+            isPlaying:
+              typeof patch.isPlaying === 'boolean' ? patch.isPlaying : lastPlayback.isPlaying,
+            speed: typeof patch.speed === 'number' ? patch.speed : lastPlayback.speed,
+          };
+        }
+      };
+
       const emitHostFrame = (frame: Record<string, unknown>) => {
+        syncStateFromEmittedFrame(frame);
         const serialized = JSON.stringify(frame);
         const event = new MessageEvent('message', { data: serialized });
         for (const listener of [...hostListeners]) {
@@ -214,13 +313,20 @@ export class BridgeDriver {
         const req = parsed as {
           frame?: unknown;
           intentId?: unknown;
+          domain?: unknown;
           op?: unknown;
           payload?: Record<string, unknown>;
         };
-        if (req.frame !== 'intent_req' || typeof req.op !== 'string' || typeof req.intentId !== 'string') {
+        if (
+          req.frame !== 'intent_req' ||
+          typeof req.op !== 'string' ||
+          typeof req.intentId !== 'string' ||
+          typeof req.domain !== 'string'
+        ) {
           recordOutbound(parsed);
           return;
         }
+        w.__e2eOutboundIntents!.push(parsed as IntentRequest);
         const intentId = req.intentId;
         const p = req.payload && typeof req.payload === 'object' ? req.payload : {};
 
@@ -406,6 +512,10 @@ export class BridgeDriver {
             return;
           }
           case 'vault.updateEndpoint': {
+            const sec =
+              p.writeOnlySecrets && typeof p.writeOnlySecrets === 'object'
+                ? (p.writeOnlySecrets as Record<string, unknown>)
+                : undefined;
             const merged = mergeSettingsFromVaultIntent(p);
             lastSettings = {
               baseUrl: String(merged.baseUrl ?? ''),
@@ -416,6 +526,22 @@ export class BridgeDriver {
               cfAccessClientSecret: String(merged.cfAccessClientSecret ?? ''),
               theme: lastTheme,
             };
+            const nextHasApiKey =
+              sec && sec.apiKey === null
+                ? false
+                : sec && typeof sec.apiKey === 'string' && sec.apiKey.trim().length > 0
+                  ? true
+                  : lastHasApiKey || lastSettings.apiKey.trim().length > 0;
+            const nextHasCfAccess =
+              sec && sec.cfAccessClientSecret === null
+                ? false
+                : sec &&
+                    typeof sec.cfAccessClientSecret === 'string' &&
+                    sec.cfAccessClientSecret.trim().length > 0
+                  ? true
+                  : lastHasCfAccess || lastSettings.cfAccessClientSecret.trim().length > 0;
+            lastHasApiKey = nextHasApiKey;
+            lastHasCfAccess = nextHasCfAccess;
             recordOutbound({ type: 'SaveSettings', payload: { settings: merged } });
             emitHostFrame({
               frame: 'state_patch',
@@ -429,8 +555,8 @@ export class BridgeDriver {
                   consolidatorModel: lastSettings.consolidatorModel,
                   cfAccessClientId: lastSettings.cfAccessClientId,
                 },
-                hasApiKey: lastSettings.apiKey.trim().length > 0,
-                hasCfAccess: lastSettings.cfAccessClientSecret.trim().length > 0,
+                hasApiKey: nextHasApiKey,
+                hasCfAccess: nextHasCfAccess,
                 vaultStatus: 'ok',
               },
             });
@@ -445,6 +571,8 @@ export class BridgeDriver {
           }
           case 'vault.reset': {
             lastSettings = { ...lastSettings, apiKey: '', cfAccessClientSecret: '' };
+            lastHasApiKey = false;
+            lastHasCfAccess = false;
             emitHostFrame({
               frame: 'state_patch',
               kind: 'delta',
@@ -741,6 +869,11 @@ export class BridgeDriver {
             if (type === 'message') hostListeners.delete(listener);
           },
         };
+        w.__e2eHostLink = {
+          injectFrame: (frame: HostToWebFrame) => {
+            emitHostFrame(frame as unknown as Record<string, unknown>);
+          },
+        };
         w.__e2eHostLinkShim = { injectLegacyEnvelope };
       }
 
@@ -791,6 +924,70 @@ export class BridgeDriver {
     });
     await this.page.waitForLoadState('networkidle');
   }
+
+  // ─── Primary 4-Frame HostLink E2E Transport API ────────────────────────────
+
+  async injectFrame(frame: HostToWebFrame): Promise<void> {
+    await this.page.evaluate((hostFrame) => {
+      const w = window as unknown as E2eWindowHooks;
+      if (!w.__e2eHostLink?.injectFrame) {
+        throw new Error(
+          'HostLink E2E transport not installed. Call driver.open() or driver.installTransportTap() first.',
+        );
+      }
+      w.__e2eHostLink.injectFrame(hostFrame);
+    }, frame);
+  }
+
+  async injectFrames(frames: readonly HostToWebFrame[]): Promise<void> {
+    await this.page.evaluate((hostFrames) => {
+      const w = window as unknown as E2eWindowHooks;
+      if (!w.__e2eHostLink?.injectFrame) {
+        throw new Error(
+          'HostLink E2E transport not installed. Call driver.open() or driver.installTransportTap() first.',
+        );
+      }
+      for (const frame of hostFrames) {
+        w.__e2eHostLink.injectFrame(frame);
+      }
+    }, [...frames]);
+  }
+
+  async drainIntents(): Promise<IntentRequest[]> {
+    return await this.page.evaluate(() => {
+      const w = window as unknown as E2eWindowHooks;
+      const items = w.__e2eOutboundIntents ?? [];
+      w.__e2eOutboundIntents = [];
+      return items;
+    });
+  }
+
+  async waitForIntent<TOp extends IntentOp>(
+    op: TOp,
+    timeoutMs?: number,
+  ): Promise<Extract<IntentRequest, { op: TOp }>>;
+  async waitForIntent(op: string, timeoutMs?: number): Promise<IntentRequest>;
+  async waitForIntent(op: string, timeoutMs = 5_000): Promise<IntentRequest> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = await this.page.evaluate((targetOp) => {
+        const w = window as unknown as E2eWindowHooks;
+        const list = w.__e2eOutboundIntents ?? [];
+        const idx = list.findIndex((intent) => intent.op === targetOp);
+        if (idx === -1) return null;
+        const [item] = list.splice(idx, 1);
+        return item ?? null;
+      }, op);
+
+      if (found) {
+        return found;
+      }
+      await this.page.waitForTimeout(50);
+    }
+    throw new Error(`Timed out waiting ${timeoutMs}ms for outbound HostLink intent "${op}"`);
+  }
+
+  // ─── Temporary Legacy Envelope Shim (Retained Only for Untouched tier4/tier5 until PR 1A.3d-2) ───
 
   async injectEnvelope(envelope: KotlinToWebMessage): Promise<void> {
     await this.page.evaluate((env) => {
