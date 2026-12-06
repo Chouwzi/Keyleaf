@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NativeBridge } from './bridge-client';
+import { ToastProvider } from './ui-primitives';
 import { WorkspaceShell } from './workspace-views';
 
 export function App() {
@@ -11,5 +12,9 @@ export function App() {
     };
   }, [bridge]);
 
-  return <WorkspaceShell bridge={bridge} />;
+  return (
+    <ToastProvider>
+      <WorkspaceShell bridge={bridge} />
+    </ToastProvider>
+  );
 }

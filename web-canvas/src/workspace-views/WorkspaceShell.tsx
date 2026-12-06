@@ -10,28 +10,48 @@ import {
   NativeBridge,
   type ApplyPatchOpsPayload,
   type Course,
+  type Lecture,
   type SearchHit,
 } from '../bridge-client';
 import type { QaCitation } from '../bridge-client/transport';
 import { formatTimestampMs, LivingEditor, type EditorMode } from '../living-editor';
+import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
-import { CustomDialog, SegmentedControl } from '../ui-primitives';
+import {
+  CustomDialog,
+  SegmentedControl,
+  ToastViewport,
+  useToast,
+} from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
+import { CourseDetailView } from './CourseDetailView';
 import { CourseDialog } from './CourseDialog';
 import { CourseSidebar } from './CourseSidebar';
-import { DesktopStudioRail } from './DesktopStudioRail';
+import { DesktopStudioRail, type StudioInspectorView } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
+import { ExportShareModal } from './ExportShareModal';
+import { GlobalSearchModal } from './GlobalSearchModal';
+import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
+import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
 import { useStudioPreferences } from './useStudioPreferences';
+import {
+  useStarredLectures,
+  useUserProfile,
+  useWorkspaceUiPreferences,
+  type UserProfile,
+  type WorkspaceView,
+} from './useWorkspaceStorage';
+import { WelcomeSignInView } from './WelcomeSignInView';
 
 export type WorkspaceShellProps = Readonly<{
   bridge: NativeBridge;
@@ -58,15 +78,53 @@ function useMediaMinWidth(minWidthPx: number, ssrFallback: boolean): boolean {
   return matches;
 }
 
+function readInitialViewFromLocation(): WorkspaceView {
+  if (typeof window === 'undefined') return 'lecture';
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get('view');
+  if (view === 'home' || view === 'course' || view === 'welcome' || view === 'lecture') {
+    return view;
+  }
+  return 'lecture';
+}
+
+function readInitialCourseIdFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const courseParam = new URLSearchParams(window.location.search).get('course');
+  return courseParam && courseParam.trim().length > 0 ? courseParam.trim() : null;
+}
+
+function findLatestLectureForCourse(
+  lectures: readonly Lecture[],
+  courseId: string,
+): Lecture | null {
+  let latest: Lecture | null = null;
+  for (const lecture of lectures) {
+    if (lecture.courseId !== courseId) continue;
+    if (!latest || lecture.startedAt > latest.startedAt) {
+      latest = lecture;
+    }
+  }
+  return latest;
+}
+
 export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const state = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
   const { preferences, savePreferences } = useStudioPreferences();
+  const { profile: userProfile, saveProfile, signOutToGuest } = useUserProfile();
+  const { starredIds, isStarred, toggleStarred } = useStarredLectures();
+  const { saveUiPreferences } = useWorkspaceUiPreferences();
+  const { pushToast } = useToast();
   useVisualViewportHeight();
 
   const isWide = useMediaMinWidth(960, true);
   const isDesktop = useMediaMinWidth(1280, false);
   const isCompact = !isWide;
 
+  const [activeView, setActiveView] = useState<WorkspaceView>(readInitialViewFromLocation);
+  const [viewingCourseId, setViewingCourseId] = useState<string | null>(
+    readInitialCourseIdFromLocation,
+  );
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [studioControlsOpen, setStudioControlsOpen] = useState<boolean>(false);
   const [editorMode, setEditorMode] = useState<EditorMode>('live');
@@ -74,6 +132,14 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [askDialogOpen, setAskDialogOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [globalSearchInitialQuery, setGlobalSearchInitialQuery] = useState<string | undefined>(
+    undefined,
+  );
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
+  const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
+  const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
   const [scrollProgress, setScrollProgress] = useState(0);
@@ -90,6 +156,11 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   const shellRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deepLinkAppliedRef = useRef<boolean>(false);
+  const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
+  const questionSeqRef = useRef<number>(0);
+  const prevSilencedRef = useRef<boolean>(false);
+  const lastExportFailureRef = useRef<string | null>(null);
 
   useEffect(() => {
     bridge.start();
@@ -108,6 +179,65 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', state.theme);
   }, [state.theme]);
+
+  useEffect(() => {
+    saveUiPreferences({ lastActiveView: activeView });
+  }, [activeView, saveUiPreferences]);
+
+  // Apply URL deep-link query params once after initial state loads
+  useEffect(() => {
+    if (!state.hydrated || deepLinkAppliedRef.current) return;
+    deepLinkAppliedRef.current = true;
+    if (typeof window === 'undefined') return;
+
+    const params = new URLSearchParams(window.location.search);
+    const viewParam = params.get('view');
+    const courseParam = params.get('course')?.trim() ?? '';
+    const lectureParam = params.get('lecture')?.trim() ?? '';
+
+    const matchedCourse = courseParam
+      ? state.courses.find((c) => c.id === courseParam) ?? null
+      : null;
+    const matchedLecture = lectureParam
+      ? state.lectures.find((l) => l.id === lectureParam) ?? null
+      : null;
+
+    if (viewParam === 'welcome') {
+      setActiveView('welcome');
+      return;
+    }
+
+    if (viewParam === 'home') {
+      setActiveView('home');
+      return;
+    }
+
+    if (viewParam === 'course') {
+      const targetCourseId = matchedCourse?.id ?? state.activeCourseId ?? state.courses[0]?.id ?? null;
+      if (targetCourseId) {
+        setViewingCourseId(targetCourseId);
+        if (targetCourseId !== state.activeCourseId) {
+          bridge.selectCourse(targetCourseId);
+        }
+        setActiveView('course');
+      } else {
+        setActiveView('lecture');
+      }
+      return;
+    }
+
+    if (matchedLecture) {
+      if (matchedLecture.id !== state.activeLectureId) {
+        bridge.selectLecture(matchedLecture.id);
+      }
+      setActiveView('lecture');
+      return;
+    }
+
+    if (matchedCourse && matchedCourse.id !== state.activeCourseId) {
+      bridge.selectCourse(matchedCourse.id);
+    }
+  }, [state.hydrated, state.courses, state.lectures, state.activeCourseId, state.activeLectureId, bridge]);
 
   useEffect(() => {
     if (!isCompact) {
@@ -139,12 +269,130 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     }
   }, [state.audioStatus.captureState, editorMode]);
 
+  // Surface a helpful warning toast if microphone is paused by another app
+  useEffect(() => {
+    const silenced = state.audioStatus.isSilenced;
+    if (silenced && !prevSilencedRef.current) {
+      pushToast({
+        id: 'mic-silenced',
+        kind: 'warning',
+        title: 'Microphone paused',
+        description: 'Another app may be using your microphone.',
+        action: {
+          label: 'Settings',
+          onClick: () => setSettingsOpen(true),
+        },
+      });
+    }
+    prevSilencedRef.current = silenced;
+  }, [state.audioStatus.isSilenced, pushToast]);
+
+  // Surface failed host export feedback as an error toast
+  useEffect(() => {
+    if (!state.exportResult || state.exportResult.ok) {
+      lastExportFailureRef.current = null;
+      return;
+    }
+    const key = `${state.exportResult.mode}:${state.exportResult.message}`;
+    if (lastExportFailureRef.current === key) return;
+    lastExportFailureRef.current = key;
+    pushToast({
+      kind: 'error',
+      title: 'Export failed',
+      description: sanitizePlainError(state.exportResult.message, 'Please try again.'),
+    });
+  }, [state.exportResult, pushToast]);
+
+  const activeCourse = useMemo(
+    () => state.courses.find((c) => c.id === state.activeCourseId) ?? null,
+    [state.courses, state.activeCourseId],
+  );
+
+  const activeLecture = useMemo(
+    () => state.lectures.find((l) => l.id === state.activeLectureId) ?? null,
+    [state.lectures, state.activeLectureId],
+  );
+
+  const exportCourse = useMemo(() => {
+    if (activeLecture) {
+      return state.courses.find((c) => c.id === activeLecture.courseId) ?? activeCourse;
+    }
+    return activeCourse;
+  }, [activeLecture, state.courses, activeCourse]);
+
+  const viewedCourse = useMemo(() => {
+    if (viewingCourseId) {
+      const found = state.courses.find((c) => c.id === viewingCourseId);
+      if (found) return found;
+    }
+    return activeCourse ?? state.courses[0] ?? null;
+  }, [viewingCourseId, state.courses, activeCourse]);
+
+  // Fall back safely if the viewed course is deleted while on Course Detail
+  useEffect(() => {
+    if (activeView === 'course' && state.hydrated && !viewedCourse) {
+      setViewingCourseId(null);
+      setActiveView(state.courses.length > 0 ? 'home' : 'lecture');
+    }
+  }, [activeView, state.hydrated, viewedCourse, state.courses.length]);
+
+  // Check whether recorded/imported audio is available when Export modal opens
+  useEffect(() => {
+    if (!exportModalOpen || !activeLecture) {
+      setSavedAudioAvailable(false);
+      return;
+    }
+    let cancelled = false;
+    void bridge.getAudioBlob(activeLecture.id).then((blob) => {
+      if (!cancelled) {
+        setSavedAudioAvailable(blob !== null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [exportModalOpen, activeLecture, bridge]);
+
+  const openGlobalSearch = useCallback((initialQuery?: string) => {
+    setSidebarOpen(false);
+    setGlobalSearchInitialQuery(initialQuery);
+    setGlobalSearchOpen(true);
+  }, []);
+
+  const closeGlobalSearch = useCallback(() => {
+    setGlobalSearchOpen(false);
+    setGlobalSearchInitialQuery(undefined);
+    if (bridge.getSnapshot().searchQuery.length > 0) {
+      bridge.search('');
+    }
+  }, [bridge]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K opens Global Search; Ctrl/Cmd+F focuses inline search in Lecture Studio
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        (event.key.toLowerCase() === 'k' || event.key.toLowerCase() === 'f')
-      ) {
+      if (event.defaultPrevented) return;
+      if (!(event.ctrlKey || event.metaKey)) return;
+      const key = event.key.toLowerCase();
+
+      if (key === 'k') {
+        if (activeView === 'welcome') return;
+        event.preventDefault();
+        setGlobalSearchOpen((wasOpen) => {
+          if (wasOpen) {
+            setGlobalSearchInitialQuery(undefined);
+            if (bridge.getSnapshot().searchQuery.length > 0) {
+              bridge.search('');
+            }
+            return false;
+          }
+          setSidebarOpen(false);
+          setGlobalSearchInitialQuery(undefined);
+          return true;
+        });
+        return;
+      }
+
+      if (key === 'f' && activeView === 'lecture') {
         event.preventDefault();
         if (isCompact) {
           setSidebarOpen(true);
@@ -156,10 +404,11 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isCompact]);
+  }, [activeView, bridge, isCompact]);
 
   // Track subtle reading progress bar on .vn-canvas-scroll
   useEffect(() => {
+    if (activeView !== 'lecture') return;
     setScrollProgress(0);
     const rootEl = shellRootRef.current;
     if (!rootEl) return;
@@ -174,11 +423,11 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
     updateProgress();
     scroller.addEventListener('scroll', updateProgress, { passive: true });
     return () => scroller.removeEventListener('scroll', updateProgress);
-  }, [state.activeLectureId, state.blocks.length]);
+  }, [activeView, state.activeLectureId, state.blocks.length]);
 
-  // Left-edge swipe gesture on compact mobile viewport
+  // Left-edge swipe gesture on compact mobile Lecture Studio viewport
   useEffect(() => {
-    if (!isCompact) return;
+    if (!isCompact || activeView !== 'lecture') return;
     let startX = 0;
     let startY = 0;
     const onTouchStart = (event: TouchEvent) => {
@@ -204,33 +453,91 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('touchend', onTouchEnd);
     };
-  }, [isCompact, sidebarOpen]);
-
-  const activeCourse = useMemo(
-    () => state.courses.find((c) => c.id === state.activeCourseId) ?? null,
-    [state.courses, state.activeCourseId],
-  );
-
-  const activeLecture = useMemo(
-    () => state.lectures.find((l) => l.id === state.activeLectureId) ?? null,
-    [state.lectures, state.activeLectureId],
-  );
+  }, [activeView, isCompact, sidebarOpen]);
 
   const courseLectures = useMemo(
     () => state.lectures.filter((l) => l.courseId === state.activeCourseId),
     [state.lectures, state.activeCourseId],
   );
 
-  const handleAskQuestion = useCallback(
-    async (lectureId: string, question: string) => {
-      const turns = await bridge.askLectureQuestion(lectureId, question);
-      if (turns.at(-1)?.appliedEdit) {
-        setPatchQueue([]);
-        setEditorMode('live');
+  const openHomeView = useCallback(() => {
+    setSidebarOpen(false);
+    setStudioControlsOpen(false);
+    setActiveView('home');
+  }, []);
+
+  const openCourseDetail = useCallback(
+    (courseId: string) => {
+      setSidebarOpen(false);
+      setStudioControlsOpen(false);
+      setViewingCourseId(courseId);
+      if (courseId !== bridge.getSnapshot().activeCourseId) {
+        bridge.selectCourse(courseId);
       }
-      return turns;
+      setActiveView('course');
     },
     [bridge],
+  );
+
+  const openWelcomeView = useCallback(() => {
+    setSidebarOpen(false);
+    setStudioControlsOpen(false);
+    if (activeView !== 'welcome') {
+      returnViewRef.current = activeView;
+    }
+    setActiveView('welcome');
+  }, [activeView]);
+
+  const exitWelcomeView = useCallback(() => {
+    const snap = bridge.getSnapshot();
+    const target = returnViewRef.current ?? (snap.courses.length > 0 ? 'home' : 'lecture');
+    returnViewRef.current = null;
+    if (target === 'course' && snap.courses.length === 0) {
+      setActiveView('lecture');
+      return;
+    }
+    setActiveView(target);
+  }, [bridge]);
+
+  const handleCompleteAuth = useCallback(
+    (nextProfile: UserProfile) => {
+      saveProfile(nextProfile);
+      exitWelcomeView();
+    },
+    [saveProfile, exitWelcomeView],
+  );
+
+  const handleSelectLecture = useCallback(
+    (lectureId: string) => {
+      setSidebarOpen(false);
+      setEditorMode('live');
+      bridge.selectLecture(lectureId);
+      setActiveView('lecture');
+    },
+    [bridge],
+  );
+
+  const handleAskQuestion = useCallback(
+    async (lectureId: string, question: string) => {
+      try {
+        const turns = await bridge.askLectureQuestion(lectureId, question);
+        if (turns.at(-1)?.appliedEdit) {
+          setPatchQueue([]);
+          setEditorMode('live');
+        }
+        return turns;
+      } catch (err) {
+        const fallback = 'Could not answer right now. Please try again.';
+        const rawMsg = err instanceof Error ? err.message : fallback;
+        pushToast({
+          kind: 'error',
+          title: 'Could not answer right now',
+          description: sanitizePlainError(rawMsg, fallback),
+        });
+        throw err;
+      }
+    },
+    [bridge, pushToast],
   );
 
   const handleUndoQaEdit = useCallback(
@@ -251,12 +558,239 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         setSidebarOpen(false);
       }
       setEditorMode('live');
+      setActiveView('lecture');
       bridge.startLecture(courseId);
+      const targetCourse = bridge.getSnapshot().courses.find((c) => c.id === courseId);
+      pushToast({
+        id: 'recording-status',
+        kind: 'info',
+        title: 'Recording started',
+        description: targetCourse?.title,
+        livePulse: true,
+      });
     },
-    [bridge, isCompact],
+    [bridge, isCompact, pushToast],
   );
 
+  const handleStopLectureWithFeedback = useCallback(
+    (lectureId: string) => {
+      const target = bridge.getSnapshot().lectures.find((l) => l.id === lectureId);
+      bridge.stopLecture(lectureId);
+      pushToast({
+        id: 'recording-status',
+        kind: 'success',
+        title: 'Recording saved',
+        description: target?.title,
+      });
+    },
+    [bridge, pushToast],
+  );
+
+  const handleCreateBlankNote = useCallback(
+    (courseId: string) => {
+      const createdId = bridge.createBlankLecture(courseId);
+      if (createdId) {
+        setSidebarOpen(false);
+        setActiveView('lecture');
+        setEditorMode('edit');
+        pushToast({
+          kind: 'success',
+          title: 'Blank note created',
+          description: 'Ready to write your notes.',
+        });
+        return;
+      }
+      pushToast({
+        kind: 'info',
+        title: 'Start a lecture to take notes',
+        description: 'Live capture creates a new note page on this device.',
+      });
+    },
+    [bridge, pushToast],
+  );
+
+  const handleImportAudioFile = useCallback(
+    async (courseId: string, file: File) => {
+      const importedId = await bridge.importAudioFile(courseId, file);
+      if (importedId) {
+        setSidebarOpen(false);
+        setEditorMode('live');
+        setActiveView('lecture');
+        pushToast({
+          kind: 'success',
+          title: 'Audio imported',
+          description: file.name,
+        });
+        return;
+      }
+      pushToast({
+        kind: 'info',
+        title: 'Audio import unavailable',
+        description: 'Audio file import is available in desktop browser mode.',
+      });
+    },
+    [bridge, pushToast],
+  );
+
+  const handleToggleStarred = useCallback(
+    (lectureId: string) => {
+      const wasStarred = isStarred(lectureId);
+      toggleStarred(lectureId);
+      const target = bridge.getSnapshot().lectures.find((l) => l.id === lectureId);
+      pushToast({
+        id: 'star-toggle',
+        kind: 'info',
+        title: wasStarred ? 'Removed from starred' : 'Lecture starred',
+        description: target?.title,
+      });
+    },
+    [bridge, isStarred, pushToast, toggleStarred],
+  );
+
+  const handleAskAiPrompt = useCallback(
+    (prompt: string) => {
+      const trimmed = prompt.trim();
+      if (!trimmed) return;
+      if (!bridge.supportsLectureQa()) {
+        pushToast({
+          kind: 'info',
+          title: 'Session questions unavailable',
+          description: 'Ask AI is not available in this view right now.',
+        });
+        return;
+      }
+      const snap = bridge.getSnapshot();
+      let targetLectureId = snap.activeLectureId;
+      if (!targetLectureId && snap.lectures.length > 0) {
+        const sorted = [...snap.lectures].sort((a, b) => b.startedAt - a.startedAt);
+        targetLectureId = sorted[0]?.id ?? null;
+        if (targetLectureId) {
+          bridge.selectLecture(targetLectureId);
+        }
+      }
+      if (!targetLectureId) {
+        pushToast({
+          kind: 'info',
+          title: 'Open or record a lecture first',
+          description: 'Select a lecture or create a note to ask AI.',
+        });
+        return;
+      }
+
+      setActiveView('lecture');
+      questionSeqRef.current += 1;
+      setQueuedQuestion({ id: questionSeqRef.current, text: trimmed });
+      if (isDesktop) {
+        setStudioExternalTab('ask');
+      } else {
+        setAskDialogOpen(true);
+      }
+    },
+    [bridge, isDesktop, pushToast],
+  );
+
+  const handleAskAiForCourse = useCallback(
+    (courseId: string) => {
+      if (!bridge.supportsLectureQa()) {
+        pushToast({
+          kind: 'info',
+          title: 'Session questions unavailable',
+          description: 'Ask AI is not available in this view right now.',
+        });
+        return;
+      }
+      const snap = bridge.getSnapshot();
+      const latest = findLatestLectureForCourse(snap.lectures, courseId);
+      if (!latest) {
+        bridge.selectCourse(courseId);
+        setActiveView('lecture');
+        pushToast({
+          kind: 'info',
+          title: 'No lectures in this course yet',
+          description: 'Record a lecture or create a note first to ask AI.',
+        });
+        return;
+      }
+      bridge.selectLecture(latest.id);
+      setEditorMode('live');
+      setActiveView('lecture');
+      if (isDesktop) {
+        setStudioExternalTab('ask');
+      } else {
+        setAskDialogOpen(true);
+      }
+    },
+    [bridge, isDesktop, pushToast],
+  );
+
+  const handleOpenExportForCourse = useCallback(
+    (courseId: string) => {
+      const snap = bridge.getSnapshot();
+      const currentInCourse =
+        snap.activeLectureId !== null
+          ? snap.lectures.find(
+              (l) => l.id === snap.activeLectureId && l.courseId === courseId,
+            ) ?? null
+          : null;
+      const target = currentInCourse ?? findLatestLectureForCourse(snap.lectures, courseId);
+      if (!target) {
+        pushToast({
+          kind: 'info',
+          title: 'No lectures to export yet',
+          description: 'Record a lecture or create a note in this course first.',
+        });
+        return;
+      }
+      if (target.id !== snap.activeLectureId) {
+        bridge.selectLecture(target.id);
+      }
+      setExportModalOpen(true);
+    },
+    [bridge, pushToast],
+  );
+
+  const handleDownloadAudio = useCallback(
+    async (lectureId: string): Promise<boolean> => {
+      const blob = await bridge.getAudioBlob(lectureId);
+      if (!blob) return false;
+      const target = bridge.getSnapshot().lectures.find((l) => l.id === lectureId);
+      const mime = blob.type.toLowerCase();
+      const ext = mime.includes('wav')
+        ? '.wav'
+        : mime.includes('mp4') || mime.includes('m4a')
+          ? '.m4a'
+          : mime.includes('mpeg') || mime.includes('mp3')
+            ? '.mp3'
+            : '.webm';
+      const filename = toSafeExportFilename(target?.title ?? 'lecture-audio', ext);
+      if (typeof document === 'undefined' || typeof URL === 'undefined') return false;
+      try {
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(url);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [bridge],
+  );
+
+  const handleConsumeQueuedQuestion = useCallback(() => {
+    setQueuedQuestion(null);
+  }, []);
+
+  const handleConsumeStudioTab = useCallback(() => {
+    setStudioExternalTab(null);
+  }, []);
+
   const handleSelectHeading = useCallback((blockId: string) => {
+    if (!blockId) return;
     if (highlightTimerRef.current) {
       clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = null;
@@ -270,8 +804,12 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
 
   const handleSelectSearchHit = useCallback(
     (hit: SearchHit) => {
+      setEditorMode('live');
+      setActiveView('lecture');
       bridge.selectLecture(hit.lectureId);
-      handleSelectHeading(hit.blockId);
+      if (hit.blockId) {
+        handleSelectHeading(hit.blockId);
+      }
     },
     [bridge, handleSelectHeading],
   );
@@ -352,9 +890,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       ? state.playback.positionMs
       : null;
 
+  const showDesktopInspector =
+    isDesktop && (activeLecture !== null || state.courses.length > 0);
+
   return (
     <div
       ref={shellRootRef}
+      data-workspace-view={activeView}
       className="flex w-full flex-col overflow-hidden"
       style={{
         height: 'var(--vn-viewport-height, 100dvh)',
@@ -366,346 +908,461 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         paddingRight: 'env(safe-area-inset-right)',
       }}
     >
-      {/* Subtle Left-Edge Swipe Gesture Hint on Mobile */}
-      {isCompact && !sidebarOpen ? (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none fixed left-0 top-1/2 h-11 w-1 -translate-y-1/2 rounded-r"
-          style={{
-            zIndex: 'var(--z-sticky)',
-            backgroundColor: 'var(--border-hairline)',
-            opacity: 0.75,
-          }}
-        />
-      ) : null}
-
-      {!isCompact ? (
-        <TopCourseStrip
-          courses={state.courses}
-          activeCourseId={state.activeCourseId}
-          lectures={state.lectures}
-          activeLectureId={state.activeLectureId}
+      {activeView === 'welcome' ? (
+        <WelcomeSignInView
+          isCompact={isCompact}
           theme={state.theme}
-          searchQuery={state.searchQuery}
-          searchHits={state.searchHits}
-          searchInputRef={searchInputRef}
-          onOpenSettings={() => setSettingsOpen(true)}
+          currentProfile={userProfile}
+          onCompleteAuth={handleCompleteAuth}
+          onContinueGuest={exitWelcomeView}
           onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+        />
+      ) : activeView === 'home' ? (
+        <HomeView
+          isCompact={isCompact}
+          theme={state.theme}
+          courses={state.courses}
+          lectures={state.lectures}
+          activeCourseId={state.activeCourseId}
+          starredLectureIds={starredIds}
+          userProfile={userProfile}
+          onSelectLecture={handleSelectLecture}
+          onOpenCourseDetail={openCourseDetail}
           onNewCourse={() => {
             setEditingCourse(null);
             setCourseDialogOpen(true);
           }}
+          onStartNewLecture={handleStartLecture}
+          onNewBlankNote={handleCreateBlankNote}
+          onImportAudioFile={(courseId, file) => {
+            void handleImportAudioFile(courseId, file);
+          }}
+          onAskAiPrompt={handleAskAiPrompt}
+          onToggleStarred={handleToggleStarred}
+          onOpenGlobalSearch={openGlobalSearch}
+          onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenAccount={openWelcomeView}
+        />
+      ) : activeView === 'course' && viewedCourse ? (
+        <CourseDetailView
+          isCompact={isCompact}
+          theme={state.theme}
+          course={viewedCourse}
+          lectures={state.lectures}
+          starredLectureIds={starredIds}
+          supportsLectureQa={supportsLectureQa}
+          onBackHome={openHomeView}
+          onSelectLecture={handleSelectLecture}
+          onStartNewLecture={handleStartLecture}
+          onAskAiForCourse={handleAskAiForCourse}
           onEditCourse={(course) => {
             setEditingCourse(course);
             setCourseDialogOpen(true);
           }}
-          onDeleteCourse={(course) =>
-            setConfirmDialog({ type: 'delete-course', courseId: course.id, title: course.title })
-          }
-          onSelectCourse={(courseId) => bridge.selectCourse(courseId)}
-          onSelectLecture={(lectureId) => {
-            setEditorMode('live');
-            bridge.selectLecture(lectureId);
+          onDeleteCourse={(course) => {
+            const remainingCount = state.courses.filter((c) => c.id !== course.id).length;
+            bridge.deleteCourse(course.id);
+            setViewingCourseId(null);
+            setActiveView(remainingCount > 0 ? 'home' : 'lecture');
           }}
-          onDeleteLecture={(lecture) =>
-            setConfirmDialog({ type: 'delete-lecture', lectureId: lecture.id, title: lecture.title })
-          }
-          onSearchChange={(q) => bridge.search(q)}
-          onSelectSearchHit={handleSelectSearchHit}
+          onDeleteLecture={(lecture) => {
+            bridge.deleteLecture(lecture.id);
+          }}
+          onToggleStarred={handleToggleStarred}
+          onOpenExportForCourse={handleOpenExportForCourse}
+          onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
       ) : (
-        <CourseSidebar
-          open={sidebarOpen}
-          isCompact={true}
-          courses={state.courses}
-          activeCourseId={state.activeCourseId}
-          lectures={state.lectures}
-          activeLectureId={state.activeLectureId}
-          blocks={state.blocks}
-          theme={state.theme}
-          searchQuery={state.searchQuery}
-          searchHits={state.searchHits}
-          searchInputRef={searchInputRef}
-          onClose={() => setSidebarOpen(false)}
-          onOpenSettings={() => {
-            setSidebarOpen(false);
-            setSettingsOpen(true);
-          }}
-          onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
-          onNewCourse={() => {
-            setSidebarOpen(false);
-            setEditingCourse(null);
-            setCourseDialogOpen(true);
-          }}
-          onEditCourse={(course) => {
-            setSidebarOpen(false);
-            setEditingCourse(course);
-            setCourseDialogOpen(true);
-          }}
-          onDeleteCourse={(course) =>
-            setConfirmDialog({ type: 'delete-course', courseId: course.id, title: course.title })
-          }
-          onSelectCourse={(courseId) => bridge.selectCourse(courseId)}
-          onSelectLecture={(lectureId) => {
-            setEditorMode('live');
-            bridge.selectLecture(lectureId);
-          }}
-          onDeleteLecture={(lecture) =>
-            setConfirmDialog({ type: 'delete-lecture', lectureId: lecture.id, title: lecture.title })
-          }
-          onSelectHeading={handleSelectHeading}
-          onSearchChange={(q) => bridge.search(q)}
-          onSelectSearchHit={handleSelectSearchHit}
-        />
-      )}
+        <>
+          {/* Subtle Left-Edge Swipe Gesture Hint on Mobile */}
+          {isCompact && !sidebarOpen ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none fixed left-0 top-1/2 h-11 w-1 -translate-y-1/2 rounded-r"
+              style={{
+                zIndex: 'var(--z-sticky)',
+                backgroundColor: 'var(--border-hairline)',
+                opacity: 0.75,
+              }}
+            />
+          ) : null}
 
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <LectureHeader
-            isCompact={isCompact}
-            isDesktop={isDesktop}
-            theme={state.theme}
-            activeCourse={activeCourse}
-            activeLecture={activeLecture}
-            audioStatus={state.audioStatus}
-            isOnline={isOnline}
-            editorMode={editorMode}
-            exportResult={state.exportResult}
-            scrollProgress={scrollProgress}
-            supportsMeetingAudio={supportsMeetingAudio}
-            captureMode={state.captureMode}
-            supportsLectureQa={supportsLectureQa}
-            refinementStatus={state.refinementStatus}
-            onOpenSidebar={() => setSidebarOpen(true)}
-            onOpenStudioControls={() => setStudioControlsOpen(true)}
-            onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
-            onStartLecture={handleStartLecture}
-            onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-            onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
-            onRequestStopLecture={(lectureId, requiresConfirm) => {
-              if (requiresConfirm) {
-                setConfirmDialog({ type: 'end-lecture', lectureId });
-              } else {
-                bridge.stopLecture(lectureId);
+          {!isCompact ? (
+            <TopCourseStrip
+              courses={state.courses}
+              activeCourseId={state.activeCourseId}
+              lectures={state.lectures}
+              activeLectureId={state.activeLectureId}
+              theme={state.theme}
+              searchQuery={state.searchQuery}
+              searchHits={state.searchHits}
+              searchInputRef={searchInputRef}
+              userProfile={userProfile}
+              exportDisabled={!activeLecture || isCapturing}
+              onOpenHome={openHomeView}
+              onOpenCourseDetail={openCourseDetail}
+              onOpenGlobalSearch={openGlobalSearch}
+              onOpenExport={!activeLecture ? () => setExportModalOpen(true) : undefined}
+              onOpenAccount={openWelcomeView}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+              onNewCourse={() => {
+                setEditingCourse(null);
+                setCourseDialogOpen(true);
+              }}
+              onEditCourse={(course) => {
+                setEditingCourse(course);
+                setCourseDialogOpen(true);
+              }}
+              onDeleteCourse={(course) =>
+                setConfirmDialog({ type: 'delete-course', courseId: course.id, title: course.title })
               }
-            }}
-            onChangeEditorMode={setEditorMode}
-            onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
-            onOpenAsk={() => setAskDialogOpen(true)}
-            onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
-            onClearExportResult={() => bridge.clearExportResult()}
-          />
+              onSelectCourse={(courseId) => bridge.selectCourse(courseId)}
+              onSelectLecture={handleSelectLecture}
+              onDeleteLecture={(lecture) =>
+                setConfirmDialog({
+                  type: 'delete-lecture',
+                  lectureId: lecture.id,
+                  title: lecture.title,
+                })
+              }
+              onSearchChange={(q) => bridge.search(q)}
+              onSelectSearchHit={handleSelectSearchHit}
+            />
+          ) : (
+            <CourseSidebar
+              open={sidebarOpen}
+              isCompact={true}
+              courses={state.courses}
+              activeCourseId={state.activeCourseId}
+              lectures={state.lectures}
+              activeLectureId={state.activeLectureId}
+              blocks={state.blocks}
+              theme={state.theme}
+              searchQuery={state.searchQuery}
+              searchHits={state.searchHits}
+              searchInputRef={searchInputRef}
+              userProfile={userProfile}
+              starredLectureIds={starredIds}
+              onClose={() => setSidebarOpen(false)}
+              onOpenHome={openHomeView}
+              onOpenCourseDetail={openCourseDetail}
+              onOpenAccount={openWelcomeView}
+              onOpenSettings={() => {
+                setSidebarOpen(false);
+                setSettingsOpen(true);
+              }}
+              onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+              onNewCourse={() => {
+                setSidebarOpen(false);
+                setEditingCourse(null);
+                setCourseDialogOpen(true);
+              }}
+              onEditCourse={(course) => {
+                setSidebarOpen(false);
+                setEditingCourse(course);
+                setCourseDialogOpen(true);
+              }}
+              onDeleteCourse={(course) =>
+                setConfirmDialog({ type: 'delete-course', courseId: course.id, title: course.title })
+              }
+              onSelectCourse={(courseId) => bridge.selectCourse(courseId)}
+              onSelectLecture={handleSelectLecture}
+              onDeleteLecture={(lecture) =>
+                setConfirmDialog({
+                  type: 'delete-lecture',
+                  lectureId: lecture.id,
+                  title: lecture.title,
+                })
+              }
+              onSelectHeading={handleSelectHeading}
+              onSearchChange={(q) => bridge.search(q)}
+              onSelectSearchHit={handleSelectSearchHit}
+            />
+          )}
 
-          <SetupAndAlertBanners
-            permissions={state.permissions}
-            audioStatus={state.audioStatus}
-            batteryDismissed={batteryDismissed}
-            onDismissBattery={() => setBatteryDismissed(true)}
-            onRequestPermission={(kind) => bridge.requestPermissions(kind)}
-            onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
-          />
-
-          <RefinementStatusBanner
-            status={state.refinementStatus}
-            activeLectureId={state.activeLectureId}
-          />
-
-          <main className="flex min-h-0 flex-1 flex-col">
-            {state.courses.length === 0 ? (
-              <EmptyWorkspaceState
-                variant="no-courses"
-                onNewCourse={() => {
-                  setEditingCourse(null);
-                  setCourseDialogOpen(true);
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <LectureHeader
+                isCompact={isCompact}
+                isDesktop={isDesktop}
+                theme={state.theme}
+                activeCourse={activeCourse}
+                activeLecture={activeLecture}
+                audioStatus={state.audioStatus}
+                isOnline={isOnline}
+                editorMode={editorMode}
+                exportResult={state.exportResult}
+                scrollProgress={scrollProgress}
+                supportsMeetingAudio={supportsMeetingAudio}
+                captureMode={state.captureMode}
+                supportsLectureQa={supportsLectureQa}
+                refinementStatus={state.refinementStatus}
+                isStarred={activeLecture ? isStarred(activeLecture.id) : false}
+                onOpenSidebar={() => setSidebarOpen(true)}
+                onOpenStudioControls={() => setStudioControlsOpen(true)}
+                onOpenCourseDetail={openCourseDetail}
+                onOpenExportModal={() => setExportModalOpen(true)}
+                onToggleStarred={handleToggleStarred}
+                onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+                onStartLecture={handleStartLecture}
+                onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
+                onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                onRequestStopLecture={(lectureId, requiresConfirm) => {
+                  if (requiresConfirm) {
+                    setConfirmDialog({ type: 'end-lecture', lectureId });
+                  } else {
+                    handleStopLectureWithFeedback(lectureId);
+                  }
                 }}
+                onChangeEditorMode={setEditorMode}
+                onChangeCaptureMode={(mode) => bridge.setCaptureMode(mode)}
+                onOpenAsk={() => setAskDialogOpen(true)}
+                onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+                onClearExportResult={() => bridge.clearExportResult()}
               />
-            ) : !activeLecture ? (
-              <EmptyWorkspaceState
-                variant="no-lecture"
-                onStartLecture={
-                  activeCourse ? () => handleStartLecture(activeCourse.id) : undefined
-                }
-              />
-            ) : (
-              <>
-                {isCompact && !showListeningEmpty ? (
-                  <div
-                    data-testid="mobile-lecture-meta"
-                    className="mx-auto flex w-full max-w-[72ch] shrink-0 flex-wrap items-center justify-between gap-2 px-5 pt-3 pb-1"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      {activeCourse ? (
-                        <span
-                          className="inline-flex max-w-[180px] items-center gap-1.5 truncate rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
-                          style={{
-                            backgroundColor: 'var(--bg-subtle)',
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className="size-1.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: activeCourse.colorHex }}
-                          />
-                          <span className="truncate">{activeCourse.title}</span>
-                        </span>
-                      ) : null}
-                      <span
-                        className="shrink-0 font-mono text-[11.5px] tabular-nums"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {formatTimestampMs(activeLecture.durationMs)} duration
-                      </span>
-                    </div>
 
-                    {!isCapturing && activeLecture.status === 'COMPLETED' ? (
-                      <SegmentedControl<'read' | 'edit'>
-                        ariaLabel="Note mode"
-                        value={editorMode === 'edit' ? 'edit' : 'read'}
-                        onChange={(val) => setEditorMode(val === 'edit' ? 'edit' : 'live')}
-                        options={[
-                          { value: 'read', label: 'Read' },
-                          { value: 'edit', label: 'Edit' },
-                        ]}
+              <SetupAndAlertBanners
+                permissions={state.permissions}
+                audioStatus={state.audioStatus}
+                batteryDismissed={batteryDismissed}
+                onDismissBattery={() => setBatteryDismissed(true)}
+                onRequestPermission={(kind) => bridge.requestPermissions(kind)}
+                onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+              />
+
+              <RefinementStatusBanner
+                status={state.refinementStatus}
+                activeLectureId={state.activeLectureId}
+              />
+
+              <main className="flex min-h-0 flex-1 flex-col">
+                {state.courses.length === 0 ? (
+                  <EmptyWorkspaceState
+                    variant="no-courses"
+                    theme={state.theme}
+                    isCompact={isCompact}
+                    onNewCourse={() => {
+                      setEditingCourse(null);
+                      setCourseDialogOpen(true);
+                    }}
+                    onOpenGlobalSearch={() => openGlobalSearch()}
+                  />
+                ) : !activeLecture ? (
+                  <EmptyWorkspaceState
+                    variant="no-lecture"
+                    theme={state.theme}
+                    activeCourse={activeCourse}
+                    isCompact={isCompact}
+                    onStartLecture={
+                      activeCourse ? () => handleStartLecture(activeCourse.id) : undefined
+                    }
+                    onNewBlankNote={
+                      activeCourse ? () => handleCreateBlankNote(activeCourse.id) : undefined
+                    }
+                    onImportAudioFile={
+                      activeCourse
+                        ? (file) => {
+                            void handleImportAudioFile(activeCourse.id, file);
+                          }
+                        : undefined
+                    }
+                    onOpenGlobalSearch={() => openGlobalSearch()}
+                  />
+                ) : (
+                  <>
+                    {isCompact && !showListeningEmpty ? (
+                      <div
+                        data-testid="mobile-lecture-meta"
+                        className="mx-auto flex w-full max-w-[72ch] shrink-0 flex-wrap items-center justify-between gap-2 px-5 pt-2 pb-1"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          {activeCourse ? (
+                            <button
+                              type="button"
+                              onClick={() => openCourseDetail(activeCourse.id)}
+                              className="inline-flex min-h-[44px] min-w-[44px] max-w-[196px] items-center gap-1.5 truncate rounded-full px-3 text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                              style={{
+                                backgroundColor: 'var(--bg-subtle)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: activeCourse.colorHex }}
+                              />
+                              <span className="truncate">{activeCourse.title}</span>
+                            </button>
+                          ) : null}
+                          <span
+                            className="shrink-0 font-mono text-[11.5px] tabular-nums"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {formatTimestampMs(activeLecture.durationMs)} duration
+                          </span>
+                        </div>
+
+                        {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+                          <SegmentedControl<'read' | 'edit'>
+                            ariaLabel="Note mode"
+                            value={editorMode === 'edit' ? 'edit' : 'read'}
+                            onChange={(val) => setEditorMode(val === 'edit' ? 'edit' : 'live')}
+                            options={[
+                              { value: 'read', label: 'Read' },
+                              { value: 'edit', label: 'Edit' },
+                            ]}
+                          />
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {showListeningEmpty ? (
+                      <EmptyWorkspaceState
+                        variant="listening-empty"
+                        theme={state.theme}
+                        isCompact={isCompact}
+                        rmsDb={state.audioStatus.rmsDb}
+                        isRecordingActive={
+                          state.audioStatus.captureState === 'RECORDING' &&
+                          !state.audioStatus.isSilenced
+                        }
                       />
                     ) : null}
-                  </div>
-                ) : null}
 
-                {showListeningEmpty ? (
-                  <EmptyWorkspaceState
-                    variant="listening-empty"
-                    theme={state.theme}
-                    rmsDb={state.audioStatus.rmsDb}
-                    isRecordingActive={
-                      state.audioStatus.captureState === 'RECORDING' &&
-                      !state.audioStatus.isSilenced
-                    }
-                  />
-                ) : null}
+                    <div
+                      className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
+                      aria-hidden={showListeningEmpty ? 'true' : undefined}
+                    >
+                      <LivingEditor
+                        lectureId={state.activeLectureId}
+                        revision={state.revision}
+                        hydrateGeneration={state.hydrateGeneration}
+                        blocks={state.blocks}
+                        pendingPatch={patchQueue[0] ?? null}
+                        mode={editorMode}
+                        theme={state.theme}
+                        activePlaybackMs={activePlaybackMs}
+                        highlightedBlockId={highlightedBlockId}
+                        restoreAnchorBlockId={state.restoreAnchorBlockId}
+                        onAnchorRestored={handleAnchorRestored}
+                        onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
+                        onEditBlock={(input) => bridge.editBlock(input)}
+                        onLockBlock={(lectureId, blockId) =>
+                          bridge.markBlockLocallyLocked(lectureId, blockId)
+                        }
+                        onSaveAnchor={handleSaveAnchor}
+                        onPatchConsumed={handlePatchConsumed}
+                        onVisualBlocksChange={handleVisualBlocksChange}
+                      />
+                    </div>
+                  </>
+                )}
+              </main>
 
-                <div
-                  className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
-                  aria-hidden={showListeningEmpty ? 'true' : undefined}
-                >
-                  <LivingEditor
-                    lectureId={state.activeLectureId}
-                    revision={state.revision}
-                    hydrateGeneration={state.hydrateGeneration}
-                    blocks={state.blocks}
-                    pendingPatch={patchQueue[0] ?? null}
-                    mode={editorMode}
-                    theme={state.theme}
-                    activePlaybackMs={activePlaybackMs}
-                    highlightedBlockId={highlightedBlockId}
-                    restoreAnchorBlockId={state.restoreAnchorBlockId}
-                    onAnchorRestored={handleAnchorRestored}
-                    onSeekAudio={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
-                    onEditBlock={(input) => bridge.editBlock(input)}
-                    onLockBlock={(lectureId, blockId) =>
-                      bridge.markBlockLocallyLocked(lectureId, blockId)
-                    }
-                    onSaveAnchor={handleSaveAnchor}
-                    onPatchConsumed={handlePatchConsumed}
-                    onVisualBlocksChange={handleVisualBlocksChange}
-                  />
-                </div>
-              </>
-            )}
-          </main>
-
-          <TranscriptStrip
-            visible={isCapturing && !showPlayer}
-            text={state.liveTranscript}
-            active={state.audioStatus.captureState === 'RECORDING' && !state.audioStatus.isSilenced}
-            rmsDb={state.audioStatus.rmsDb}
-            theme={state.theme}
-          />
-
-          {showPlayer ? (
-            <AudioPlayerBar
-              playback={state.playback}
-              theme={state.theme}
-              onTogglePlayPause={(lectureId) => bridge.togglePlayPause(lectureId)}
-              onSeek={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
-              onChangeSpeed={(speed) => bridge.setPlaybackSpeed(speed)}
-              onClose={() => bridge.togglePlayPause(null)}
-            />
-          ) : null}
-
-          {isCompact && activeLecture ? (
-            <MobileFloatingDock
-              activeCourse={activeCourse}
-              activeLecture={activeLecture}
-              audioStatus={state.audioStatus}
-              exportResult={state.exportResult}
-              supportsLectureQa={supportsLectureQa}
-              onOpenOutline={() => setSidebarOpen(true)}
-              onOpenAsk={() => setAskDialogOpen(true)}
-              onStartLecture={handleStartLecture}
-              onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
-              onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
-              onRequestStopLecture={(lectureId, requiresConfirm) => {
-                if (requiresConfirm) {
-                  setConfirmDialog({ type: 'end-lecture', lectureId });
-                } else {
-                  bridge.stopLecture(lectureId);
+              <TranscriptStrip
+                visible={isCapturing && !showPlayer}
+                text={state.liveTranscript}
+                active={
+                  state.audioStatus.captureState === 'RECORDING' && !state.audioStatus.isSilenced
                 }
-              }}
-              onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
-            />
-          ) : null}
-        </div>
+                rmsDb={state.audioStatus.rmsDb}
+                theme={state.theme}
+              />
 
-        {isDesktop && activeLecture ? (
-          <DesktopStudioRail
-            theme={state.theme}
-            activeLecture={activeLecture}
-            courseLectures={courseLectures}
-            blocks={state.blocks}
-            audioStatus={state.audioStatus}
-            playback={state.playback}
-            liveTranscript={state.liveTranscript}
-            highlightedBlockId={highlightedBlockId}
-            onSelectHeading={handleSelectHeading}
-            onSelectLecture={(lectureId) => {
-              setEditorMode('live');
-              bridge.selectLecture(lectureId);
-            }}
-            onDeleteLecture={(lecture) =>
-              setConfirmDialog({
-                type: 'delete-lecture',
-                lectureId: lecture.id,
-                title: lecture.title,
-              })
-            }
-            onPolishLecture={
-              bridge.canRefineNotes()
-                ? (lectureId) => bridge.polishLecture(lectureId)
-                : undefined
-            }
-            onRebuildFromAudio={
-              bridge.canRefineNotes()
-                ? (lectureId) => bridge.rebuildLectureFromAudio(lectureId)
-                : undefined
-            }
-            captureMode={state.captureMode}
-            studioPreferences={preferences}
-            onSaveStudioPreferences={savePreferences}
-            refinementStatus={state.refinementStatus}
-            qaTurns={state.qaTurns}
-            onAskQuestion={supportsLectureQa ? handleAskQuestion : undefined}
-            onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
-            onClearQa={
-              supportsLectureQa ? (lectureId) => bridge.clearLectureQa(lectureId) : undefined
-            }
-            onSelectCitation={handleSelectCitation}
-          />
-        ) : null}
-      </div>
+              {showPlayer ? (
+                <AudioPlayerBar
+                  playback={state.playback}
+                  theme={state.theme}
+                  isCompact={isCompact}
+                  onTogglePlayPause={(lectureId) => bridge.togglePlayPause(lectureId)}
+                  onSeek={(lectureId, ms) => bridge.seekAudio(lectureId, ms)}
+                  onChangeSpeed={(speed) => bridge.setPlaybackSpeed(speed)}
+                  onClose={() => bridge.togglePlayPause(null)}
+                />
+              ) : null}
+
+              {isCompact && activeLecture ? (
+                <MobileFloatingDock
+                  activeCourse={activeCourse}
+                  activeLecture={activeLecture}
+                  audioStatus={state.audioStatus}
+                  exportResult={state.exportResult}
+                  supportsLectureQa={supportsLectureQa}
+                  onOpenOutline={() => setSidebarOpen(true)}
+                  onOpenAsk={() => setAskDialogOpen(true)}
+                  onStartLecture={handleStartLecture}
+                  onPauseLecture={(lectureId) => bridge.pauseLecture(lectureId)}
+                  onResumeLecture={(lectureId) => bridge.resumeLecture(lectureId)}
+                  onRequestStopLecture={(lectureId, requiresConfirm) => {
+                    if (requiresConfirm) {
+                      setConfirmDialog({ type: 'end-lecture', lectureId });
+                    } else {
+                      handleStopLectureWithFeedback(lectureId);
+                    }
+                  }}
+                  onExport={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+                  onOpenExportModal={() => setExportModalOpen(true)}
+                />
+              ) : null}
+            </div>
+
+            {showDesktopInspector ? (
+              <DesktopStudioRail
+                theme={state.theme}
+                activeLecture={activeLecture}
+                activeCourse={activeCourse}
+                courseLectures={courseLectures}
+                blocks={state.blocks}
+                audioStatus={state.audioStatus}
+                playback={state.playback}
+                liveTranscript={state.liveTranscript}
+                highlightedBlockId={highlightedBlockId}
+                emptyMode={activeLecture === null}
+                queuedQuestion={queuedQuestion}
+                onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
+                externalTab={studioExternalTab}
+                onExternalTabConsumed={handleConsumeStudioTab}
+                onSelectHeading={handleSelectHeading}
+                onSelectLecture={handleSelectLecture}
+                onDeleteLecture={(lecture) =>
+                  setConfirmDialog({
+                    type: 'delete-lecture',
+                    lectureId: lecture.id,
+                    title: lecture.title,
+                  })
+                }
+                onPolishLecture={
+                  bridge.canRefineNotes()
+                    ? (lectureId) => bridge.polishLecture(lectureId)
+                    : undefined
+                }
+                onRebuildFromAudio={
+                  bridge.canRefineNotes()
+                    ? (lectureId) => bridge.rebuildLectureFromAudio(lectureId)
+                    : undefined
+                }
+                captureMode={state.captureMode}
+                studioPreferences={preferences}
+                onSaveStudioPreferences={savePreferences}
+                refinementStatus={state.refinementStatus}
+                qaTurns={state.qaTurns}
+                onAskQuestion={supportsLectureQa ? handleAskQuestion : undefined}
+                onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
+                onClearQa={
+                  supportsLectureQa ? (lectureId) => bridge.clearLectureQa(lectureId) : undefined
+                }
+                onSelectCitation={handleSelectCitation}
+              />
+            ) : null}
+          </div>
+        </>
+      )}
 
       <MobileStudioControlsSheet
-        open={studioControlsOpen && isCompact}
+        open={studioControlsOpen && isCompact && activeView === 'lecture'}
         theme={state.theme}
         activeCourse={activeCourse}
         activeLecture={activeLecture}
@@ -723,7 +1380,13 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
       />
 
       <CustomDialog
-        open={askDialogOpen && !isDesktop && activeLecture !== null && supportsLectureQa}
+        open={
+          askDialogOpen &&
+          !isDesktop &&
+          activeView === 'lecture' &&
+          activeLecture !== null &&
+          supportsLectureQa
+        }
         onClose={() => setAskDialogOpen(false)}
         title="Ask about this session"
         description="Answers use your current notes and live speech."
@@ -738,16 +1401,57 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
             onUndoEdit={handleUndoQaEdit}
             onClearChat={(lectureId) => bridge.clearLectureQa(lectureId)}
             onSelectCitation={handleSelectCitation}
+            queuedQuestion={queuedQuestion}
+            onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}
       </CustomDialog>
 
+      <GlobalSearchModal
+        open={globalSearchOpen}
+        isCompact={isCompact}
+        theme={state.theme}
+        initialQuery={globalSearchInitialQuery}
+        courses={state.courses}
+        lectures={state.lectures}
+        activeBlocks={state.blocks}
+        searchQuery={state.searchQuery}
+        searchHits={state.searchHits}
+        supportsLectureQa={supportsLectureQa}
+        onClose={closeGlobalSearch}
+        onSearchChange={(q) => bridge.search(q)}
+        onSelectHit={handleSelectSearchHit}
+        onSelectCourse={openCourseDetail}
+        onAskAiWithQuery={handleAskAiPrompt}
+        onToggleTheme={() => bridge.setTheme(state.theme === 'light' ? 'dark' : 'light')}
+      />
+
+      <ExportShareModal
+        open={exportModalOpen && activeLecture !== null}
+        isCompact={isCompact}
+        course={exportCourse}
+        lecture={activeLecture}
+        blocks={state.blocks}
+        hasSavedAudio={savedAudioAvailable}
+        onClose={() => setExportModalOpen(false)}
+        onExportBridge={(lectureId, mode) => bridge.exportMarkdown(lectureId, mode)}
+        onDownloadAudio={handleDownloadAudio}
+      />
+
       <CourseDialog
         open={courseDialogOpen}
         editingCourse={editingCourse}
         onClose={handleCloseCourseDialog}
-        onSave={(input) => bridge.saveCourse(input)}
+        onSave={(input) => {
+          const isEdit = Boolean(input.id);
+          bridge.saveCourse(input);
+          pushToast({
+            kind: 'success',
+            title: isEdit ? 'Course updated' : 'Course created',
+            description: input.title.trim(),
+          });
+        }}
       />
 
       <SettingsDialog
@@ -757,12 +1461,18 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         permissions={state.permissions}
         studioPreferences={preferences}
         testConnectionResult={state.testConnectionResult}
+        userProfile={userProfile}
         onClose={handleCloseSettings}
         onSave={(settings) => bridge.saveSettings(settings)}
         onSaveStudioPreferences={savePreferences}
         onTestConnection={(settings) => bridge.testConnection(settings)}
         onSetTheme={(theme) => bridge.setTheme(theme)}
         onRequestPermission={(kind) => bridge.requestPermissions(kind)}
+        onOpenAccount={() => {
+          setSettingsOpen(false);
+          openWelcomeView();
+        }}
+        onSignOut={signOutToGuest}
       />
 
       <ConfirmDialogs
@@ -770,17 +1480,31 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
         onCancel={handleCloseConfirm}
         onConfirmEndLecture={(lectureId) => {
           setConfirmDialog(null);
-          bridge.stopLecture(lectureId);
+          handleStopLectureWithFeedback(lectureId);
         }}
         onConfirmDeleteLecture={(lectureId) => {
+          const title = confirmDialog?.type === 'delete-lecture' ? confirmDialog.title : undefined;
           setConfirmDialog(null);
           bridge.deleteLecture(lectureId);
+          pushToast({
+            kind: 'info',
+            title: 'Lecture deleted',
+            description: title,
+          });
         }}
         onConfirmDeleteCourse={(courseId) => {
+          const title = confirmDialog?.type === 'delete-course' ? confirmDialog.title : undefined;
           setConfirmDialog(null);
           bridge.deleteCourse(courseId);
+          pushToast({
+            kind: 'info',
+            title: 'Course deleted',
+            description: title,
+          });
         }}
       />
+
+      <ToastViewport isCompact={isCompact} />
     </div>
   );
 }

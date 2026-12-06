@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import type { AppTheme } from '../bridge-client/types';
 import { cn } from './cn';
 
 export type FluidDropletOrbSize = 'sm' | 'md' | 'lg';
+export type FluidDropletTheme = 'light' | 'dark';
 
 export interface FluidDropletOrbProps {
   size?: FluidDropletOrbSize;
-  theme?: AppTheme;
+  theme?: FluidDropletTheme;
   active?: boolean;
   audioLevel?: number;
   showRipples?: boolean;
