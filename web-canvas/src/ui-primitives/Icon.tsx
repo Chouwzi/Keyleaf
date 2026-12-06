@@ -42,20 +42,31 @@ export type IconName =
   | 'bold'
   | 'italic'
   | 'underline'
-  | 'strikethrough';
+  | 'strikethrough'
+  | 'menu'
+  | 'chevron-left'
+  | 'arrow-right'
+  | 'arrow-up'
+  | 'home'
+  | 'book'
+  | 'star'
+  | 'upload'
+  | 'share'
+  | 'x-circle';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
   size?: number;
+  filled?: boolean;
 }
 
-export function Icon({ name, size = 18, ...props }: IconProps) {
+export function Icon({ name, size = 18, filled = false, fill, ...props }: IconProps) {
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      fill="none"
+      fill={fill ?? (filled ? 'currentColor' : 'none')}
       stroke="currentColor"
       strokeWidth={1.5}
       strokeLinecap="round"
@@ -350,6 +361,69 @@ function renderPaths(name: IconName) {
           <path d="M16 4H9a3 3 0 0 0-2.83 4" />
           <path d="M14 12a4 4 0 0 1 0 8H6" />
           <line x1="4" y1="12" x2="20" y2="12" />
+        </>
+      );
+    case 'menu':
+      return (
+        <>
+          <path d="M4 6h16" />
+          <path d="M4 12h11" />
+          <path d="M4 18h14" />
+        </>
+      );
+    case 'chevron-left':
+      return <path d="m15 18-6-6 6-6" />;
+    case 'arrow-right':
+      return (
+        <>
+          <path d="M5 12h14" />
+          <path d="m12 5 7 7-7 7" />
+        </>
+      );
+    case 'arrow-up':
+      return (
+        <>
+          <path d="M12 19V5" />
+          <path d="m6 11 6-6 6 6" />
+        </>
+      );
+    case 'home':
+      return <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" />;
+    case 'book':
+      return (
+        <>
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+        </>
+      );
+    case 'star':
+      return (
+        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+      );
+    case 'upload':
+      return (
+        <>
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <path d="m17 8-5-5-5 5" />
+          <path d="M12 3v12" />
+        </>
+      );
+    case 'share':
+      return (
+        <>
+          <circle cx="18" cy="5" r="3" />
+          <circle cx="6" cy="12" r="3" />
+          <circle cx="18" cy="19" r="3" />
+          <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+          <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+        </>
+      );
+    case 'x-circle':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m15 9-6 6" />
+          <path d="m9 9 6 6" />
         </>
       );
   }

@@ -103,6 +103,7 @@ export class BrowserMockAdapter implements TransportPort {
   private blocksByLecture = new Map<string, NoteBlock[]>();
   private qaByLecture = new Map<string, QaTurn[]>();
   private qaUndoSnapshots = new Map<string, NoteBlock[]>();
+  private importedAudioBlobs = new Map<string, Blob>();
   private captureMode: AudioCaptureMode = 'mic';
   private revision = 1;
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
@@ -146,6 +147,82 @@ export class BrowserMockAdapter implements TransportPort {
   }
   clearLectureQa(lectureId: string): void {
     this.qaByLecture.delete(lectureId);
+  }
+
+  createBlankLecture(courseId: string, title?: string): string | null {
+    if (this.disposed || !courseId.trim()) return null;
+    const now = Date.now();
+    const lecture: Lecture = {
+      id: `lec_${now}_${Math.floor(Math.random() * 1000)}`,
+      courseId,
+      title: title?.trim() || 'Untitled Note',
+      startedAt: now,
+      endedAt: now,
+      durationMs: 0,
+      audioPath: '',
+      status: 'COMPLETED',
+    };
+    const starterBlock = makeMockBlock(
+      `blk_${now}_0`,
+      lecture.id,
+      'a0',
+      'paragraph',
+      '',
+      0,
+      0,
+      now,
+      { status: 'user_locked', revision: this.revision + 1 },
+    );
+    this.lectures = [lecture, ...this.lectures];
+    this.activeCourseId = courseId;
+    this.activeLectureId = lecture.id;
+    this.blocksByLecture.set(lecture.id, [starterBlock]);
+    this.revision += 1;
+    this.emitHydrate(null);
+    return lecture.id;
+  }
+
+  async importAudioFile(courseId: string, file: File): Promise<string | null> {
+    if (this.disposed || !courseId.trim()) return null;
+    const now = Date.now();
+    const cleanTitle =
+      (file.name ?? '')
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .trim() || 'Imported Audio';
+    const lecture: Lecture = {
+      id: `lec_${now}_${Math.floor(Math.random() * 1000)}`,
+      courseId,
+      title: cleanTitle,
+      startedAt: now,
+      endedAt: now,
+      durationMs: 60_000,
+      audioPath: file.name || 'imported_audio.webm',
+      status: 'COMPLETED',
+    };
+    const starterBlock = makeMockBlock(
+      `bm_${now}_0`,
+      lecture.id,
+      'a0',
+      'audio_bookmark',
+      'Audio saved — tap to listen',
+      0,
+      60_000,
+      now,
+      { status: 'stable', revision: this.revision + 1 },
+    );
+    this.importedAudioBlobs.set(lecture.id, file);
+    this.lectures = [lecture, ...this.lectures];
+    this.activeCourseId = courseId;
+    this.activeLectureId = lecture.id;
+    this.blocksByLecture.set(lecture.id, [starterBlock]);
+    this.revision += 1;
+    this.emitHydrate(null);
+    return lecture.id;
+  }
+
+  async getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return this.importedAudioBlobs.get(lectureId) ?? null;
   }
 
   async askLectureQuestion(lectureId: string, question: string): Promise<QaTurn[]> {
@@ -238,6 +315,7 @@ export class BrowserMockAdapter implements TransportPort {
           if (l.courseId === message.payload.courseId) {
             this.blocksByLecture.delete(l.id);
             this.qaByLecture.delete(l.id);
+            this.importedAudioBlobs.delete(l.id);
           }
         }
         this.lectures = this.lectures.filter((l) => l.courseId !== message.payload.courseId);
@@ -261,6 +339,7 @@ export class BrowserMockAdapter implements TransportPort {
         this.lectures = this.lectures.filter((l) => l.id !== message.payload.lectureId);
         this.blocksByLecture.delete(message.payload.lectureId);
         this.qaByLecture.delete(message.payload.lectureId);
+        this.importedAudioBlobs.delete(message.payload.lectureId);
         if (this.activeLectureId === message.payload.lectureId) {
           this.activeLectureId = this.lectures.find((l) => l.courseId === this.activeCourseId)?.id ?? null;
         }
@@ -629,6 +708,7 @@ export class BrowserMockAdapter implements TransportPort {
         this.lectures = [];
         this.blocksByLecture.clear();
         this.qaByLecture.clear();
+        this.importedAudioBlobs.clear();
         this.activeCourseId = null;
         this.activeLectureId = null;
         this.revision = 0;

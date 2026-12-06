@@ -182,6 +182,74 @@ export class BrowserLiveAdapter implements TransportPort {
     return () => this.refinementListeners.delete(listener);
   }
 
+  createBlankLecture(courseId: string, title?: string): string | null {
+    if (this.disposed || !courseId.trim()) return null;
+    const lecture = this.store.createLecture(courseId, title?.trim() || 'Untitled Note');
+    this.store.updateLecture(lecture.id, {
+      status: 'COMPLETED',
+      endedAt: lecture.startedAt,
+      durationMs: 0,
+      audioPath: '',
+    });
+    this.store.applyUserCreateBlock({
+      lectureId: lecture.id,
+      type: 'paragraph',
+      contentMd: '',
+    });
+    this.emitHydrate(null);
+    return lecture.id;
+  }
+
+  async importAudioFile(courseId: string, file: File): Promise<string | null> {
+    if (this.disposed || !courseId.trim()) return null;
+    const cleanTitle =
+      (file.name ?? '')
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .trim() || 'Imported Audio';
+    const lecture = this.store.createLecture(courseId, cleanTitle);
+    let durationMs = 0;
+
+    if (typeof window !== 'undefined') {
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtxCtor) {
+        const ctx = new AudioCtxCtor();
+        try {
+          const buf = await file.arrayBuffer();
+          const decoded = await ctx.decodeAudioData(buf.slice(0));
+          if (Number.isFinite(decoded.duration) && decoded.duration > 0) {
+            durationMs = Math.round(decoded.duration * 1000);
+          }
+        } catch {
+          durationMs = 0;
+        } finally {
+          await ctx.close().catch(() => undefined);
+        }
+      }
+    }
+
+    await savePcAudioBlob(lecture.id, file);
+    this.store.updateLecture(lecture.id, {
+      status: 'COMPLETED',
+      endedAt: Date.now(),
+      durationMs,
+      audioPath: file.name || lecture.audioPath,
+    });
+    this.emitHydrate(null);
+
+    const settings = this.store.getSettings();
+    if (settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0) {
+      void this.rebuildLectureFromAudio(lecture.id);
+    }
+    return lecture.id;
+  }
+
+  getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return loadPcAudioBlob(lectureId);
+  }
+
   askLectureQuestion(lectureId: string, question: string): Promise<QaTurn[]> {
     return runLiveLectureQaTurn({
       store: this.store,

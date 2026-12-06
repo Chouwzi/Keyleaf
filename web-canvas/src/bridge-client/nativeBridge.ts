@@ -474,6 +474,18 @@ export class NativeBridge {
     return this.transport.rebuildLectureFromAudio?.(lectureId) ?? Promise.resolve(false);
   }
 
+  createBlankLecture(courseId: string, title?: string): string | null {
+    return this.transport.createBlankLecture?.(courseId, title) ?? null;
+  }
+
+  importAudioFile(courseId: string, file: File): Promise<string | null> {
+    return this.transport.importAudioFile?.(courseId, file) ?? Promise.resolve(null);
+  }
+
+  getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return this.transport.getAudioBlob?.(lectureId) ?? Promise.resolve(null);
+  }
+
   supportsLectureQa(): boolean {
     return Boolean(this.transport.supportsLectureQa?.());
   }
