@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
 import type { AppTheme } from '../bridge-client/types';
 import { renderKatexSafe, RichInlineText } from '../living-editor';
@@ -50,6 +51,7 @@ export interface LectureAssistantPanelProps {
   onUndoEdit?: (lectureId: string, actionId: string) => boolean;
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  streamState?: QaStreamState | null;
   className?: string;
 }
 
@@ -387,6 +389,7 @@ export function LectureAssistantPanel({
   onUndoEdit,
   onClearChat,
   onSelectCitation,
+  streamState,
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
@@ -396,6 +399,10 @@ export function LectureAssistantPanel({
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [liveStreamState, setLiveStreamState] = useState<QaStreamState | null>(() => {
+    const current = getQaStreamState();
+    return current && current.lectureId === lectureId ? current : null;
+  });
 
   useEffect(() => {
     setErrorText(null);
@@ -404,11 +411,26 @@ export function LectureAssistantPanel({
   }, [lectureId]);
 
   useEffect(() => {
+    const current = getQaStreamState();
+    setLiveStreamState(current && current.lectureId === lectureId ? current : null);
+    return subscribeQaStream((next) => {
+      setLiveStreamState(next && next.lectureId === lectureId ? next : null);
+    });
+  }, [lectureId]);
+
+  const activeStream =
+    streamState !== undefined
+      ? streamState && streamState.lectureId === lectureId
+        ? streamState
+        : null
+      : liveStreamState;
+
+  useEffect(() => {
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [turns.length, pendingQuestion]);
+  }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
   const submitQuestion = async (rawQuestion: string) => {
     const trimmed = rawQuestion.trim();
@@ -592,17 +614,37 @@ export function LectureAssistantPanel({
                     {pendingQuestion}
                   </p>
                 </div>
-                <div
-                  role="status"
-                  className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    color: 'var(--text-secondary)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  Thinking...
-                </div>
+                {activeStream?.phase === 'content' && activeStream.text.trim().length > 0 ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-xl px-3.5 py-3"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-primary)',
+                      border: '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    <FormattedAnswerBody
+                      answerMd={activeStream.text}
+                      scopePrefix={`${panelScopeId}_stream`}
+                      theme={theme}
+                    />
+                  </div>
+                ) : (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                      border: '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    {activeStream?.phase === 'updating_notes' ? 'Updating notes...' : 'Thinking...'}
+                  </div>
+                )}
               </>
             ) : null}
           </>

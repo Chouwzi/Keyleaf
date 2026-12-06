@@ -11,6 +11,7 @@ import type {
   PermissionStatus,
   WebToKotlinMessage,
 } from '../types';
+import type { ConsolidateStreamEvent } from './pcAiClient';
 import {
   applySanitizedOpsToBlocks,
   inferHeadingTitleCandidate,
@@ -36,6 +37,17 @@ import {
   type StudioCapturePreferences,
 } from './pcStorage';
 import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './pcTutorChat';
+
+const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
+const PASS2_COOLDOWN_MS = 25_000;
+const PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS = 6;
+const PASS2_STEADY_MID_DRAIN_MIN_DRAFTS = 8;
+const PASS2_BURST_BYPASS_DRAFTS = 10;
+
+function isMeaningfulTranscriptLine(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && !ELLIPSIS_ONLY_RE.test(trimmed);
+}
 
 interface QueuedAudioChunk {
   lectureId: string;
@@ -106,7 +118,35 @@ export class BrowserLiveAdapter implements TransportPort {
     this.store = options.store ?? new PcNotebookStore();
     this.audioSessionFactory = options.audioSessionFactory ?? createRealBrowserAudioSession;
     this.aiClient = options.aiClient ?? new PcAiClient();
-    this.synthesis = new LiveNoteSynthesisEngine({ aiClient: this.aiClient });
+    const synthesisAiClient: PcAiClientLike = {
+      testConnection: (settings) => this.aiClient.testConnection(settings),
+      completeAudioChunk: (settings, systemPrompt, userContext, wavBytes, onPartialVerbatim) =>
+        this.aiClient.completeAudioChunk(
+          settings,
+          systemPrompt,
+          userContext,
+          wavBytes,
+          onPartialVerbatim,
+        ),
+      consolidateDrafts: (settings, systemPrompt, draftsJson, modelOverride, onStreamEvent) =>
+        this.aiClient.consolidateDrafts(
+          settings,
+          systemPrompt,
+          draftsJson,
+          modelOverride,
+          (ev) => {
+            onStreamEvent?.(ev);
+            this.handleConsolidationStreamEvent(ev);
+          },
+        ),
+      ...(this.aiClient.askLectureQuestion
+        ? {
+            askLectureQuestion: (settings, messages, onStreamEvent) =>
+              this.aiClient.askLectureQuestion!(settings, messages, onStreamEvent),
+          }
+        : {}),
+    };
+    this.synthesis = new LiveNoteSynthesisEngine({ aiClient: synthesisAiClient });
     this.enableWebSpeechPreview = Boolean(options.enableWebSpeechPreview);
     this.readStudioPreferences =
       options.getStudioPreferences ?? (() => readStoredStudioCapturePreferences());
@@ -148,7 +188,9 @@ export class BrowserLiveAdapter implements TransportPort {
       aiClient: this.aiClient,
       lectureId,
       question,
-      recentTranscripts: this.synthesis.getRecentTranscripts(lectureId),
+      recentTranscripts: this.synthesis
+        .getRecentTranscripts(lectureId)
+        .filter(isMeaningfulTranscriptLine),
       undoSnapshots: this.qaUndoSnapshots,
       onBlocksMutated: () => this.emitHydrate(null),
     });
@@ -332,6 +374,7 @@ export class BrowserLiveAdapter implements TransportPort {
     if (this.recordingLectureId) await this.stopRecordingSession(this.recordingLectureId, false);
     this.player.reset();
     this.sseCaptionLockUntilMs = 0;
+    this.lastConsolidationAtMs = 0;
 
     const lecture = this.store.createLecture(courseId, title);
     this.recordingLectureId = lecture.id;
@@ -371,6 +414,9 @@ export class BrowserLiveAdapter implements TransportPort {
       },
       onIdleSilence: (silenceMs) => {
         if (silenceMs < 5000) return;
+        if (this.lastConsolidationAtMs > 0 && Date.now() - this.lastConsolidationAtMs < PASS2_COOLDOWN_MS) {
+          return;
+        }
         if (this.drainingQueue || this.consolidating) {
           this.pendingIdleConsolidationLectureId = lecture.id;
         } else {
@@ -530,11 +576,12 @@ export class BrowserLiveAdapter implements TransportPort {
         isCancelled: () => this.disposed,
         onProgress: (progress) => {
           if (!this.disposed) {
+            const nextProgress = Math.max(this.refinementStatus.progress, progress);
             this.setRefinementStatus({
               lectureId,
               phase: 'deep_review',
               label: 'Reviewing full session...',
-              progress,
+              progress: nextProgress,
             });
           }
         },
@@ -679,7 +726,7 @@ export class BrowserLiveAdapter implements TransportPort {
           continue;
         }
 
-        if (result.displayTranscript) {
+        if (result.displayTranscript && isMeaningfulTranscriptLine(result.displayTranscript)) {
           this.sseCaptionLockUntilMs = Date.now() + 3500;
           this.emit({
             type: 'LiveTranscript',
@@ -703,12 +750,29 @@ export class BrowserLiveAdapter implements TransportPort {
         const draftCount = this.store
           .getBlocks(chunk.lectureId)
           .filter((b) => b.status === 'draft').length;
-        if (this.recordingLectureId === chunk.lectureId && draftCount - 1 >= 6 && !this.consolidating) {
-          void this.tryIdleConsolidation(chunk.lectureId, 6, 1);
+        const isFirstConsolidation = this.lastConsolidationAtMs === 0;
+        const cooledDown =
+          isFirstConsolidation || Date.now() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS;
+        const midDrainMinDrafts = isFirstConsolidation
+          ? PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS
+          : PASS2_STEADY_MID_DRAIN_MIN_DRAFTS;
+        if (
+          this.recordingLectureId === chunk.lectureId &&
+          draftCount - 1 >= midDrainMinDrafts &&
+          !this.consolidating &&
+          (cooledDown || draftCount - 1 >= PASS2_BURST_BYPASS_DRAFTS)
+        ) {
+          void this.tryIdleConsolidation(chunk.lectureId, midDrainMinDrafts, 1);
         }
-      } catch {
+      } catch (err) {
         const head = this.chunkQueue[0];
         if (!head || head !== headRef) {
+          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+          this.emitAudioStatus();
+          continue;
+        }
+        if (err instanceof Error && err.message === 'Recorded audio clip was empty.') {
+          this.chunkQueue.splice(0, consumedCount);
           this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
           this.emitAudioStatus();
           continue;
@@ -740,7 +804,10 @@ export class BrowserLiveAdapter implements TransportPort {
       const drafts = this.store
         .getBlocks(lastProcessedLectureId)
         .filter((b) => b.status === 'draft').length;
-      if (Date.now() - this.lastConsolidationAtMs >= 25_000 || drafts >= 8) {
+      if (
+        Date.now() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS ||
+        drafts >= PASS2_BURST_BYPASS_DRAFTS
+      ) {
         await this.tryIdleConsolidation(lastProcessedLectureId, 4, 2);
       }
     }
@@ -800,6 +867,33 @@ export class BrowserLiveAdapter implements TransportPort {
       if (this.refinementStatus.phase === 'refining_window') {
         this.setRefinementStatus({ lectureId: null, phase: 'idle', label: '', progress: 0 });
       }
+    }
+  }
+
+  private handleConsolidationStreamEvent(ev: ConsolidateStreamEvent): void {
+    if (this.disposed) return;
+    const current = this.refinementStatus;
+    if (current.phase !== 'deep_review' && current.phase !== 'refining_window') return;
+
+    const chars = Math.max(0, ev.chars);
+    let targetProgress = current.progress;
+    if (current.phase === 'deep_review') {
+      targetProgress =
+        ev.phase === 'thinking'
+          ? Math.min(62, 18 + Math.round(44 * (1 - Math.exp(-chars / 2000))))
+          : Math.min(94, 62 + Math.round(32 * (1 - Math.exp(-chars / 1000))));
+    } else {
+      targetProgress =
+        ev.phase === 'thinking'
+          ? Math.min(72, 48 + Math.round(24 * (1 - Math.exp(-chars / 1500))))
+          : Math.min(94, 72 + Math.round(22 * (1 - Math.exp(-chars / 800))));
+    }
+
+    if (targetProgress > current.progress) {
+      this.setRefinementStatus({
+        ...current,
+        progress: targetProgress,
+      });
     }
   }
 
