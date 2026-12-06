@@ -1,5 +1,11 @@
 package com.voicenote.store.settings
 
+import androidx.datastore.core.InterProcessCoordinator
+import androidx.datastore.core.ReadScope
+import androidx.datastore.core.Serializer
+import androidx.datastore.core.Storage
+import androidx.datastore.core.StorageConnection
+import androidx.datastore.core.WriteScope
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
 import com.voicenote.core.model.VaultStatus
@@ -8,11 +14,14 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.security.KeyStoreException
 import javax.crypto.AEADBadTagException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class PersistentSettingsRepositoryTest {
@@ -334,5 +343,145 @@ class PersistentSettingsRepositoryTest {
         assertEquals("sk-lazy", observed.apiKey)
         assertEquals(AppTheme.DARK, observed.theme)
         assertEquals(VaultStatus.OK, observed.vaultStatus)
+    }
+
+    @Test
+    fun transientIoExceptionDuringWriteSecretsPreservesExistingVaultAndDoesNotResetKeyset() = runTest {
+        val vaultFile = File(tempFolder.root, "vault_enospc_test.bin")
+        val aeadProvider = JvmTinkAeadProvider()
+        var failNextWriteWithEnospc = false
+
+        val vault = DataStoreTinkSecretVaultStorage(
+            vaultFile = vaultFile,
+            aeadProvider = aeadProvider,
+            storageFactory = { ser: Serializer<SecretCredentials?>, produceFile: () -> File ->
+                val delegate = AtomicNioFileStorage(serializer = ser, produceFile = produceFile)
+                object : Storage<SecretCredentials?> {
+                    override fun createConnection(): StorageConnection<SecretCredentials?> {
+                        val conn = delegate.createConnection()
+                        return object : StorageConnection<SecretCredentials?> by conn {
+                            override val coordinator: InterProcessCoordinator
+                                get() = conn.coordinator
+
+                            override suspend fun <R> readScope(
+                                block: suspend ReadScope<SecretCredentials?>.(locked: Boolean) -> R,
+                            ): R = conn.readScope(block)
+
+                            override suspend fun writeScope(
+                                block: suspend WriteScope<SecretCredentials?>.() -> Unit,
+                            ) {
+                                if (failNextWriteWithEnospc) {
+                                    throw IOException("No space left on device")
+                                }
+                                conn.writeScope(block)
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+        vault.writeSecrets(SecretCredentials(apiKey = "sk-precious-vault-key", cfAccessClientSecret = "cf-precious"))
+        assertTrue(vaultFile.exists())
+        assertEquals(0, aeadProvider.resetCount)
+
+        // Simulate transient disk-full IOException on subsequent write
+        failNextWriteWithEnospc = true
+        assertFailsWith<IOException> {
+            vault.writeSecrets(SecretCredentials(apiKey = "sk-new-key"))
+        }
+        assertEquals(0, aeadProvider.resetCount, "Transient IOException must NEVER reset Keystore keyset")
+        assertTrue(vaultFile.exists(), "Transient IOException must NEVER delete an existing valid vault file")
+
+        // Clearing transient disk fault still decrypts the original vaulted secrets intact
+        failNextWriteWithEnospc = false
+        val readBack = assertIs<SecretVaultReadResult.Loaded>(vault.readSecrets())
+        assertEquals("sk-precious-vault-key", readBack.credentials.apiKey)
+        assertEquals("cf-precious", readBack.credentials.cfAccessClientSecret)
+        vault.close()
+    }
+
+    @Test
+    fun corruptedLegacyVaultRemainsCorruptedAfterThemeToggleAndRetriesPartialMigrationFailure() = runTest {
+        // 1. Corrupted legacy vault must stay CORRUPTED even after user toggles theme (writing plainStorage)
+        val plain1 = InMemoryPlainConfigStorage()
+        val secrets1 = InMemorySecretVaultStorage()
+        val corruptedMigrator = InMemoryLegacySettingsMigrator(
+            LegacyMigrationReadResult.Corrupted(AEADBadTagException("Legacy Keystore invalidated")),
+        )
+        val repo1 = PersistentSettingsRepository(
+            plainStorage = plain1,
+            secretStorage = secrets1,
+            legacyMigrator = corruptedMigrator,
+            isDebugBuild = false,
+        )
+
+        val initial = repo1.getSettings()
+        assertEquals(VaultStatus.CORRUPTED, initial.vaultStatus)
+
+        repo1.saveSettings(initial.copy(theme = AppTheme.DARK))
+        val afterThemeToggle = repo1.getSettings()
+        assertEquals(AppTheme.DARK, afterThemeToggle.theme)
+        assertEquals(VaultStatus.CORRUPTED, afterThemeToggle.vaultStatus)
+        assertEquals(0, corruptedMigrator.clearCalls)
+
+        // 2. Partial migration failure (plain writes, secret vault write fails) retries migration on next read
+        val plain2 = InMemoryPlainConfigStorage()
+        val secrets2 = InMemorySecretVaultStorage().apply {
+            failWritesWith = KeyStoreException("Temporary Keystore lockout")
+        }
+        val validMigrator = InMemoryLegacySettingsMigrator(
+            LegacyMigrationReadResult.Loaded(
+                AppSettings(
+                    baseUrl = "https://legacy-retry.example/v1",
+                    apiKey = "sk-legacy-retry",
+                    cfAccessClientSecret = "cf-legacy-retry",
+                    theme = AppTheme.DARK,
+                ),
+            ),
+        )
+        val repo2 = PersistentSettingsRepository(
+            plainStorage = plain2,
+            secretStorage = secrets2,
+            legacyMigrator = validMigrator,
+            isDebugBuild = false,
+        )
+
+        val partialFail = repo2.getSettings()
+        assertEquals(VaultStatus.CORRUPTED, partialFail.vaultStatus)
+        assertEquals("https://legacy-retry.example/v1", partialFail.baseUrl)
+        assertEquals(0, validMigrator.clearCalls)
+
+        // Once Keystore recovers, next getSettings() completes legacy migration and clears legacy prefs
+        secrets2.failWritesWith = null
+        val migrated = repo2.getSettings()
+        assertEquals(VaultStatus.OK, migrated.vaultStatus)
+        assertEquals("sk-legacy-retry", migrated.apiKey)
+        assertEquals("cf-legacy-retry", migrated.cfAccessClientSecret)
+        assertEquals("https://legacy-retry.example/v1", migrated.baseUrl)
+        assertEquals(1, validMigrator.clearCalls)
+    }
+
+    @Test
+    fun decodeLegacySettingsPayloadFallsThroughBlankEncryptedToFallbackAndNeverInjectsSkTest() {
+        val fromFallback = assertIs<LegacyMigrationReadResult.Loaded>(
+            decodeLegacySettingsPayload(
+                encryptedJson = "",
+                fallbackJson = """{"baseUrl":"https://fallback.example/v1","theme":"dark"}""",
+            ),
+        )
+        assertEquals("https://fallback.example/v1", fromFallback.settings.baseUrl)
+        assertEquals(AppTheme.DARK, fromFallback.settings.theme)
+        assertEquals("", fromFallback.settings.apiKey, "Omitted legacy apiKey must default empty, never sk-test")
+
+        val fromMinimalEncrypted = assertIs<LegacyMigrationReadResult.Loaded>(
+            decodeLegacySettingsPayload(
+                encryptedJson = """{"theme":"dark"}""",
+                fallbackJson = """{"baseUrl":"https://ignored-fallback.example/v1","apiKey":"sk-fb"}""",
+            ),
+        )
+        assertEquals("", fromMinimalEncrypted.settings.baseUrl)
+        assertEquals("", fromMinimalEncrypted.settings.apiKey)
+        assertEquals(AppTheme.DARK, fromMinimalEncrypted.settings.theme)
     }
 }

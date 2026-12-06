@@ -1290,6 +1290,98 @@ class WebBridgeTest {
         bridge.stopObserving()
     }
 
+    @Test
+    fun saveSettingsAndTestConnectionWithOmittedSecretFieldsPreserveVaultedSecrets() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val settingsRepo = FakeSettingsRepository(
+            AppSettings(
+                baseUrl = "https://vaulted.example.edu/v1",
+                apiKey = "sk-real-vaulted",
+                liveModel = "gemini-4-hydrogen-low",
+                consolidatorModel = "gemini-4-hydrogen-medium",
+                cfAccessClientId = "cf-id-vaulted",
+                cfAccessClientSecret = "cf-real-vaulted",
+                theme = AppTheme.LIGHT,
+                vaultStatus = VaultStatus.OK,
+            ),
+        )
+        val capturedTestSettings = mutableListOf<AppSettings>()
+        val aiPort = FakeAiCompletionPort(
+            onTest = { settings ->
+                capturedTestSettings.add(settings)
+                EndpointHealth(ok = true, latencyMs = 15L, model = settings.liveModel)
+            },
+        )
+        val outbound = mutableListOf<BridgeEnvelope>()
+        val workScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            player = FakeLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(wireJson.decodeFromString(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        // 1. SaveSettings JSON omitting apiKey & cfAccessClientSecret must NOT inject AppSettings.DEFAULT_API_KEY ("sk-test")
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.SAVE_SETTINGS,
+                    "save-omitted",
+                    buildJsonObject {
+                        put(
+                            "settings",
+                            buildJsonObject {
+                                put("baseUrl", "https://updated.example.edu/v1")
+                                put("theme", "dark")
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val storedAfterSave = settingsRepo.getSettings()
+        assertEquals("https://updated.example.edu/v1", storedAfterSave.baseUrl)
+        assertEquals("sk-real-vaulted", storedAfterSave.apiKey)
+        assertEquals("cf-real-vaulted", storedAfterSave.cfAccessClientSecret)
+        assertEquals("cf-id-vaulted", storedAfterSave.cfAccessClientId)
+        assertEquals(AppTheme.DARK, storedAfterSave.theme)
+
+        // 2. TestConnection JSON omitting baseUrl & apiKey must merge with vaulted settings, never "sk-test" / loopback
+        bridge.onRawMessage(
+            wireJson.encodeToString(
+                BridgeEnvelope(
+                    BridgeMessageType.TEST_CONNECTION,
+                    "tc-omitted",
+                    buildJsonObject {
+                        put(
+                            "settings",
+                            buildJsonObject {
+                                put("liveModel", "gemini-4-hydrogen-fast")
+                            },
+                        )
+                    },
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(1, capturedTestSettings.size)
+        assertEquals("https://updated.example.edu/v1", capturedTestSettings[0].baseUrl)
+        assertEquals("sk-real-vaulted", capturedTestSettings[0].apiKey)
+        assertEquals("cf-real-vaulted", capturedTestSettings[0].cfAccessClientSecret)
+        assertEquals("gemini-4-hydrogen-fast", capturedTestSettings[0].liveModel)
+        bridge.stopObserving()
+    }
+
     private class InMemoryStorage : KeyValueStorage {
         private val map = linkedMapOf<String, String>()
         override fun getString(key: String): String? = map[key]

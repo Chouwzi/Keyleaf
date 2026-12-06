@@ -193,9 +193,10 @@ class PersistentSettingsRepository internal constructor(
             SecretVaultReadResult.Corrupted(t)
         }
 
-        // One-time read-only migration from legacy EncryptedSharedPreferences when both new stores are empty
+        // One-time read-only migration from legacy EncryptedSharedPreferences whenever the new
+        // secret vault is still empty (even if plain config already has non-secret edits).
         val migrator = legacyMigrator
-        if (plain == null && secretRead is SecretVaultReadResult.Empty && migrator != null) {
+        if (secretRead is SecretVaultReadResult.Empty && migrator != null) {
             val legacyRead = try {
                 migrator.readLegacy()
             } catch (ce: CancellationException) {
@@ -206,7 +207,8 @@ class PersistentSettingsRepository internal constructor(
             when (legacyRead) {
                 LegacyMigrationReadResult.NotPresent -> Unit
                 is LegacyMigrationReadResult.Corrupted -> {
-                    return defaultSettings.copy(
+                    val base = plain?.toAppSettings(defaultSettings) ?: defaultSettings
+                    return base.copy(
                         apiKey = "",
                         cfAccessClientSecret = "",
                         hasApiKey = false,
@@ -218,7 +220,10 @@ class PersistentSettingsRepository internal constructor(
                 }
                 is LegacyMigrationReadResult.Loaded -> {
                     val migrated = legacyRead.settings
-                    plainStorage.writeConfig(PlainSettingsConfig.fromAppSettings(migrated))
+                    val effectivePlain = plain ?: PlainSettingsConfig.fromAppSettings(migrated).also {
+                        plainStorage.writeConfig(it)
+                    }
+                    val base = effectivePlain.toAppSettings(defaultSettings)
                     val secretWrite = runCatching {
                         secretStorage.writeSecrets(
                             SecretCredentials(
@@ -229,7 +234,9 @@ class PersistentSettingsRepository internal constructor(
                     }
                     return if (secretWrite.isSuccess) {
                         runCatching { migrator.clearLegacy() }
-                        migrated.copy(
+                        base.copy(
+                            apiKey = migrated.apiKey,
+                            cfAccessClientSecret = migrated.cfAccessClientSecret,
                             hasApiKey = migrated.apiKey.isNotBlank(),
                             hasCfAccess = migrated.cfAccessClientSecret.isNotBlank(),
                             vaultStatus = VaultStatus.OK,
@@ -239,7 +246,7 @@ class PersistentSettingsRepository internal constructor(
                     } else {
                         val err = secretWrite.exceptionOrNull()
                         if (err is CancellationException) throw err
-                        migrated.copy(
+                        base.copy(
                             apiKey = "",
                             cfAccessClientSecret = "",
                             hasApiKey = false,

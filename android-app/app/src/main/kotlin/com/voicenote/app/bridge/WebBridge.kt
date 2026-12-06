@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -573,11 +574,12 @@ class WebBridge(
 
     private suspend fun handleSaveSettings(requestId: String?, payload: JsonObject) {
         val settingsObj = payload["settings"]?.takeUnless { it is JsonNull } ?: return
-        val incoming = runCatching {
-            wireJson.decodeFromJsonElement<AppSettings>(settingsObj)
+        val incomingRaw = runCatching {
+            wireJson.decodeFromJsonElement<IncomingSettingsPayload>(settingsObj)
         }.getOrNull() ?: return
         val merged = withContext(ioDispatcher) {
             val current = settingsRepository.getSettings()
+            val incoming = incomingRaw.toMergeCandidate(current)
             val next = current.mergeIncoming(incoming)
             val isFullVaultReset =
                 incoming.clearApiKey == true &&
@@ -598,10 +600,10 @@ class WebBridge(
     private suspend fun handleTestConnection(requestId: String?, payload: JsonObject) {
         val storedSettings = withContext(ioDispatcher) { settingsRepository.getSettings() }
         val incomingSettings = payload["settings"]?.takeUnless { it is JsonNull }?.let {
-            runCatching { wireJson.decodeFromJsonElement<AppSettings>(it) }.getOrNull()
+            runCatching { wireJson.decodeFromJsonElement<IncomingSettingsPayload>(it) }.getOrNull()
         }
         val targetSettings = if (incomingSettings != null) {
-            storedSettings.mergeIncoming(incomingSettings)
+            storedSettings.mergeIncoming(incomingSettings.toMergeCandidate(storedSettings))
         } else {
             storedSettings
         }
@@ -876,6 +878,31 @@ class WebBridge(
     private fun sanitizeConnectionFailure(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
         return if (trimmed in APPROVED_CONNECTION_FAILURES) trimmed else CONNECTION_FALLBACK_TEXT
+    }
+
+    @Serializable
+    private data class IncomingSettingsPayload(
+        val baseUrl: String? = null,
+        val apiKey: String = "",
+        val liveModel: String? = null,
+        val consolidatorModel: String? = null,
+        val cfAccessClientId: String? = null,
+        val cfAccessClientSecret: String = "",
+        val theme: AppTheme? = null,
+        val clearApiKey: Boolean? = null,
+        val clearCfAccessSecret: Boolean? = null,
+    ) {
+        fun toMergeCandidate(current: AppSettings): AppSettings = AppSettings(
+            baseUrl = baseUrl ?: current.baseUrl,
+            apiKey = apiKey,
+            liveModel = liveModel ?: current.liveModel,
+            consolidatorModel = consolidatorModel ?: current.consolidatorModel,
+            cfAccessClientId = cfAccessClientId ?: current.cfAccessClientId,
+            cfAccessClientSecret = cfAccessClientSecret,
+            theme = theme ?: current.theme,
+            clearApiKey = clearApiKey,
+            clearCfAccessSecret = clearCfAccessSecret,
+        )
     }
 
     companion object {

@@ -141,4 +141,40 @@ class WebViewHostTest {
             )
         }
     }
+
+    @Test
+    fun navigationPolicyBlocksNonAllowlistedSubframeNavigationsInsteadOfLaunchingCustomTabs() {
+        assertEquals(
+            NavigationDecision.OPEN_IN_CUSTOM_TAB,
+            WebViewHost.classifyNavigationUrl(
+                "https://example.edu/clrs",
+                isDebugBuild = false,
+                isForMainFrame = true,
+            ),
+        )
+        assertEquals(
+            NavigationDecision.BLOCK,
+            WebViewHost.classifyNavigationUrl(
+                "https://example.edu/clrs",
+                isDebugBuild = false,
+                isForMainFrame = false,
+            ),
+        )
+        assertEquals(
+            NavigationDecision.BLOCK,
+            WebViewHost.classifyNavigationUrl(
+                "http://evil.example/hijack",
+                isDebugBuild = true,
+                isForMainFrame = false,
+            ),
+        )
+        assertEquals(
+            NavigationDecision.ALLOW_IN_WEBVIEW,
+            WebViewHost.classifyNavigationUrl(
+                WebViewHost.PRODUCTION_URL,
+                isDebugBuild = false,
+                isForMainFrame = false,
+            ),
+        )
+    }
 }

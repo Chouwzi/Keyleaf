@@ -103,7 +103,13 @@ class WebViewHost(
                 request: WebResourceRequest,
             ): Boolean {
                 val targetUri = request.url
-                return when (classifyNavigationUrl(targetUri?.toString(), BuildConfig.DEBUG)) {
+                return when (
+                    classifyNavigationUrl(
+                        rawUrl = targetUri?.toString(),
+                        isDebugBuild = BuildConfig.DEBUG,
+                        isForMainFrame = request.isForMainFrame,
+                    )
+                ) {
                     NavigationDecision.ALLOW_IN_WEBVIEW -> false
                     NavigationDecision.OPEN_IN_CUSTOM_TAB -> {
                         if (targetUri != null) {
@@ -249,6 +255,7 @@ class WebViewHost(
         internal fun classifyNavigationUrl(
             rawUrl: String?,
             isDebugBuild: Boolean,
+            isForMainFrame: Boolean = true,
         ): NavigationDecision {
             val trimmed = rawUrl?.trim()
             if (trimmed.isNullOrEmpty()) return NavigationDecision.BLOCK
@@ -287,7 +294,11 @@ class WebViewHost(
             ) {
                 return NavigationDecision.ALLOW_IN_WEBVIEW
             }
-            return NavigationDecision.OPEN_IN_CUSTOM_TAB
+            return if (isForMainFrame) {
+                NavigationDecision.OPEN_IN_CUSTOM_TAB
+            } else {
+                NavigationDecision.BLOCK
+            }
         }
 
         internal fun buildRestoreAnchorScript(blockId: String): String {

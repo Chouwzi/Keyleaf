@@ -19,6 +19,7 @@ import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.RegistryConfiguration
 import com.google.crypto.tink.aead.AeadConfig
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
+import com.google.crypto.tink.shaded.protobuf.InvalidProtocolBufferException
 import com.voicenote.core.model.AppSettings
 import com.voicenote.core.model.AppTheme
 import kotlinx.coroutines.CancellationException
@@ -342,6 +343,9 @@ internal class DataStoreTinkSecretVaultStorage(
     private val vaultFile: File,
     private val aeadProvider: AeadProvider,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val storageFactory: (Serializer<SecretCredentials?>, () -> File) -> Storage<SecretCredentials?> = { ser, pf ->
+        AtomicNioFileStorage(serializer = ser, produceFile = pf)
+    },
 ) : SecretVaultStorage {
 
     private val mutex = Mutex()
@@ -359,10 +363,7 @@ internal class DataStoreTinkSecretVaultStorage(
         )
         val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
         val store = DataStoreFactory.create(
-            storage = AtomicNioFileStorage(
-                serializer = encryptedSerializer,
-                produceFile = { vaultFile },
-            ),
+            storage = storageFactory(encryptedSerializer) { vaultFile },
             corruptionHandler = null, // Fail-closed: never silently wipe unreadable secrets during read
             scope = scope,
         )
@@ -420,7 +421,7 @@ internal class DataStoreTinkSecretVaultStorage(
                 if (!firstErr.isVaultCryptoOrCorruptionFailure()) {
                     throw firstErr
                 }
-                // Explicit write recovery from corrupted vault/keyset (never plaintext fallback)
+                // Explicit write recovery strictly on crypto/corruption failure (never on transient IOException)
                 closeActiveStoreLocked()
                 deleteVaultFile()
                 aeadProvider.resetKeyset()
@@ -430,7 +431,6 @@ internal class DataStoreTinkSecretVaultStorage(
                     throw ce
                 } catch (secondErr: Throwable) {
                     closeActiveStoreLocked()
-                    deleteVaultFile()
                     throw secondErr
                 }
             }
@@ -473,8 +473,9 @@ private fun Throwable.isVaultCryptoOrCorruptionFailure(): Boolean {
         if (
             cursor is CorruptionException ||
             cursor is GeneralSecurityException ||
-            cursor is IOException ||
-            cursor is IllegalArgumentException
+            cursor is IllegalArgumentException ||
+            cursor is InvalidProtocolBufferException ||
+            cursor.javaClass.simpleName == "InvalidProtocolBufferException"
         ) {
             return true
         }
@@ -538,6 +539,54 @@ internal class AndroidKeystoreAeadProvider(
     }
 }
 
+@Serializable
+internal data class LegacySettingsSnapshot(
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val liveModel: String = AppSettings.DEFAULT_LIVE_MODEL,
+    val consolidatorModel: String = AppSettings.DEFAULT_CONSOLIDATOR_MODEL,
+    val cfAccessClientId: String = "",
+    val cfAccessClientSecret: String = "",
+    val theme: AppTheme = AppTheme.LIGHT,
+) {
+    fun toAppSettings(): AppSettings = AppSettings(
+        baseUrl = baseUrl,
+        apiKey = apiKey,
+        liveModel = liveModel,
+        consolidatorModel = consolidatorModel,
+        cfAccessClientId = cfAccessClientId,
+        cfAccessClientSecret = cfAccessClientSecret,
+        theme = theme,
+    )
+}
+
+internal fun decodeLegacySettingsPayload(
+    encryptedJson: String?,
+    fallbackJson: String?,
+): LegacyMigrationReadResult {
+    if (!encryptedJson.isNullOrBlank()) {
+        return try {
+            val decoded = settingsStorageJson
+                .decodeFromString(LegacySettingsSnapshot.serializer(), encryptedJson)
+                .toAppSettings()
+            LegacyMigrationReadResult.Loaded(decoded)
+        } catch (t: Throwable) {
+            LegacyMigrationReadResult.Corrupted(t)
+        }
+    }
+    if (fallbackJson.isNullOrBlank()) {
+        return LegacyMigrationReadResult.NotPresent
+    }
+    return runCatching {
+        val decoded = settingsStorageJson
+            .decodeFromString(LegacySettingsSnapshot.serializer(), fallbackJson)
+            .toAppSettings()
+        LegacyMigrationReadResult.Loaded(decoded)
+    }.getOrElse {
+        LegacyMigrationReadResult.NotPresent
+    }
+}
+
 /**
  * Strictly read-only one-time migration bridge from legacy security-crypto EncryptedSharedPreferences.
  * Never writes to SharedPreferences and never falls back to plaintext on Keystore/decryption error.
@@ -563,8 +612,8 @@ internal class LegacyEncryptedPrefsMigrator(
             return@withContext LegacyMigrationReadResult.NotPresent
         }
 
-        if (encryptedFileExists) {
-            val raw = try {
+        val encryptedRaw = if (encryptedFileExists) {
+            try {
                 val masterKey = androidx.security.crypto.MasterKey.Builder(appContext)
                     .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM)
                     .build()
@@ -582,34 +631,21 @@ internal class LegacyEncryptedPrefsMigrator(
                 // Fail-closed: NEVER fall back to plaintext SharedPreferences
                 return@withContext LegacyMigrationReadResult.Corrupted(t)
             }
-
-            if (raw.isNullOrBlank()) {
-                return@withContext LegacyMigrationReadResult.NotPresent
-            }
-            return@withContext try {
-                val decoded = settingsStorageJson.decodeFromString(AppSettings.serializer(), raw)
-                LegacyMigrationReadResult.Loaded(decoded)
-            } catch (t: Throwable) {
-                LegacyMigrationReadResult.Corrupted(t)
-            }
+        } else {
+            null
         }
 
-        // One-time read-only migration from pre-1A.2 fallback file if it already existed on disk;
-        // clearLegacy() immediately scrubs and deletes it after writing into Tink AEAD DataStore.
-        val legacyRaw = runCatching {
-            appContext.getSharedPreferences(LEGACY_FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_SETTINGS_JSON, null)
-        }.getOrNull()
-        if (legacyRaw.isNullOrBlank()) {
-            return@withContext LegacyMigrationReadResult.NotPresent
+        // Only inspect legacy fallback file if encrypted prefs had no saved JSON (not on decrypt error)
+        val fallbackRaw = if (encryptedRaw.isNullOrBlank() && fallbackFileExists) {
+            runCatching {
+                appContext.getSharedPreferences(LEGACY_FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_SETTINGS_JSON, null)
+            }.getOrNull()
+        } else {
+            null
         }
-        return@withContext runCatching {
-            LegacyMigrationReadResult.Loaded(
-                settingsStorageJson.decodeFromString(AppSettings.serializer(), legacyRaw),
-            )
-        }.getOrElse {
-            LegacyMigrationReadResult.NotPresent
-        }
+
+        return@withContext decodeLegacySettingsPayload(encryptedRaw, fallbackRaw)
     }
 
     override suspend fun clearLegacy() = withContext(ioDispatcher) {
