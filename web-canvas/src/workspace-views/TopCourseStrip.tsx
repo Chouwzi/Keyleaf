@@ -177,7 +177,7 @@ export function TopCourseStrip({
       data-layout="top-course-strip"
       className="relative flex h-[52px] w-full shrink-0 items-center justify-between gap-4 px-6"
       style={{
-        zIndex: 'var(--z-chrome)',
+        zIndex: isSearching ? 'var(--z-popover)' : 'var(--z-chrome)',
         backgroundColor: 'var(--bg-rail)',
         borderBottom: '1px solid var(--border-hairline)',
       }}
