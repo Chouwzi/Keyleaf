@@ -1,50 +1,26 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 
-const BANNED_UI_TERMS = [
-  /\bVAD\b/i,
-  /\bSilero\b/i,
-  /\bFTS5\b/i,
-  /\bSQLite\b/i,
-  /\bOutbox\b/i,
-  /\bFIFO\b/,
-  /\bDrainer\b/i,
-  /\bExpected Revision\b/i,
-  /\bOpus\b/i,
-  /\bOgg\b/i,
-  /\bCodec\b/i,
-  /\bBitrate\b/i,
-  /\bdBFS\b/i,
-  /\bWebMessage/i,
-  /\bRenderProcessGone\b/i,
-  /\bIdle Consolidator\b/i,
-  /\bSingle Live Writer\b/i,
-  /\bPrompt Hint\b/i,
-  /\bGlossary Hint\b/i,
-  /\bSystem Prompt\b/i,
-  /\bContext Window\b/i,
-  /\bProseMirror\b/i,
-  /\bTipTap\b/i,
-  /\bNodeView\b/i,
-  /\bRaw TeX\b/i,
-  /\bBase URL\b/i,
-  /\bAPI Key\b/i,
-  /\bBearer\b/i,
-  /\bLatency\b/i,
-  /\bStacktrace\b/i,
-  /\bRing Buffer\b/i,
-  /\bFsync\b/i,
-  /\bMuxer\b/i,
-  /\bCloudflare Access\b/i,
-  /\bCF-Access\b/i,
-  /\bDead-letter\b/i,
-  /\bisClientSilenced\b/i,
-  /\bWake Lock\b/i,
-  /\bForeground Service\b/i,
-  /\bLive Model\b/i,
-  /\bConsolidator Model\b/i,
-];
+interface CanonicalUxRules {
+  bannedJargon: Array<{ term: string; source: string; flags: string; category: string }>;
+  bannedEmoji: { source: string; flags: string };
+}
 
-const EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[▶↓🎙🔴✅⚠️]/u;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const UX_RULES_PATH = path.resolve(HERE, '../../contracts/lexicon/ux-rules.json');
+const uxRules = JSON.parse(fs.readFileSync(UX_RULES_PATH, 'utf8')) as CanonicalUxRules;
+
+const BANNED_UI_TERMS = uxRules.bannedJargon.map((entry) => ({
+  term: entry.term,
+  pattern: new RegExp(entry.source, entry.flags.replace(/g/g, '')),
+}));
+
+const EMOJI_REGEX = new RegExp(
+  uxRules.bannedEmoji.source,
+  uxRules.bannedEmoji.flags.replace(/g/g, ''),
+);
 
 async function auditCurrentSurface(page: Page, checkContentForJargon = true): Promise<void> {
   // UX-2: Zero emojis
@@ -71,9 +47,9 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   }
   const jargonViolations: string[] = [];
   for (const text of chromeStrings) {
-    for (const pat of BANNED_UI_TERMS) {
-      if (pat.test(text)) {
-        jargonViolations.push(`Banned jargon ${pat} in "${text.slice(0, 120)}"`);
+    for (const rule of BANNED_UI_TERMS) {
+      if (rule.pattern.test(text)) {
+        jargonViolations.push(`Banned jargon "${rule.term}" (${rule.pattern}) in "${text.slice(0, 120)}"`);
       }
     }
   }
@@ -131,6 +107,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
   test('audits Empty state, Demo workspace, Live Recording, Settings, and AlertDialog in Light & Dark', async ({
     page,
   }) => {
+    expect(BANNED_UI_TERMS.length).toBeGreaterThanOrEqual(94);
     const externalRequests: string[] = [];
     page.on('request', (req) => {
       const url = req.url();

@@ -71,10 +71,10 @@ export interface ApkInspectionResult {
   missingManifestPermissions: string[];
 }
 
-const GLOBAL_GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'voicenote-e2e-gradle-global.lock');
+const GLOBAL_GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'keyleaf-e2e-gradle-global.lock');
 const GLOBAL_GRADLE_RECLAIM_PATH = path.join(
   os.tmpdir(),
-  'voicenote-e2e-gradle-global.reclaim',
+  'keyleaf-e2e-gradle-global.reclaim',
 );
 const GLOBAL_LOCK_STALE_MS = 6 * 60_000;
 const GLOBAL_LOCK_WAIT_MS = 10 * 60_000;

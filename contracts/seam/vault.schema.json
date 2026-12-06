@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://voicenote.local/contracts/seam/vault.schema.json",
-  "title": "VoiceNote Vault & Preferences Domain Schema",
+  "$id": "https://keyleaf.local/contracts/seam/vault.schema.json",
+  "title": "Keyleaf Vault & Preferences Domain Schema",
   "description": "Redacted VaultProjection (zero raw secrets), vaultStatus health, partial-merge writeOnlySecrets, lean HostCapabilities, and all 8 host-owned StudioPreferences.",
   "$defs": {
     "AppTheme": {

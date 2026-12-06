@@ -661,10 +661,19 @@ class FakeSvc {
       'android.permission.RECORD_AUDIO',
       'android.permission.FOREGROUND_SERVICE',
       'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+      'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
       'android.permission.POST_NOTIFICATIONS',
-      'android.permission.WAKE_LOCK',
     ]) {
       expect(xml, `Missing ${perm} in AndroidManifest.xml`).toContain(perm);
+    }
+    for (const forbiddenPerm of [
+      'android.permission.WAKE_LOCK',
+      'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+    ]) {
+      expect(
+        xml,
+        `Play Vitals compliance forbids ${forbiddenPerm} in AndroidManifest.xml`,
+      ).not.toContain(forbiddenPerm);
     }
   });
 

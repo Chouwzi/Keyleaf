@@ -1,14 +1,14 @@
 ---
-description: Scoped Agent Rules for chrome-extension (Manifest V3 Google Meet Companion)
+description: Scoped Agent Rules for Keyleaf chrome-extension (Manifest V3 Google Meet Companion)
 ---
 
-# `chrome-extension/` — Agent Guide
+# Keyleaf `chrome-extension/` — Agent Guide
 
 Read root `AGENTS.md` first. These rules apply to every change inside `chrome-extension/`.
 
 ## Toolchain & Verification
 - **Zero npm dependencies:** Pure vanilla JS + CSS + HTML targeting Chrome **Manifest V3**.
-- Verification command (runs in <1s):
+- OS-agnostic verification command (runs in `<1s`, no PowerShell setup required):
   ```bash
   node chrome-extension/extension.test.mjs
   ```
@@ -23,5 +23,5 @@ Read root `AGENTS.md` first. These rules apply to every change inside `chrome-ex
 ## Hard Invariants
 1. **Minimal Permissions:** Never add broad host permissions (`<all_urls>`, `https://*/*`) or unnecessary Chrome APIs without explicit security review.
 2. **Shared UX Lexicon:** All strings in `manifest.json`, `sidepanel.html`, `sidepanel.js`, and `meet-content.js` must pass the shared zero-emoji and zero-jargon rules from `contracts/lexicon/ux-rules.json`.
-3. **Version Sync:** `manifest.json` `version` must stay identical to `contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, and `android-app/app/build.gradle.kts`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
-4. **Clean Packaging:** Keep test files (`extension.test.mjs`) and dev notes excluded from release zip packages (handled by `.github/workflows/release.yml`).
+3. **5-File Version Sync:** `chrome-extension/manifest.json` `version` must stay identical to `contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, and `android-app/app/build.gradle.kts`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
+4. **Clean Packaging:** Keep test files (`extension.test.mjs`), `AGENTS.md`, and dev docs excluded from release zip packages (handled by `.github/workflows/ci.yml` and `.github/workflows/release.yml`).

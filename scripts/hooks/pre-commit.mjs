@@ -17,21 +17,70 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 
 const SKIP_SECRET_PREFIXES = ['scripts/hooks/', 'scripts/verify.mjs', '.agents/hooks/', 'tests/e2e/fixtures/'];
 
-function runGit(args) {
+function runGit(args, repoRoot = REPO_ROOT) {
   return execFileSync('git', args, {
-    cwd: REPO_ROOT,
+    cwd: repoRoot,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
 
-function isMergeInProgress() {
+function isMergeInProgress(repoRoot = REPO_ROOT) {
   try {
-    const gitDir = runGit(['rev-parse', '--git-dir']);
-    return fs.existsSync(path.resolve(REPO_ROOT, gitDir, 'MERGE_HEAD'));
+    const gitDir = runGit(['rev-parse', '--git-dir'], repoRoot);
+    return fs.existsSync(path.resolve(repoRoot, gitDir, 'MERGE_HEAD'));
   } catch {
     return false;
   }
+}
+
+export function getStagedBlobSize(rel, repoRoot = REPO_ROOT) {
+  try {
+    const raw = execFileSync('git', ['cat-file', '-s', `:${rel}`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const size = Number.parseInt(raw, 10);
+    return Number.isFinite(size) ? size : null;
+  } catch {
+    return null;
+  }
+}
+
+export function inspectStagedEntry({ rel, sizeBytes, content = null }) {
+  const errors = [];
+
+  for (const pat of FORBIDDEN_COMMITTED_FILE_PATTERNS) {
+    if (pat.test(rel)) {
+      errors.push(`Forbidden sensitive file staged: ${rel}`);
+    }
+  }
+
+  if (typeof sizeBytes === 'number' && sizeBytes > MAX_STAGED_FILE_BYTES) {
+    errors.push(
+      `Oversized staged blob (${(sizeBytes / (1024 * 1024)).toFixed(2)} MB > 5 MB): ${rel}`,
+    );
+    return errors;
+  }
+
+  if (typeof content !== 'string' || content.includes('\u0000')) {
+    return errors;
+  }
+
+  if (CONFLICT_MARKER_REGEX.test(content)) {
+    errors.push(`Unresolved merge conflict marker in staged file: ${rel}`);
+  }
+
+  if (!SKIP_SECRET_PREFIXES.some((prefix) => rel.startsWith(prefix))) {
+    for (const secret of SECRET_PATTERNS) {
+      if (secret.regex.test(content)) {
+        errors.push(`Potential secret (${secret.name}) found in staged file: ${rel}`);
+      }
+    }
+  }
+
+  return errors;
 }
 
 function main() {
@@ -55,51 +104,29 @@ function main() {
     process.exit(1);
   }
 
-  // 3. Inspect staged files for forbidden artifacts, size, conflict markers, and secrets
+  // 3. Inspect staged files for forbidden artifacts, staged blob size, conflict markers, and secrets
   const stagedRaw = runGit(['diff', '--cached', '--name-only', '--diff-filter=ACMR']);
   const stagedFiles = stagedRaw ? stagedRaw.split(/\r?\n/).filter(Boolean) : [];
   const errors = [];
 
   for (const rel of stagedFiles) {
-    for (const pat of FORBIDDEN_COMMITTED_FILE_PATTERNS) {
-      if (pat.test(rel)) {
-        errors.push(`Forbidden sensitive file staged: ${rel}`);
+    const sizeBytes = getStagedBlobSize(rel, REPO_ROOT);
+    let content = null;
+
+    if (sizeBytes === null || sizeBytes <= MAX_STAGED_FILE_BYTES) {
+      try {
+        content = execFileSync('git', ['show', `:${rel}`], {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+          maxBuffer: 10 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch {
+        content = null;
       }
     }
 
-    const abs = path.join(REPO_ROOT, rel);
-    if (!fs.existsSync(abs)) continue;
-    const stat = fs.statSync(abs);
-    if (stat.size > MAX_STAGED_FILE_BYTES) {
-      errors.push(`Oversized file staged (${(stat.size / (1024 * 1024)).toFixed(2)} MB > 5 MB): ${rel}`);
-      continue;
-    }
-
-    let content = '';
-    try {
-      content = execFileSync('git', ['show', `:${rel}`], {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-        maxBuffer: 10 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch {
-      continue;
-    }
-
-    if (content.includes('\u0000')) continue; // binary blob
-
-    if (CONFLICT_MARKER_REGEX.test(content)) {
-      errors.push(`Unresolved merge conflict marker in staged file: ${rel}`);
-    }
-
-    if (!SKIP_SECRET_PREFIXES.some((prefix) => rel.startsWith(prefix))) {
-      for (const secret of SECRET_PATTERNS) {
-        if (secret.regex.test(content)) {
-          errors.push(`Potential secret (${secret.name}) found in staged file: ${rel}`);
-        }
-      }
-    }
+    errors.push(...inspectStagedEntry({ rel, sizeBytes, content }));
   }
 
   if (errors.length > 0) {
@@ -121,4 +148,6 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

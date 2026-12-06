@@ -1,4 +1,4 @@
-name: VoiceNote CI
+name: Keyleaf CI
 
 on:
   pull_request:
@@ -58,7 +58,7 @@ jobs:
             let flowError = '';
 
             if (base === 'main') {
-              if (/^(release|hotfix)\/[a-zA-Z0-9._-]+$/.test(head)) {
+              if (/^(release|hotfix)\/[a-zA-Z0-9._\/-]+$/.test(head)) {
                 flowValid = true;
               } else {
                 flowError = `PRs targeting 'main' MUST come from 'release/*' or 'hotfix/*' (got '${head}').`;
@@ -93,6 +93,7 @@ jobs:
             });
             const fileNames = files.map((f) => f.filename);
             const hotFilesTouched = fileNames.filter((f) =>
+              f.startsWith('contracts/') ||
               f === 'web-canvas/src/bridge-client/types.ts' ||
               f.startsWith('android-app/core-model/') ||
               f === 'web-canvas/src/workspace-views/WorkspaceShell.tsx' ||
@@ -100,6 +101,12 @@ jobs:
               f === 'web-canvas/src/styles/editor.css' ||
               f === 'tests/e2e/fixtures/lexicon/ux-rules.ts'
             );
+
+            if (fileNames.length > 25) {
+              core.warning(
+                `PR touches ${fileNames.length} files (>25 recommended vertical-slice cap). Advisory warning only; split unrelated surfaces when practical.`
+              );
+            }
 
             await core.summary
               .addHeading('Gitflow & PR Policy Check', 3)
@@ -156,7 +163,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha }}"
             HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-            CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+            CHANGED="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
           else
             BEFORE="${{ github.event.before }}"
             if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
@@ -185,10 +192,10 @@ jobs:
             E2E="true"
             ANDROID="true"
           else
-            echo "$CHANGED" | grep -Eq '^web-canvas/' && WEB="true" || true
-            echo "$CHANGED" | grep -Eq '^(chrome-extension/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
-            echo "$CHANGED" | grep -Eq '^(tests/e2e/|web-canvas/)' && E2E="true" || true
-            echo "$CHANGED" | grep -Eq '^android-app/' && ANDROID="true" || true
+            echo "$CHANGED" | grep -Eq '^(web-canvas/|contracts/)' && WEB="true" || true
+            echo "$CHANGED" | grep -Eq '^(chrome-extension/|contracts/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
+            echo "$CHANGED" | grep -Eq '^(tests/e2e/|web-canvas/|contracts/|scripts/)' && E2E="true" || true
+            echo "$CHANGED" | grep -Eq '^(android-app/|contracts/)' && ANDROID="true" || true
           fi
 
           echo "web=$WEB" >> "$GITHUB_OUTPUT"
@@ -215,7 +222,7 @@ jobs:
         run: node scripts/verify.mjs --harness
 
       - name: Run harness & hook unit tests
-        run: node scripts/harness.test.mjs
+        run: node --test scripts/harness.test.mjs
 
   web-canvas:
     name: Web Canvas (Typecheck, Vitest, Build)
@@ -247,7 +254,7 @@ jobs:
         working-directory: web-canvas
         run: bun run typecheck
 
-      - name: Run Vitest unit, UX audit & line-ceiling suite
+      - name: Run Vitest unit, UX audit & ADR-001 Seam Gates
         working-directory: web-canvas
         run: bun run test
 
@@ -276,9 +283,9 @@ jobs:
         run: |
           set -euo pipefail
           cd chrome-extension
-          zip -r "$RUNNER_TEMP/voicenote-chrome-extension-ci.zip" . \
-            -x "extension.test.mjs" "README.md" "*.DS_Store"
-          unzip -l "$RUNNER_TEMP/voicenote-chrome-extension-ci.zip"
+          zip -r "$RUNNER_TEMP/keyleaf-chrome-extension-ci.zip" . \
+            -x "extension.test.mjs" "README.md" "AGENTS.md" "scripts/*" "*.DS_Store"
+          unzip -l "$RUNNER_TEMP/keyleaf-chrome-extension-ci.zip"
 
   web-e2e:
     name: Web E2E & E2E Typecheck
@@ -315,29 +322,45 @@ jobs:
         working-directory: web-canvas
         run: bun run build
 
-      - name: Cache Playwright Chromium browser
+      - name: Ensure ffmpeg/ffprobe is available for audio fixture contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ffprobe >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+
+      - name: Cache Playwright Chromium & WebKit browsers
         id: pw-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          key: playwright-chromium-webkit-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock', 'tests/e2e/bun.lock') }}
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium & WebKit with OS dependencies
         working-directory: web-canvas
-        run: bunx playwright install chromium --with-deps
+        run: bunx playwright install chromium webkit --with-deps
 
-      - name: Run web-canvas Playwright browser suite
+      - name: Run web-canvas Chromium full suite (tablet-landscape)
         working-directory: web-canvas
         run: bunx playwright test --project=tablet-landscape
+
+      - name: Run web-canvas WebKit mobile guardrails, UX audit & smoke suite
+        working-directory: web-canvas
+        run: bunx playwright test --project=webkit-mobile --workers=2 e2e/smoke.spec.ts e2e/ux-audit.spec.ts e2e/webkit-guardrails.spec.ts
+
+      - name: Run deterministic headless contract suite
+        working-directory: tests/e2e
+        run: E2E_LIVE_AI=0 bunx playwright test contract.spec.ts --grep-invert "android-core|live-ai"
 
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: web-e2e-report
+          name: keyleaf-web-e2e-report
           path: |
             web-canvas/test-results
             web-canvas/playwright-report
+            tests/e2e/test-results
+            tests/e2e/playwright-report
           retention-days: 7
           if-no-files-found: ignore
 
@@ -413,7 +436,7 @@ jobs:
             :audio-capture:testDebugUnitTest \
             :app:testDebugUnitTest \
             :app:assembleDebug \
-            --no-daemon --stacktrace
+            --no-daemon --stacktrace --console=plain
 
       - name: Verify 16 KB ELF alignment in APK
         shell: bash
@@ -452,6 +475,7 @@ jobs:
           exit "$FAILED"
 
   ci-gate:
+    # CRITICAL RULESET CONTRACT: NEVER rename "CI Gate" (required status check in GitHub Rulesets 28849152 & 28849153).
     name: CI Gate
     needs:
       - gitflow-policy
@@ -478,7 +502,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "### VoiceNote CI Gate Summary"
+            echo "### Keyleaf CI Gate Summary"
             echo ""
             echo "| Job | Result |"
             echo "| :--- | :--- |"
