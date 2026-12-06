@@ -128,13 +128,33 @@ export class DefaultHostRuntime implements HostRuntime {
     options: SubmitOptions = {},
   ): Promise<IntentReply<TData>> {
     const intentId = options.intentId ?? this.generateIntentId();
+    let outboundPayload = payload;
     if (op === 'notebook.editBlock') {
       const edit = payload as IntentPayloadForOp<'notebook.editBlock'>;
       this.core.applyOptimisticEditBlock(edit);
+    } else if (op === 'notebook.search') {
+      const searchPayload = payload as IntentPayloadForOp<'notebook.search'>;
+      const shouldSend = this.core.applyOptimisticSearchQuery(searchPayload.query);
+      if (!shouldSend) {
+        return Promise.resolve({
+          frame: 'intent_res',
+          intentId,
+          ok: true,
+          data: { query: '', hits: [] } as TData,
+        });
+      }
+      if (searchPayload.query.trim().length === 0 && searchPayload.query.length > 0) {
+        outboundPayload = { query: '' } as IntentPayloadForOp<TOp>;
+      }
+    } else if (op === 'playback.togglePlayPause') {
+      const togglePayload = payload as IntentPayloadForOp<'playback.togglePlayPause'>;
+      if (togglePayload.lectureId === null) {
+        this.core.applyOptimisticClearPlayback();
+      }
     }
     const pending = this.core.registerPendingIntent<TData>(intentId, options.timeoutMs);
     if (!this.disposed) {
-      const frame = createIntentRequest(op, payload, intentId);
+      const frame = createIntentRequest(op, outboundPayload, intentId);
       this.link.send(frame);
     }
     return pending;
