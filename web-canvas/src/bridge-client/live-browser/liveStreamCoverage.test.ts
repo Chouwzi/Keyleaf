@@ -114,7 +114,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     reqEmitter.emit('end');
 
     await vi.waitFor(() => expect(state.headersFlushed).toBe(true));
-    expect(headers.get('x-voicenote-proxy')).toBe('1');
+    expect(headers.get('x-keyleaf-proxy')).toBe('1');
     expect(headers.get('cache-control')).toContain('no-cache');
 
     pushUpstreamChunk(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'));
@@ -140,7 +140,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     reqEmitter.emit('end');
 
     await vi.waitFor(() => expect(writtenChunks.join('')).toContain('"OK"'));
-    expect(headers.get('x-voicenote-proxy')).toBe('1');
+    expect(headers.get('x-keyleaf-proxy')).toBe('1');
   });
 
   it('rejects non-http(s) schemes, embedded credentials, and cloud metadata/link-local hosts without calling fetch', async () => {
@@ -400,7 +400,7 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
     const proxy401Fetch = vi.fn(async () => {
       return new Response('{"error":"unauthorized"}', {
         status: 401,
-        headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+        headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
       });
     }) as unknown as typeof fetch;
 
@@ -409,7 +409,7 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
     await expect(
       client401.completeAudioChunk(TEST_SETTINGS, 'sys', 'ctx', sampleWav),
     ).rejects.toThrow('Invalid access key.');
-    // MUST NOT retry direct targetUrl when proxy already responded with x-voicenote-proxy: 1!
+    // MUST NOT retry direct targetUrl when proxy already responded with x-keyleaf-proxy: 1!
     expect(proxy401Fetch).toHaveBeenCalledTimes(1);
 
     // 400 stream unsupported -> retries with JSON and still invokes onPartialVerbatim once
@@ -418,14 +418,14 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
       calls += 1;
       if (calls === 1) {
         return new Response('{"error":"stream and response_format not supported"}', {
-          status: 400, headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+          status: 400, headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         });
       }
       const content = JSON.stringify({
         verbatim_heard: 'Kết quả dự phòng JSON thành công.', no_lecture_content: false, ops: [],
       });
       return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
-        status: 200, headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+        status: 200, headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
       });
     }) as unknown as typeof fetch;
 

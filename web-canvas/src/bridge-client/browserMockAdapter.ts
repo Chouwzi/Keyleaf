@@ -662,7 +662,7 @@ export class BrowserMockAdapter implements TransportPort {
         this.emitHydrate(null);
       },
     };
-    (win as unknown as { __voiceNoteMock: BrowserMockHook }).__voiceNoteMock = hook;
+    (win as unknown as { __keyleafMock: BrowserMockHook }).__keyleafMock = hook;
   }
 }
 

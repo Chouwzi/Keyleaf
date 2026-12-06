@@ -42,7 +42,7 @@ afterEach(() => {
   }
   document.body.innerHTML = '';
   vi.useRealTimers();
-  delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+  delete (window as unknown as Record<string, unknown>).__keyleafMock;
 });
 
 describe('workspace-views Flows A–F & UX safeguards', () => {
@@ -132,12 +132,12 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: {
+        __keyleafMock: {
           setOfflineQueue: (pending: number, online?: boolean) => void;
           setMicSilenced: (silenced: boolean) => void;
         };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     // Syncing queue online
     act(() => {
@@ -261,7 +261,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     );
     expect(
       sanitizePlainError(
-        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.voicenote.Main.run(Main.kt:10)',
+        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.keyleaf.Main.run(Main.kt:10)',
       ),
     ).toBe('Could not reach server. Check the address or Wi-Fi.');
     expect(sanitizePlainError('Unexpected EOF from upstream server')).toBe(
@@ -297,9 +297,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const current = b.getSnapshot();
     const lecId = current.activeLectureId!;
@@ -445,9 +445,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const snap = b.getSnapshot();
     const lecId = snap.activeLectureId!;
@@ -554,9 +554,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -685,9 +685,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
       id,
@@ -867,9 +867,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const pushState = (
       lectureId: string,
@@ -1051,9 +1051,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -1140,9 +1140,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -1636,9 +1636,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const snap = b.getSnapshot();
     const lecId = snap.activeLectureId!;
@@ -1735,9 +1735,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const targetBlocks = Array.from({ length: 35 }, (_, idx) => ({
       id: `blk_target_${idx}`,

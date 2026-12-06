@@ -61,7 +61,7 @@ afterEach(() => {
   container = null;
   document.body.innerHTML = '';
   window.localStorage.clear();
-  delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+  delete (window as unknown as Record<string, unknown>).__keyleafMock;
   vi.restoreAllMocks();
 });
 

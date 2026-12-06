@@ -57,7 +57,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
         updatedAt: Date.now(),
       }));
 
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'HydrateState',
         requestId: null,
         payload: {
@@ -157,7 +157,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
         supersededBy: null,
       });
 
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -189,8 +189,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // Replace first block (scroll_b_0) and send two rapid consecutive ApplyPatchOps in one frame
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -270,7 +270,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // Verify reduced motion preference works cleanly
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -374,7 +374,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     // 1. Hydrate Lecture Alpha and scroll up -> Jump to live visible
     await page.evaluate((msg) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
     }, makeLectureState('lec_cross_a', 'Lecture Alpha', 'ca'));
     await expect(page.getByText('Lecture Alpha paragraph 18:')).toBeVisible();
 
@@ -387,7 +387,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     // 2. Switch via HydrateState to Lecture Beta -> scroll up -> Jump to live MUST appear
     await page.evaluate((msg) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
     }, makeLectureState('lec_cross_b', 'Lecture Beta', 'cb'));
     await expect(page.getByText('Lecture Beta paragraph 18:')).toBeVisible();
 
@@ -403,7 +403,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -538,7 +538,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     };
 
     await page.evaluate((msg) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
     }, makeEditLectureState('lec_edit_a', 'Edit Lecture A', 'ea'));
     await expect(page.getByText('Edit Lecture A paragraph 18:')).toBeVisible();
 
@@ -550,7 +550,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     });
 
     await page.evaluate((msg) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
     }, makeEditLectureState('lec_edit_b', 'Edit Lecture B', 'eb'));
     await expect(page.getByText('Edit Lecture B paragraph 18:')).toBeVisible();
 
@@ -559,7 +559,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -720,7 +720,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     });
 
     await page.evaluate((msg) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
     }, makePayload('lec_plain_a', plainBlocksA));
     await expect(page.getByText('Plain Lecture A paragraph 24:')).toBeVisible();
 
@@ -734,7 +734,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     // Switch to tall CodeBlockNode Lecture B -> wait 200ms -> must be pinned at bottom without Jump to live
     await page.evaluate((msg) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
     }, makePayload('lec_tall_b', tallBlocksB));
     await expect(page.locator('[data-block-id="tb_code_3"]')).toBeVisible();
     await page.waitForTimeout(200);
@@ -897,7 +897,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     ];
 
     await page.evaluate((blocks) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'HydrateState',
         requestId: null,
         payload: {
@@ -990,7 +990,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await page.waitForTimeout(150);
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -1070,7 +1070,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     ];
 
     await page.evaluate((b) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'HydrateState',
         requestId: null,
         payload: {
@@ -1145,7 +1145,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     // Retract cv_p_9 immediately above cv_code_0
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -1214,7 +1214,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await page.evaluate(
       ({ b }) => {
         const push = (m: unknown) =>
-          (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (msg: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(m);
+          (window as unknown as { __keyleafMock: { pushKotlinMessage: (msg: unknown) => void } }).__keyleafMock.pushKotlinMessage(m);
         push({
           type: 'HydrateState',
           requestId: null,
@@ -1283,8 +1283,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -1327,7 +1327,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 2. Staggered retract(stg_r1) at 0ms + retract(stg_r2) at 200ms above CodeBlockNode stg_c1
     await page.evaluate(
       ({ b }) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
           type: 'HydrateState',
           requestId: null,
           payload: {
@@ -1396,8 +1396,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -1451,7 +1451,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 3. Same-batch multi-retract [retract(sb_r1), retract(sb_r2)] above sb_c1
     await page.evaluate(
       ({ b }) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
           type: 'HydrateState',
           requestId: null,
           payload: {
@@ -1519,7 +1519,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="sb_c1"] .vn-code-header')).toBeVisible();
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -1738,7 +1738,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 1. Same-batch [replace(r1 -> r1_new[6-line paragraph]), retract(r2)] above c1
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_mix_1', [
         { id: 'm1_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block.' },
@@ -1750,7 +1750,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="m1_c1"] .vn-code-header')).toBeVisible();
 
     await page.evaluate((replacementMd) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -1831,7 +1831,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 2. Same-batch [replace(r1 -> r1_new[CodeBlockNode]), retract(r2)] above c1
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_mix_2', [
         { id: 'm2_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block 2.' },
@@ -1843,7 +1843,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="m2_c1"] .vn-code-header')).toBeVisible();
 
     await page.evaluate((codeContent) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -1921,7 +1921,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 3. Staggered replace(r1 -> CodeBlockNode) at 0ms + retract(r2) at 200ms
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_mix_3', [
         { id: 'm3_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block 3.' },
@@ -1934,8 +1934,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate((codeContent) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2017,7 +2017,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 4. Mid-Phase-3 retract(r1) at 0ms + insert(n2, afterBlockId: 'm4_p0') at 800ms
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_mix_4', [
         { id: 'm4_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Anchor block 4.' },
@@ -2029,8 +2029,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2173,7 +2173,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // S3: replace(r1 -> r1_new) at 0ms + insert(n2, afterBlockId: 'r1_new') at 800ms
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_s3', [
         { id: 's3_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'S3 anchor.' },
@@ -2185,8 +2185,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2261,7 +2261,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // S9: retract(r1) at 0ms -> insert(x) at 800ms -> replace(x -> x_new) at 850ms
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_s9', [
         { id: 's9_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'S9 anchor.' },
@@ -2273,8 +2273,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2360,7 +2360,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // S10: same-batch [insert(cb1[code], afterBlockId: 's10_p0'), insert(x, afterBlockId: 's10_cb1'), replace(x -> x_new)]
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_s10', [
         { id: 's10_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'S10 anchor.' },
@@ -2370,7 +2370,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="s10_c1"]')).toBeVisible();
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -2451,7 +2451,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // E1f: retract(r1) at 0ms -> at 800ms [insert(x, afterBlockId: p0), insert(y, afterBlockId: x), retract(x)] -> ['e1f_p0', 'e1f_y', 'e1f_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_e1f', [
         { id: 'e1f_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1f anchor.' },
@@ -2463,8 +2463,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2542,7 +2542,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // E1g: retract(p0) at 0ms -> replace(r1 -> r1_new) at 500ms -> [insert(y, afterBlockId: r1_new), retract(r1_new)] at 800ms -> ['e1g_y', 'e1g_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_e1g', [
         { id: 'e1g_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1g retracting predecessor.' },
@@ -2554,8 +2554,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2648,7 +2648,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // E1h: replace(p0 -> p0_new) at 0ms -> replace(r1 -> r1_new) at 20ms -> [insert(y, afterBlockId: r1_new), retract(r1_new)] at 800ms -> ['e1h_p0_new', 'e1h_y', 'e1h_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_e1h', [
         { id: 'e1h_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1h replacing predecessor.' },
@@ -2660,8 +2660,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2856,7 +2856,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // E1j: ['p0', 'r1', 'c1'] -> 0ms: replace(p0->p0_new) -> 800ms: [insert(x, p0_new), insert(y, r1), retract(r1)] -> ['e1j_p0_new', 'e1j_x', 'e1j_y', 'e1j_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_e1j', [
         { id: 'e1j_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1j preceding p0.' },
@@ -2868,8 +2868,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -2970,7 +2970,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // E1k: ['p0', 'r1', 'r2', 'c1'] -> 0ms: retract(p0) -> 800ms: [insert(x, r1), retract(r1), insert(y, r2), retract(r2)] -> ['e1k_x', 'e1k_y', 'e1k_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_e1k', [
         { id: 'e1k_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1k preceding p0.' },
@@ -2983,8 +2983,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3070,7 +3070,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // E1l: ['a0', 'p0', 'r1', 'c1'] -> 0ms: retract(p0) -> 800ms: [insert(x, a0), insert(y, r1), retract(r1)] -> ['e1l_a0', 'e1l_x', 'e1l_y', 'e1l_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_e1l', [
         { id: 'e1l_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'E1l ancestor a0.' },
@@ -3083,8 +3083,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(() => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3260,7 +3260,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 1. Adv_NEW_null_tail_cancel_r1_with_z -> ['nt_c1', 'nt_y', 'nt_z']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_nt', [
         { id: 'nt_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Retracting p0.' },
@@ -3270,8 +3270,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="nt_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3317,7 +3317,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 2. Adv_NEW_same_anchor_cancel_r1_with_z -> ['sa_a0', 'sa_z', 'sa_y', 'sa_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_sa', [
         { id: 'sa_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
@@ -3328,8 +3328,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="sa_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3375,7 +3375,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 3. Adv_NEW_mid_chain_cancel_r1_with_z -> ['mc_a0', 'mc_x1', 'mc_z', 'mc_y', 'mc_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_mc', [
         { id: 'mc_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
@@ -3386,8 +3386,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="mc_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3435,7 +3435,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 4. Adv_NEW_prepend_cancel_r1_with_z -> ['pp_z', 'pp_y', 'pp_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_pp', [
         { id: 'pp_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Retracting p0.' },
@@ -3445,8 +3445,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="pp_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3492,7 +3492,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 5. Adv_BUG_y1_before_z_and_y2_after_z_same_anchor -> ['b1_a0', 'b1_z', 'b1_y2', 'b1_y1', 'b1_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_bug1', [
         { id: 'b1_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
@@ -3503,8 +3503,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="b1_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3552,7 +3552,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 6. Adv_BUG_chained_cancel_r1_then_z_then_y2_cancel_r2 -> ['b2_a0', 'b2_z', 'b2_y2', 'b2_y1', 'b2_c1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_bug2', [
         { id: 'b2_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
@@ -3563,8 +3563,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="b2_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3615,7 +3615,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 7. Adv_BUG_null_tail_y1_before_z_on_c1_and_y2 -> ['b3_c1', 'b3_z', 'b3_y2', 'b3_y1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_bug3', [
         { id: 'b3_p0', sortKey: 'a0', type: 'paragraph', contentMd: 'Retracting p0.' },
@@ -3625,8 +3625,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="b3_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3674,7 +3674,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 8. Live-doc retract(r1) interleaved + prepend-at-head interleaved
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makeHydrate('lec_bug4', [
         { id: 'b4_a0', sortKey: 'a0', type: 'paragraph', contentMd: 'Live a0.' },
@@ -3686,8 +3686,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.locator('[data-block-id="b4_c1"]')).toBeVisible();
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3845,14 +3845,14 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 1. Brand new RECORDING lecture with blocks: [] -> Listening for speech... -> first insert b1 -> 0 empty <p>
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_empty_start', [], 'RECORDING', 'RECORDING'),
     );
     await expect(page.getByText('Listening for speech...')).toBeVisible();
 
     await page.evaluate((b1) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -3869,14 +3869,14 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 2. Sole-block ['p0'] retract -> at 200ms strikeCount===1 & Listening hidden -> after 1200ms settles to Listening visible
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_sole_only', [{ id: 'p0', sortKey: 'a0', contentMd: 'Sole block p0' }], 'RECORDING', 'RECORDING'),
     );
     await expect(page.locator('[data-block-id="p0"]')).toBeVisible();
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -3898,7 +3898,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 3. Sole-block ['p0'] retract at 0ms + 800ms head-prepend -> settles to ['z', 'y2', 'y1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_hp_800', [{ id: 'p0', sortKey: 'a0', contentMd: 'Sole block p0' }], 'RECORDING', 'RECORDING'),
     );
@@ -3906,8 +3906,8 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate((blocks) => {
       const hook = (
-        window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }
+      ).__keyleafMock;
       hook.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -3956,14 +3956,14 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 4. Sole-block ['p0'] retract at 0ms + 1200ms head-prepend (after collapse finished) -> settles to ['z', 'y2', 'y1']
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_hp_1200', [{ id: 'p0', sortKey: 'a0', contentMd: 'Sole block p0' }], 'RECORDING', 'RECORDING'),
     );
     await expect(page.locator('[data-block-id="p0"]')).toBeVisible();
 
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -3976,7 +3976,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.getByText('Listening for speech...')).toBeVisible({ timeout: 3000 });
 
     await page.evaluate((blocks) => {
-      (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage({
+      (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
         payload: {
@@ -4013,7 +4013,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // 5. Switch to another empty recording lecture + PAUSED -> IDLE (COMPLETED) transitions
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_empty_other', [], 'RECORDING', 'RECORDING'),
     );
@@ -4022,7 +4022,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_empty_other', [], 'PAUSED', 'PAUSED'),
     );
@@ -4030,7 +4030,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await page.evaluate(
       (msg) => {
-        (window as unknown as { __voiceNoteMock: { pushKotlinMessage: (m: unknown) => void } }).__voiceNoteMock.pushKotlinMessage(msg);
+        (window as unknown as { __keyleafMock: { pushKotlinMessage: (m: unknown) => void } }).__keyleafMock.pushKotlinMessage(msg);
       },
       makePayload('lec_empty_other', [], 'IDLE', 'COMPLETED'),
     );

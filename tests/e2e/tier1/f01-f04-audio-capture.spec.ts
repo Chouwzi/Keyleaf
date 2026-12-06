@@ -282,7 +282,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
 
     const portPath = path.join(
       cfg.androidRoot,
-      'core-model/src/main/kotlin/com/voicenote/core/port/LectureAudioEngine.kt',
+      'core-model/src/main/kotlin/com/keyleaf/core/port/LectureAudioEngine.kt',
     );
     const portKt = fs.readFileSync(portPath, 'utf8');
     for (const fnName of ['startCapture', 'pauseCapture', 'resumeCapture', 'stopCapture']) {
@@ -654,7 +654,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     test.setTimeout(240_000);
     const cfg = readE2eConfig();
     const audioModelsKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/model/AudioModels.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/model/AudioModels.kt'),
       'utf8',
     );
     expect(audioModelsKt).toContain('overlapMs in 0..500');
@@ -736,7 +736,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     test.setTimeout(240_000);
     const cfg = readE2eConfig();
     const audioModelsKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/model/AudioModels.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/model/AudioModels.kt'),
       'utf8',
     );
     expect(audioModelsKt).toContain('data class MasterAudioSummary');
@@ -793,7 +793,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
       courseId: course.id,
       status: 'COMPLETED',
       durationMs: 90_000,
-      audioPath: '/data/user/0/com.voicenote.app/files/lectures/lec_001/lecture_master.ogg',
+      audioPath: '/data/user/0/com.keyleaf.app/files/lectures/lec_001/lecture_master.ogg',
     });
     const block = makeNoteBlock({
       id: 'blk_master_ts',

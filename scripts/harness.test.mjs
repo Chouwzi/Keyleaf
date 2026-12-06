@@ -630,14 +630,14 @@ test('verify.mjs --contracts enforces wire-contract parity, seam warning, and sc
   // Hard-fail checks for unpaired wire-contract edits
   assert.equal(checkWireContractSync(['web-canvas/src/bridge-client/types.ts']).length, 1);
   assert.equal(
-    checkWireContractSync(['android-app/core-model/src/main/kotlin/com/voicenote/core/model/BridgeModels.kt']).length,
+    checkWireContractSync(['android-app/core-model/src/main/kotlin/com/keyleaf/core/model/BridgeModels.kt']).length,
     1,
   );
   // Paired wire-contract edits pass cleanly
   assert.equal(
     checkWireContractSync([
       'web-canvas/src/bridge-client/types.ts',
-      'android-app/core-model/src/main/kotlin/com/voicenote/core/model/BridgeModels.kt',
+      'android-app/core-model/src/main/kotlin/com/keyleaf/core/model/BridgeModels.kt',
     ]).length,
     0,
   );
@@ -649,11 +649,47 @@ test('verify.mjs --contracts enforces wire-contract parity, seam warning, and sc
   // Test-only or port-only core-model edits do not false-positive
   assert.equal(
     checkWireContractSync([
-      'android-app/core-model/src/test/kotlin/com/voicenote/core/model/SerializationContractTest.kt',
-      'android-app/core-model/src/main/kotlin/com/voicenote/core/port/LecturePlayer.kt',
+      'android-app/core-model/src/test/kotlin/com/keyleaf/core/model/SerializationContractTest.kt',
+      'android-app/core-model/src/main/kotlin/com/keyleaf/core/port/LecturePlayer.kt',
     ]).length,
     0,
   );
+
+  // Pure Kotlin package-relocation (package/import line only) passes without false drift, while any DTO body change still hard-fails
+  const relocRepo = initTempGitRepo('develop');
+  try {
+    const oldModelRel = 'android-app/core-model/src/main/kotlin/com/voicenote/core/model/BridgeModels.kt';
+    const newModelRel = 'android-app/core-model/src/main/kotlin/com/keyleaf/core/model/BridgeModels.kt';
+    fs.mkdirSync(path.dirname(path.join(relocRepo, oldModelRel)), { recursive: true });
+    fs.writeFileSync(
+      path.join(relocRepo, oldModelRel),
+      'package com.voicenote.core.model\n\ndata class PingPayload(val ok: Boolean)\n',
+      'utf8',
+    );
+    gitIn(relocRepo, ['add', oldModelRel]);
+    gitIn(relocRepo, ['commit', '-m', 'chore: seed voicenote model']);
+    gitIn(relocRepo, ['update-ref', 'refs/remotes/origin/develop', 'HEAD']);
+    gitIn(relocRepo, ['checkout', '-b', 'refactor/keyleaf-pkg']);
+
+    fs.rmSync(path.join(relocRepo, oldModelRel));
+    fs.mkdirSync(path.dirname(path.join(relocRepo, newModelRel)), { recursive: true });
+    fs.writeFileSync(
+      path.join(relocRepo, newModelRel),
+      'package com.keyleaf.core.model\n\ndata class PingPayload(val ok: Boolean)\n',
+      'utf8',
+    );
+    assert.equal(checkWireContractSync([oldModelRel, newModelRel], { repoRoot: relocRepo }).length, 0);
+
+    // Changing any DTO field during package relocation still triggers wire-contract drift failure
+    fs.writeFileSync(
+      path.join(relocRepo, newModelRel),
+      'package com.keyleaf.core.model\n\ndata class PingPayload(val ok: Boolean, val extra: Int)\n',
+      'utf8',
+    );
+    assert.equal(checkWireContractSync([oldModelRel, newModelRel], { repoRoot: relocRepo }).length, 1);
+  } finally {
+    fs.rmSync(relocRepo, { recursive: true, force: true });
+  }
 
   // Malformed JSON and manifest path traversal inside contracts/ fail audit cleanly
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'keyleaf-contracts-audit-'));

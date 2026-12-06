@@ -372,7 +372,7 @@ export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | '
 
       const androidRoot = path.join(tmpDir, 'android');
       const resValues = path.join(androidRoot, 'app/src/main/res/values');
-      const ktDir = path.join(androidRoot, 'app/src/main/kotlin/com/voicenote/app');
+      const ktDir = path.join(androidRoot, 'app/src/main/kotlin/com/keyleaf/app');
       fs.mkdirSync(resValues, { recursive: true });
       fs.mkdirSync(ktDir, { recursive: true });
 
@@ -390,7 +390,7 @@ export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | '
       );
       fs.writeFileSync(
         path.join(ktDir, 'FakeSvc.kt'),
-        `package com.voicenote.app
+        `package com.keyleaf.app
 
 class FakeSvc {
     fun notify(b: Any) {
@@ -530,11 +530,11 @@ class FakeSvc {
     expect(linuxSpec.usesShellWrapper).toBe(false);
 
     const darwinSpec = resolveGradleCommand({
-      androidRoot: '/Users/dev/VoiceNote/android-app',
+      androidRoot: '/Users/dev/Keyleaf/android-app',
       tasks: ['--stop'],
       platform: 'darwin',
     });
-    expect(darwinSpec.command).toBe('/Users/dev/VoiceNote/android-app/gradlew');
+    expect(darwinSpec.command).toBe('/Users/dev/Keyleaf/android-app/gradlew');
     expect(darwinSpec.usesShellWrapper).toBe(false);
 
     const winDirectSpec = resolveGradleCommand({

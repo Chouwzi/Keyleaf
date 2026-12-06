@@ -72,7 +72,7 @@ export class WebMessagePortAdapter implements TransportPort {
   }
 
   private getNativeBridge(): NativePostBridge | null {
-    const candidate = (this.win as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative;
+    const candidate = (this.win as unknown as { __keyleafNative?: unknown }).__keyleafNative;
     if (
       typeof candidate === 'object' &&
       candidate !== null &&

@@ -110,7 +110,7 @@ export function createDefaultTransport(targetWindow?: Window): TransportPort {
     );
   }
   const hasNativeBridge =
-    typeof (win as unknown as { __voiceNoteNative?: unknown }).__voiceNoteNative !== 'undefined';
+    typeof (win as unknown as { __keyleafNative?: unknown }).__keyleafNative !== 'undefined';
   const search = win.location?.search ?? '';
   if (hasNativeBridge || search.includes('bridge=android')) {
     return new WebMessagePortAdapter({ targetWindow: win });

@@ -117,7 +117,7 @@ describe('Task 1: Prompt Recipes, Custom Styles, -high Fallback & Boundary-Ellip
 
     const memStore = new Map<string, string>([
       [
-        'voicenote_studio_preferences_v1',
+        'keyleaf_studio_preferences_v1',
         JSON.stringify({
           summaryStyle: 'meeting',
           customSummaryPrompt: 'Ghi rõ người phụ trách và deadline.',
@@ -424,7 +424,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     });
 
     const memStorage = makeMemStorage({
-      voicenote_studio_preferences_v1: JSON.stringify({
+      keyleaf_studio_preferences_v1: JSON.stringify({
         summaryStyle: 'custom',
         customSummaryPrompt: 'Tóm tắt cô đọng kiến thức và đáp án.',
         finalReviewDepth: 'thorough',

@@ -1,6 +1,6 @@
 # Keyleaf Repository Architecture & Collaboration Map
 
-> **Naming Boundary:** Product, brand, docs, packages, skills, and CI are **Keyleaf** (`Chouwzi/Keyleaf`). Android `com.voicenote.*` package/JNI paths remain staged for Slice 2 after open teammate PRs merge.
+> **Naming Boundary:** Product, brand, docs, packages, Android `com.keyleaf.*` (`applicationId = "com.keyleaf.app"`), JNI (`libkeyleaf_opus.so`), skills, and CI are **Keyleaf** (`Chouwzi/Keyleaf`).
 
 ## 1. System Topology (4 Repository Surfaces + Shared Contracts)
 

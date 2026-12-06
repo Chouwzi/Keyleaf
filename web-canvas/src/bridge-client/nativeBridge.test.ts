@@ -6,7 +6,12 @@ import {
   WebMessagePortAdapter,
   type BridgeState,
 } from './index';
-import { readSavedAnchor, writeSavedAnchor } from './anchorStorage';
+import {
+  ANCHOR_STORAGE_KEY,
+  LEGACY_ANCHOR_STORAGE_KEY,
+  readSavedAnchor,
+  writeSavedAnchor,
+} from './anchorStorage';
 import type { TransportPort } from './transport';
 import type { KotlinToWebMessage, NoteBlock, WebToKotlinMessage } from './types';
 
@@ -163,7 +168,7 @@ describe('BrowserMockAdapter', () => {
 
   afterEach(() => {
     vi.useRealTimers();
-    delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+    delete (window as unknown as Record<string, unknown>).__keyleafMock;
   });
 
   it('starts in clean empty state on Ready, creates course, starts/pauses/resumes/stops lecture, and supports search', () => {
@@ -230,8 +235,8 @@ describe('BrowserMockAdapter', () => {
     ).toMatchObject({ captureState: 'IDLE' });
 
     // Seed demo workspace with Vietnamese + CS blocks and search unaccented Vietnamese
-    const hook = (window as unknown as { __voiceNoteMock?: { seedDemoWorkspace: () => void } })
-      .__voiceNoteMock;
+    const hook = (window as unknown as { __keyleafMock?: { seedDemoWorkspace: () => void } })
+      .__keyleafMock;
     expect(hook).toBeDefined();
     hook?.seedDemoWorkspace();
 
@@ -1326,5 +1331,17 @@ describe('NativeBridge', () => {
     ]);
 
     bridge.dispose();
+  });
+
+  it('migrates legacy saved anchor key to keyleaf:saved_anchor on first read', () => {
+    sessionStorage.setItem(
+      LEGACY_ANCHOR_STORAGE_KEY,
+      JSON.stringify({ lectureId: 'l_legacy', blockId: 'b_legacy' }),
+    );
+    expect(readSavedAnchor()).toEqual({ lectureId: 'l_legacy', blockId: 'b_legacy' });
+    expect(sessionStorage.getItem(ANCHOR_STORAGE_KEY)).toBe(
+      JSON.stringify({ lectureId: 'l_legacy', blockId: 'b_legacy' }),
+    );
+    expect(sessionStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY)).toBeNull();
   });
 });
