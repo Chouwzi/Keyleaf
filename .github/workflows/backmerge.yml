@@ -62,5 +62,5 @@ jobs:
               --base develop \
               --head "$BRANCH" \
               --title "chore(release): backmerge main (${SHORT_SHA}) into develop" \
-              --body "Automated Gitflow backmerge keeping \`develop\` synchronized with \`main\` (\`${SHORT_SHA}\`). Please merge using **Create a merge commit** (do NOT squash)."
+              --body "Automated Gitflow backmerge keeping \`develop\` synchronized with \`main\` (\`${SHORT_SHA}\`). Please merge using **Create a merge commit** (do NOT squash). If \`CI Gate\` does not start automatically (GitHub \`GITHUB_TOKEN\` anti-loop policy), click **Close -> Reopen** on this PR to trigger checks."
           fi

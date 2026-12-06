@@ -22,7 +22,7 @@ function test(name, fn) {
   }
 }
 
-function runGuard(commandLine) {
+function runGuard(commandLine, branch = 'feature/test-branch') {
   const script = path.join(REPO_ROOT, '.agents', 'hooks', 'gitflow-guard.mjs');
   const payload = JSON.stringify({
     hookEventName: 'PreToolUse',
@@ -37,6 +37,7 @@ function runGuard(commandLine) {
     cwd: path.join(REPO_ROOT, '.agents'),
     input: payload,
     encoding: 'utf8',
+    env: { ...process.env, VOICENOTE_GUARD_BRANCH: branch },
   });
   assert.equal(res.status, 0, `gitflow-guard exited with ${res.status}: ${res.stderr}`);
   return JSON.parse(res.stdout);
@@ -91,14 +92,19 @@ test('gitflow-guard denies --no-verify hook bypasses and secret staging', () => 
   assert.equal(runGuard('rm -rf .git').decision, 'deny');
 });
 
+test('gitflow-guard denies direct commit on main and develop', () => {
+  assert.equal(runGuard('git commit -m "feat: direct commit"', 'main').decision, 'deny');
+  assert.equal(runGuard('git commit -m "feat: direct commit"', 'develop').decision, 'deny');
+});
+
 test('gitflow-guard allows normal feature workflow and quoted mentions', () => {
-  assert.equal(runGuard('git push -u origin feature/my-ui-widget').decision, 'allow');
-  assert.equal(runGuard('git add .env.example').decision, 'allow');
+  assert.equal(runGuard('git push -u origin feature/my-ui-widget', 'feature/my-ui-widget').decision, 'allow');
+  assert.equal(runGuard('git add .env.example', 'feature/my-ui-widget').decision, 'allow');
   assert.equal(
-    runGuard('git commit -m "docs: explain why git push --force origin main is blocked"').decision,
+    runGuard('git commit -m "docs: explain why git push --force origin main is blocked"', 'feature/my-ui-widget').decision,
     'allow',
   );
-  assert.equal(runGuard('echo "never run git push origin main"').decision, 'allow');
+  assert.equal(runGuard('echo "never run git push origin main"', 'develop').decision, 'allow');
 });
 
 test('commit-msg hook accepts Conventional Commits and Merge commits, rejects vague subjects', () => {
