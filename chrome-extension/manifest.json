@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "VoiceNote for Google Meet",
-  "short_name": "VoiceNote",
+  "name": "Keyleaf for Google Meet",
+  "short_name": "Keyleaf",
   "version": "1.5.0",
-  "description": "Take structured lecture and meeting notes alongside Google Meet with live questions and dual audio capture.",
+  "description": "Take structured lecture and meeting notes in Keyleaf alongside Google Meet with live questions and dual audio capture.",
   "permissions": [
     "sidePanel",
     "storage",
@@ -17,13 +17,15 @@
   ],
   "icons": {
     "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Open Lecture Notes",
+    "default_title": "Open Keyleaf",
     "default_icon": {
       "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }

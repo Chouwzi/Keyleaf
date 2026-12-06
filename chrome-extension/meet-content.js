@@ -232,15 +232,21 @@
     );
   }
 
-  function buildVoiceBarsIcon(size = 15) {
-    return createSvgIcon(
-      [
-        { tag: 'path', attrs: { d: 'M7 9v6' } },
-        { tag: 'path', attrs: { d: 'M12 5v14' } },
-        { tag: 'path', attrs: { d: 'M17 8v8' } },
-      ],
-      size,
-    );
+  const KEYLEAF_MARK_PATH =
+    'M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z';
+
+  function buildKeyleafMarkIcon(size = 18) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 512 512');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const pathEl = document.createElementNS(SVG_NS, 'path');
+    pathEl.setAttribute('d', KEYLEAF_MARK_PATH);
+    pathEl.setAttribute('fill', 'currentColor');
+    svg.appendChild(pathEl);
+    return svg;
   }
 
   function buildMinimizeIcon() {
@@ -265,7 +271,7 @@
 
     const root = document.createElement('aside');
     root.id = ROOT_ID;
-    root.setAttribute('aria-label', 'Lecture Notes companion');
+    root.setAttribute('aria-label', 'Keyleaf for Google Meet');
     root.hidden = true;
 
     const pill = document.createElement('div');
@@ -274,8 +280,8 @@
     const dragBtn = document.createElement('button');
     dragBtn.type = 'button';
     dragBtn.className = 'vn-meet-icon-btn vn-meet-drag-btn';
-    dragBtn.setAttribute('aria-label', 'Move Lecture Notes bar');
-    dragBtn.title = 'Move Lecture Notes bar';
+    dragBtn.setAttribute('aria-label', 'Move Keyleaf bar');
+    dragBtn.title = 'Move Keyleaf bar';
     dragBtn.appendChild(buildGripIcon());
 
     const brand = document.createElement('div');
@@ -283,14 +289,14 @@
 
     const brandMark = document.createElement('span');
     brandMark.className = 'vn-meet-brand-mark';
-    brandMark.appendChild(buildVoiceBarsIcon(15));
+    brandMark.appendChild(buildKeyleafMarkIcon(18));
 
     const statusStack = document.createElement('div');
     statusStack.className = 'vn-meet-status-stack';
 
     const titleEl = document.createElement('span');
     titleEl.className = 'vn-meet-title';
-    titleEl.textContent = 'Lecture Notes';
+    titleEl.textContent = 'Keyleaf';
 
     const substatusEl = document.createElement('span');
     substatusEl.className = 'vn-meet-substatus';
@@ -308,12 +314,12 @@
     openBtn.type = 'button';
     openBtn.className = 'vn-meet-primary-btn';
     openBtn.textContent = 'Take Notes';
-    openBtn.setAttribute('aria-label', 'Take Notes in side panel');
+    openBtn.setAttribute('aria-label', 'Take notes in Keyleaf side panel');
 
     const minimizeBtn = document.createElement('button');
     minimizeBtn.type = 'button';
     minimizeBtn.className = 'vn-meet-icon-btn';
-    minimizeBtn.setAttribute('aria-label', 'Minimize Lecture Notes bar');
+    minimizeBtn.setAttribute('aria-label', 'Minimize Keyleaf bar');
     minimizeBtn.title = 'Minimize';
     minimizeBtn.appendChild(buildMinimizeIcon());
 
@@ -323,13 +329,13 @@
     launcherBtn.type = 'button';
     launcherBtn.className = 'vn-meet-launcher';
     launcherBtn.hidden = true;
-    launcherBtn.setAttribute('aria-label', 'Show Lecture Notes bar');
-    launcherBtn.title = 'Show Lecture Notes';
+    launcherBtn.setAttribute('aria-label', 'Show Keyleaf bar');
+    launcherBtn.title = 'Show Keyleaf';
     const launcherMark = document.createElement('span');
     launcherMark.className = 'vn-meet-brand-mark';
-    launcherMark.appendChild(buildVoiceBarsIcon(14));
+    launcherMark.appendChild(buildKeyleafMarkIcon(18));
     const launcherLabel = document.createElement('span');
-    launcherLabel.textContent = 'Notes';
+    launcherLabel.textContent = 'Keyleaf';
     launcherBtn.append(launcherMark, launcherLabel);
 
     root.append(pill, launcherBtn);
@@ -437,11 +443,11 @@
         (res) => {
           if (res && res.ok) {
             panelOpenedInSession = true;
-            openBtn.textContent = 'Open Notes';
-            openBtn.setAttribute('aria-label', 'Open Notes in side panel');
+            openBtn.textContent = 'Open Keyleaf';
+            openBtn.setAttribute('aria-label', 'Open Keyleaf in side panel');
             renderSubstatus();
           } else {
-            showTemporaryHint('Select Lecture Notes in toolbar');
+            showTemporaryHint('Select Keyleaf in toolbar');
           }
         },
       );
@@ -546,8 +552,8 @@
         (res) => {
           if (res && res.panelOpened && !panelOpenedInSession) {
             panelOpenedInSession = true;
-            openBtn.textContent = 'Open Notes';
-            openBtn.setAttribute('aria-label', 'Open Notes in side panel');
+            openBtn.textContent = 'Open Keyleaf';
+            openBtn.setAttribute('aria-label', 'Open Keyleaf in side panel');
             renderSubstatus();
           }
         },
