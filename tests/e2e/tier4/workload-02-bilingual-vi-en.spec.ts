@@ -1,12 +1,15 @@
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  makeAudioStatus,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
+  makeIntentReplyOk,
   makeLecture,
   makeNoteBlock,
-  makeSearchResults,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
   type SearchHit,
 } from '../fixtures/bridge/sample-envelopes';
 import { AiTestClient } from '../helpers/ai-client';
@@ -75,21 +78,26 @@ test.describe('Tier 4 Workload 2: Bilingual Vietnamese & English Recall', () => 
 
     const driver = new BridgeDriver(page);
     await driver.open('/');
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: null,
+        captureState: 'IDLE',
+      }),
+      makeCaptureTelemetry({
+        lectureId: null,
+        captureState: 'IDLE',
+        elapsedMs: 0,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: allBlocks,
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: null,
-          captureState: 'IDLE',
-          elapsedMs: 0,
-        }),
       }),
-    );
+    ]);
 
     const prose = page.locator('.ProseMirror');
     await expect(prose).toContainText('Đường đi từ gốc đến nút lá');
@@ -109,9 +117,15 @@ test.describe('Tier 4 Workload 2: Bilingual Vietnamese & English Recall', () => 
 
     // 1. Unaccented Vietnamese query exercising đ -> d normalization
     await driver.searchNotesUi('duong di cay nhi phan');
-    const unaccentedQuery = await driver.waitForOutbound('SearchQuery');
+    const unaccentedQuery = await driver.waitForIntent('notebook.search');
     expect(unaccentedQuery.payload.query).toBe('duong di cay nhi phan');
-    await driver.injectEnvelope(makeSearchResults('duong di cay nhi phan', [hit]));
+    await driver.injectFrames([
+      makeNotebookDelta({ searchQuery: 'duong di cay nhi phan', searchHits: [hit] }),
+      makeIntentReplyOk(unaccentedQuery.intentId, {
+        query: 'duong di cay nhi phan',
+        hits: [hit],
+      }),
+    ]);
 
     const sidebar = page.locator('aside');
     await expect(sidebar).toContainText(course.title);
@@ -120,16 +134,22 @@ test.describe('Tier 4 Workload 2: Bilingual Vietnamese & English Recall', () => 
 
     // 2. Accented Vietnamese query
     await driver.searchNotesUi('Đường đi');
-    const accentedQuery = await driver.waitForOutbound('SearchQuery');
+    const accentedQuery = await driver.waitForIntent('notebook.search');
     expect(accentedQuery.payload.query).toBe('Đường đi');
-    await driver.injectEnvelope(makeSearchResults('Đường đi', [hit]));
+    await driver.injectFrames([
+      makeNotebookDelta({ searchQuery: 'Đường đi', searchHits: [hit] }),
+      makeIntentReplyOk(accentedQuery.intentId, { query: 'Đường đi', hits: [hit] }),
+    ]);
     await expect(sidebar).toContainText('Đường đi');
 
     // 3. English CS token query & click navigation
     await driver.searchNotesUi('Binary Search');
-    const csQuery = await driver.waitForOutbound('SearchQuery');
+    const csQuery = await driver.waitForIntent('notebook.search');
     expect(csQuery.payload.query).toBe('Binary Search');
-    await driver.injectEnvelope(makeSearchResults('Binary Search', [hit]));
+    await driver.injectFrames([
+      makeNotebookDelta({ searchQuery: 'Binary Search', searchHits: [hit] }),
+      makeIntentReplyOk(csQuery.intentId, { query: 'Binary Search', hits: [hit] }),
+    ]);
 
     await sidebar.getByText(/Đường đi từ gốc/i).first().click();
     await expect(prose).toContainText('Đường đi từ gốc đến nút lá');
