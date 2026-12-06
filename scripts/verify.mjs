@@ -483,6 +483,89 @@ export function validateHooksJson(hooksObj, agentsDir) {
   return failures;
 }
 
+const ALLOWED_ENV_JSON_KEYS = new Set(['install', 'terminals']);
+const ALLOWED_ENV_SCRIPT_RUNNERS = new Set(['bash', 'sh', 'node']);
+
+function isContainedInDir(targetPath, baseDir) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function validateEnvironmentTerminals(terminals) {
+  if (!Array.isArray(terminals)) {
+    return ['.agents/environment.json "terminals" must be an array when present'];
+  }
+  const failures = [];
+  for (let i = 0; i < terminals.length; i += 1) {
+    const entry = terminals[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      failures.push(`.agents/environment.json terminals[${i}] must be an object`);
+      continue;
+    }
+    if (typeof entry.name !== 'string' || entry.name.trim().length === 0) {
+      failures.push(`.agents/environment.json terminals[${i}].name must be a non-empty string`);
+    }
+    if (typeof entry.command !== 'string' || entry.command.trim().length === 0) {
+      failures.push(`.agents/environment.json terminals[${i}].command must be a non-empty string`);
+    }
+  }
+  return failures;
+}
+
+function validateEnvironmentScript(installCmd, repoRoot, checkBashSyntax) {
+  const parts = installCmd.trim().split(/\s+/);
+  if (parts.length !== 2 || !ALLOWED_ENV_SCRIPT_RUNNERS.has(parts[0])) {
+    return [];
+  }
+  const [runner, scriptRel] = parts;
+  if (scriptRel.startsWith('-')) {
+    return [];
+  }
+  const scriptAbs = path.resolve(repoRoot, scriptRel);
+  if (!isContainedInDir(scriptAbs, repoRoot)) {
+    return [`.agents/environment.json install script escapes repository root: ${scriptRel}`];
+  }
+  if (!fs.existsSync(scriptAbs) || !fs.statSync(scriptAbs).isFile()) {
+    return [`.agents/environment.json references missing install script: ${scriptRel}`];
+  }
+  if (checkBashSyntax && runner === 'bash') {
+    const res = spawnSync('bash', ['-n', scriptAbs], { encoding: 'utf8' });
+    if (res.error) {
+      if (res.error.code === 'ENOENT') return [];
+      return [`.agents/environment.json bash -n failed to execute on ${scriptRel}: ${res.error.message}`];
+    }
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      return [`.agents/environment.json bash syntax error in ${scriptRel}: ${detail}`];
+    }
+  }
+  return [];
+}
+
+export function validateEnvironmentJson(envObj, repoRoot, options = {}) {
+  const checkBashSyntax = options.checkBashSyntax ?? process.platform !== 'win32';
+  const failures = [];
+  if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) {
+    return ['.agents/environment.json root must be a JSON object'];
+  }
+  for (const key of Object.keys(envObj)) {
+    if (!ALLOWED_ENV_JSON_KEYS.has(key)) {
+      failures.push(`.agents/environment.json contains unknown top-level key "${key}"`);
+    }
+  }
+  if (typeof envObj.install !== 'string' || envObj.install.trim().length === 0) {
+    failures.push('.agents/environment.json must declare a non-empty string "install" command');
+  } else if (/[\r\n]/.test(envObj.install)) {
+    failures.push('.agents/environment.json "install" command must be a single line');
+  } else {
+    failures.push(...validateEnvironmentScript(envObj.install, repoRoot, checkBashSyntax));
+  }
+  if (envObj.terminals !== undefined) {
+    failures.push(...validateEnvironmentTerminals(envObj.terminals));
+  }
+  return failures;
+}
+
 export function isAgentInstructionFile(rel) {
   const norm = rel.replace(/\\/g, '/');
   if (
@@ -983,6 +1066,34 @@ function runHarnessAudit(releaseTag, reporter) {
       allOk = false;
       for (const f of failures) reporter.error(`[FAIL] ${f}`);
       reporter.record({ name: 'harness:hooks-json', status: 'fail', durationMs, details: failures });
+    }
+  }
+
+  // 4b. Cloud agent .agents/environment.json schema and install script syntax validation
+  {
+    const t0 = Date.now();
+    const failures = [];
+    const envJsonPath = path.join(REPO_ROOT, '.agents', 'environment.json');
+    if (fs.existsSync(envJsonPath)) {
+      try {
+        const envObj = JSON.parse(fs.readFileSync(envJsonPath, 'utf8'));
+        failures.push(...validateEnvironmentJson(envObj, REPO_ROOT));
+      } catch (err) {
+        failures.push(`Invalid JSON in .agents/environment.json: ${err.message}`);
+      }
+    }
+
+    const durationMs = Date.now() - t0;
+    if (failures.length === 0) {
+      const msg = fs.existsSync(envJsonPath)
+        ? '.agents/environment.json schema and install script verified'
+        : '.agents/environment.json absent (optional)';
+      reporter.log(`[PASS] ${msg}`);
+      reporter.record({ name: 'harness:environment-json', status: 'pass', durationMs, message: msg });
+    } else {
+      allOk = false;
+      for (const f of failures) reporter.error(`[FAIL] ${f}`);
+      reporter.record({ name: 'harness:environment-json', status: 'fail', durationMs, details: failures });
     }
   }
 

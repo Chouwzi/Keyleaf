@@ -20,6 +20,7 @@ import {
   readVersionFromContent,
   runContractsAudit,
   scanHiddenUnicode,
+  validateEnvironmentJson,
   validateHooksJson,
 } from './verify.mjs';
 
@@ -761,11 +762,60 @@ test('verify.mjs --harness --json emits valid machine-readable JSON with all har
     'harness:agent-files-budget',
     'harness:doc-path-freshness',
     'harness:hooks-json',
+    'harness:environment-json',
     'harness:security-hygiene',
     'harness:hidden-unicode',
     'harness:contracts',
     'harness:extension-tests',
   ]) {
     assert.equal(byName.get(required)?.status, 'pass', `Expected ${required} to pass`);
+  }
+});
+
+test('validateEnvironmentJson validates schema, script containment, bash syntax, and repo pins', () => {
+  const realEnv = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.agents', 'environment.json'), 'utf8'));
+  assert.deepEqual(validateEnvironmentJson(realEnv, REPO_ROOT), []);
+
+  const setupScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'setup-cloud-env.sh'), 'utf8');
+  const ciWorkflow = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  const opusCmake = fs.readFileSync(
+    path.join(REPO_ROOT, 'android-app', 'audio-capture', 'src', 'main', 'cpp', 'CMakeLists.txt'),
+    'utf8',
+  );
+  const ciBunMatch = ciWorkflow.match(/BUN_VERSION:\s*'([^']+)'/);
+  const scriptBunMatch = setupScript.match(/DEFAULT_BUN_VERSION="([^"]+)"/);
+  assert.ok(ciBunMatch && scriptBunMatch, 'Expected BUN_VERSION in ci.yml and DEFAULT_BUN_VERSION in setup-cloud-env.sh');
+  assert.equal(scriptBunMatch[1], ciBunMatch[1]);
+
+  const cmakeHashMatch = opusCmake.match(/URL_HASH\s+SHA256=([0-9a-f]{64})/);
+  const scriptHashMatch = setupScript.match(/DEFAULT_OPUS_SHA256="([0-9a-f]{64})"/);
+  assert.ok(cmakeHashMatch && scriptHashMatch, 'Expected SHA256 hash in CMakeLists.txt and setup-cloud-env.sh');
+  assert.equal(scriptHashMatch[1], cmakeHashMatch[1]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyleaf-env-json-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+    assert.ok(validateEnvironmentJson(null, tmpDir).some((f) => f.includes('JSON object')));
+    assert.ok(validateEnvironmentJson({ install: '' }, tmpDir).some((f) => f.includes('"install"')));
+    assert.ok(validateEnvironmentJson({ install: 'echo a\necho b' }, tmpDir).some((f) => f.includes('single line')));
+    assert.ok(validateEnvironmentJson({ install: 'echo ok', extra: true }, tmpDir).some((f) => f.includes('unknown top-level key')));
+    assert.ok(validateEnvironmentJson({ install: 'bash ../outside.sh' }, tmpDir).some((f) => f.includes('escapes repository root')));
+    assert.ok(validateEnvironmentJson({ install: 'bash scripts/missing.sh' }, tmpDir).some((f) => f.includes('missing install script')));
+    assert.ok(
+      validateEnvironmentJson({ install: 'echo ok', terminals: [{ name: '', command: 'bun run dev' }] }, tmpDir).some((f) =>
+        f.includes('terminals[0].name'),
+      ),
+    );
+
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(path.join(tmpDir, 'scripts', 'bad.sh'), '#!/usr/bin/env bash\nif [[ 1 -eq 1 ]]; then\n', 'utf8');
+      assert.ok(
+        validateEnvironmentJson({ install: 'bash scripts/bad.sh' }, tmpDir, { checkBashSyntax: true }).some((f) =>
+          f.includes('bash syntax error'),
+        ),
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
