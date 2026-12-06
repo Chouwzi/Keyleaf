@@ -1,10 +1,11 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import {
-  parseFormattedAnswerSegments,
-  type FormattedInline,
-} from '../bridge-client/live-browser/pcTutorChat';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { parseFormattedAnswerSegments } from '../bridge-client/live-browser/pcTutorChat';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
-import { renderKatexSafe } from '../living-editor';
+import type { AppTheme } from '../bridge-client/types';
+import { renderKatexSafe, RichInlineText } from '../living-editor';
+import { extractVisualTitle, renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
+import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
+import type { ParsedMarkdownTable } from '../living-editor/visual/tableParser';
 import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 
@@ -20,6 +21,11 @@ const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }>
   {
     label: 'Practice questions',
     questionValue: 'Create 3 short practice questions with answers based on this session.',
+  },
+  {
+    label: 'Create visual summary',
+    questionValue:
+      'Tạo bảng so sánh hoặc sơ đồ SVG minh họa các ý chính và mối liên hệ trong buổi này rồi chèn vào cuối ghi chú.',
   },
   {
     label: 'Translate to Vietnamese',
@@ -44,59 +50,244 @@ export interface LectureAssistantPanelProps {
   className?: string;
 }
 
-function renderInlineNodes(inlines: readonly FormattedInline[]) {
-  return inlines.map((item, idx) => {
-    switch (item.kind) {
-      case 'text':
-        return <span key={idx}>{item.value}</span>;
-      case 'strong':
-        return (
-          <strong key={idx} className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-            {item.value}
-          </strong>
-        );
-      case 'code':
-        return (
-          <code
-            key={idx}
-            className="rounded px-1.5 py-0.5 font-mono text-[12px]"
+function normalizeInlineLatexDelimiters(raw: string): string {
+  if (!raw.includes('\\(')) return raw;
+  return raw.replace(/(`[^`]+`)|\\\((.+?)\\\)/g, (full, codeSpan?: string, latex?: string) => {
+    if (codeSpan) return codeSpan;
+    if (latex !== undefined) return `$${latex.trim()}$`;
+    return full;
+  });
+}
+
+function readDocumentTheme(): AppTheme {
+  if (
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'dark'
+  ) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function useDocumentTheme(): AppTheme {
+  const [theme, setTheme] = useState<AppTheme>(readDocumentTheme);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(() => {
+      setTheme(readDocumentTheme());
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  return theme;
+}
+
+function QaTableBlock({ table }: { table: ParsedMarkdownTable }) {
+  return (
+    <div
+      className="overflow-x-auto rounded-lg"
+      style={{
+        border: '1px solid var(--border-hairline)',
+        backgroundColor: 'var(--bg-canvas)',
+      }}
+    >
+      <table className="w-full border-collapse text-[12.5px] leading-[1.45]">
+        <thead>
+          <tr
+            style={{
+              backgroundColor: 'var(--bg-subtle)',
+              borderBottom: '1px solid var(--border-hairline)',
+            }}
+          >
+            {table.headers.map((header, colIdx) => (
+              <th
+                key={colIdx}
+                scope="col"
+                className="px-2.5 py-1.5 font-semibold"
+                style={{
+                  textAlign: table.alignments[colIdx] ?? 'left',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <RichInlineText text={normalizeInlineLatexDelimiters(header)} />
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {table.rows.map((row, rowIdx) => (
+            <tr
+              key={rowIdx}
+              style={{
+                borderTop: '1px solid var(--border-hairline)',
+                backgroundColor: rowIdx % 2 === 1 ? 'var(--bg-sidebar)' : 'transparent',
+              }}
+            >
+              {table.headers.map((_, colIdx) => (
+                <td
+                  key={colIdx}
+                  className="px-2.5 py-1.5 align-top tabular-nums"
+                  style={{
+                    textAlign: table.alignments[colIdx] ?? 'left',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <RichInlineText text={normalizeInlineLatexDelimiters(row[colIdx] ?? '')} />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function QaVisualCard({
+  visualKind,
+  source,
+  scopeId,
+  theme,
+}: {
+  visualKind: 'svg' | 'chart';
+  source: string;
+  scopeId: string;
+  theme: AppTheme;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const rendered = useMemo(
+    () =>
+      visualKind === 'svg'
+        ? sanitizeSvg(source, scopeId, theme)
+        : renderChartSpecToSvg(source, scopeId, theme),
+    [visualKind, source, scopeId, theme],
+  );
+
+  const title = rendered.ok ? rendered.title : extractVisualTitle(visualKind, source);
+  const kindLabel = visualKind === 'chart' ? 'Chart' : 'Diagram';
+
+  const handleCopy = () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(source)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          setCopied(false);
+          timerRef.current = null;
+        }, 1600);
+      })
+      .catch(() => {
+        // Ignore clipboard denial in restricted contexts
+      });
+  };
+
+  return (
+    <div
+      className="overflow-hidden rounded-lg"
+      style={{
+        border: '1px solid var(--border-hairline)',
+        backgroundColor: 'var(--bg-canvas)',
+      }}
+    >
+      <div
+        className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+        style={{
+          backgroundColor: 'var(--bg-subtle)',
+          borderBottom: '1px solid var(--border-hairline)',
+        }}
+      >
+        <span
+          className="inline-flex min-w-0 items-center gap-1.5 text-[12px] font-medium"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          <Icon name={visualKind === 'chart' ? 'bar-chart' : 'sparkles'} size={14} />
+          <span>{kindLabel}</span>
+          {title ? (
+            <span className="truncate font-normal" style={{ color: 'var(--text-primary)' }}>
+              {title}
+            </span>
+          ) : null}
+        </span>
+        <CustomButton
+          variant="ghost"
+          size="sm"
+          aria-label="Copy source"
+          onClick={handleCopy}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={13} />
+          <span>{copied ? 'Copied' : 'Copy source'}</span>
+        </CustomButton>
+      </div>
+      {rendered.ok ? (
+        <div
+          data-qa-visual={visualKind}
+          className="overflow-x-auto p-2.5 [&_svg]:block [&_svg]:h-auto [&_svg]:max-w-full"
+          dangerouslySetInnerHTML={{ __html: rendered.svgHtml }}
+        />
+      ) : (
+        <div className="flex flex-col gap-1.5 p-2.5">
+          <p className="m-0 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            Could not preview this visual.
+          </p>
+          <pre
+            className="m-0 overflow-x-auto rounded p-2 font-mono text-[11.5px] leading-[1.45]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               color: 'var(--text-primary)',
             }}
           >
-            {item.value}
-          </code>
-        );
-      case 'math': {
-        const rendered = renderKatexSafe(item.tex, item.display);
-        return (
-          <span
-            key={idx}
-            className={item.display ? 'my-1.5 block overflow-x-auto' : 'inline'}
-            dangerouslySetInnerHTML={{ __html: rendered.html }}
-          />
-        );
-      }
-    }
-  });
+            <code>{source}</code>
+          </pre>
+        </div>
+      )}
+    </div>
+  );
 }
 
-function FormattedAnswerBody({ answerMd }: { answerMd: string }) {
-  const segments = parseFormattedAnswerSegments(answerMd);
+function FormattedAnswerBody({
+  answerMd,
+  scopePrefix,
+  theme,
+}: {
+  answerMd: string;
+  scopePrefix: string;
+  theme: AppTheme;
+}) {
+  const segments = useMemo(() => parseFormattedAnswerSegments(answerMd), [answerMd]);
 
   return (
-    <div data-lecture-content="true" className="flex flex-col gap-2 text-[13.5px] leading-[1.55]">
+    <div
+      data-lecture-content="true"
+      className="flex flex-col gap-2 text-[13.5px] leading-[1.55] [&_code]:rounded [&_code]:bg-[var(--bg-subtle)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] [&_pre_code]:bg-transparent [&_pre_code]:p-0"
+    >
       {segments.map((seg, idx) => {
         switch (seg.kind) {
-          case 'heading':
+          case 'heading': {
+            const text = normalizeInlineLatexDelimiters(seg.rawText ?? '');
             return seg.level === 2 ? (
               <h3
                 key={idx}
                 className="m-0 pt-1 text-[14px] font-semibold leading-[1.35]"
                 style={{ color: 'var(--text-primary)' }}
               >
-                {renderInlineNodes(seg.inlines)}
+                <RichInlineText text={text} />
               </h3>
             ) : (
               <h4
@@ -104,13 +295,14 @@ function FormattedAnswerBody({ answerMd }: { answerMd: string }) {
                 className="m-0 pt-0.5 text-[13.5px] font-semibold leading-[1.35]"
                 style={{ color: 'var(--text-primary)' }}
               >
-                {renderInlineNodes(seg.inlines)}
+                <RichInlineText text={text} />
               </h4>
             );
+          }
           case 'paragraph':
             return (
               <p key={idx} className="m-0" style={{ color: 'var(--text-primary)' }}>
-                {renderInlineNodes(seg.inlines)}
+                <RichInlineText text={normalizeInlineLatexDelimiters(seg.rawText ?? '')} />
               </p>
             );
           case 'bullets':
@@ -120,8 +312,10 @@ function FormattedAnswerBody({ answerMd }: { answerMd: string }) {
                 className="m-0 flex list-disc flex-col gap-1 pl-4"
                 style={{ color: 'var(--text-primary)' }}
               >
-                {seg.items.map((item, itemIdx) => (
-                  <li key={itemIdx}>{renderInlineNodes(item)}</li>
+                {(seg.rawItems ?? []).map((item, itemIdx) => (
+                  <li key={itemIdx}>
+                    <RichInlineText text={normalizeInlineLatexDelimiters(item)} />
+                  </li>
                 ))}
               </ul>
             );
@@ -132,10 +326,24 @@ function FormattedAnswerBody({ answerMd }: { answerMd: string }) {
                 className="m-0 flex list-decimal flex-col gap-1 pl-4"
                 style={{ color: 'var(--text-primary)' }}
               >
-                {seg.items.map((item, itemIdx) => (
-                  <li key={itemIdx}>{renderInlineNodes(item)}</li>
+                {(seg.rawItems ?? []).map((item, itemIdx) => (
+                  <li key={itemIdx}>
+                    <RichInlineText text={normalizeInlineLatexDelimiters(item)} />
+                  </li>
                 ))}
               </ol>
+            );
+          case 'table':
+            return <QaTableBlock key={idx} table={seg.table} />;
+          case 'visual':
+            return (
+              <QaVisualCard
+                key={idx}
+                visualKind={seg.visualKind}
+                source={seg.source}
+                scopeId={`${scopePrefix}_${idx}`}
+                theme={theme}
+              />
             );
           case 'code':
             return (
@@ -179,6 +387,8 @@ export function LectureAssistantPanel({
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
+  const panelScopeId = useId();
+  const theme = useDocumentTheme();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
@@ -306,7 +516,11 @@ export function LectureAssistantPanel({
                     border: '1px solid var(--border-hairline)',
                   }}
                 >
-                  <FormattedAnswerBody answerMd={turn.contentMd} />
+                  <FormattedAnswerBody
+                    answerMd={turn.contentMd}
+                    scopePrefix={`${panelScopeId}_${turn.id}`}
+                    theme={theme}
+                  />
                   {turn.appliedEdit ? (
                     <div
                       className="mt-2.5 flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"

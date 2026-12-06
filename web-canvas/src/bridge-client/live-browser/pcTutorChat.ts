@@ -1,6 +1,19 @@
 import type { QaAppliedEditSummary, QaCitation, QaTurn } from '../transport';
 import type { AppSettings, LectureStatus, NoteBlock } from '../types';
 import {
+  normalizeHighlightColor,
+  type HighlightColor,
+} from '../../living-editor/extensions/HighlightMark';
+import {
+  extractVisualTitle,
+  renderChartSpecToSvg,
+} from '../../living-editor/visual/chartRenderer';
+import { sanitizeSvg } from '../../living-editor/visual/svgSanitizer';
+import {
+  parseMarkdownTable,
+  type ParsedMarkdownTable,
+} from '../../living-editor/visual/tableParser';
+import {
   parseAiPatchJson,
   type PcAiClientLike,
   sanitizeAiOps,
@@ -29,16 +42,47 @@ export interface TutorPromptContext {
 export type FormattedInline =
   | { kind: 'text'; value: string }
   | { kind: 'strong'; value: string }
+  | { kind: 'em'; value: string }
+  | { kind: 'strike'; value: string }
+  | { kind: 'underline'; value: string }
+  | { kind: 'highlight'; value: string; color: HighlightColor }
   | { kind: 'code'; value: string }
   | { kind: 'math'; tex: string; display: boolean };
 
 export type FormattedAnswerSegment =
-  | { kind: 'heading'; level: 2 | 3; inlines: FormattedInline[] }
-  | { kind: 'paragraph'; inlines: FormattedInline[] }
-  | { kind: 'bullets'; items: FormattedInline[][] }
-  | { kind: 'numbered'; items: FormattedInline[][] }
+  | { kind: 'heading'; level: 2 | 3; inlines: FormattedInline[]; rawText?: string }
+  | { kind: 'paragraph'; inlines: FormattedInline[]; rawText?: string }
+  | { kind: 'bullets'; items: FormattedInline[][]; rawItems?: string[] }
+  | { kind: 'numbered'; items: FormattedInline[][]; rawItems?: string[] }
   | { kind: 'code'; language: string; code: string }
-  | { kind: 'math'; tex: string };
+  | { kind: 'math'; tex: string }
+  | { kind: 'table'; table: ParsedMarkdownTable }
+  | { kind: 'visual'; visualKind: 'svg' | 'chart'; source: string };
+
+export type VisualBlockKind = 'svg' | 'chart';
+
+const VISUAL_EDIT_ASCII_RE = /\b(?:svg|diagrams?|charts?|flowcharts?|visuals?)\b/i;
+const VISUAL_EDIT_VI_RE =
+  /(?<![\p{L}\p{N}_])(?:sơ\s+đồ|biểu\s+đồ|hình\s+vẽ)(?![\p{L}\p{N}_])/iu;
+
+export function getVisualBlockKind(
+  block: Pick<NoteBlock, 'type' | 'codeLang'>,
+): VisualBlockKind | null {
+  if (block.type !== 'code') return null;
+  const lang = block.codeLang?.trim().toLowerCase();
+  if (lang === 'svg' || lang === 'svg+xml' || lang === 'xml+svg') return 'svg';
+  if (lang === 'chart' || lang === 'chart-json') return 'chart';
+  return null;
+}
+
+export function isVisualBlock(block: Pick<NoteBlock, 'type' | 'codeLang'>): boolean {
+  return getVisualBlockKind(block) !== null;
+}
+
+export function isVisualEditRequest(question: string): boolean {
+  const normalized = question.normalize('NFC');
+  return VISUAL_EDIT_ASCII_RE.test(normalized) || VISUAL_EDIT_VI_RE.test(normalized);
+}
 
 export function formatCitationTimestamp(ms: number): string {
   const safeSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -66,24 +110,51 @@ export function cleanTutorAnswer(raw: string): string {
     .trim();
 }
 
-export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] {
+export function buildTutorRequest(ctx: TutorPromptContext): {
+  messages: TutorChatMessage[];
+  readOnlyVisualIds: Set<string>;
+} {
   const activeBlocks = ctx.blocks.filter(
     (b) => b.status !== 'retracted' && b.contentMd.trim().length > 0,
   );
+  const isWholeTransform = isWholeNoteTransformRequest(ctx.question);
+  const isVisualTargeted = isVisualEditRequest(ctx.question);
+  const readOnlyVisualIds = new Set<string>();
   const formattedBlocks: string[] = [];
   let charBudget = 64_000;
+  let budgetExhausted = false;
 
   for (const block of activeBlocks) {
     const stamp = formatCitationTimestamp(block.audioStartMs);
+    const visualKind = getVisualBlockKind(block);
+    const trimmedContent = block.contentMd.trim();
+    const shouldStubVisual =
+      visualKind !== null &&
+      !isVisualTargeted &&
+      (isWholeTransform || trimmedContent.length > 600);
+    if (shouldStubVisual) {
+      readOnlyVisualIds.add(block.id);
+    }
+    if (budgetExhausted) continue;
+
+    const contentForPrompt =
+      shouldStubVisual && visualKind !== null
+        ? `[Visual (${visualKind}, read-only): ${extractVisualTitle(visualKind, trimmedContent) || 'diagram'}]`
+        : trimmedContent;
+
     const serialized = JSON.stringify({
       id: block.id,
       type: block.type,
       ...(block.calloutKind ? { callout_kind: block.calloutKind } : {}),
       ...(block.codeLang ? { code_lang: block.codeLang } : {}),
-      content_md: block.contentMd.trim(),
+      ...(shouldStubVisual ? { read_only: true } : {}),
+      content_md: contentForPrompt,
     });
     const entry = `[${stamp}] ${serialized}`;
-    if (charBudget - entry.length < 0 && formattedBlocks.length > 0) break;
+    if (charBudget - entry.length < 0 && formattedBlocks.length > 0) {
+      budgetExhausted = true;
+      continue;
+    }
     formattedBlocks.push(entry);
     charBudget -= entry.length;
   }
@@ -104,11 +175,12 @@ export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] 
     'Rules:',
     '1. Reply in the same language requested by the user (Vietnamese or English).',
     '2. Cite relevant note timestamps in [MM:SS] format whenever referencing captured points.',
-    '3. Write inline formulas inside $...$ and standalone formulas inside $$...$$.',
-    '4. WHEN ANSWERING A QUESTION ONLY (no request to modify the notes): reply directly in clear Markdown (paragraphs, bullets, formulas, short code blocks), or JSON {"reply_md":"...","ops":[]}.',
-    '5. WHEN THE USER ASKS TO INTERACT WITH OR MODIFY THE NOTES (e.g. translate to Vietnamese/English, shorten, expand, reformat, fix wording, add examples/headings/callouts, merge or delete items): output strict JSON ONLY with no surrounding prose:',
-    '{"reply_md":"brief confirmation in the user language","edit_summary":"short status e.g. Translated notes to Vietnamese","ops":[{"op":"update_block | insert_after | append_block | append_lines | retract_block","target_id":"exact block id","after_id":"exact anchor id for insert_after","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","callout_kind":"definition | warning | exam_tip | note","code_lang":"optional","content_md":"complete updated markdown"}]}',
-    '6. CRITICAL FOR TRANSLATION & WHOLE-NOTE EDITS: Emit update_block for EVERY block that contains text needing changes. Even if a block already has some lines in the target language (e.g. a Vietnamese question/label on top and English bullets/sentences below), you MUST translate EVERY remaining foreign sentence, bullet, and label inside its entire multi-line content_md — never skip mixed-language blocks and never truncate lines.',
+    '3. Write inline formulas inside $...$, standalone formulas inside $$...$$, and use ==highlight== (or ==[amber|blue|green|rose|purple]text==), **bold**, *italic*, ~~strike~~, <u>underline</u> purposefully for key terms.',
+    '4. WHEN ANSWERING A QUESTION ONLY (no request to modify the notes): reply directly in clear Markdown (paragraphs, bullets, GFM pipe tables, formulas, code blocks, fenced ```svg diagrams, or fenced ```chart JSON specs), or JSON {"reply_md":"...","ops":[]}.',
+    '5. WHEN THE USER ASKS TO INTERACT WITH OR MODIFY THE NOTES (e.g. translate to Vietnamese/English, shorten, expand, reformat, fix wording, add examples/headings/callouts/tables/diagrams/charts, merge or delete items): output strict JSON ONLY with no surrounding prose:',
+    '{"reply_md":"brief confirmation in the user language","edit_summary":"short status e.g. Translated notes to Vietnamese","ops":[{"op":"update_block | insert_after | append_block | append_lines | retract_block","target_id":"exact block id","after_id":"exact anchor id for insert_after","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","callout_kind":"definition | warning | exam_tip | note","code_lang":"optional (svg | chart | language)","content_md":"complete updated markdown"}]}',
+    '6. RICH VISUALS IN NOTES: For comparison or trace tables, use type "paragraph" with GFM pipe table syntax. For diagrams (graphs, trees, flowcharts, timelines, architectures), use type "code", code_lang "svg" with a self-contained <svg viewBox=\'0 0 640 340\'><title>...</title>...</svg> (prefer single-quoted attributes, transparent background, legible font-size=\'13\', semantic colors #2563eb/#059669/#d97706/#dc2626/#7c3aed/currentColor, and no <script>/<style>/<image>/<foreignObject>). For quantitative charts, use type "code", code_lang "chart" with valid ChartSpec JSON {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} using only grounded numbers (never fabricate data).',
+    '7. CRITICAL FOR TRANSLATION & WHOLE-NOTE EDITS: Emit update_block for EVERY block that contains text needing changes. Even if a block already has some lines in the target language (e.g. a Vietnamese question/label on top and English bullets/sentences below), you MUST translate EVERY remaining foreign sentence, bullet, and label inside its entire multi-line content_md — never skip mixed-language blocks and never truncate lines. NEVER modify, overwrite, or retract any block marked [Visual (..., read-only): ...] unless the user explicitly asks to edit or redraw that diagram or chart.',
     '',
     `Course: ${ctx.courseTitle || 'General Study'}`,
     ctx.glossaryHint.trim() ? `Key terms: ${ctx.glossaryHint.trim()}` : '',
@@ -130,7 +202,11 @@ export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] 
     if (turnBody) messages.push({ role: turn.role, content: turnBody });
   }
   messages.push({ role: 'user', content: ctx.question.trim() });
-  return messages;
+  return { messages, readOnlyVisualIds };
+}
+
+export function buildTutorMessages(ctx: TutorPromptContext): TutorChatMessage[] {
+  return buildTutorRequest(ctx).messages;
 }
 
 export function extractAnswerCitations(
@@ -177,10 +253,13 @@ export function extractAnswerCitations(
   return citations;
 }
 
+const INLINE_HIGHLIGHT_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
+const TABLE_DELIMITER_LINE_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+
 export function parseFormattedInlines(input: string): FormattedInline[] {
   const out: FormattedInline[] = [];
   const pattern =
-    /(\$\$[^$]+\$\$|\$(?:\\.|[^$\\])+\$|\\\([\s\S]+?\\\)|`[^`]+`|\*\*[^*]+\*\*)/g;
+    /(\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)(?:\\.|[^$\\])+(?<!\$)\$(?!\$)|\\\((?:[^\\\n]|\\(?!\)))+\\\)|`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
   let lastIndex = 0;
 
   for (const match of input.matchAll(pattern)) {
@@ -197,6 +276,26 @@ export function parseFormattedInlines(input: string): FormattedInline[] {
       out.push({ kind: 'code', value: raw.slice(1, -1) });
     } else if (raw.startsWith('**') && raw.endsWith('**')) {
       out.push({ kind: 'strong', value: raw.slice(2, -2) });
+    } else if (raw.startsWith('*') && raw.endsWith('*')) {
+      out.push({ kind: 'em', value: raw.slice(1, -1) });
+    } else if (raw.startsWith('==') && raw.endsWith('==')) {
+      const inner = raw.slice(2, -2);
+      const colorMatch = inner.match(INLINE_HIGHLIGHT_PREFIX_RE);
+      if (colorMatch) {
+        out.push({
+          kind: 'highlight',
+          color: normalizeHighlightColor(colorMatch[1]),
+          value: colorMatch[2]!,
+        });
+      } else {
+        out.push({ kind: 'highlight', color: 'amber', value: inner });
+      }
+    } else if (raw.startsWith('<mark>') && raw.endsWith('</mark>')) {
+      out.push({ kind: 'highlight', color: 'amber', value: raw.slice(6, -7) });
+    } else if (raw.startsWith('~~') && raw.endsWith('~~')) {
+      out.push({ kind: 'strike', value: raw.slice(2, -2) });
+    } else if (raw.startsWith('<u>') && raw.endsWith('</u>')) {
+      out.push({ kind: 'underline', value: raw.slice(3, -4) });
     } else {
       out.push({ kind: 'text', value: raw });
     }
@@ -205,6 +304,55 @@ export function parseFormattedInlines(input: string): FormattedInline[] {
 
   if (lastIndex < input.length) out.push({ kind: 'text', value: input.slice(lastIndex) });
   return out.length > 0 ? out : [{ kind: 'text', value: input }];
+}
+
+function hasMarkdownTableStartAt(lines: readonly string[], startIdx: number): boolean {
+  const headerLine = (lines[startIdx] ?? '').trim();
+  const delimLine = (lines[startIdx + 1] ?? '').trim();
+  const firstBodyLine = (lines[startIdx + 2] ?? '').trim();
+  if (
+    !headerLine.includes('|') ||
+    !TABLE_DELIMITER_LINE_RE.test(delimLine) ||
+    !firstBodyLine.includes('|')
+  ) {
+    return false;
+  }
+  return parseMarkdownTable(`${headerLine}\n${delimLine}\n${firstBodyLine}`) !== null;
+}
+
+function tryConsumeMarkdownTable(
+  lines: readonly string[],
+  startIdx: number,
+): { table: ParsedMarkdownTable; nextIdx: number } | null {
+  if (!hasMarkdownTableStartAt(lines, startIdx)) return null;
+  const headerLine = lines[startIdx]!;
+  const delimLine = lines[startIdx + 1]!;
+  const collected: string[] = [headerLine, delimLine, lines[startIdx + 2]!];
+  let nextIdx = startIdx + 3;
+
+  while (nextIdx < lines.length) {
+    const candidate = (lines[nextIdx] ?? '').trim();
+    if (
+      !candidate ||
+      !candidate.includes('|') ||
+      candidate.startsWith('```') ||
+      candidate.startsWith('$$') ||
+      candidate.startsWith('\\[') ||
+      /^#{1,3}\s+/.test(candidate) ||
+      /^[-*]\s+/.test(candidate) ||
+      /^\d+[.)]\s+/.test(candidate)
+    ) {
+      break;
+    }
+    if (parseMarkdownTable(`${headerLine}\n${delimLine}\n${candidate}`) === null) {
+      break;
+    }
+    collected.push(lines[nextIdx]!);
+    nextIdx += 1;
+  }
+
+  const parsed = parseMarkdownTable(collected.join('\n'));
+  return parsed ? { table: parsed, nextIdx } : null;
 }
 
 export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswerSegment[] {
@@ -221,6 +369,7 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
 
     if (trimmed.startsWith('```')) {
       const lang = trimmed.slice(3).trim();
+      const primaryLang = lang.split(/\s+/)[0]?.toLowerCase() ?? '';
       const codeLines: string[] = [];
       i += 1;
       while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
@@ -228,7 +377,14 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
         i += 1;
       }
       if (i < lines.length) i += 1;
-      segments.push({ kind: 'code', language: lang, code: codeLines.join('\n') });
+      const body = codeLines.join('\n');
+      if (primaryLang === 'svg' || primaryLang === 'svg+xml' || primaryLang === 'xml+svg') {
+        segments.push({ kind: 'visual', visualKind: 'svg', source: body });
+      } else if (primaryLang === 'chart' || primaryLang === 'chart-json') {
+        segments.push({ kind: 'visual', visualKind: 'chart', source: body });
+      } else {
+        segments.push({ kind: 'code', language: lang, code: body });
+      }
       continue;
     }
 
@@ -258,28 +414,42 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
     const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
     if (headingMatch) {
       const level: 2 | 3 = headingMatch[1]!.length <= 2 ? 2 : 3;
-      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(headingMatch[2]!) });
+      const rawText = headingMatch[2]!;
+      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(rawText), rawText });
       i += 1;
+      continue;
+    }
+
+    const tableMatch = tryConsumeMarkdownTable(lines, i);
+    if (tableMatch) {
+      segments.push({ kind: 'table', table: tableMatch.table });
+      i = tableMatch.nextIdx;
       continue;
     }
 
     if (/^[-*]\s+/.test(trimmed)) {
       const items: FormattedInline[][] = [];
+      const rawItems: string[] = [];
       while (i < lines.length && /^[-*]\s+/.test((lines[i] ?? '').trim())) {
-        items.push(parseFormattedInlines((lines[i] ?? '').trim().replace(/^[-*]\s+/, '')));
+        const rawItem = (lines[i] ?? '').trim().replace(/^[-*]\s+/, '');
+        rawItems.push(rawItem);
+        items.push(parseFormattedInlines(rawItem));
         i += 1;
       }
-      segments.push({ kind: 'bullets', items });
+      segments.push({ kind: 'bullets', items, rawItems });
       continue;
     }
 
     if (/^\d+[.)]\s+/.test(trimmed)) {
       const items: FormattedInline[][] = [];
+      const rawItems: string[] = [];
       while (i < lines.length && /^\d+[.)]\s+/.test((lines[i] ?? '').trim())) {
-        items.push(parseFormattedInlines((lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, '')));
+        const rawItem = (lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, '');
+        rawItems.push(rawItem);
+        items.push(parseFormattedInlines(rawItem));
         i += 1;
       }
-      segments.push({ kind: 'numbered', items });
+      segments.push({ kind: 'numbered', items, rawItems });
       continue;
     }
 
@@ -294,14 +464,16 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
         next.startsWith('\\[') ||
         /^#{1,3}\s+/.test(next) ||
         /^[-*]\s+/.test(next) ||
-        /^\d+[.)]\s+/.test(next)
+        /^\d+[.)]\s+/.test(next) ||
+        hasMarkdownTableStartAt(lines, i)
       ) {
         break;
       }
       paraLines.push(next);
       i += 1;
     }
-    segments.push({ kind: 'paragraph', inlines: parseFormattedInlines(paraLines.join(' ')) });
+    const rawText = paraLines.join(' ');
+    segments.push({ kind: 'paragraph', inlines: parseFormattedInlines(rawText), rawText });
   }
   return segments;
 }
@@ -424,21 +596,60 @@ export function parseTutorResponseWithOps(rawAnswerMd: string): ParsedTutorTurnP
   };
 }
 
+function isValidVisualContent(kind: VisualBlockKind, content: string): boolean {
+  if (kind === 'svg') {
+    return sanitizeSvg(content, 'qa_check').ok;
+  }
+  return renderChartSpecToSvg(content, 'qa_check').ok;
+}
+
 function applyExplicitAskOps(
   lectureId: string,
   existingBlocks: NoteBlock[],
   nextRevision: number,
   rawOps: RawTutorOp[],
+  readOnlyVisualIds?: ReadonlySet<string>,
 ): { blocks: NoteBlock[]; changedCount: number } {
-  const normalizedOps = normalizeTutorOpIds(rawOps);
+  const normalizedOps = normalizeTutorOpIds(rawOps).filter((op) => {
+    if (!readOnlyVisualIds || readOnlyVisualIds.size === 0) return true;
+    if (
+      (op.op === 'update_block' || op.op === 'append_lines' || op.op === 'retract_block') &&
+      op.targetId &&
+      readOnlyVisualIds.has(op.targetId)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  if (normalizedOps.length === 0) return { blocks: existingBlocks, changedCount: 0 };
+
   const byOriginalId = new Map(existingBlocks.map((b) => [b.id, b]));
-  const unlockedView = existingBlocks.map((b) =>
-    b.status === 'user_locked' ? { ...b, status: 'stable' as const } : b,
-  );
+  const directlyTargetedIds = new Set<string>();
+  for (const op of normalizedOps) {
+    if (
+      (op.op === 'update_block' || op.op === 'append_lines' || op.op === 'retract_block') &&
+      op.targetId
+    ) {
+      directlyTargetedIds.add(op.targetId);
+    }
+  }
+
+  // Keep read-only and untargeted visual blocks locked inside sanitizeAiOps so
+  // tailCodeId / lastTail continuation merging never corrupts an existing SVG or chart.
+  const unlockedView = existingBlocks.map((b) => {
+    if (readOnlyVisualIds?.has(b.id)) {
+      return { ...b, status: 'user_locked' as const };
+    }
+    if (isVisualBlock(b) && !directlyTargetedIds.has(b.id)) {
+      return { ...b, status: 'user_locked' as const };
+    }
+    return b.status === 'user_locked' ? { ...b, status: 'stable' as const } : b;
+  });
+
   const lastActive = [...existingBlocks].reverse().find((b) => b.status !== 'retracted');
   const defaultMs = lastActive?.audioEndMs ?? 0;
-  const sanitized = sanitizeAiOps(normalizedOps, unlockedView, null, defaultMs, defaultMs).map(
-    (op) => {
+  const sanitized = sanitizeAiOps(normalizedOps, unlockedView, null, defaultMs, defaultMs)
+    .map((op) => {
       if (op.kind === 'insert_after') {
         const anchor = byOriginalId.get(op.afterBlockId);
         if (anchor) {
@@ -452,8 +663,14 @@ function applyExplicitAskOps(
       }
       if (op.kind === 'update') {
         const orig = byOriginalId.get(op.targetBlockId);
+        const effectiveType = op.type ?? orig?.type;
+        const effectiveCodeLang =
+          effectiveType === 'code'
+            ? (op.codeLang ?? (orig?.type === 'code' ? orig.codeLang : null))
+            : op.codeLang;
         return {
           ...op,
+          codeLang: effectiveCodeLang,
           status: orig?.status === 'user_locked' ? ('user_locked' as const) : ('stable' as const),
         };
       }
@@ -461,8 +678,50 @@ function applyExplicitAskOps(
         return { ...op, status: 'stable' as const };
       }
       return op;
-    },
-  );
+    })
+    .filter((op) => {
+      if (
+        (op.kind === 'update' ||
+          op.kind === 'append_lines' ||
+          op.kind === 'retract' ||
+          op.kind === 'replace') &&
+        readOnlyVisualIds?.has(op.targetBlockId)
+      ) {
+        return false;
+      }
+      if (op.kind === 'update') {
+        const orig = byOriginalId.get(op.targetBlockId);
+        const effectiveType = op.type ?? orig?.type ?? 'paragraph';
+        const effectiveCodeLang =
+          effectiveType === 'code'
+            ? (op.codeLang ?? (orig?.type === 'code' ? orig.codeLang : null))
+            : null;
+        const visualKind = getVisualBlockKind({ type: effectiveType, codeLang: effectiveCodeLang });
+        if (visualKind && !isValidVisualContent(visualKind, op.contentMd)) {
+          return false;
+        }
+      } else if (op.kind === 'append' || op.kind === 'insert_after') {
+        const visualKind = getVisualBlockKind({ type: op.type, codeLang: op.codeLang });
+        if (visualKind && !isValidVisualContent(visualKind, op.contentMd)) {
+          return false;
+        }
+      } else if (op.kind === 'append_lines') {
+        const orig = byOriginalId.get(op.targetBlockId);
+        const visualKind = orig ? getVisualBlockKind(orig) : null;
+        if (visualKind && !isValidVisualContent(visualKind, `${orig!.contentMd}\n${op.appendedMd}`)) {
+          return false;
+        }
+      } else if (op.kind === 'replace') {
+        const visualKind = getVisualBlockKind({
+          type: op.replacement.type,
+          codeLang: op.replacement.codeLang,
+        });
+        if (visualKind && !isValidVisualContent(visualKind, op.replacement.contentMd)) {
+          return false;
+        }
+      }
+      return true;
+    });
   if (sanitized.length === 0) return { blocks: existingBlocks, changedCount: 0 };
   const { blocks, mutations } = applySanitizedOpsToBlocks(
     lectureId,
@@ -542,9 +801,19 @@ export async function runLiveLectureQaTurn(params: {
   const activeBlocks = currentBlocks.filter(
     (b) => b.status !== 'retracted' && b.type !== 'divider' && b.type !== 'audio_bookmark' && b.contentMd.trim().length > 0,
   );
+  const isWholeTransform = isWholeNoteTransformRequest(cleanQuestion);
+  const isVisualTargeted = isVisualEditRequest(cleanQuestion);
+  const protectedWholeTransformVisualIds =
+    isWholeTransform && !isVisualTargeted
+      ? new Set(currentBlocks.filter(isVisualBlock).map((b) => b.id))
+      : new Set<string>();
+  const batchableBlocks =
+    isWholeTransform && !isVisualTargeted
+      ? activeBlocks.filter((b) => !isVisualBlock(b))
+      : activeBlocks;
   const EDIT_BATCH_SIZE = 10;
   const shouldBatchTransform =
-    activeBlocks.length > EDIT_BATCH_SIZE && isWholeNoteTransformRequest(cleanQuestion);
+    batchableBlocks.length > EDIT_BATCH_SIZE && isWholeTransform && !isVisualTargeted;
 
   let workingBlocks = currentBlocks.map((b) => ({ ...b }));
   let totalChangedCount = 0;
@@ -553,9 +822,9 @@ export async function runLiveLectureQaTurn(params: {
   let nextRev = params.store.getRevision() + 1;
 
   if (shouldBatchTransform) {
-    for (let start = 0; start < activeBlocks.length; start += EDIT_BATCH_SIZE) {
-      const batchSlice = activeBlocks.slice(start, start + EDIT_BATCH_SIZE);
-      const batchMessages = buildTutorMessages({
+    for (let start = 0; start < batchableBlocks.length; start += EDIT_BATCH_SIZE) {
+      const batchSlice = batchableBlocks.slice(start, start + EDIT_BATCH_SIZE);
+      const batchReq = buildTutorRequest({
         courseTitle: course?.title ?? '',
         glossaryHint: course?.glossaryHint ?? '',
         lectureTitle: lecture.title,
@@ -565,18 +834,28 @@ export async function runLiveLectureQaTurn(params: {
         priorTurns: [],
         question: cleanQuestion,
       });
-      const res = await params.aiClient.askLectureQuestion(settings, batchMessages);
+      const res = await params.aiClient.askLectureQuestion(settings, batchReq.messages);
       const parsed = parseTutorResponseWithOps(res.answerMd);
       if (!finalAnswerMd && parsed.answerMd) finalAnswerMd = parsed.answerMd;
       if (!finalEditSummary && parsed.editSummary) finalEditSummary = parsed.editSummary;
       if (parsed.ops.length > 0) {
-        const applied = applyExplicitAskOps(params.lectureId, workingBlocks, nextRev++, parsed.ops);
+        const readOnlyIds = new Set([
+          ...protectedWholeTransformVisualIds,
+          ...batchReq.readOnlyVisualIds,
+        ]);
+        const applied = applyExplicitAskOps(
+          params.lectureId,
+          workingBlocks,
+          nextRev++,
+          parsed.ops,
+          readOnlyIds,
+        );
         workingBlocks = applied.blocks;
         totalChangedCount += applied.changedCount;
       }
     }
   } else {
-    const promptMessages = buildTutorMessages({
+    const promptReq = buildTutorRequest({
       courseTitle: course?.title ?? '',
       glossaryHint: course?.glossaryHint ?? '',
       lectureTitle: lecture.title,
@@ -586,12 +865,22 @@ export async function runLiveLectureQaTurn(params: {
       priorTurns: params.store.getQaTurns(params.lectureId),
       question: cleanQuestion,
     });
-    const response = await params.aiClient.askLectureQuestion(settings, promptMessages);
+    const response = await params.aiClient.askLectureQuestion(settings, promptReq.messages);
     const parsed = parseTutorResponseWithOps(response.answerMd);
     finalAnswerMd = parsed.answerMd;
     finalEditSummary = parsed.editSummary;
     if (parsed.ops.length > 0) {
-      const applied = applyExplicitAskOps(params.lectureId, workingBlocks, nextRev++, parsed.ops);
+      const readOnlyIds = new Set([
+        ...protectedWholeTransformVisualIds,
+        ...promptReq.readOnlyVisualIds,
+      ]);
+      const applied = applyExplicitAskOps(
+        params.lectureId,
+        workingBlocks,
+        nextRev++,
+        parsed.ops,
+        readOnlyIds,
+      );
       workingBlocks = applied.blocks;
       totalChangedCount += applied.changedCount;
     }
@@ -611,7 +900,7 @@ export async function runLiveLectureQaTurn(params: {
     );
     for (let start = 0; start < residual.length; start += 8) {
       const slice = residual.slice(start, start + 8);
-      const retryMsgs = buildTutorMessages({
+      const retryReq = buildTutorRequest({
         courseTitle: course?.title ?? '',
         glossaryHint: course?.glossaryHint ?? '',
         lectureTitle: lecture.title,
@@ -621,14 +910,19 @@ export async function runLiveLectureQaTurn(params: {
         priorTurns: [],
         question: `${cleanQuestion}\nIMPORTANT: Translate EVERY remaining untranslated English sentence, bullet, label, and sub-section inside each block's content_md completely into natural Vietnamese (even when part of the block is already in Vietnamese). Emit update_block for every listed block id.`,
       });
-      const retryRes = await params.aiClient.askLectureQuestion(settings, retryMsgs);
+      const retryRes = await params.aiClient.askLectureQuestion(settings, retryReq.messages);
       const retryParsed = parseTutorResponseWithOps(retryRes.answerMd);
       if (retryParsed.ops.length > 0) {
+        const retryReadOnlyIds = new Set([
+          ...protectedWholeTransformVisualIds,
+          ...retryReq.readOnlyVisualIds,
+        ]);
         const applied = applyExplicitAskOps(
           params.lectureId,
           workingBlocks,
           nextRev++,
           retryParsed.ops,
+          retryReadOnlyIds,
         );
         if (applied.changedCount > 0 && !hadPriorChanges && totalChangedCount === 0) {
           if (retryParsed.answerMd) finalAnswerMd = retryParsed.answerMd;
@@ -733,11 +1027,13 @@ export function appendMockLectureQaTurn(
     lower.includes('sang tiếng việt');
   const isConciseEdit =
     /(?:concise|shorten|tighter|rút gọn|tóm gọn)/i.test(cleanQuestion) && active.length > 0;
+  const preserveVisuals = !isVisualEditRequest(cleanQuestion);
+  const mutableActive = preserveVisuals ? active.filter((b) => !isVisualBlock(b)) : active;
 
-  if ((isTranslateVi || isConciseEdit) && active.length > 0 && options?.onApplyBlocks) {
+  if ((isTranslateVi || isConciseEdit) && mutableActive.length > 0 && options?.onApplyBlocks) {
     const snapshot = blocks.map((b) => ({ ...b }));
     const nextBlocks = blocks.map((b) => {
-      if (b.status === 'retracted') return b;
+      if (b.status === 'retracted' || (preserveVisuals && isVisualBlock(b))) return b;
       const transformed = isTranslateVi
         ? b.type === 'h1' || b.type === 'h2' || b.type === 'h3'
           ? `Bản dịch tiếng Việt — ${b.contentMd}`
@@ -757,14 +1053,14 @@ export function appendMockLectureQaTurn(
     appliedEdit = {
       actionId,
       summary: isTranslateVi
-        ? `Translated ${active.length} notes to Vietnamese`
-        : `Condensed ${active.length} notes`,
-      changedCount: active.length,
+        ? `Translated ${mutableActive.length} notes to Vietnamese`
+        : `Condensed ${mutableActive.length} notes`,
+      changedCount: mutableActive.length,
       undone: false,
     };
     answerMd = isTranslateVi
-      ? `Đã dịch trực tiếp **${active.length} mục ghi chú** trong bài **${lectureTitle}** sang tiếng Việt.`
-      : `Updated **${active.length} notes** in **${lectureTitle}** to be concise and clear.`;
+      ? `Đã dịch trực tiếp **${mutableActive.length} mục ghi chú** trong bài **${lectureTitle}** sang tiếng Việt.`
+      : `Updated **${mutableActive.length} notes** in **${lectureTitle}** to be concise and clear.`;
   } else {
     answerMd = synthesizeMockTutorAnswer(cleanQuestion, lectureTitle, blocks);
   }

@@ -1,0 +1,775 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
+import {
+  buildTutorMessages,
+  buildTutorRequest,
+  isVisualEditRequest,
+  parseFormattedAnswerSegments,
+  parseFormattedInlines,
+  runLiveLectureQaTurn,
+  type TutorChatMessage,
+} from '../bridge-client/live-browser/pcTutorChat';
+import type { QaTurn } from '../bridge-client/transport';
+import type { NoteBlock } from '../bridge-client/types';
+import { LectureAssistantPanel } from './LectureAssistantPanel';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (key: string) => map.get(key) ?? null,
+    key: (index: number) => Array.from(map.keys())[index] ?? null,
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+    setItem: (key: string, val: string) => {
+      map.set(key, val);
+    },
+  };
+}
+
+function makeBlock(overrides: Partial<NoteBlock> & Pick<NoteBlock, 'id' | 'type' | 'contentMd'>): NoteBlock {
+  return {
+    lectureId: 'lec_vis',
+    sortKey: 'a0001',
+    codeLang: null,
+    calloutKind: null,
+    audioStartMs: 10_000,
+    audioEndMs: 20_000,
+    status: 'stable',
+    supersededBy: null,
+    revision: 1,
+    updatedAt: 100,
+    ...overrides,
+  };
+}
+
+function mountPanel(props: Partial<Parameters<typeof LectureAssistantPanel>[0]> = {}): HTMLElement {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(
+      <LectureAssistantPanel
+        lectureId="lec_vis"
+        isCapturing={false}
+        turns={props.turns ?? []}
+        onAskQuestion={props.onAskQuestion ?? vi.fn().mockResolvedValue([])}
+        onClearChat={props.onClearChat ?? vi.fn()}
+        onUndoEdit={props.onUndoEdit}
+        onSelectCitation={props.onSelectCitation}
+      />,
+    );
+  });
+  return container;
+}
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  container?.remove();
+  container = null;
+  document.body.innerHTML = '';
+  vi.restoreAllMocks();
+});
+
+describe('pcTutorChat — rich answer segment & inline parsing', () => {
+  it('parses GFM pipe tables, fenced svg/chart visuals, and preserves regular code blocks', () => {
+    const answer = [
+      '## Comparison Overview',
+      'Summary of ==[blue]key algorithms==:',
+      '| Algorithm | Time | Optimal |',
+      '| :--- | :---: | ---: |',
+      '| BFS | $O(V + E)$ | ==Yes== |',
+      '| A* | $O(b^d)$ | Conditional |',
+      'Trailing prose with $|x| = 5$ is not a table row.',
+      '',
+      '```svg',
+      '<svg viewBox="0 0 200 100"><title>A* Graph</title><circle cx="40" cy="50" r="14" /></svg>',
+      '```',
+      '',
+      '```chart',
+      '{"chartType":"bar","title":"Expanded Nodes","labels":["BFS","A*"],"series":[{"name":"Nodes","values":[42,12]}]}',
+      '```',
+      '',
+      '```python',
+      'def heuristic(n): return abs(n - goal)',
+      '```',
+    ].join('\n');
+
+    const segments = parseFormattedAnswerSegments(answer);
+
+    expect(segments[0]).toMatchObject({
+      kind: 'heading',
+      level: 2,
+      rawText: 'Comparison Overview',
+    });
+    expect(segments[1]).toMatchObject({
+      kind: 'paragraph',
+      rawText: 'Summary of ==[blue]key algorithms==:',
+    });
+
+    const tableSeg = segments.find((s) => s.kind === 'table');
+    expect(tableSeg).toBeDefined();
+    if (tableSeg?.kind === 'table') {
+      expect(tableSeg.table.headers).toEqual(['Algorithm', 'Time', 'Optimal']);
+      expect(tableSeg.table.alignments).toEqual(['left', 'center', 'right']);
+      expect(tableSeg.table.rows).toEqual([
+        ['BFS', '$O(V + E)$', '==Yes=='],
+        ['A*', '$O(b^d)$', 'Conditional'],
+      ]);
+    }
+
+    const trailingPara = segments.find(
+      (s) => s.kind === 'paragraph' && s.rawText?.includes('$|x| = 5$'),
+    );
+    expect(trailingPara).toBeDefined();
+
+    const visuals = segments.filter((s) => s.kind === 'visual');
+    expect(visuals).toHaveLength(2);
+    expect(visuals[0]).toMatchObject({
+      kind: 'visual',
+      visualKind: 'svg',
+    });
+    expect(visuals[1]).toMatchObject({
+      kind: 'visual',
+      visualKind: 'chart',
+    });
+
+    const codeSeg = segments.find((s) => s.kind === 'code');
+    expect(codeSeg).toEqual({
+      kind: 'code',
+      language: 'python',
+      code: 'def heuristic(n): return abs(n - goal)',
+    });
+  });
+
+  it('upgrades parseFormattedInlines for italic, highlight colors, strikethrough, and underline while preserving bold/code/math', () => {
+    const inlines = parseFormattedInlines(
+      '**bold** *italic* ==amber== ==[green]ok== ~~old~~ <u>under</u> `code` $x^2$',
+    );
+    expect(inlines).toContainEqual({ kind: 'strong', value: 'bold' });
+    expect(inlines).toContainEqual({ kind: 'em', value: 'italic' });
+    expect(inlines).toContainEqual({ kind: 'highlight', value: 'amber', color: 'amber' });
+    expect(inlines).toContainEqual({ kind: 'highlight', value: 'ok', color: 'green' });
+    expect(inlines).toContainEqual({ kind: 'strike', value: 'old' });
+    expect(inlines).toContainEqual({ kind: 'underline', value: 'under' });
+    expect(inlines).toContainEqual({ kind: 'code', value: 'code' });
+    expect(inlines).toContainEqual({ kind: 'math', tex: 'x^2', display: false });
+  });
+});
+
+describe('LectureAssistantPanel — rich visuals, tables, inline formatting & starter button', () => {
+  it('renders the Create visual summary starter button and submits its prompt on click', async () => {
+    const onAskQuestion = vi.fn().mockResolvedValue([]);
+    const el = mountPanel({ turns: [], onAskQuestion });
+
+    const starterBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Create visual summary',
+    );
+    expect(starterBtn).toBeDefined();
+
+    await act(async () => {
+      starterBtn!.click();
+    });
+
+    expect(onAskQuestion).toHaveBeenCalledTimes(1);
+    expect(onAskQuestion.mock.calls[0]?.[0]).toBe('lec_vis');
+    expect(onAskQuestion.mock.calls[0]?.[1]).toMatch(/sơ đồ SVG|bảng so sánh/i);
+  });
+
+  it('renders highlights, italic, strike, underline, tables with math, sanitized scoped SVGs, chart SVGs, and safe malformed fallback', async () => {
+    const maliciousSvg1 = [
+      '<svg viewBox="0 0 240 120" onload="alert(1)">',
+      '<title>Path Graph 1</title>',
+      '<defs><marker id="arrow" markerWidth="10" markerHeight="10"><path d="M0,0 L10,5 L0,10 Z" /></marker></defs>',
+      '<script>window.__xss = true;</script>',
+      '<line x1="20" y1="60" x2="180" y2="60" stroke="#2563eb" marker-end="url(#arrow)" />',
+      '</svg>',
+    ].join('');
+
+    const svg2WithSameMarkerId = [
+      '<svg viewBox="0 0 240 120">',
+      '<title>Path Graph 2</title>',
+      '<defs><marker id="arrow" markerWidth="10" markerHeight="10"><path d="M0,0 L10,5 L0,10 Z" /></marker></defs>',
+      '<line x1="20" y1="60" x2="180" y2="60" stroke="#059669" marker-end="url(#arrow)" />',
+      '</svg>',
+    ].join('');
+
+    const chartJson = JSON.stringify({
+      chartType: 'bar',
+      title: 'Nodes Expanded',
+      labels: ['BFS', 'A*'],
+      series: [{ name: 'Count', values: [40, 10] }],
+    });
+
+    const richAnswer = [
+      'Key finding: ==admissible heuristic==, ==[blue]optimal path==, *italic*, ~~obsolete~~, <u>core rule</u>, \\(O(\\log n)\\), and [bad](javascript:alert(1)).',
+      '',
+      '| Method | Cost | Note |',
+      '| :--- | :---: | ---: |',
+      '| A* | $f(n)=g(n)+h(n)$ | ==[green]Best== |',
+      '',
+      '```svg',
+      maliciousSvg1,
+      '```',
+      '',
+      '```svg',
+      svg2WithSameMarkerId,
+      '```',
+      '',
+      '```chart',
+      chartJson,
+      '```',
+      '',
+      '```chart',
+      '{ broken chart json',
+      '```',
+    ].join('\n');
+
+    const turns: QaTurn[] = [
+      {
+        id: 't_u1',
+        lectureId: 'lec_vis',
+        role: 'user',
+        contentMd: 'Show me a visual comparison',
+        createdAt: 1,
+      },
+      {
+        id: 't_a1',
+        lectureId: 'lec_vis',
+        role: 'assistant',
+        contentMd: richAnswer,
+        createdAt: 2,
+      },
+    ];
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const el = mountPanel({ turns });
+
+    // Rich inline formatting (including \(...\) inline math compatibility)
+    const marks = el.querySelectorAll('mark.vn-hl');
+    expect(marks.length).toBeGreaterThanOrEqual(3);
+    expect(el.querySelector('mark.vn-hl[data-hl-color="amber"]')?.textContent).toBe(
+      'admissible heuristic',
+    );
+    expect(el.querySelector('mark.vn-hl[data-hl-color="blue"]')?.textContent).toBe('optimal path');
+    expect(el.querySelector('em')?.textContent).toBe('italic');
+    expect(el.querySelector('s')?.textContent).toBe('obsolete');
+    expect(el.querySelector('u')?.textContent).toBe('core rule');
+    expect(el.querySelector('p .katex')).not.toBeNull();
+    expect(el.querySelector('a[href^="javascript:"]')).toBeNull();
+
+    // Responsive GFM table with alignments, KaTeX math, and colored highlight inside cells
+    const table = el.querySelector('table');
+    expect(table).not.toBeNull();
+    const headerCells = table!.querySelectorAll<HTMLTableCellElement>('thead th');
+    expect(headerCells).toHaveLength(3);
+    expect(headerCells[0]!.style.textAlign).toBe('left');
+    expect(headerCells[1]!.style.textAlign).toBe('center');
+    expect(headerCells[2]!.style.textAlign).toBe('right');
+    expect(table!.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(table!.querySelector('tbody .katex')).not.toBeNull();
+    expect(table!.querySelector('tbody mark.vn-hl[data-hl-color="green"]')?.textContent).toBe(
+      'Best',
+    );
+
+    // Sanitized SVG diagrams: no <script>, no onload, and distinct scoped #arrow marker IDs
+    expect(el.querySelector('script')).toBeNull();
+    const svgStages = el.querySelectorAll('[data-qa-visual="svg"] svg');
+    expect(svgStages).toHaveLength(2);
+    expect(svgStages[0]!.hasAttribute('onload')).toBe(false);
+    const markerId1 = svgStages[0]!.querySelector('marker')?.getAttribute('id');
+    const markerId2 = svgStages[1]!.querySelector('marker')?.getAttribute('id');
+    expect(markerId1).toBeTruthy();
+    expect(markerId2).toBeTruthy();
+    expect(markerId1).not.toBe(markerId2);
+
+    // Deterministic Chart SVG rendered
+    const chartStages = el.querySelectorAll('[data-qa-visual="chart"] svg');
+    expect(chartStages).toHaveLength(1);
+    expect(chartStages[0]!.querySelectorAll('rect').length).toBeGreaterThanOrEqual(2);
+    expect(el.textContent).toContain('Nodes Expanded');
+
+    // Copy source button copies raw visual source
+    const copyBtns = Array.from(el.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy source"]'));
+    expect(copyBtns.length).toBeGreaterThanOrEqual(3);
+    await act(async () => {
+      copyBtns[0]!.click();
+    });
+    expect(writeText).toHaveBeenCalledWith(maliciousSvg1);
+    expect(copyBtns[0]!.textContent).toContain('Copied');
+
+    // Malformed chart JSON degrades safely to fallback + raw source without throwing
+    expect(el.textContent).toContain('Could not preview this visual.');
+    expect(el.textContent).toContain('{ broken chart json');
+  });
+});
+
+describe('pcTutorChat — whole-note visual protection & targeted visual edit validation', () => {
+  const smallSvg = '<svg viewBox="0 0 180 90"><title>A* Graph</title><circle cx="40" cy="45" r="14" /></svg>';
+  const smallChart = JSON.stringify({
+    chartType: 'bar',
+    title: 'Costs',
+    labels: ['A', 'B'],
+    series: [{ name: 'g', values: [3, 5] }],
+  });
+
+  it('detects explicit visual edit requests accurately without false positives on whole-note transforms', () => {
+    expect(isVisualEditRequest('Cập nhật sơ đồ SVG để thêm cạnh A->G')).toBe(true);
+    expect(isVisualEditRequest('Chỉnh sửa biểu đồ so sánh thuật toán')).toBe(true);
+    expect(isVisualEditRequest('Redraw the diagram with step labels')).toBe(true);
+    expect(isVisualEditRequest('Update the chart values for Q3')).toBe(true);
+    expect(isVisualEditRequest('Sửa hình vẽ kiến trúc hệ thống')).toBe(true);
+
+    expect(isVisualEditRequest('Translate to Vietnamese')).toBe(false);
+    expect(
+      isVisualEditRequest(
+        'Dịch toàn bộ bài ghi chú sang tiếng Việt tự nhiên, giữ nguyên công thức và thuật ngữ chuyên ngành.',
+      ),
+    ).toBe(false);
+    expect(isVisualEditRequest('Make notes concise')).toBe(false);
+    expect(isVisualEditRequest('Explain the key points covered in this session')).toBe(false);
+  });
+
+  it('stubs all svg/chart blocks as read-only on whole-note transform and rejects any LLM mutation targeting them', async () => {
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    store.saveCourse({ title: 'AI Search', colorHex: '#2563EB', glossaryHint: 'A* search' });
+    const courseId = store.getCourses()[0]!.id;
+    const lecture = store.createLecture(courseId, 'A* Lecture');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', durationMs: 120_000 });
+
+    expect(smallSvg.length).toBeLessThan(200);
+    expect(smallChart.length).toBeLessThan(200);
+
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'blk_text', lectureId: lecture.id, sortKey: 'a0001', type: 'paragraph', contentMd: 'A* expands nodes by lowest f(n) value.' }),
+      makeBlock({ id: 'blk_svg', lectureId: lecture.id, sortKey: 'a0002', type: 'code', codeLang: 'svg', contentMd: smallSvg }),
+      makeBlock({ id: 'blk_chart', lectureId: lecture.id, sortKey: 'a0003', type: 'code', codeLang: 'chart', contentMd: smallChart }),
+    ]);
+
+    // Verify buildTutorRequest stubs BOTH small visuals and keeps buildTutorMessages backward-compatible
+    const req = buildTutorRequest({
+      courseTitle: 'AI Search',
+      glossaryHint: 'A* search',
+      lectureTitle: lecture.title,
+      lectureStatus: lecture.status,
+      blocks: store.getBlocks(lecture.id),
+      recentTranscripts: [],
+      priorTurns: [],
+      question: 'Translate to Vietnamese',
+    });
+    expect(req.readOnlyVisualIds.has('blk_svg')).toBe(true);
+    expect(req.readOnlyVisualIds.has('blk_chart')).toBe(true);
+    expect(req.messages[0]!.content).toContain('[Visual (svg, read-only): A* Graph]');
+    expect(req.messages[0]!.content).toContain('[Visual (chart, read-only): Costs]');
+    expect(req.messages[0]!.content).not.toContain('<circle cx=');
+    expect(
+      buildTutorMessages({
+        courseTitle: 'AI Search',
+        glossaryHint: 'A* search',
+        lectureTitle: lecture.title,
+        lectureStatus: lecture.status,
+        blocks: store.getBlocks(lecture.id),
+        recentTranscripts: [],
+        priorTurns: [],
+        question: 'Translate to Vietnamese',
+      }),
+    ).toEqual(req.messages);
+
+    // Run full QA turn where a misbehaving LLM tries to overwrite, append_lines, and retract the read-only visuals
+    let capturedPrompt = '';
+    await runLiveLectureQaTurn({
+      store,
+      lectureId: lecture.id,
+      question: 'Translate to Vietnamese',
+      recentTranscripts: [],
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockImplementation(async (_s, msgs: readonly TutorChatMessage[]) => {
+          capturedPrompt = msgs[0]!.content;
+          return {
+            answerMd: JSON.stringify({
+              reply_md: 'Đã dịch ghi chú sang tiếng Việt.',
+              edit_summary: 'Translated notes to Vietnamese',
+              ops: [
+                {
+                  op: 'update_block',
+                  target_id: 'blk_text',
+                  type: 'paragraph',
+                  content_md: 'Thuật toán A* mở rộng các nút theo giá trị f(n) nhỏ nhất.',
+                },
+                {
+                  op: 'update_block',
+                  target_id: 'blk_svg',
+                  type: 'code',
+                  code_lang: 'svg',
+                  content_md: '[Visual (svg, read-only): A* Graph]',
+                },
+                {
+                  op: 'append_lines',
+                  target_id: 'blk_svg',
+                  appended_md: 'corrupted tail',
+                },
+                {
+                  op: 'retract_block',
+                  target_id: 'blk_chart',
+                },
+              ],
+            }),
+            latencyMs: 50,
+          };
+        }),
+      },
+    });
+
+    expect(capturedPrompt).toContain('[Visual (svg, read-only): A* Graph]');
+    expect(capturedPrompt).toContain('[Visual (chart, read-only): Costs]');
+
+    const after = store.getBlocks(lecture.id);
+    expect(after.find((b) => b.id === 'blk_text')?.contentMd).toBe(
+      'Thuật toán A* mở rộng các nút theo giá trị f(n) nhỏ nhất.',
+    );
+    expect(after.find((b) => b.id === 'blk_svg')?.contentMd).toBe(smallSvg);
+    expect(after.find((b) => b.id === 'blk_svg')?.status).toBe('stable');
+    expect(after.find((b) => b.id === 'blk_chart')?.contentMd).toBe(smallChart);
+    expect(after.find((b) => b.id === 'blk_chart')?.status).toBe('stable');
+  });
+
+  it('excludes all svg/chart blocks from multi-batch whole-note transform slices and guards them against rogue ops', async () => {
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    store.saveCourse({ title: 'AI Search', colorHex: '#2563EB', glossaryHint: '' });
+    const courseId = store.getCourses()[0]!.id;
+    const lecture = store.createLecture(courseId, 'Long A* Session');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', durationMs: 300_000 });
+
+    const blocks: NoteBlock[] = [
+      ...Array.from({ length: 12 }, (_, idx) =>
+        makeBlock({
+          id: `blk_p_${idx + 1}`,
+          lectureId: lecture.id,
+          sortKey: `a${String(idx + 1).padStart(4, '0')}`,
+          type: 'paragraph',
+          contentMd: `English note section ${idx + 1} explaining heuristic search properties.`,
+        }),
+      ),
+      makeBlock({
+        id: 'blk_batch_svg',
+        lectureId: lecture.id,
+        sortKey: 'a0013',
+        type: 'code',
+        codeLang: 'svg',
+        contentMd: smallSvg,
+      }),
+      makeBlock({
+        id: 'blk_batch_chart',
+        lectureId: lecture.id,
+        sortKey: 'a0014',
+        type: 'code',
+        codeLang: 'chart',
+        contentMd: smallChart,
+      }),
+    ];
+    store.setBlocks(lecture.id, blocks);
+
+    const seenSystemPrompts: string[] = [];
+    await runLiveLectureQaTurn({
+      store,
+      lectureId: lecture.id,
+      question: 'Dịch toàn bộ bài ghi chú sang tiếng Việt',
+      recentTranscripts: [],
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockImplementation(async (_s, msgs: readonly TutorChatMessage[]) => {
+          const sys = msgs[0]!.content;
+          seenSystemPrompts.push(sys);
+          const ids = Array.from(sys.matchAll(/"id":"(blk_[^"]+)"/g)).map((m) => m[1]!);
+          return {
+            answerMd: JSON.stringify({
+              reply_md: 'Đã dịch xong.',
+              edit_summary: 'Translated notes to Vietnamese',
+              ops: [
+                ...ids.map((id) => ({
+                  op: 'update_block',
+                  target_id: id,
+                  type: 'paragraph',
+                  content_md: `Bản dịch tiếng Việt của ${id}.`,
+                })),
+                // Rogue attempt to destroy visuals during batch transform
+                {
+                  op: 'update_block',
+                  target_id: 'blk_batch_svg',
+                  type: 'code',
+                  code_lang: 'svg',
+                  content_md: 'corrupted',
+                },
+                {
+                  op: 'retract_block',
+                  target_id: 'blk_batch_chart',
+                },
+              ],
+            }),
+            latencyMs: 40,
+          };
+        }),
+      },
+    });
+
+    expect(seenSystemPrompts.length).toBeGreaterThanOrEqual(2);
+    for (const sys of seenSystemPrompts) {
+      expect(sys).not.toContain('blk_batch_svg');
+      expect(sys).not.toContain('blk_batch_chart');
+    }
+
+    const after = store.getBlocks(lecture.id);
+    expect(after.find((b) => b.id === 'blk_p_1')?.contentMd).toBe('Bản dịch tiếng Việt của blk_p_1.');
+    expect(after.find((b) => b.id === 'blk_p_12')?.contentMd).toBe('Bản dịch tiếng Việt của blk_p_12.');
+    expect(after.find((b) => b.id === 'blk_batch_svg')?.contentMd).toBe(smallSvg);
+    expect(after.find((b) => b.id === 'blk_batch_chart')?.contentMd).toBe(smallChart);
+    expect(after.find((b) => b.id === 'blk_batch_chart')?.status).toBe('stable');
+  });
+
+  it('stubs >600-char visual blocks during normal Q&A and rejects rogue mutations against them while leaving <=600-char visuals readable', async () => {
+    const largeSvg = `<svg viewBox="0 0 640 340"><title>Huge Diagram</title>${'<rect x="10" y="10" width="20" height="20" />'.repeat(20)}</svg>`;
+    expect(largeSvg.length).toBeGreaterThan(600);
+
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    store.saveCourse({ title: 'Systems', colorHex: '#2563EB', glossaryHint: '' });
+    const courseId = store.getCourses()[0]!.id;
+    const lecture = store.createLecture(courseId, 'Architecture');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', durationMs: 60_000 });
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'blk_small_svg', lectureId: lecture.id, sortKey: 'a0001', type: 'code', codeLang: 'svg', contentMd: smallSvg }),
+      makeBlock({ id: 'blk_big_svg', lectureId: lecture.id, sortKey: 'a0002', type: 'code', codeLang: 'svg', contentMd: largeSvg }),
+    ]);
+
+    const req = buildTutorRequest({
+      courseTitle: 'Systems',
+      glossaryHint: '',
+      lectureTitle: 'Architecture',
+      lectureStatus: 'COMPLETED',
+      blocks: store.getBlocks(lecture.id),
+      recentTranscripts: [],
+      priorTurns: [],
+      question: 'Explain the key points covered in this session.',
+    });
+
+    expect(req.readOnlyVisualIds.has('blk_big_svg')).toBe(true);
+    expect(req.readOnlyVisualIds.has('blk_small_svg')).toBe(false);
+    expect(req.messages[0]!.content).toContain('[Visual (svg, read-only): Huge Diagram]');
+    expect(req.messages[0]!.content).toContain('<circle cx=');
+
+    await runLiveLectureQaTurn({
+      store,
+      lectureId: lecture.id,
+      question: 'Add a brief summary paragraph at the end.',
+      recentTranscripts: [],
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockResolvedValue({
+          answerMd: JSON.stringify({
+            reply_md: 'Added summary.',
+            ops: [
+              {
+                op: 'update_block',
+                target_id: 'blk_big_svg',
+                type: 'code',
+                code_lang: 'svg',
+                content_md: '[Visual (svg, read-only): Huge Diagram]',
+              },
+              {
+                op: 'append_block',
+                type: 'paragraph',
+                content_md: 'Summary of key architectural points.',
+              },
+            ],
+          }),
+          latencyMs: 30,
+        }),
+      },
+    });
+
+    const after = store.getBlocks(lecture.id);
+    expect(after.find((b) => b.id === 'blk_big_svg')?.contentMd).toBe(largeSvg);
+    expect(after.some((b) => b.contentMd === 'Summary of key architectural points.')).toBe(true);
+  });
+
+  it('sends full SVG on targeted visual edit, commits valid updated SVG, and rejects broken SVG/chart mutations', async () => {
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    store.saveCourse({ title: 'AI Search', colorHex: '#2563EB', glossaryHint: 'A*' });
+    const courseId = store.getCourses()[0]!.id;
+    const lecture = store.createLecture(courseId, 'Graph Search');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', durationMs: 120_000 });
+
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'blk_svg', lectureId: lecture.id, sortKey: 'a0001', type: 'code', codeLang: 'svg', contentMd: smallSvg }),
+      makeBlock({ id: 'blk_chart', lectureId: lecture.id, sortKey: 'a0002', type: 'code', codeLang: 'chart', contentMd: smallChart }),
+    ]);
+
+    // 1. Malformed SVG & malformed Chart JSON must be rejected before mutating blocks
+    let capturedPrompt = '';
+    const badTurns = await runLiveLectureQaTurn({
+      store,
+      lectureId: lecture.id,
+      question: 'Cập nhật sơ đồ SVG để thêm cạnh A->G',
+      recentTranscripts: [],
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockImplementation(async (_s, msgs: readonly TutorChatMessage[]) => {
+          capturedPrompt = msgs[0]!.content;
+          return {
+            answerMd: JSON.stringify({
+              reply_md: 'Attempted to update visual.',
+              ops: [
+                {
+                  op: 'update_block',
+                  target_id: 'blk_svg',
+                  type: 'code',
+                  code_lang: 'svg',
+                  content_md: 'not valid svg',
+                },
+                {
+                  op: 'update_block',
+                  target_id: 'blk_chart',
+                  type: 'code',
+                  code_lang: 'chart',
+                  content_md: '{not valid json',
+                },
+                {
+                  op: 'append_block',
+                  type: 'code',
+                  code_lang: 'svg',
+                  content_md: '<svg viewBox="0 0 100 100"><script>alert(1)</script></svg>',
+                },
+              ],
+            }),
+            latencyMs: 35,
+          };
+        }),
+      },
+    });
+
+    // Full SVG source was sent to LLM because isVisualEditRequest is true
+    expect(capturedPrompt).toContain('<circle cx=');
+    // Neither block was corrupted and script-only SVG append was rejected
+    expect(store.getBlocks(lecture.id)).toHaveLength(2);
+    expect(store.getBlocks(lecture.id).find((b) => b.id === 'blk_svg')?.contentMd).toBe(smallSvg);
+    expect(store.getBlocks(lecture.id).find((b) => b.id === 'blk_chart')?.contentMd).toBe(smallChart);
+    expect(badTurns.at(-1)?.appliedEdit).toBeUndefined();
+
+    // 2. Valid updated SVG commits cleanly (even if LLM omits code_lang on update_block)
+    const updatedSvg =
+      "<svg viewBox='0 0 240 120'><title>A* Graph Updated</title><circle cx='40' cy='60' r='14' /><line x1='54' y1='60' x2='180' y2='60' stroke='#2563eb' /><circle cx='194' cy='60' r='14' /></svg>";
+    const goodTurns = await runLiveLectureQaTurn({
+      store,
+      lectureId: lecture.id,
+      question: 'Cập nhật sơ đồ SVG để thêm cạnh A->G',
+      recentTranscripts: [],
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockResolvedValue({
+          answerMd: JSON.stringify({
+            reply_md: 'Đã cập nhật sơ đồ SVG với cạnh A->G.',
+            edit_summary: 'Updated A* SVG diagram',
+            ops: [
+              {
+                op: 'update_block',
+                target_id: 'blk_svg',
+                type: 'code',
+                content_md: updatedSvg,
+              },
+            ],
+          }),
+          latencyMs: 40,
+        }),
+      },
+    });
+
+    const updatedBlock = store.getBlocks(lecture.id).find((b) => b.id === 'blk_svg')!;
+    expect(updatedBlock.contentMd).toBe(updatedSvg);
+    expect(updatedBlock.codeLang).toBe('svg');
+    expect(goodTurns.at(-1)?.appliedEdit?.changedCount).toBe(1);
+  });
+
+  it('appends a new SVG diagram cleanly without merging it into a trailing SVG block', async () => {
+    const storage = createMemoryStorage();
+    const store = new PcNotebookStore({ storage });
+    store.saveCourse({ title: 'AI Search', colorHex: '#2563EB', glossaryHint: '' });
+    const courseId = store.getCourses()[0]!.id;
+    const lecture = store.createLecture(courseId, 'Multiple Diagrams');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', durationMs: 60_000 });
+
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'blk_svg_1', lectureId: lecture.id, sortKey: 'a0001', type: 'code', codeLang: 'svg', contentMd: smallSvg }),
+    ]);
+
+    const secondSvg =
+      "<svg viewBox='0 0 200 100'><title>Second Diagram</title><rect x='20' y='20' width='80' height='40' /></svg>";
+
+    await runLiveLectureQaTurn({
+      store,
+      lectureId: lecture.id,
+      question: 'Tạo thêm một sơ đồ SVG minh họa cây tìm kiếm rồi chèn vào cuối ghi chú.',
+      recentTranscripts: [],
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockResolvedValue({
+          answerMd: JSON.stringify({
+            reply_md: 'Đã thêm sơ đồ SVG mới vào cuối ghi chú.',
+            ops: [
+              {
+                op: 'append_block',
+                type: 'code',
+                code_lang: 'svg',
+                content_md: secondSvg,
+              },
+            ],
+          }),
+          latencyMs: 30,
+        }),
+      },
+    });
+
+    const blocks = store.getBlocks(lecture.id);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]!.contentMd).toBe(smallSvg);
+    expect(blocks[1]!.contentMd).toBe(secondSvg);
+    expect(blocks[1]!.codeLang).toBe('svg');
+  });
+});
