@@ -258,8 +258,9 @@ export function TopCourseStrip({
         <div
           role="region"
           aria-label="Search results"
-          className="absolute right-4 top-[54px] max-h-[68dvh] w-[368px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-xl p-2.5"
+          className="absolute right-4 top-[54px] w-[368px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-xl p-2.5"
           style={{
+            maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.68)',
             zIndex: 'var(--z-popover)',
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-hairline)',

@@ -50,9 +50,12 @@ export interface BridgeState {
   refinementStatus: RefinementStatus;
 }
 
+const IS_DEV_OR_TEST_BUILD =
+  import.meta.env.DEV || import.meta.env.MODE === 'test';
+
 const INITIAL_SETTINGS: AppSettings = {
-  baseUrl: 'http://127.0.0.1:8045/v1',
-  apiKey: 'sk-test',
+  baseUrl: IS_DEV_OR_TEST_BUILD ? 'http://127.0.0.1:8045/v1' : '',
+  apiKey: IS_DEV_OR_TEST_BUILD ? 'sk-test' : '',
   liveModel: 'gemini-4-hydrogen-low',
   consolidatorModel: 'gemini-4-hydrogen-medium',
   cfAccessClientId: '',

@@ -26,6 +26,220 @@ function mirrorDistBundle(): Plugin {
   };
 }
 
+const BLOCKED_METADATA_HOSTS = new Set([
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  '192.0.0.192',
+  'fd00:ec2::254',
+]);
+
+const BLOCKED_METADATA_SUFFIXES = [
+  '.metadata.google.internal',
+  '.metadata.goog',
+  '.ec2.internal',
+  '.metadata.internal',
+];
+
+function parseIpv4TailToGroups(ipv4: string): [number, number] | null {
+  const parts = ipv4.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number.parseInt(part, 10);
+    if (n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return [((octets[0]! << 8) | octets[1]!) >>> 0, ((octets[2]! << 8) | octets[3]!) >>> 0];
+}
+
+function expandIpv6Groups(rawHost: string): number[] | null {
+  if (!rawHost.includes(':')) return null;
+  const doubleColonParts = rawHost.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegmentList = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]!;
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const ipv4Groups = parseIpv4TailToGroups(token);
+        if (!ipv4Groups) return null;
+        out.push(ipv4Groups[0], ipv4Groups[1]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSegmentList(doubleColonParts[0] ?? '');
+  if (!left) return null;
+  if (doubleColonParts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSegmentList(doubleColonParts[1] ?? '');
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function extractEmbeddedIpv4FromIpv6(groups: readonly number[]): string | null {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  // IPv4-mapped ::ffff:0:0/96
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return groupsToIpv4(g6, g7);
+  }
+  // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return groupsToIpv4(g6, g7);
+  }
+  // IPv4-compatible ::/96 (excluding ::1 loopback and :: unspecified)
+  if (
+    g0 === 0 &&
+    g1 === 0 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0 &&
+    (g6 !== 0 || g7 > 1)
+  ) {
+    return groupsToIpv4(g6, g7);
+  }
+  // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return groupsToIpv4(g6, g7);
+  }
+  // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) {
+    return groupsToIpv4(g6, g7);
+  }
+  // 6to4 prefix 2002::/16 (embeds IPv4 in groups 1..2)
+  if (g0 === 0x2002) {
+    return groupsToIpv4(g1, g2);
+  }
+  return null;
+}
+
+function isBlockedIpv4Host(ipv4: string): boolean {
+  if (BLOCKED_METADATA_HOSTS.has(ipv4)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(ipv4)) return true;
+  if (/^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ipv4)) return true;
+  return false;
+}
+
+function isBlockedMetadataOrLinkLocalHost(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  if (BLOCKED_METADATA_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return isBlockedIpv4Host(host);
+  }
+  const ipv6Groups = expandIpv6Groups(host);
+  if (ipv6Groups) {
+    const allZero = ipv6Groups.every((g) => g === 0);
+    if (allZero) return true;
+    const g0 = ipv6Groups[0]!;
+    // Link-local fe80::/10 and deprecated site-local fec0::/10
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
+    // AWS IPv6 IMDS fd00:ec2::254
+    if (
+      g0 === 0xfd00 &&
+      ipv6Groups[1] === 0x0ec2 &&
+      ipv6Groups[2] === 0 &&
+      ipv6Groups[3] === 0 &&
+      ipv6Groups[4] === 0 &&
+      ipv6Groups[5] === 0 &&
+      ipv6Groups[6] === 0 &&
+      ipv6Groups[7] === 0x0254
+    ) {
+      return true;
+    }
+    const embeddedIpv4 = extractEmbeddedIpv4FromIpv6(ipv6Groups);
+    if (embeddedIpv4 && isBlockedIpv4Host(embeddedIpv4)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isAllowedProxyRequestOrigin(headers?: IncomingMessage['headers']): boolean {
+  if (!headers) return true;
+  const rawSecFetchSite = headers['sec-fetch-site'];
+  const secFetchSite = Array.isArray(rawSecFetchSite)
+    ? (rawSecFetchSite[0] ?? '')
+    : (rawSecFetchSite ?? '');
+  if (secFetchSite.toLowerCase().trim() === 'cross-site') {
+    return false;
+  }
+  const rawOrigin = headers.origin;
+  const origin = Array.isArray(rawOrigin) ? (rawOrigin[0] ?? '') : (rawOrigin ?? '');
+  if (!origin.trim()) {
+    return true;
+  }
+  try {
+    const parsedOrigin = new URL(origin.trim());
+    if (parsedOrigin.protocol !== 'http:') {
+      return false;
+    }
+    const host = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export type ProxyUrlValidationResult =
+  | { ok: true; url: string }
+  | { ok: false; status: 400 | 403; error: string };
+
+export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationResult {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (isBlockedMetadataOrLinkLocalHost(parsed.hostname)) {
+    return { ok: false, status: 403, error: 'Target host is not allowed' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
 export function handleAiProxyRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -34,6 +248,13 @@ export function handleAiProxyRequest(
 ): void {
   if (req.url !== '/__ai_proxy' || req.method !== 'POST') {
     next();
+    return;
+  }
+  if (!isAllowedProxyRequestOrigin(req.headers)) {
+    res.statusCode = 403;
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('x-voicenote-proxy', '1');
+    res.end(JSON.stringify({ error: 'Cross-site proxy requests are not allowed' }));
     return;
   }
   const abortController = new AbortController();
@@ -59,16 +280,19 @@ export function handleAiProxyRequest(
           headers?: Record<string, string>;
           body?: string;
         };
-        if (!parsed.targetUrl || !/^https?:\/\//i.test(parsed.targetUrl)) {
-          res.statusCode = 400;
+        const validation = validateAiProxyTargetUrl(parsed.targetUrl);
+        if (!validation.ok) {
+          res.statusCode = validation.status;
+          res.setHeader('Content-Type', 'application/json');
           res.setHeader('x-voicenote-proxy', '1');
-          res.end(JSON.stringify({ error: 'Invalid target URL' }));
+          res.end(JSON.stringify({ error: validation.error }));
           return;
         }
-        const upstream = await fetchImpl(parsed.targetUrl, {
+        const upstream = await fetchImpl(validation.url, {
           method: 'POST',
           headers: parsed.headers ?? { 'Content-Type': 'application/json' },
           body: parsed.body ?? '{}',
+          redirect: 'manual',
           signal: abortController.signal,
         });
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
@@ -115,13 +339,20 @@ export function handleAiProxyRequest(
   });
 }
 
-function pcAiProxyPlugin(): Plugin {
+export function isPreviewAiProxyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.E2E_ALLOW_LOCAL_AI_PROXY === '1';
+}
+
+export function pcAiProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
   return {
     name: 'voicenote-pc-ai-proxy',
     configureServer(server) {
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
     configurePreviewServer(server) {
+      if (!isPreviewAiProxyEnabled(env)) {
+        return;
+      }
       server.middlewares.use((req, res, next) => handleAiProxyRequest(req, res, next));
     },
   };

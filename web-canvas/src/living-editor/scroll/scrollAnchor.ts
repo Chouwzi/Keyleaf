@@ -6,11 +6,14 @@ export interface ScrollAnchorOptions {
   onSaveAnchor?: (blockId: string | null) => void;
 }
 
+const SCROLLEND_FALLBACK_IDLE_MS = 180;
+
 export class ScrollAnchorController {
   private readonly scrollEl: HTMLElement;
   private readonly contentEl: HTMLElement | null;
   private readonly onPinnedChange: (pinned: boolean) => void;
   private readonly onSaveAnchor?: (blockId: string | null) => void;
+  private readonly supportsScrollEnd: boolean;
   private liveMode: boolean;
   private pinned = true;
   private followingBottom = false;
@@ -18,6 +21,7 @@ export class ScrollAnchorController {
   private lastSmoothScrollTop = 0;
   private lastSmoothRetargetAt = 0;
   private smoothScrollTimerId: ReturnType<typeof setTimeout> | null = null;
+  private scrollEndFallbackTimerId: ReturnType<typeof setTimeout> | null = null;
   private programmaticScrollTarget: number | null = null;
   private programmaticRafId: number | null = null;
   private programmaticTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -34,6 +38,7 @@ export class ScrollAnchorController {
     this.liveMode = options.liveMode ?? true;
     this.onPinnedChange = options.onPinnedChange;
     this.onSaveAnchor = options.onSaveAnchor;
+    this.supportsScrollEnd = typeof window !== 'undefined' && 'onscrollend' in window;
     this.scrollEl.addEventListener('scroll', this.handleScroll, { passive: true });
     this.scrollEl.addEventListener('scrollend', this.handleScrollEnd, { passive: true });
     this.scrollEl.addEventListener('wheel', this.handleWheel, { passive: true });
@@ -227,6 +232,7 @@ export class ScrollAnchorController {
         return;
       }
       this.lastSmoothScrollTop = Math.max(this.lastSmoothScrollTop, currentTop);
+      this.scheduleScrollEndFallback();
       return;
     }
     if (this.programmaticScrollTarget !== null) {
@@ -311,7 +317,7 @@ export class ScrollAnchorController {
     this.smoothScrollTimerId = setTimeout(() => {
       this.smoothScrollTimerId = null;
       if (!this.smoothScrollingToBottom) return;
-      this.smoothScrollingToBottom = false;
+      this.clearSmoothScroll();
       if (!this.liveMode) return;
       const distFromBottom =
         this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
@@ -322,11 +328,29 @@ export class ScrollAnchorController {
         this.onPinnedChange(nextPinned);
       }
     }, 1500);
+    this.scheduleScrollEndFallback();
+  }
+
+  private scheduleScrollEndFallback(): void {
+    if (this.supportsScrollEnd || !this.smoothScrollingToBottom) return;
+    this.clearScrollEndFallbackTimer();
+    this.scrollEndFallbackTimerId = setTimeout(() => {
+      this.scrollEndFallbackTimerId = null;
+      this.handleScrollEnd();
+    }, SCROLLEND_FALLBACK_IDLE_MS);
+  }
+
+  private clearScrollEndFallbackTimer(): void {
+    if (this.scrollEndFallbackTimerId !== null) {
+      clearTimeout(this.scrollEndFallbackTimerId);
+      this.scrollEndFallbackTimerId = null;
+    }
   }
 
   private clearSmoothScroll(): void {
     this.smoothScrollingToBottom = false;
     this.clearSmoothScrollTimer();
+    this.clearScrollEndFallbackTimer();
   }
 
   private clearSmoothScrollTimer(): void {

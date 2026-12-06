@@ -41,6 +41,15 @@ export default defineConfig({
         viewport: { width: 780, height: 1244 },
       },
     },
+    {
+      name: 'webkit-mobile',
+      use: {
+        browserName: 'webkit',
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      },
+    },
   ],
   webServer: {
     command: 'bun run preview',

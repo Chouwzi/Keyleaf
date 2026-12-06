@@ -4,7 +4,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { handleAiProxyRequest } from '../../../vite.config';
+import {
+  handleAiProxyRequest,
+  isAllowedProxyRequestOrigin,
+  pcAiProxyPlugin,
+  validateAiProxyTargetUrl,
+} from '../../../vite.config';
 import {
   extractVisualTitle,
   formatLectureMarkdown,
@@ -136,6 +141,121 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
 
     await vi.waitFor(() => expect(writtenChunks.join('')).toContain('"OK"'));
     expect(headers.get('x-voicenote-proxy')).toBe('1');
+  });
+
+  it('rejects non-http(s) schemes, embedded credentials, and cloud metadata/link-local hosts without calling fetch', async () => {
+    const blockedSchemes = [
+      'file:///etc/passwd',
+      'ftp://example.com/v1',
+      'gopher://127.0.0.1:6379/_INFO',
+      'javascript:alert(1)',
+      'https://user:secret@api.openai.com/v1/chat/completions',
+    ];
+    for (const url of blockedSchemes) {
+      expect(validateAiProxyTargetUrl(url).ok, `Expected scheme/creds rejected: ${url}`).toBe(false);
+      const fakeFetch = vi.fn();
+      const { reqEmitter, req, res, state } = makeMockProxyPair();
+      handleAiProxyRequest(req, res, vi.fn(), fakeFetch as unknown as typeof fetch);
+      reqEmitter.emit('data', Buffer.from(JSON.stringify({ targetUrl: url })));
+      reqEmitter.emit('end');
+      await vi.waitFor(() => expect(state.resEnded).toBe(true));
+      expect(res.statusCode).toBe(400);
+      expect(fakeFetch).not.toHaveBeenCalled();
+    }
+
+    const blockedHosts = [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://169.254.170.2/v2/credentials',
+      'http://0xa9fea9fe/latest/meta-data/',
+      'http://2852039166/latest/meta-data/',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[::ffff:0:169.254.169.254]/latest/meta-data/',
+      'http://[::169.254.169.254]/latest/meta-data/',
+      'http://[64:ff9b::169.254.169.254]/latest/meta-data/',
+      'http://[64:ff9b:1::169.254.169.254]/latest/meta-data/',
+      'http://[2002:a9fe:a9fe::1]/latest/meta-data/',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://[fec0::1]/v1',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://metadata.google.internal../computeMetadata/v1/',
+      'http://sub.metadata.google.internal/computeMetadata/v1/',
+      'http://metadata.goog/computeMetadata/v1/',
+      'http://foo.metadata.goog/computeMetadata/v1/',
+      'http://foo.instance-data.ec2.internal/latest/meta-data/',
+      'http://100.100.100.200/latest/meta-data/',
+      'http://192.0.0.192/opc/v2/instance/',
+      'http://[fe80::1]/v1',
+      'http://0.0.0.0:8045/v1/chat/completions',
+    ];
+    for (const url of blockedHosts) {
+      expect(validateAiProxyTargetUrl(url).ok, `Expected metadata host rejected: ${url}`).toBe(false);
+      const fakeFetch = vi.fn();
+      const { reqEmitter, req, res, state } = makeMockProxyPair();
+      handleAiProxyRequest(req, res, vi.fn(), fakeFetch as unknown as typeof fetch);
+      reqEmitter.emit('data', Buffer.from(JSON.stringify({ targetUrl: url })));
+      reqEmitter.emit('end');
+      await vi.waitFor(() => expect(state.resEnded).toBe(true));
+      expect(res.statusCode).toBe(403);
+      expect(fakeFetch).not.toHaveBeenCalled();
+    }
+
+    expect(validateAiProxyTargetUrl('http://127.0.0.1:8045/v1/chat/completions').ok).toBe(true);
+    expect(validateAiProxyTargetUrl('http://[::1]:8045/v1/chat/completions').ok).toBe(true);
+    expect(validateAiProxyTargetUrl('https://api.openai.com/v1/chat/completions').ok).toBe(true);
+
+    // Cross-site CSRF->SSRF guard via Origin / Sec-Fetch-Site headers
+    expect(isAllowedProxyRequestOrigin(undefined)).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin' })).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ origin: 'http://localhost:4173', 'sec-fetch-site': 'same-origin' })).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ origin: 'http://[::1]:5173' })).toBe(true);
+    expect(isAllowedProxyRequestOrigin({ 'sec-fetch-site': 'cross-site' })).toBe(false);
+    expect(isAllowedProxyRequestOrigin({ origin: 'https://evil.example' })).toBe(false);
+    expect(isAllowedProxyRequestOrigin({ origin: 'null' })).toBe(false);
+
+    const crossSiteCases: Array<Record<string, string>> = [
+      { 'sec-fetch-site': 'cross-site', origin: 'http://127.0.0.1:5173' },
+      { origin: 'https://attacker.example' },
+      { origin: 'null' },
+    ];
+    for (const reqHeaders of crossSiteCases) {
+      const fakeFetch = vi.fn();
+      const { req, res, state } = makeMockProxyPair();
+      (req as unknown as { headers: Record<string, string> }).headers = reqHeaders;
+      handleAiProxyRequest(req, res, vi.fn(), fakeFetch as unknown as typeof fetch);
+      expect(state.resEnded).toBe(true);
+      expect(res.statusCode).toBe(403);
+      expect(fakeFetch).not.toHaveBeenCalled();
+    }
+  });
+
+  it('mounts /__ai_proxy in dev configureServer and gates configurePreviewServer behind E2E_ALLOW_LOCAL_AI_PROXY=1', () => {
+    const devUse = vi.fn();
+    const previewDisabledUse = vi.fn();
+    const previewNonOneUse = vi.fn();
+    const previewEnabledUse = vi.fn();
+
+    const invokeHook = (hook: unknown, use: ReturnType<typeof vi.fn>) => {
+      const fn =
+        typeof hook === 'function'
+          ? hook
+          : (hook as { handler?: (...args: unknown[]) => void } | undefined)?.handler;
+      fn?.({ middlewares: { use } });
+    };
+
+    const defaultPlugin = pcAiProxyPlugin({});
+    invokeHook(defaultPlugin.configureServer, devUse);
+    invokeHook(defaultPlugin.configurePreviewServer, previewDisabledUse);
+
+    const nonOnePlugin = pcAiProxyPlugin({ E2E_ALLOW_LOCAL_AI_PROXY: 'true' });
+    invokeHook(nonOnePlugin.configurePreviewServer, previewNonOneUse);
+
+    const optInPlugin = pcAiProxyPlugin({ E2E_ALLOW_LOCAL_AI_PROXY: '1' });
+    invokeHook(optInPlugin.configurePreviewServer, previewEnabledUse);
+
+    expect(devUse).toHaveBeenCalledTimes(1);
+    expect(previewDisabledUse).not.toHaveBeenCalled();
+    expect(previewNonOneUse).not.toHaveBeenCalled();
+    expect(previewEnabledUse).toHaveBeenCalledTimes(1);
   });
 });
 

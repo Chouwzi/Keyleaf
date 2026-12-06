@@ -97,10 +97,11 @@ export function CustomDialog({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
         className={cn(
-          'flex max-h-[90dvh] w-full flex-col rounded-xl outline-none',
+          'flex w-full flex-col rounded-xl outline-none',
           maxWidthClass,
         )}
         style={{
+          maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.9)',
           backgroundColor: 'var(--bg-elevated)',
           color: 'var(--text-primary)',
           border: '1px solid var(--border-hairline)',

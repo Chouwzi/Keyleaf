@@ -115,7 +115,7 @@
 html,
 body,
 #root {
-  height: 100dvh;
+  height: var(--vn-viewport-height, 100dvh);
   margin: 0;
   overflow: hidden;
   background-color: var(--bg-canvas);
@@ -138,6 +138,14 @@ button,
 [role="option"],
 [role="combobox"] {
   touch-action: manipulation;
+}
+
+/* Prevent iOS WKWebView/Safari focus auto-zoom on compact/touch inputs without blocking pinch-zoom */
+@media (max-width: 959px), (pointer: coarse) {
+  input,
+  textarea {
+    font-size: 1rem;
+  }
 }
 
 .tabular-nums {
