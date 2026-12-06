@@ -276,6 +276,90 @@
       }
     },
     {
+      "id": "hydrate_state_redacted_vault",
+      "payloadModel": "HydrateStatePayload",
+      "envelope": {
+        "type": "HydrateState",
+        "requestId": "req_hydrate_redacted",
+        "payload": {
+          "courses": [],
+          "activeCourseId": null,
+          "lectures": [],
+          "activeLectureId": null,
+          "blocks": [],
+          "revision": 0,
+          "theme": "dark",
+          "settings": {
+            "baseUrl": "https://notes.example.com/v1",
+            "apiKey": "",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "svc-client-id",
+            "cfAccessClientSecret": "",
+            "theme": "dark",
+            "hasApiKey": true,
+            "hasCfAccess": true,
+            "vaultStatus": "ok"
+          },
+          "audioStatus": {
+            "lectureId": null,
+            "captureState": "IDLE",
+            "elapsedMs": 0,
+            "rmsDb": -60.5,
+            "pendingChunks": 0,
+            "isSilenced": false
+          },
+          "permissions": {
+            "microphoneGranted": true,
+            "notificationsGranted": true,
+            "batteryUnrestricted": false
+          }
+        }
+      }
+    },
+    {
+      "id": "hydrate_state_corrupted_vault",
+      "payloadModel": "HydrateStatePayload",
+      "envelope": {
+        "type": "HydrateState",
+        "requestId": null,
+        "payload": {
+          "courses": [],
+          "activeCourseId": null,
+          "lectures": [],
+          "activeLectureId": null,
+          "blocks": [],
+          "revision": 0,
+          "theme": "light",
+          "settings": {
+            "baseUrl": "https://notes.example.com/v1",
+            "apiKey": "",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "",
+            "cfAccessClientSecret": "",
+            "theme": "light",
+            "hasApiKey": false,
+            "hasCfAccess": false,
+            "vaultStatus": "corrupted"
+          },
+          "audioStatus": {
+            "lectureId": null,
+            "captureState": "IDLE",
+            "elapsedMs": 0,
+            "rmsDb": -60.5,
+            "pendingChunks": 0,
+            "isSilenced": false
+          },
+          "permissions": {
+            "microphoneGranted": false,
+            "notificationsGranted": false,
+            "batteryUnrestricted": false
+          }
+        }
+      }
+    },
+    {
       "id": "apply_patch_ops_all_four_deltas",
       "payloadModel": "ApplyPatchOpsPayload",
       "envelope": {
@@ -576,6 +660,26 @@
           "kind": "microphone"
         }
       }
+    },
+    {
+      "id": "web_save_settings_partial_clear",
+      "envelope": {
+        "type": "SaveSettings",
+        "requestId": "req_settings_1",
+        "payload": {
+          "settings": {
+            "baseUrl": "https://notes.example.com/v1",
+            "apiKey": "",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "svc-client-id",
+            "cfAccessClientSecret": "",
+            "theme": "dark",
+            "clearApiKey": true,
+            "clearCfAccessSecret": false
+          }
+        }
+      }
     }
   ],
   "sanitizedMutations": [
@@ -742,6 +846,49 @@
         "requestId": "req_wrong_dir",
         "payload": {
           "courseId": "c_alg"
+        }
+      }
+    },
+    {
+      "id": "invalid_vault_status_enum",
+      "reason": "Unknown VaultStatus enum value must be rejected by both TS and Kotlin",
+      "kotlinPayloadModel": "HydrateStatePayload",
+      "envelope": {
+        "type": "HydrateState",
+        "requestId": null,
+        "payload": {
+          "courses": [],
+          "activeCourseId": null,
+          "lectures": [],
+          "activeLectureId": null,
+          "blocks": [],
+          "revision": 0,
+          "theme": "light",
+          "settings": {
+            "baseUrl": "",
+            "apiKey": "",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "",
+            "cfAccessClientSecret": "",
+            "theme": "light",
+            "hasApiKey": false,
+            "hasCfAccess": false,
+            "vaultStatus": "broken"
+          },
+          "audioStatus": {
+            "lectureId": null,
+            "captureState": "IDLE",
+            "elapsedMs": 0,
+            "rmsDb": -60.5,
+            "pendingChunks": 0,
+            "isSilenced": false
+          },
+          "permissions": {
+            "microphoneGranted": false,
+            "notificationsGranted": false,
+            "batteryUnrestricted": false
+          }
         }
       }
     }

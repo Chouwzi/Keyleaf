@@ -29,10 +29,26 @@ import kotlinx.coroutines.flow.StateFlow
 
 class FakeSettingsRepository(initial: AppSettings = AppSettings()) : SettingsRepository {
     private val flow = MutableStateFlow(initial)
+    var resetVaultCalls = 0
     override fun observeSettings(): Flow<AppSettings> = flow
     override suspend fun getSettings(): AppSettings = flow.value
     override suspend fun saveSettings(settings: AppSettings) {
         flow.value = settings
+    }
+
+    override suspend fun resetVault(): AppSettings {
+        resetVaultCalls += 1
+        val cleared = flow.value.copy(
+            apiKey = "",
+            cfAccessClientSecret = "",
+            hasApiKey = false,
+            hasCfAccess = false,
+            vaultStatus = com.voicenote.core.model.VaultStatus.OK,
+            clearApiKey = null,
+            clearCfAccessSecret = null,
+        )
+        flow.value = cleared
+        return cleared
     }
 }
 
