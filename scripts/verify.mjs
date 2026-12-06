@@ -162,6 +162,8 @@ function parseArgs(argv) {
     ext: false,
     e2e: false,
     android: false,
+    desktop: false,
+    apple: false,
     ux: false,
     seam: false,
     json: false,
@@ -178,6 +180,8 @@ function parseArgs(argv) {
     else if (arg === '--ext' || arg === '--extension') opts.ext = true;
     else if (arg === '--e2e') opts.e2e = true;
     else if (arg === '--android') opts.android = true;
+    else if (arg === '--desktop') opts.desktop = true;
+    else if (arg === '--apple') opts.apple = true;
     else if (arg === '--ux') opts.ux = true;
     else if (arg === '--seam') opts.seam = true;
     else if (arg === '--json') opts.json = true;
@@ -197,10 +201,12 @@ Usage:
   node scripts/verify.mjs --seam                    Run ADR-001 Seam Gates (liveStreamCoverage.test.ts)
   node scripts/verify.mjs --all                     Harness + Contracts + Web + Extension + E2E typecheck
   node scripts/verify.mjs --all --android           Include Android Gradle unit tests (with OPUS preflight)
+  node scripts/verify.mjs --desktop                 Run Desktop Rust cargo test + clippy (when desktop-app/Cargo.toml exists)
+  node scripts/verify.mjs --apple                   Run Apple Swift package tests (on macOS with swift installed)
   node scripts/verify.mjs --release vX.Y.Z          Validate SemVer tag & ${VERSION_FILES.length}-file version lockstep
   node scripts/verify.mjs --check-gitflow           Validate active branch (rejects main/develop unless --allow-protected)
   node scripts/verify.mjs --json                    Emit machine-readable JSON summary on stdout
-  node scripts/verify.mjs --web --ext --e2e --android`);
+  node scripts/verify.mjs --web --ext --e2e --android --desktop --apple`);
       process.exit(0);
     } else {
       const wantJson = argv.includes('--json');
@@ -1269,6 +1275,154 @@ function runAndroidPreflight(reporter) {
   return true;
 }
 
+function recordSurfaceStatus(reporter, name, status, message) {
+  if (status === 'fail') {
+    reporter.error(`[FAIL] ${message}`);
+    reporter.record({ name, status: 'fail', durationMs: 0, exitCode: 1, message });
+    return false;
+  }
+  reporter.warn(`[WARN] ${message}`);
+  reporter.record({ name, status: 'warn', durationMs: 0, message });
+  return true;
+}
+
+function resolveCargoCommand() {
+  const cargoExe = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const homeCargo = path.join(os.homedir(), '.cargo', 'bin', cargoExe);
+  if (fs.existsSync(homeCargo)) return homeCargo;
+  return 'cargo';
+}
+
+export function runDesktopChecks(reporter, repoRoot = REPO_ROOT) {
+  const desktopDir = path.join(repoRoot, 'desktop-app');
+  if (!fs.existsSync(desktopDir)) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'warn',
+      'desktop-app/ directory not present yet; skipping Desktop Rust checks.',
+    );
+  }
+
+  if (!fs.existsSync(path.join(desktopDir, 'Cargo.toml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'fail',
+      'desktop-app/ exists but desktop-app/Cargo.toml is missing.',
+    );
+  }
+
+  const desktopShellDir = path.join(desktopDir, 'crates', 'desktop-shell');
+  if (fs.existsSync(desktopShellDir) && !fs.existsSync(path.join(desktopShellDir, 'Cargo.toml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'fail',
+      'desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing.',
+    );
+  }
+
+  const macosTapDir = path.join(desktopDir, 'macos-audio-tap');
+  if (fs.existsSync(macosTapDir) && !fs.existsSync(path.join(macosTapDir, 'Package.swift'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:macos-tap',
+      'fail',
+      'desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing.',
+    );
+  }
+
+  const cargoCmd = resolveCargoCommand();
+  let ok = true;
+  ok =
+    runStep(
+      'Desktop Rust: Cargo Test',
+      'desktop:cargo-test',
+      cargoCmd,
+      ['test', '--manifest-path', 'desktop-app/Cargo.toml', '--workspace'],
+      repoRoot,
+      reporter,
+    ) && ok;
+  ok =
+    runStep(
+      'Desktop Rust: Cargo Clippy',
+      'desktop:cargo-clippy',
+      cargoCmd,
+      ['clippy', '--manifest-path', 'desktop-app/Cargo.toml', '--all-targets', '--', '-D', 'warnings'],
+      repoRoot,
+      reporter,
+    ) && ok;
+  return ok;
+}
+
+export function runAppleChecks(reporter, repoRoot = REPO_ROOT, platform = process.platform) {
+  const appleDir = path.join(repoRoot, 'apple-app');
+  if (!fs.existsSync(appleDir)) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'apple-app/ directory not present yet; skipping Apple Swift checks.',
+    );
+  }
+
+  if (!fs.existsSync(path.join(appleDir, 'KeyleafCore', 'Package.swift'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'fail',
+      'apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing.',
+    );
+  }
+
+  if (fs.existsSync(path.join(appleDir, 'KeyleafIOS')) && !fs.existsSync(path.join(appleDir, 'project.yml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:project-spec',
+      'fail',
+      'apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing.',
+    );
+  }
+
+  if (platform !== 'darwin') {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      `Apple Swift checks require macOS (current host: ${platform}); skipping local swift test (verified on macos-15 CI).`,
+    );
+  }
+
+  if (!fs.existsSync('/usr/bin/swift')) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'Swift toolchain is not installed on this host; skipping local swift test.',
+    );
+  }
+
+  const probe = spawnSync('/usr/bin/swift', ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  if (probe.error || probe.status !== 0) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'Swift toolchain is not installed on this host; skipping local swift test.',
+    );
+  }
+
+  return runStep(
+    'Apple iOS Core: Swift Test',
+    'apple:swift-test',
+    '/usr/bin/swift',
+    ['test', '--package-path', 'apple-app/KeyleafCore'],
+    repoRoot,
+    reporter,
+  );
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const reporter = createReporter(opts.json);
@@ -1295,6 +1449,8 @@ function main() {
       !opts.ext &&
       !opts.e2e &&
       !opts.android &&
+      !opts.desktop &&
+      !opts.apple &&
       !opts.ux &&
       !opts.seam &&
       opts.releaseTag === null;
@@ -1311,6 +1467,8 @@ function main() {
     !opts.ext &&
     !opts.e2e &&
     !opts.android &&
+    !opts.desktop &&
+    !opts.apple &&
     !opts.ux &&
     !opts.seam &&
     opts.releaseTag === null;
@@ -1354,6 +1512,8 @@ function main() {
     !opts.ext &&
     !opts.e2e &&
     !opts.android &&
+    !opts.desktop &&
+    !opts.apple &&
     opts.releaseTag === null;
 
   if (targetedUxOrSeamOnly) {
@@ -1403,11 +1563,14 @@ function main() {
     reporter.finish(ok);
   }
 
-  const explicitSurface = opts.web || opts.ext || opts.e2e || opts.android || opts.ux || opts.seam;
+  const explicitSurface =
+    opts.web || opts.ext || opts.e2e || opts.android || opts.desktop || opts.apple || opts.ux || opts.seam;
   let runWeb = opts.all || opts.web;
   let runExt = opts.all || opts.ext;
   let runE2e = opts.all || opts.e2e;
   const runAndroid = opts.android;
+  const runDesktop = opts.desktop;
+  const runApple = opts.apple;
 
   if (!opts.all && !explicitSurface) {
     const changed = getChangedFiles();
@@ -1424,6 +1587,18 @@ function main() {
     if (androidTouched && !runAndroid) {
       reporter.warn(
         '[WARN] android-app/ changes detected. Run `node scripts/verify.mjs --android` to execute Gradle unit tests.',
+      );
+    }
+    const desktopTouched = changed.some((f) => f.startsWith('desktop-app/'));
+    if (desktopTouched && !runDesktop) {
+      reporter.warn(
+        '[WARN] desktop-app/ changes detected. Run `node scripts/verify.mjs --desktop` to execute Rust tests and clippy.',
+      );
+    }
+    const appleTouched = changed.some((f) => f.startsWith('apple-app/'));
+    if (appleTouched && !runApple) {
+      reporter.warn(
+        '[WARN] apple-app/ changes detected. Run `node scripts/verify.mjs --apple` on macOS to execute Swift tests.',
       );
     }
   }
@@ -1506,6 +1681,14 @@ function main() {
         androidDir,
         reporter,
       ) && ok;
+  }
+
+  if (runDesktop) {
+    ok = runDesktopChecks(reporter) && ok;
+  }
+
+  if (runApple) {
+    ok = runAppleChecks(reporter) && ok;
   }
 
   reporter.log(

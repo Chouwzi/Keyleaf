@@ -143,6 +143,31 @@ export {
   type AndroidHostLinkOptions,
   type AndroidWebMessageObject,
 } from './androidHostLink';
+export {
+  KEYLEAF_TAURI_HOST_GLOBAL,
+  TAURI_HOST_FRAME_EVENT,
+  TAURI_HOST_INTENT_COMMAND,
+  TAURI_HOST_LINK_RECEIVE_GLOBAL,
+  TAURI_INTERNALS_GLOBAL,
+  TauriHostLink,
+  getTauriHostBridge,
+  hasTauriHostLink,
+  type TauriEventPayload,
+  type TauriHostBridge,
+  type TauriHostLinkOptions,
+  type TauriInvokeFn,
+  type TauriListenFn,
+  type TauriUnlistenFn,
+} from './tauriHostLink';
+export {
+  WEBKIT_HOST_LINK_HANDLER_NAME,
+  WEBKIT_HOST_LINK_RECEIVE_GLOBAL,
+  WebKitHostLink,
+  getWebKitMessageHandler,
+  hasWebKitHostLink,
+  type WebKitHostLinkOptions,
+  type WebKitScriptMessageHandler,
+} from './webkitHostLink';
 export type { TransportPort } from './transport';
 export {
   publishAcousticFrame,
