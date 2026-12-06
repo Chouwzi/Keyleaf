@@ -26,6 +26,7 @@ class PersistentSettingsRepository internal constructor(
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        coerceInputValues = true
     }
 
     private val mutex = Mutex()

@@ -71,7 +71,9 @@
         "baseUrl": { "type": "string" },
         "liveModel": { "type": "string" },
         "consolidatorModel": { "type": "string" },
-        "cfAccessClientId": { "type": "string" }
+        "cfAccessClientId": { "type": "string" },
+        "thinkingEffortMode": { "enum": ["model-default", "low", "medium", "high", "custom"] },
+        "customThinkingEffort": { "type": "string", "maxLength": 48 }
       }
     },
     "EndpointConfigPatch": {
@@ -81,7 +83,9 @@
         "baseUrl": { "type": "string" },
         "liveModel": { "type": "string" },
         "consolidatorModel": { "type": "string" },
-        "cfAccessClientId": { "type": "string" }
+        "cfAccessClientId": { "type": "string" },
+        "thinkingEffortMode": { "enum": ["model-default", "low", "medium", "high", "custom"] },
+        "customThinkingEffort": { "type": "string", "maxLength": 48 }
       }
     },
     "WriteOnlySecrets": {

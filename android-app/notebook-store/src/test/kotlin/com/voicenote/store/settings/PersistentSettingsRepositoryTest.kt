@@ -64,6 +64,17 @@ class PersistentSettingsRepositoryTest {
     }
 
     @Test
+    fun nullOrUnknownThinkingModeUsesDefaultWithoutWipingExistingCredentials() = runTest {
+        val storage = InMemorySettingsStorage()
+        storage.writeJson("""{"baseUrl":"https://notes.example/v1","apiKey":"keep-me","thinkingEffortMode":"xhigh","customThinkingEffort":null}""")
+        val loaded = PersistentSettingsRepository(storage).getSettings()
+        assertEquals("https://notes.example/v1", loaded.baseUrl)
+        assertEquals("keep-me", loaded.apiKey)
+        assertEquals(com.voicenote.core.model.ThinkingEffortMode.MODEL_DEFAULT, loaded.thinkingEffortMode)
+        assertEquals("", loaded.customThinkingEffort)
+    }
+
+    @Test
     fun constructorDoesNotPerformEagerStorageReadAndObserveSettingsLoadsLazily() = runTest {
         var readCount = 0
         val backing = InMemorySettingsStorage()

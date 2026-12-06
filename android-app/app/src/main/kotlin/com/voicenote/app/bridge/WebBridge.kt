@@ -64,6 +64,7 @@ class WebBridge(
     private val wireJson = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
+        coerceInputValues = true
     }
 
     private val observing = AtomicBoolean(false)

@@ -13,6 +13,15 @@ enum class AppTheme {
 }
 
 @Serializable
+enum class ThinkingEffortMode {
+    @SerialName("model-default") MODEL_DEFAULT,
+    @SerialName("low") LOW,
+    @SerialName("medium") MEDIUM,
+    @SerialName("high") HIGH,
+    @SerialName("custom") CUSTOM,
+}
+
+@Serializable
 data class AppSettings(
     val baseUrl: String = DEFAULT_BASE_URL,
     val apiKey: String = DEFAULT_API_KEY,
@@ -21,7 +30,7 @@ data class AppSettings(
     val cfAccessClientId: String = "",
     val cfAccessClientSecret: String = "",
     val theme: AppTheme = AppTheme.LIGHT,
-    val thinkingEffortMode: String = "model-default",
+    val thinkingEffortMode: ThinkingEffortMode = ThinkingEffortMode.MODEL_DEFAULT,
     val customThinkingEffort: String = "",
 ) {
     override fun toString(): String {

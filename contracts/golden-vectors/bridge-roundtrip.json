@@ -76,6 +76,7 @@
       "light",
       "dark"
     ],
+    "thinkingEffortModes": ["model-default", "low", "medium", "high", "custom"],
     "exportModes": [
       "clipboard",
       "file"
@@ -580,6 +581,26 @@
           "kind": "microphone"
         }
       }
+    },
+    {
+      "id": "web_save_settings_thinking_effort",
+      "envelope": {
+        "type": "SaveSettings",
+        "requestId": "req_settings_thinking",
+        "payload": {
+          "settings": {
+            "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "apiKey": "test-key",
+            "liveModel": "gemini-2.5-flash",
+            "consolidatorModel": "gemini-3.8-flash",
+            "cfAccessClientId": "",
+            "cfAccessClientSecret": "",
+            "theme": "light",
+            "thinkingEffortMode": "custom",
+            "customThinkingEffort": "-1"
+          }
+        }
+      }
     }
   ],
   "sanitizedMutations": [
@@ -638,6 +659,48 @@
     }
   ],
   "invalidKotlinToWeb": [
+    {
+      "id": "invalid_thinking_effort_mode",
+      "reason": "Unknown thinking effort mode must be rejected by the TypeScript and Kotlin bridge validators",
+      "kotlinPayloadModel": "HydrateStatePayload",
+      "envelope": {
+        "type": "HydrateState",
+        "requestId": null,
+        "payload": {
+          "courses": [],
+          "activeCourseId": null,
+          "lectures": [],
+          "activeLectureId": null,
+          "blocks": [],
+          "revision": 0,
+          "theme": "light",
+          "settings": {
+            "baseUrl": "",
+            "apiKey": "",
+            "liveModel": "gemini-4-hydrogen-low",
+            "consolidatorModel": "gemini-4-hydrogen-medium",
+            "cfAccessClientId": "",
+            "cfAccessClientSecret": "",
+            "theme": "light",
+            "thinkingEffortMode": "xhigh",
+            "customThinkingEffort": ""
+          },
+          "audioStatus": {
+            "lectureId": null,
+            "captureState": "IDLE",
+            "elapsedMs": 0,
+            "rmsDb": -60.5,
+            "pendingChunks": 0,
+            "isSilenced": false
+          },
+          "permissions": {
+            "microphoneGranted": false,
+            "notificationsGranted": false,
+            "batteryUnrestricted": false
+          }
+        }
+      }
+    },
     {
       "id": "invalid_capture_state_enum",
       "reason": "Unknown CaptureState enum value must be rejected by both TS and Kotlin",

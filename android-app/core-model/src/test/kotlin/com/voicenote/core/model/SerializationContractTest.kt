@@ -51,7 +51,7 @@ class SerializationContractTest {
 
         val settings = AppSettings(
             theme = AppTheme.DARK,
-            thinkingEffortMode = "custom",
+            thinkingEffortMode = ThinkingEffortMode.CUSTOM,
             customThinkingEffort = "xhigh",
         )
         val encodedSettings = json.encodeToString(settings)
@@ -325,6 +325,10 @@ class SerializationContractTest {
         assertEquals(
             registries.getValue("appThemes").jsonArray.map { it.jsonPrimitive.content },
             AppTheme.entries.map { json.encodeToString(it).trim('"') },
+        )
+        assertEquals(
+            registries.getValue("thinkingEffortModes").jsonArray.map { it.jsonPrimitive.content },
+            ThinkingEffortMode.entries.map { json.encodeToString(it).trim('"') },
         )
         assertEquals(
             registries.getValue("exportModes").jsonArray.map { it.jsonPrimitive.content },
