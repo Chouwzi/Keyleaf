@@ -741,8 +741,8 @@ export class BridgeDriver {
             if (type === 'message') hostListeners.delete(listener);
           },
         };
+        w.__e2eHostLinkShim = { injectLegacyEnvelope };
       }
-      w.__e2eHostLinkShim = { injectLegacyEnvelope };
 
       if (!w.__keyleafNative) {
         w.__keyleafNative = {

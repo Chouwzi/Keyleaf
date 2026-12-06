@@ -14,6 +14,7 @@ import type {
   BrowserAudioSessionCallbacks,
   BrowserAudioSessionFactory,
 } from './live-browser/pcAudioEngine';
+import { loadPcAudioBlob } from './live-browser/pcStorage';
 import { InMemoryNotebookPersistence, NotebookStore } from './notebookStore';
 
 function createMockMessageWindow() {
@@ -397,6 +398,143 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
       enableDenoise: false,
       capturePace: 'fast',
     });
+
+    runtime.dispose();
+  });
+
+  it('rolls back capture state cleanly when session.start() rejects without calling onMicError', async () => {
+    const win = createMockMessageWindow();
+    const ai = createStubAiClient();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Audio Error Recovery', colorHex: '#DC2626' });
+
+    const failingFactory: BrowserAudioSessionFactory = () => ({
+      async start() {
+        throw new Error('AudioContext failed to initialize');
+      },
+      pause() {},
+      async resume() {},
+      async stop() {
+        return null;
+      },
+    });
+
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: failingFactory,
+      aiClient: ai.client,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const startReply = await runtime.submit('capture.start', { courseId: course.id });
+    expect(startReply.ok).toBe(false);
+    expect(runtime.read().capture.captureState).toBe('IDLE');
+    expect(runtime.read().capture.lectureId).toBeNull();
+    const createdLecture = runtime.read().document.lectures[0];
+    expect(createdLecture?.status).toBe('COMPLETED');
+
+    runtime.dispose();
+  });
+
+  it('stops a late-resolving audio session if runtime.dispose() fires mid-session.start()', async () => {
+    const win = createMockMessageWindow();
+    const ai = createStubAiClient();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Dispose Mid Start', colorHex: '#2563EB' });
+
+    let resolveStart!: () => void;
+    const stopSpy = vi.fn(async () => null);
+    const delayedFactory: BrowserAudioSessionFactory = () => ({
+      start: () =>
+        new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        }),
+      pause() {},
+      async resume() {},
+      stop: stopSpy,
+    });
+
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: delayedFactory,
+      aiClient: ai.client,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const pendingStart = runtime.submit('capture.start', { courseId: course.id });
+    await Promise.resolve();
+    runtime.dispose();
+    const disposedReply = await pendingStart;
+    expect(disposedReply.ok).toBe(false);
+
+    const stopCallsAfterDispose = stopSpy.mock.calls.length;
+    resolveStart();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(stopSpy.mock.calls.length).toBeGreaterThan(stopCallsAfterDispose);
+  });
+
+  it('discards audio blob and suppresses trailing speech chunks when deleting an actively recording lecture', async () => {
+    const win = createMockMessageWindow();
+    const ai = createStubAiClient();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Delete While Recording', colorHex: '#0F766E' });
+
+    let resolveStop!: (blob: Blob | null) => void;
+    let capturedCallbacks: BrowserAudioSessionCallbacks | null = null;
+    const deleteRaceFactory: BrowserAudioSessionFactory = (callbacks) => {
+      capturedCallbacks = callbacks;
+      return {
+        async start() {},
+        pause() {},
+        async resume() {},
+        stop: () =>
+          new Promise<Blob | null>((resolve) => {
+            resolveStop = resolve;
+          }),
+      };
+    };
+
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: deleteRaceFactory,
+      aiClient: ai.client,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const startReply = await runtime.submit('capture.start', { courseId: course.id });
+    expect(startReply.ok).toBe(true);
+    const lectureId = runtime.read().capture.lectureId!;
+    expect(runtime.read().capture.captureState).toBe('RECORDING');
+
+    // Delete lecture while actively recording
+    const deleteReply = await runtime.submit('notebook.deleteLecture', { lectureId });
+    expect(deleteReply.ok).toBe(true);
+    expect(runtime.read().capture.captureState).toBe('IDLE');
+    expect(runtime.read().capture.lectureId).toBeNull();
+
+    // Simulate segmenter.flushRemaining() firing a trailing chunk during session.stop()
+    capturedCallbacks!.onSpeechChunk({
+      wavBytes: new Uint8Array(64),
+      startMs: 0,
+      endMs: 2_000,
+    });
+    // Resolve delayed MediaRecorder.onstop with a non-empty Blob
+    resolveStop(new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/webm' }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(await loadPcAudioBlob(lectureId)).toBeNull();
+    expect(ai.completeAudioChunk).toHaveBeenCalledTimes(0);
 
     runtime.dispose();
   });

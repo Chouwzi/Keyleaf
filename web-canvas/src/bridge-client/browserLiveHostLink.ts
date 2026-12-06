@@ -371,7 +371,7 @@ export class BrowserLiveHostLink implements HostLink {
       clearTimeout(this.refinementResetTimer);
       this.refinementResetTimer = null;
     }
-    void this.activeSession?.stop();
+    void this.activeSession?.stop().catch(() => {});
     this.activeSession = null;
     this.player.cleanup();
     this.listeners.clear();
@@ -427,10 +427,13 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteCourse': {
         for (const lecId of this.store.deleteCourse(frame.payload.courseId)) {
-          if (this.recordingLectureId === lecId) void this.stopRecordingSession(lecId, false);
           this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lecId);
           this.synthesis.clearLecture(lecId);
-          void deletePcAudioBlob(lecId);
+          if (this.recordingLectureId === lecId) {
+            void this.stopRecordingSession(lecId, false, true);
+          } else {
+            void deletePcAudioBlob(lecId);
+          }
         }
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -449,11 +452,14 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteLecture': {
         const lecId = frame.payload.lectureId;
-        if (this.recordingLectureId === lecId) void this.stopRecordingSession(lecId, false);
+        this.store.deleteLecture(lecId);
         this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lecId);
         this.synthesis.clearLecture(lecId);
-        this.store.deleteLecture(lecId);
-        void deletePcAudioBlob(lecId);
+        if (this.recordingLectureId === lecId) {
+          void this.stopRecordingSession(lecId, false, true);
+        } else {
+          void deletePcAudioBlob(lecId);
+        }
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
         return;
@@ -836,6 +842,35 @@ export class BrowserLiveHostLink implements HostLink {
       this.replyError(frame.intentId, code, message);
     };
 
+    let rolledBack = false;
+    let sessionRef: BrowserAudioSession | null = null;
+    const rollbackFailedStart = (markPermissionDenied: boolean) => {
+      if (rolledBack) return;
+      rolledBack = true;
+      if (markPermissionDenied) {
+        this.permissions = { ...this.permissions, microphoneGranted: false };
+      }
+      const ownsActiveCapture =
+        (sessionRef !== null && this.activeSession === sessionRef) ||
+        this.recordingLectureId === lecture.id;
+      if (ownsActiveCapture) {
+        this.activeSession = null;
+        this.recordingLectureId = null;
+        this.captureState = 'IDLE';
+        this.elapsedMs = 0;
+        this.rmsDb = -60;
+        this.isSilenced = false;
+      }
+      if (this.store.getLectures().some((l) => l.id === lecture.id)) {
+        this.store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: this.clock() });
+      }
+      if (!this.disposed) {
+        this.emitCaptureReset();
+        this.emitCaptureTelemetry();
+        this.emitNotebookReset();
+      }
+    };
+
     const initialPrefs = this.store.getPreferences();
     const session = this.audioSessionFactory({
       captureMode: this.resolveCaptureMode(),
@@ -852,13 +887,22 @@ export class BrowserLiveHostLink implements HostLink {
         this.emitCaptureTelemetry();
       },
       onSpeechChunk: ({ wavBytes, startMs, endMs }) => {
+        if (this.disposed || !this.store.getLectures().some((l) => l.id === lecture.id)) {
+          return;
+        }
         this.chunkQueue.push({ lectureId: lecture.id, wavBytes, startMs, endMs, retries: 0 });
         this.emitCapturePendingDelta();
         this.emitCaptureTelemetry();
         void this.drainChunkQueue();
       },
       onIdleSilence: (silenceMs) => {
-        if (silenceMs < 5000) return;
+        if (
+          this.disposed ||
+          silenceMs < 5000 ||
+          !this.store.getLectures().some((l) => l.id === lecture.id)
+        ) {
+          return;
+        }
         if (
           this.lastConsolidationAtMs > 0 &&
           this.clock() - this.lastConsolidationAtMs < PASS2_COOLDOWN_MS
@@ -890,23 +934,28 @@ export class BrowserLiveHostLink implements HostLink {
         });
       },
       onMicError: (msg) => {
-        this.permissions = { ...this.permissions, microphoneGranted: false };
-        this.captureState = 'IDLE';
-        this.recordingLectureId = null;
-        this.store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: this.clock() });
-        this.emitCaptureReset();
-        this.emitNotebookReset();
+        rollbackFailedStart(true);
         replyStartError('PERMISSION_DENIED', msg);
       },
     });
+    sessionRef = session;
 
     this.activeSession = session;
     try {
       await session.start();
+      if (
+        this.disposed ||
+        this.activeSession !== session ||
+        this.recordingLectureId !== lecture.id
+      ) {
+        void session.stop().catch(() => {});
+        replyStartError('CONFLICT', 'Recording session was cancelled before capture started.');
+        return;
+      }
       this.permissions = { ...this.permissions, microphoneGranted: true };
       replyStartOk();
     } catch {
-      this.activeSession = null;
+      rollbackFailedStart(false);
       replyStartError('PERMISSION_DENIED', 'Allow microphone access to start recording.');
     }
   }
@@ -933,32 +982,52 @@ export class BrowserLiveHostLink implements HostLink {
     this.emitNotebookReset();
   }
 
-  private async stopRecordingSession(lectureId: string, consolidateAtEnd: boolean): Promise<void> {
+  private async stopRecordingSession(
+    lectureId: string,
+    consolidateAtEnd: boolean,
+    discardAudio = false,
+  ): Promise<void> {
     const elapsed = this.elapsedMs;
     const session = this.activeSession;
-    this.activeSession = null;
-    if (this.recordingLectureId === lectureId) this.recordingLectureId = null;
+    const wasOwningLecture = this.recordingLectureId === lectureId;
+    if (wasOwningLecture) {
+      this.activeSession = null;
+      this.recordingLectureId = null;
+      this.captureState = 'IDLE';
+      this.elapsedMs = 0;
+      this.rmsDb = -60;
+      this.isSilenced = false;
+      if (!this.disposed) {
+        this.emitCaptureReset();
+        this.emitCaptureTelemetry();
+      }
+    }
     if (this.pendingIdleConsolidationLectureId === lectureId) {
       this.pendingIdleConsolidationLectureId = null;
     }
 
-    const blob = session ? await session.stop() : null;
-    if (blob && blob.size > 0) await savePcAudioBlob(lectureId, blob);
+    const blob = session && wasOwningLecture ? await session.stop().catch(() => null) : null;
+    const lectureStillExists = this.store.getLectures().some((l) => l.id === lectureId);
+    if (discardAudio || this.disposed || !lectureStillExists) {
+      await deletePcAudioBlob(lectureId);
+    } else if (blob && blob.size > 0) {
+      await savePcAudioBlob(lectureId, blob);
+    }
 
-    this.store.updateLecture(lectureId, {
-      status: 'COMPLETED',
-      endedAt: this.clock(),
-      durationMs: Math.max(elapsed, 1000),
-    });
-    this.captureState = 'IDLE';
-    this.elapsedMs = 0;
-    this.rmsDb = -60;
-    this.isSilenced = false;
-    this.emitCaptureReset();
-    this.emitCaptureTelemetry();
-    this.emitNotebookReset();
+    if (!discardAudio && lectureStillExists) {
+      this.store.updateLecture(lectureId, {
+        status: 'COMPLETED',
+        endedAt: this.clock(),
+        durationMs: Math.max(elapsed, 1000),
+      });
+    }
+    if (!this.disposed && !discardAudio) {
+      this.emitCaptureReset();
+      this.emitCaptureTelemetry();
+      this.emitNotebookReset();
+    }
 
-    if (consolidateAtEnd) {
+    if (consolidateAtEnd && !discardAudio && lectureStillExists) {
       if (this.drainingQueue || this.chunkQueue.length > 0) {
         this.setRefinementStatus({
           lectureId,
