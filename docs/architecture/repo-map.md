@@ -46,6 +46,11 @@ flowchart LR
 | **E2E Suite** | `tests/e2e/` | Bun 1.3+, Playwright 1.61 | `bun run typecheck` / `bun run test:e2e:contract` | `tests/e2e/AGENTS.md` |
 | **Repo Harness** | `scripts/`, `.agents/`, `.github/` | Node 20+ (zero external deps) | `node scripts/verify.mjs --harness` | `AGENTS.md` |
 
+### Architecture Blueprint, ADRs & Glossary
+- **Multi-Platform Architecture Spec (Windows Rust, Web PWA, Android Kotlin, macOS, iOS):** `docs/superpowers/specs/2026-12-06-multi-platform-architecture-design.md`
+- **Architecture Decision Records (ADRs):** `docs/adr/ADR-001-replace-line-ceilings-with-seam-gates.md`, `docs/adr/ADR-002-hybrid-cb-host-seam-and-meet-captions.md`, `docs/adr/ADR-003-hosted-note-synthesis-and-server-rebalance.md`
+- **Domain & `/codebase-design` Glossary:** `GLOSSARY.md`
+
 ---
 
 ## 3. Hot-File & Shared-Contract Registry (Collision Prevention)
