@@ -245,7 +245,7 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
         TEST_SETTINGS,
         'sys',
         'ctx',
-        new Uint8Array([1, 2, 3, 4]),
+        encodePcm16Wav(new Float32Array(160), 16_000),
         (partialText) => partials.push(partialText),
       )
       .then((res) => {
@@ -285,8 +285,9 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
     }) as unknown as typeof fetch;
 
     const client401 = new PcAiClient({ fetchImpl: proxy401Fetch });
+    const sampleWav = encodePcm16Wav(new Float32Array(160), 16_000);
     await expect(
-      client401.completeAudioChunk(TEST_SETTINGS, 'sys', 'ctx', new Uint8Array([1, 2])),
+      client401.completeAudioChunk(TEST_SETTINGS, 'sys', 'ctx', sampleWav),
     ).rejects.toThrow('Invalid access key.');
     // MUST NOT retry direct targetUrl when proxy already responded with x-voicenote-proxy: 1!
     expect(proxy401Fetch).toHaveBeenCalledTimes(1);
@@ -311,7 +312,7 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
     const partials: string[] = [];
     const fallbackClient = new PcAiClient({ fetchImpl: fallbackFetch });
     const okRes = await fallbackClient.completeAudioChunk(
-      TEST_SETTINGS, 'sys', 'ctx', new Uint8Array([1, 2]), (txt) => partials.push(txt),
+      TEST_SETTINGS, 'sys', 'ctx', sampleWav, (txt) => partials.push(txt),
     );
     expect(calls).toBe(2);
     expect(partials).toEqual(['Kết quả dự phòng JSON thành công.']);

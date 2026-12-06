@@ -19,8 +19,10 @@ const STORAGE_KEY = 'voicenote:pc:notebook:v1';
 const STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
 const AUDIO_DB_NAME = 'voicenote_pc_audio';
 const AUDIO_STORE_NAME = 'lecture_audio';
+const DEFAULT_MIC_SENSITIVITY = 75;
 
 export interface StudioCapturePreferences extends NoteCapturePreferences {
+  micSensitivity: number;
   noiseSuppression: boolean;
 }
 
@@ -49,18 +51,26 @@ export function readStoredStudioCapturePreferences(
   const target = resolveDefaultStorage(storage);
   const notePrefs = readStoredNotePreferences(target);
   let noiseSuppression = true;
+  let micSensitivity = DEFAULT_MIC_SENSITIVITY;
   if (target) {
     try {
       const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as { noiseSuppression?: unknown };
+        const parsed = JSON.parse(raw) as {
+          noiseSuppression?: unknown;
+          micSensitivity?: unknown;
+        };
         noiseSuppression = parsed.noiseSuppression !== false;
+        if (typeof parsed.micSensitivity === 'number' && Number.isFinite(parsed.micSensitivity)) {
+          micSensitivity = Math.min(100, Math.max(0, Math.round(parsed.micSensitivity)));
+        }
       }
     } catch {
       noiseSuppression = true;
+      micSensitivity = DEFAULT_MIC_SENSITIVITY;
     }
   }
-  return { ...notePrefs, noiseSuppression };
+  return { ...notePrefs, micSensitivity, noiseSuppression };
 }
 
 export const DEFAULT_PC_SETTINGS: AppSettings = {

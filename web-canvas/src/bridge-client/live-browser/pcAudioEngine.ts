@@ -5,7 +5,9 @@ import {
   analyzeSpeechFrame,
   buildStudioVoiceGraph,
   ClassroomVadClassifier,
+  computeMicSensitivityThresholdScale,
   computeRmsDb,
+  DEFAULT_MIC_SENSITIVITY,
   downsampleTo16kHz,
   encodePcm16Wav,
   normalizeSpeechSamples,
@@ -29,7 +31,9 @@ export {
   analyzeSpeechFrame,
   buildStudioVoiceGraph,
   ClassroomVadClassifier,
+  computeMicSensitivityThresholdScale,
   computeRmsDb,
+  DEFAULT_MIC_SENSITIVITY,
   downsampleTo16kHz,
   encodePcm16Wav,
   normalizeSpeechSamples,
@@ -98,7 +102,7 @@ function decodePcm16Mono16kWav(wavBytes: Uint8Array): Int16Array | null {
 
 export function coalesceQueuedWavChunks<T extends CoalescableWavChunk>(
   queue: T[],
-  maxCombinedMs = 20_000,
+  maxCombinedMs = 30_000,
 ): { merged: T; consumedCount: number } {
   const first = queue[0]!;
   if (queue.length <= 1 || first.retries > 0) {
@@ -221,6 +225,8 @@ export type AudioCaptureMode = 'mic' | 'meeting';
 export interface BrowserAudioSessionCallbacks {
   captureMode?: AudioCaptureMode;
   capturePace?: CapturePace;
+  micSensitivity?: number;
+  getMicSensitivity?: () => number;
   enableDenoise?: boolean;
   isDenoiseEnabled?: () => boolean;
   useBrowserSpeechPreview?: boolean;
@@ -275,12 +281,21 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     return callbacks.enableDenoise !== false;
   };
 
+  const resolveMicSensitivity = (): number => {
+    if (callbacks.getMicSensitivity) return callbacks.getMicSensitivity();
+    if (typeof callbacks.micSensitivity === 'number' && Number.isFinite(callbacks.micSensitivity)) {
+      return callbacks.micSensitivity;
+    }
+    return DEFAULT_MIC_SENSITIVITY;
+  };
+
   const cadence: VadCadence =
     callbacks.capturePace === 'fast' ? 'responsive' : 'balanced';
 
   const segmenter = new VadChunkSegmenter({
     sampleRate: 16_000,
     cadence,
+    getMicSensitivity: resolveMicSensitivity,
     onChunk: ({ samples, startMs, endMs }) => {
       const wavBytes = encodePcm16Wav(
         normalizeSpeechSamples(samples, { enableDenoise: resolveDenoiseEnabled() }),

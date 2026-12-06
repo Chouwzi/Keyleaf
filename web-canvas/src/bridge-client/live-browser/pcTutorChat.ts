@@ -11,6 +11,7 @@ import {
 } from '../../shared/noteFormatting';
 import type { QaAppliedEditSummary, QaCitation, QaTurn } from '../transport';
 import type { AppSettings, LectureStatus, NoteBlock } from '../types';
+import type { AskStreamEvent } from './pcAiClient';
 import {
   applySanitizedOpsToBlocks,
   parseAiPatchJson,
@@ -34,6 +35,103 @@ type RawTutorOp = ReturnType<typeof parseAiPatchJson>['ops'][number];
 export interface TutorChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+}
+
+export type QaStreamPhase = 'thinking' | 'content' | 'updating_notes';
+
+export interface QaStreamState {
+  lectureId: string;
+  phase: QaStreamPhase;
+  text: string;
+}
+
+let currentQaStream: QaStreamState | null = null;
+const qaStreamListeners = new Set<(state: QaStreamState | null) => void>();
+
+export function getQaStreamState(): QaStreamState | null {
+  return currentQaStream;
+}
+
+export function publishQaStreamState(next: QaStreamState | null): void {
+  if (
+    currentQaStream === next ||
+    (currentQaStream &&
+      next &&
+      currentQaStream.lectureId === next.lectureId &&
+      currentQaStream.phase === next.phase &&
+      currentQaStream.text === next.text)
+  ) {
+    return;
+  }
+  currentQaStream = next;
+  for (const listener of qaStreamListeners) {
+    listener(next);
+  }
+}
+
+export function subscribeQaStream(listener: (state: QaStreamState | null) => void): () => void {
+  qaStreamListeners.add(listener);
+  return () => {
+    qaStreamListeners.delete(listener);
+  };
+}
+
+export function resetQaStreamState(): void {
+  currentQaStream = null;
+  qaStreamListeners.clear();
+}
+
+export function isJsonNoteEditStreamPrefix(trimmedText: string): boolean {
+  if (!trimmedText) return false;
+  if (trimmedText.startsWith('{') || /^<note_ops\b/i.test(trimmedText)) {
+    return true;
+  }
+  if (/^```json(?:\s|$)/i.test(trimmedText) || /^```\s*\{/.test(trimmedText)) {
+    return true;
+  }
+  return false;
+}
+
+function isAmbiguousJsonFencePrefix(trimmedText: string): boolean {
+  if (/^`{1,3}$/.test(trimmedText)) return true;
+  if (/^```(?:j|js|jso)$/i.test(trimmedText)) return true;
+  if (/^```\s+$/.test(trimmedText)) return true;
+  if (/^<(?:n|no|not|note|note_|note_o|note_op|note_ops)?$/i.test(trimmedText)) return true;
+  return false;
+}
+
+export function mapAskStreamEventToQaState(
+  lectureId: string,
+  ev: AskStreamEvent,
+  options?: { expectNoteEdit?: boolean },
+): QaStreamState {
+  if (ev.phase === 'thinking') {
+    return {
+      lectureId,
+      phase: options?.expectNoteEdit ? 'updating_notes' : 'thinking',
+      text: '',
+    };
+  }
+  const trimmed = ev.text.trimStart();
+  if (options?.expectNoteEdit || isJsonNoteEditStreamPrefix(trimmed)) {
+    return {
+      lectureId,
+      phase: 'updating_notes',
+      text: '',
+    };
+  }
+  if (isAmbiguousJsonFencePrefix(trimmed)) {
+    return {
+      lectureId,
+      phase: 'thinking',
+      text: '',
+    };
+  }
+  return {
+    lectureId,
+    phase: 'content',
+    text: trimmed,
+  };
 }
 
 export interface TutorPromptContext {
@@ -136,10 +234,9 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
       ? formattedBlocks.join('\n')
       : '(Session notes are still warming up; rely on recent spoken lines and course subject.)';
 
-  const recentSpeech =
-    ctx.recentTranscripts.length > 0
-      ? ctx.recentTranscripts.map((line) => `- ${line}`).join('\n')
-      : '(No recent live spoken lines.)';
+  const cleanedRecentSpeech = ctx.recentTranscripts
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line.length > 0 && !/^(?:\.{2,}|…+)$/.test(line));
 
   const systemPrompt = [
     'You are an academic and meeting study assistant AND interactive note co-editor embedded inside VoiceNote.',
@@ -160,9 +257,6 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
     '',
     'Captured session notes:',
     notesSection,
-    '',
-    'Recent spoken lines:',
-    recentSpeech,
   ]
     .filter((line, idx, arr) => line !== '' || arr[idx - 1] !== '')
     .join('\n');
@@ -173,7 +267,18 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
     const turnBody = turn.contentMd.trim();
     if (turnBody) messages.push({ role: turn.role, content: turnBody });
   }
-  messages.push({ role: 'user', content: ctx.question.trim() });
+  const trimmedQuestion = ctx.question.trim();
+  // Place volatile live speech in the latest user turn (never messages[0]) so prefix cache stays hot
+  const userContent =
+    cleanedRecentSpeech.length > 0
+      ? [
+          'Recent spoken lines:',
+          ...cleanedRecentSpeech.map((line) => `- ${line}`),
+          '',
+          trimmedQuestion,
+        ].join('\n')
+      : trimmedQuestion;
+  messages.push({ role: 'user', content: userContent });
   return { messages, readOnlyVisualIds };
 }
 
@@ -526,6 +631,7 @@ export async function runLiveLectureQaTurn(params: {
   recentTranscripts: readonly string[];
   undoSnapshots?: Map<string, NoteBlock[]>;
   onBlocksMutated?: (lectureId: string) => void;
+  onStreamState?: (state: QaStreamState | null) => void;
 }): Promise<QaTurn[]> {
   const cleanQuestion = params.question.trim();
   if (!cleanQuestion) return params.store.getQaTurns(params.lectureId);
@@ -561,27 +667,77 @@ export async function runLiveLectureQaTurn(params: {
   let finalEditSummary: string | null = null;
   let nextRev = params.store.getRevision() + 1;
 
-  if (shouldBatchTransform) {
-    for (let start = 0; start < batchableBlocks.length; start += EDIT_BATCH_SIZE) {
-      const batchSlice = batchableBlocks.slice(start, start + EDIT_BATCH_SIZE);
-      const batchReq = buildTutorRequest({
+  const emitStream = (state: QaStreamState | null) => {
+    publishQaStreamState(state);
+    params.onStreamState?.(state);
+  };
+
+  try {
+    if (shouldBatchTransform) {
+      emitStream({ lectureId: params.lectureId, phase: 'updating_notes', text: '' });
+      for (let start = 0; start < batchableBlocks.length; start += EDIT_BATCH_SIZE) {
+        const batchSlice = batchableBlocks.slice(start, start + EDIT_BATCH_SIZE);
+        const batchReq = buildTutorRequest({
+          courseTitle: course?.title ?? '',
+          glossaryHint: course?.glossaryHint ?? '',
+          lectureTitle: lecture.title,
+          lectureStatus: lecture.status,
+          blocks: batchSlice,
+          recentTranscripts: [],
+          priorTurns: [],
+          question: cleanQuestion,
+        });
+        const res = await params.aiClient.askLectureQuestion(
+          settings,
+          batchReq.messages,
+          (ev) =>
+            emitStream(
+              mapAskStreamEventToQaState(params.lectureId, ev, { expectNoteEdit: true }),
+            ),
+        );
+        const parsed = parseTutorResponseWithOps(res.answerMd);
+        if (!finalAnswerMd && parsed.answerMd) finalAnswerMd = parsed.answerMd;
+        if (!finalEditSummary && parsed.editSummary) finalEditSummary = parsed.editSummary;
+        if (parsed.ops.length > 0) {
+          const readOnlyIds = new Set([
+            ...protectedWholeTransformVisualIds,
+            ...batchReq.readOnlyVisualIds,
+          ]);
+          const applied = applyExplicitAskOps(
+            params.lectureId,
+            workingBlocks,
+            nextRev++,
+            parsed.ops,
+            readOnlyIds,
+          );
+          workingBlocks = applied.blocks;
+          totalChangedCount += applied.changedCount;
+        }
+      }
+    } else {
+      emitStream({ lectureId: params.lectureId, phase: 'thinking', text: '' });
+      const promptReq = buildTutorRequest({
         courseTitle: course?.title ?? '',
         glossaryHint: course?.glossaryHint ?? '',
         lectureTitle: lecture.title,
         lectureStatus: lecture.status,
-        blocks: batchSlice,
-        recentTranscripts: [],
-        priorTurns: [],
+        blocks: currentBlocks,
+        recentTranscripts: params.recentTranscripts,
+        priorTurns: params.store.getQaTurns(params.lectureId),
         question: cleanQuestion,
       });
-      const res = await params.aiClient.askLectureQuestion(settings, batchReq.messages);
-      const parsed = parseTutorResponseWithOps(res.answerMd);
-      if (!finalAnswerMd && parsed.answerMd) finalAnswerMd = parsed.answerMd;
-      if (!finalEditSummary && parsed.editSummary) finalEditSummary = parsed.editSummary;
+      const response = await params.aiClient.askLectureQuestion(
+        settings,
+        promptReq.messages,
+        (ev) => emitStream(mapAskStreamEventToQaState(params.lectureId, ev)),
+      );
+      const parsed = parseTutorResponseWithOps(response.answerMd);
+      finalAnswerMd = parsed.answerMd;
+      finalEditSummary = parsed.editSummary;
       if (parsed.ops.length > 0) {
         const readOnlyIds = new Set([
           ...protectedWholeTransformVisualIds,
-          ...batchReq.readOnlyVisualIds,
+          ...promptReq.readOnlyVisualIds,
         ]);
         const applied = applyExplicitAskOps(
           params.lectureId,
@@ -594,84 +750,66 @@ export async function runLiveLectureQaTurn(params: {
         totalChangedCount += applied.changedCount;
       }
     }
-  } else {
-    const promptReq = buildTutorRequest({
-      courseTitle: course?.title ?? '',
-      glossaryHint: course?.glossaryHint ?? '',
-      lectureTitle: lecture.title,
-      lectureStatus: lecture.status,
-      blocks: currentBlocks,
-      recentTranscripts: params.recentTranscripts,
-      priorTurns: params.store.getQaTurns(params.lectureId),
-      question: cleanQuestion,
-    });
-    const response = await params.aiClient.askLectureQuestion(settings, promptReq.messages);
-    const parsed = parseTutorResponseWithOps(response.answerMd);
-    finalAnswerMd = parsed.answerMd;
-    finalEditSummary = parsed.editSummary;
-    if (parsed.ops.length > 0) {
-      const readOnlyIds = new Set([
-        ...protectedWholeTransformVisualIds,
-        ...promptReq.readOnlyVisualIds,
-      ]);
-      const applied = applyExplicitAskOps(
-        params.lectureId,
-        workingBlocks,
-        nextRev++,
-        parsed.ops,
-        readOnlyIds,
-      );
-      workingBlocks = applied.blocks;
-      totalChangedCount += applied.changedCount;
-    }
-  }
 
-  // Residual pass: if user asked to translate to Vietnamese and any non-code/non-math block still has untranslated English sentences, translate those remaining blocks even if pass 1 emitted 0 ops!
-  if (isWholeNoteTranslateToVi(cleanQuestion)) {
-    const hadPriorChanges = totalChangedCount > 0;
-    const residual = workingBlocks.filter(
-      (b) =>
-        b.status !== 'retracted' &&
-        b.type !== 'code' &&
-        b.type !== 'math' &&
-        b.type !== 'divider' &&
-        b.type !== 'audio_bookmark' &&
-        hasUntranslatedEnglishProse(b.contentMd),
-    );
-    for (let start = 0; start < residual.length; start += 8) {
-      const slice = residual.slice(start, start + 8);
-      const retryReq = buildTutorRequest({
-        courseTitle: course?.title ?? '',
-        glossaryHint: course?.glossaryHint ?? '',
-        lectureTitle: lecture.title,
-        lectureStatus: lecture.status,
-        blocks: slice,
-        recentTranscripts: [],
-        priorTurns: [],
-        question: `${cleanQuestion}\nIMPORTANT: Translate EVERY remaining untranslated English sentence, bullet, label, and sub-section inside each block's content_md completely into natural Vietnamese (even when part of the block is already in Vietnamese). Emit update_block for every listed block id.`,
-      });
-      const retryRes = await params.aiClient.askLectureQuestion(settings, retryReq.messages);
-      const retryParsed = parseTutorResponseWithOps(retryRes.answerMd);
-      if (retryParsed.ops.length > 0) {
-        const retryReadOnlyIds = new Set([
-          ...protectedWholeTransformVisualIds,
-          ...retryReq.readOnlyVisualIds,
-        ]);
-        const applied = applyExplicitAskOps(
-          params.lectureId,
-          workingBlocks,
-          nextRev++,
-          retryParsed.ops,
-          retryReadOnlyIds,
+    // Residual pass: if user asked to translate to Vietnamese and any non-code/non-math block still has untranslated English sentences, translate those remaining blocks even if pass 1 emitted 0 ops!
+    if (isWholeNoteTranslateToVi(cleanQuestion)) {
+      const hadPriorChanges = totalChangedCount > 0;
+      const residual = workingBlocks.filter(
+        (b) =>
+          b.status !== 'retracted' &&
+          b.type !== 'code' &&
+          b.type !== 'math' &&
+          b.type !== 'divider' &&
+          b.type !== 'audio_bookmark' &&
+          hasUntranslatedEnglishProse(b.contentMd),
+      );
+      if (residual.length > 0) {
+        emitStream({ lectureId: params.lectureId, phase: 'updating_notes', text: '' });
+      }
+      for (let start = 0; start < residual.length; start += 8) {
+        const slice = residual.slice(start, start + 8);
+        const retryReq = buildTutorRequest({
+          courseTitle: course?.title ?? '',
+          glossaryHint: course?.glossaryHint ?? '',
+          lectureTitle: lecture.title,
+          lectureStatus: lecture.status,
+          blocks: slice,
+          recentTranscripts: [],
+          priorTurns: [],
+          question: `${cleanQuestion}\nIMPORTANT: Translate EVERY remaining untranslated English sentence, bullet, label, and sub-section inside each block's content_md completely into natural Vietnamese (even when part of the block is already in Vietnamese). Emit update_block for every listed block id.`,
+        });
+        const retryRes = await params.aiClient.askLectureQuestion(
+          settings,
+          retryReq.messages,
+          (ev) =>
+            emitStream(
+              mapAskStreamEventToQaState(params.lectureId, ev, { expectNoteEdit: true }),
+            ),
         );
-        if (applied.changedCount > 0 && !hadPriorChanges && totalChangedCount === 0) {
-          if (retryParsed.answerMd) finalAnswerMd = retryParsed.answerMd;
-          if (retryParsed.editSummary) finalEditSummary = retryParsed.editSummary;
+        const retryParsed = parseTutorResponseWithOps(retryRes.answerMd);
+        if (retryParsed.ops.length > 0) {
+          const retryReadOnlyIds = new Set([
+            ...protectedWholeTransformVisualIds,
+            ...retryReq.readOnlyVisualIds,
+          ]);
+          const applied = applyExplicitAskOps(
+            params.lectureId,
+            workingBlocks,
+            nextRev++,
+            retryParsed.ops,
+            retryReadOnlyIds,
+          );
+          if (applied.changedCount > 0 && !hadPriorChanges && totalChangedCount === 0) {
+            if (retryParsed.answerMd) finalAnswerMd = retryParsed.answerMd;
+            if (retryParsed.editSummary) finalEditSummary = retryParsed.editSummary;
+          }
+          workingBlocks = applied.blocks;
+          totalChangedCount += applied.changedCount;
         }
-        workingBlocks = applied.blocks;
-        totalChangedCount += applied.changedCount;
       }
     }
+  } finally {
+    emitStream(null);
   }
 
   let appliedEdit: QaAppliedEditSummary | null = null;

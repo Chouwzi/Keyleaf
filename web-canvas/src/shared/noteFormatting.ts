@@ -42,7 +42,7 @@ export interface NoteCapturePreferences {
 export const DEFAULT_NOTE_PREFERENCES: NoteCapturePreferences = {
   summaryStyle: 'auto',
   customSummaryPrompt: '',
-  finalReviewDepth: 'thorough',
+  finalReviewDepth: 'standard',
   capturePace: 'balanced',
 };
 
@@ -78,7 +78,7 @@ export function normalizeNoteCapturePreferences(
     customSummaryPrompt: sanitizeCustomInstruction(parsed.customSummaryPrompt),
     finalReviewDepth: VALID_DEPTHS.has(String(parsed.finalReviewDepth))
       ? (parsed.finalReviewDepth as FinalReviewDepth)
-      : 'thorough',
+      : DEFAULT_NOTE_PREFERENCES.finalReviewDepth,
   };
   if (parsed.capturePace !== undefined) {
     result.capturePace = VALID_PACES.has(String(parsed.capturePace))
