@@ -1,25 +1,44 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIPv4 } from 'node:net';
 import { addAbortSignal } from 'node:stream';
+import { TLSSocket } from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   FILE_SUMMARY_PATH,
   FILE_SUMMARY_STREAM,
   MAX_SUMMARY_FILE_BYTES,
-  MAX_SUMMARY_VIDEO_BYTES,
   readFileSummary,
-  SUMMARY_FILE_SIZE_MESSAGE,
-  SUMMARY_VIDEO_SIZE_MESSAGE,
   summaryFileFormat,
+  summaryFileLimit,
+  type FileFormat,
   type FileSummary,
   type FileSummaryEvent,
   type FileSummaryProgress,
 } from '../src/shared/fileSummary.ts';
+import { GeminiWordFileError, withGeminiWordFile } from './geminiWordFile.ts';
 import { extractVideoAudio, VideoAudioError, type VideoAudioTools } from './videoAudio.ts';
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
-const LOOPBACK_IP = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const MAX_ACTIVE_SUMMARIES = 2;
+
+function isLocalSummaryRequest(req: IncomingMessage): boolean {
+  const { host = '', origin } = req.headers;
+  const address = req.socket.remoteAddress ?? '';
+  const ipv4 = address.replace(/^::ffff:/i, '');
+  const isLoopback = address === '::1' || (isIPv4(ipv4) && ipv4.startsWith('127.'));
+  if (!LOOPBACK_HOST.test(host) || !isLoopback) return false;
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') return false;
+  if (origin === undefined) return true;
+  try {
+    const parsed = new URL(origin);
+    const expectedProtocol = req.socket instanceof TLSSocket ? 'https:' : 'http:';
+    return parsed.origin === origin && parsed.protocol === expectedProtocol && parsed.host === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
 
 class SummaryError extends Error {
   constructor(readonly status: number, message: string) {
@@ -37,11 +56,10 @@ function reply(res: ServerResponse, status: number, data: FileSummary | { error:
 
 async function* checkedUpload(
   req: IncomingMessage,
-  isVideo: boolean,
+  media: FileFormat,
   signal: AbortSignal,
 ): AsyncGenerator<Buffer> {
-  const limit = isVideo ? MAX_SUMMARY_VIDEO_BYTES : MAX_SUMMARY_FILE_BYTES;
-  const sizeMessage = isVideo ? SUMMARY_VIDEO_SIZE_MESSAGE : SUMMARY_FILE_SIZE_MESSAGE;
+  const { bytes: limit, message: sizeMessage } = summaryFileLimit(media);
   if (Number(req.headers['content-length']) > limit) {
     req.resume();
     throw new SummaryError(413, sizeMessage);
@@ -112,7 +130,7 @@ function extractSummary(result: unknown): FileSummary | null {
 async function summarize(
   key: string,
   media: { type: 'document' | 'audio'; mimeType: string },
-  data: Buffer,
+  input: { data: string } | { uri: string },
   signal: AbortSignal,
   fetchImpl: typeof fetch,
 ): Promise<FileSummary> {
@@ -138,7 +156,7 @@ async function summarize(
       store: false,
       input: [
         { type: 'text', text: instruction },
-        { type: media.type, mime_type: media.mimeType, data: data.toString('base64') },
+        { type: media.type, mime_type: media.mimeType, ...input },
       ],
       response_format: {
         type: 'text',
@@ -192,10 +210,7 @@ export function createFileSummaryMiddleware(
       return;
     }
 
-    const { host = '', origin } = req.headers;
-    if (!LOOPBACK_HOST.test(host) || !LOOPBACK_IP.has(req.socket.remoteAddress ?? '') ||
-        (origin !== undefined && origin !== 'http://' + host) ||
-        req.headers['sec-fetch-site'] === 'cross-site') {
+    if (!isLocalSummaryRequest(req)) {
       reply(res, 403, { error: 'Open Keyleaf on this computer to summarize files.' });
       return;
     }
@@ -220,28 +235,43 @@ export function createFileSummaryMiddleware(
     res.once('close', () => disconnect.abort());
     const response = summaryResponse(req, res);
     const isVideo = media.type === 'video';
+    const size = Number(req.headers['content-length']);
+    const largeWord = media.word && (!Number.isSafeInteger(size) || size > MAX_SUMMARY_FILE_BYTES);
     const preparationTimeout = AbortSignal.timeout(30 * 60_000);
     const preparationSignal = AbortSignal.any([disconnect.signal, preparationTimeout]);
     let summaryTimeout: AbortSignal | undefined;
+    const generateSummary = async (input: { data: string } | { uri: string }): Promise<FileSummary> => {
+      preparationSignal.throwIfAborted();
+      summaryTimeout = AbortSignal.timeout(180_000);
+      const signal = AbortSignal.any([disconnect.signal, summaryTimeout]);
+      const type = media.type === 'document' ? 'document' : 'audio';
+      const mimeType = isVideo ? 'audio/mp3' : media.mimeType;
+      response.progress({ stage: 'summarizing' });
+      const result = await summarize(key, { type, mimeType }, input, signal, fetchImpl);
+      signal.throwIfAborted();
+      return result;
+    };
     active += 1;
     void (async () => {
       try {
-        const source = checkedUpload(req, isVideo, preparationSignal);
-        const data = isVideo
-          ? await extractVideoAudio(source, preparationSignal, (percent) =>
-            response.progress({ stage: 'extracting', percent }), mediaTools)
-          : await bufferUpload(source);
-        preparationSignal.throwIfAborted();
-        summaryTimeout = AbortSignal.timeout(180_000);
-        const signal = AbortSignal.any([disconnect.signal, summaryTimeout]);
-        const inputType = media.type === 'document' ? 'document' : 'audio';
-        const mimeType = isVideo ? 'audio/mp3' : media.mimeType;
-        response.progress({ stage: 'summarizing' });
-        const summary = await summarize(key, { type: inputType, mimeType }, data, signal, fetchImpl);
-        signal.throwIfAborted();
+        const source = checkedUpload(req, media, preparationSignal);
+        let summary: FileSummary;
+        if (largeWord) {
+          summary = await withGeminiWordFile({
+            source, mimeType: media.mimeType, apiKey: key, signal: preparationSignal, fetchImpl,
+            onUpload: () => response.progress({ stage: 'preparing' }),
+          }, (uri) => generateSummary({ uri }));
+        } else {
+          const data = isVideo
+            ? await extractVideoAudio(source, preparationSignal, (percent) =>
+              response.progress({ stage: 'extracting', percent }), mediaTools)
+            : await bufferUpload(source);
+          summary = await generateSummary({ data: data.toString('base64') });
+        }
+        disconnect.signal.throwIfAborted();
         response.success(summary);
       } catch (error) {
-        if (error instanceof SummaryError || error instanceof VideoAudioError) {
+        if (error instanceof SummaryError || error instanceof VideoAudioError || error instanceof GeminiWordFileError) {
           response.failure(error.status, error.message);
         } else if (preparationTimeout.aborted || summaryTimeout?.aborted) {
           response.failure(504, 'This file took too long to process. Try a shorter file.');

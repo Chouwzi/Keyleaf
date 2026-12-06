@@ -122,7 +122,7 @@ export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialo
           Choose Files
         </CustomButton>
         <p className="m-0 text-sm text-[var(--text-secondary)]">
-          Up to 10 files. Word, PDF, and audio can be up to 50 MB each. Videos can be up to 2 GB.
+          Up to 10 files. Word can be up to 200 MB, PDF and audio up to 50 MB, and video up to 2 GB per file.
           Keyleaf extracts video audio on this computer and sends only the audio to Gemini.
         </p>
         {selectionError ? <p role="alert" className="m-0 text-sm">{selectionError}</p> : null}

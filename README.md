@@ -38,8 +38,10 @@ bun run dev
 ### Summarize a File or Video
 
 Open a session in the local web app, then choose **Export → Up File and Video**.
-Select up to 10 files. Word (.doc or .docx), PDF, and audio files can be up to
-50 MB each. Videos can be up to 2 GB each. Keyleaf extracts video audio on
+Select up to 10 files. Word (.doc or .docx) files can be up to 200 MB each.
+PDF and audio files can be up to 50 MB each. Word files over 50 MB use Gemini's
+Files API, and Keyleaf requests deletion of the temporary cloud file after use.
+Videos can be up to 2 GB each. Keyleaf extracts video audio on
 the local server and sends only the compressed audio to Gemini. A video
 without audio or with more than 50 MB of extracted audio needs a different
 or shorter source.

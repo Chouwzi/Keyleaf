@@ -1,9 +1,11 @@
 export const FILE_SUMMARY_PATH = '/__file_summary';
 export const FILE_SUMMARY_STREAM = 'application/x-ndjson';
 export const MAX_SUMMARY_FILE_BYTES = 50 * 1024 * 1024;
+export const MAX_SUMMARY_WORD_BYTES = 200 * 1024 * 1024;
 export const MAX_SUMMARY_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_SUMMARY_FILES = 10;
 export const SUMMARY_FILE_SIZE_MESSAGE = 'Choose a file that is 50 MB or smaller.';
+export const SUMMARY_WORD_SIZE_MESSAGE = 'Choose a Word file that is 200 MB or smaller.';
 export const SUMMARY_VIDEO_SIZE_MESSAGE = 'Choose a video that is 2 GB or smaller.';
 
 export type FileSummaryProgress =
@@ -32,12 +34,12 @@ export function readFileSummaryProgress(value: unknown): FileSummaryProgress | n
   }
 }
 
-type FileFormat = { type: 'document' | 'audio' | 'video'; mimeType: string };
+export type FileFormat = { type: 'document' | 'audio' | 'video'; mimeType: string; word?: true };
 
 const fileFormats = new Map<string, FileFormat>([
   ['pdf', { type: 'document', mimeType: 'application/pdf' }],
-  ['doc', { type: 'document', mimeType: 'application/msword' }],
-  ['docx', { type: 'document', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }],
+  ['doc', { type: 'document', mimeType: 'application/msword', word: true }],
+  ['docx', { type: 'document', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', word: true }],
   ['wav', { type: 'audio', mimeType: 'audio/wav' }],
   ['mp3', { type: 'audio', mimeType: 'audio/mp3' }],
   ['m4a', { type: 'audio', mimeType: 'audio/m4a' }],
@@ -70,17 +72,20 @@ export function summaryFileFormat(extension: string, isWebmAudio: boolean): File
   return fileFormats.get(extension);
 }
 
+export function summaryFileLimit(format: FileFormat): { bytes: number; message: string } {
+  if (format.type === 'video') return { bytes: MAX_SUMMARY_VIDEO_BYTES, message: SUMMARY_VIDEO_SIZE_MESSAGE };
+  if (format.word) return { bytes: MAX_SUMMARY_WORD_BYTES, message: SUMMARY_WORD_SIZE_MESSAGE };
+  return { bytes: MAX_SUMMARY_FILE_BYTES, message: SUMMARY_FILE_SIZE_MESSAGE };
+}
+
 export function validateSummaryFile(file: Pick<File, 'name' | 'size' | 'type'>): string | null {
   const format = summaryFileFormat(summaryFileExtension(file.name), file.type.startsWith('audio/'));
   if (!format) {
     return 'Choose a supported Word, PDF, audio, or video file.';
   }
   if (file.size === 0) return 'This file is empty.';
-  if (format.type === 'video') {
-    return file.size > MAX_SUMMARY_VIDEO_BYTES ? SUMMARY_VIDEO_SIZE_MESSAGE : null;
-  }
-  if (file.size > MAX_SUMMARY_FILE_BYTES) return SUMMARY_FILE_SIZE_MESSAGE;
-  return null;
+  const { bytes, message } = summaryFileLimit(format);
+  return file.size > bytes ? message : null;
 }
 
 export interface FileSummary {

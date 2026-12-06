@@ -10,6 +10,7 @@ import {
   FILE_SUMMARY_STREAM,
   MAX_SUMMARY_FILE_BYTES,
   MAX_SUMMARY_VIDEO_BYTES,
+  MAX_SUMMARY_WORD_BYTES,
 } from '../src/shared/fileSummary.ts';
 import { createFileSummaryMiddleware } from './fileSummary.ts';
 import type { VideoAudioTools } from './videoAudio.ts';
@@ -98,10 +99,12 @@ describe('file summary middleware', () => {
     expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({ type: 'result', summary });
   });
 
-  it('rejects oversized documents and videos from their declared sizes', async () => {
+  it('rejects oversized PDF, Word, and video files from their declared sizes', async () => {
     const upstream = vi.fn<typeof fetch>();
     const url = await listen(upstream);
-    for (const [extension, limit] of [['pdf', MAX_SUMMARY_FILE_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES]] as const) {
+    for (const [extension, limit] of [
+      ['pdf', MAX_SUMMARY_FILE_BYTES], ['docx', MAX_SUMMARY_WORD_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES],
+    ] as const) {
       const status = await new Promise<number | undefined>((resolve, reject) => {
         const req = request(url, {
           method: 'POST',
@@ -118,6 +121,65 @@ describe('file summary middleware', () => {
       expect(status).toBe(413);
     }
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('uploads a large Word file without base64, uses its file reference, and deletes it', { timeout: 20_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-large-word-test-'));
+    try {
+      const input = join(dir, 'word.docx');
+      const source = await open(input, 'w');
+      const size = MAX_SUMMARY_FILE_BYTES + 1024;
+      try {
+        await source.truncate(size);
+      } finally {
+        await source.close();
+      }
+      const resource = 'https://generativelanguage.googleapis.com/v1beta/files/keyleaf-test';
+      const upstream = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, {
+          headers: { 'X-Goog-Upload-URL': 'https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=test-123&upload_protocol=resumable' },
+        }))
+        .mockResolvedValueOnce(Response.json({ file: { name: 'files/keyleaf-test', state: 'PROCESSING', uri: 'https://example.com/ignored' } }))
+        .mockResolvedValueOnce(Response.json({ state: 'ACTIVE' }))
+        .mockResolvedValueOnce(Response.json({
+          status: 'completed',
+          steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(summary) }] }],
+        }))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const url = await listen(upstream);
+      const result = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Origin: new URL(url).origin,
+          Accept: FILE_SUMMARY_STREAM,
+          'Content-Type': 'application/octet-stream',
+          'X-Keyleaf-File-Extension': 'docx',
+        },
+        body: await openAsBlob(input),
+      });
+      const events = (await result.text()).trim().split('\n').map((line) => JSON.parse(line));
+      expect(events.map((event) => event.progress?.stage ?? event.type))
+        .toEqual(['preparing', 'summarizing', 'result']);
+      expect(events.at(-1)).toEqual({ type: 'result', summary });
+      expect(upstream).toHaveBeenCalledTimes(5);
+      const [start, upload, poll, generate, remove] = upstream.mock.calls;
+      expect(start?.[0]).toBe('https://generativelanguage.googleapis.com/upload/v1beta/files');
+      expect(new Headers(start?.[1]?.headers).get('x-goog-upload-header-content-length')).toBe(String(size));
+      expect(String(upload?.[0])).toBe('https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=test-123&upload_protocol=resumable');
+      expect(upload?.[1]?.body).toBeInstanceOf(Blob);
+      expect((upload?.[1]?.body as Blob).size).toBe(size);
+      expect(new Headers(upload?.[1]?.headers).has('x-goog-api-key')).toBe(false);
+      expect(poll?.[0]).toBe(resource);
+      const request = JSON.parse(String(generate?.[1]?.body));
+      expect(request.input[1]).toEqual({
+        type: 'document', mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        uri: resource,
+      });
+      expect(remove?.[0]).toBe(resource);
+      expect(remove?.[1]?.method).toBe('DELETE');
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
   });
 
   it('reports missing FFmpeg tools without sending the original video to Gemini', async () => {
@@ -219,6 +281,11 @@ describe('file summary middleware', () => {
     expect((await post('exe', 'bytes')).status).toBe(415);
     expect((await post('pdf', '')).status).toBe(400);
     expect((await post('pdf', 'bytes', { Origin: 'http://127.0.0.1:1' })).status).toBe(403);
+    const sameOrigin = new URL(url).origin;
+    expect((await post('pdf', 'bytes', { Origin: sameOrigin + '/page' })).status).toBe(403);
+    expect((await post('pdf', 'bytes', { Origin: sameOrigin.replace('http:', 'https:') })).status).toBe(403);
+    expect((await post('pdf', 'bytes', { 'Sec-Fetch-Site': 'same-site' })).status).toBe(403);
+    expect((await post('pdf', 'bytes', { Origin: 'null' })).status).toBe(403);
     expect(upstream).not.toHaveBeenCalled();
   });
 
