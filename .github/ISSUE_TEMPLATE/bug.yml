@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a reproducible bug with surface, steps, and expected behavior.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected Surface
+      options:
+        - Web Canvas (PC Browser)
+        - Android App (Tablet / WebView / Service)
+        - Chrome Extension (Google Meet)
+        - CI / Harness / Gitflow
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      placeholder: |
+        1. Open...
+        2. Click...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: regression_idea
+    attributes:
+      label: Regression Test / Harness Guard Idea (Optional)
+      description: What deterministic test should be added so this bug can never return?

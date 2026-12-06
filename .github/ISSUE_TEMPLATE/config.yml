@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Gitflow & Vibe-Coding Team Protocol
+    url: https://github.com/Chouwzi/VoiceNote/blob/main/docs/architecture/gitflow-and-team-protocol.md
+    about: Read branch rules, PR guidelines, and collision-prevention conventions before opening a PR.
