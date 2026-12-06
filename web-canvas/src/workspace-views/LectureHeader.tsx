@@ -248,7 +248,7 @@ export function LectureHeader({
       className="kl-doc-meta-bar relative shrink-0 px-5 py-1.5"
       style={{ zIndex: 'var(--z-chrome)' }}
     >
-      <div className="flex min-w-[160px] flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-1 basis-[300px] items-center gap-2 overflow-hidden">
         {activeCourse && activeLecture ? (
           onOpenCourseDetail ? (
             <button
@@ -263,7 +263,7 @@ export function LectureHeader({
                 className="size-[7px] shrink-0 rounded-full"
                 style={{ backgroundColor: activeCourse.colorHex }}
               />
-              <span className="max-w-[170px] truncate">{activeCourse.title}</span>
+              <span className="max-w-[140px] truncate">{activeCourse.title}</span>
               <span aria-hidden="true">/</span>
             </button>
           ) : (
@@ -276,14 +276,15 @@ export function LectureHeader({
                 className="size-[7px] shrink-0 rounded-full"
                 style={{ backgroundColor: activeCourse.colorHex }}
               />
-              <span>{activeCourse.title} /</span>
+              <span className="max-w-[140px] truncate">{activeCourse.title}</span>
+              <span aria-hidden="true">/</span>
             </span>
           )
         ) : null}
 
         <span
           title={titleText}
-          className="truncate text-[14px] font-semibold tracking-tight"
+          className="min-w-0 truncate text-[14px] font-semibold tracking-tight"
           style={{ color: 'var(--text-primary)' }}
         >
           {titleText}
@@ -291,7 +292,7 @@ export function LectureHeader({
 
         {activeLecture && !isCapturing ? (
           <span
-            className="hidden shrink-0 font-mono text-[12px] tabular-nums xl:inline"
+            className="hidden shrink-0 font-mono text-[12px] tabular-nums 2xl:inline"
             style={{ color: 'var(--text-secondary)' }}
           >
             · {formatLectureShortMeta(activeLecture)}
@@ -354,7 +355,7 @@ export function LectureHeader({
         ) : null}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="ml-auto flex flex-wrap items-center gap-2">
         {showTabletAskButton ? (
           <CustomButton variant="secondary" size="sm" onClick={onOpenAsk}>
             <Icon name="sparkles" size={16} />

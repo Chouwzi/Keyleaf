@@ -15,6 +15,7 @@ export type TopCourseStripProps = Readonly<{
   searchInputRef: RefObject<HTMLInputElement | null>;
   userProfile?: UserProfile;
   exportDisabled?: boolean;
+  suppressSearchDropdown?: boolean;
   onOpenHome?: () => void;
   onOpenCourseDetail?: (courseId: string) => void;
   onOpenGlobalSearch?: (initialQuery?: string) => void;
@@ -76,6 +77,7 @@ export function TopCourseStrip({
   searchInputRef,
   userProfile,
   exportDisabled = false,
+  suppressSearchDropdown = false,
   onOpenHome,
   onOpenCourseDetail,
   onOpenGlobalSearch,
@@ -338,7 +340,7 @@ export function TopCourseStrip({
         ) : null}
       </div>
 
-      {isSearching ? (
+      {isSearching && !suppressSearchDropdown ? (
         <div
           role="region"
           aria-label="Search results"

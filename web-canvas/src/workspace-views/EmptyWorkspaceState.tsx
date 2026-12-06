@@ -85,7 +85,6 @@ export function EmptyWorkspaceState({
   };
 
   const showImportAction = Boolean(onImportAudio || onImportAudioFile);
-  const orbSize = isCompact ? 'md' : 'lg';
   const audioLevel = Math.min(1, Math.max(0, (rmsDb + 60) / 50));
 
   const hiddenFileInput = onImportAudioFile ? (
@@ -104,7 +103,7 @@ export function EmptyWorkspaceState({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-8 text-center">
         <FluidDropletOrb
-          size={orbSize}
+          size={isCompact ? 'md' : 'lg'}
           theme={theme}
           active={isRecordingActive}
           audioLevel={audioLevel}
@@ -168,7 +167,7 @@ export function EmptyWorkspaceState({
 
         <section className="kl-empty-stage">
           <div className="mb-5">
-            <FluidDropletOrb size={orbSize} theme={theme} showRipples interactive />
+            <FluidDropletOrb size={isCompact ? 'md' : 'lg'} theme={theme} showRipples interactive />
           </div>
 
           <h1
@@ -262,7 +261,7 @@ export function EmptyWorkspaceState({
       {hiddenFileInput}
       <section className="kl-empty-stage">
         <div className="mb-4">
-          <FluidDropletOrb size={orbSize} theme={theme} showRipples interactive />
+          <FluidDropletOrb size={isCompact ? 'md' : 'lg'} theme={theme} showRipples interactive />
         </div>
 
         <KeyleafLogo size={26} className="mb-3" />

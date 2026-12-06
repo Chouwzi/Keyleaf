@@ -1001,6 +1001,7 @@ export function WorkspaceShell({ bridge }: WorkspaceShellProps) {
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}
+              suppressSearchDropdown={globalSearchOpen}
               onOpenHome={openHomeView}
               onOpenCourseDetail={openCourseDetail}
               onOpenGlobalSearch={openGlobalSearch}

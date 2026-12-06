@@ -302,7 +302,9 @@ export function CourseDetailView({
         <div className="flex shrink-0 items-center gap-1.5">
           {!isCompact ? (
             <div
-              className="flex min-h-[44px] w-[240px] items-center gap-2 rounded-lg pl-3 pr-1"
+              className={`flex min-h-[44px] w-[240px] items-center gap-2 rounded-lg pl-3 ${
+                searchQuery.trim().length > 0 ? 'pr-1' : 'pr-3'
+              }`}
               style={{
                 backgroundColor: 'var(--bg-subtle)',
                 border: '1px solid var(--border-hairline)',
@@ -457,10 +459,10 @@ export function CourseDetailView({
                     className="font-mono text-[15px] font-semibold tabular-nums"
                     style={{ color: 'var(--text-primary)' }}
                   >
-                    {stats.notesOnlyCount}
+                    {stats.notesOnlyCount > 0 ? stats.notesOnlyCount : totalAudioText}
                   </div>
                   <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                    Notes
+                    {stats.notesOnlyCount > 0 ? 'Notes' : 'Recorded'}
                   </div>
                 </div>
               </div>
@@ -536,10 +538,19 @@ export function CourseDetailView({
                   <span>
                     {stats.withAudioCount} with audio ({totalAudioText})
                   </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {stats.notesOnlyCount} {stats.notesOnlyCount === 1 ? 'note' : 'notes'}
-                  </span>
+                  {stats.notesOnlyCount > 0 ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {stats.notesOnlyCount} {stats.notesOnlyCount === 1 ? 'note' : 'notes'}
+                      </span>
+                    </>
+                  ) : stats.starredCount > 0 ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{stats.starredCount} starred</span>
+                    </>
+                  ) : null}
                 </div>
               </div>
 

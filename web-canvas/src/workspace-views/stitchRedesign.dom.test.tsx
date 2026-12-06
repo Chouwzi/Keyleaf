@@ -202,6 +202,9 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
       setInputValue(searchInput, 'Dijkstra');
     });
 
+    // TopCourseStrip inline quick-matches popover must stay suppressed while Global Search modal is open
+    expect(el.querySelector('div[role="region"][aria-label="Search results"]')).toBeNull();
+
     expect(searchDialog.textContent).toContain('Ask Keyleaf AI');
     expect(searchDialog.textContent).toContain('Dijkstra');
 

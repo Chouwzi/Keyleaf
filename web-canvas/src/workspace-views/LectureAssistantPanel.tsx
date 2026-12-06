@@ -433,7 +433,7 @@ export function LectureAssistantPanel({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = turns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
     }
   }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
