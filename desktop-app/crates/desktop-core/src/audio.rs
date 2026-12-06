@@ -1268,28 +1268,133 @@ mod tests {
             comments: Vec::new(),
         };
 
+        // Test both (a) header straddling Window 1 (16 bytes left < 27-byte header)
+        // and (b) 4-byte "OggS" magic itself straddling Window 1 (2 bytes left < 4).
+        for delta_from_window in [16usize, 2usize] {
+            let mut stream = Vec::new();
+            stream.extend_from_slice(
+                &encode_ogg_page(serial, 0, 0, OGG_FLAG_BOS, &[&head.encode()]).unwrap(),
+            );
+            stream.extend_from_slice(&encode_ogg_page(serial, 1, 0, 0, &[&tags.encode()]).unwrap());
+
+            let audio_start = stream.len();
+            let target_offset = audio_start + 65_536 - delta_from_window;
+            stream.resize(target_offset, 0x00);
+
+            let pkt = vec![0xFC_u8; 96];
+            let g1 = i64::from(pre_skip) + 9_600; // 200 ms
+            let g2 = i64::from(pre_skip) + 19_200; // 400 ms
+            stream.extend_from_slice(&encode_ogg_page(serial, 2, g1, 0, &[&pkt]).unwrap());
+            stream
+                .extend_from_slice(&encode_ogg_page(serial, 3, g2, OGG_FLAG_EOS, &[&pkt]).unwrap());
+
+            let mut cursor = Cursor::new(stream);
+            let res = seek_ogg_opus(&mut cursor, 50)
+                .unwrap_or_else(|e| panic!("delta={delta_from_window} failed: {e}"));
+            assert_eq!(res.byte_offset, target_offset as u64);
+            assert_eq!(res.page_granule_position, g1 as u64);
+        }
+    }
+
+    /// Helper to encode a raw Ogg page with explicit segment lacing (for multi-page continued packets).
+    fn encode_raw_ogg_page(
+        serial: u32,
+        seq: u32,
+        granule: i64,
+        flags: u8,
+        lacing: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut page = Vec::with_capacity(27 + lacing.len() + payload.len());
+        page.extend_from_slice(&OGG_CAPTURE_PATTERN);
+        page.push(0);
+        page.push(flags);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.push(lacing.len() as u8);
+        page.extend_from_slice(lacing);
+        page.extend_from_slice(payload);
+        let crc = ogg_crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn seek_ogg_opus_handles_multipage_opus_tags_and_enforces_256kib_cap() {
+        let serial = 0x4B45_594C_u32;
+        let pre_skip = 312u16;
+        let head = OpusHead {
+            version: 1,
+            channels: 1,
+            pre_skip,
+            input_sample_rate_hz: 16_000,
+            output_gain: 0,
+            mapping_family: 0,
+        };
+
+        // 1. Valid 2-page OpusTags continuation (page 1 = 255 bytes lacing [255], page 2 finishes packet)
+        let tags = OpusTags {
+            vendor: "Keyleaf".to_string(),
+            comments: vec![format!("NOTE={}", "x".repeat(300))],
+        };
+        let tags_bytes = tags.encode();
+        assert!(tags_bytes.len() > 255 && tags_bytes.len() < 510);
+        let part1 = &tags_bytes[..255];
+        let part2 = &tags_bytes[255..];
+
         let mut stream = Vec::new();
         stream.extend_from_slice(
             &encode_ogg_page(serial, 0, 0, OGG_FLAG_BOS, &[&head.encode()]).unwrap(),
         );
-        stream.extend_from_slice(&encode_ogg_page(serial, 1, 0, 0, &[&tags.encode()]).unwrap());
-
-        // Pad between OpusTags and the first audio page so the audio page starts at exact offset 65_520
-        // (only 16 bytes before the 65_536-byte chunk boundary, well below the 27..282 byte header span)
-        const TARGET_OFFSET: usize = 65_520;
-        assert!(stream.len() < TARGET_OFFSET);
-        stream.resize(TARGET_OFFSET, 0x00);
-
+        stream.extend_from_slice(&encode_raw_ogg_page(serial, 1, -1, 0, &[255], part1));
+        stream.extend_from_slice(&encode_raw_ogg_page(
+            serial,
+            2,
+            0,
+            OGG_FLAG_CONTINUATION,
+            &[part2.len() as u8],
+            part2,
+        ));
+        let first_audio_offset = stream.len() as u64;
         let pkt = vec![0xFC_u8; 96];
-        let g1 = i64::from(pre_skip) + 9_600; // 200 ms
-        let g2 = i64::from(pre_skip) + 19_200; // 400 ms
-        stream.extend_from_slice(&encode_ogg_page(serial, 2, g1, 0, &[&pkt]).unwrap());
-        stream.extend_from_slice(&encode_ogg_page(serial, 3, g2, OGG_FLAG_EOS, &[&pkt]).unwrap());
+        let g1 = i64::from(pre_skip) + 9_600;
+        stream.extend_from_slice(&encode_ogg_page(serial, 3, g1, OGG_FLAG_EOS, &[&pkt]).unwrap());
 
-        let mut cursor = Cursor::new(stream);
-        let res = seek_ogg_opus(&mut cursor, 50).expect("find page at 65_520");
-        assert_eq!(res.byte_offset, TARGET_OFFSET as u64);
+        let res = seek_ogg_opus(&mut Cursor::new(stream), 50).expect("multi-page OpusTags ok");
+        assert_eq!(res.byte_offset, first_audio_offset);
         assert_eq!(res.page_granule_position, g1 as u64);
+
+        // 2. Oversized multi-page OpusTags (> 256 KiB) rejected cleanly
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(
+            &encode_ogg_page(serial, 0, 0, OGG_FLAG_BOS, &[&head.encode()]).unwrap(),
+        );
+        let full_lacing = [255u8; 255];
+        let full_payload = vec![b'A'; 255 * 255]; // 65_025 bytes per page; 5 pages > 256 KiB
+        oversized.extend_from_slice(&encode_raw_ogg_page(
+            serial,
+            1,
+            -1,
+            0,
+            &full_lacing,
+            &full_payload,
+        ));
+        for seq in 2..=5u32 {
+            oversized.extend_from_slice(&encode_raw_ogg_page(
+                serial,
+                seq,
+                -1,
+                OGG_FLAG_CONTINUATION,
+                &full_lacing,
+                &full_payload,
+            ));
+        }
+        assert!(matches!(
+            seek_ogg_opus(&mut Cursor::new(oversized), 50),
+            Err(AudioError::InvalidOggStream(_))
+        ));
     }
 
     #[test]
