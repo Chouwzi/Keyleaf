@@ -78,6 +78,7 @@ class InterruptedLectureReconciler(
     private val outboxDrainScheduler: OutboxDrainScheduler,
     private val sessionStateStore: SessionStateStore,
     private val abnormalExitProvider: AbnormalExitProvider,
+    private val reconcileBeforeTimestampMs: Long = Long.MAX_VALUE,
 ) {
 
     suspend fun reconcile(): ReconciliationReport {
@@ -90,7 +91,11 @@ class InterruptedLectureReconciler(
             for (lecture in lectures) {
                 val isInterruptedStatus = lecture.status == LectureStatus.RECORDING ||
                     lecture.status == LectureStatus.PAUSED
-                if (!isInterruptedStatus || isActivelyCapturing(lecture.id)) {
+                if (
+                    !isInterruptedStatus ||
+                    isActivelyCapturing(lecture.id) ||
+                    lecture.startedAt >= reconcileBeforeTimestampMs
+                ) {
                     continue
                 }
 

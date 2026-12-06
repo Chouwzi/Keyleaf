@@ -7,10 +7,15 @@ import androidx.work.ExistingWorkPolicy
 import com.voicenote.app.ui.PermissionHelper
 import com.voicenote.app.worker.OutboxDrainWorker
 import com.voicenote.core.model.CaptureState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class LectureCaptureServiceTest {
@@ -75,5 +80,32 @@ class LectureCaptureServiceTest {
             0,
             CaptureNotificationFactory.syncForegroundServiceType(Build.VERSION_CODES.P),
         )
+    }
+
+    @Test
+    fun onTimeoutTriggersAsyncCaptureStopOnAppScopeSurvivingServiceShutdown() = runTest {
+        val stoppedLectureIds = mutableListOf<String>()
+        val serviceScope = CoroutineScope(coroutineContext + SupervisorJob())
+        val appScope = CoroutineScope(coroutineContext + SupervisorJob())
+
+        assertNull(
+            LectureCaptureService.triggerTimeoutCaptureStop(
+                activeLectureId = null,
+                scope = appScope,
+                stopCapture = { stoppedLectureIds.add(it) },
+            ),
+        )
+
+        val stopJob = LectureCaptureService.triggerTimeoutCaptureStop(
+            activeLectureId = "lec-timeout-1",
+            scope = appScope,
+            stopCapture = { stoppedLectureIds.add(it) },
+        )
+        // Simulate immediate service teardown cancelling lifecycleScope right after onTimeout()
+        serviceScope.cancel()
+        stopJob?.join()
+        appScope.cancel()
+
+        assertEquals(listOf("lec-timeout-1"), stoppedLectureIds)
     }
 }

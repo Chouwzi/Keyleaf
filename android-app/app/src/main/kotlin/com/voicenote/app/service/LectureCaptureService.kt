@@ -9,6 +9,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.voicenote.app.VoiceNoteApplication
 import com.voicenote.core.model.CaptureState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -135,6 +136,14 @@ class LectureCaptureService : LifecycleService() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        val appGraph = (application as? VoiceNoteApplication)?.appGraph
+        triggerTimeoutCaptureStop(
+            activeLectureId = appGraph?.captureCoordinator?.activeLectureId(),
+            scope = appGraph?.appScope,
+            stopCapture = { lectureId ->
+                appGraph?.captureCoordinator?.stopLecture(lectureId)
+            },
+        )
         stopForegroundAndSelf()
     }
 
@@ -175,5 +184,16 @@ class LectureCaptureService : LifecycleService() {
             activeLectureId: String?,
         ): Boolean = captureState == CaptureState.IDLE &&
             (observedActiveCapture || activeLectureId == null)
+
+        internal fun triggerTimeoutCaptureStop(
+            activeLectureId: String?,
+            scope: CoroutineScope?,
+            stopCapture: suspend (String) -> Unit,
+        ): Job? {
+            if (activeLectureId == null || scope == null) return null
+            return scope.launch {
+                runCatching { stopCapture(activeLectureId) }
+            }
+        }
     }
 }

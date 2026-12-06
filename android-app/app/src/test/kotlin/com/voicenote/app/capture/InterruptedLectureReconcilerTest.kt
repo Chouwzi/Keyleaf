@@ -6,7 +6,9 @@ import com.voicenote.app.bridge.SessionStateStore
 import com.voicenote.app.service.CaptureNotificationCopy
 import com.voicenote.app.testutil.InMemoryNotebookRepository
 import com.voicenote.app.worker.OutboxDrainScheduler
+import com.voicenote.core.model.Lecture
 import com.voicenote.core.model.LectureStatus
+import com.voicenote.core.port.NotebookRepository
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -128,6 +130,43 @@ class InterruptedLectureReconcilerTest {
         assertFalse(report.enqueuedOutboxDrain)
         assertFalse(report.shouldShowOemRecoveryGuidance)
         assertEquals(0L, sessionStateStore.lastAcknowledgedExitTimestampMs)
+    }
+
+    @Test
+    fun skipsLecturesStartedAtOrAfterProcessStartEvenWhenNotYetMarkedActive() = runTest {
+        val delegate = InMemoryNotebookRepository()
+        val course = delegate.createCourse("Distributed Systems", "#6366F1", "")
+        val priorProcessLecture = delegate.createLecture(course.id, "Prior Lecture", "/tmp/p1/master.ogg")
+        val exactBoundaryLecture = delegate.createLecture(course.id, "Boundary Lecture", "/tmp/p2/master.ogg")
+        val currentProcessLecture = delegate.createLecture(course.id, "Current Lecture", "/tmp/p3/master.ogg")
+
+        val startedAtOverrides = mapOf(
+            priorProcessLecture.id to 500L,
+            exactBoundaryLecture.id to 1_000L,
+            currentProcessLecture.id to 1_500L,
+        )
+        val repository = object : NotebookRepository by delegate {
+            override suspend fun listLectures(courseId: String): List<Lecture> =
+                delegate.listLectures(courseId).map { lecture ->
+                    startedAtOverrides[lecture.id]?.let { ts -> lecture.copy(startedAt = ts) } ?: lecture
+                }
+        }
+
+        val reconciler = InterruptedLectureReconciler(
+            repository = repository,
+            isActivelyCapturing = { false },
+            outboxDrainScheduler = OutboxDrainScheduler {},
+            sessionStateStore = SessionStateStore(InMemoryKeyValueStorage()),
+            abnormalExitProvider = AbnormalExitProvider { null },
+            reconcileBeforeTimestampMs = 1_000L,
+        )
+
+        val report = reconciler.reconcile()
+
+        assertEquals(listOf(priorProcessLecture.id), report.reconciledLectureIds)
+        assertEquals(LectureStatus.COMPLETED, delegate.getLectureSnapshot(priorProcessLecture.id).lecture.status)
+        assertEquals(LectureStatus.RECORDING, delegate.getLectureSnapshot(exactBoundaryLecture.id).lecture.status)
+        assertEquals(LectureStatus.RECORDING, delegate.getLectureSnapshot(currentProcessLecture.id).lecture.status)
     }
 
     @Test

@@ -38,6 +38,7 @@ import java.io.File
 class AppGraph(context: Context) {
 
     private val appContext = context.applicationContext
+    private val processStartWallClockMs: Long = System.currentTimeMillis()
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -151,6 +152,7 @@ class AppGraph(context: Context) {
             outboxDrainScheduler = outboxDrainScheduler,
             sessionStateStore = sessionStateStore,
             abnormalExitProvider = AndroidAbnormalExitProvider(appContext),
+            reconcileBeforeTimestampMs = processStartWallClockMs,
         )
     }
 
