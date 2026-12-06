@@ -121,6 +121,7 @@ function isEscapedAt(text: string, index: number): boolean {
  */
 function findProtectedSpans(line: string): TextSpan[] {
   const n = line.length;
+  if (!line.includes('`') && !line.includes('$')) return [];
 
   interface BacktickRun {
     start: number;
@@ -130,24 +131,21 @@ function findProtectedSpans(line: string): TextSpan[] {
   const backtickRuns: BacktickRun[] = [];
   const runIndicesByLen = new Map<number, number[]>();
 
-  let i = 0;
-  while (i < n) {
-    if (line[i] === '`') {
-      const start = i;
-      const canOpen = !isEscapedAt(line, start);
-      while (i < n && line[i] === '`') i += 1;
-      const len = i - start;
-      const runIdx = backtickRuns.length;
-      backtickRuns.push({ start, len, canOpen });
-      let bucket = runIndicesByLen.get(len);
-      if (!bucket) {
-        bucket = [];
-        runIndicesByLen.set(len, bucket);
-      }
-      bucket.push(runIdx);
-    } else {
-      i += 1;
+  let i = line.indexOf('`');
+  while (i !== -1) {
+    const start = i;
+    const canOpen = !isEscapedAt(line, start);
+    while (i < n && line[i] === '`') i += 1;
+    const len = i - start;
+    const runIdx = backtickRuns.length;
+    backtickRuns.push({ start, len, canOpen });
+    let bucket = runIndicesByLen.get(len);
+    if (!bucket) {
+      bucket = [];
+      runIndicesByLen.set(len, bucket);
     }
+    bucket.push(runIdx);
+    i = line.indexOf('`', i);
   }
 
   const codeSpans: TextSpan[] = [];
@@ -179,6 +177,8 @@ function findProtectedSpans(line: string): TextSpan[] {
       cursorByLen.set(run.len, cursor + 1);
     }
   }
+
+  if (!line.includes('$')) return codeSpans;
 
   interface DollarToken {
     pos: number;
@@ -349,6 +349,7 @@ function splitTableRowDetailed(line: string): SplitRowResult {
   }
 
   const protectedSpans = findProtectedSpans(trimmed);
+  const hasEscapedPipes = trimmed.includes('\\|');
   const pipeIndices: number[] = [];
   let spanIdx = 0;
 
@@ -366,6 +367,7 @@ function splitTableRowDetailed(line: string): SplitRowResult {
   }
 
   if (pipeIndices.length === 0) {
+    if (!hasEscapedPipes) return { cells: [trimmed], pipeCount: 0 };
     const single = unescapeCellSegment(trimmed, 0, trimmed.length, protectedSpans, 0);
     return { cells: [single.text], pipeCount: 0 };
   }
@@ -390,20 +392,20 @@ function splitTableRowDetailed(line: string): SplitRowResult {
 
   for (let p = firstIdx; p < lastIdx; p += 1) {
     const pipePos = pipeIndices[p]!;
-    const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
-    cells.push(seg.text);
-    unescapeSpanIdx = seg.nextSpanIdx;
+    if (hasEscapedPipes) {
+      const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
+      cells.push(seg.text);
+      unescapeSpanIdx = seg.nextSpanIdx;
+    } else {
+      cells.push(trimmed.slice(segStart, pipePos).trim());
+    }
     segStart = pipePos + 1;
   }
 
-  const finalSeg = unescapeCellSegment(
-    trimmed,
-    segStart,
-    endOffset,
-    protectedSpans,
-    unescapeSpanIdx,
-  );
-  cells.push(finalSeg.text);
+  const finalCell = hasEscapedPipes
+    ? unescapeCellSegment(trimmed, segStart, endOffset, protectedSpans, unescapeSpanIdx).text
+    : trimmed.slice(segStart, endOffset).trim();
+  cells.push(finalCell);
 
   return { cells, pipeCount: pipeIndices.length };
 }

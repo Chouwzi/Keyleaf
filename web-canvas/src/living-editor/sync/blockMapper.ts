@@ -340,6 +340,9 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
 
 export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   if (!raw) return [];
+  // Brackets past the last possible link separator can only be plain text or other markup.
+  const lastLinkEnd = raw.lastIndexOf(')');
+  const lastLinkSeparator = lastLinkEnd > 0 ? raw.lastIndexOf('](', lastLinkEnd - 1) : -1;
   const nodes: JSONContent[] = [];
   let textStart = 0;
   let scanPos = 0;
@@ -360,9 +363,15 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
 
     const match = cachedSimpleMatch;
     const linkSearchStart = scanPos > skipBracketsBefore ? scanPos : skipBracketsBefore;
-    const linkBracketIdx = linkSearchStart < raw.length ? raw.indexOf('[', linkSearchStart) : -1;
+    const linkBracketIdx = linkSearchStart < lastLinkSeparator
+      ? raw.indexOf('[', linkSearchStart)
+      : -1;
 
-    if (linkBracketIdx !== -1 && (match === null || linkBracketIdx < match.index)) {
+    if (
+      linkBracketIdx !== -1 &&
+      linkBracketIdx < lastLinkSeparator &&
+      (match === null || linkBracketIdx < match.index)
+    ) {
       const attempt = tryParseMarkdownLink(
         raw,
         linkBracketIdx,
