@@ -170,4 +170,27 @@ class HostLinkContractTest {
         assertEquals(false, partialMerged.hasCfAccess)
         assertEquals(90, partialMerged.preferences.micSensitivity)
     }
+
+    @Test
+    fun rejectsFramesMissingSchemaRequiredFieldsDespiteKotlinDefaults() {
+        val missingRequiredCases = listOf(
+            "empty_notebook_reset" to """{"frame":"state_patch","kind":"reset","generation":1,"domain":"notebook","patch":{}}""",
+            "empty_capture_reset" to """{"frame":"state_patch","kind":"reset","generation":1,"domain":"capture","patch":{}}""",
+            "empty_playback_reset" to """{"frame":"state_patch","kind":"reset","generation":1,"domain":"playback","patch":{}}""",
+            "empty_vault_reset" to """{"frame":"state_patch","kind":"reset","generation":1,"domain":"vault","patch":{}}""",
+            "capture_telemetry_missing_lecture_id" to """{"frame":"telemetry","kind":"capture","payload":{"captureState":"RECORDING","elapsedMs":100,"rmsDb":-20,"pendingChunks":0,"isSilenced":false}}""",
+            "playback_telemetry_missing_lecture_id" to """{"frame":"telemetry","kind":"playback","payload":{"positionMs":100,"durationMs":1000,"isPlaying":true,"speed":1.0}}""",
+            "caption_telemetry_missing_lecture_id" to """{"frame":"telemetry","kind":"caption","payload":{"text":"hi","timestampMs":100,"source":"live_audio"}}""",
+            "save_anchor_missing_block_id" to """{"frame":"intent_req","intentId":"op_anc","domain":"notebook","op":"notebook.saveAnchor","payload":{"lectureId":"l_1"}}""",
+            "vault_delta_missing_nested_capability_key" to """{"frame":"state_patch","kind":"delta","generation":1,"domain":"vault","patch":{"capabilities":{"cloudSync":false,"byokMode":true}}}""",
+            "vault_delta_missing_nested_endpoint_key" to """{"frame":"state_patch","kind":"delta","generation":1,"domain":"vault","patch":{"endpoint":{"baseUrl":"https://x.test/v1"}}}""",
+            "vault_delta_missing_nested_preference_key" to """{"frame":"state_patch","kind":"delta","generation":1,"domain":"vault","patch":{"preferences":{"summaryStyle":"auto"}}}""",
+            "notebook_delta_missing_refinement_key" to """{"frame":"state_patch","kind":"delta","generation":1,"domain":"notebook","patch":{"refinement":{"phase":"idle","label":"","progress":0}}}""",
+        )
+        for ((name, raw) in missingRequiredCases) {
+            assertFails("Expected HostLinkCodec to reject '$name' for missing required fields") {
+                HostLinkCodec.decodeAndValidate(raw)
+            }
+        }
+    }
 }

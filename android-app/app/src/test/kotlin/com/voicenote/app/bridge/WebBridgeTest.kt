@@ -913,6 +913,80 @@ class WebBridgeTest {
         debugTransport.detach()
     }
 
+    @Test
+    fun serializesObserverPlaybackResetsWithActorSoStaleSnapshotCannotOvertakeStopWithHigherGeneration() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val baseRepo = InMemoryNotebookRepository()
+        val course = baseRepo.createCourse("Signals", "#2563EB", "")
+        val lecture = baseRepo.createLecture(course.id, "Fourier", "/tmp/fourier.ogg")
+        val stateStore = SessionStateStore(InMemoryStorage()).apply {
+            activeCourseId = course.id
+            activeLectureId = lecture.id
+        }
+        val player = FakeLecturePlayer()
+
+        val firstSnapshotStarted = CompletableDeferred<Unit>()
+        val allowFirstSnapshot = CompletableDeferred<Unit>()
+        var snapshotCount = 0
+        val slowRepo = object : NotebookRepository by baseRepo {
+            override suspend fun getLectureSnapshot(lectureId: String) =
+                baseRepo.getLectureSnapshot(lectureId).also {
+                    snapshotCount++
+                    if (snapshotCount == 1) {
+                        firstSnapshotStarted.complete(Unit)
+                        allowFirstSnapshot.await()
+                    }
+                }
+        }
+
+        val outbound = mutableListOf<HostLinkFrame>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = slowRepo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = player,
+            captureController = FakeCaptureController(baseRepo),
+            sessionStateStore = stateStore,
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+        dispatcher.scheduler.runCurrent()
+
+        // Start playback, then stop so observer enters buildProjection(lectureId=null) and suspends in slowRepo
+        player.playAt(lecture.id, lecture.audioPath, 1_000L)
+        dispatcher.scheduler.runCurrent()
+        player.stop()
+        dispatcher.scheduler.runCurrent()
+        firstSnapshotStarted.await()
+
+        // While observer's stop reset is suspended on the actor, WebView sends playback.seek (isPlaying=true)
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_seek_after_stop",
+                HostDomain.PLAYBACK,
+                HostIntentOp.PLAYBACK_SEEK,
+                buildJsonObject { put("lectureId", lecture.id); put("positionMs", 2_500L) },
+            ),
+        )
+        allowFirstSnapshot.complete(Unit)
+        advanceUntilIdle()
+
+        val playbackResets = outbound
+            .filterIsInstance<StatePatchFrame>()
+            .filter { it.domain == HostDomain.PLAYBACK && it.kind == StatePatchKind.RESET }
+        assertTrue(playbackResets.size >= 2)
+        // Highest generation MUST reflect the final playing state (isPlaying=true, lectureId=lecture.id)
+        val highestGenReset = playbackResets.maxBy { it.generation }
+        assertEquals(true, highestGenReset.patch["isPlaying"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(lecture.id, highestGenReset.patch["lectureId"]!!.jsonPrimitive.content)
+        bridge.stopObserving()
+    }
+
     private class InMemoryStorage : KeyValueStorage {
         private val map = linkedMapOf<String, String>()
         override fun getString(key: String): String? = map[key]

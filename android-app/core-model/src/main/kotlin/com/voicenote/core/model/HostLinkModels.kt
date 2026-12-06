@@ -12,6 +12,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
@@ -22,6 +23,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 
 // ─── Canonical 4-Frame HostLink Enums & Errors ──────────────────────────────
@@ -1130,7 +1132,10 @@ object HostLinkCodec {
                 HostIntentOp.NOTEBOOK_DELETE_BLOCK -> strictJson.decodeFromJsonElement<NotebookDeleteBlockPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_SEARCH -> strictJson.decodeFromJsonElement<NotebookSearchPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_EXPORT_MARKDOWN -> strictJson.decodeFromJsonElement<NotebookExportMarkdownPayload>(req.payload)
-                HostIntentOp.NOTEBOOK_SAVE_ANCHOR -> strictJson.decodeFromJsonElement<NotebookSaveAnchorPayload>(req.payload)
+                HostIntentOp.NOTEBOOK_SAVE_ANCHOR -> {
+                    requireKeys(req.payload, "NotebookSaveAnchorPayload", "lectureId", "blockId")
+                    strictJson.decodeFromJsonElement<NotebookSaveAnchorPayload>(req.payload)
+                }
                 HostIntentOp.NOTEBOOK_RUN_ASSISTANT -> strictJson.decodeFromJsonElement<RunAssistantPayload>(req.payload)
                 else -> throw IllegalArgumentException("Unknown notebook op: ${req.op}")
             }
@@ -1169,29 +1174,221 @@ object HostLinkCodec {
     private fun validateStatePatch(frame: StatePatchFrame) {
         when (frame.domain) {
             HostDomain.NOTEBOOK -> when (frame.kind) {
-                StatePatchKind.RESET -> strictJson.decodeFromJsonElement<DocumentProjection>(frame.patch)
-                StatePatchKind.DELTA -> strictJson.decodeFromJsonElement<NotebookDeltaPatch>(frame.patch)
+                StatePatchKind.RESET -> {
+                    validateDocumentProjectionRequiredKeys(frame.patch)
+                    strictJson.decodeFromJsonElement<DocumentProjection>(frame.patch)
+                }
+                StatePatchKind.DELTA -> {
+                    validateNotebookDeltaNestedKeys(frame.patch)
+                    strictJson.decodeFromJsonElement<NotebookDeltaPatch>(frame.patch)
+                }
             }
             HostDomain.CAPTURE -> when (frame.kind) {
-                StatePatchKind.RESET -> strictJson.decodeFromJsonElement<CaptureProjection>(frame.patch)
+                StatePatchKind.RESET -> {
+                    requireKeys(
+                        frame.patch,
+                        "CaptureProjection",
+                        "lectureId",
+                        "captureState",
+                        "activeSourceId",
+                        "captureSources",
+                        "pendingChunks",
+                        "isSilenced",
+                        "permissions",
+                    )
+                    strictJson.decodeFromJsonElement<CaptureProjection>(frame.patch)
+                }
                 StatePatchKind.DELTA -> strictJson.decodeFromJsonElement<CaptureDeltaPatch>(frame.patch)
             }
             HostDomain.PLAYBACK -> when (frame.kind) {
-                StatePatchKind.RESET -> strictJson.decodeFromJsonElement<PlaybackProjection>(frame.patch)
+                StatePatchKind.RESET -> {
+                    requireKeys(
+                        frame.patch,
+                        "PlaybackProjection",
+                        "lectureId",
+                        "durationMs",
+                        "isPlaying",
+                        "speed",
+                        "available",
+                    )
+                    strictJson.decodeFromJsonElement<PlaybackProjection>(frame.patch)
+                }
                 StatePatchKind.DELTA -> strictJson.decodeFromJsonElement<PlaybackDeltaPatch>(frame.patch)
             }
             HostDomain.VAULT -> when (frame.kind) {
-                StatePatchKind.RESET -> strictJson.decodeFromJsonElement<VaultProjection>(frame.patch)
-                StatePatchKind.DELTA -> strictJson.decodeFromJsonElement<VaultDeltaPatch>(frame.patch)
+                StatePatchKind.RESET -> {
+                    requireKeys(
+                        frame.patch,
+                        "VaultProjection",
+                        "theme",
+                        "endpoint",
+                        "hasApiKey",
+                        "hasCfAccess",
+                        "vaultStatus",
+                        "preferences",
+                        "capabilities",
+                    )
+                    validateVaultNestedKeys(frame.patch)
+                    strictJson.decodeFromJsonElement<VaultProjection>(frame.patch)
+                }
+                StatePatchKind.DELTA -> {
+                    validateVaultNestedKeys(frame.patch)
+                    strictJson.decodeFromJsonElement<VaultDeltaPatch>(frame.patch)
+                }
             }
         }
     }
 
     private fun validateTelemetry(frame: TelemetryFrame) {
         when (frame.kind) {
-            TelemetryKind.CAPTURE -> strictJson.decodeFromJsonElement<CaptureTelemetryPayload>(frame.payload)
-            TelemetryKind.PLAYBACK -> strictJson.decodeFromJsonElement<PlaybackTelemetryPayload>(frame.payload)
-            TelemetryKind.CAPTION -> strictJson.decodeFromJsonElement<CaptionTelemetryPayload>(frame.payload)
+            TelemetryKind.CAPTURE -> {
+                requireKeys(
+                    frame.payload,
+                    "CaptureTelemetryPayload",
+                    "lectureId",
+                    "captureState",
+                    "elapsedMs",
+                    "rmsDb",
+                    "pendingChunks",
+                    "isSilenced",
+                )
+                strictJson.decodeFromJsonElement<CaptureTelemetryPayload>(frame.payload)
+            }
+            TelemetryKind.PLAYBACK -> {
+                requireKeys(
+                    frame.payload,
+                    "PlaybackTelemetryPayload",
+                    "lectureId",
+                    "positionMs",
+                    "durationMs",
+                    "isPlaying",
+                    "speed",
+                )
+                strictJson.decodeFromJsonElement<PlaybackTelemetryPayload>(frame.payload)
+            }
+            TelemetryKind.CAPTION -> {
+                requireKeys(
+                    frame.payload,
+                    "CaptionTelemetryPayload",
+                    "lectureId",
+                    "text",
+                    "timestampMs",
+                    "source",
+                )
+                strictJson.decodeFromJsonElement<CaptionTelemetryPayload>(frame.payload)
+            }
+        }
+    }
+
+    private fun requireKeys(obj: JsonObject, label: String, vararg keys: String) {
+        for (key in keys) {
+            require(obj.containsKey(key)) { "$label missing required field '$key'" }
+        }
+    }
+
+    private fun validateCourseRequiredKeys(obj: JsonObject) {
+        requireKeys(obj, "Course", "id", "title", "colorHex", "glossaryHint", "createdAt", "updatedAt")
+    }
+
+    private fun validateLectureRequiredKeys(obj: JsonObject) {
+        requireKeys(
+            obj,
+            "Lecture",
+            "id",
+            "courseId",
+            "title",
+            "startedAt",
+            "endedAt",
+            "durationMs",
+            "audioPath",
+            "status",
+        )
+    }
+
+    private fun validateNoteBlockRequiredKeys(obj: JsonObject) {
+        requireKeys(
+            obj,
+            "NoteBlock",
+            "id",
+            "lectureId",
+            "sortKey",
+            "type",
+            "contentMd",
+            "codeLang",
+            "calloutKind",
+            "audioStartMs",
+            "audioEndMs",
+            "status",
+            "supersededBy",
+            "revision",
+            "updatedAt",
+        )
+    }
+
+    private fun validateRefinementRequiredKeys(obj: JsonObject) {
+        requireKeys(obj, "RefinementStatus", "lectureId", "phase", "label", "progress")
+    }
+
+    private fun validateDocumentProjectionRequiredKeys(obj: JsonObject) {
+        requireKeys(
+            obj,
+            "DocumentProjection",
+            "courses",
+            "activeCourseId",
+            "lectures",
+            "activeLectureId",
+            "blocks",
+            "revision",
+            "qaTurns",
+            "refinement",
+        )
+        (obj["courses"] as? JsonArray)?.forEach { el ->
+            (el as? JsonObject)?.let(::validateCourseRequiredKeys)
+        }
+        (obj["lectures"] as? JsonArray)?.forEach { el ->
+            (el as? JsonObject)?.let(::validateLectureRequiredKeys)
+        }
+        (obj["blocks"] as? JsonArray)?.forEach { el ->
+            (el as? JsonObject)?.let(::validateNoteBlockRequiredKeys)
+        }
+        (obj["refinement"] as? JsonObject)?.let(::validateRefinementRequiredKeys)
+    }
+
+    private fun validateNotebookDeltaNestedKeys(obj: JsonObject) {
+        (obj["courses"] as? JsonArray)?.forEach { el ->
+            (el as? JsonObject)?.let(::validateCourseRequiredKeys)
+        }
+        (obj["lectures"] as? JsonArray)?.forEach { el ->
+            (el as? JsonObject)?.let(::validateLectureRequiredKeys)
+        }
+        (obj["refinement"] as? JsonObject)?.let(::validateRefinementRequiredKeys)
+        (obj["mutations"] as? JsonArray)?.forEach { el ->
+            val deltaObj = el as? JsonObject ?: return@forEach
+            (deltaObj["block"] as? JsonObject)?.let(::validateNoteBlockRequiredKeys)
+            (deltaObj["replacement"] as? JsonObject)?.let(::validateNoteBlockRequiredKeys)
+        }
+    }
+
+    private fun validateVaultNestedKeys(obj: JsonObject) {
+        (obj["endpoint"] as? JsonObject)?.let { ep ->
+            requireKeys(ep, "EndpointConfig", "baseUrl", "liveModel", "consolidatorModel", "cfAccessClientId")
+        }
+        (obj["preferences"] as? JsonObject)?.let { prefs ->
+            requireKeys(
+                prefs,
+                "StudioPreferences",
+                "summaryStyle",
+                "customSummaryPrompt",
+                "finalReviewDepth",
+                "capturePace",
+                "micSensitivity",
+                "noiseSuppression",
+                "autoRecordMeetings",
+                "saveLocalAudioBackup",
+            )
+        }
+        (obj["capabilities"] as? JsonObject)?.let { caps ->
+            requireKeys(caps, "HostCapabilities", "cloudSync", "byokMode", "assistantAvailable")
         }
     }
 

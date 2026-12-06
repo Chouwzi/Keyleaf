@@ -265,6 +265,119 @@ describe('ProjectionCore', () => {
     core.dispose();
   });
 
+  it('preserves causal ordering and avoids duplicate blocks for deferred replace -> insert(afterBlockId) and replace -> update during IME composition', () => {
+    const core = new ProjectionCore();
+    const b1 = makeBlock({ id: 'b_1', sortKey: 'a0', contentMd: 'Block 1', status: 'draft', revision: 1 });
+    const b3 = makeBlock({ id: 'b_3', sortKey: 'a9', contentMd: 'Block 3', status: 'draft', revision: 1 });
+
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 1,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: 'l_1',
+        blocks: [b1, b3],
+        revision: 1,
+      },
+    });
+
+    let composingId: string | null = 'b_1';
+    const editorHandle = core.attachEditor({
+      isComposingBlock: (id) => composingId === id,
+      applyBlockDeltas: () => {},
+    });
+
+    // Delta 1: replace(b_1 -> b_1_v2) deferred because b_1 is composing;
+    // causally dependent insert(b_2, afterBlockId: 'b_1_v2') and update(b_1_v2) MUST also defer!
+    const b1v2 = makeBlock({ id: 'b_1_v2', sortKey: 'a0', contentMd: 'Replaced 1', status: 'stable', revision: 2 });
+    const b2 = makeBlock({ id: 'b_2', sortKey: 'a1', contentMd: 'Inserted after v2', status: 'draft', revision: 2 });
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 2,
+      patch: {
+        lectureId: 'l_1',
+        revision: 2,
+        mutations: [
+          { type: 'replace', retractedBlockId: 'b_1', replacement: b1v2 },
+          { type: 'insert', block: b2, afterBlockId: 'b_1_v2' },
+        ],
+      },
+    });
+
+    // Follow-up delta 2 updates b_1_v2 while b_1 is still composing
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 3,
+      patch: {
+        lectureId: 'l_1',
+        revision: 3,
+        mutations: [
+          {
+            type: 'update',
+            block: makeBlock({ id: 'b_1_v2', sortKey: 'a0', contentMd: 'Updated Replaced 1', status: 'stable', revision: 3 }),
+          },
+        ],
+      },
+    });
+
+    // Neither b_2 nor b_1_v2 may be prematurely applied to document.blocks while b_1 is composing!
+    expect(core.read().document.blocks.map((b) => b.id)).toEqual(['b_1', 'b_3']);
+
+    // Flush on compositionend -> exact causal order [b_1_v2, b_2, b_3], zero duplicate b_1_v2!
+    composingId = null;
+    editorHandle.notifyCompositionEnd('b_1');
+    expect(core.read().document.blocks.map((b) => ({ id: b.id, md: b.contentMd }))).toEqual([
+      { id: 'b_1_v2', md: 'Updated Replaced 1' },
+      { id: 'b_2', md: 'Inserted after v2' },
+      { id: 'b_3', md: 'Block 3' },
+    ]);
+
+    // If user commits an edit locking b_1_v2 before compositionend, deferred replace + dependent update/insert are skipped without orphans
+    composingId = 'b_1_v2';
+    core.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 4,
+      patch: {
+        lectureId: 'l_1',
+        revision: 4,
+        mutations: [
+          {
+            type: 'replace',
+            retractedBlockId: 'b_1_v2',
+            replacement: makeBlock({ id: 'b_1_v3', sortKey: 'a0', contentMd: 'AI v3', revision: 4 }),
+          },
+          {
+            type: 'update',
+            block: makeBlock({ id: 'b_1_v3', sortKey: 'a0', contentMd: 'AI v3 refined', revision: 4 }),
+          },
+        ],
+      },
+    });
+    core.applyOptimisticEditBlock({ lectureId: 'l_1', blockId: 'b_1_v2', contentMd: 'Student locked edit' });
+    composingId = null;
+    editorHandle.notifyCompositionEnd('b_1_v2');
+    expect(core.read().document.blocks.map((b) => ({ id: b.id, md: b.contentMd }))).toEqual([
+      { id: 'b_1_v2', md: 'Student locked edit' },
+      { id: 'b_2', md: 'Inserted after v2' },
+      { id: 'b_3', md: 'Block 3' },
+    ]);
+
+    editorHandle.detach();
+    core.dispose();
+  });
+
   it('correlates intentId replies, routes error notices without hijacking ExportResult, and cleans up on timeout/dispose', async () => {
     const core = new ProjectionCore({ defaultIntentTimeoutMs: 500 });
     const pOk = core.registerPendingIntent<{ revision: number }>('op_1');
@@ -727,6 +840,72 @@ describe('AndroidHostLink & Lockstep NativeBridge Integration', () => {
     expect(bridge.getSnapshot().theme).toBe('light');
     expect(bridge.getSnapshot().blocks.map((b) => b.id)).toEqual(['b_live']);
 
+    // Stale generation / duplicate revision / wrong-lecture / user_locked mutations are gated out of legacy emissions
+    const legacyEvents: string[] = [];
+    const unsubLegacy = transport.subscribe((msg) => {
+      legacyEvents.push(msg.type);
+    });
+    // Stale vault generation (1 < 2) -> ignored (no HydrateState)
+    hostObj.emitFromAndroid(
+      JSON.stringify({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'vault',
+        patch: { theme: 'dark' },
+      }),
+    );
+    // Duplicate notebook revision 4 -> ignored (no ApplyPatchOps)
+    hostObj.emitFromAndroid(
+      JSON.stringify({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'notebook',
+        revision: 4,
+        patch: {
+          lectureId: 'l_1',
+          revision: 4,
+          mutations: [{ type: 'insert', block: makeBlock({ id: 'b_dup', revision: 4 }) }],
+        },
+      }),
+    );
+    // Wrong lecture -> ignored
+    hostObj.emitFromAndroid(
+      JSON.stringify({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'notebook',
+        revision: 5,
+        patch: {
+          lectureId: 'l_other',
+          revision: 5,
+          mutations: [{ type: 'insert', block: makeBlock({ id: 'b_wrong', lectureId: 'l_other', revision: 5 }) }],
+        },
+      }),
+    );
+    expect(legacyEvents).toEqual([]);
+    expect(bridge.getSnapshot().theme).toBe('light');
+    expect(bridge.getSnapshot().blocks.map((b) => b.id)).toEqual(['b_live']);
+    unsubLegacy();
+
     bridge.dispose();
+  });
+
+  it('sends exactly one notebook.ready frame with the requested anchorBlockId when DefaultHostRuntime wraps AndroidHostLink', () => {
+    const hostObj = createFakeAndroidWebMessageObject();
+    (window as unknown as Record<string, unknown>)[ANDROID_HOST_LINK_GLOBAL] = hostObj;
+
+    const runtime = createHostRuntime(new AndroidHostLink({ targetWindow: window }));
+    runtime.start('blk_5');
+
+    const readyFrames = hostObj.posted
+      .map((raw) => JSON.parse(raw) as { frame: string; op: string; payload: { anchorBlockId?: string | null } })
+      .filter((f) => f.frame === 'intent_req' && f.op === 'notebook.ready');
+    expect(readyFrames).toHaveLength(1);
+    expect(readyFrames[0]?.payload).toEqual({ anchorBlockId: 'blk_5' });
+
+    runtime.dispose();
   });
 });

@@ -198,7 +198,9 @@ class WebBridge(
                     val nextColdKey = captureColdKey(status)
                     if (nextColdKey != prevColdKey) {
                         prevColdKey = nextColdKey
-                        captureHandler.emitCaptureReset()
+                        enqueueMutation {
+                            captureHandler.emitCaptureReset()
+                        }
                     }
                 }
             },
@@ -221,7 +223,9 @@ class WebBridge(
                     val nextColdKey = playbackColdKey(progress)
                     if (nextColdKey != prevColdKey) {
                         prevColdKey = nextColdKey
-                        playbackHandler.emitPlaybackReset()
+                        enqueueMutation {
+                            playbackHandler.emitPlaybackReset()
+                        }
                     }
                 }
             },

@@ -98,8 +98,8 @@ export class DefaultHostRuntime implements HostRuntime {
     this.unsubLink = this.link.subscribe((frame) => {
       this.core.handleFrame(frame);
     });
-    this.link.start?.();
     void this.submit('notebook.ready', { anchorBlockId });
+    this.link.start?.();
   }
 
   read = (): ProjectionSnapshot => this.core.read();

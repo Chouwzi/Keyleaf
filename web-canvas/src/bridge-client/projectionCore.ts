@@ -57,6 +57,13 @@ export interface ProjectionSnapshot {
   notices: readonly HostNotice[];
 }
 
+export interface HandleFrameResult {
+  accepted: boolean;
+  appliedMutations?: readonly BlockDelta[];
+  appliedRevision?: number;
+  appliedLectureId?: string;
+}
+
 export type TelemetryListener = (frame: TelemetryFrame) => void;
 export type TelemetryPayloadForKind<TKind extends TelemetryKind> = Extract<
   TelemetryFrame,
@@ -145,27 +152,52 @@ function touchedBlockIds(delta: BlockDelta): string[] {
   }
 }
 
+function referencedBlockIds(delta: BlockDelta): string[] {
+  switch (delta.type) {
+    case 'insert':
+      return delta.afterBlockId ? [delta.block.id, delta.afterBlockId] : [delta.block.id];
+    case 'update':
+      return [delta.block.id];
+    case 'retract':
+      return [delta.blockId];
+    case 'replace':
+      return [delta.retractedBlockId, delta.replacement.id];
+  }
+}
+
 function filterProtectedDeltas(current: readonly NoteBlock[], deltas: readonly BlockDelta[]): BlockDelta[] {
   const lockedIds = new Set(current.filter((b) => b.status === 'user_locked').map((b) => b.id));
+  const droppedIds = new Set<string>();
   const safe: BlockDelta[] = [];
 
   for (const delta of deltas) {
     switch (delta.type) {
       case 'insert':
-        if (lockedIds.has(delta.block.id)) break;
+        if (lockedIds.has(delta.block.id) || (delta.afterBlockId && droppedIds.has(delta.afterBlockId))) {
+          droppedIds.add(delta.block.id);
+          break;
+        }
         if (delta.block.status === 'user_locked') lockedIds.add(delta.block.id);
         safe.push(delta);
         break;
       case 'update':
+        if (droppedIds.has(delta.block.id)) break;
         if (lockedIds.has(delta.block.id) && delta.block.status !== 'user_locked') break;
         if (delta.block.status === 'user_locked') lockedIds.add(delta.block.id);
         safe.push(delta);
         break;
       case 'retract':
-        if (!lockedIds.has(delta.blockId)) safe.push(delta);
+        if (!lockedIds.has(delta.blockId) && !droppedIds.has(delta.blockId)) safe.push(delta);
         break;
       case 'replace':
-        if (lockedIds.has(delta.retractedBlockId) || lockedIds.has(delta.replacement.id)) break;
+        if (
+          lockedIds.has(delta.retractedBlockId) ||
+          lockedIds.has(delta.replacement.id) ||
+          droppedIds.has(delta.retractedBlockId)
+        ) {
+          droppedIds.add(delta.replacement.id);
+          break;
+        }
         if (delta.replacement.status === 'user_locked') lockedIds.add(delta.replacement.id);
         safe.push(delta);
         break;
@@ -465,18 +497,17 @@ export class ProjectionCore {
     this.commitColdUpdate('notebook', { notices: [] });
   }
 
-  handleFrame(frame: HostToWebFrame): void {
-    if (this.disposed) return;
+  handleFrame(frame: HostToWebFrame): HandleFrameResult {
+    if (this.disposed) return { accepted: false };
     switch (frame.frame) {
       case 'telemetry':
         this.handleTelemetry(frame);
-        break;
+        return { accepted: true };
       case 'intent_res':
         this.handleIntentReply(frame);
-        break;
+        return { accepted: true };
       case 'state_patch':
-        this.handleStatePatch(frame);
-        break;
+        return this.handleStatePatch(frame);
     }
   }
 
@@ -542,9 +573,9 @@ export class ProjectionCore {
     }
   }
 
-  private handleStatePatch(frame: StatePatch): void {
+  private handleStatePatch(frame: StatePatch): HandleFrameResult {
     const currentGen = this.snapshot.generations[frame.domain];
-    if (frame.generation < currentGen) return;
+    if (frame.generation < currentGen) return { accepted: false };
 
     const nextGenerations: Record<HostDomain, number> = {
       ...this.snapshot.generations,
@@ -555,10 +586,9 @@ export class ProjectionCore {
       case 'notebook':
         if (frame.kind === 'reset') {
           this.applyNotebookReset(frame.patch, nextGenerations, frame.generation);
-        } else {
-          this.applyNotebookDelta(frame.patch, frame.revision, nextGenerations);
+          return { accepted: true };
         }
-        break;
+        return this.applyNotebookDelta(frame.patch, frame.revision, nextGenerations);
       case 'capture':
         if (frame.kind === 'reset') {
           this.commitColdUpdate('capture', {
@@ -568,7 +598,7 @@ export class ProjectionCore {
         } else {
           this.applyCaptureDelta(frame.patch, nextGenerations);
         }
-        break;
+        return { accepted: true };
       case 'playback':
         if (frame.kind === 'reset') {
           this.commitColdUpdate('playback', {
@@ -578,7 +608,7 @@ export class ProjectionCore {
         } else {
           this.applyPlaybackDelta(frame.patch, nextGenerations);
         }
-        break;
+        return { accepted: true };
       case 'vault':
         if (frame.kind === 'reset') {
           this.commitColdUpdate('vault', {
@@ -588,7 +618,7 @@ export class ProjectionCore {
         } else {
           this.applyVaultDelta(frame.patch, nextGenerations);
         }
-        break;
+        return { accepted: true };
     }
   }
 
@@ -623,7 +653,7 @@ export class ProjectionCore {
     patch: NotebookDeltaPatch,
     frameRevision: number | undefined,
     generations: Record<HostDomain, number>,
-  ): void {
+  ): HandleFrameResult {
     const prevDoc = this.snapshot.document;
     let nextBlocks = prevDoc.blocks;
     let nextRevision = prevDoc.revision;
@@ -633,10 +663,10 @@ export class ProjectionCore {
 
     if (patch.mutations && patch.mutations.length > 0) {
       if (targetLectureId !== prevDoc.activeLectureId || targetLectureId === null) {
-        return;
+        return { accepted: false };
       }
       if (patchRevision <= this.hydratedRevision || this.appliedPatchRevisions.has(patchRevision)) {
-        return;
+        return { accepted: false };
       }
       this.appliedPatchRevisions.add(patchRevision);
 
@@ -646,18 +676,51 @@ export class ProjectionCore {
           : patch.mutations;
       const safe = filterProtectedDeltas(prevDoc.blocks, fresh);
 
+      const deferredBlockOrigins = new Map<string, Set<string>>();
+      for (const entry of this.deferredDeltas) {
+        if (entry.lectureId !== targetLectureId) continue;
+        for (const id of touchedBlockIds(entry.delta)) {
+          let set = deferredBlockOrigins.get(id);
+          if (!set) {
+            set = new Set<string>();
+            deferredBlockOrigins.set(id, set);
+          }
+          for (const blocked of entry.blockedIds) set.add(blocked);
+        }
+      }
+
       const ready: BlockDelta[] = [];
       for (const delta of safe) {
-        const composingIds = this.editorSink
-          ? touchedBlockIds(delta).filter((id) => this.editorSink!.isComposingBlock(id))
-          : [];
-        if (composingIds.length > 0) {
+        const blockedSet = new Set<string>();
+        if (this.editorSink) {
+          for (const id of touchedBlockIds(delta)) {
+            if (this.editorSink.isComposingBlock(id)) {
+              blockedSet.add(id);
+            }
+          }
+        }
+        for (const refId of referencedBlockIds(delta)) {
+          const upstream = deferredBlockOrigins.get(refId);
+          if (upstream) {
+            for (const blocked of upstream) blockedSet.add(blocked);
+          }
+        }
+        if (blockedSet.size > 0) {
+          const blockedIds = [...blockedSet];
           this.deferredDeltas.push({
             lectureId: targetLectureId,
             revision: patchRevision,
-            blockedIds: composingIds,
+            blockedIds,
             delta,
           });
+          for (const id of touchedBlockIds(delta)) {
+            let set = deferredBlockOrigins.get(id);
+            if (!set) {
+              set = new Set<string>();
+              deferredBlockOrigins.set(id, set);
+            }
+            for (const blocked of blockedIds) set.add(blocked);
+          }
         } else {
           ready.push(delta);
         }
@@ -697,6 +760,13 @@ export class ProjectionCore {
         mutations: immediateMutations,
       });
     }
+
+    return {
+      accepted: true,
+      appliedMutations: immediateMutations,
+      appliedRevision: patchRevision,
+      appliedLectureId: targetLectureId ?? undefined,
+    };
   }
 
   private flushDeferredDeltas(completedBlockId?: string): void {
@@ -704,15 +774,34 @@ export class ProjectionCore {
     const activeLectureId = this.snapshot.document.activeLectureId;
     const remaining: DeferredDeltaEntry[] = [];
     const readyEntries: DeferredDeltaEntry[] = [];
+    const stillPendingOrigins = new Map<string, Set<string>>();
 
     for (const entry of this.deferredDeltas) {
       if (entry.lectureId !== activeLectureId) continue;
-      const stillBlocked = entry.blockedIds.filter((id) => {
-        if (completedBlockId !== undefined && id === completedBlockId) return false;
-        return this.editorSink ? this.editorSink.isComposingBlock(id) : false;
-      });
-      if (stillBlocked.length > 0) {
+      const stillBlockedSet = new Set<string>();
+      for (const id of entry.blockedIds) {
+        if (completedBlockId !== undefined && id === completedBlockId) continue;
+        if (this.editorSink && this.editorSink.isComposingBlock(id)) {
+          stillBlockedSet.add(id);
+        }
+      }
+      for (const refId of referencedBlockIds(entry.delta)) {
+        const upstream = stillPendingOrigins.get(refId);
+        if (upstream) {
+          for (const blocked of upstream) stillBlockedSet.add(blocked);
+        }
+      }
+      if (stillBlockedSet.size > 0) {
+        const stillBlocked = [...stillBlockedSet];
         remaining.push({ ...entry, blockedIds: stillBlocked });
+        for (const id of touchedBlockIds(entry.delta)) {
+          let set = stillPendingOrigins.get(id);
+          if (!set) {
+            set = new Set<string>();
+            stillPendingOrigins.set(id, set);
+          }
+          for (const blocked of stillBlocked) set.add(blocked);
+        }
       } else {
         readyEntries.push(entry);
       }

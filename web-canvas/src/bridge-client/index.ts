@@ -72,6 +72,7 @@ export {
   ProjectionCore,
   type EditorAttachmentHandle,
   type EditorProjectionSink,
+  type HandleFrameResult,
   type HostNotice,
   type ProjectionCoreOptions,
   type ProjectionSnapshot,

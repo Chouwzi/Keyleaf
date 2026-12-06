@@ -86,8 +86,9 @@ export class AndroidHostLink implements HostLink {
       }
       this.attachedTarget = hostObject;
       hostObject.addEventListener('message', this.handleHostMessage);
+      const flushedReady = this.pendingOutbound.some((raw) => this.isNotebookReadyPayload(raw));
       this.flushPendingOutbound(hostObject);
-      if (this.autoSendReady) {
+      if (this.autoSendReady && !flushedReady) {
         const readyFrame = createIntentRequest(
           'notebook.ready',
           { anchorBlockId: this.initialAnchorBlockId },
@@ -134,6 +135,15 @@ export class AndroidHostLink implements HostLink {
     }
     this.pendingOutbound.length = 0;
     this.listeners.clear();
+  }
+
+  private isNotebookReadyPayload(raw: string): boolean {
+    try {
+      const parsed = JSON.parse(raw) as { frame?: unknown; op?: unknown };
+      return parsed.frame === 'intent_req' && parsed.op === 'notebook.ready';
+    } catch {
+      return false;
+    }
   }
 
   private flushPendingOutbound(hostObject: AndroidWebMessageObject): void {
@@ -302,6 +312,7 @@ export class HostLinkLegacyTransportAdapter implements TransportPort {
         this.sendIntent('capture.stop', { lectureId: message.payload.lectureId }, reqId);
         break;
       case 'UserEditBlock':
+        this.core.applyOptimisticEditBlock(message.payload);
         this.sendIntent(
           'notebook.editBlock',
           {
@@ -469,7 +480,8 @@ export class HostLinkLegacyTransportAdapter implements TransportPort {
   }
 
   private readonly handleHostFrame = (frame: HostToWebFrame): void => {
-    this.core.handleFrame(frame);
+    const result = this.core.handleFrame(frame);
+    if (!result.accepted) return;
     const snap = this.core.read();
 
     if (frame.frame === 'telemetry') {
@@ -630,20 +642,16 @@ export class HostLinkLegacyTransportAdapter implements TransportPort {
           this.emitHydrate();
         } else {
           const p = frame.patch;
-          if (p.mutations && p.mutations.length > 0) {
-            const lectureId = p.lectureId ?? snap.document.activeLectureId;
-            if (lectureId) {
-              const rev = frame.revision ?? p.revision ?? snap.document.revision;
-              this.emitLegacy({
-                type: 'ApplyPatchOps',
-                requestId: null,
-                payload: {
-                  lectureId,
-                  revision: rev,
-                  mutations: p.mutations,
-                },
-              });
-            }
+          if (result.appliedMutations && result.appliedMutations.length > 0 && result.appliedLectureId) {
+            this.emitLegacy({
+              type: 'ApplyPatchOps',
+              requestId: null,
+              payload: {
+                lectureId: result.appliedLectureId,
+                revision: result.appliedRevision ?? snap.document.revision,
+                mutations: [...result.appliedMutations],
+              },
+            });
           }
           if (p.searchHits !== undefined || p.searchQuery !== undefined) {
             this.emitLegacy({
