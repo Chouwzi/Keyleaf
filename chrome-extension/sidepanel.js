@@ -135,7 +135,7 @@
       } else if (callStatus.inCall) {
         callBadgeEl.textContent = 'Active Google Meet call';
       } else {
-        callBadgeEl.textContent = 'Google Meet Companion';
+        callBadgeEl.textContent = 'Google Meet';
       }
     }
 
