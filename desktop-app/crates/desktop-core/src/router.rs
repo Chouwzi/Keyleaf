@@ -1,0 +1,2102 @@
+//! 4-domain `HostLinkRouter` (`notebook`, `capture`, `playback`, `vault`) routing
+//! `IntentRequest` -> `(IntentReply, Vec<StatePatch>)` with monotonic per-domain
+//! generation counters and high-frequency `TelemetrySink` publishing.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+
+use crate::audio::{
+    AudioError, NOISE_FLOOR_DB, PcmInputPort, PlaybackEngine, compute_rms_db, is_speech_active,
+};
+use crate::host_link::{
+    AbnormalTerminationInfo, BlockDelta, CaptionSource, CaptionTelemetryPayload, CaptureDeltaPatch,
+    CaptureProjection, CaptureState, CaptureTelemetryPayload, Course, DocumentProjection,
+    EndpointConfig, EndpointHealthResult, ExportMode, HostCapabilities, HostDomain, HostErrorCode,
+    HostLinkError, IntentOp, IntentReply, IntentRequest, Lecture, LectureStatus,
+    NotebookDeltaPatch, PermissionStatus, PlaybackProjection, RefinementStatus, StatePatch,
+    StatePatchBody, TelemetryFrame, VaultProjection, VaultStatus, parse_and_validate_intent,
+};
+use crate::storage::{StorageError, StorageSyncEngine};
+use crate::vault::{CredentialVault, ResolvedSecrets, SecretStore, VaultError};
+
+pub const MSG_UNSUPPORTED_ASSISTANT: &str = "Assistant tools are not available on this device yet.";
+pub const MSG_VAULT_CORRUPTED: &str = "Saved access credentials need to be re-entered.";
+pub const MSG_ENTER_COURSE_NAME: &str = "Enter a course name.";
+pub const MSG_COURSE_NOT_FOUND: &str = "That course could not be found.";
+pub const MSG_SESSION_NOT_FOUND: &str = "That session could not be found.";
+pub const MSG_BLOCK_NOT_FOUND: &str = "That note block could not be found.";
+pub const MSG_STOP_BEFORE_DELETE_COURSE: &str = "Stop recording before deleting this course.";
+pub const MSG_STOP_BEFORE_DELETE_SESSION: &str = "Stop recording before deleting this session.";
+pub const MSG_RECORDING_IN_PROGRESS: &str = "Recording is already in progress.";
+pub const MSG_NO_ACTIVE_RECORDING: &str = "No active recording matches this session.";
+pub const MSG_ALLOW_MICROPHONE: &str = "Allow microphone access to start recording.";
+pub const MSG_SOURCE_UNAVAILABLE: &str = "Selected audio source is not available.";
+pub const MSG_CAPTURE_START_FAILED: &str = "Could not start recording on this device.";
+pub const MSG_CAPTURE_STOP_FAILED: &str = "Could not stop recording on this device.";
+pub const MSG_AUDIO_NOT_FOUND: &str = "Audio for that session could not be found.";
+pub const MSG_SAVE_NOTE_FAILED: &str = "Could not save that note change.";
+pub const MSG_INSERT_BLOCK_FAILED: &str = "Could not insert note block.";
+pub const MSG_DELETE_BLOCK_FAILED: &str = "Could not remove note block.";
+pub const MSG_COPY_NOTES_FAILED: &str = "Could not copy notes.";
+pub const MSG_SAVE_NOTES_FAILED: &str = "Could not save notes.";
+pub const MSG_COPIED: &str = "Copied";
+pub const MSG_SAVED: &str = "Saved";
+pub const MSG_INVALID_SPEED: &str = "Could not update playback speed.";
+pub const MSG_ENTER_SERVER_ADDRESS: &str = "Enter a valid server address.";
+pub const MSG_ENTER_FAST_NOTE_MODE: &str = "Enter a fast note mode name.";
+pub const MSG_ENTER_ACCESS_KEY: &str = "Enter an access key to test the connection.";
+pub const MSG_CONNECTION_FALLBACK: &str =
+    "Could not reach server. Check the server address or connection.";
+pub const MSG_INVALID_REQUEST: &str = "That request is not valid.";
+pub const MSG_SAVE_PREFS_FAILED: &str = "Could not save your preferences.";
+pub const MSG_SAVE_SETTINGS_FAILED: &str = "Could not save your settings.";
+
+/// Exhaustive catalog of every user-facing message emitted by `HostLinkRouter`,
+/// verified in tests against `contracts/lexicon/ux-rules.json` (zero jargon, zero emojis).
+pub const ALL_ROUTER_USER_MESSAGES: &[&str] = &[
+    MSG_UNSUPPORTED_ASSISTANT,
+    MSG_VAULT_CORRUPTED,
+    MSG_ENTER_COURSE_NAME,
+    MSG_COURSE_NOT_FOUND,
+    MSG_SESSION_NOT_FOUND,
+    MSG_BLOCK_NOT_FOUND,
+    MSG_STOP_BEFORE_DELETE_COURSE,
+    MSG_STOP_BEFORE_DELETE_SESSION,
+    MSG_RECORDING_IN_PROGRESS,
+    MSG_NO_ACTIVE_RECORDING,
+    MSG_ALLOW_MICROPHONE,
+    MSG_SOURCE_UNAVAILABLE,
+    MSG_CAPTURE_START_FAILED,
+    MSG_CAPTURE_STOP_FAILED,
+    MSG_AUDIO_NOT_FOUND,
+    MSG_SAVE_NOTE_FAILED,
+    MSG_INSERT_BLOCK_FAILED,
+    MSG_DELETE_BLOCK_FAILED,
+    MSG_COPY_NOTES_FAILED,
+    MSG_SAVE_NOTES_FAILED,
+    MSG_COPIED,
+    MSG_SAVED,
+    MSG_INVALID_SPEED,
+    MSG_ENTER_SERVER_ADDRESS,
+    MSG_ENTER_FAST_NOTE_MODE,
+    MSG_ENTER_ACCESS_KEY,
+    MSG_CONNECTION_FALLBACK,
+    MSG_INVALID_REQUEST,
+    MSG_SAVE_PREFS_FAILED,
+    MSG_SAVE_SETTINGS_FAILED,
+];
+
+/// High-frequency telemetry sink isolated from cold durable `StatePatch` updates.
+pub trait TelemetrySink: Send {
+    fn emit(&mut self, frame: TelemetryFrame);
+}
+
+/// Simple in-memory `TelemetrySink` useful for tests and buffered emitters.
+#[derive(Debug, Default, Clone)]
+pub struct VecTelemetrySink {
+    frames: Vec<TelemetryFrame>,
+}
+
+impl VecTelemetrySink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn frames(&self) -> &[TelemetryFrame] {
+        &self.frames
+    }
+
+    pub fn drain(&mut self) -> Vec<TelemetryFrame> {
+        std::mem::take(&mut self.frames)
+    }
+}
+
+impl TelemetrySink for VecTelemetrySink {
+    fn emit(&mut self, frame: TelemetryFrame) {
+        self.frames.push(frame);
+    }
+}
+
+/// Optional outbound endpoint health probe injected by desktop shells (e.g. `reqwest`).
+pub trait EndpointProbe: Send {
+    fn probe(&self, config: &EndpointConfig, secrets: &ResolvedSecrets) -> EndpointHealthResult;
+}
+
+/// Default offline probe validating server configuration without network dependencies.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OfflineEndpointProbe;
+
+impl EndpointProbe for OfflineEndpointProbe {
+    fn probe(&self, config: &EndpointConfig, secrets: &ResolvedSecrets) -> EndpointHealthResult {
+        let base_url = config.base_url.trim();
+        let valid_scheme = base_url.starts_with("https://") || base_url.starts_with("http://");
+        let has_host = valid_scheme
+            && base_url
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.trim().is_empty() && !rest.starts_with('/'));
+        if !has_host {
+            return EndpointHealthResult {
+                ok: false,
+                latency_ms: 0,
+                model: config.live_model.clone(),
+                error: Some(Some(MSG_ENTER_SERVER_ADDRESS.to_string())),
+            };
+        }
+        if config.live_model.trim().is_empty() {
+            return EndpointHealthResult {
+                ok: false,
+                latency_ms: 0,
+                model: String::new(),
+                error: Some(Some(MSG_ENTER_FAST_NOTE_MODE.to_string())),
+            };
+        }
+        if secrets.api_key().is_none_or(|k| k.trim().is_empty()) {
+            return EndpointHealthResult {
+                ok: false,
+                latency_ms: 0,
+                model: config.live_model.clone(),
+                error: Some(Some(MSG_ENTER_ACCESS_KEY.to_string())),
+            };
+        }
+        EndpointHealthResult {
+            ok: true,
+            latency_ms: 0,
+            model: config.live_model.clone(),
+            error: Some(None),
+        }
+    }
+}
+
+pub struct HostLinkRouter<S: SecretStore, P: PcmInputPort> {
+    storage: StorageSyncEngine,
+    vault: CredentialVault<S>,
+    pcm_input: P,
+    playback: PlaybackEngine,
+    capabilities: HostCapabilities,
+    endpoint_probe: Box<dyn EndpointProbe>,
+    clock: Box<dyn Fn() -> i64 + Send>,
+    notebook_gen: u64,
+    capture_gen: u64,
+    playback_gen: u64,
+    vault_gen: u64,
+    active_course_id: Option<String>,
+    active_lecture_id: Option<String>,
+    capture_lecture_id: Option<String>,
+    capture_state: CaptureState,
+    active_source_id: String,
+    pending_chunks: u32,
+    is_silenced: bool,
+    capture_elapsed_ms: u64,
+    capture_rms_db: f64,
+    capture_speech_active: bool,
+    permissions: PermissionStatus,
+    last_abnormal_termination: Option<AbnormalTerminationInfo>,
+    id_seq: u64,
+}
+
+impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
+    pub fn new(storage: StorageSyncEngine, vault: CredentialVault<S>, pcm_input: P) -> Self {
+        let active_source_id = pcm_input
+            .list_sources()
+            .into_iter()
+            .next()
+            .map_or_else(|| "mic_default".to_string(), |s| s.id);
+        Self {
+            storage,
+            vault,
+            pcm_input,
+            playback: PlaybackEngine::new(),
+            capabilities: HostCapabilities::default(),
+            endpoint_probe: Box::new(OfflineEndpointProbe),
+            clock: Box::new(system_clock_ms),
+            notebook_gen: 0,
+            capture_gen: 0,
+            playback_gen: 0,
+            vault_gen: 0,
+            active_course_id: None,
+            active_lecture_id: None,
+            capture_lecture_id: None,
+            capture_state: CaptureState::Idle,
+            active_source_id,
+            pending_chunks: 0,
+            is_silenced: false,
+            capture_elapsed_ms: 0,
+            capture_rms_db: NOISE_FLOOR_DB,
+            capture_speech_active: false,
+            permissions: PermissionStatus::default(),
+            last_abnormal_termination: None,
+            id_seq: 0,
+        }
+    }
+
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> i64 + Send + 'static,
+    {
+        self.clock = Box::new(clock);
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: HostCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_endpoint_probe(mut self, probe: Box<dyn EndpointProbe>) -> Self {
+        self.endpoint_probe = probe;
+        self
+    }
+
+    pub fn set_permissions(&mut self, permissions: PermissionStatus) {
+        self.permissions = permissions;
+    }
+
+    pub fn set_last_abnormal_termination(&mut self, info: Option<AbnormalTerminationInfo>) {
+        self.last_abnormal_termination = info;
+    }
+
+    pub fn storage(&self) -> &StorageSyncEngine {
+        &self.storage
+    }
+
+    pub fn storage_mut(&mut self) -> &mut StorageSyncEngine {
+        &mut self.storage
+    }
+
+    pub fn vault(&self) -> &CredentialVault<S> {
+        &self.vault
+    }
+
+    pub fn vault_mut(&mut self) -> &mut CredentialVault<S> {
+        &mut self.vault
+    }
+
+    pub fn pcm_input(&self) -> &P {
+        &self.pcm_input
+    }
+
+    pub fn pcm_input_mut(&mut self) -> &mut P {
+        &mut self.pcm_input
+    }
+
+    pub fn playback(&self) -> &PlaybackEngine {
+        &self.playback
+    }
+
+    pub fn current_generation(&self, domain: HostDomain) -> u64 {
+        match domain {
+            HostDomain::Notebook => self.notebook_gen,
+            HostDomain::Capture => self.capture_gen,
+            HostDomain::Playback => self.playback_gen,
+            HostDomain::Vault => self.vault_gen,
+        }
+    }
+
+    fn next_generation(&mut self, domain: HostDomain) -> u64 {
+        let slot = match domain {
+            HostDomain::Notebook => &mut self.notebook_gen,
+            HostDomain::Capture => &mut self.capture_gen,
+            HostDomain::Playback => &mut self.playback_gen,
+            HostDomain::Vault => &mut self.vault_gen,
+        };
+        *slot += 1;
+        *slot
+    }
+
+    fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+
+    fn next_entity_id(&mut self, prefix: &str) -> String {
+        self.id_seq += 1;
+        format!("{prefix}_{}_{}", self.now_ms(), self.id_seq)
+    }
+
+    /// Parses and validates raw JSON into an `IntentRequest`, then dispatches it.
+    pub fn handle_raw_json(
+        &mut self,
+        raw_json: &str,
+    ) -> Result<(IntentReply, Vec<StatePatch>), HostLinkError> {
+        let req = parse_and_validate_intent(raw_json)?;
+        Ok(self.handle_intent(req))
+    }
+
+    /// Routes a validated `IntentRequest` across the 4 domains (`notebook`, `capture`,
+    /// `playback`, `vault`), returning a correlated `IntentReply` and ordered `StatePatch`es.
+    pub fn handle_intent(&mut self, request: IntentRequest) -> (IntentReply, Vec<StatePatch>) {
+        if request.validate().is_err() {
+            return (
+                IntentReply::err(
+                    request.intent_id,
+                    HostErrorCode::ValidationError,
+                    MSG_INVALID_REQUEST,
+                ),
+                Vec::new(),
+            );
+        }
+
+        let intent_id = request.intent_id;
+        match request.op {
+            IntentOp::NotebookReady(_) => self.handle_notebook_ready(intent_id),
+            IntentOp::NotebookSelectCourse(p) => {
+                self.handle_notebook_select_course(intent_id, &p.course_id)
+            }
+            IntentOp::NotebookSaveCourse(p) => self.handle_notebook_save_course(intent_id, p),
+            IntentOp::NotebookDeleteCourse(p) => {
+                self.handle_notebook_delete_course(intent_id, &p.course_id)
+            }
+            IntentOp::NotebookSelectLecture(p) => {
+                self.handle_notebook_select_lecture(intent_id, &p.lecture_id)
+            }
+            IntentOp::NotebookDeleteLecture(p) => {
+                self.handle_notebook_delete_lecture(intent_id, &p.lecture_id)
+            }
+            IntentOp::NotebookEditBlock(p) => self.handle_notebook_edit_block(intent_id, p),
+            IntentOp::NotebookCreateBlock(p) => self.handle_notebook_create_block(intent_id, p),
+            IntentOp::NotebookDeleteBlock(p) => self.handle_notebook_delete_block(intent_id, p),
+            IntentOp::NotebookSearch(p) => self.handle_notebook_search(intent_id, &p.query),
+            IntentOp::NotebookExportMarkdown(p) => {
+                self.handle_notebook_export_markdown(intent_id, &p.lecture_id, p.mode)
+            }
+            IntentOp::NotebookSaveAnchor(p) => {
+                self.handle_notebook_save_anchor(intent_id, &p.lecture_id, p.block_id.as_deref())
+            }
+            IntentOp::NotebookRunAssistant(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::UnsupportedCapability,
+                    MSG_UNSUPPORTED_ASSISTANT,
+                ),
+                Vec::new(),
+            ),
+
+            IntentOp::CaptureStart(p) => self.handle_capture_start(intent_id, p),
+            IntentOp::CapturePause(p) => self.handle_capture_pause(intent_id, &p.lecture_id),
+            IntentOp::CaptureResume(p) => self.handle_capture_resume(intent_id, &p.lecture_id),
+            IntentOp::CaptureStop(p) => self.handle_capture_stop(intent_id, &p.lecture_id),
+            IntentOp::CaptureSelectSource(p) => {
+                self.handle_capture_select_source(intent_id, &p.source_id)
+            }
+            IntentOp::CaptureRequestPermissions(_) => {
+                self.handle_capture_request_permissions(intent_id)
+            }
+
+            IntentOp::PlaybackSeek(p) => {
+                self.handle_playback_seek(intent_id, &p.lecture_id, p.position_ms)
+            }
+            IntentOp::PlaybackTogglePlayPause(p) => self.handle_playback_toggle(
+                intent_id,
+                p.lecture_id.as_ref().and_then(|inner| inner.as_deref()),
+            ),
+            IntentOp::PlaybackSetSpeed(p) => self.handle_playback_set_speed(
+                intent_id,
+                p.lecture_id.as_ref().and_then(|inner| inner.as_deref()),
+                p.speed,
+            ),
+
+            IntentOp::VaultSetTheme(p) => self.handle_vault_set_theme(intent_id, p.theme),
+            IntentOp::VaultUpdatePreferences(p) => {
+                self.handle_vault_update_preferences(intent_id, p)
+            }
+            IntentOp::VaultUpdateEndpoint(p) => self.handle_vault_update_endpoint(intent_id, p),
+            IntentOp::VaultTestEndpoint(p) => self.handle_vault_test_endpoint(intent_id, p),
+            IntentOp::VaultReset(_) => self.handle_vault_reset(intent_id),
+        }
+    }
+
+    // ========================================================================
+    // High-Frequency Telemetry Helpers
+    // ========================================================================
+
+    pub fn build_capture_telemetry(&self) -> TelemetryFrame {
+        TelemetryFrame::Capture(CaptureTelemetryPayload {
+            lecture_id: self.capture_lecture_id.clone(),
+            capture_state: self.capture_state,
+            elapsed_ms: self.capture_elapsed_ms,
+            rms_db: self.capture_rms_db,
+            pending_chunks: self.pending_chunks,
+            is_silenced: self.is_silenced,
+            is_speech_active: Some(self.capture_speech_active),
+        })
+    }
+
+    pub fn build_playback_telemetry(&self) -> TelemetryFrame {
+        TelemetryFrame::Playback(self.playback.telemetry())
+    }
+
+    pub fn build_caption_telemetry(
+        &self,
+        lecture_id: Option<String>,
+        line_id: Option<String>,
+        speaker: Option<String>,
+        text: String,
+        timestamp_ms: u64,
+        source: CaptionSource,
+    ) -> TelemetryFrame {
+        TelemetryFrame::Caption(CaptionTelemetryPayload {
+            lecture_id,
+            line_id: line_id.map(Some),
+            speaker: speaker.map(Some),
+            text,
+            timestamp_ms,
+            source,
+        })
+    }
+
+    /// Polls one frame from `PcmInputPort` while actively recording, updates RMS dB and
+    /// speech activity using host-owned `mic_sensitivity`, and emits a `TelemetryFrame`.
+    pub fn poll_capture_telemetry(
+        &mut self,
+        sink: &mut dyn TelemetrySink,
+    ) -> Result<Option<TelemetryFrame>, AudioError> {
+        if self.capture_state != CaptureState::Recording {
+            return Ok(None);
+        }
+        match self.pcm_input.poll_frame() {
+            Ok(Some(frame)) => {
+                let rms_db = compute_rms_db(&frame.samples);
+                let sensitivity = self
+                    .storage
+                    .get_preferences()
+                    .map(|p| p.mic_sensitivity)
+                    .unwrap_or(75);
+                self.capture_elapsed_ms = frame.timestamp_ms;
+                self.capture_rms_db = rms_db;
+                self.capture_speech_active = is_speech_active(rms_db, sensitivity);
+                let telemetry = self.build_capture_telemetry();
+                sink.emit(telemetry.clone());
+                Ok(Some(telemetry))
+            }
+            Ok(None) => Ok(None),
+            Err(AudioError::PermissionDenied) => {
+                self.permissions.microphone_granted = false;
+                Err(AudioError::PermissionDenied)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    // ========================================================================
+    // Domain Projections & Reset Patch Builders
+    // ========================================================================
+
+    pub fn build_document_projection(&mut self) -> DocumentProjection {
+        let courses = self.storage.list_courses().unwrap_or_default();
+        let active_course_id = match &self.active_course_id {
+            Some(saved) if courses.iter().any(|c| &c.id == saved) => Some(saved.clone()),
+            _ => courses.first().map(|c| c.id.clone()),
+        };
+        self.active_course_id = active_course_id.clone();
+
+        let lectures = self.storage.list_lectures(None).unwrap_or_default();
+        let active_lecture_id = match &self.active_lecture_id {
+            Some(saved) if lectures.iter().any(|l| &l.id == saved) => Some(saved.clone()),
+            _ => active_course_id.as_ref().and_then(|cid| {
+                lectures
+                    .iter()
+                    .find(|l| &l.course_id == cid)
+                    .map(|l| l.id.clone())
+            }),
+        };
+        self.active_lecture_id = active_lecture_id.clone();
+
+        let (blocks, revision) = match &active_lecture_id {
+            Some(lid) => {
+                let rev = self
+                    .storage
+                    .get_lecture(lid)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |(_, r)| r);
+                let blks = self.storage.list_blocks(lid).unwrap_or_default();
+                (blks, rev)
+            }
+            None => (Vec::new(), 0),
+        };
+
+        DocumentProjection {
+            courses,
+            active_course_id,
+            lectures,
+            active_lecture_id: active_lecture_id.clone(),
+            blocks,
+            revision,
+            qa_turns: Vec::new(),
+            refinement: RefinementStatus::idle(active_lecture_id),
+            search_query: None,
+            search_hits: None,
+        }
+    }
+
+    pub fn build_capture_projection(&self) -> CaptureProjection {
+        let mut sources = self.pcm_input.list_sources();
+        if sources.is_empty() {
+            sources.push(crate::host_link::CaptureSourceOption {
+                id: self.active_source_id.clone(),
+                label: "Microphone".to_string(),
+                kind: crate::host_link::CaptureSourceKind::Mic,
+            });
+        }
+        CaptureProjection {
+            lecture_id: self.capture_lecture_id.clone(),
+            capture_state: self.capture_state,
+            active_source_id: self.active_source_id.clone(),
+            capture_sources: sources,
+            pending_chunks: self.pending_chunks,
+            is_silenced: self.is_silenced,
+            permissions: self.permissions,
+            last_abnormal_termination: self.last_abnormal_termination.clone().map(Some),
+        }
+    }
+
+    pub fn build_playback_projection(&self) -> PlaybackProjection {
+        let fallback_available = self
+            .active_lecture_id
+            .as_deref()
+            .and_then(|lid| self.storage.get_lecture(lid).ok().flatten())
+            .is_some_and(|(lecture, _)| !lecture.audio_path.trim().is_empty());
+        self.playback.projection(fallback_available)
+    }
+
+    pub fn build_vault_projection(&self) -> VaultProjection {
+        let (theme, endpoint) = self.storage.get_theme_and_endpoint().unwrap_or_default();
+        let preferences = self.storage.get_preferences().unwrap_or_default();
+        self.vault
+            .project(theme, endpoint, preferences, self.capabilities)
+    }
+
+    fn make_notebook_reset(&mut self) -> StatePatch {
+        let projection = self.build_document_projection();
+        let rev = projection.revision;
+        let generation = self.next_generation(HostDomain::Notebook);
+        StatePatch::new(
+            generation,
+            Some(rev),
+            StatePatchBody::NotebookReset(projection),
+        )
+    }
+
+    fn make_capture_reset(&mut self) -> StatePatch {
+        let projection = self.build_capture_projection();
+        let generation = self.next_generation(HostDomain::Capture);
+        StatePatch::new(generation, None, StatePatchBody::CaptureReset(projection))
+    }
+
+    fn make_playback_reset(&mut self) -> StatePatch {
+        let projection = self.build_playback_projection();
+        let generation = self.next_generation(HostDomain::Playback);
+        StatePatch::new(generation, None, StatePatchBody::PlaybackReset(projection))
+    }
+
+    fn make_vault_reset(&mut self) -> StatePatch {
+        let projection = self.build_vault_projection();
+        let generation = self.next_generation(HostDomain::Vault);
+        StatePatch::new(generation, None, StatePatchBody::VaultReset(projection))
+    }
+
+    fn is_capturing_lecture(&self, lecture_id: &str) -> bool {
+        self.capture_state != CaptureState::Idle
+            && self.capture_lecture_id.as_deref() == Some(lecture_id)
+    }
+
+    // ========================================================================
+    // Notebook Handlers
+    // ========================================================================
+
+    fn handle_notebook_ready(&mut self, intent_id: String) -> (IntentReply, Vec<StatePatch>) {
+        let patches = vec![
+            self.make_notebook_reset(),
+            self.make_capture_reset(),
+            self.make_playback_reset(),
+            self.make_vault_reset(),
+        ];
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_notebook_select_course(
+        &mut self,
+        intent_id: String,
+        course_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        match self.storage.get_course(course_id) {
+            Ok(Some(_)) => {
+                self.active_course_id = Some(course_id.to_string());
+                self.active_lecture_id = self
+                    .storage
+                    .list_lectures(Some(course_id))
+                    .ok()
+                    .and_then(|list| list.into_iter().next().map(|l| l.id));
+                let patches = vec![self.make_notebook_reset(), self.make_playback_reset()];
+                (IntentReply::ok(intent_id, None), patches)
+            }
+            Ok(None) => (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_COURSE_NOT_FOUND),
+                Vec::new(),
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            ),
+        }
+    }
+
+    fn handle_notebook_save_course(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::SaveCoursePayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        let title = payload.title.trim().to_string();
+        if title.is_empty() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::ValidationError,
+                    MSG_ENTER_COURSE_NAME,
+                ),
+                Vec::new(),
+            );
+        }
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+
+        let now = self.now_ms();
+        let color_hex = if payload.color_hex.trim().is_empty() {
+            "#2563EB".to_string()
+        } else {
+            payload.color_hex.trim().to_string()
+        };
+        let glossary_hint = payload
+            .glossary_hint
+            .as_deref()
+            .map_or_else(String::new, |s| s.trim().to_string());
+        let existing_id = payload
+            .id
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .filter(|s| !s.trim().is_empty());
+
+        let (course, is_new) = match existing_id {
+            Some(id) => {
+                let created_at = self
+                    .storage
+                    .get_course(id)
+                    .ok()
+                    .flatten()
+                    .map_or(now, |c| c.created_at);
+                (
+                    Course {
+                        id: id.to_string(),
+                        title,
+                        color_hex,
+                        glossary_hint,
+                        created_at,
+                        updated_at: now,
+                    },
+                    false,
+                )
+            }
+            None => {
+                let id = self.next_entity_id("c");
+                (
+                    Course {
+                        id,
+                        title,
+                        color_hex,
+                        glossary_hint,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    true,
+                )
+            }
+        };
+
+        if self.storage.upsert_course(&course).is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+        let op_payload = serde_json::to_string(&course).unwrap_or_else(|_| "{}".to_string());
+        let _ = self.storage.record_outbox_op(
+            &intent_id,
+            HostDomain::Notebook,
+            "notebook.saveCourse",
+            &op_payload,
+            now,
+        );
+
+        if is_new {
+            self.active_course_id = Some(course.id.clone());
+            self.active_lecture_id = None;
+        }
+        let patches = vec![self.make_notebook_reset()];
+        (
+            IntentReply::ok(intent_id, Some(json!({ "courseId": course.id }))),
+            patches,
+        )
+    }
+
+    fn handle_notebook_delete_course(
+        &mut self,
+        intent_id: String,
+        course_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        let lectures = self
+            .storage
+            .list_lectures(Some(course_id))
+            .unwrap_or_default();
+        if lectures.iter().any(|l| self.is_capturing_lecture(&l.id)) {
+            let patches = vec![self.make_notebook_reset()];
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::Conflict,
+                    MSG_STOP_BEFORE_DELETE_COURSE,
+                ),
+                patches,
+            );
+        }
+        let mut stopped_playback = false;
+        if let Some(playing_id) = self.playback.current_lecture_id()
+            && lectures.iter().any(|l| l.id == playing_id)
+        {
+            self.playback.stop();
+            stopped_playback = true;
+        }
+        if self.storage.delete_course(course_id).is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+        let now = self.now_ms();
+        let _ = self.storage.record_outbox_op(
+            &intent_id,
+            HostDomain::Notebook,
+            "notebook.deleteCourse",
+            &json!({ "courseId": course_id }).to_string(),
+            now,
+        );
+        if self.active_course_id.as_deref() == Some(course_id) {
+            self.active_course_id = None;
+            self.active_lecture_id = None;
+        }
+        let mut patches = vec![self.make_notebook_reset()];
+        if stopped_playback {
+            patches.push(self.make_playback_reset());
+        }
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_notebook_select_lecture(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        match self.storage.get_lecture(lecture_id) {
+            Ok(Some((lecture, _))) => {
+                self.active_course_id = Some(lecture.course_id);
+                self.active_lecture_id = Some(lecture.id);
+                let patches = vec![self.make_notebook_reset(), self.make_playback_reset()];
+                (IntentReply::ok(intent_id, None), patches)
+            }
+            Ok(None) => (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_SESSION_NOT_FOUND),
+                Vec::new(),
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            ),
+        }
+    }
+
+    fn handle_notebook_delete_lecture(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        if self.is_capturing_lecture(lecture_id) {
+            let patches = vec![self.make_notebook_reset()];
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::Conflict,
+                    MSG_STOP_BEFORE_DELETE_SESSION,
+                ),
+                patches,
+            );
+        }
+        let mut stopped_playback = false;
+        if self.playback.current_lecture_id() == Some(lecture_id) {
+            self.playback.stop();
+            stopped_playback = true;
+        }
+        if self.storage.delete_lecture(lecture_id).is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+        let now = self.now_ms();
+        let _ = self.storage.record_outbox_op(
+            &intent_id,
+            HostDomain::Notebook,
+            "notebook.deleteLecture",
+            &json!({ "lectureId": lecture_id }).to_string(),
+            now,
+        );
+        if self.active_lecture_id.as_deref() == Some(lecture_id) {
+            self.active_lecture_id = None;
+        }
+        let mut patches = vec![self.make_notebook_reset()];
+        if stopped_playback {
+            patches.push(self.make_playback_reset());
+        }
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_notebook_create_block(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::CreateBlockPayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        let block_id = self.next_entity_id("b");
+        let after_block_id = payload
+            .after_block_id
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let code_lang = payload
+            .code_lang
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("plaintext"))
+            .map(ToOwned::to_owned);
+        let callout_kind = payload.callout_kind.flatten();
+        let elapsed_ms = if self.capture_lecture_id.as_deref() == Some(payload.lecture_id.as_str())
+        {
+            self.capture_elapsed_ms
+        } else {
+            0
+        };
+        let now = self.now_ms();
+
+        match self.storage.create_block_local(
+            &payload.lecture_id,
+            block_id,
+            after_block_id.as_deref(),
+            payload.block_type,
+            payload.content_md,
+            code_lang,
+            callout_kind,
+            elapsed_ms,
+            elapsed_ms,
+            now,
+        ) {
+            Ok((block, new_rev)) => {
+                let op_payload = serde_json::to_string(&block).unwrap_or_else(|_| "{}".to_string());
+                let _ = self.storage.record_outbox_op(
+                    &intent_id,
+                    HostDomain::Notebook,
+                    "notebook.createBlock",
+                    &op_payload,
+                    now,
+                );
+                let delta = NotebookDeltaPatch {
+                    lecture_id: Some(payload.lecture_id),
+                    revision: Some(new_rev),
+                    mutations: Some(vec![BlockDelta::Insert {
+                        block: block.clone(),
+                        after_block_id: Some(after_block_id),
+                    }]),
+                    ..Default::default()
+                };
+                let patch = StatePatch::new(
+                    self.current_generation(HostDomain::Notebook),
+                    Some(new_rev),
+                    StatePatchBody::NotebookDelta(delta),
+                );
+                (
+                    IntentReply::ok(
+                        intent_id,
+                        Some(json!({ "blockId": block.id, "revision": new_rev })),
+                    ),
+                    vec![patch],
+                )
+            }
+            Err(StorageError::NotFound(_)) => (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_SESSION_NOT_FOUND),
+                vec![self.make_notebook_reset()],
+            ),
+            Err(StorageError::Conflict(_) | StorageError::SortKeyExhausted) => (
+                IntentReply::err(intent_id, HostErrorCode::Conflict, MSG_INSERT_BLOCK_FAILED),
+                vec![self.make_notebook_reset()],
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_INSERT_BLOCK_FAILED,
+                ),
+                Vec::new(),
+            ),
+        }
+    }
+
+    fn handle_notebook_edit_block(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::EditBlockPayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        let now = self.now_ms();
+        match self.storage.edit_block_local(
+            &payload.lecture_id,
+            &payload.block_id,
+            payload.block_type.flatten(),
+            payload.content_md,
+            payload.code_lang,
+            now,
+        ) {
+            Ok((updated, new_rev)) => {
+                let op_payload =
+                    serde_json::to_string(&updated).unwrap_or_else(|_| "{}".to_string());
+                let _ = self.storage.record_outbox_op(
+                    &intent_id,
+                    HostDomain::Notebook,
+                    "notebook.editBlock",
+                    &op_payload,
+                    now,
+                );
+                let delta = NotebookDeltaPatch {
+                    lecture_id: Some(payload.lecture_id),
+                    revision: Some(new_rev),
+                    mutations: Some(vec![BlockDelta::Update { block: updated }]),
+                    ..Default::default()
+                };
+                let patch = StatePatch::new(
+                    self.current_generation(HostDomain::Notebook),
+                    Some(new_rev),
+                    StatePatchBody::NotebookDelta(delta),
+                );
+                (
+                    IntentReply::ok(intent_id, Some(json!({ "revision": new_rev }))),
+                    vec![patch],
+                )
+            }
+            Err(StorageError::NotFound(_)) => (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_BLOCK_NOT_FOUND),
+                vec![self.make_notebook_reset()],
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            ),
+        }
+    }
+
+    fn handle_notebook_delete_block(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::DeleteBlockPayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        let now = self.now_ms();
+        match self
+            .storage
+            .delete_block_local(&payload.lecture_id, &payload.block_id, now)
+        {
+            Ok(new_rev) => {
+                let _ = self.storage.record_outbox_op(
+                    &intent_id,
+                    HostDomain::Notebook,
+                    "notebook.deleteBlock",
+                    &json!({ "lectureId": payload.lecture_id, "blockId": payload.block_id })
+                        .to_string(),
+                    now,
+                );
+                let delta = NotebookDeltaPatch {
+                    lecture_id: Some(payload.lecture_id),
+                    revision: Some(new_rev),
+                    mutations: Some(vec![BlockDelta::Retract {
+                        block_id: payload.block_id,
+                        reason: None,
+                        superseded_by: None,
+                    }]),
+                    ..Default::default()
+                };
+                let patch = StatePatch::new(
+                    self.current_generation(HostDomain::Notebook),
+                    Some(new_rev),
+                    StatePatchBody::NotebookDelta(delta),
+                );
+                (
+                    IntentReply::ok(intent_id, Some(json!({ "revision": new_rev }))),
+                    vec![patch],
+                )
+            }
+            Err(StorageError::NotFound(_)) => (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_BLOCK_NOT_FOUND),
+                vec![self.make_notebook_reset()],
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_DELETE_BLOCK_FAILED,
+                ),
+                Vec::new(),
+            ),
+        }
+    }
+
+    fn handle_notebook_search(
+        &mut self,
+        intent_id: String,
+        query: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        let hits = self.storage.search_blocks(query, 40).unwrap_or_default();
+        let delta = NotebookDeltaPatch {
+            search_query: Some(query.to_string()),
+            search_hits: Some(hits.clone()),
+            ..Default::default()
+        };
+        let patch = StatePatch::new(
+            self.current_generation(HostDomain::Notebook),
+            None,
+            StatePatchBody::NotebookDelta(delta),
+        );
+        (
+            IntentReply::ok(intent_id, Some(json!({ "query": query, "hits": hits }))),
+            vec![patch],
+        )
+    }
+
+    fn handle_notebook_export_markdown(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+        mode: ExportMode,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        match self.storage.export_lecture_markdown(lecture_id) {
+            Ok((title, content)) => {
+                let message = match mode {
+                    ExportMode::Clipboard => MSG_COPIED,
+                    ExportMode::File => MSG_SAVED,
+                };
+                (
+                    IntentReply::ok(
+                        intent_id,
+                        Some(json!({
+                            "ok": true,
+                            "mode": mode,
+                            "title": title,
+                            "content": content,
+                            "message": message,
+                        })),
+                    ),
+                    Vec::new(),
+                )
+            }
+            Err(_) => {
+                let msg = match mode {
+                    ExportMode::Clipboard => MSG_COPY_NOTES_FAILED,
+                    ExportMode::File => MSG_SAVE_NOTES_FAILED,
+                };
+                (
+                    IntentReply::err(intent_id, HostErrorCode::NotFound, msg),
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    fn handle_notebook_save_anchor(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+        block_id: Option<&str>,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        match self.storage.save_anchor(lecture_id, block_id) {
+            Ok(true) => (IntentReply::ok(intent_id, None), Vec::new()),
+            Ok(false) => (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_SESSION_NOT_FOUND),
+                Vec::new(),
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            ),
+        }
+    }
+
+    // ========================================================================
+    // Capture Handlers
+    // ========================================================================
+
+    fn handle_capture_start(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::CaptureStartPayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.capture_state != CaptureState::Idle {
+            let patches = vec![self.make_capture_reset(), self.make_notebook_reset()];
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::Conflict,
+                    MSG_RECORDING_IN_PROGRESS,
+                ),
+                patches,
+            );
+        }
+
+        if self
+            .storage
+            .get_course(&payload.course_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_COURSE_NOT_FOUND),
+                Vec::new(),
+            );
+        }
+
+        let sources = self.pcm_input.list_sources();
+        let selected_source = payload
+            .source_id
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.active_source_id.clone());
+
+        if !sources.iter().any(|s| s.id == selected_source) {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::ValidationError,
+                    MSG_SOURCE_UNAVAILABLE,
+                ),
+                Vec::new(),
+            );
+        }
+
+        if !self.permissions.microphone_granted {
+            let patches = vec![self.make_capture_reset()];
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::PermissionDenied,
+                    MSG_ALLOW_MICROPHONE,
+                ),
+                patches,
+            );
+        }
+
+        if let Err(err) = self.pcm_input.start(&selected_source) {
+            let (code, msg) = match err {
+                AudioError::PermissionDenied => {
+                    self.permissions.microphone_granted = false;
+                    (HostErrorCode::PermissionDenied, MSG_ALLOW_MICROPHONE)
+                }
+                AudioError::UnknownSource(_) => {
+                    (HostErrorCode::ValidationError, MSG_SOURCE_UNAVAILABLE)
+                }
+                _ => (HostErrorCode::InternalError, MSG_CAPTURE_START_FAILED),
+            };
+            let patches = vec![self.make_capture_reset()];
+            return (IntentReply::err(intent_id, code, msg), patches);
+        }
+
+        self.active_source_id = selected_source;
+        self.playback.stop();
+
+        let now = self.now_ms();
+        let lecture_id = self.next_entity_id("l");
+        let title = payload
+            .title
+            .as_ref()
+            .and_then(|inner| inner.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Untitled Lecture".to_string());
+
+        let lecture = Lecture {
+            id: lecture_id.clone(),
+            course_id: payload.course_id.clone(),
+            title,
+            started_at: now,
+            ended_at: None,
+            duration_ms: 0,
+            audio_path: format!("recordings/{lecture_id}.ogg"),
+            status: LectureStatus::Recording,
+        };
+        if self.storage.upsert_lecture(&lecture).is_err() {
+            let _ = self.pcm_input.stop();
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_CAPTURE_START_FAILED,
+                ),
+                vec![self.make_capture_reset()],
+            );
+        }
+
+        self.active_course_id = Some(payload.course_id);
+        self.active_lecture_id = Some(lecture_id.clone());
+        self.capture_lecture_id = Some(lecture_id.clone());
+        self.capture_state = CaptureState::Recording;
+        self.capture_elapsed_ms = 0;
+        self.capture_rms_db = NOISE_FLOOR_DB;
+        self.capture_speech_active = false;
+
+        let patches = vec![
+            self.make_playback_reset(),
+            self.make_capture_reset(),
+            self.make_notebook_reset(),
+        ];
+        (
+            IntentReply::ok(intent_id, Some(json!({ "lectureId": lecture_id }))),
+            patches,
+        )
+    }
+
+    fn handle_capture_pause(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.capture_state != CaptureState::Recording
+            || self.capture_lecture_id.as_deref() != Some(lecture_id)
+        {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::Conflict, MSG_NO_ACTIVE_RECORDING),
+                Vec::new(),
+            );
+        }
+        self.capture_state = CaptureState::Paused;
+        let _ = self.storage.update_lecture_status(
+            lecture_id,
+            LectureStatus::Paused,
+            None,
+            self.capture_elapsed_ms,
+        );
+        let patches = vec![self.make_capture_reset(), self.make_notebook_reset()];
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_capture_resume(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.capture_state != CaptureState::Paused
+            || self.capture_lecture_id.as_deref() != Some(lecture_id)
+        {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::Conflict, MSG_NO_ACTIVE_RECORDING),
+                Vec::new(),
+            );
+        }
+        self.capture_state = CaptureState::Recording;
+        let _ = self.storage.update_lecture_status(
+            lecture_id,
+            LectureStatus::Recording,
+            None,
+            self.capture_elapsed_ms,
+        );
+        let patches = vec![self.make_capture_reset(), self.make_notebook_reset()];
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_capture_stop(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if !self.is_capturing_lecture(lecture_id) {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::Conflict, MSG_NO_ACTIVE_RECORDING),
+                Vec::new(),
+            );
+        }
+        if self.pcm_input.stop().is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_CAPTURE_STOP_FAILED,
+                ),
+                vec![self.make_capture_reset()],
+            );
+        }
+        let now = self.now_ms();
+        let _ = self.storage.update_lecture_status(
+            lecture_id,
+            LectureStatus::Completed,
+            Some(now),
+            self.capture_elapsed_ms,
+        );
+        self.capture_state = CaptureState::Idle;
+        self.capture_lecture_id = None;
+        self.capture_speech_active = false;
+        self.capture_rms_db = NOISE_FLOOR_DB;
+
+        let patches = vec![
+            self.make_capture_reset(),
+            self.make_notebook_reset(),
+            self.make_playback_reset(),
+        ];
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_capture_select_source(
+        &mut self,
+        intent_id: String,
+        source_id: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        let sources = self.pcm_input.list_sources();
+        if !sources.iter().any(|s| s.id == source_id) {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::ValidationError,
+                    MSG_SOURCE_UNAVAILABLE,
+                ),
+                Vec::new(),
+            );
+        }
+        self.active_source_id = source_id.to_string();
+        let delta = CaptureDeltaPatch {
+            active_source_id: Some(self.active_source_id.clone()),
+            ..Default::default()
+        };
+        let patch = StatePatch::new(
+            self.current_generation(HostDomain::Capture),
+            None,
+            StatePatchBody::CaptureDelta(delta),
+        );
+        (IntentReply::ok(intent_id, None), vec![patch])
+    }
+
+    fn handle_capture_request_permissions(
+        &mut self,
+        intent_id: String,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        let patches = vec![self.make_capture_reset()];
+        (IntentReply::ok(intent_id, None), patches)
+    }
+
+    // ========================================================================
+    // Playback Handlers
+    // ========================================================================
+
+    fn handle_playback_seek(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+        position_ms: u64,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        let Some((lecture, _)) = self.storage.get_lecture(lecture_id).ok().flatten() else {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_AUDIO_NOT_FOUND),
+                Vec::new(),
+            );
+        };
+        let outcome = self
+            .playback
+            .seek(&lecture.id, lecture.duration_ms, position_ms);
+        let patches = vec![self.make_playback_reset()];
+        (
+            IntentReply::ok(
+                intent_id,
+                Some(json!({
+                    "lectureId": outcome.lecture_id,
+                    "positionMs": outcome.position_ms,
+                    "preRollMs": outcome.pre_roll_ms,
+                })),
+            ),
+            patches,
+        )
+    }
+
+    fn handle_playback_toggle(
+        &mut self,
+        intent_id: String,
+        lecture_id: Option<&str>,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        match lecture_id.filter(|s| !s.trim().is_empty()) {
+            None => {
+                self.playback.stop();
+                (
+                    IntentReply::ok(intent_id, None),
+                    vec![self.make_playback_reset()],
+                )
+            }
+            Some(target_id) => {
+                let duration_ms = if self.playback.current_lecture_id() == Some(target_id) {
+                    None
+                } else {
+                    match self.storage.get_lecture(target_id).ok().flatten() {
+                        Some((lecture, _)) => Some(lecture.duration_ms),
+                        None => {
+                            return (
+                                IntentReply::err(
+                                    intent_id,
+                                    HostErrorCode::NotFound,
+                                    MSG_AUDIO_NOT_FOUND,
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                };
+                self.playback
+                    .toggle_play_pause(Some(target_id), duration_ms);
+                (
+                    IntentReply::ok(intent_id, None),
+                    vec![self.make_playback_reset()],
+                )
+            }
+        }
+    }
+
+    fn handle_playback_set_speed(
+        &mut self,
+        intent_id: String,
+        lecture_id: Option<&str>,
+        speed: f64,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        match self.playback.set_speed(lecture_id, speed) {
+            Ok(clamped) => (
+                IntentReply::ok(intent_id, Some(json!({ "speed": clamped }))),
+                vec![self.make_playback_reset()],
+            ),
+            Err(_) => (
+                IntentReply::err(intent_id, HostErrorCode::ValidationError, MSG_INVALID_SPEED),
+                Vec::new(),
+            ),
+        }
+    }
+
+    // ========================================================================
+    // Vault & Preferences Handlers
+    // ========================================================================
+
+    fn handle_vault_set_theme(
+        &mut self,
+        intent_id: String,
+        theme: crate::host_link::AppTheme,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.set_theme(theme).is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_SETTINGS_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+        (
+            IntentReply::ok(intent_id, None),
+            vec![self.make_vault_reset()],
+        )
+    }
+
+    fn handle_vault_update_preferences(
+        &mut self,
+        intent_id: String,
+        patch: crate::host_link::StudioPreferencesPatch,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.update_preferences(&patch).is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::ValidationError,
+                    MSG_SAVE_PREFS_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+        (
+            IntentReply::ok(intent_id, None),
+            vec![self.make_vault_reset()],
+        )
+    }
+
+    fn handle_vault_update_endpoint(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::VaultUpdateEndpointPayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self
+            .storage
+            .update_endpoint_config(&payload.config)
+            .is_err()
+        {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_SETTINGS_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+
+        let attempted_secret_edit = payload
+            .write_only_secrets
+            .as_ref()
+            .is_some_and(crate::host_link::WriteOnlySecrets::has_any_edit);
+
+        if let Some(secrets) = &payload.write_only_secrets
+            && self.vault.apply_patch(secrets).is_err()
+        {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::ValidationError,
+                    MSG_INVALID_REQUEST,
+                ),
+                vec![self.make_vault_reset()],
+            );
+        }
+
+        let health = self.vault.health();
+        let patches = vec![self.make_vault_reset()];
+        if attempted_secret_edit && health.vault_status == VaultStatus::Corrupted {
+            (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::VaultCorrupted,
+                    MSG_VAULT_CORRUPTED,
+                ),
+                patches,
+            )
+        } else {
+            (IntentReply::ok(intent_id, None), patches)
+        }
+    }
+
+    fn handle_vault_test_endpoint(
+        &mut self,
+        intent_id: String,
+        payload: crate::host_link::VaultTestEndpointPayload,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        let (_, stored_config) = self.storage.get_theme_and_endpoint().unwrap_or_default();
+        let effective_config = match &payload.config {
+            Some(patch) => stored_config.apply_patch(patch),
+            None => stored_config,
+        };
+        let resolved_secrets = match self
+            .vault
+            .resolve_secrets(payload.write_only_secrets.as_ref())
+        {
+            Ok(secrets) => secrets,
+            Err(VaultError::Corrupted) => {
+                return (
+                    IntentReply::err(
+                        intent_id,
+                        HostErrorCode::VaultCorrupted,
+                        MSG_VAULT_CORRUPTED,
+                    ),
+                    vec![self.make_vault_reset()],
+                );
+            }
+            Err(_) => {
+                return (
+                    IntentReply::err(
+                        intent_id,
+                        HostErrorCode::ValidationError,
+                        MSG_INVALID_REQUEST,
+                    ),
+                    Vec::new(),
+                );
+            }
+        };
+
+        let result = self
+            .endpoint_probe
+            .probe(&effective_config, &resolved_secrets);
+        let data = serde_json::to_value(&result).ok();
+        (IntentReply::ok(intent_id, data), Vec::new())
+    }
+
+    fn handle_vault_reset(&mut self, intent_id: String) -> (IntentReply, Vec<StatePatch>) {
+        let health = self.vault.reset();
+        let patches = vec![self.make_vault_reset()];
+        if health.vault_status == VaultStatus::Corrupted {
+            (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::VaultCorrupted,
+                    MSG_VAULT_CORRUPTED,
+                ),
+                patches,
+            )
+        } else {
+            (IntentReply::ok(intent_id, None), patches)
+        }
+    }
+}
+
+fn system_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use super::*;
+    use crate::audio::{NullPcmInputPort, PcmFrame};
+    use crate::host_link::{
+        AppTheme, BlockType, CaptureSelectSourcePayload, CaptureSourceKind, CaptureSourceOption,
+        CaptureStartPayload, CreateBlockPayload, EditBlockPayload, EndpointConfigPatch,
+        ExportMarkdownPayload, LectureIdPayload, NotebookReadyPayload, PlaybackSeekPayload,
+        PlaybackSetSpeedPayload, RunAssistantPayload, SaveCoursePayload, SearchPayload,
+        SecretPatch, StatePatchKind, StudioPreferencesPatch, VaultResetPayload,
+        VaultSetThemePayload, VaultUpdateEndpointPayload, WriteOnlySecrets,
+    };
+    use crate::vault::InMemorySecretStore;
+
+    struct QueuedPcmPort {
+        sources: Vec<CaptureSourceOption>,
+        frames: Vec<PcmFrame>,
+        started: bool,
+    }
+
+    impl PcmInputPort for QueuedPcmPort {
+        fn list_sources(&self) -> Vec<CaptureSourceOption> {
+            self.sources.clone()
+        }
+
+        fn start(&mut self, source_id: &str) -> Result<(), AudioError> {
+            if !self.sources.iter().any(|s| s.id == source_id) {
+                return Err(AudioError::UnknownSource(source_id.to_string()));
+            }
+            self.started = true;
+            Ok(())
+        }
+
+        fn poll_frame(&mut self) -> Result<Option<PcmFrame>, AudioError> {
+            if !self.started {
+                return Err(AudioError::NotCapturing);
+            }
+            if self.frames.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.frames.remove(0)))
+            }
+        }
+
+        fn stop(&mut self) -> Result<(), AudioError> {
+            self.started = false;
+            Ok(())
+        }
+    }
+
+    fn make_test_router() -> HostLinkRouter<InMemorySecretStore, QueuedPcmPort> {
+        let now = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let now_clone = Arc::clone(&now);
+        let storage = StorageSyncEngine::open_in_memory().expect("in-memory storage");
+        let vault = CredentialVault::new(InMemorySecretStore::new());
+        let port = QueuedPcmPort {
+            sources: vec![
+                CaptureSourceOption {
+                    id: "mic_default".to_string(),
+                    label: "Microphone".to_string(),
+                    kind: CaptureSourceKind::Mic,
+                },
+                CaptureSourceOption {
+                    id: "system_audio".to_string(),
+                    label: "System Audio".to_string(),
+                    kind: CaptureSourceKind::System,
+                },
+            ],
+            frames: vec![PcmFrame {
+                samples: vec![0.25; 320],
+                sample_rate_hz: 16_000,
+                channels: 1,
+                timestamp_ms: 4_200,
+            }],
+            started: false,
+        };
+        HostLinkRouter::new(storage, vault, port)
+            .with_clock(move || now_clone.fetch_add(1_000, Ordering::SeqCst))
+    }
+
+    #[test]
+    fn notebook_ready_emits_all_four_domain_resets_and_run_assistant_returns_unsupported() {
+        let mut router = make_test_router();
+        let (reply, patches) = router.handle_intent(IntentRequest::new(
+            "op_ready_1",
+            IntentOp::NotebookReady(NotebookReadyPayload::default()),
+        ));
+        assert!(reply.is_ok());
+        assert_eq!(patches.len(), 4);
+        assert_eq!(patches[0].domain(), HostDomain::Notebook);
+        assert_eq!(patches[1].domain(), HostDomain::Capture);
+        assert_eq!(patches[2].domain(), HostDomain::Playback);
+        assert_eq!(patches[3].domain(), HostDomain::Vault);
+        for p in &patches {
+            assert_eq!(p.kind(), StatePatchKind::Reset);
+            assert_eq!(p.generation, 1);
+            assert!(p.validate().is_ok());
+        }
+
+        // notebook.runAssistant returns UNSUPPORTED_CAPABILITY with canonical copy
+        let (ask_reply, ask_patches) = router.handle_intent(IntentRequest::new(
+            "op_ask_1",
+            IntentOp::NotebookRunAssistant(RunAssistantPayload::Ask {
+                lecture_id: "l_1".to_string(),
+                question: "Explain O(log n)".to_string(),
+            }),
+        ));
+        assert!(!ask_reply.is_ok());
+        assert!(ask_patches.is_empty());
+        let err = ask_reply.error().expect("structured error");
+        assert_eq!(err.code, HostErrorCode::UnsupportedCapability);
+        assert_eq!(err.user_message, MSG_UNSUPPORTED_ASSISTANT);
+    }
+
+    #[test]
+    fn end_to_end_four_domain_lifecycle_and_telemetry() {
+        let mut router = make_test_router();
+        let _ = router.handle_intent(IntentRequest::new(
+            "op_ready",
+            IntentOp::NotebookReady(NotebookReadyPayload::default()),
+        ));
+
+        // 1. Create course
+        let (course_reply, course_patches) = router.handle_intent(IntentRequest::new(
+            "op_course_1",
+            IntentOp::NotebookSaveCourse(SaveCoursePayload {
+                id: None,
+                title: "Algorithms".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: Some("Định lý".to_string()),
+            }),
+        ));
+        assert!(course_reply.is_ok());
+        assert_eq!(course_patches.len(), 1);
+        assert_eq!(course_patches[0].generation, 2);
+        let course_id = course_reply.data().unwrap()["courseId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Select capture source & start capture
+        let (src_reply, src_patches) = router.handle_intent(IntentRequest::new(
+            "op_src_1",
+            IntentOp::CaptureSelectSource(CaptureSelectSourcePayload {
+                source_id: "system_audio".to_string(),
+            }),
+        ));
+        assert!(src_reply.is_ok());
+        assert_eq!(src_patches[0].kind(), StatePatchKind::Delta);
+
+        let (start_reply, start_patches) = router.handle_intent(IntentRequest::new(
+            "op_cap_start",
+            IntentOp::CaptureStart(CaptureStartPayload {
+                course_id,
+                title: Some(Some("Lecture 1".to_string())),
+                source_id: None,
+            }),
+        ));
+        assert!(start_reply.is_ok());
+        assert_eq!(start_patches.len(), 3);
+        let lecture_id = start_reply.data().unwrap()["lectureId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Poll high-frequency capture telemetry
+        let mut sink = VecTelemetrySink::new();
+        let telemetry = router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll telemetry")
+            .expect("frame emitted");
+        assert_eq!(sink.frames().len(), 1);
+        assert!(telemetry.validate().is_ok());
+        match telemetry {
+            TelemetryFrame::Capture(payload) => {
+                assert_eq!(payload.elapsed_ms, 4_200);
+                assert_eq!(payload.is_speech_active, Some(true));
+            }
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // 3. Create, edit, search, and export blocks
+        let (create_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_blk_1",
+            IntentOp::NotebookCreateBlock(CreateBlockPayload {
+                lecture_id: lecture_id.clone(),
+                after_block_id: None,
+                block_type: BlockType::Paragraph,
+                content_md: "Định lý Master cho đệ quy".to_string(),
+                code_lang: None,
+                callout_kind: None,
+            }),
+        ));
+        assert!(create_reply.is_ok());
+        let block_id = create_reply.data().unwrap()["blockId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (edit_reply, edit_patches) = router.handle_intent(IntentRequest::new(
+            "op_blk_edit",
+            IntentOp::NotebookEditBlock(EditBlockPayload {
+                lecture_id: lecture_id.clone(),
+                block_id,
+                block_type: None,
+                content_md: "Định lý Master mở rộng".to_string(),
+                code_lang: Some(None),
+            }),
+        ));
+        assert!(edit_reply.is_ok());
+        assert_eq!(edit_patches[0].kind(), StatePatchKind::Delta);
+
+        let (search_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_search",
+            IntentOp::NotebookSearch(SearchPayload {
+                query: "dinh ly master".to_string(),
+            }),
+        ));
+        assert!(search_reply.is_ok());
+        assert_eq!(
+            search_reply.data().unwrap()["hits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (exp_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_export",
+            IntentOp::NotebookExportMarkdown(ExportMarkdownPayload {
+                lecture_id: lecture_id.clone(),
+                mode: ExportMode::Clipboard,
+            }),
+        ));
+        assert!(exp_reply.is_ok());
+        assert!(
+            exp_reply.data().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("Định lý Master mở rộng")
+        );
+
+        // 4. Pause, resume, stop capture & test playback
+        let (pause_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_cap_pause",
+            IntentOp::CapturePause(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(pause_reply.is_ok());
+
+        let (resume_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_cap_resume",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(resume_reply.is_ok());
+
+        let (stop_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_cap_stop",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(stop_reply.is_ok());
+
+        let (seek_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_pb_seek",
+            IntentOp::PlaybackSeek(PlaybackSeekPayload {
+                lecture_id: lecture_id.clone(),
+                position_ms: 1_500,
+            }),
+        ));
+        assert!(seek_reply.is_ok());
+        assert_eq!(seek_reply.data().unwrap()["preRollMs"], 1_420);
+
+        let (speed_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_pb_speed",
+            IntentOp::PlaybackSetSpeed(PlaybackSetSpeedPayload {
+                lecture_id: Some(Some(lecture_id)),
+                speed: 1.75,
+            }),
+        ));
+        assert!(speed_reply.is_ok());
+        assert_eq!(speed_reply.data().unwrap()["speed"], 1.75);
+
+        // 5. Vault theme, preferences, endpoint partial-secret update & reset
+        let (theme_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_theme",
+            IntentOp::VaultSetTheme(VaultSetThemePayload {
+                theme: AppTheme::Dark,
+            }),
+        ));
+        assert!(theme_reply.is_ok());
+
+        let (pref_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_prefs",
+            IntentOp::VaultUpdatePreferences(StudioPreferencesPatch {
+                mic_sensitivity: Some(82),
+                ..Default::default()
+            }),
+        ));
+        assert!(pref_reply.is_ok());
+
+        let (ep_reply, ep_patches) = router.handle_intent(IntentRequest::new(
+            "op_ep",
+            IntentOp::VaultUpdateEndpoint(VaultUpdateEndpointPayload {
+                config: EndpointConfigPatch {
+                    base_url: Some("https://notes.example.com/v1".to_string()),
+                    live_model: Some("fast-v1".to_string()),
+                    ..Default::default()
+                },
+                write_only_secrets: Some(WriteOnlySecrets {
+                    api_key: SecretPatch::Overwrite("top-secret-key".to_string()),
+                    cf_access_client_secret: SecretPatch::Preserve,
+                }),
+            }),
+        ));
+        assert!(ep_reply.is_ok());
+        let serialized_patch =
+            serde_json::to_string(&ep_patches[0]).expect("serialize vault patch");
+        assert!(!serialized_patch.contains("top-secret-key"));
+
+        let (reset_reply, reset_patches) = router.handle_intent(IntentRequest::new(
+            "op_vreset",
+            IntentOp::VaultReset(VaultResetPayload {}),
+        ));
+        assert!(reset_reply.is_ok());
+        if let StatePatchBody::VaultReset(proj) = &reset_patches[0].body {
+            assert!(!proj.has_api_key);
+            assert_eq!(proj.theme, AppTheme::Dark);
+            assert_eq!(proj.preferences.mic_sensitivity, 82);
+        } else {
+            panic!("expected VaultReset");
+        }
+    }
+
+    #[test]
+    fn null_pcm_port_works_seamlessly_with_router() {
+        let mut router = HostLinkRouter::new(
+            StorageSyncEngine::open_in_memory().unwrap(),
+            CredentialVault::new(InMemorySecretStore::new()),
+            NullPcmInputPort::default(),
+        );
+        let (reply, patches) = router.handle_intent(IntentRequest::new(
+            "op_ready_null",
+            IntentOp::NotebookReady(NotebookReadyPayload::default()),
+        ));
+        assert!(reply.is_ok());
+        assert_eq!(patches.len(), 4);
+    }
+
+    #[test]
+    fn vault_test_endpoint_supports_ephemeral_overrides_without_mutating_vault() {
+        let mut router = make_test_router();
+
+        // Missing server address yields clean jargon-free error
+        let (bad_reply, bad_patches) = router.handle_intent(IntentRequest::new(
+            "op_test_ep_1",
+            IntentOp::VaultTestEndpoint(crate::host_link::VaultTestEndpointPayload::default()),
+        ));
+        assert!(bad_reply.is_ok());
+        assert!(bad_patches.is_empty());
+        assert_eq!(bad_reply.data().unwrap()["ok"], false);
+        assert_eq!(bad_reply.data().unwrap()["error"], MSG_ENTER_SERVER_ADDRESS);
+
+        // Ephemeral valid overrides succeed without persisting secrets or endpoint config
+        let (ok_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_test_ep_2",
+            IntentOp::VaultTestEndpoint(crate::host_link::VaultTestEndpointPayload {
+                config: Some(EndpointConfigPatch {
+                    base_url: Some("https://notes.example.com/v1".to_string()),
+                    live_model: Some("fast-v1".to_string()),
+                    ..Default::default()
+                }),
+                write_only_secrets: Some(WriteOnlySecrets {
+                    api_key: SecretPatch::Overwrite("ephemeral-key-do-not-save".to_string()),
+                    cf_access_client_secret: SecretPatch::Preserve,
+                }),
+            }),
+        ));
+        assert!(ok_reply.is_ok());
+        assert_eq!(ok_reply.data().unwrap()["ok"], true);
+        let reply_json = serde_json::to_string(&ok_reply).unwrap();
+        assert!(!reply_json.contains("ephemeral-key-do-not-save"));
+        assert!(!router.vault().health().has_api_key);
+        assert_eq!(
+            router
+                .storage()
+                .get_theme_and_endpoint()
+                .unwrap()
+                .1
+                .base_url,
+            ""
+        );
+    }
+}
