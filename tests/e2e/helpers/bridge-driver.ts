@@ -561,6 +561,17 @@ export class BridgeDriver {
   }
 
   async setEditorModeUi(mode: 'Read' | 'Edit'): Promise<void> {
+    const toggleBtn = this.page.locator(
+      '[data-testid="edit-notes-toggle"], [data-testid="mobile-edit-toggle"]',
+    ).first();
+    if (await toggleBtn.isVisible().catch(() => false)) {
+      const pressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
+      const wantEditing = mode === 'Edit';
+      if (pressed !== wantEditing) {
+        await toggleBtn.click();
+      }
+      return;
+    }
     await this.page.getByRole('tab', { name: mode }).or(
       this.page.getByRole('radio', { name: mode }),
     ).first().click();

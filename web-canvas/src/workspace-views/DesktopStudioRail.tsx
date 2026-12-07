@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   useOptionalHostRuntime,
   type AppTheme,
   type CaptionTelemetryPayload,
   type CaptureProjection,
+  type CaptureSourceOption,
   type CaptureTelemetryPayload,
+  type Course,
   type Lecture,
   type NoteBlock,
   type PlaybackProjection,
@@ -13,12 +15,14 @@ import {
   type QaTurn,
   type RefinementStatus,
 } from '../bridge-client';
+import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import {
   CustomButton,
   CustomSelect,
   CustomTextarea,
+  FluidDropletOrb,
   Icon,
   Popover,
   SegmentedControl,
@@ -63,17 +67,33 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   return items;
 }
 
-export type StudioInspectorView = 'split' | 'outline' | 'ask';
+export type StudioInspectorView = 'outline' | 'ask';
 
 export type DesktopStudioRailProps = Readonly<{
   theme: AppTheme;
   activeLecture: Lecture | null;
+  activeCourse?: Course | null;
   courseLectures?: readonly Lecture[];
   blocks: readonly NoteBlock[];
   audioStatus: CaptureProjection | AudioStatusPayload;
   playback: PlaybackProjection | PlaybackProgress;
   liveTranscript?: string;
   highlightedBlockId: string | null;
+  emptyMode?: boolean;
+  queuedQuestion?: { id: number; text: string } | null;
+  onQueuedQuestionConsumed?: () => void;
+  externalTab?: StudioInspectorView | null;
+  onExternalTabConsumed?: () => void;
+  supportsMeetingAudio?: boolean;
+  captureMode?: AudioCaptureMode;
+  onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
+  captureSources?: readonly CaptureSourceOption[];
+  activeSourceId?: string;
+  onSelectSource?: (sourceId: string) => void;
+  onStartLecture?: (courseId: string) => void;
+  onPauseLecture?: (lectureId: string) => void;
+  onResumeLecture?: (lectureId: string) => void;
+  onRequestStopLecture?: (lectureId: string, requiresConfirm: boolean) => void;
   onSelectHeading: (blockId: string) => void;
   onSelectLecture?: (lectureId: string) => void;
   onDeleteLecture?: (lecture: Lecture) => void;
@@ -98,16 +118,23 @@ function StudioVoiceMonitor({
   isMeetingSource,
   refinementStatus,
   fallbackTranscript,
+  showSessionUtility,
+  sessionBtnRef,
+  onToggleSessionMenu,
 }: {
   theme: AppTheme;
-  activeLecture: Lecture;
+  activeLecture: Lecture | null;
   audioStatus: CaptureProjection | AudioStatusPayload;
   playback: PlaybackProjection | PlaybackProgress;
   isMeetingSource: boolean;
   refinementStatus?: RefinementStatus;
   fallbackTranscript?: string;
+  showSessionUtility: boolean;
+  sessionBtnRef: RefObject<HTMLButtonElement | null>;
+  onToggleSessionMenu: () => void;
 }) {
   const runtime = useOptionalHostRuntime();
+  const [previewUntilMs, setPreviewUntilMs] = useState(0);
   const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
     runtime?.getLatestTelemetry('capture') ?? null,
   );
@@ -117,7 +144,7 @@ function StudioVoiceMonitor({
   const [captionTel, setCaptionTel] = useState<CaptionTelemetryPayload | null>(() => {
     const latest = runtime?.getLatestTelemetry('caption') ?? null;
     if (!latest) return null;
-    if (latest.lectureId && latest.lectureId !== activeLecture.id) return null;
+    if (activeLecture && latest.lectureId && latest.lectureId !== activeLecture.id) return null;
     return latest;
   });
 
@@ -126,7 +153,10 @@ function StudioVoiceMonitor({
     setCaptureTel(runtime.getLatestTelemetry('capture'));
     setPlaybackTel(runtime.getLatestTelemetry('playback'));
     const latestCaption = runtime.getLatestTelemetry('caption');
-    if (latestCaption && (!latestCaption.lectureId || latestCaption.lectureId === activeLecture.id)) {
+    if (
+      latestCaption &&
+      (!activeLecture || !latestCaption.lectureId || latestCaption.lectureId === activeLecture.id)
+    ) {
       setCaptionTel(latestCaption);
     } else {
       setCaptionTel(null);
@@ -134,7 +164,7 @@ function StudioVoiceMonitor({
     const unsubCap = runtime.observeTelemetryKind('capture', (p) => setCaptureTel(p));
     const unsubPb = runtime.observeTelemetryKind('playback', (p) => setPlaybackTel(p));
     const unsubTxt = runtime.observeTelemetryKind('caption', (p) => {
-      if (p.lectureId && p.lectureId !== activeLecture.id) return;
+      if (activeLecture && p.lectureId && p.lectureId !== activeLecture.id) return;
       setCaptionTel(p);
     });
     return () => {
@@ -142,16 +172,18 @@ function StudioVoiceMonitor({
       unsubPb();
       unsubTxt();
     };
-  }, [runtime, activeLecture.id]);
+  }, [runtime, activeLecture?.id]);
 
   const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
   const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
   const isCapturing = audioStatus.captureState !== 'IDLE';
-  const isPlayingAudio = playback.lectureId === activeLecture.id && playback.isPlaying;
+  const isPlayingAudio =
+    activeLecture !== null && playback.lectureId === activeLecture.id && playback.isPlaying;
   const visualizerActive = isRecording || isPlayingAudio;
   const isRefiningActive =
     Boolean(refinementStatus && refinementStatus.phase !== 'idle') &&
-    (refinementStatus?.lectureId === null || refinementStatus?.lectureId === activeLecture.id);
+    (refinementStatus?.lectureId === null ||
+      (activeLecture !== null && refinementStatus?.lectureId === activeLecture.id));
 
   const fallbackRms = 'rmsDb' in audioStatus ? audioStatus.rmsDb : -60;
   const fallbackElapsed = 'elapsedMs' in audioStatus ? audioStatus.elapsedMs : 0;
@@ -159,12 +191,13 @@ function StudioVoiceMonitor({
   const liveRms = captureTel?.rmsDb ?? fallbackRms;
   const liveElapsed = captureTel?.elapsedMs ?? fallbackElapsed;
   const livePosition =
-    playbackTel && playbackTel.lectureId === activeLecture.id
+    activeLecture && playbackTel && playbackTel.lectureId === activeLecture.id
       ? playbackTel.positionMs
       : fallbackPosition;
 
   const activeRms = isRecording ? liveRms : isPlayingAudio ? -20 : -60;
   const normalizedLevel = Math.min(1, Math.max(0.28, (activeRms + 60) / 50));
+  const orbAudioLevel = visualizerActive ? normalizedLevel : 0;
 
   const statusLabel = isRecording
     ? isMeetingSource
@@ -180,9 +213,11 @@ function StudioVoiceMonitor({
 
   const timerText = isCapturing
     ? formatTimestampMs(liveElapsed)
-    : playback.lectureId === activeLecture.id
-      ? `${formatTimestampMs(livePosition)} / ${formatTimestampMs(Math.max(1000, playback.durationMs))}`
-      : formatTimestampMs(activeLecture.durationMs);
+    : activeLecture && playback.lectureId === activeLecture.id
+      ? formatTimestampMs(livePosition)
+      : activeLecture
+        ? formatTimestampMs(activeLecture.durationMs)
+        : '00:00';
 
   const captionText =
     fallbackTranscript !== undefined
@@ -193,32 +228,39 @@ function StudioVoiceMonitor({
           : captionTel.text
         : '';
 
+  const handlePreviewVoiceMonitor = () => {
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    setPreviewUntilMs(nowMs + 3200);
+  };
+
   return (
     <>
       <div className="flex items-center gap-3">
-        <FluidSoundVisualizer
-          active={visualizerActive}
-          rmsDb={activeRms}
+        <FluidDropletOrb
+          size="sm"
           theme={theme}
-          variant="compact"
-        />
+          active={visualizerActive}
+          audioLevel={orbAudioLevel}
+          showRipples={false}
+          interactive
+          onClick={handlePreviewVoiceMonitor}
+        >
+          <FluidSoundVisualizer
+            active={visualizerActive}
+            rmsDb={activeRms}
+            theme={theme}
+            variant="compact"
+            previewUntilMs={previewUntilMs}
+          />
+        </FluidDropletOrb>
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex items-center gap-1.5">
-            <span
-              aria-hidden="true"
-              className="inline-block size-2 shrink-0 rounded-full"
-              style={{
-                backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
-              }}
-            />
-            <span
-              className="truncate text-[13px] font-medium"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              {statusLabel}
-            </span>
-          </div>
+          <span
+            className="truncate text-[13px] font-semibold leading-snug"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {statusLabel}
+          </span>
           <span
             className="mt-0.5 font-mono text-[11.5px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
@@ -227,20 +269,37 @@ function StudioVoiceMonitor({
           </span>
         </div>
 
-        <div aria-hidden="true" className="ml-auto flex h-3.5 items-end gap-0.5">
-          {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
-            <span
-              key={idx}
-              className="vn-wave-bar w-0.5 rounded-full"
-              data-paused={visualizerActive ? 'false' : 'true'}
-              style={{
-                height: `${Math.round(14 * ratio * normalizedLevel)}px`,
-                minHeight: '4px',
-                backgroundColor: visualizerActive ? 'var(--accent-text)' : 'var(--border-strong)',
-                animationDelay: `${idx * 120}ms`,
-              }}
-            />
-          ))}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {visualizerActive ? (
+            <div aria-hidden="true" className="flex h-3.5 items-end gap-[2.5px]">
+              {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
+                <span
+                  key={idx}
+                  className="vn-wave-bar kl-eq-bar w-[2.5px] rounded-full"
+                  data-paused="false"
+                  style={{
+                    height: `${Math.round(14 * ratio * normalizedLevel)}px`,
+                    minHeight: '4px',
+                    backgroundColor: 'var(--accent-text)',
+                    animationDelay: `${idx * 120}ms`,
+                  }}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {showSessionUtility && activeLecture ? (
+            <CustomButton
+              ref={sessionBtnRef}
+              variant="icon"
+              visualSize="xs"
+              className="-mr-2 opacity-70 hover:opacity-100"
+              aria-label={`Lecture options for ${activeLecture.title}`}
+              onClick={onToggleSessionMenu}
+            >
+              <Icon name="more-horizontal" size={15} />
+            </CustomButton>
+          ) : null}
         </div>
       </div>
 
@@ -249,7 +308,7 @@ function StudioVoiceMonitor({
           data-lecture-content="true"
           className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
           style={{
-            backgroundColor: 'var(--bg-sidebar)',
+            backgroundColor: 'var(--bg-rail)',
             color: 'var(--text-secondary)',
           }}
         >
@@ -263,12 +322,28 @@ function StudioVoiceMonitor({
 export function DesktopStudioRail({
   theme,
   activeLecture,
+  activeCourse = null,
   courseLectures = [],
   blocks,
   audioStatus,
   playback,
   liveTranscript,
   highlightedBlockId,
+  emptyMode = false,
+  queuedQuestion = null,
+  onQueuedQuestionConsumed,
+  externalTab = null,
+  onExternalTabConsumed,
+  supportsMeetingAudio = false,
+  captureMode = 'mic',
+  onChangeCaptureMode,
+  captureSources = [],
+  activeSourceId,
+  onSelectSource,
+  onStartLecture,
+  onPauseLecture,
+  onResumeLecture,
+  onRequestStopLecture,
   onSelectHeading,
   onSelectLecture,
   onDeleteLecture,
@@ -285,224 +360,225 @@ export function DesktopStudioRail({
   onSelectCitation,
 }: DesktopStudioRailProps) {
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
-  const [studioTab, setStudioTab] = useState<StudioInspectorView>('split');
+  const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sessionBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  if (!activeLecture) return null;
+  useEffect(() => {
+    if (!externalTab) return;
+    setStudioTab(externalTab);
+    onExternalTabConsumed?.();
+  }, [externalTab, onExternalTabConsumed]);
+
+  useEffect(() => {
+    if (queuedQuestion) {
+      setStudioTab('ask');
+    }
+  }, [queuedQuestion]);
+
+  if (!activeLecture && !emptyMode) return null;
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isRecording = audioStatus.captureState === 'RECORDING';
+  const isPaused = audioStatus.captureState === 'PAUSED';
   const isRefiningActive =
     Boolean(refinementStatus && refinementStatus.phase !== 'idle') &&
-    (refinementStatus?.lectureId === null || refinementStatus?.lectureId === activeLecture.id);
+    (refinementStatus?.lectureId === null ||
+      (activeLecture !== null && refinementStatus?.lectureId === activeLecture.id));
 
   const outlineItems = extractCleanOutlineItems(blocks);
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
-  const hasQaPanel = Boolean(onAskQuestion && onClearQa);
-  const showOutlineCard = !hasQaPanel || studioTab === 'split' || studioTab === 'outline';
-  const showAskCard = hasQaPanel && (studioTab === 'split' || studioTab === 'ask');
+  const hasQaPanel = Boolean(activeLecture && onAskQuestion && onClearQa);
+  const showEmptyInspector = emptyMode && !activeLecture;
+  const hasHostCaptureSources =
+    !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const hasLegacyCaptureMode =
+    !hasHostCaptureSources &&
+    !isCapturing &&
+    activeCourse !== null &&
+    supportsMeetingAudio &&
+    Boolean(onChangeCaptureMode);
+  const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
+  const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
+  const showSessionUtility =
+    activeLecture !== null &&
+    (Boolean(onSaveStudioPreferences) || courseLectures.length > 1 || Boolean(onDeleteLecture));
 
   return (
     <aside
       aria-label="Lecture overview"
       data-inspector-mode={studioTab}
-      className="flex h-full w-[372px] shrink-0 flex-col gap-3 overflow-y-auto p-3.5"
+      className="flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]"
       style={{
-        backgroundColor: 'var(--bg-sidebar)',
+        backgroundColor: 'var(--bg-rail)',
         borderLeft: '1px solid var(--border-hairline)',
       }}
     >
-      {/* Card 1: Voice Monitor & Active Session Switcher */}
-      <div
-        className="flex shrink-0 flex-col gap-3 rounded-[10px] p-3.5"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          border: '1px solid var(--border-hairline)',
-        }}
-      >
+      {/* Card 1: Unified Recording & Audio Source Card */}
+      <section aria-label="Voice recording" className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
         <StudioVoiceMonitor
           theme={theme}
           activeLecture={activeLecture}
           audioStatus={audioStatus}
           playback={playback}
-          isMeetingSource={isMeetingSource}
+          isMeetingSource={resolvedIsMeetingSource}
           refinementStatus={refinementStatus}
           fallbackTranscript={liveTranscript}
+          showSessionUtility={showSessionUtility}
+          sessionBtnRef={sessionBtnRef}
+          onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
         />
 
-        <button
-          ref={sessionBtnRef}
-          type="button"
-          onClick={() => {
-            if (courseLectures.length > 0 && onSelectLecture) {
-              setSessionMenuOpen((prev) => !prev);
-            }
-          }}
-          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-          style={{
-            backgroundColor: 'var(--bg-sidebar)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <span
-            className="min-w-0 flex-1 truncate text-[12.5px] font-medium"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {activeLecture.title}
-          </span>
-          <span className="flex shrink-0 items-center gap-1.5">
-            <span
-              className="font-mono text-[11px] tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {formatLectureShortMeta(activeLecture)}
-            </span>
-            {courseLectures.length > 1 ? (
-              <span style={{ color: 'var(--text-secondary)' }}>
-                <Icon name="chevron-down" size={14} />
-              </span>
-            ) : null}
-          </span>
-        </button>
-
-        {onSaveStudioPreferences ? (
-          <div className="flex flex-col gap-2">
-            <CustomSelect
-              id="studio-note-style"
-              label="Note style"
-              value={studioPreferences.summaryStyle}
-              options={NOTE_STYLE_OPTIONS}
-              onChange={(val) => {
-                onSaveStudioPreferences({
-                  ...studioPreferences,
-                  summaryStyle: val as NoteSummaryStyle,
-                });
-              }}
+        <div className="flex flex-col gap-2">
+          {hasHostCaptureSources ? (
+            <SegmentedControl<string>
+              ariaLabel="Audio source"
+              fullWidth
+              size="sm"
+              value={selectedSourceId}
+              onChange={onSelectSource!}
+              options={captureSources.map((src) => ({
+                value: src.id,
+                label: src.kind === 'meeting' ? 'Meeting' : src.label,
+                ariaLabel: src.label,
+              }))}
             />
+          ) : hasLegacyCaptureMode ? (
+            <SegmentedControl<'mic' | 'meeting'>
+              ariaLabel="Audio source"
+              fullWidth
+              size="sm"
+              value={captureMode}
+              onChange={onChangeCaptureMode!}
+              options={[
+                { value: 'mic', label: 'Microphone', ariaLabel: 'Microphone' },
+                { value: 'meeting', label: 'Meeting', ariaLabel: 'Online meeting' },
+              ]}
+            />
+          ) : null}
 
-            {studioPreferences.summaryStyle === 'custom' ? (
-              <CustomTextarea
-                id="studio-custom-instructions"
-                label="Your instructions"
-                rows={2}
-                className="min-h-[68px] text-[13px]"
-                placeholder="Write how you want notes summarized in plain words..."
-                value={studioPreferences.customSummaryPrompt}
-                onChange={(e) =>
-                  onSaveStudioPreferences({
-                    ...studioPreferences,
-                    customSummaryPrompt: e.target.value,
-                  })
-                }
-              />
-            ) : null}
-          </div>
-        ) : null}
-
-        {!isCapturing && (onPolishLecture || onRebuildFromAudio) ? (
-          <div className="flex w-full items-center gap-2">
-            {onPolishLecture ? (
+          {onStartLecture && activeCourse ? (
+            isRecording && audioStatus.lectureId && onPauseLecture && onRequestStopLecture ? (
+              <div className="flex items-center gap-3">
+                <CustomButton
+                  variant="secondary"
+                  visualSize="md"
+                  className="flex-1 w-full"
+                  onClick={() => onPauseLecture(audioStatus.lectureId!)}
+                >
+                  <Icon name="pause" size={14} />
+                  <span>Pause</span>
+                </CustomButton>
+                <CustomButton
+                  variant="danger"
+                  visualSize="md"
+                  className="flex-1 w-full"
+                  onClick={() => onRequestStopLecture(audioStatus.lectureId!, true)}
+                >
+                  <Icon name="stop" size={14} />
+                  <span>End</span>
+                </CustomButton>
+              </div>
+            ) : isPaused && audioStatus.lectureId && onResumeLecture && onRequestStopLecture ? (
+              <div className="flex items-center gap-3">
+                <CustomButton
+                  variant="primary"
+                  visualSize="md"
+                  className="flex-1 w-full"
+                  onClick={() => onResumeLecture(audioStatus.lectureId!)}
+                >
+                  <Icon name="play" size={14} />
+                  <span>Resume</span>
+                </CustomButton>
+                <CustomButton
+                  variant="secondary"
+                  visualSize="md"
+                  className="flex-1 w-full"
+                  onClick={() => onRequestStopLecture(audioStatus.lectureId!, false)}
+                >
+                  <Icon name="stop" size={14} />
+                  <span>End</span>
+                </CustomButton>
+              </div>
+            ) : (
               <CustomButton
-                variant="secondary"
-                size="sm"
-                className="flex-1"
-                loading={refiningKind === 'polish'}
-                disabled={
-                  refiningKind !== null ||
-                  activeBlockCount === 0 ||
-                  (isRefiningActive && refinementStatus?.phase !== 'completed')
-                }
-                onClick={() => {
-                  setRefiningKind('polish');
-                  void onPolishLecture(activeLecture.id).finally(() => {
-                    setRefiningKind(null);
-                  });
-                }}
+                variant="primary"
+                visualSize="md"
+                className="w-full"
+                aria-label={showEmptyInspector ? 'Start recording' : undefined}
+                onClick={() => onStartLecture(activeCourse.id)}
               >
-                {refiningKind === 'polish' ? 'Polishing notes...' : 'Polish Notes'}
+                <Icon name="play" size={14} />
+                <span>Start Lecture</span>
               </CustomButton>
-            ) : null}
-
-            {onRebuildFromAudio ? (
-              <CustomButton
-                variant="secondary"
-                size="sm"
-                className="flex-1"
-                loading={refiningKind === 'rebuild'}
-                disabled={
-                  refiningKind !== null ||
-                  (isRefiningActive && refinementStatus?.phase !== 'completed')
-                }
-                onClick={() => {
-                  setRefiningKind('rebuild');
-                  void onRebuildFromAudio(activeLecture.id).finally(() => {
-                    setRefiningKind(null);
-                  });
-                }}
-              >
-                {refiningKind === 'rebuild'
-                  ? audioStatus.pendingChunks > 0
-                    ? `Rebuilding · ${audioStatus.pendingChunks} left`
-                    : 'Rebuilding...'
-                  : 'Rebuild from Audio'}
-              </CustomButton>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-
-      {hasQaPanel ? (
-        <div className="flex shrink-0 items-center justify-between gap-2">
-          <SegmentedControl<StudioInspectorView>
-            ariaLabel="Studio view"
-            value={studioTab}
-            onChange={setStudioTab}
-            options={[
-              { value: 'split', label: 'Split' },
-              { value: 'outline', label: 'Outline' },
-              { value: 'ask', label: 'Ask' },
-            ]}
-          />
-          <span
-            className="font-mono text-[11.5px] tabular-nums"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {activeBlockCount} notes
-          </span>
+            )
+          ) : showEmptyInspector ? (
+            <p className="m-0 text-[12.5px] leading-[1.45]" style={{ color: 'var(--text-secondary)' }}>
+              Ready to listen when you start a lecture.
+            </p>
+          ) : null}
         </div>
-      ) : null}
+      </section>
 
-      {/* Card 2: Outline Card */}
-      {showOutlineCard ? (
-        <div
-          className={`flex flex-col rounded-[10px] p-3.5 ${
-            studioTab === 'outline' || !hasQaPanel ? 'min-h-0 flex-1' : 'max-h-[260px] shrink-0'
-          }`}
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
-            <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              {hasQaPanel ? 'Sections' : 'Outline'}
-            </span>
-            <span
-              className="font-mono text-[11.5px] tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {activeBlockCount} notes
-            </span>
-          </div>
+      {/* Card 2: Unified Growing 2-Tab Outline / Ask AI Card */}
+      <section
+        aria-label="Outline and AI assistant"
+        className="kl-inspector-card flex min-h-[260px] flex-1 flex-col p-3.5"
+      >
+        <SegmentedControl<StudioInspectorView>
+          ariaLabel="Studio view"
+          fullWidth
+          size="sm"
+          value={studioTab}
+          onChange={setStudioTab}
+          className="mb-3 shrink-0"
+          options={[
+            {
+              value: 'outline',
+              label: 'Outline',
+              ariaLabel: 'Outline',
+              badge: outlineItems.length,
+            },
+            {
+              value: 'ask',
+              label: 'Ask AI',
+              ariaLabel: 'Ask',
+            },
+          ]}
+        />
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
+        {studioTab === 'outline' ? (
+          <div
+            id="inspector-panel-outline"
+            role="tabpanel"
+            aria-labelledby="inspector-tab-outline"
+            className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+          >
             {outlineItems.length === 0 ? (
-              <p
-                className="m-0 py-2 text-[12.5px] leading-[1.5]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                Section headings appear here automatically as topics unfold.
-              </p>
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-3 py-6 text-center">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex size-9 items-center justify-center rounded-full"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Icon name="list" size={16} />
+                </span>
+                <p
+                  className="m-0 text-[13px] font-medium"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  No sections yet
+                </p>
+                <p
+                  className="m-0 max-w-[230px] text-[12px] leading-[1.5]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Headings and timestamped topics will appear here as you record or write.
+                </p>
+              </div>
             ) : (
               <nav aria-label="Section outline" className="flex flex-col gap-0.5">
                 {outlineItems.map((item) => {
@@ -513,16 +589,17 @@ export function DesktopStudioRail({
                     <button
                       key={item.id}
                       type="button"
+                      data-active={isHighlighted ? 'true' : undefined}
                       onClick={() => onSelectHeading(item.id)}
-                      className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-lg py-1.5 pr-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)] ${indentClass}`}
+                      className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-[7px] py-2 pr-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)] ${indentClass}`}
                       style={{
                         backgroundColor: isHighlighted ? 'var(--accent-soft)' : 'transparent',
                       }}
                     >
                       <span
                         data-lecture-content="true"
-                        className={`min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.38] ${
-                          item.level <= 2 ? 'font-medium' : 'font-normal'
+                        className={`min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.4] ${
+                          isHighlighted || item.level === 1 ? 'font-medium' : 'font-normal'
                         }`}
                         style={{
                           color: isHighlighted ? 'var(--accent-text)' : 'var(--text-primary)',
@@ -542,97 +619,220 @@ export function DesktopStudioRail({
               </nav>
             )}
           </div>
-        </div>
-      ) : null}
-
-      {/* Card 3: Ask Card */}
-      {showAskCard ? (
-        <div
-          className="mt-auto flex min-h-[300px] flex-1 flex-col rounded-[10px] p-3.5"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
-            <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Study Assistant
-            </span>
-          </div>
-          <LectureAssistantPanel
-            lectureId={activeLecture.id}
-            isCapturing={isCapturing}
-            turns={qaTurns}
-            onAskQuestion={onAskQuestion!}
-            onUndoEdit={onUndoQaEdit}
-            onClearChat={onClearQa!}
-            onSelectCitation={onSelectCitation}
-          />
-        </div>
-      ) : null}
-
-      <Popover
-        open={sessionMenuOpen && courseLectures.length > 0 && Boolean(onSelectLecture)}
-        onClose={() => setSessionMenuOpen(false)}
-        anchorRef={sessionBtnRef}
-        ariaLabel="Switch lecture"
-        align="end"
-        className="w-[300px]"
-      >
-        <div className="flex flex-col gap-1">
-          {courseLectures.map((lecture) => {
-            const selected = lecture.id === activeLecture.id;
-            return (
-              <button
-                key={lecture.id}
-                type="button"
-                onClick={() => {
-                  setSessionMenuOpen(false);
-                  onSelectLecture?.(lecture.id);
-                }}
-                className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                style={{
-                  backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
-                }}
-              >
+        ) : (
+          <div
+            id="inspector-panel-ask"
+            role="tabpanel"
+            aria-labelledby="inspector-tab-ask"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            {activeLecture && hasQaPanel ? (
+              <LectureAssistantPanel
+                lectureId={activeLecture.id}
+                isCapturing={isCapturing}
+                turns={qaTurns}
+                onAskQuestion={onAskQuestion!}
+                onUndoEdit={onUndoQaEdit}
+                onClearChat={onClearQa!}
+                onSelectCitation={onSelectCitation}
+                queuedQuestion={queuedQuestion}
+                onQueuedQuestionConsumed={onQueuedQuestionConsumed}
+              />
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-3 py-6 text-center">
                 <span
-                  className="min-w-0 flex-1 truncate text-[13px] font-medium"
-                  style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
+                  aria-hidden="true"
+                  className="inline-flex size-9 items-center justify-center rounded-full"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
                 >
-                  {lecture.title}
+                  <Icon name="sparkles" size={16} />
                 </span>
-                <span
-                  className="shrink-0 font-mono text-[11px] tabular-nums"
+                <p className="m-0 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                  Ask AI is waiting
+                </p>
+                <p
+                  className="m-0 max-w-[230px] text-[12px] leading-[1.5]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  {formatLectureShortMeta(lecture)}
-                </span>
-              </button>
-            );
-          })}
-          {onDeleteLecture ? (
-            <>
-              <div
-                className="my-1 h-px w-full"
-                style={{ backgroundColor: 'var(--border-hairline)' }}
-              />
-              <CustomButton
-                variant="ghost"
-                className="w-full justify-start"
-                disabled={activeLecture.status !== 'COMPLETED'}
-                style={{ color: 'var(--danger-text)' }}
-                onClick={() => {
-                  setSessionMenuOpen(false);
-                  onDeleteLecture(activeLecture);
-                }}
-              >
-                <Icon name="trash" size={16} />
-                <span>Delete</span>
-              </CustomButton>
-            </>
-          ) : null}
-        </div>
-      </Popover>
+                  Record a lecture or add notes first to ask questions and generate summaries.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {activeLecture ? (
+        <Popover
+          open={sessionMenuOpen && showSessionUtility}
+          onClose={() => setSessionMenuOpen(false)}
+          anchorRef={sessionBtnRef}
+          ariaLabel="Lecture options"
+          align="end"
+          className="w-[300px]"
+        >
+          <div className="flex flex-col gap-1.5">
+            {onSaveStudioPreferences ? (
+              <div className="flex flex-col gap-2 pb-1">
+                <CustomSelect
+                  id="studio-note-style"
+                  label="Note style"
+                  value={studioPreferences.summaryStyle}
+                  options={NOTE_STYLE_OPTIONS}
+                  onChange={(val) => {
+                    onSaveStudioPreferences({
+                      ...studioPreferences,
+                      summaryStyle: val as NoteSummaryStyle,
+                    });
+                  }}
+                />
+                {studioPreferences.summaryStyle === 'custom' ? (
+                  <CustomTextarea
+                    id="studio-custom-instructions"
+                    label="Your instructions"
+                    rows={2}
+                    className="min-h-[68px] text-[13px]"
+                    placeholder="Write how you want notes summarized in plain words..."
+                    value={studioPreferences.customSummaryPrompt}
+                    onChange={(e) =>
+                      onSaveStudioPreferences({
+                        ...studioPreferences,
+                        customSummaryPrompt: e.target.value,
+                      })
+                    }
+                  />
+                ) : null}
+              </div>
+            ) : null}
+
+            {!isCapturing && (onPolishLecture || onRebuildFromAudio) ? (
+              <div className="flex w-full items-center gap-2 pb-1">
+                {onPolishLecture ? (
+                  <CustomButton
+                    variant="secondary"
+                    visualSize="sm"
+                    className="flex-1"
+                    loading={refiningKind === 'polish'}
+                    disabled={
+                      refiningKind !== null ||
+                      activeBlockCount === 0 ||
+                      (isRefiningActive && refinementStatus?.phase !== 'completed')
+                    }
+                    onClick={() => {
+                      setRefiningKind('polish');
+                      void onPolishLecture(activeLecture.id).finally(() => {
+                        setRefiningKind(null);
+                      });
+                    }}
+                  >
+                    {refiningKind === 'polish' ? 'Polishing notes...' : 'Polish Notes'}
+                  </CustomButton>
+                ) : null}
+
+                {onRebuildFromAudio ? (
+                  <CustomButton
+                    variant="secondary"
+                    visualSize="sm"
+                    className="flex-1"
+                    loading={refiningKind === 'rebuild'}
+                    disabled={
+                      refiningKind !== null ||
+                      (isRefiningActive && refinementStatus?.phase !== 'completed')
+                    }
+                    onClick={() => {
+                      setRefiningKind('rebuild');
+                      void onRebuildFromAudio(activeLecture.id).finally(() => {
+                        setRefiningKind(null);
+                      });
+                    }}
+                  >
+                    {refiningKind === 'rebuild'
+                      ? audioStatus.pendingChunks > 0
+                        ? `Rebuilding · ${audioStatus.pendingChunks} left`
+                        : 'Rebuilding...'
+                      : 'Rebuild from Audio'}
+                  </CustomButton>
+                ) : null}
+              </div>
+            ) : null}
+
+            {courseLectures.length > 0 ? (
+              <>
+                {onSaveStudioPreferences || (!isCapturing && (onPolishLecture || onRebuildFromAudio)) ? (
+                  <div
+                    className="my-0.5 h-px w-full"
+                    style={{ backgroundColor: 'var(--border-hairline)' }}
+                  />
+                ) : null}
+                {courseLectures.map((lecture) => {
+                  const selected = lecture.id === activeLecture.id;
+                  return (
+                    <button
+                      key={lecture.id}
+                      type="button"
+                      data-lecture-id={lecture.id}
+                      onClick={() => {
+                        setSessionMenuOpen(false);
+                        onSelectLecture?.(lecture.id);
+                      }}
+                      className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                      style={{
+                        backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
+                      }}
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate text-[13px] font-medium"
+                        style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
+                      >
+                        {lecture.title}
+                      </span>
+                      <span
+                        className="shrink-0 font-mono text-[11px] tabular-nums"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {lecture.status === 'RECORDING'
+                          ? 'Recording'
+                          : lecture.status === 'PAUSED'
+                            ? 'Paused'
+                            : formatLectureShortMeta(lecture)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </>
+            ) : null}
+            {onDeleteLecture ? (
+              <>
+                <div
+                  className="my-1 h-px w-full"
+                  style={{ backgroundColor: 'var(--border-hairline)' }}
+                />
+                <CustomButton
+                  variant="ghost"
+                  className="w-full justify-start"
+                  disabled={activeLecture.status !== 'COMPLETED'}
+                  style={{ color: 'var(--danger-text)' }}
+                  onClick={() => {
+                    setSessionMenuOpen(false);
+                    onDeleteLecture(activeLecture);
+                  }}
+                >
+                  <Icon name="trash" size={16} />
+                  <span>Delete</span>
+                </CustomButton>
+                {activeLecture.status !== 'COMPLETED' ? (
+                  <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                    Stop recording before deleting
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </Popover>
+      ) : null}
     </aside>
   );
 }

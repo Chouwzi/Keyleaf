@@ -1,4 +1,5 @@
 import { hasAndroidHostLink } from './androidHostLink';
+import { validateImportedAudioFile } from './audioImportValidation';
 import {
   type AbnormalTerminationInfo,
   type CaptureProjection,
@@ -100,6 +101,7 @@ export class InMemoryHostLink implements HostLink {
   private readonly captureSources: CaptureSourceOption[];
   private readonly listeners = new Set<(frame: HostToWebFrame) => void>();
   private readonly qaUndoSnapshots = new Map<string, NoteBlock[]>();
+  private readonly importedAudioBlobs = new Map<string, Blob>();
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -190,7 +192,55 @@ export class InMemoryHostLink implements HostLink {
     this.disposed = true;
     this.stopLiveSimulation();
     this.stopPlaybackTimer();
+    this.importedAudioBlobs.clear();
     this.listeners.clear();
+  }
+
+  createBlankLecture(courseId: string, title?: string): string | null {
+    if (this.disposed || !courseId.trim()) return null;
+    if (!this.store.getCourses().some((c) => c.id === courseId)) return null;
+    const lecture = this.store.createLecture(courseId, title?.trim() || 'Untitled Note');
+    this.store.updateLecture(lecture.id, {
+      status: 'COMPLETED',
+      endedAt: lecture.startedAt,
+      durationMs: 0,
+      audioPath: '',
+    });
+    this.store.applyUserCreateBlock({
+      lectureId: lecture.id,
+      type: 'paragraph',
+      contentMd: '',
+    });
+    this.emitNotebookReset();
+    return lecture.id;
+  }
+
+  async importAudioFile(courseId: string, file: File): Promise<string | null> {
+    if (this.disposed || !courseId.trim()) return null;
+    if (!this.store.getCourses().some((c) => c.id === courseId)) return null;
+
+    const validated = validateImportedAudioFile(file);
+    if (!validated.ok) return null;
+
+    const lecture = this.store.createLecture(courseId, validated.title);
+    this.store.updateLecture(lecture.id, {
+      status: 'COMPLETED',
+      endedAt: lecture.startedAt,
+      durationMs: 60_000,
+      audioPath: validated.filename,
+    });
+    this.store.applyUserCreateBlock({
+      lectureId: lecture.id,
+      type: 'audio_bookmark',
+      contentMd: 'Audio saved — tap to listen',
+    });
+    this.importedAudioBlobs.set(lecture.id, file);
+    this.emitNotebookReset();
+    return lecture.id;
+  }
+
+  async getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return this.importedAudioBlobs.get(lectureId) ?? null;
   }
 
   subscribe(listener: (frame: HostToWebFrame) => void): () => void {
@@ -239,6 +289,9 @@ export class InMemoryHostLink implements HostLink {
 
       case 'notebook.deleteCourse': {
         const removed = this.store.deleteCourse(frame.payload.courseId);
+        for (const id of removed) {
+          this.importedAudioBlobs.delete(id);
+        }
         if (this.captureLectureId && removed.includes(this.captureLectureId)) {
           this.stopLiveSimulation();
           this.captureLectureId = null;
@@ -288,6 +341,7 @@ export class InMemoryHostLink implements HostLink {
           this.playbackIsPlaying = false;
           this.emitPlaybackReset();
         }
+        this.importedAudioBlobs.delete(lecId);
         this.store.deleteLecture(lecId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);

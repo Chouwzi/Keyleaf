@@ -31,14 +31,14 @@ export const CustomTextarea = forwardRef<HTMLTextAreaElement, CustomTextareaProp
           aria-invalid={error ? 'true' : undefined}
           aria-describedby={describedBy}
           className={cn(
-            'min-h-[88px] w-full resize-y rounded-lg px-3 py-2.5 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
+            'min-h-[88px] w-full resize-y rounded-[9px] px-3 py-2.5 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
             monospace && 'font-mono text-[13px] leading-[1.55]',
             className,
           )}
           style={{
-            backgroundColor: 'var(--bg-elevated)',
+            backgroundColor: 'var(--bg-canvas)',
             color: 'var(--text-primary)',
-            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-strong)'}`,
+            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-hairline)'}`,
           }}
           {...props}
         />

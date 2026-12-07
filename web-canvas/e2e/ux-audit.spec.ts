@@ -103,6 +103,25 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   expect(undersized, `Undersized touch targets: ${JSON.stringify(undersized)}`).toEqual([]);
 }
 
+async function switchTheme(page: Page, target: 'dark' | 'light'): Promise<void> {
+  const directBtn = page
+    .getByRole('button', { name: target === 'dark' ? 'Switch to dark mode' : 'Switch to light mode' })
+    .first();
+  if (await directBtn.isVisible().catch(() => false)) {
+    await directBtn.click();
+    return;
+  }
+  await page.getByRole('button', { name: 'Studio controls' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Studio Controls' });
+  await expect(sheet).toBeVisible();
+  await sheet
+    .getByRole('radiogroup', { name: 'Theme' })
+    .getByRole('radio', { name: target === 'dark' ? 'Dark' : 'Light' })
+    .click();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+}
+
 test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', () => {
   test('audits Empty state, Demo workspace, Live Recording, Settings, and AlertDialog in Light & Dark', async ({
     page,
@@ -188,10 +207,10 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     expect(lightContrasts.tipContrast).toBeGreaterThanOrEqual(4.5);
 
     // Switch to Edit mode and verify InlineMathView buttons >= 44x44px
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
     await expect(page.getByRole('button', { name: 'Edit math formula' }).first()).toBeVisible();
     await auditCurrentSurface(page, false);
-    await page.getByRole('radio', { name: 'Read' }).click();
+    await page.getByRole('button', { name: 'Done editing' }).click();
 
     // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
     if (width < 960) {
@@ -212,7 +231,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
 
     // Toggle Dark mode and verify colors change cleanly
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await switchTheme(page, 'dark');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     expect(darkBg).not.toBe(lightBg);
@@ -237,7 +256,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // Start Lecture & verify Pause / End spacing >= 12px and End confirmation dialog
-    await page.getByRole('button', { name: 'Start Lecture' }).click();
+    await page.getByRole('button', { name: 'Start Lecture' }).first().click();
     const pauseBtn = page.getByRole('button', { name: 'Pause' });
     const endBtn = page.getByRole('button', { name: 'End' });
     await expect(pauseBtn).toBeVisible();
@@ -317,7 +336,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // 2. Toggle Light -> Dark
-    await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
+    await switchTheme(page, 'dark');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-dark/);
 
@@ -331,7 +350,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // 3. Toggle Dark -> Light
-    await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
+    await switchTheme(page, 'light');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-light/);
 

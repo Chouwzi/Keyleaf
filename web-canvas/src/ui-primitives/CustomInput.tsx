@@ -46,10 +46,10 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
           {label}
         </label>
         <div
-          className="flex min-h-[44px] w-full items-center rounded-lg transition-colors duration-150"
+          className="kl-focus-ring flex min-h-[44px] w-full items-center rounded-[9px] transition-colors duration-150"
           style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-strong)'}`,
+            backgroundColor: 'var(--bg-canvas)',
+            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-hairline)'}`,
           }}
         >
           <input
@@ -59,7 +59,7 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
             aria-invalid={error ? 'true' : undefined}
             aria-describedby={describedBy}
             className={cn(
-              'min-h-[44px] w-full flex-1 bg-transparent px-3 py-2 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
+              'kl-input-bare min-h-[44px] w-full flex-1 bg-transparent px-3 py-2 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
               monospace && 'font-mono text-[13px]',
               className,
             )}

@@ -74,6 +74,9 @@ export interface HostRuntime {
   observeIntentReply(listener: (reply: IntentReply) => void): () => void;
   getLatestTelemetry<TKind extends TelemetryKind>(kind: TKind): TelemetryPayloadForKind<TKind> | null;
   markBlockLocallyLocked(lectureId: string, blockId: string): void;
+  createBlankLecture(courseId: string, title?: string): string | null;
+  importAudioFile(courseId: string, file: File): Promise<string | null>;
+  getAudioBlob(lectureId: string): Promise<Blob | null>;
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice;
   dismissNotice(id: string): void;
   start(anchorBlockId?: string | null): void;
@@ -192,6 +195,18 @@ export class DefaultHostRuntime implements HostRuntime {
     this.core.markBlockLocallyLocked(lectureId, blockId);
   }
 
+  createBlankLecture(courseId: string, title?: string): string | null {
+    return this.link.createBlankLecture?.(courseId, title) ?? null;
+  }
+
+  importAudioFile(courseId: string, file: File): Promise<string | null> {
+    return this.link.importAudioFile?.(courseId, file) ?? Promise.resolve(null);
+  }
+
+  getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return this.link.getAudioBlob?.(lectureId) ?? Promise.resolve(null);
+  }
+
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice {
     return this.core.pushNotice(notice);
   }
@@ -291,6 +306,9 @@ export interface DocumentFacet {
   saveAnchor(lectureId: string, blockId: string | null): Promise<IntentReply>;
   runAssistant(payload: RunAssistantPayload): Promise<IntentReply>;
   markBlockLocallyLocked(lectureId: string, blockId: string): void;
+  createBlankLecture(courseId: string, title?: string): string | null;
+  importAudioFile(courseId: string, file: File): Promise<string | null>;
+  getAudioBlob(lectureId: string): Promise<Blob | null>;
   attachEditor(sink: EditorProjectionSink): EditorAttachmentHandle;
   dismissNotice(id: string): void;
 }
@@ -474,6 +492,10 @@ export function useDocumentFacet(): DocumentFacet {
       runAssistant: (payload: RunAssistantPayload) => runtime.submit('notebook.runAssistant', payload),
       markBlockLocallyLocked: (lectureId: string, blockId: string) =>
         runtime.markBlockLocallyLocked(lectureId, blockId),
+      createBlankLecture: (courseId: string, title?: string) =>
+        runtime.createBlankLecture(courseId, title),
+      importAudioFile: (courseId: string, file: File) => runtime.importAudioFile(courseId, file),
+      getAudioBlob: (lectureId: string) => runtime.getAudioBlob(lectureId),
       attachEditor: (sink: EditorProjectionSink) => runtime.attachEditor(sink),
       dismissNotice: (id: string) => runtime.dismissNotice(id),
     }),

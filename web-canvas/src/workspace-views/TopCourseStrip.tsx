@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import type { AppTheme, Course, Lecture, SearchHit } from '../bridge-client/types';
+import type {
+  AppTheme,
+  Course,
+  ExportResultPayload,
+  Lecture,
+  SearchHit,
+} from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { CustomButton, Icon, KeyleafLogo, Popover } from '../ui-primitives';
+import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
+import { sanitizePlainError } from './plainErrors';
+import type { UserProfile } from './useWorkspaceStorage';
 
 export type TopCourseStripProps = Readonly<{
   courses: readonly Course[];
@@ -12,6 +20,17 @@ export type TopCourseStripProps = Readonly<{
   searchQuery: string;
   searchHits: readonly SearchHit[];
   searchInputRef: RefObject<HTMLInputElement | null>;
+  userProfile?: UserProfile;
+  exportDisabled?: boolean;
+  exportResult?: ExportResultPayload | null;
+  suppressSearchDropdown?: boolean;
+  onOpenHome?: () => void;
+  onOpenCourseDetail?: (courseId: string) => void;
+  onOpenGlobalSearch?: (initialQuery?: string) => void;
+  onOpenExport?: () => void;
+  onClearExportResult?: () => void;
+  onOpenAccount?: () => void;
+  onOpenWelcome?: () => void;
   onOpenSettings: () => void;
   onToggleTheme: () => void;
   onNewCourse: () => void;
@@ -59,30 +78,44 @@ export function renderHighlightedSnippet(snippet: string, query: string): ReactN
 export function TopCourseStrip({
   courses,
   activeCourseId,
-  lectures,
-  activeLectureId,
+  lectures: _lectures,
+  activeLectureId: _activeLectureId,
   theme,
   searchQuery,
   searchHits,
   searchInputRef,
+  userProfile: _userProfile,
+  exportDisabled = false,
+  exportResult = null,
+  suppressSearchDropdown = false,
+  onOpenHome,
+  onOpenCourseDetail,
+  onOpenGlobalSearch,
+  onOpenExport,
+  onClearExportResult,
+  onOpenAccount: _onOpenAccount,
+  onOpenWelcome: _onOpenWelcome,
   onOpenSettings,
   onToggleTheme,
   onNewCourse,
-  onEditCourse,
-  onDeleteCourse,
+  onEditCourse: _onEditCourse,
+  onDeleteCourse: _onDeleteCourse,
   onSelectCourse,
-  onSelectLecture,
-  onDeleteLecture,
+  onSelectLecture: _onSelectLecture,
+  onDeleteLecture: _onDeleteLecture,
   onSearchChange,
   onSelectSearchHit,
 }: TopCourseStripProps) {
   const [localSearch, setLocalSearch] = useState(searchQuery);
-  const [courseMenuTarget, setCourseMenuTarget] = useState<Course | null>(null);
-  const [lecturePopoverOpen, setLecturePopoverOpen] = useState(false);
-
-  const courseMenuAnchorRef = useRef<HTMLButtonElement | null>(null);
-  const lectureAnchorRef = useRef<HTMLButtonElement | null>(null);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!exportResult || !onClearExportResult) return;
+    const timer = setTimeout(() => {
+      onClearExportResult();
+    }, exportResult.ok ? 1800 : 2400);
+    return () => clearTimeout(timer);
+  }, [exportResult, onClearExportResult]);
 
   useEffect(() => {
     setLocalSearch((prev) => (prev.trim() === searchQuery.trim() ? prev : searchQuery));
@@ -127,34 +160,62 @@ export function TopCourseStrip({
 
   const isSearching = localSearch.trim().length > 0;
   const searchSettled = searchQuery.trim() === localSearch.trim();
-  const courseLectures = lectures.filter((l) => l.courseId === activeCourseId);
-  const activeLecture = lectures.find((l) => l.id === activeLectureId) ?? null;
+  const exportLabel = exportResult
+    ? exportResult.ok
+      ? exportResult.message
+      : sanitizePlainError(
+          exportResult.message,
+          exportResult.mode === 'clipboard'
+            ? 'Could not copy notes.'
+            : 'Could not save note file. Please try again.',
+        )
+    : 'Export';
 
   return (
     <aside
       aria-label="Course navigation"
       data-layout="top-course-strip"
-      className="relative flex min-h-[52px] w-full shrink-0 items-center justify-between gap-3 px-4 py-1"
+      className="relative flex h-[52px] w-full shrink-0 items-center justify-between gap-4 px-6"
       style={{
         zIndex: isSearching ? 'var(--z-popover)' : 'var(--z-chrome)',
-        backgroundColor: 'var(--bg-sidebar)',
+        backgroundColor: 'var(--bg-rail)',
         borderBottom: '1px solid var(--border-hairline)',
       }}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
-        <KeyleafLogo size={22} className="pr-2" />
+      <div className="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto">
+        {onOpenHome ? (
+          <button
+            type="button"
+            aria-label="Keyleaf home"
+            onClick={onOpenHome}
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center rounded-[8px] px-1 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+          >
+            <KeyleafLogo size={18} />
+          </button>
+        ) : (
+          <KeyleafLogo size={18} className="pr-1.5" />
+        )}
 
-        <div className="flex items-center gap-1">
+        <nav aria-label="Courses" className="flex items-center gap-1">
           {courses.map((course) => {
             const isActive = course.id === activeCourseId;
             return (
-              <div key={course.id} className="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  data-course-tab="true"
-                  data-active={isActive ? 'true' : undefined}
-                  onClick={() => onSelectCourse(course.id)}
-                  className="inline-flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-lg px-3 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+              <button
+                key={course.id}
+                type="button"
+                data-course-tab="true"
+                data-active={isActive ? 'true' : undefined}
+                onClick={() => {
+                  if (isActive && onOpenCourseDetail) {
+                    onOpenCourseDetail(course.id);
+                  } else {
+                    onSelectCourse(course.id);
+                  }
+                }}
+                className="group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0 text-[12.5px] font-medium"
+              >
+                <span
+                  className="inline-flex h-[30px] items-center gap-[7px] rounded-[7px] px-2.5 transition-colors duration-150 group-hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: isActive ? 'var(--accent-soft)' : 'transparent',
                     color: isActive ? 'var(--accent-text)' : 'var(--text-secondary)',
@@ -162,59 +223,46 @@ export function TopCourseStrip({
                 >
                   <span
                     aria-hidden="true"
-                    className="size-2 shrink-0 rounded-full"
+                    className="size-[7px] shrink-0 rounded-full"
                     style={{ backgroundColor: course.colorHex }}
                   />
-                  <span className="max-w-[190px] truncate">{course.title}</span>
-                </button>
-
-                {isActive ? (
-                  <CustomButton
-                    variant="icon"
-                    aria-label={`Course options for ${course.title}`}
-                    onClick={(e) => {
-                      courseMenuAnchorRef.current = e.currentTarget;
-                      setCourseMenuTarget(course);
-                    }}
-                  >
-                    <Icon name="more-horizontal" size={16} />
-                  </CustomButton>
-                ) : null}
-              </div>
+                  <span className="max-w-[184px] truncate">{course.title}</span>
+                </span>
+              </button>
             );
           })}
 
-          {activeLecture ? (
-            <CustomButton
-              ref={lectureAnchorRef}
-              variant="icon"
-              aria-label={`Lecture options for ${activeLecture.title}`}
-              onClick={() => setLecturePopoverOpen((prev) => !prev)}
-            >
-              <Icon name="chevron-down" size={16} />
-            </CustomButton>
-          ) : null}
-
-          <CustomButton variant="icon" aria-label="New course" onClick={onNewCourse}>
-            <Icon name="plus" size={17} />
+          <CustomButton variant="icon" visualSize="xs" aria-label="New course" onClick={onNewCourse}>
+            <Icon name="plus" size={15} />
           </CustomButton>
-        </div>
+        </nav>
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-1">
         <label htmlFor="sidebar-search" className="sr-only">
           Search notes
         </label>
         <div
-          className="flex min-h-[44px] w-[196px] items-center gap-1.5 rounded-lg pl-3 pr-1 lg:w-[228px]"
+          className="kl-focus-ring flex h-[32px] w-[200px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
           style={{
             backgroundColor: 'var(--bg-subtle)',
-            border: '1px solid var(--border-hairline)',
           }}
         >
-          <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
-            <Icon name="search" size={15} />
-          </span>
+          {onOpenGlobalSearch ? (
+            <button
+              type="button"
+              aria-label="Open global search"
+              onClick={() => onOpenGlobalSearch(localSearch)}
+              className="-ml-1 -mr-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <Icon name="search" size={14} />
+            </button>
+          ) : (
+            <span className="shrink-0 pl-2.5 pr-1" style={{ color: 'var(--text-secondary)' }}>
+              <Icon name="search" size={14} />
+            </span>
+          )}
           <input
             ref={searchInputRef}
             id="sidebar-search"
@@ -222,32 +270,75 @@ export function TopCourseStrip({
             placeholder="Search notes..."
             value={localSearch}
             onChange={(e) => handleSearchInput(e.target.value)}
-            className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-muted)]"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && onOpenGlobalSearch) {
+                e.preventDefault();
+                onOpenGlobalSearch(localSearch);
+              }
+            }}
+            className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-secondary)]"
             style={{ color: 'var(--text-primary)' }}
           />
           {isSearching ? (
-            <CustomButton variant="icon" aria-label="Clear search" onClick={handleClearSearch}>
-              <Icon name="x" size={15} />
+            <CustomButton
+              variant="icon"
+              visualSize="xs"
+              aria-label="Clear search"
+              className="-mr-2"
+              onClick={handleClearSearch}
+            >
+              <Icon name="x" size={13} />
             </CustomButton>
           ) : null}
         </div>
 
+        {onOpenExport ? (
+          <CustomButton
+            variant="secondary"
+            visualSize="sm"
+            disabled={exportDisabled}
+            title={exportDisabled ? 'Add notes or audio to enable export' : undefined}
+            onClick={onOpenExport}
+            style={{
+              backgroundColor: 'var(--bg-subtle)',
+              color:
+                exportResult && !exportResult.ok
+                  ? 'var(--danger-text)'
+                  : exportResult?.ok
+                    ? 'var(--success-text)'
+                    : 'var(--text-primary)',
+            }}
+          >
+            <Icon name="export" size={14} />
+            <span>{exportLabel}</span>
+          </CustomButton>
+        ) : null}
+
         <CustomButton
-          variant="ghost"
-          size="sm"
+          variant="secondary"
+          visualSize="sm"
           aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
           onClick={onToggleTheme}
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            color: 'var(--text-secondary)',
+          }}
         >
-          <Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />
+          <Icon name={theme === 'light' ? 'moon' : 'sun'} size={14} />
           <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
         </CustomButton>
 
-        <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
-          <Icon name="settings" size={17} />
+        <CustomButton
+          variant="icon"
+          visualSize="sm"
+          aria-label="Settings"
+          onClick={onOpenSettings}
+        >
+          <Icon name="settings" size={16} />
         </CustomButton>
       </div>
 
-      {isSearching ? (
+      {isSearching && !suppressSearchDropdown ? (
         <div
           role="region"
           aria-label="Search results"
@@ -260,6 +351,21 @@ export function TopCourseStrip({
             boxShadow: 'var(--shadow-popover)',
           }}
         >
+          {onOpenGlobalSearch ? (
+            <div className="mb-2 flex items-center justify-between gap-2 px-1">
+              <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Quick matches
+              </span>
+              <CustomButton
+                variant="ghost"
+                size="sm"
+                onClick={() => onOpenGlobalSearch(localSearch)}
+              >
+                <span>Open full search</span>
+              </CustomButton>
+            </div>
+          ) : null}
+
           {searchHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
               {searchHits.map((hit) => {
@@ -334,122 +440,6 @@ export function TopCourseStrip({
           )}
         </div>
       ) : null}
-
-      <Popover
-        open={courseMenuTarget !== null}
-        onClose={() => setCourseMenuTarget(null)}
-        anchorRef={courseMenuAnchorRef}
-        ariaLabel="Course options"
-        align="start"
-        className="w-[210px]"
-      >
-        {courseMenuTarget ? (
-          <div className="flex flex-col gap-1">
-            <CustomButton
-              variant="ghost"
-              className="w-full justify-start"
-              onClick={() => {
-                const target = courseMenuTarget;
-                courseMenuAnchorRef.current?.focus();
-                setCourseMenuTarget(null);
-                onEditCourse(target);
-              }}
-            >
-              <Icon name="pencil" size={16} />
-              <span>Edit Course</span>
-            </CustomButton>
-            <CustomButton
-              variant="ghost"
-              className="w-full justify-start"
-              style={{ color: 'var(--danger-text)' }}
-              onClick={() => {
-                const target = courseMenuTarget;
-                courseMenuAnchorRef.current?.focus();
-                setCourseMenuTarget(null);
-                onDeleteCourse(target);
-              }}
-            >
-              <Icon name="trash" size={16} />
-              <span>Delete</span>
-            </CustomButton>
-          </div>
-        ) : null}
-      </Popover>
-
-      <Popover
-        open={lecturePopoverOpen && activeLecture !== null}
-        onClose={() => setLecturePopoverOpen(false)}
-        anchorRef={lectureAnchorRef}
-        ariaLabel="Lectures in course"
-        align="start"
-        className="w-[280px]"
-      >
-        <div className="flex flex-col gap-1">
-          {courseLectures.map((lecture) => {
-            const selected = lecture.id === activeLectureId;
-            return (
-              <button
-                key={lecture.id}
-                type="button"
-                data-lecture-id={lecture.id}
-                onClick={() => {
-                  setLecturePopoverOpen(false);
-                  onSelectLecture(lecture.id);
-                }}
-                className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                style={{
-                  backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
-                }}
-              >
-                <span
-                  className="min-w-0 flex-1 truncate text-[13px] font-medium"
-                  style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
-                >
-                  {lecture.title}
-                </span>
-                <span
-                  className="shrink-0 font-mono text-[11.5px] tabular-nums"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  {lecture.status === 'RECORDING'
-                    ? 'Recording'
-                    : lecture.status === 'PAUSED'
-                      ? 'Paused'
-                      : formatLectureShortMeta(lecture)}
-                </span>
-              </button>
-            );
-          })}
-
-          {activeLecture ? (
-            <>
-              <div
-                className="my-1 h-px w-full"
-                style={{ backgroundColor: 'var(--border-hairline)' }}
-              />
-              <CustomButton
-                variant="ghost"
-                className="w-full justify-start"
-                disabled={activeLecture.status !== 'COMPLETED'}
-                style={{ color: 'var(--danger-text)' }}
-                onClick={() => {
-                  lectureAnchorRef.current?.focus();
-                  setLecturePopoverOpen(false);
-                  onDeleteLecture(activeLecture);
-                }}
-              >
-                <Icon name="trash" size={16} />
-                <span>Delete</span>
-              </CustomButton>
-              {activeLecture.status !== 'COMPLETED' ? (
-                <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                  Stop recording before deleting
-                </span>
-              ) : null}
-            </>
-          ) : null}
-        </div>
-      </Popover>
     </aside>
   );
 }

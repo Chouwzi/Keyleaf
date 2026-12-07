@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type { PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import type { EditorAttachmentHandle, EditorProjectionSink } from '../bridge-client/projectionCore';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
@@ -20,6 +21,7 @@ export interface LivingEditorProps {
   activePlaybackMs: number | null;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
+  headerSlot?: ReactNode;
   onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;
   onEditBlock?: (input: {
