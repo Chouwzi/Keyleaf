@@ -15,18 +15,27 @@ import type {
   CalloutKind,
   NoteBlock,
 } from '../types';
-import { PcAiClient, type PcAiClientLike } from './pcAiClient';
+import {
+  isPcAiError,
+  PcAiClient,
+  PcAiError,
+  type PcAiClientLike,
+  type PcAiErrorKind,
+} from './pcAiClient';
 import { betweenSortKey, nextFractionalSortKey } from './pcStorage';
 
 export {
   DEFAULT_NOTE_PREFERENCES,
+  isPcAiError,
   PcAiClient,
+  PcAiError,
   sanitizeCustomInstruction,
   type CapturePace,
   type FinalReviewDepth,
   type NoteCapturePreferences,
   type NoteSummaryStyle,
   type PcAiClientLike,
+  type PcAiErrorKind,
 };
 
 export const ACOUSTIC_OVERLAP_MS = 640;
@@ -844,6 +853,24 @@ function resolveVisualCodeLang(rawType: unknown, rawLang: unknown, contentMd: st
   if (rawTypeStr === 'chart') return looksLikeSvg ? 'svg' : 'chart';
   if (SVG_RAW_TYPES.has(rawTypeStr)) return looksLikeChartJson ? 'chart' : 'svg';
   return null;
+}
+
+export function hasExpectedAiPatchKeys(rawText: string): boolean {
+  const repaired = repairJsonString(rawText);
+  if (!repaired) return false;
+  let root: unknown;
+  try {
+    root = JSON.parse(repaired);
+  } catch {
+    return false;
+  }
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+  return (
+    'verbatim_heard' in root ||
+    'raw_transcript' in root ||
+    'no_lecture_content' in root ||
+    'ops' in root
+  );
 }
 
 export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
@@ -1719,7 +1746,82 @@ export interface RebuildFromChunksInput {
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
   onPendingChunksChange?: (remaining: number) => void;
+  onError?: (err: PcAiError) => void;
+  sleep?: (ms: number) => Promise<void>;
   isCancelled?: () => boolean;
+}
+
+export interface RebuildFromChunksResult {
+  processedChunks: number;
+  failedChunks: number;
+  abortedEarly: boolean;
+  fatalError: PcAiError | null;
+  lastError: PcAiError | null;
+}
+
+const MAX_REBUILD_CHUNK_RETRIES = 2;
+const MAX_REBUILD_RETRY_SLEEP_MS = 20_000;
+
+function coerceRebuildError(err: unknown): PcAiError {
+  if (isPcAiError(err)) return err;
+  const msg = err instanceof Error ? err.message : '';
+  if (/invalid access key|unauthorized|\b401\b/i.test(msg)) {
+    return new PcAiError('auth', 'Invalid access key.', {
+      status: 401,
+      retryable: false,
+      cause: err,
+    });
+  }
+  if (/access denied|forbidden|\b403\b/i.test(msg)) {
+    return new PcAiError('auth', 'Access denied. Check your access key.', {
+      status: 403,
+      retryable: false,
+      cause: err,
+    });
+  }
+  if (/not found|\b404\b/i.test(msg)) {
+    return new PcAiError('not_found', 'Selected note mode was not found on the server.', {
+      status: 404,
+      retryable: false,
+      cause: err,
+    });
+  }
+  if (/usage limit|quota/i.test(msg)) {
+    return new PcAiError(
+      'quota_exhausted',
+      'Usage limit reached for this note mode. Switch modes or try again later.',
+      { status: 429, retryable: false, cause: err },
+    );
+  }
+  if (/enter a valid server address|enter a fast note mode|enter a deep summary mode/i.test(msg)) {
+    return new PcAiError('config', msg, { retryable: false, cause: err });
+  }
+  if (/too long|timeout|timed out|\b504\b/i.test(msg)) {
+    return new PcAiError('timeout', 'Server took too long to respond.', {
+      retryable: true,
+      cause: err,
+    });
+  }
+  if (/busy|rate limit|\b429\b/i.test(msg)) {
+    return new PcAiError('rate_limited', 'Server is busy right now. Please try again shortly.', {
+      status: 429,
+      retryable: true,
+      cause: err,
+    });
+  }
+  if (/temporary problem|\b503\b|\b502\b|\b500\b/i.test(msg)) {
+    return new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+      retryable: true,
+      cause: err,
+    });
+  }
+  return new PcAiError(
+    'network',
+    msg && !/failed to fetch|load failed/i.test(msg)
+      ? msg
+      : 'Could not reach server. Check the server address or Wi-Fi.',
+    { retryable: true, cause: err },
+  );
 }
 
 function buildReadOnlySectionContext(
@@ -1870,6 +1972,12 @@ export class LiveNoteSynthesisEngine {
 
     if (input.shouldCommit && !input.shouldCommit()) {
       return { committed: false, displayTranscript: null, ops: [] };
+    }
+
+    if (!hasExpectedAiPatchKeys(raw.rawContent)) {
+      throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+        retryable: true,
+      });
     }
 
     const parsed = parseAiPatchJson(raw.rawContent);
@@ -2035,68 +2143,155 @@ export class LiveNoteSynthesisEngine {
     return appliedWindows;
   }
 
-  async rebuildFromSpeechChunks(input: RebuildFromChunksInput): Promise<void> {
+  async rebuildFromSpeechChunks(input: RebuildFromChunksInput): Promise<RebuildFromChunksResult> {
     const prefs: NoteCapturePreferences = {
       ...DEFAULT_NOTE_PREFERENCES,
       ...input.preferences,
     };
     const isCancelled = input.isCancelled ?? (() => false);
+    const sleep =
+      input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.clearLecture(input.lectureId);
 
-    for (let i = 0; i < input.speechChunks.length && !isCancelled(); i += 1) {
-      input.onPendingChunksChange?.(input.speechChunks.length - i);
-      const chunk = input.speechChunks[i]!;
-      try {
-        const result = await this.processAudioChunk({
-          lectureId: input.lectureId,
-          glossaryHint: input.glossaryHint,
-          settings: input.settings,
-          preferences: prefs,
-          getCurrentBlocks: input.getCurrentBlocks,
-          wavBytes: chunk.wavBytes,
-          startMs: chunk.startMs,
-          endMs: chunk.endMs,
-          allowEmptyOpsRescue: false,
-          shouldCommit: () => !isCancelled(),
-        });
-        if (result.committed && result.ops.length > 0) {
-          input.commitOps(result.ops);
+    let processedChunks = 0;
+    let failedChunks = 0;
+    let abortedEarly = false;
+    let fatalError: PcAiError | null = null;
+    let lastError: PcAiError | null = null;
+
+    try {
+      for (let i = 0; i < input.speechChunks.length; i += 1) {
+        if (isCancelled()) {
+          abortedEarly = true;
+          break;
         }
-      } catch {
-        // Continue processing remaining audio sections cleanly
+        input.onPendingChunksChange?.(input.speechChunks.length - i);
+        const chunk = input.speechChunks[i]!;
+
+        let succeeded = false;
+        let chunkError: PcAiError | null = null;
+
+        for (let attempt = 0; attempt <= MAX_REBUILD_CHUNK_RETRIES; attempt += 1) {
+          if (isCancelled()) {
+            abortedEarly = true;
+            break;
+          }
+          try {
+            const result = await this.processAudioChunk({
+              lectureId: input.lectureId,
+              glossaryHint: input.glossaryHint,
+              settings: input.settings,
+              preferences: prefs,
+              getCurrentBlocks: input.getCurrentBlocks,
+              wavBytes: chunk.wavBytes,
+              startMs: chunk.startMs,
+              endMs: chunk.endMs,
+              allowEmptyOpsRescue: false,
+              shouldCommit: () => !isCancelled(),
+            });
+            if (result.committed && result.ops.length > 0) {
+              input.commitOps(result.ops);
+            }
+            if (result.committed) {
+              processedChunks += 1;
+            }
+            succeeded = true;
+            break;
+          } catch (err) {
+            const aiErr = coerceRebuildError(err);
+            chunkError = aiErr;
+
+            if (!aiErr.retryable) {
+              failedChunks += 1;
+              abortedEarly = true;
+              fatalError = aiErr;
+              lastError = aiErr;
+              input.onError?.(aiErr);
+              break;
+            }
+
+            if (attempt < MAX_REBUILD_CHUNK_RETRIES) {
+              if (isCancelled()) {
+                abortedEarly = true;
+                break;
+              }
+              const defaultDelay =
+                aiErr.kind === 'rate_limited' || aiErr.kind === 'server_overloaded'
+                  ? attempt === 0
+                    ? 2_500
+                    : 6_000
+                  : attempt === 0
+                    ? 1_500
+                    : 4_000;
+              const sleepMs =
+                aiErr.retryAfterMs !== null
+                  ? Math.min(MAX_REBUILD_RETRY_SLEEP_MS, aiErr.retryAfterMs)
+                  : defaultDelay;
+              await sleep(sleepMs);
+              if (isCancelled()) {
+                abortedEarly = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (abortedEarly) {
+          if (!fatalError && chunkError) {
+            lastError = chunkError;
+          }
+          break;
+        }
+
+        if (!succeeded && chunkError) {
+          failedChunks += 1;
+          lastError = chunkError;
+          input.onError?.(chunkError);
+        }
       }
+
+      if (!abortedEarly && !isCancelled() && processedChunks > 0) {
+        input.onPendingChunksChange?.(1);
+        try {
+          if (prefs.finalReviewDepth !== 'off') {
+            await this.runMasterReview({
+              lectureId: input.lectureId,
+              lectureTitle: input.lectureTitle,
+              glossaryHint: input.glossaryHint,
+              settings: input.settings,
+              preferences: prefs,
+              getCurrentBlocks: input.getCurrentBlocks,
+              commitOps: input.commitOps,
+              isCancelled,
+            });
+          } else {
+            await this.consolidateWindow({
+              lectureId: input.lectureId,
+              glossaryHint: input.glossaryHint,
+              settings: input.settings,
+              preferences: prefs,
+              getCurrentBlocks: input.getCurrentBlocks,
+              commitOps: input.commitOps,
+              onlyDrafts: true,
+              minCandidates: 2,
+              isCancelled,
+            });
+          }
+        } catch {
+          // Keep extracted blocks on consolidation error
+        }
+      }
+    } finally {
+      input.onPendingChunksChange?.(0);
     }
 
-    input.onPendingChunksChange?.(1);
-    try {
-      if (prefs.finalReviewDepth !== 'off') {
-        await this.runMasterReview({
-          lectureId: input.lectureId,
-          lectureTitle: input.lectureTitle,
-          glossaryHint: input.glossaryHint,
-          settings: input.settings,
-          preferences: prefs,
-          getCurrentBlocks: input.getCurrentBlocks,
-          commitOps: input.commitOps,
-          isCancelled,
-        });
-      } else {
-        await this.consolidateWindow({
-          lectureId: input.lectureId,
-          glossaryHint: input.glossaryHint,
-          settings: input.settings,
-          preferences: prefs,
-          getCurrentBlocks: input.getCurrentBlocks,
-          commitOps: input.commitOps,
-          onlyDrafts: true,
-          minCandidates: 2,
-          isCancelled,
-        });
-      }
-    } catch {
-      // Keep extracted blocks on consolidation error
-    }
-    input.onPendingChunksChange?.(0);
+    return {
+      processedChunks,
+      failedChunks,
+      abortedEarly,
+      fatalError,
+      lastError,
+    };
   }
 
   private async consolidateSlice(params: {

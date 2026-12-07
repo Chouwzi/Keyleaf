@@ -222,11 +222,67 @@ export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationRes
   return { ok: true, url: parsed.toString() };
 }
 
+export interface AiProxyTimeouts {
+  headersTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
+  totalTimeoutMs?: number;
+}
+
+const DEFAULT_AI_PROXY_TIMEOUTS = {
+  headersTimeoutMs: 65_000,
+  streamIdleTimeoutMs: 45_000,
+  totalTimeoutMs: 180_000,
+} as const;
+
+class ProxyTimeoutError extends Error {
+  constructor(message = 'Upstream request timed out') {
+    super(message);
+    this.name = 'ProxyTimeoutError';
+  }
+}
+
+function raceProxyTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => void,
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    onTimeout();
+    void promise.catch(() => {});
+    return Promise.reject(new ProxyTimeoutError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      onTimeout();
+      void promise.catch(() => {});
+      reject(new ProxyTimeoutError());
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function handleAiProxyRequest(
   req: IncomingMessage,
   res: ServerResponse,
   next: () => void,
   fetchImpl: typeof fetch = fetch,
+  timeouts?: AiProxyTimeouts,
 ): void {
   if (req.url !== AI_PROXY_PATH || req.method !== 'POST') {
     next();
@@ -239,13 +295,27 @@ export function handleAiProxyRequest(
     res.end(JSON.stringify({ error: 'Cross-site proxy requests are not allowed' }));
     return;
   }
+  const headersTimeoutMs = timeouts?.headersTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.headersTimeoutMs;
+  const streamIdleTimeoutMs =
+    timeouts?.streamIdleTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.streamIdleTimeoutMs;
+  const totalTimeoutMs = timeouts?.totalTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.totalTimeoutMs;
+
   const abortController = new AbortController();
   let requestEnded = false;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTotalTimer = () => {
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer);
+      totalTimer = null;
+    }
+  };
   res.on?.('close', () => {
+    clearTotalTimer();
     if (!res.writableEnded) abortController.abort();
   });
   req.on('close', () => {
     if (!res.writableEnded && (!requestEnded || !req.socket || req.socket.destroyed)) {
+      clearTotalTimer();
       abortController.abort();
     }
   });
@@ -255,6 +325,12 @@ export function handleAiProxyRequest(
   req.on('end', () => {
     requestEnded = true;
     void (async () => {
+      const deadlineAt = Date.now() + totalTimeoutMs;
+      let timedOut = false;
+      totalTimer = setTimeout(() => {
+        timedOut = true;
+        abortController.abort();
+      }, totalTimeoutMs);
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         const parsed = JSON.parse(raw) as {
@@ -272,42 +348,117 @@ export function handleAiProxyRequest(
         }
         const upstreamHeaders = new Headers(parsed.headers ?? { 'Content-Type': 'application/json' });
         upstreamHeaders.set(PROXY_HOP_HEADER, '1');
-        const upstream = await fetchImpl(validation.url, {
-          method: 'POST',
-          headers: upstreamHeaders,
-          body: parsed.body ?? '{}',
-          redirect: 'manual',
-          signal: abortController.signal,
-        });
+        const upstream = await raceProxyTimeout(
+          fetchImpl(validation.url, {
+            method: 'POST',
+            headers: upstreamHeaders,
+            body: parsed.body ?? '{}',
+            redirect: 'manual',
+            signal: abortController.signal,
+          }),
+          Math.min(headersTimeoutMs, deadlineAt - Date.now()),
+          () => {
+            timedOut = true;
+            abortController.abort();
+          },
+        );
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
-        if (/text\/event-stream/i.test(contentType) && upstream.body) {
+        const retryAfter = upstream.headers.get('retry-after');
+        if (
+          upstream.status >= 200 &&
+          upstream.status < 300 &&
+          /text\/event-stream/i.test(contentType) &&
+          upstream.body
+        ) {
           res.statusCode = upstream.status;
           res.setHeader('Content-Type', contentType);
           res.setHeader('Cache-Control', 'no-cache, no-transform');
           res.setHeader('Connection', 'keep-alive');
           res.setHeader('X-Accel-Buffering', 'no');
+          if (retryAfter) {
+            res.setHeader('Retry-After', retryAfter);
+          }
           res.setHeader('x-keyleaf-proxy', '1');
           res.flushHeaders?.();
+
+          if (typeof upstream.body.getReader === 'function') {
+            const reader = upstream.body.getReader();
+            let streamDone = false;
+            try {
+              while (!res.writableEnded) {
+                const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
+                const { value, done } = await raceProxyTimeout(reader.read(), waitMs, () => {
+                  timedOut = true;
+                  abortController.abort();
+                });
+                if (done) {
+                  streamDone = true;
+                  break;
+                }
+                if (value && !res.writableEnded) {
+                  res.write(value);
+                }
+              }
+            } catch {
+              // Client disconnected, upstream SSE terminated mid-flight, or idle/total timeout fired
+            } finally {
+              if (!streamDone) {
+                void reader.cancel().catch(() => {});
+              }
+              if (!res.writableEnded) res.end();
+            }
+            return;
+          }
+
+          let idleTimer: ReturnType<typeof setTimeout> | null = null;
+          const armIdleTimer = () => {
+            if (idleTimer !== null) clearTimeout(idleTimer);
+            const waitMs = Math.max(1, Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()));
+            idleTimer = setTimeout(() => {
+              timedOut = true;
+              abortController.abort();
+            }, waitMs);
+          };
           try {
+            armIdleTimer();
             for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
               if (res.writableEnded) break;
+              armIdleTimer();
               res.write(chunk);
             }
           } catch {
             // Client disconnected or upstream SSE terminated mid-flight
           } finally {
+            if (idleTimer !== null) clearTimeout(idleTimer);
             if (!res.writableEnded) res.end();
           }
           return;
         }
-        const text = await upstream.text();
+        const text = await raceProxyTimeout(
+          upstream.text(),
+          deadlineAt - Date.now(),
+          () => {
+            timedOut = true;
+            abortController.abort();
+          },
+        );
         res.statusCode = upstream.status;
         res.setHeader('Content-Type', contentType);
+        if (retryAfter) {
+          res.setHeader('Retry-After', retryAfter);
+        }
         res.setHeader('x-keyleaf-proxy', '1');
         res.end(text);
       } catch (err) {
         if (res.headersSent || res.writableEnded) {
           if (!res.writableEnded) res.end();
+          return;
+        }
+        if (timedOut || err instanceof ProxyTimeoutError) {
+          res.statusCode = 504;
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('x-keyleaf-proxy', '1');
+          res.end(JSON.stringify({ error: 'Upstream request timed out' }));
           return;
         }
         res.statusCode = 502;
@@ -318,6 +469,8 @@ export function handleAiProxyRequest(
             error: err instanceof Error ? err.message : 'Upstream unreachable',
           }),
         );
+      } finally {
+        clearTotalTimer();
       }
     })();
   });
