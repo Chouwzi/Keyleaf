@@ -8,8 +8,8 @@ import UniformTypeIdentifiers
 /// `ShareInbox` after strict `ShareInboxValidator` path, extension, and <= 256 MiB checks.
 @MainActor
 public final class ShareViewController: UIViewController {
-    private static let maxManifestItems = 64
-    private static let supportedTypes: [UTType] = [.audio, .plainText, .fileURL]
+    nonisolated private static let maxManifestItems = 64
+    nonisolated private static let supportedTypes: [UTType] = [.audio, .plainText, .fileURL]
 
     private let titleLabel = UILabel()
     private let statusLabel = UILabel()
