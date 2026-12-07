@@ -344,6 +344,7 @@ class LecturePatchPipeline(
             ops = draftScopedMutations,
             existingBlocks = snapshot.blocks,
             coalesceNumbered = false,
+            strictAnchors = true,
         )
         if (sanitized.isEmpty()) {
             return ConsolidationResult(

@@ -194,21 +194,27 @@ function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   );
 }
 
-function sanitizeCustomInstruction(raw: string | undefined): string {
-  if (!raw) return '';
-  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 600);
-}
-
-const LEADING_HEADING_HASH_RE = /^#{1,6}\s+/;
+const MAX_OUTLINE_HEADINGS = 20;
+const MAX_SYNTHESIS_MUTATIONS = 500;
+const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
 const SINGLE_LINE_HEADING_RE = /^(#{1,3})\s+(.+)$/;
 const ORDERED_LINE_RE = /^(\d+)[.)]\s+.*$/;
+
+function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
+  if (!raw) return '';
+  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, maxLength);
+}
+
+function sanitizeCustomInstruction(raw: string | undefined): string {
+  return sanitizePromptSegment(raw, 600);
+}
 
 function isHeadingBlockType(type: BlockType): boolean {
   return type === 'h1' || type === 'h2' || type === 'h3';
 }
 
 function stripHeadingPrefix(raw: string): string {
-  return raw.trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+  return raw.trim().replace(LEADING_HEADING_HASH_RE, '').replace(/\r?\n+/g, ' ').trim();
 }
 
 function measureLineIndent(line: string): number {
@@ -269,9 +275,11 @@ function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[
       });
     }
   }
+  const cappedOutline =
+    outline.length > MAX_OUTLINE_HEADINGS ? outline.slice(-MAX_OUTLINE_HEADINGS) : outline;
   const blocksSinceHeading =
     lastHeadingIdx < 0 ? active.length : active.length - 1 - lastHeadingIdx;
-  return { outline, blocksSinceHeading };
+  return { outline: cappedOutline, blocksSinceHeading };
 }
 
 function buildSystemInstruction(
@@ -282,7 +290,7 @@ function buildSystemInstruction(
 ): string {
   const style = preferences?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
-  const glossary = courseGlossary?.trim().slice(0, 1000) ?? '';
+  const glossary = sanitizePromptSegment(courseGlossary, 1000);
   const lockedNote =
     lockedBlockIds.length > 0
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
@@ -369,6 +377,9 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
     }
   } else if (isHeadingBlockType(type)) {
     contentMd = stripHeadingPrefix(contentMd);
+    if (contentMd.length === 0) {
+      return null;
+    }
   }
   const codeLang =
     typeof obj['codeLang'] === 'string' && obj['codeLang'].trim().length > 0
@@ -418,15 +429,22 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
 export function sanitizeAiMutations(
   rawMutations: unknown,
   lockedBlockIds: ReadonlySet<string>,
-): { mutations: SanitizedBlockMutation[]; skippedLockedBlockIds: string[] } {
+): {
+  mutations: SanitizedBlockMutation[];
+  skippedLockedBlockIds: string[];
+  absorbedBlockIdMap: Record<string, string>;
+} {
   const mutations: SanitizedBlockMutation[] = [];
   const skippedLocked = new Set<string>();
+  const absorbedBlockIdMap: Record<string, string> = {};
 
   if (!Array.isArray(rawMutations)) {
-    return { mutations, skippedLockedBlockIds: [] };
+    return { mutations, skippedLockedBlockIds: [], absorbedBlockIdMap };
   }
 
-  for (const item of rawMutations) {
+  const boundedLength = Math.min(rawMutations.length, MAX_SYNTHESIS_MUTATIONS);
+  for (let idx = 0; idx < boundedLength; idx += 1) {
+    const item = rawMutations[idx];
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       continue;
     }
@@ -485,58 +503,98 @@ export function sanitizeAiMutations(
     }
   }
 
-  const coalesced: SanitizedBlockMutation[] = [];
+  // O(M) single-pass reference index so coalescing never scans forward quadratically.
+  const lastRefIndex = new Map<string, number>();
+  const recordRef = (id: string | null | undefined, idx: number) => {
+    if (id) lastRefIndex.set(id, idx);
+  };
+  for (let i = 0; i < mutations.length; i += 1) {
+    const m = mutations[i]!;
+    if (m.type === 'insert') {
+      recordRef(m.afterBlockId, i);
+    } else if (m.type === 'update') {
+      recordRef(m.block.id, i);
+    } else if (m.type === 'retract') {
+      recordRef(m.blockId, i);
+      recordRef(m.supersededBy, i);
+    } else if (m.type === 'replace') {
+      recordRef(m.retractedBlockId, i);
+      recordRef(m.replacement.id, i);
+    }
+  }
+
+  interface CoalescedEntry {
+    mutation: SanitizedBlockMutation;
+    initialItemCount: number;
+    lines: string[] | null;
+  }
+
+  const entries: CoalescedEntry[] = [];
   for (let i = 0; i < mutations.length; i += 1) {
     const curr = mutations[i]!;
-    const prev = coalesced[coalesced.length - 1];
+    const prevEntry = entries[entries.length - 1];
+    const prev = prevEntry?.mutation;
     if (
+      prevEntry &&
       prev?.type === 'insert' &&
       curr.type === 'insert' &&
       prev.block.type === 'numbered' &&
       curr.block.type === 'numbered' &&
       prev.block.status === curr.block.status &&
-      (curr.afterBlockId === null || curr.afterBlockId === prev.block.id) &&
+      ((prev.afterBlockId === null && curr.afterBlockId === null) ||
+        curr.afterBlockId === prev.block.id) &&
+      prev.block.sortKey === undefined &&
+      curr.block.sortKey === undefined &&
       prev.block.contentMd.trim().length > 0 &&
       curr.block.contentMd.trim().length > 0
     ) {
-      let referencedLater = false;
-      for (let j = i + 1; j < mutations.length; j += 1) {
-        const later = mutations[j]!;
-        if (
-          (later.type === 'insert' && later.afterBlockId === curr.block.id) ||
-          (later.type === 'update' && later.block.id === curr.block.id) ||
-          (later.type === 'retract' &&
-            (later.blockId === curr.block.id || later.supersededBy === curr.block.id)) ||
-          (later.type === 'replace' &&
-            (later.retractedBlockId === curr.block.id || later.replacement.id === curr.block.id))
-        ) {
-          referencedLater = true;
-          break;
-        }
-      }
+      const referencedLater = (lastRefIndex.get(curr.block.id) ?? -1) > i;
       const isExplicitRestart =
-        parseFirstOrderedNumber(curr.block.contentMd) === 1 &&
-        countTopLevelListItems(prev.block.contentMd) >= 2;
+        parseFirstOrderedNumber(curr.block.contentMd) === 1 && prevEntry.initialItemCount >= 2;
       if (!referencedLater && !isExplicitRestart) {
-        const currBody = curr.block.contentMd.replace(/^\r?\n+/, '').trimEnd();
+        if (!prevEntry.lines) {
+          prevEntry.lines = [prev.block.contentMd.trimEnd()];
+        }
+        prevEntry.lines.push(curr.block.contentMd.replace(/^\r?\n+/, '').trimEnd());
         prev.block = {
           ...prev.block,
-          contentMd: `${prev.block.contentMd.trimEnd()}\n${currBody}`,
           audioEndMs: Math.max(prev.block.audioEndMs, curr.block.audioEndMs),
         };
+        absorbedBlockIdMap[curr.block.id] = prev.block.id;
         continue;
       }
     }
-    coalesced.push(curr);
+    entries.push({
+      mutation: curr,
+      initialItemCount:
+        curr.type === 'insert' && curr.block.type === 'numbered'
+          ? countTopLevelListItems(curr.block.contentMd)
+          : 0,
+      lines: null,
+    });
   }
+
+  const coalesced: SanitizedBlockMutation[] = entries.map((entry) => {
+    if (entry.lines && entry.mutation.type === 'insert') {
+      entry.mutation.block = {
+        ...entry.mutation.block,
+        contentMd: entry.lines.join('\n'),
+      };
+    }
+    return entry.mutation;
+  });
 
   return {
     mutations: coalesced,
     skippedLockedBlockIds: [...skippedLocked],
+    absorbedBlockIdMap,
   };
 }
 
-function sanitizeCitations(rawCitations: unknown): SynthesisCitation[] {
+function sanitizeCitations(
+  rawCitations: unknown,
+  absorbedBlockIdMap?: Readonly<Record<string, string>>,
+): SynthesisCitation[] {
   if (!Array.isArray(rawCitations)) return [];
   const out: SynthesisCitation[] = [];
   for (const item of rawCitations) {
@@ -544,7 +602,8 @@ function sanitizeCitations(rawCitations: unknown): SynthesisCitation[] {
     const obj = item as Record<string, unknown>;
     const label = typeof obj['label'] === 'string' ? obj['label'].trim().slice(0, 120) : '';
     if (!label) continue;
-    const blockId = isValidEntityId(obj['blockId']) ? obj['blockId'] : null;
+    const rawBlockId = isValidEntityId(obj['blockId']) ? obj['blockId'] : null;
+    const blockId = rawBlockId ? (absorbedBlockIdMap?.[rawBlockId] ?? rawBlockId) : null;
     const audioStartMs =
       typeof obj['audioStartMs'] === 'number' &&
       Number.isFinite(obj['audioStartMs']) &&
@@ -961,7 +1020,7 @@ export class NoteSynthesisModule {
     }
 
     const parsed = extractJsonObject(rawModelText);
-    const { mutations, skippedLockedBlockIds } = sanitizeAiMutations(
+    const { mutations, skippedLockedBlockIds, absorbedBlockIdMap } = sanitizeAiMutations(
       parsed['mutations'],
       lockedBlockIds,
     );
@@ -969,7 +1028,7 @@ export class NoteSynthesisModule {
     const verbatimTranscript =
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
     const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
-    const citations = sanitizeCitations(parsed['citations']);
+    const citations = sanitizeCitations(parsed['citations'], absorbedBlockIdMap);
 
     return {
       action: input.action,

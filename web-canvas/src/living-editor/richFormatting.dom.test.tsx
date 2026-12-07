@@ -16,7 +16,10 @@ import {
   LivingEditor,
   parseInlineMarkdown,
 } from './index';
-import { convertTopLevelBlockType } from './sync/blockTypeConvert';
+import {
+  convertTopLevelBlockType,
+  getTopLevelBlockConversionState,
+} from './sync/blockTypeConvert';
 import { RichInlineText } from './visual/RichInlineText';
 
 const EDITOR_CSS_PATH = path.resolve(
@@ -1500,5 +1503,147 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     barHost.remove();
     editor.destroy();
     editorHost.remove();
+  });
+
+  it('DR-06: blockTypeConvert guards read-only/destroyed editors, blocks lossy list-to-text on non-paragraph listItem children, and round-trips bullet -> paragraph -> bullet losslessly', async () => {
+    // 1. Read-only editor (Live mode) must reject conversion and report canConvert: false
+    const roHost = document.createElement('div');
+    document.body.appendChild(roHost);
+    const roEditor = createLivingEditor({
+      element: roHost,
+      editable: false,
+      blocks: [makeBlock({ id: 'ro_1', sortKey: 'a0', type: 'paragraph', contentMd: 'Read only text' })],
+      onSeekAudio: vi.fn(),
+    });
+    try {
+      roEditor.commands.setTextSelection(2);
+      expect(getTopLevelBlockConversionState(roEditor)).toEqual({
+        canConvert: false,
+        canConvertToText: false,
+        activeType: null,
+      });
+      expect(convertTopLevelBlockType(roEditor, 'h2')).toBe(false);
+      expect(roEditor.state.doc.child(0).type.name).toBe('paragraph');
+      expect(roEditor.state.doc.child(0).attrs.status).toBe('stable');
+    } finally {
+      roEditor.destroy();
+      roHost.remove();
+    }
+
+    // 2. Destroyed editor returns false safely
+    expect(getTopLevelBlockConversionState(roEditor).canConvert).toBe(false);
+    expect(convertTopLevelBlockType(roEditor, 'h2')).toBe(false);
+
+    // 3. Round-trip bullet -> paragraph -> bullet preserves all 3 distinct items (no collapse)
+    const rtHost = document.createElement('div');
+    document.body.appendChild(rtHost);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const editor = createLivingEditor({
+      element: rtHost,
+      editable: true,
+      blocks: [
+        makeBlock({
+          id: 'rt_list',
+          sortKey: 'a0',
+          type: 'bullet',
+          contentMd: '- **Alpha**\n- Beta\n- Gamma',
+        }),
+      ],
+      onSeekAudio: vi.fn(),
+    });
+
+    try {
+      await act(async () => {
+        root!.render(<EditFormattingBar editor={editor} />);
+        await Promise.resolve();
+      });
+
+      const getBtn = (label: string) =>
+        container!.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+      await act(async () => {
+        editor.commands.setTextSelection(4);
+      });
+      // Toggle bullet -> paragraph (hardBreak-separated lines)
+      await act(async () => {
+        expect(convertTopLevelBlockType(editor, 'bullet')).toBe(true);
+      });
+      expect(editor.state.doc.child(0).type.name).toBe('paragraph');
+      expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(
+        '**Alpha**\nBeta\nGamma',
+      );
+
+      // Toggle paragraph -> bullet again: must split hardBreaks back into 3 distinct listItems!
+      await act(async () => {
+        expect(convertTopLevelBlockType(editor, 'bullet')).toBe(true);
+      });
+      expect(editor.state.doc.child(0).type.name).toBe('bulletList');
+      expect(editor.state.doc.child(0).childCount).toBe(3);
+      expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(
+        '- **Alpha**\n- Beta\n- Gamma',
+      );
+
+      // 4. listItem containing a non-paragraph child (codeBlock) MUST block list-to-paragraph/heading
+      //    while still allowing lossless bulletList <-> orderedList swap!
+      const { schema } = editor.state;
+      const listWithCode = schema.nodes.bulletList!.create(
+        {
+          blockId: 'rt_list',
+          sortKey: 'a0',
+          audioStartMs: 0,
+          audioEndMs: 0,
+          status: 'stable',
+          revision: 1,
+        },
+        schema.nodes.listItem!.create(null, [
+          schema.nodes.paragraph!.create(null, schema.text('Item with code')),
+          schema.nodes.codeBlock!.create({ language: 'ts', code: 'const keepMe = 42;' }),
+        ]),
+      );
+      await act(async () => {
+        const tr = editor.state.tr.replaceWith(0, editor.state.doc.content.size, listWithCode);
+        editor.view.dispatch(tr);
+        editor.commands.setTextSelection(4);
+      });
+
+      const findNestedCode = (): string | null => {
+        let found: string | null = null;
+        editor.state.doc.descendants((node) => {
+          if (node.type.name === 'codeBlock') {
+            found = String(node.attrs.code ?? '');
+            return false;
+          }
+          return true;
+        });
+        return found;
+      };
+
+      const stateWithCode = getTopLevelBlockConversionState(editor);
+      expect(stateWithCode.canConvert).toBe(true);
+      expect(stateWithCode.canConvertToText).toBe(false);
+      expect(getBtn('Heading 2')!.disabled).toBe(true);
+      expect(getBtn('Heading 3')!.disabled).toBe(true);
+      expect(getBtn('Bullet list')!.disabled).toBe(true);
+      expect(getBtn('Numbered list')!.disabled).toBe(false);
+
+      // Lossy conversions to H2 or paragraph (toggle bullet off) MUST return false and preserve codeBlock
+      expect(convertTopLevelBlockType(editor, 'h2')).toBe(false);
+      expect(convertTopLevelBlockType(editor, 'bullet')).toBe(false);
+      expect(editor.state.doc.child(0).type.name).toBe('bulletList');
+      expect(findNestedCode()).toBe('const keepMe = 42;');
+
+      // Lossless swap bulletList -> orderedList MUST succeed and preserve codeBlock!
+      await act(async () => {
+        expect(convertTopLevelBlockType(editor, 'numbered')).toBe(true);
+      });
+      expect(editor.state.doc.child(0).type.name).toBe('orderedList');
+      expect(findNestedCode()).toBe('const keepMe = 42;');
+    } finally {
+      editor.destroy();
+      rtHost.remove();
+    }
   });
 });

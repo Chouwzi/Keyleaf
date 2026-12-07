@@ -92,8 +92,11 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   const isUnderline = editor.isActive('underline');
   const isStrike = editor.isActive('strike');
   const isHighlight = editor.isActive('highlight');
-  const { canConvert: canConvertBlock, activeType: activeBlockType } =
-    getTopLevelBlockConversionState(editor);
+  const {
+    canConvert: canConvertBlock,
+    canConvertToText,
+    activeType: activeBlockType,
+  } = getTopLevelBlockConversionState(editor);
   const isH2 = activeBlockType === 'h2';
   const isH3 = activeBlockType === 'h3';
   const isBullet = activeBlockType === 'bullet';
@@ -147,7 +150,7 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           title="Heading 2"
           aria-pressed={isH2}
           data-active={isH2 ? 'true' : undefined}
-          disabled={!canConvertBlock}
+          disabled={!canConvertBlock || !canConvertToText}
           className="vn-edit-toolbar-btn"
           onMouseDown={preventFocusLoss}
           onClick={() => convertTopLevelBlockType(editor, 'h2')}
@@ -176,7 +179,7 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           title="Heading 3"
           aria-pressed={isH3}
           data-active={isH3 ? 'true' : undefined}
-          disabled={!canConvertBlock}
+          disabled={!canConvertBlock || !canConvertToText}
           className="vn-edit-toolbar-btn"
           onMouseDown={preventFocusLoss}
           onClick={() => convertTopLevelBlockType(editor, 'h3')}
@@ -206,7 +209,7 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           title="Bullet list"
           aria-pressed={isBullet}
           data-active={isBullet ? 'true' : undefined}
-          disabled={!canConvertBlock}
+          disabled={!canConvertBlock || (isBullet && !canConvertToText)}
           className="vn-edit-toolbar-btn"
           onMouseDown={preventFocusLoss}
           onClick={() => convertTopLevelBlockType(editor, 'bullet')}
@@ -220,7 +223,7 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           title="Numbered list"
           aria-pressed={isNumbered}
           data-active={isNumbered ? 'true' : undefined}
-          disabled={!canConvertBlock}
+          disabled={!canConvertBlock || (isNumbered && !canConvertToText)}
           className="vn-edit-toolbar-btn"
           onMouseDown={preventFocusLoss}
           onClick={() => convertTopLevelBlockType(editor, 'numbered')}

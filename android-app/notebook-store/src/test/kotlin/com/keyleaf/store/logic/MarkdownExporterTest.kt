@@ -255,4 +255,21 @@ class MarkdownExporterTest {
         assertTrue(md.contains("4. Resume from four"), "Explicit non-1 start after heading failed:\n$md")
         assertTrue(md.contains("5. Continue to five"), "Continuation after explicit start failed:\n$md")
     }
+
+    @Test
+    fun dr09CollapsesMultilineHeadingsAndSkipsDegenerateHashOnlyHeadings() {
+        val blocks = listOf(
+            block("h_ml", "a1", BlockType.H2, "## Line 1\nLine 2"),
+            block("h_empty", "a2", BlockType.H2, "##   "),
+            block("p1", "a3", BlockType.PARAGRAPH, "Body text"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("## Line 1 Line 2"), "Multiline heading must collapse newlines:\n$md")
+        assertFalse(md.contains("## Line 1\nLine 2"), "Heading newline breakout detected:\n$md")
+        assertFalse(md.contains("## ##"), "Degenerate ## heading must not duplicate hashes:\n$md")
+        assertFalse(md.lines().any { it.trim() == "##" }, "Blank degenerate heading must be omitted:\n$md")
+        assertTrue(md.contains("Body text"))
+    }
 }

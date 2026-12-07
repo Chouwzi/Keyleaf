@@ -8,7 +8,8 @@ import java.util.Locale
 
 internal object MarkdownExporter {
     private const val MAX_LIST_NESTING_DEPTH = 6
-    private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}\\s+")
+    private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
+    private val NEWLINE_RUN_REGEX = Regex("\\r?\\n+")
     private val ORDERED_MARKER_REGEX = Regex("^(\\d+)[.)]\\s+(.*)$")
     private val BULLET_MARKER_REGEX = Regex("^[-*•]\\s+(.*)$")
 
@@ -83,9 +84,9 @@ internal object MarkdownExporter {
     private fun formatBlock(block: NoteBlock): String {
         val body = block.contentMd.trimEnd()
         return when (block.type) {
-            BlockType.H1 -> "# ${stripLeadingHeadingHashes(body)}"
-            BlockType.H2 -> "## ${stripLeadingHeadingHashes(body)}"
-            BlockType.H3 -> "### ${stripLeadingHeadingHashes(body)}"
+            BlockType.H1 -> stripLeadingHeadingHashes(body).let { if (it.isEmpty()) "" else "# $it" }
+            BlockType.H2 -> stripLeadingHeadingHashes(body).let { if (it.isEmpty()) "" else "## $it" }
+            BlockType.H3 -> stripLeadingHeadingHashes(body).let { if (it.isEmpty()) "" else "### $it" }
             BlockType.PARAGRAPH -> body
             BlockType.BULLET -> {
                 val tree = parseMarkdownListTree(body, ListKind.BULLET)
@@ -124,7 +125,10 @@ internal object MarkdownExporter {
     }
 
     private fun stripLeadingHeadingHashes(raw: String): String =
-        raw.trim().replace(LEADING_HEADING_HASH_REGEX, "").trim()
+        raw.trim()
+            .replace(LEADING_HEADING_HASH_REGEX, "")
+            .replace(NEWLINE_RUN_REGEX, " ")
+            .trim()
 
     private fun resolveOrderedListStart(
         prevWasNumbered: Boolean,

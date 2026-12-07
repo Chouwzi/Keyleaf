@@ -14,6 +14,7 @@ export type ConvertibleBlockActiveType =
 
 export interface TopLevelBlockConversionState {
   canConvert: boolean;
+  canConvertToText: boolean;
   activeType: ConvertibleBlockActiveType | null;
 }
 
@@ -36,22 +37,82 @@ function resolveActiveType(node: ProseMirrorNode): ConvertibleBlockActiveType | 
   }
 }
 
+function hasNonTextListItemChildren(listNode: ProseMirrorNode): boolean {
+  let found = false;
+  const walkList = (node: ProseMirrorNode) => {
+    if (found) return;
+    node.forEach((item) => {
+      if (found || item.type.name !== 'listItem') return;
+      item.forEach((child) => {
+        if (found) return;
+        if (child.type.name === 'bulletList' || child.type.name === 'orderedList') {
+          walkList(child);
+        } else if (child.type.name !== 'paragraph' && child.type.name !== 'heading') {
+          found = true;
+        }
+      });
+    });
+  };
+  walkList(listNode);
+  return found;
+}
+
 export function getTopLevelBlockConversionState(editor: Editor): TopLevelBlockConversionState {
+  if (editor.isDestroyed || !editor.isEditable) {
+    return { canConvert: false, canConvertToText: false, activeType: null };
+  }
   const { $from, $to } = editor.state.selection;
   if ($from.depth < 1 || $to.depth < 1) {
-    return { canConvert: false, activeType: null };
+    return { canConvert: false, canConvertToText: false, activeType: null };
   }
   if ($from.before(1) !== $to.before(1)) {
-    return { canConvert: false, activeType: null };
+    return { canConvert: false, canConvertToText: false, activeType: null };
   }
   const topNode = $from.node(1);
   if (!CONVERTIBLE_NODE_NAMES.has(topNode.type.name)) {
-    return { canConvert: false, activeType: null };
+    return { canConvert: false, canConvertToText: false, activeType: null };
   }
+  const isList = topNode.type.name === 'bulletList' || topNode.type.name === 'orderedList';
   return {
     canConvert: true,
+    canConvertToText: !isList || !hasNonTextListItemChildren(topNode),
     activeType: resolveActiveType(topNode),
   };
+}
+
+interface HardBreakSegment {
+  fragment: Fragment;
+  srcStart: number;
+  srcEnd: number;
+}
+
+function splitFragmentOnHardBreaks(fragment: Fragment): HardBreakSegment[] {
+  const segments: HardBreakSegment[] = [];
+  let current: ProseMirrorNode[] = [];
+  let segStart = 0;
+  let offset = 0;
+  fragment.forEach((child) => {
+    if (child.type.name === 'hardBreak') {
+      segments.push({
+        fragment: Fragment.fromArray(current),
+        srcStart: segStart,
+        srcEnd: offset,
+      });
+      current = [];
+      offset += child.nodeSize;
+      segStart = offset;
+    } else {
+      current.push(child);
+      offset += child.nodeSize;
+    }
+  });
+  segments.push({
+    fragment: Fragment.fromArray(current),
+    srcStart: segStart,
+    srcEnd: offset,
+  });
+  const nonEmpty = segments.filter((seg) => seg.fragment.size > 0);
+  return nonEmpty.length > 0 ? nonEmpty : [segments[0]!];
 }
 
 function inlineFragmentWithoutHardBreaks(fragment: Fragment, schema: Schema): Fragment {
@@ -111,6 +172,7 @@ export function convertTopLevelBlockType(
   editor: Editor,
   target: ToolbarBlockTypeTarget,
 ): boolean {
+  if (editor.isDestroyed || !editor.isEditable) return false;
   const { state } = editor;
   const { $from, $to } = state.selection;
   if ($from.depth < 1 || $to.depth < 1) return false;
@@ -142,6 +204,10 @@ export function convertTopLevelBlockType(
   const isSourceList = topNode.type.name === 'bulletList' || topNode.type.name === 'orderedList';
   const isTargetList = nextType === 'bullet' || nextType === 'numbered';
 
+  if (isSourceList && !isTargetList && hasNonTextListItemChildren(topNode)) {
+    return false;
+  }
+
   if (isSourceList && isTargetList) {
     // Swap top-level list container while keeping every listItem and nested child list intact.
     if (nextType === 'bullet') {
@@ -156,22 +222,43 @@ export function convertTopLevelBlockType(
     selectionAnchorPos = $from.pos;
     selectionHeadPos = $to.pos;
   } else if (!isSourceList && isTargetList) {
-    // Wrap single paragraph/heading cleanly with NULL blockId on the inner paragraph.
-    const innerParagraph = schema.nodes.paragraph?.create(null, topNode.content);
-    const listItem = innerParagraph ? schema.nodes.listItem?.create(null, innerParagraph) : null;
-    if (listItem) {
+    // Split on hardBreak lines so bullet -> paragraph -> bullet round-trips losslessly with NULL blockId on inner paragraphs.
+    const segments = splitFragmentOnHardBreaks(topNode.content);
+    const listItems: ProseMirrorNode[] = [];
+    const itemContentStarts: number[] = [];
+    let listOffset = topPos + 1;
+    for (const seg of segments) {
+      const innerParagraph = schema.nodes.paragraph?.create(null, seg.fragment);
+      const item = innerParagraph ? schema.nodes.listItem?.create(null, innerParagraph) : null;
+      if (item) {
+        itemContentStarts.push(listOffset + 2);
+        listItems.push(item);
+        listOffset += item.nodeSize;
+      }
+    }
+    if (listItems.length > 0) {
       if (nextType === 'bullet') {
-        replacement = schema.nodes.bulletList?.create(preservedBlockAttrs, listItem) ?? null;
+        replacement = schema.nodes.bulletList?.create(preservedBlockAttrs, listItems) ?? null;
       } else {
         replacement =
           schema.nodes.orderedList?.create(
             { ...preservedBlockAttrs, start: 1, explicitStart: null },
-            listItem,
+            listItems,
           ) ?? null;
       }
-      // Opening bulletList/orderedList (+1) + listItem (+1) shifts inner inline positions by +2.
-      selectionAnchorPos = $from.pos + 2;
-      selectionHeadPos = $to.pos + 2;
+      const mapPosIntoList = (origPos: number): number => {
+        const rel = Math.max(0, origPos - (topPos + 1));
+        for (let i = 0; i < segments.length; i += 1) {
+          const seg = segments[i]!;
+          if (rel <= seg.srcEnd || i === segments.length - 1) {
+            const clampedInSeg = Math.max(0, Math.min(rel - seg.srcStart, seg.fragment.size));
+            return (itemContentStarts[i] ?? topPos + 3) + clampedInSeg;
+          }
+        }
+        return topPos + 3;
+      };
+      selectionAnchorPos = mapPosIntoList($from.pos);
+      selectionHeadPos = mapPosIntoList($to.pos);
     }
   } else if (isSourceList && !isTargetList) {
     const asSingleLine = nextType === 'h2' || nextType === 'h3';

@@ -993,6 +993,100 @@ class AntiFlickerGatekeeperTest {
         assertIs<SanitizedBlockMutation.AppendBlock>(stableRes.single())
     }
 
+    @Test
+    fun dr07AndDr09EnforcesStrictAnchorsNormalizesNullTypeHeadingUpdatesUpdatesOpenNumberedTailAndDropsBlankHeadings() {
+        // 1. DR-07a: strictAnchors = true drops InsertAfter targeting a same-batch retracted anchor (never falls back to AppendBlock)
+        val draftBlock = block("d1", BlockType.PARAGRAPH, "Old draft text")
+        val strictOps = listOf(
+            SanitizedBlockMutation.RetractBlock(targetBlockId = "d1", reason = "superseded"),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "d1",
+                type = BlockType.H2,
+                contentMd = "Misplaced heading if appended",
+                audioStartMs = 0L,
+                audioEndMs = 1000L,
+            ),
+        )
+        val strictSanitized = gatekeeper.sanitize(
+            ops = strictOps,
+            existingBlocks = listOf(draftBlock),
+            coalesceNumbered = false,
+            strictAnchors = true,
+        )
+        assertEquals(1, strictSanitized.size)
+        assertIs<SanitizedBlockMutation.RetractBlock>(strictSanitized.single())
+
+        // 2. DR-07b: UpdateBlock(type = null) targeting an existing H2 strips leading "## " hashes and collapses newlines
+        val existingH2 = block("h2_1", BlockType.H2, "Original Title")
+        val updateHeading = gatekeeper.sanitize(
+            ops = listOf(
+                SanitizedBlockMutation.UpdateBlock(
+                    targetBlockId = "h2_1",
+                    type = null,
+                    contentMd = "## Revised Title\nSubtitle",
+                ),
+            ),
+            existingBlocks = listOf(existingH2),
+        )
+        val emittedUpdate = assertIs<SanitizedBlockMutation.UpdateBlock>(updateHeading.single())
+        assertEquals("Revised Title Subtitle", emittedUpdate.contentMd)
+
+        // 3. DR-07c: openConstructTargetId coalescing onto tailExistingNumbered updates topLevelItemCount
+        //    so a subsequent "1. New list" restart is respected instead of wrongly coalesced!
+        val openNumberedTail = block(
+            id = "n_open",
+            type = BlockType.NUMBERED,
+            contentMd = "1. First step",
+            status = BlockStatus.DRAFT,
+            startMs = 0L,
+            endMs = 2_000L,
+        )
+        val openTailOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "t_open_1",
+                type = BlockType.NUMBERED,
+                contentMd = "2. Second step",
+                audioStartMs = 2_500L,
+                audioEndMs = 4_000L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.NUMBERED,
+                contentMd = "1. Brand new list",
+                audioStartMs = 6_000L,
+                audioEndMs = 8_000L,
+            ),
+        )
+        val openTailRes = gatekeeper.sanitize(
+            ops = openTailOps,
+            existingBlocks = listOf(openNumberedTail),
+            openConstructTargetId = "n_open",
+        )
+        assertEquals(2, openTailRes.size)
+        assertIs<SanitizedBlockMutation.AppendLines>(openTailRes[0])
+        val restartBlock = assertIs<SanitizedBlockMutation.AppendBlock>(openTailRes[1])
+        assertEquals("1. Brand new list", restartBlock.contentMd)
+
+        // 4. DR-09: Degenerate "##   " headings are dropped cleanly
+        val blankHeadingOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.H2,
+                contentMd = "##   ",
+                audioStartMs = 0L,
+                audioEndMs = 500L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.H3,
+                contentMd = "### Valid Heading",
+                audioStartMs = 500L,
+                audioEndMs = 1000L,
+            ),
+        )
+        val blankRes = gatekeeper.sanitize(blankHeadingOps, emptyList())
+        assertEquals(1, blankRes.size)
+        val validHeading = assertIs<SanitizedBlockMutation.AppendBlock>(blankRes.single())
+        assertEquals("Valid Heading", validHeading.contentMd)
+    }
+
     private fun block(
         id: String,
         type: BlockType,

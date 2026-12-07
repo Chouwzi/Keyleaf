@@ -12,6 +12,7 @@ class AntiFlickerGatekeeper {
         existingBlocks: List<NoteBlock>,
         openConstructTargetId: String? = null,
         coalesceNumbered: Boolean = true,
+        strictAnchors: Boolean = false,
     ): List<SanitizedBlockMutation> {
         val normalizedOps = normalizeOpsForHeadingsAndNumbered(ops, coalesceNumbered)
         val blocksById = existingBlocks.associateBy { it.id }.toMutableMap()
@@ -74,15 +75,29 @@ class AntiFlickerGatekeeper {
                     if (target.status == BlockStatus.USER_LOCKED || target.status == BlockStatus.RETRACTED) {
                         continue
                     }
-                    val emittedOp = if (resolvedId != rawOp.targetBlockId) {
-                        rawOp.copy(targetBlockId = resolvedId)
+                    val effectiveType = rawOp.type ?: target.type
+                    val (normalizedType, normalizedMd) = normalizeHeadingTypeAndContent(effectiveType, rawOp.contentMd)
+                    if (isHeadingType(normalizedType) && normalizedMd.isBlank()) {
+                        continue
+                    }
+                    val emittedType = if (rawOp.type != null || normalizedType != target.type) normalizedType else null
+                    val emittedOp = if (
+                        resolvedId != rawOp.targetBlockId ||
+                        emittedType != rawOp.type ||
+                        normalizedMd != rawOp.contentMd
+                    ) {
+                        rawOp.copy(
+                            targetBlockId = resolvedId,
+                            type = emittedType,
+                            contentMd = normalizedMd,
+                        )
                     } else {
                         rawOp
                     }
                     output.add(emittedOp)
                     val updatedBlock = target.copy(
-                        type = rawOp.type ?: target.type,
-                        contentMd = rawOp.contentMd,
+                        type = normalizedType,
+                        contentMd = normalizedMd,
                         codeLang = rawOp.codeLang ?: target.codeLang,
                         calloutKind = rawOp.calloutKind ?: target.calloutKind,
                         status = rawOp.targetStatus ?: target.status,
@@ -196,6 +211,9 @@ class AntiFlickerGatekeeper {
                     val (resolvedAfterId, anchor) = resolveTarget(rawOp.afterBlockId)
                     val isValidAnchor = anchor != null && anchor.status != BlockStatus.RETRACTED
                     if (!isValidAnchor) {
+                        if (strictAnchors) {
+                            continue
+                        }
                         // Missing or retracted anchor falls back to AppendBlock so spoken content is never dropped or hidden
                         val fallback = SanitizedBlockMutation.AppendBlock(
                             tempId = rawOp.tempId,
@@ -283,6 +301,9 @@ class AntiFlickerGatekeeper {
         )
     }
 
+    private fun isHeadingType(type: BlockType): Boolean =
+        type == BlockType.H1 || type == BlockType.H2 || type == BlockType.H3
+
     private fun normalizeHeadingTypeAndContent(
         type: BlockType,
         contentMd: String,
@@ -299,8 +320,12 @@ class AntiFlickerGatekeeper {
                 return promoted to match.groupValues[2].trim()
             }
         }
-        if (type == BlockType.H1 || type == BlockType.H2 || type == BlockType.H3) {
-            return type to trimmed.replace(LEADING_HEADING_HASH_REGEX, "").trim()
+        if (isHeadingType(type)) {
+            val cleaned = trimmed
+                .replace(LEADING_HEADING_HASH_REGEX, "")
+                .replace(NEWLINE_RUN_REGEX, " ")
+                .trim()
+            return type to cleaned
         }
         return type to contentMd
     }
@@ -309,29 +334,39 @@ class AntiFlickerGatekeeper {
         ops: List<SanitizedBlockMutation>,
         coalesceNumbered: Boolean,
     ): List<SanitizedBlockMutation> {
-        val headingNormalized = ops.map { op ->
+        val headingNormalized = ops.mapNotNull { op ->
             when (op) {
                 is SanitizedBlockMutation.AppendBlock -> {
                     val (t, md) = normalizeHeadingTypeAndContent(op.type, op.contentMd)
-                    if (t == op.type && md == op.contentMd) op else op.copy(type = t, contentMd = md)
+                    if (isHeadingType(t) && md.isBlank()) {
+                        null
+                    } else if (t == op.type && md == op.contentMd) {
+                        op
+                    } else {
+                        op.copy(type = t, contentMd = md)
+                    }
                 }
                 is SanitizedBlockMutation.InsertAfter -> {
                     val (t, md) = normalizeHeadingTypeAndContent(op.type, op.contentMd)
-                    if (t == op.type && md == op.contentMd) op else op.copy(type = t, contentMd = md)
-                }
-                is SanitizedBlockMutation.UpdateBlock -> {
-                    val opType = op.type
-                    if (opType != null) {
-                        val (t, md) = normalizeHeadingTypeAndContent(opType, op.contentMd)
-                        if (t == opType && md == op.contentMd) op else op.copy(type = t, contentMd = md)
-                    } else {
+                    if (isHeadingType(t) && md.isBlank()) {
+                        null
+                    } else if (t == op.type && md == op.contentMd) {
                         op
+                    } else {
+                        op.copy(type = t, contentMd = md)
                     }
                 }
+                is SanitizedBlockMutation.UpdateBlock -> op
                 is SanitizedBlockMutation.RetractBlock -> {
-                    val rep = op.replacement ?: return@map op
+                    val rep = op.replacement ?: return@mapNotNull op
                     val (t, md) = normalizeHeadingTypeAndContent(rep.type, rep.contentMd)
-                    if (t == rep.type && md == rep.contentMd) op else op.copy(replacement = rep.copy(type = t, contentMd = md))
+                    if (isHeadingType(t) && md.isBlank()) {
+                        null
+                    } else if (t == rep.type && md == rep.contentMd) {
+                        op
+                    } else {
+                        op.copy(replacement = rep.copy(type = t, contentMd = md))
+                    }
                 }
                 is SanitizedBlockMutation.AppendLines -> op
             }
@@ -428,6 +463,7 @@ class AntiFlickerGatekeeper {
                 langCompatible
             ) {
                 val safeEnd = maxOf(openTarget.audioEndMs, op.audioEndMs)
+                val mergedOpenMd = openTarget.contentMd + "\n" + op.contentMd
                 output.add(
                     SanitizedBlockMutation.AppendLines(
                         targetBlockId = openTarget.id,
@@ -436,7 +472,7 @@ class AntiFlickerGatekeeper {
                     )
                 )
                 blocksById[openTarget.id] = openTarget.copy(
-                    contentMd = openTarget.contentMd + "\n" + op.contentMd,
+                    contentMd = mergedOpenMd,
                     audioEndMs = safeEnd,
                 )
                 op.tempId?.takeIf { it.isNotBlank() }?.let { tid ->
@@ -445,6 +481,14 @@ class AntiFlickerGatekeeper {
                 clearOpenTarget()
                 if (tailExistingCode?.blockId == openTarget.id) {
                     updateExistingTail(tailExistingCode.copy(audioEndMs = safeEnd))
+                }
+                if (tailExistingNumbered?.blockId == openTarget.id) {
+                    updateExistingNumberedTail(
+                        tailExistingNumbered.copy(
+                            audioEndMs = safeEnd,
+                            topLevelItemCount = countTopLevelListItems(mergedOpenMd),
+                        ),
+                    )
                 }
                 return null
             }
@@ -970,7 +1014,8 @@ class AntiFlickerGatekeeper {
         const val CODE_MERGE_GAP_MS = 15_000L
         const val NUMBERED_MERGE_GAP_MS = 20_000L
 
-        private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}\\s+")
+        private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
+        private val NEWLINE_RUN_REGEX = Regex("\\r?\\n+")
         private val SINGLE_LINE_HEADING_REGEX = Regex("^(#{1,3})\\s+(.+)$")
         private val ORDERED_PREFIX_REGEX = Regex("^(\\d+)[.)]\\s+.*$")
 
