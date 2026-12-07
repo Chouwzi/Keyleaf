@@ -31,7 +31,8 @@ public struct KeyleafRecordingAttributes: ActivityAttributes, Sendable {
 @MainActor
 public final class LiveActivityCoordinator {
     #if canImport(ActivityKit)
-    private var activeActivity: Activity<KeyleafRecordingAttributes>?
+    private var activeActivityId: String?
+    private var activeLectureId: String?
     #endif
 
     public init() {}
@@ -40,43 +41,55 @@ public final class LiveActivityCoordinator {
         #if canImport(ActivityKit)
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        if let existing = activeActivity, existing.attributes.lectureId == snapshot.lectureId {
-            let content = ActivityContent(
-                state: KeyleafRecordingAttributes.ContentState(snapshot: snapshot),
-                staleDate: nil
-            )
+        let state = KeyleafRecordingAttributes.ContentState(snapshot: snapshot)
+        if let existingId = activeActivityId,
+           activeLectureId == snapshot.lectureId,
+           Activity<KeyleafRecordingAttributes>.activities.contains(where: { $0.id == existingId }) {
+            let lectureId = snapshot.lectureId
             Task {
-                await existing.update(content)
+                _ = await Self.updateActivity(
+                    activityId: existingId,
+                    lectureId: lectureId,
+                    state: state
+                )
             }
             return
         }
 
+        let previousActivityId = activeActivityId
         let attributes = KeyleafRecordingAttributes(lectureId: snapshot.lectureId)
-        let content = ActivityContent(
-            state: KeyleafRecordingAttributes.ContentState(snapshot: snapshot),
-            staleDate: nil
-        )
+        let content = ActivityContent(state: state, staleDate: nil)
         if let created = try? Activity<KeyleafRecordingAttributes>.request(
             attributes: attributes,
             content: content,
             pushType: nil
         ) {
-            activeActivity = created
+            let newActivityId = created.id
+            activeActivityId = newActivityId
+            activeLectureId = snapshot.lectureId
+            if let previousActivityId, previousActivityId != newActivityId {
+                Task {
+                    await Self.endActivities(
+                        activityId: previousActivityId,
+                        fallbackToAll: false,
+                        finalSnapshot: nil
+                    )
+                }
+            }
         }
         #endif
     }
 
     public func update(snapshot: LiveActivitySnapshot) async {
         #if canImport(ActivityKit)
-        let content = ActivityContent(
-            state: KeyleafRecordingAttributes.ContentState(snapshot: snapshot),
-            staleDate: nil
-        )
-        if let existing = activeActivity ?? Activity<KeyleafRecordingAttributes>.activities.first(where: {
-            $0.attributes.lectureId == snapshot.lectureId
-        }) {
-            activeActivity = existing
-            await existing.update(content)
+        let state = KeyleafRecordingAttributes.ContentState(snapshot: snapshot)
+        if let matchedId = await Self.updateActivity(
+            activityId: activeActivityId,
+            lectureId: snapshot.lectureId,
+            state: state
+        ) {
+            activeActivityId = matchedId
+            activeLectureId = snapshot.lectureId
         } else if snapshot.isActiveSession {
             start(snapshot: snapshot)
         }
@@ -85,23 +98,61 @@ public final class LiveActivityCoordinator {
 
     public func end(snapshot: LiveActivitySnapshot? = nil) async {
         #if canImport(ActivityKit)
-        let activitiesToEnd: [Activity<KeyleafRecordingAttributes>]
-        if let active = activeActivity {
-            activitiesToEnd = [active]
-        } else {
-            activitiesToEnd = Activity<KeyleafRecordingAttributes>.activities
-        }
-        activeActivity = nil
+        let targetId = activeActivityId
+        activeActivityId = nil
+        activeLectureId = nil
+        await Self.endActivities(
+            activityId: targetId,
+            fallbackToAll: true,
+            finalSnapshot: snapshot
+        )
+        #endif
+    }
 
-        for activity in activitiesToEnd {
-            let finalSnapshot = snapshot ?? activity.content.state.snapshot.transitioning(to: .idle, pendingChunks: 0)
+    #if canImport(ActivityKit)
+    nonisolated private static func updateActivity(
+        activityId: String?,
+        lectureId: String,
+        state: KeyleafRecordingAttributes.ContentState
+    ) async -> String? {
+        let activities = Activity<KeyleafRecordingAttributes>.activities
+        let target: Activity<KeyleafRecordingAttributes>?
+        if let activityId, let exact = activities.first(where: { $0.id == activityId }) {
+            target = exact
+        } else {
+            target = activities.first(where: { $0.attributes.lectureId == lectureId })
+        }
+        guard let target else { return nil }
+        let matchedId = target.id
+        let content = ActivityContent(state: state, staleDate: nil)
+        await target.update(content)
+        return matchedId
+    }
+
+    nonisolated private static func endActivities(
+        activityId: String?,
+        fallbackToAll: Bool,
+        finalSnapshot: LiveActivitySnapshot?
+    ) async {
+        let allActivities = Activity<KeyleafRecordingAttributes>.activities
+        let targets: [Activity<KeyleafRecordingAttributes>]
+        if let activityId {
+            let matching = allActivities.filter { $0.id == activityId }
+            targets = (matching.isEmpty && fallbackToAll) ? allActivities : matching
+        } else {
+            targets = fallbackToAll ? allActivities : []
+        }
+
+        for activity in targets {
+            let resolvedSnapshot = finalSnapshot
+                ?? activity.content.state.snapshot.transitioning(to: .idle, pendingChunks: 0)
             let finalContent = ActivityContent(
-                state: KeyleafRecordingAttributes.ContentState(snapshot: finalSnapshot),
+                state: KeyleafRecordingAttributes.ContentState(snapshot: resolvedSnapshot),
                 staleDate: nil
             )
             await activity.end(finalContent, dismissalPolicy: .immediate)
         }
-        #endif
     }
+    #endif
 }
 #endif
