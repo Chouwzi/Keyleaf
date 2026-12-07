@@ -27,10 +27,12 @@ export type MobileStudioControlsSheetProps = Readonly<{
   activeLecture: Lecture | null;
   isCapturing: boolean;
   editorMode: EditorMode;
+  isStarred?: boolean;
   captureSources?: readonly CaptureSourceOption[];
   activeSourceId?: string;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onToggleStarred?: (lectureId: string) => void;
   onClose: () => void;
   onChangeEditorMode: (mode: EditorMode) => void;
   onSelectSource?: (sourceId: string) => void;
@@ -45,10 +47,12 @@ export function MobileStudioControlsSheet({
   activeLecture,
   isCapturing,
   editorMode,
+  isStarred = false,
   captureSources = [],
   activeSourceId,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
+  onToggleStarred,
   onClose,
   onChangeEditorMode,
   onSelectSource,
@@ -67,6 +71,27 @@ export function MobileStudioControlsSheet({
       maxWidthClass="max-w-[388px]"
     >
       <div className="flex flex-col gap-4">
+        {activeLecture && onToggleStarred ? (
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Bookmark
+            </span>
+            <CustomButton
+              variant="secondary"
+              size="sm"
+              aria-pressed={isStarred}
+              onClick={() => onToggleStarred(activeLecture.id)}
+            >
+              <Icon
+                name="star"
+                size={15}
+                filled={isStarred}
+                style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
+              />
+              <span>{isStarred ? 'Starred' : 'Star lecture'}</span>
+            </CustomButton>
+          </div>
+        ) : null}
         {showSourcePicker ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>

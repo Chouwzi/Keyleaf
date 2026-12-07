@@ -2,6 +2,7 @@ import {
   exportPcLectureMarkdown,
   type NoteCapturePreferences,
 } from '../../shared/noteFormatting';
+import { validateImportedAudioFile } from '../audioImportValidation';
 import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from '../transport';
 import type {
   AudioStatusPayload,
@@ -180,6 +181,92 @@ export class BrowserLiveAdapter implements TransportPort {
   subscribeRefinementStatus(listener: (status: RefinementStatus) => void): () => void {
     this.refinementListeners.add(listener);
     return () => this.refinementListeners.delete(listener);
+  }
+
+  createBlankLecture(courseId: string, title?: string): string | null {
+    if (this.disposed || !courseId.trim()) return null;
+    const lecture = this.store.createLecture(courseId, title?.trim() || 'Untitled Note');
+    this.store.updateLecture(lecture.id, {
+      status: 'COMPLETED',
+      endedAt: lecture.startedAt,
+      durationMs: 0,
+      audioPath: '',
+    });
+    this.store.applyUserCreateBlock({
+      lectureId: lecture.id,
+      type: 'paragraph',
+      contentMd: '',
+    });
+    this.emitHydrate(null);
+    return lecture.id;
+  }
+
+  async importAudioFile(courseId: string, file: File): Promise<string | null> {
+    if (this.disposed || !courseId.trim()) return null;
+    if (!this.store.getCourses().some((c) => c.id === courseId)) return null;
+
+    const validated = validateImportedAudioFile(file);
+    if (!validated.ok) return null;
+
+    let durationMs = 0;
+
+    if (typeof window !== 'undefined') {
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtxCtor) {
+        const ctx = new AudioCtxCtor();
+        try {
+          const buf = await file.arrayBuffer();
+          if (this.disposed) return null;
+          const decoded = await ctx.decodeAudioData(buf);
+          if (this.disposed) return null;
+          if (Number.isFinite(decoded.duration) && decoded.duration > 0) {
+            durationMs = Math.round(decoded.duration * 1000);
+          }
+        } catch {
+          return null;
+        } finally {
+          await ctx.close().catch(() => undefined);
+        }
+      }
+    }
+
+    if (this.disposed || !this.store.getCourses().some((c) => c.id === courseId)) {
+      return null;
+    }
+
+    const lecture = this.store.createLecture(courseId, validated.title);
+    try {
+      await savePcAudioBlob(lecture.id, file);
+      if (this.disposed) {
+        this.store.deleteLecture(lecture.id);
+        await deletePcAudioBlob(lecture.id).catch(() => undefined);
+        return null;
+      }
+      this.store.updateLecture(lecture.id, {
+        status: 'COMPLETED',
+        endedAt: Date.now(),
+        durationMs,
+        audioPath: validated.filename,
+      });
+    } catch {
+      this.store.deleteLecture(lecture.id);
+      await deletePcAudioBlob(lecture.id).catch(() => undefined);
+      return null;
+    }
+
+    this.emitHydrate(null);
+
+    const settings = this.store.getSettings();
+    if (settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0) {
+      void this.rebuildLectureFromAudio(lecture.id);
+    }
+    return lecture.id;
+  }
+
+  getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return loadPcAudioBlob(lectureId);
   }
 
   askLectureQuestion(lectureId: string, question: string): Promise<QaTurn[]> {

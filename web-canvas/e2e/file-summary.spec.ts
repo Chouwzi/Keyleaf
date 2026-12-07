@@ -1,5 +1,6 @@
 import { createServer, request } from 'node:http';
 import { expect, test, type Page } from '@playwright/test';
+import type { Course } from '../src/bridge-client/types';
 import { FILE_SUMMARY_PATH, FILE_SUMMARY_STREAM, type FileSummaryEvent } from '../src/shared/fileSummary.ts';
 
 async function seedSession(page: Page): Promise<void> {
@@ -7,7 +8,9 @@ async function seedSession(page: Page): Promise<void> {
     const key = 'keyleaf:pc:notebook:v1';
     if (localStorage.getItem(key)) return;
     localStorage.setItem(key, JSON.stringify({
-      courses: [{ id: 'course', title: 'Course', colorHex: '#2563eb', createdAt: 1, updatedAt: 1 }],
+      courses: [
+        { id: 'course', title: 'Course', colorHex: '#2563eb', glossaryHint: '', createdAt: 1, updatedAt: 1 },
+      ] satisfies Course[],
       lectures: [{ id: 'lecture', courseId: 'course', title: 'Session 1', startedAt: 1, endedAt: 2,
         durationMs: 0, audioPath: '', status: 'COMPLETED' }],
       activeCourseId: 'course',
@@ -22,7 +25,18 @@ async function seedSession(page: Page): Promise<void> {
   });
 }
 
+async function openFileSummary(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+  const exportDialog = page.getByRole('dialog', { name: /^Export & Share/ });
+  await expect(exportDialog.getByRole('button', { name: 'Copy Notes' })).toBeVisible();
+  await expect(exportDialog.getByRole('button', { name: 'Save Note File' })).toBeVisible();
+  await exportDialog.getByRole('button', { name: 'Up File and Video' }).click();
+  await expect(exportDialog).toBeHidden();
+  await expect(page.getByRole('dialog', { name: 'Up File and Video' })).toBeVisible();
+}
+
 test('imports files from Export, retries failures, and preserves the existing notes', async ({ page }) => {
+  if ((page.viewportSize()?.width ?? 0) >= 960) await page.setViewportSize({ width: 1440, height: 900 });
   await seedSession(page);
   const uploads: string[] = [];
   const literalOverview = 'Overview for pdf: [source](https://example.com) and **bold**';
@@ -37,10 +51,7 @@ test('imports files from Export, retries failures, and preserves the existing no
   await page.goto('/?live=1');
   const main = page.getByRole('main');
   await expect(main.getByText('Original note kept')).toBeVisible();
-  await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
-  await expect(page.getByRole('button', { name: 'Copy Notes' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Save Note File' })).toBeVisible();
-  await page.getByRole('button', { name: 'Up File and Video' }).click();
+  await openFileSummary(page);
 
   const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
   const summarize = dialog.getByRole('button', { name: 'Summarize' });
@@ -76,8 +87,7 @@ test('imports files from Export, retries failures, and preserves the existing no
     await responseGate;
     await route.fulfill({ json: { overview: 'Canceled note', points: [] } }).catch(() => {});
   });
-  await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
-  await page.getByRole('button', { name: 'Up File and Video' }).click();
+  await openFileSummary(page);
   await dialog.locator('input[type=file]').setInputFiles([
     { name: 'cancel.pdf', mimeType: 'application/pdf', buffer: Buffer.from('pdf') },
     { name: 'never-start.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video') },
@@ -152,8 +162,7 @@ test('shows PDF model fallback and video extraction progress before the summarie
     if (!address || typeof address === 'string') throw new Error('Expected a browser test port.');
     await seedSession(page);
     await page.goto('http://127.0.0.1:' + address.port + '/?live=1');
-    await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
-    await page.getByRole('button', { name: 'Up File and Video' }).click();
+    await openFileSummary(page);
     const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
     await dialog.locator('input[type=file]').setInputFiles([
       { name: 'lecture.pdf', mimeType: 'application/pdf', buffer: Buffer.from('pdf') },

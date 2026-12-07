@@ -1,4 +1,5 @@
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
+import { decodeMarkdownText } from './markdownText';
 
 // ---------------------------------------------------------------------------
 // 1. Semantic Highlight Vocabulary
@@ -1276,6 +1277,367 @@ export function formatLectureMarkdown(
   return `${lines.join('\n').trim()}\n`;
 }
 
+export interface LectureExportOptions {
+  includeTimestamps: boolean;
+  includeCallouts: boolean;
+  includeAudioMoments: boolean;
+}
+
+export const DEFAULT_EXPORT_OPTIONS: LectureExportOptions = {
+  includeTimestamps: true,
+  includeCallouts: true,
+  includeAudioMoments: false,
+};
+
+const CALLOUT_LABELS: Record<string, string> = {
+  definition: 'Definition',
+  exam_tip: 'Exam Tip',
+  warning: 'Warning',
+  note: 'Note',
+};
+
+function resolveExportOptions(
+  options?: Partial<LectureExportOptions>,
+): LectureExportOptions {
+  return {
+    includeTimestamps: options?.includeTimestamps ?? DEFAULT_EXPORT_OPTIONS.includeTimestamps,
+    includeCallouts: options?.includeCallouts ?? DEFAULT_EXPORT_OPTIONS.includeCallouts,
+    includeAudioMoments:
+      options?.includeAudioMoments ?? DEFAULT_EXPORT_OPTIONS.includeAudioMoments,
+  };
+}
+
+export function formatExportTimestampMs(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+const MAX_EXPORT_FILENAME_BASE_LENGTH = 80;
+const WINDOWS_RESERVED_FILENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const EXPORT_CONTROL_AND_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function toSafeExportFilename(
+  title: string | undefined,
+  extension: string,
+): string {
+  const base = String(title ?? 'keyleaf-notes')
+    .replace(EXPORT_CONTROL_AND_BIDI_RE, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_EXPORT_FILENAME_BASE_LENGTH)
+    .replace(/-+$/g, '');
+  const normalizedBase = base || 'keyleaf-notes';
+  const safeBase = WINDOWS_RESERVED_FILENAME_RE.test(normalizedBase)
+    ? `note-${normalizedBase}`
+    : normalizedBase;
+  const cleanExt =
+    String(extension ?? '')
+      .replace(/[^a-z0-9]+/gi, '')
+      .toLowerCase()
+      .slice(0, 12) || 'txt';
+  return `${safeBase}.${cleanExt}`;
+}
+
+function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
+  if (!kind) return 'Note';
+  return CALLOUT_LABELS[kind] ?? 'Note';
+}
+
+function stripInlineFormatting(text: string): string {
+  const plain = normalizeHighlightsForExport(text)
+    .replace(/\[([^[\]\n]+)\]\(([^)\n]+)\)/g, '$1 ($2)')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/==([^=]+)==/g, '$1')
+    .replace(/<\/?u>/gi, '')
+    .replace(/<\/?mark>/gi, '')
+    .replace(/`([^`]+)`/g, '$1');
+  return decodeMarkdownText(plain);
+}
+
+function escapeHtml(text: string | null | undefined): string {
+  return String(text ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+export function formatLectureExport(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): string {
+  const opts = resolveExportOptions(options);
+  const lines: string[] = [];
+  const audioMoments: NoteBlock[] = [];
+
+  if (lecture) {
+    lines.push(`# ${lecture.title}`, '');
+  }
+
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'callout' && !opts.includeCallouts) continue;
+    if (b.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) audioMoments.push(b);
+      continue;
+    }
+
+    const tsChip = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}]` : '';
+
+    if (b.type === 'code') {
+      if (tsChip) lines.push(tsChip);
+      lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
+      continue;
+    }
+    if (b.type === 'math') {
+      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      if (tsChip) lines.push(tsChip);
+      lines.push('$$', inner, '$$', '');
+      continue;
+    }
+
+    const normalized = normalizeHighlightsForExport(b.contentMd);
+    if (b.type === 'h1') {
+      lines.push(tsChip ? `# ${normalized} ${tsChip}` : `# ${normalized}`, '');
+    } else if (b.type === 'h2') {
+      lines.push(tsChip ? `## ${normalized} ${tsChip}` : `## ${normalized}`, '');
+    } else if (b.type === 'h3') {
+      lines.push(tsChip ? `### ${normalized} ${tsChip}` : `### ${normalized}`, '');
+    } else if (b.type === 'bullet') {
+      const bulletLines = normalized
+        .split('\n')
+        .map((line, idx) => {
+          const item = line.startsWith('- ') ? line.slice(2) : line;
+          return idx === 0 && tsChip ? `- ${tsChip} ${item}` : `- ${item}`;
+        });
+      lines.push(...bulletLines, '');
+    } else if (b.type === 'numbered') {
+      const numLines = normalized
+        .split('\n')
+        .map((line, idx) => {
+          const item = line.replace(/^\d+\.\s*/, '');
+          return idx === 0 && tsChip ? `${idx + 1}. ${tsChip} ${item}` : `${idx + 1}. ${item}`;
+        });
+      lines.push(...numLines, '');
+    } else if (b.type === 'callout') {
+      const label = resolveCalloutLabel(b.calloutKind);
+      lines.push(
+        tsChip ? `> **${label}** ${tsChip}: ${normalized}` : `> **${label}:** ${normalized}`,
+        '',
+      );
+    } else if (b.type === 'divider') {
+      lines.push('---', '');
+    } else {
+      lines.push(tsChip ? `${tsChip} ${normalized}` : normalized, '');
+    }
+  }
+
+  if (opts.includeAudioMoments && audioMoments.length > 0) {
+    lines.push('## Saved Audio Moments', '');
+    for (const moment of audioMoments) {
+      const ts = formatExportTimestampMs(moment.audioStartMs);
+      const body = normalizeHighlightsForExport(moment.contentMd).trim() || 'Saved audio moment';
+      lines.push(`- [${ts}] ${body}`);
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trim()}\n`;
+}
+
+export function formatLecturePlainText(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): string {
+  const opts = resolveExportOptions(options);
+  const lines: string[] = [];
+  const audioMoments: NoteBlock[] = [];
+
+  if (lecture) {
+    lines.push(lecture.title, '='.repeat(Math.min(60, Math.max(8, lecture.title.length))), '');
+  }
+
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'callout' && !opts.includeCallouts) continue;
+    if (b.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) audioMoments.push(b);
+      continue;
+    }
+
+    const tsPrefix = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}] ` : '';
+
+    if (b.type === 'divider') {
+      lines.push('--------', '');
+      continue;
+    }
+    if (b.type === 'code') {
+      if (tsPrefix) lines.push(tsPrefix.trim());
+      lines.push(b.contentMd, '');
+      continue;
+    }
+    if (b.type === 'math') {
+      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+      lines.push(`${tsPrefix}${inner}`, '');
+      continue;
+    }
+
+    const plain = stripInlineFormatting(b.contentMd);
+    if (b.type === 'h1' || b.type === 'h2' || b.type === 'h3') {
+      lines.push(`${tsPrefix}${plain}`, '');
+    } else if (b.type === 'bullet') {
+      lines.push(
+        ...plain.split('\n').map((l, idx) => {
+          const item = l.startsWith('- ') ? l.slice(2) : l;
+          return idx === 0 ? `- ${tsPrefix}${item}` : `- ${item}`;
+        }),
+        '',
+      );
+    } else if (b.type === 'numbered') {
+      lines.push(
+        ...plain.split('\n').map((l, idx) => {
+          const item = l.replace(/^\d+\.\s*/, '');
+          return idx === 0 ? `${idx + 1}. ${tsPrefix}${item}` : `${idx + 1}. ${item}`;
+        }),
+        '',
+      );
+    } else if (b.type === 'callout') {
+      const label = resolveCalloutLabel(b.calloutKind);
+      lines.push(`${label.toUpperCase()}: ${tsPrefix}${plain}`, '');
+    } else {
+      lines.push(`${tsPrefix}${plain}`, '');
+    }
+  }
+
+  if (opts.includeAudioMoments && audioMoments.length > 0) {
+    lines.push('Saved Audio Moments', '-------------------', '');
+    for (const moment of audioMoments) {
+      const ts = formatExportTimestampMs(moment.audioStartMs);
+      const body = stripInlineFormatting(moment.contentMd).trim() || 'Saved audio moment';
+      lines.push(`- [${ts}] ${body}`);
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trim()}\n`;
+}
+
+export function formatLecturePrintableHtml(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): string {
+  const opts = resolveExportOptions(options);
+  const title = escapeHtml(lecture?.title ?? 'Keyleaf Notes');
+  const bodyParts: string[] = [];
+  const audioMoments: NoteBlock[] = [];
+
+  if (lecture) {
+    bodyParts.push(`<h1 class="doc-title">${title}</h1>`);
+  }
+
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'callout' && !opts.includeCallouts) continue;
+    if (b.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) audioMoments.push(b);
+      continue;
+    }
+
+    const tsHtml = opts.includeTimestamps
+      ? `<span class="ts">${escapeHtml(formatExportTimestampMs(b.audioStartMs))}</span>`
+      : '';
+
+    if (b.type === 'divider') {
+      bodyParts.push('<hr />');
+    } else if (b.type === 'code') {
+      const langLabel = b.codeLang ? `<div class="code-lang">${escapeHtml(b.codeLang)}</div>` : '';
+      bodyParts.push(
+        `<div class="block">${tsHtml}<div class="code-box">${langLabel}<pre><code>${escapeHtml(b.contentMd)}</code></pre></div></div>`,
+      );
+    } else if (b.type === 'math') {
+      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+      bodyParts.push(
+        `<div class="block">${tsHtml}<div class="math-box"><code>${escapeHtml(inner)}</code></div></div>`,
+      );
+    } else if (b.type === 'h1' || b.type === 'h2' || b.type === 'h3') {
+      const tag = b.type;
+      bodyParts.push(
+        `<${tag} class="heading">${escapeHtml(stripInlineFormatting(b.contentMd))} ${tsHtml}</${tag}>`,
+      );
+    } else if (b.type === 'bullet' || b.type === 'numbered') {
+      const tag = b.type === 'bullet' ? 'ul' : 'ol';
+      const items = stripInlineFormatting(b.contentMd)
+        .split('\n')
+        .map((line) => line.replace(/^(?:-\s+|\d+\.\s*)/, '').trim())
+        .filter(Boolean)
+        .map((item) => `<li>${escapeHtml(item)}</li>`)
+        .join('');
+      bodyParts.push(`<div class="block">${tsHtml}<${tag}>${items}</${tag}></div>`);
+    } else if (b.type === 'callout') {
+      const label = escapeHtml(resolveCalloutLabel(b.calloutKind));
+      bodyParts.push(
+        `<aside class="callout"><div class="callout-head"><strong>${label}</strong> ${tsHtml}</div><p>${escapeHtml(stripInlineFormatting(b.contentMd))}</p></aside>`,
+      );
+    } else {
+      bodyParts.push(
+        `<p class="para">${tsHtml}${escapeHtml(stripInlineFormatting(b.contentMd))}</p>`,
+      );
+    }
+  }
+
+  if (opts.includeAudioMoments && audioMoments.length > 0) {
+    const items = audioMoments
+      .map((m) => {
+        const ts = escapeHtml(formatExportTimestampMs(m.audioStartMs));
+        const text = escapeHtml(stripInlineFormatting(m.contentMd).trim() || 'Saved audio moment');
+        return `<li><span class="ts">${ts}</span> ${text}</li>`;
+      })
+      .join('');
+    bodyParts.push(`<section class="appendix"><h2>Saved Audio Moments</h2><ul>${items}</ul></section>`);
+  }
+
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="UTF-8" />',
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />`,
+    `<title>${title}</title>`,
+    '<style>',
+    'body{font-family:"IBM Plex Sans",system-ui,-apple-system,sans-serif;color:#0f172a;background:#ffffff;max-width:740px;margin:0 auto;padding:32px 24px;line-height:1.65;}',
+    '.doc-title{font-size:28px;font-weight:600;margin:0 0 20px;letter-spacing:-0.02em;}',
+    '.heading{margin:20px 0 8px;font-weight:600;}',
+    '.para,.block{margin:0 0 12px;}',
+    '.ts{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;color:#475569;background:#f1f5f9;border-radius:4px;padding:1px 6px;margin-right:8px;}',
+    '.callout{background:#f8fafc;border-left:3px solid #2563eb;border-radius:6px;padding:10px 14px;margin:12px 0;}',
+    '.callout-head{margin-bottom:4px;font-size:13px;}',
+    '.callout p{margin:0;}',
+    '.code-box,.math-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;overflow-x:auto;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;}',
+    '.code-lang{font-size:11px;color:#475569;text-transform:uppercase;margin-bottom:6px;}',
+    'pre{margin:0;white-space:pre-wrap;}',
+    'hr{border:0;border-top:1px solid #e2e8f0;margin:20px 0;}',
+    '@media print{body{padding:0;}}',
+    '</style>',
+    '</head>',
+    `<body>${bodyParts.join('\n')}</body>`,
+    '</html>',
+  ].join('\n');
+}
+
 export async function exportPcLectureMarkdown(
   lecture: Lecture | undefined,
   blocks: NoteBlock[],
@@ -1292,22 +1654,32 @@ export async function exportPcLectureMarkdown(
     }
   }
 
+  let url: string | null = null;
+  let anchor: HTMLAnchorElement | null = null;
   try {
     const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    const safeName = (lecture?.title ?? 'keyleaf-notes')
-      .toLowerCase()
-      .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
-      .replace(/^-+|-+$/g, '');
-    a.download = `${safeName || 'keyleaf-notes'}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    url = URL.createObjectURL(blob);
+    anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = toSafeExportFilename(lecture?.title, 'md');
+    document.body.appendChild(anchor);
+    anchor.click();
     return { ok: true, mode, message: 'Saved notes file.' };
   } catch {
     return { ok: false, mode, message: 'Could not save file.' };
+  } finally {
+    if (anchor && anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
+    if (url) {
+      const toRevoke = url;
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL?.(toRevoke);
+        } catch {
+          // Ignore teardown errors
+        }
+      }, 1000);
+    }
   }
 }

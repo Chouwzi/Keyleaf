@@ -4,6 +4,7 @@ import { formatTimestampMs } from '../living-editor';
 import { CustomButton, getFocusableElements, Icon, KeyleafLogo, Popover, trapTabKey } from '../ui-primitives';
 import { extractCleanOutlineItems } from './DesktopStudioRail';
 import { formatLectureShortMeta, renderHighlightedSnippet } from './TopCourseStrip';
+import type { UserProfile } from './useWorkspaceStorage';
 
 export type CourseSidebarProps = Readonly<{
   open: boolean;
@@ -17,7 +18,12 @@ export type CourseSidebarProps = Readonly<{
   searchQuery: string;
   searchHits: readonly SearchHit[];
   searchInputRef: React.RefObject<HTMLInputElement | null>;
+  userProfile?: UserProfile;
+  starredLectureIds?: ReadonlySet<string>;
   onClose: () => void;
+  onOpenHome?: () => void;
+  onOpenCourseDetail?: (courseId: string) => void;
+  onOpenAccount?: () => void;
   onOpenSettings: () => void;
   onToggleTheme: () => void;
   onNewCourse: () => void;
@@ -43,7 +49,12 @@ export function CourseSidebar({
   searchQuery,
   searchHits,
   searchInputRef,
+  userProfile,
+  starredLectureIds,
   onClose,
+  onOpenHome,
+  onOpenCourseDetail,
+  onOpenAccount,
   onOpenSettings,
   onToggleTheme,
   onNewCourse,
@@ -154,6 +165,7 @@ export function CourseSidebar({
   const searchSettled = searchQuery.trim() === localSearch.trim();
   const courseLectures = lectures.filter((l) => l.courseId === activeCourseId);
   const outlineItems = extractCleanOutlineItems(blocks);
+  const isGuestAccount = !userProfile || userProfile.provider === 'guest';
 
   const sidebarContent = (
     <aside
@@ -165,17 +177,32 @@ export function CourseSidebar({
       }
       style={{
         zIndex: isCompact ? 'var(--z-drawer)' : undefined,
-        backgroundColor: isCompact ? 'var(--bg-elevated)' : 'var(--bg-sidebar)',
+        backgroundColor: isCompact ? 'var(--bg-elevated)' : 'var(--bg-rail)',
         border: isCompact ? '1px solid var(--border-hairline)' : undefined,
         borderRight: isCompact ? undefined : '1px solid var(--border-hairline)',
-        boxShadow: isCompact ? 'var(--shadow-popover)' : undefined,
+        boxShadow: isCompact ? 'var(--shadow-float)' : undefined,
       }}
     >
       <div
         className="flex h-[54px] shrink-0 items-center justify-between gap-2 px-3.5"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
       >
-        <KeyleafLogo size={22} className="pl-0.5" />
+        {onOpenHome ? (
+          <button
+            type="button"
+            aria-label="Keyleaf home"
+            onClick={() => {
+              onOpenHome();
+              if (isCompact) onClose();
+            }}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center rounded-lg px-1.5 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+          >
+            <KeyleafLogo size={20} />
+          </button>
+        ) : (
+          <KeyleafLogo size={20} className="pl-0.5" />
+        )}
+
         <div className="flex items-center gap-1">
           <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
             <Icon name="settings" size={18} />
@@ -207,7 +234,7 @@ export function CourseSidebar({
             placeholder="Search notes..."
             value={localSearch}
             onChange={(e) => handleSearchInput(e.target.value)}
-            className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-[var(--text-muted)]"
+            className="min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--text-secondary)] md:text-[14px]"
             style={{ color: 'var(--text-primary)' }}
           />
           {isSearching ? (
@@ -297,6 +324,29 @@ export function CourseSidebar({
           )
         ) : (
           <div className="flex flex-col gap-4">
+            {onOpenHome ? (
+              <div className="flex flex-col gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenHome();
+                    if (isCompact) onClose();
+                  }}
+                  className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[14px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <span style={{ color: 'var(--text-secondary)' }}>
+                    <Icon name="home" size={16} />
+                  </span>
+                  <span>Home</span>
+                </button>
+                <div
+                  className="mt-1 h-px w-full"
+                  style={{ backgroundColor: 'var(--border-hairline)' }}
+                />
+              </div>
+            ) : null}
+
             {outlineItems.length > 0 && onSelectHeading ? (
               <div className="flex flex-col gap-1">
                 <span
@@ -371,6 +421,11 @@ export function CourseSidebar({
                           <button
                             type="button"
                             onClick={() => {
+                              if (isActive && onOpenCourseDetail) {
+                                onOpenCourseDetail(course.id);
+                                if (isCompact) onClose();
+                                return;
+                              }
                               onSelectCourse(course.id);
                               if (isCompact && !lectures.some((l) => l.courseId === course.id)) {
                                 onClose();
@@ -408,6 +463,7 @@ export function CourseSidebar({
                           <ul className="m-0 flex list-none flex-col gap-1 pl-3 p-0">
                             {courseLectures.map((lecture) => {
                               const selectedLecture = lecture.id === activeLectureId;
+                              const isStarred = Boolean(starredLectureIds?.has(lecture.id));
                               return (
                                 <li
                                   key={lecture.id}
@@ -429,11 +485,23 @@ export function CourseSidebar({
                                     }}
                                     className="flex min-h-[44px] min-w-0 flex-1 flex-col justify-center py-1 text-left"
                                   >
-                                    <span
-                                      className="truncate text-[13px] font-medium"
-                                      style={{ color: 'var(--text-primary)' }}
-                                    >
-                                      {lecture.title}
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <span
+                                        className="truncate text-[13px] font-medium"
+                                        style={{ color: 'var(--text-primary)' }}
+                                      >
+                                        {lecture.title}
+                                      </span>
+                                      {isStarred ? (
+                                        <span
+                                          data-testid={`starred-indicator-${lecture.id}`}
+                                          aria-label="Starred"
+                                          className="inline-flex shrink-0 items-center"
+                                          style={{ color: 'var(--warning)' }}
+                                        >
+                                          <Icon name="star" size={12} filled />
+                                        </span>
+                                      ) : null}
                                     </span>
                                     {lecture.status === 'RECORDING' ? (
                                       <span className="mt-0.5 inline-flex items-center gap-1.5 text-[12px] font-medium">
@@ -488,23 +556,74 @@ export function CourseSidebar({
       </div>
 
       <div
-        className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2"
+        className="flex shrink-0 flex-col gap-2 px-3.5 py-2.5"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
-        <CustomButton
-          variant="secondary"
-          size="sm"
-          aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-          onClick={onToggleTheme}
-        >
-          <Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />
-          <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
-        </CustomButton>
+        {onOpenAccount ? (
+          <button
+            type="button"
+            data-testid="sidebar-account-trigger"
+            onClick={() => {
+              onOpenAccount();
+              if (isCompact) onClose();
+            }}
+            className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{
+              backgroundColor: 'var(--bg-rail)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-2.5">
+              <span
+                aria-hidden="true"
+                className="inline-flex size-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                {userProfile?.initials ?? 'GL'}
+              </span>
+              <span className="flex min-w-0 flex-col">
+                <span
+                  className="truncate text-[13px] font-medium"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {userProfile?.name ?? 'Guest Learner'}
+                </span>
+                <span
+                  className="truncate text-[11.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {userProfile?.email ?? 'Local device workspace'}
+                </span>
+              </span>
+            </span>
+            <span
+              className="shrink-0 text-[12px] font-medium"
+              style={{ color: 'var(--accent-text)' }}
+            >
+              {isGuestAccount ? 'Sign in' : 'Manage'}
+            </span>
+          </button>
+        ) : null}
 
-        <CustomButton variant="ghost" size="sm" onClick={onOpenSettings}>
-          <Icon name="settings" size={16} />
-          <span>Settings</span>
-        </CustomButton>
+        <div className="flex items-center justify-between gap-2">
+          <CustomButton
+            variant="secondary"
+            size="sm"
+            aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            onClick={onToggleTheme}
+          >
+            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />
+            <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+          </CustomButton>
+
+          <CustomButton variant="ghost" size="sm" onClick={onOpenSettings}>
+            <Icon name="settings" size={16} />
+            <span>Settings</span>
+          </CustomButton>
+        </div>
       </div>
 
       <Popover
@@ -513,10 +632,26 @@ export function CourseSidebar({
         anchorRef={menuAnchorRef}
         ariaLabel="Item options"
         align="start"
-        className="w-[210px]"
+        className="w-[220px]"
       >
         {menuTarget?.kind === 'course' ? (
           <div className="flex flex-col gap-1">
+            {onOpenCourseDetail ? (
+              <CustomButton
+                variant="ghost"
+                className="w-full justify-start"
+                onClick={() => {
+                  const target = menuTarget.course;
+                  menuAnchorRef.current?.focus();
+                  setMenuTarget(null);
+                  onOpenCourseDetail(target.id);
+                  if (isCompact) onClose();
+                }}
+              >
+                <Icon name="book" size={16} />
+                <span>Open Course Page</span>
+              </CustomButton>
+            ) : null}
             <CustomButton
               variant="ghost"
               className="w-full justify-start"

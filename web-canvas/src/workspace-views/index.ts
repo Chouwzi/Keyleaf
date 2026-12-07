@@ -1,4 +1,19 @@
 export { WorkspaceShell, type WorkspaceShellProps } from './WorkspaceShell';
+export { HomeView, type HomeViewProps } from './HomeView';
+export { CourseDetailView, type CourseDetailViewProps } from './CourseDetailView';
+export { WelcomeSignInView, type WelcomeSignInViewProps } from './WelcomeSignInView';
+export {
+  GlobalSearchModal,
+  type GlobalSearchModalProps,
+  type GlobalSearchScope,
+} from './GlobalSearchModal';
+export {
+  ExportShareModal,
+  type ExportFileFormat,
+  type ExportShareModalProps,
+  type ExportShareTab,
+  type ShareAccessMode,
+} from './ExportShareModal';
 export { CourseSidebar, type CourseSidebarProps } from './CourseSidebar';
 export { TopCourseStrip, type TopCourseStripProps } from './TopCourseStrip';
 export { LectureHeader, type LectureHeaderProps } from './LectureHeader';
@@ -19,6 +34,22 @@ export {
   useStudioPreferences,
   type StudioPreferences,
 } from './useStudioPreferences';
+export {
+  DEFAULT_WORKSPACE_UI_PREFERENCES,
+  GUEST_USER_PROFILE,
+  STARRED_LECTURES_STORAGE_KEY,
+  USER_PROFILE_STORAGE_KEY,
+  WORKSPACE_UI_PREFS_STORAGE_KEY,
+  deriveProfileInitials,
+  normalizeUserProfile,
+  useStarredLectures,
+  useUserProfile,
+  useWorkspaceUiPreferences,
+  type ProfileProvider,
+  type UserProfile,
+  type WorkspaceUiPreferences,
+  type WorkspaceView,
+} from './useWorkspaceStorage';
 export { CourseDialog, COURSE_SWATCHES, type CourseDialogProps } from './CourseDialog';
 export { SettingsDialog, type SettingsDialogProps } from './SettingsDialog';
 export { AudioPlayerBar, type AudioPlayerBarProps } from './AudioPlayerBar';

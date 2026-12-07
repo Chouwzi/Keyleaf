@@ -11,7 +11,7 @@ import { sanitizePlainError } from './plainErrors';
 
 export type MobileFloatingDockProps = Readonly<{
   activeCourse: Course | null;
-  activeLecture: Lecture;
+  activeLecture: Lecture | null;
   audioStatus: AudioStatusPayload;
   exportResult: ExportResultPayload | null;
   supportsLectureQa: boolean;
@@ -22,7 +22,7 @@ export type MobileFloatingDockProps = Readonly<{
   onResumeLecture: (lectureId: string) => void;
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
-  onOpenFileSummary?: () => void;
+  onOpenExportModal?: () => void;
 }>;
 
 export function MobileFloatingDock({
@@ -38,7 +38,7 @@ export function MobileFloatingDock({
   onResumeLecture,
   onRequestStopLecture,
   onExport,
-  onOpenFileSummary,
+  onOpenExportModal,
 }: MobileFloatingDockProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -46,6 +46,7 @@ export function MobileFloatingDock({
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isPaused = audioStatus.captureState === 'PAUSED';
+  const canExport = !isCapturing && activeLecture !== null && activeLecture.status === 'COMPLETED';
 
   const exportStatusText = exportResult
     ? exportResult.ok
@@ -59,27 +60,16 @@ export function MobileFloatingDock({
     : null;
 
   return (
-    <div
-      className="shrink-0 px-3 pb-2.5 pt-1.5"
-      style={{
-        backgroundColor: 'var(--bg-canvas)',
-        borderTop: '1px solid var(--border-hairline)',
-      }}
-    >
+    <div className="kl-floating-dock-shell pointer-events-none">
       <nav
         aria-label="Lecture quick actions"
-        className="mx-auto flex w-full max-w-[396px] items-center justify-between gap-2 rounded-full p-1.5"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          border: '1px solid var(--border-hairline)',
-          boxShadow: 'var(--shadow-popover)',
-        }}
+        className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[358px] items-center justify-between gap-1.5 rounded-full p-1.5"
       >
         <button
           type="button"
           aria-label="Lecture outline"
           onClick={onOpenOutline}
-          className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+          className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >
           <Icon name="list" size={18} />
@@ -89,7 +79,7 @@ export function MobileFloatingDock({
           <button
             type="button"
             onClick={onOpenAsk}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13.5px] font-medium transition-colors duration-150"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               color: 'var(--text-primary)',
@@ -112,17 +102,21 @@ export function MobileFloatingDock({
                 border: '1px solid var(--border-hairline)',
               }}
             >
+              <span
+                aria-hidden="true"
+                className="kl-rec-pulse size-2 shrink-0 rounded-full"
+                style={{ backgroundColor: 'var(--record-dot)' }}
+              />
               <Icon name="pause" size={15} />
               <span>Pause</span>
             </button>
             <button
               type="button"
               onClick={() => onRequestStopLecture(audioStatus.lectureId!, true)}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold transition-colors duration-150"
               style={{
-                backgroundColor: 'var(--bg-subtle)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--border-hairline)',
+                backgroundColor: 'var(--danger)',
+                color: 'var(--on-accent)',
               }}
             >
               <Icon name="stop" size={15} />
@@ -160,27 +154,35 @@ export function MobileFloatingDock({
         ) : activeCourse ? (
           <button
             type="button"
+            aria-label="Start Lecture"
             onClick={() => onStartLecture(activeCourse.id)}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-colors duration-150"
+            className="inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97]"
             style={{
               backgroundColor: 'var(--accent)',
               color: 'var(--on-accent)',
             }}
           >
-            <Icon name="play" size={15} />
-            <span>Start Lecture</span>
+            <Icon name="play" size={14} />
+            <span>Record</span>
           </button>
         ) : null}
 
-        {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+        {!isCapturing ? (
           <button
             ref={exportBtnRef}
             type="button"
-            aria-label={exportStatusText ? undefined : 'Export'}
-            onClick={() => setExportOpen((prev) => !prev)}
-            className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full transition-colors duration-150 hover:bg-[var(--bg-subtle)] ${
-              exportStatusText ? 'px-3 text-[12.5px] font-medium' : 'size-11'
-            }`}
+            disabled={!canExport}
+            title={!canExport ? 'Add notes or audio to enable export' : exportStatusText ?? 'Export'}
+            aria-label={exportStatusText ?? 'Export'}
+            onClick={() => {
+              if (!canExport) return;
+              if (onOpenExportModal) {
+                onOpenExportModal();
+              } else {
+                setExportOpen((prev) => !prev);
+              }
+            }}
+            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               color:
                 exportResult && !exportResult.ok
@@ -190,57 +192,45 @@ export function MobileFloatingDock({
                     : 'var(--text-secondary)',
             }}
           >
-            <Icon name="export" size={18} />
-            {exportStatusText ? <span className="max-w-[140px] truncate">{exportStatusText}</span> : null}
+            <Icon name={exportResult?.ok ? 'check' : 'export'} size={18} />
           </button>
         ) : null}
       </nav>
 
       <Popover
-        open={exportOpen && !isCapturing}
+        open={exportOpen && !onOpenExportModal && canExport}
         onClose={() => setExportOpen(false)}
         anchorRef={exportBtnRef}
         ariaLabel="Export options"
         align="end"
         className="w-[200px]"
       >
-        <div className="flex flex-col gap-1">
-          <CustomButton
-            variant="ghost"
-            className="w-full justify-start"
-            onClick={() => {
-              setExportOpen(false);
-              onExport(activeLecture.id, 'clipboard');
-            }}
-          >
-            <Icon name="copy" size={16} />
-            <span>Copy Notes</span>
-          </CustomButton>
-          <CustomButton
-            variant="ghost"
-            className="w-full justify-start"
-            onClick={() => {
-              setExportOpen(false);
-              onExport(activeLecture.id, 'file');
-            }}
-          >
-            <Icon name="export" size={16} />
-            <span>Save Note File</span>
-          </CustomButton>
-          {onOpenFileSummary ? (
+        {activeLecture ? (
+          <div className="flex flex-col gap-1">
             <CustomButton
               variant="ghost"
               className="w-full justify-start"
               onClick={() => {
                 setExportOpen(false);
-                onOpenFileSummary();
+                onExport(activeLecture.id, 'clipboard');
               }}
             >
-              <Icon name="file-text" size={16} />
-              <span>Up File and Video</span>
+              <Icon name="copy" size={16} />
+              <span>Copy Notes</span>
             </CustomButton>
-          ) : null}
-        </div>
+            <CustomButton
+              variant="ghost"
+              className="w-full justify-start"
+              onClick={() => {
+                setExportOpen(false);
+                onExport(activeLecture.id, 'file');
+              }}
+            >
+              <Icon name="export" size={16} />
+              <span>Save Note File</span>
+            </CustomButton>
+          </div>
+        ) : null}
       </Popover>
     </div>
   );

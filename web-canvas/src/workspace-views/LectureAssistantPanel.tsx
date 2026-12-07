@@ -52,6 +52,8 @@ export interface LectureAssistantPanelProps {
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
   streamState?: QaStreamState | null;
+  queuedQuestion?: { id: number; text: string } | null;
+  onQueuedQuestionConsumed?: () => void;
   className?: string;
 }
 
@@ -390,12 +392,15 @@ export function LectureAssistantPanel({
   onClearChat,
   onSelectCitation,
   streamState,
+  queuedQuestion = null,
+  onQueuedQuestionConsumed,
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
   const panelScopeId = useId();
   const theme = useDocumentTheme();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastConsumedQueuedIdRef = useRef<number | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -428,7 +433,7 @@ export function LectureAssistantPanel({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = turns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
     }
   }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
@@ -449,6 +454,17 @@ export function LectureAssistantPanel({
       setPendingQuestion(null);
     }
   };
+
+  useEffect(() => {
+    if (!queuedQuestion) return;
+    if (queuedQuestion.id === lastConsumedQueuedIdRef.current) return;
+    if (pendingQuestion !== null) return;
+    const trimmed = queuedQuestion.text.trim();
+    lastConsumedQueuedIdRef.current = queuedQuestion.id;
+    onQueuedQuestionConsumed?.();
+    if (!trimmed) return;
+    void submitQuestion(trimmed);
+  }, [queuedQuestion, pendingQuestion, lectureId, onQueuedQuestionConsumed]);
 
   const handleFormSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -498,13 +514,14 @@ export function LectureAssistantPanel({
               </p>
             </div>
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1">
               {STARTER_QUESTIONS.map((starter) => (
                 <CustomButton
                   key={starter.label}
                   variant="secondary"
-                  size="sm"
-                  className="w-full justify-start text-left"
+                  visualSize="sm"
+                  className="-my-0.5 w-full"
+                  pillClassName="w-full justify-start text-left"
                   onClick={() => {
                     void submitQuestion(starter.questionValue);
                   }}
@@ -663,7 +680,7 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-2 pt-3"
+        className="mt-3 flex items-end gap-1.5 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         <div className="min-w-0 flex-1">
@@ -672,6 +689,7 @@ export function LectureAssistantPanel({
             label="Ask a question"
             hideLabelVisually
             placeholder="Ask a question about this session..."
+            className="px-2.5 text-[12px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
             onChange={(event) => setQuestionInput(event.target.value)}
@@ -680,7 +698,8 @@ export function LectureAssistantPanel({
         <CustomButton
           type="submit"
           variant="primary"
-          size="sm"
+          visualSize="md"
+          pillClassName="px-3"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label="Send question"
