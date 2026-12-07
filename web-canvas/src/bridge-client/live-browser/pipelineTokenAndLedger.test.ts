@@ -1,10 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
+import { FractionalIndex } from '../../shared/fractionalIndex';
 import {
   DEFAULT_NOTE_PREFERENCES,
   type FinalReviewDepth,
   normalizeNoteCapturePreferences,
 } from '../../shared/noteFormatting';
-import type { AppSettings, NoteBlock } from '../types';
+import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import { createHostRuntime } from '../hostRuntime';
+import {
+  betweenSortKey,
+  InMemoryNotebookPersistence,
+  NotebookStore,
+} from '../notebookStore';
+import { INITIAL_DOCUMENT_PROJECTION, ProjectionCore } from '../projectionCore';
+import type { AppSettings, KotlinToWebMessage, NoteBlock } from '../types';
+import { BrowserLiveAdapter } from './browserLiveAdapter';
 import {
   applySanitizedOpsToBlocks,
   buildConsolidationSystemPrompt,
@@ -12,11 +22,21 @@ import {
   buildLiveUserContext,
   buildMasterReviewSystemPrompt,
   extractSalientFacts,
+  filterCasSafeOps,
   LiveNoteSynthesisEngine,
+  parseAiPatchJson,
+  resolveAliasedOps,
   resolveMasterReviewModel,
+  sanitizeAiOps,
 } from './pcAiPipeline';
 import { encodePcm16Wav } from './pcAudioEngine';
-import { readStoredNotePreferences } from './pcStorage';
+import {
+  deletePcAudioBlob,
+  PcNotebookStore,
+  readStoredNotePreferences,
+  savePcAudioBlob,
+} from './pcStorage';
+import { buildTutorRequest, runLiveLectureQaTurn } from './pcTutorChat';
 
 const SETTINGS: AppSettings = {
   baseUrl: 'http://127.0.0.1:8045/v1',
@@ -382,5 +402,905 @@ describe('Track B: Zero nlc=true / Empty / Ellipsis Transcript Leaks in Rebuild 
     });
     expect(ellipsisRes.displayTranscript).toBeNull();
     expect(synthesis.getRecentTranscripts('lec_live_clean')).toHaveLength(0);
+  });
+});
+
+function makeSpeechWavBlob(durationSec = 2.5): Blob {
+  const sr = 16_000;
+  const total = Math.round(sr * durationSec);
+  const samples = new Float32Array(total);
+  for (let i = 0; i < total; i += 1) {
+    // 0.3s silence + 1.9s harmonic speech + 0.3s silence
+    if (i >= sr * 0.3 && i < sr * 2.2) {
+      samples[i] =
+        0.18 * Math.sin((2 * Math.PI * 220 * i) / sr) +
+        0.1 * Math.sin((2 * Math.PI * 660 * i) / sr);
+    }
+  }
+  const wavBytes = encodePcm16Wav(samples, sr);
+  const copy = new Uint8Array(wavBytes.byteLength);
+  copy.set(wavBytes);
+  return new Blob([copy.buffer], { type: 'audio/wav' });
+}
+
+describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert_before, Numbered Coalescing & Prepend', () => {
+  it('enforces strict prompt targets (Live<=2180, Consol<=3420, Master<=3900) and heading/list/insert_before contracts across Pass 1, 2, 3, and TutorChat', async () => {
+    const livePrompt = buildLiveSystemPrompt('');
+    const consolPrompt = buildConsolidationSystemPrompt('');
+    const masterPrompt = buildMasterReviewSystemPrompt('');
+
+    expect(livePrompt.length).toBeLessThanOrEqual(2180);
+    expect(consolPrompt.length).toBeLessThanOrEqual(3420);
+    expect(masterPrompt.length).toBeLessThanOrEqual(3900);
+
+    // Pass 1 heading, nested sub-bullet, and grouped numbered instructions
+    expect(livePrompt).toContain('OUTLINE');
+    expect(livePrompt).toContain('BLOCKS_SINCE_HEADING');
+    expect(livePrompt).toContain('  - detail');
+    expect(livePrompt).toContain('numbered');
+    expect(livePrompt).toContain('append_lines');
+    expect(livePrompt).not.toMatch(/\bsvg\b|\bchart\b/i);
+
+    // Pass 2 & Pass 3 insert_before + read-only section_context anchors + Rule 3 structure
+    expect(consolPrompt).toContain('insert_before');
+    expect(consolPrompt).toContain('before_id');
+    expect(consolPrompt).toContain('section_context');
+    expect(consolPrompt).toContain('  - detail');
+    expect(consolPrompt).toContain('numbered');
+    expect(masterPrompt).toContain('insert_before');
+    expect(masterPrompt).toContain('before_id');
+
+    // TutorChat prompt & applyExplicitAskOps support insert_before (anchor timestamps + visual validation)
+    const existingBlocks: NoteBlock[] = [
+      makeBlock({
+        id: 'b_first',
+        sortKey: '0001V',
+        type: 'bullet',
+        contentMd: 'First bullet',
+        audioStartMs: 12_000,
+        audioEndMs: 18_000,
+        status: 'stable',
+      }),
+    ];
+    const req = buildTutorRequest({
+      courseTitle: 'Algorithms',
+      glossaryHint: 'Dijkstra',
+      lectureTitle: 'Graphs',
+      lectureStatus: 'COMPLETED',
+      blocks: existingBlocks,
+      recentTranscripts: [],
+      priorTurns: [],
+      question: 'Add a section heading before the first bullet',
+    });
+    expect(req.messages[0]!.content).toContain('insert_before');
+    expect(req.messages[0]!.content).toContain('before_id');
+    expect(req.messages[0]!.content).toContain('  - detail');
+
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const course = store.saveCourse({ title: 'Algorithms', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Graphs');
+    store.setBlocks(lecture.id, existingBlocks);
+
+    await runLiveLectureQaTurn({
+      store,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn().mockResolvedValue({
+          answerMd: JSON.stringify({
+            reply_md: 'Added heading before the first bullet.',
+            edit_summary: 'Added section heading',
+            ops: [
+              {
+                op: 'insert_before',
+                before_id: '[b_first]',
+                type: 'h2',
+                content_md: '## Shortest Path Overview',
+              },
+              // Invalid SVG inserted via insert_before MUST be rejected by visual validation
+              {
+                op: 'insert_before',
+                before_id: 'b_first',
+                type: 'code',
+                code_lang: 'svg',
+                content_md: '<svg><script>alert(1)</script></svg>',
+              },
+            ],
+          }),
+          latencyMs: 15,
+        }),
+      },
+      lectureId: lecture.id,
+      question: 'Add a heading before b_first',
+      recentTranscripts: [],
+    });
+
+    const updatedBlocks = store.getBlocks(lecture.id);
+    expect(updatedBlocks).toHaveLength(2);
+    expect(updatedBlocks[0]!.type).toBe('h2');
+    expect(updatedBlocks[0]!.contentMd).toBe('Shortest Path Overview');
+    expect(updatedBlocks[0]!.audioStartMs).toBe(12_000);
+    expect(updatedBlocks[0]!.audioEndMs).toBe(18_000);
+    expect(updatedBlocks[0]!.sortKey < updatedBlocks[1]!.sortKey).toBe(true);
+    expect(updatedBlocks[1]!.id).toBe('b_first');
+  });
+
+  it('emits empty OUTLINE hint and BLOCKS_SINCE_HEADING only when >= 5 at the end of volatileLines', () => {
+    const emptyCtx = buildLiveUserContext([], [], 0, 5000);
+    expect(emptyCtx.userContext).toContain('OUTLINE: (none — start with h1/h2)');
+    expect(emptyCtx.userContext).not.toContain('BLOCKS_SINCE_HEADING:');
+
+    const fourNoHeading = Array.from({ length: 4 }, (_, i) =>
+      makeBlock({ id: `b_${i}`, sortKey: `a000${i + 1}`, type: 'bullet', contentMd: `Point ${i}` }),
+    );
+    const retractedExtra = makeBlock({
+      id: 'b_retracted',
+      sortKey: 'a0009',
+      type: 'bullet',
+      contentMd: 'Retracted point',
+      status: 'retracted',
+    });
+    const ctx4 = buildLiveUserContext([...fourNoHeading, retractedExtra], [], 5000, 10_000);
+    expect(ctx4.userContext).toContain('OUTLINE: (none — start with h1/h2)');
+    expect(ctx4.userContext).not.toContain('BLOCKS_SINCE_HEADING:');
+
+    const fiveAfterHeading: NoteBlock[] = [
+      makeBlock({ id: 'h1', sortKey: 'a0001', type: 'h2', contentMd: 'Greedy Algorithms' }),
+      ...Array.from({ length: 5 }, (_, i) =>
+        makeBlock({
+          id: `b_${i + 1}`,
+          sortKey: `a000${i + 2}`,
+          type: 'bullet',
+          contentMd: `Detail ${i + 1}`,
+        }),
+      ),
+    ];
+    const ctx5 = buildLiveUserContext(
+      fiveAfterHeading,
+      ['Uncovered transcript mentioning Kruskal MST'],
+      10_000,
+      15_000,
+    );
+    expect(ctx5.userContext).not.toContain('OUTLINE: (none — start with h1/h2)');
+    expect(ctx5.userContext).toContain('BLOCKS_SINCE_HEADING: 5');
+
+    // Must appear AFTER open_construct: and preserve RECENT_TRANSCRIPTS -> ACOUSTIC_OVERLAP_MS split
+    const openIdx = ctx5.userContext.indexOf('open_construct:');
+    const cadenceIdx = ctx5.userContext.indexOf('BLOCKS_SINCE_HEADING: 5');
+    expect(openIdx).toBeGreaterThan(0);
+    expect(cadenceIdx).toBeGreaterThan(openIdx);
+    const transcriptSplit = ctx5.userContext
+      .split('RECENT_TRANSCRIPTS:\n')[1]!
+      .split('\nACOUSTIC_OVERLAP_MS:')[0]!
+      .split('\n');
+    expect(transcriptSplit).toHaveLength(1);
+  });
+
+  it('enforces two-map CAS in filterCasSafeOps and consolidateSlice (allows slice/prev/stubbed/locked anchors for insert, blocks mutations & distant headings & append_block)', async () => {
+    const distantHeading = makeBlock({
+      id: 'h_distant',
+      sortKey: '0001V',
+      type: 'h1',
+      contentMd: 'Distant Intro',
+      status: 'stable',
+      revision: 1,
+    });
+    const prevActive = makeBlock({
+      id: 'b_prev',
+      sortKey: '0002V',
+      type: 'h2',
+      contentMd: 'Previous Section',
+      status: 'stable',
+      revision: 2,
+    });
+    const slice0 = makeBlock({
+      id: 'b_s0',
+      sortKey: '0003V',
+      type: 'bullet',
+      contentMd: 'Draft item 0',
+      status: 'draft',
+      revision: 3,
+    });
+    const lockedMid = makeBlock({
+      id: 'b_locked',
+      sortKey: '0004V',
+      type: 'paragraph',
+      contentMd: 'User locked note',
+      status: 'user_locked',
+      revision: 4,
+    });
+    const stubbedSvg = makeBlock({
+      id: 'b_svg',
+      sortKey: '0005V',
+      type: 'code',
+      codeLang: 'svg',
+      contentMd: `<svg viewBox='0 0 640 340'><title>Big Diagram</title>${'<rect x="1" y="1" width="10" height="10"/>'.repeat(16)}</svg>`,
+      status: 'stable',
+      revision: 5,
+    });
+    const slice1 = makeBlock({
+      id: 'b_s1',
+      sortKey: '0006V',
+      type: 'bullet',
+      contentMd: 'Draft item 1',
+      status: 'draft',
+      revision: 6,
+    });
+    const liveBlocks = [distantHeading, prevActive, slice0, lockedMid, stubbedSvg, slice1];
+
+    const mutableRevisions = new Map<string, number>([
+      ['b_s0', 3],
+      ['b_s1', 6],
+    ]);
+    const anchorRevisions = new Map<string, number>([
+      ['b_prev', 2],
+      ['b_s0', 3],
+      ['b_locked', 4],
+      ['b_svg', 5],
+      ['b_s1', 6],
+    ]);
+
+    const parsed = parseAiPatchJson(
+      JSON.stringify({
+        ops: [
+          // Allowed: insert_before slice[0] with temp_id + chained insert_after(temp_id)
+          { op: 'insert_before', before_id: 'b_s0', temp_id: 't_head', type: 'h2', content_md: 'New Topic' },
+          { op: 'insert_after', after_id: 't_head', type: 'paragraph', content_md: 'Lead summary' },
+          // Allowed: insert_after immediate prev active, stubbed visual, and interleaved user_locked
+          { op: 'insert_after', after_id: 'b_prev', type: 'paragraph', content_md: 'After prev' },
+          { op: 'insert_after', after_id: 'b_svg', type: 'paragraph', content_md: 'Caption after SVG' },
+          { op: 'insert_after', after_id: 'b_locked', type: 'bullet', content_md: 'After locked' },
+          // Rejected: update/retract/append_lines on non-mutable anchors (prevActive, stubbedSvg, user_locked)
+          { op: 'update_block', target_id: 'b_prev', content_md: 'Mutate prev' },
+          { op: 'retract_block', target_id: 'b_svg', reason: 'Try retract stub' },
+          { op: 'append_lines', target_id: 'b_locked', appended_md: 'Mutate locked' },
+          // Rejected: insert_before/insert_after on distant historical heading not in anchorRevisions + chained op on rejected temp_id
+          { op: 'insert_after', after_id: 'h_distant', temp_id: 't_bad', type: 'h3', content_md: 'Bad distant insert' },
+          { op: 'insert_after', after_id: 't_bad', type: 'bullet', content_md: 'Chained off rejected' },
+          { op: 'insert_before', before_id: 'h_distant', type: 'h2', content_md: 'Bad prepend distant' },
+          // Rejected: append_block in Pass 2/3
+          { op: 'append_block', type: 'bullet', content_md: 'Raw append rejected' },
+        ],
+      }),
+    );
+
+    const safe = filterCasSafeOps(parsed.ops, mutableRevisions, anchorRevisions, liveBlocks);
+    expect(safe.map((o) => o.contentMd)).toEqual([
+      'New Topic',
+      'Lead summary',
+      'After prev',
+      'Caption after SVG',
+      'After locked',
+    ]);
+
+    // Mutated revision on anchor or mutable block rejects those ops
+    const mutatedLive = liveBlocks.map((b) =>
+      b.id === 'b_s0' || b.id === 'b_prev' ? { ...b, revision: b.revision + 1 } : b,
+    );
+    const safeAfterRace = filterCasSafeOps(parsed.ops, mutableRevisions, anchorRevisions, mutatedLive);
+    expect(safeAfterRace.map((o) => o.contentMd)).toEqual(['Caption after SVG', 'After locked']);
+
+    // End-to-end consolidateWindow verifies consolidateSlice builds mutableRevisions & anchorRevisions accurately
+    // Order: [h_distant, b_prev, b_svg (stable -> included via lookbackStableCount: 1 & stubbed), b_s0 (draft), b_locked (interleaved user_locked), b_s1 (draft)]
+    let currentBlocks: NoteBlock[] = [
+      distantHeading,
+      prevActive,
+      { ...stubbedSvg, sortKey: '0003V' },
+      { ...slice0, sortKey: '0004V' },
+      { ...lockedMid, sortKey: '0005V' },
+      slice1,
+    ];
+    let rev = 10;
+    const synthesis = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn().mockResolvedValue({
+          rawContent: JSON.stringify({
+            ops: [
+              { op: 'insert_before', before_id: 'b_svg', type: 'h3', content_md: 'Core Steps', target_status: 'stable' },
+              { op: 'insert_after', after_id: 'b_prev', type: 'paragraph', content_md: 'Bridge after prev', target_status: 'stable' },
+              { op: 'insert_after', after_id: 'b_locked', type: 'bullet', content_md: 'Follow-up after locked', target_status: 'stable' },
+              { op: 'insert_after', after_id: 'b_svg', type: 'paragraph', content_md: 'Figure explanation', target_status: 'stable' },
+              { op: 'insert_after', after_id: 'h_distant', type: 'h2', content_md: 'Must be rejected', target_status: 'stable' },
+              { op: 'update_block', target_id: 'b_svg', content_md: 'Overwrite stub', target_status: 'stable' },
+              { op: 'update_block', target_id: 'b_prev', content_md: 'Overwrite prev', target_status: 'stable' },
+              { op: 'update_block', target_id: 'b_s1', content_md: 'Clean item 1', target_status: 'stable' },
+            ],
+          }),
+          latencyMs: 20,
+        }),
+      },
+    });
+
+    await synthesis.consolidateWindow({
+      lectureId: 'lec_track_b',
+      glossaryHint: '',
+      settings: SETTINGS,
+      getCurrentBlocks: () => currentBlocks,
+      commitOps: (ops) => {
+        currentBlocks = applySanitizedOpsToBlocks('lec_track_b', currentBlocks, ++rev, ops).blocks;
+      },
+      onlyDrafts: true,
+      minCandidates: 2,
+      lookbackStableCount: 1,
+    });
+
+    expect(currentBlocks.some((b) => b.contentMd === 'Core Steps')).toBe(true);
+    expect(currentBlocks.some((b) => b.contentMd === 'Bridge after prev')).toBe(true);
+    expect(currentBlocks.some((b) => b.contentMd === 'Follow-up after locked')).toBe(true);
+    expect(currentBlocks.some((b) => b.contentMd === 'Figure explanation')).toBe(true);
+    expect(currentBlocks.some((b) => b.contentMd === 'Must be rejected')).toBe(false);
+    expect(currentBlocks.find((b) => b.id === 'b_svg')?.contentMd).toContain('<title>Big Diagram</title>');
+    expect(currentBlocks.find((b) => b.id === 'b_prev')?.contentMd).toBe('Previous Section');
+    expect(currentBlocks.find((b) => b.id === 'b_s1')?.contentMd).toBe('Clean item 1');
+  });
+
+  it('sanitizes strictAnchors, heading prefixes/promotions/dedup, alias resolution for beforeId, and same-batch + cross-chunk numbered coalescing', () => {
+    // 1. resolveAliasedOps resolves beforeId cleanly
+    const aliased = resolveAliasedOps(
+      [{ op: 'insert_before', beforeId: 'b1', type: 'h2', contentMd: 'Intro' }],
+      new Map([['b1', 'blk_real_1']]),
+    );
+    expect(aliased[0]!.beforeId).toBe('blk_real_1');
+
+    // 2. strictAnchors drops unresolved insert_before/insert_after; useAnchorTimestamps propagates through tempId chains
+    const base = [
+      makeBlock({
+        id: 'b1',
+        sortKey: '0001V',
+        type: 'h2',
+        contentMd: 'AVL Tree',
+        audioStartMs: 2000,
+        audioEndMs: 6000,
+      }),
+      makeBlock({
+        id: 'b2',
+        sortKey: '0002V',
+        type: 'paragraph',
+        contentMd: 'Height is balanced.',
+        audioStartMs: 6000,
+        audioEndMs: 10_000,
+      }),
+    ];
+    const strictOps = sanitizeAiOps(
+      [
+        { op: 'insert_before', beforeId: 'missing_id', type: 'h2', contentMd: 'Dropped' },
+        { op: 'insert_after', afterId: 'missing_id', type: 'bullet', contentMd: 'Also dropped' },
+        // Duplicate neighbor heading right before b2 (prev is h2 "AVL Tree") -> deduplicated!
+        { op: 'insert_before', beforeId: 'b2', type: 'h2', contentMd: '## **AVL Tree**' },
+        // Valid chained insert_before + insert_after with anchor timestamps
+        { op: 'insert_before', beforeId: 'b2', tempId: 't1', type: 'h3', contentMd: '### Balance Factor' },
+        { op: 'insert_after', afterId: 't1', type: 'paragraph', contentMd: '## Promoted Subheading' },
+        // Multi-line paragraph starting with # must NOT be promoted
+        { op: 'insert_after', afterId: 'b2', type: 'paragraph', contentMd: '## Line 1\nLine 2' },
+      ],
+      base,
+      null,
+      90_000,
+      95_000,
+      { strictAnchors: true, useAnchorTimestamps: true, coalesceNumbered: false },
+    );
+
+    expect(strictOps).toHaveLength(3);
+    expect(strictOps[0]).toMatchObject({
+      kind: 'insert_before',
+      beforeBlockId: 'b2',
+      tempId: 't1',
+      type: 'h3',
+      contentMd: 'Balance Factor',
+      audioStartMs: 6000,
+      audioEndMs: 10_000,
+    });
+    expect(strictOps[1]).toMatchObject({
+      kind: 'insert_after',
+      afterBlockId: 't1',
+      type: 'h2',
+      contentMd: 'Promoted Subheading',
+      audioStartMs: 6000,
+      audioEndMs: 10_000,
+    });
+    expect(strictOps[2]).toMatchObject({
+      kind: 'insert_after',
+      afterBlockId: 'b2',
+      type: 'paragraph',
+      contentMd: '## Line 1\nLine 2',
+    });
+
+    // 3. Same-batch numbered coalescing (merges matching draft ops without tempId, keeps tempId/status changes separate)
+    const sameBatch = sanitizeAiOps(
+      [
+        { op: 'append_block', type: 'numbered', contentMd: '1. Step A', targetStatus: 'draft' },
+        { op: 'append_block', type: 'numbered', contentMd: '2. Step B', targetStatus: 'draft' },
+        { op: 'append_block', type: 'numbered', contentMd: '3. Step C', tempId: 't_keep', targetStatus: 'draft' },
+      ],
+      [],
+      null,
+      0,
+      5000,
+      { coalesceNumbered: true },
+    );
+    expect(sameBatch).toHaveLength(2);
+    expect(sameBatch[0]).toMatchObject({
+      kind: 'append',
+      type: 'numbered',
+      contentMd: '1. Step A\n2. Step B',
+    });
+    expect(sameBatch[1]).toMatchObject({
+      kind: 'append',
+      type: 'numbered',
+      tempId: 't_keep',
+      contentMd: '3. Step C',
+    });
+
+    // 4. Cross-chunk numbered coalescing respects draft status, < 20_000ms gap, ellipsis priority, and 1. restart after >=2 items
+    const draftOneItem = makeBlock({
+      id: 'n_1',
+      type: 'numbered',
+      contentMd: '1. Initialize distance array',
+      audioStartMs: 0,
+      audioEndMs: 5000,
+      status: 'draft',
+    });
+    const coalescedCont = sanitizeAiOps(
+      [{ op: 'append_block', type: 'numbered', contentMd: '2. Push source into min-heap' }],
+      [draftOneItem],
+      null,
+      10_000,
+      15_000,
+      { coalesceNumbered: true },
+    );
+    expect(coalescedCont).toEqual([
+      {
+        kind: 'append_lines',
+        targetBlockId: 'n_1',
+        appendedMd: '2. Push source into min-heap',
+        audioEndMs: 15_000,
+      },
+    ]);
+
+    // Gap >= 20_000ms does NOT coalesce
+    const overGap = sanitizeAiOps(
+      [{ op: 'append_block', type: 'numbered', contentMd: '2. Later step' }],
+      [draftOneItem],
+      null,
+      25_000,
+      30_000,
+      { coalesceNumbered: true },
+    );
+    expect(overGap[0]!.kind).toBe('append');
+
+    // Stable tail does NOT coalesce
+    const stableTail = { ...draftOneItem, status: 'stable' as const };
+    const stableNoMerge = sanitizeAiOps(
+      [{ op: 'append_block', type: 'numbered', contentMd: '2. Next step' }],
+      [stableTail],
+      null,
+      10_000,
+      15_000,
+      { coalesceNumbered: true },
+    );
+    expect(stableNoMerge[0]!.kind).toBe('append');
+
+    // Explicit "1." restart after >=2-item tail starts a new block, while "3." continues via append_lines
+    const draftTwoItems = makeBlock({
+      id: 'n_2',
+      type: 'numbered',
+      contentMd: '1. Step one\n2. Step two',
+      audioStartMs: 0,
+      audioEndMs: 5000,
+      status: 'draft',
+    });
+    const restartOp = sanitizeAiOps(
+      [{ op: 'append_block', type: 'numbered', contentMd: '1. New algorithm phase' }],
+      [draftTwoItems],
+      null,
+      10_000,
+      15_000,
+      { coalesceNumbered: true },
+    );
+    expect(restartOp[0]!.kind).toBe('append');
+
+    const continueThreeOp = sanitizeAiOps(
+      [{ op: 'append_block', type: 'numbered', contentMd: '3. Step three' }],
+      [draftTwoItems],
+      null,
+      10_000,
+      15_000,
+      { coalesceNumbered: true },
+    );
+    expect(continueThreeOp[0]!.kind).toBe('append_lines');
+
+    // Dangling ellipsis continuation runs BEFORE cross-chunk numbered append_lines
+    const ellipsisNumbered = makeBlock({
+      id: 'n_ell',
+      type: 'numbered',
+      contentMd: '1. Kiểm tra điều kiện dừng của thuật toán tìm đường đi ngắn...',
+      audioStartMs: 0,
+      audioEndMs: 5000,
+      status: 'draft',
+    });
+    const ellipsisRes = sanitizeAiOps(
+      [
+        {
+          op: 'append_block',
+          type: 'numbered',
+          contentMd: '1. Kiểm tra điều kiện dừng của thuật toán tìm đường đi ngắn nhất.',
+        },
+      ],
+      [ellipsisNumbered],
+      null,
+      4400,
+      9000,
+      { coalesceNumbered: true },
+    );
+    expect(ellipsisRes).toHaveLength(1);
+    expect(ellipsisRes[0]!.kind).toBe('update');
+  });
+
+  it('prepends cleanly via applySanitizedOpsToBlocks, betweenSortKey(null, k), NotebookStore, and ProjectionCore (with and without leading retracted tombstones)', () => {
+    const [k1, k2] = FractionalIndex.generateEvenKeys(2);
+    const beforeK1 = betweenSortKey(null, k1!);
+    expect(beforeK1 < k1!).toBe(true);
+    expect(FractionalIndex.isValidKey(beforeK1)).toBe(true);
+    const beforeAgain = betweenSortKey(null, beforeK1);
+    expect(beforeAgain < beforeK1).toBe(true);
+
+    // Case 1: insert_before(b0) without tombstones + chained insert_after(tempId)
+    const b0 = makeBlock({ id: 'b0', sortKey: k1!, type: 'paragraph', contentMd: 'First body' });
+    const b1 = makeBlock({ id: 'b1', sortKey: k2!, type: 'paragraph', contentMd: 'Second body' });
+    const res1 = applySanitizedOpsToBlocks('lec_track_b', [b0, b1], 2, [
+      {
+        kind: 'insert_before',
+        beforeBlockId: 'b0',
+        tempId: 't_h1',
+        type: 'h1',
+        contentMd: 'Document Title',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 5000,
+        status: 'stable',
+      },
+      {
+        kind: 'insert_after',
+        afterBlockId: 't_h1',
+        type: 'h2',
+        contentMd: 'Section 1',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 5000,
+        status: 'stable',
+      },
+    ]);
+    expect(res1.blocks.map((b) => b.contentMd)).toEqual([
+      'Document Title',
+      'Section 1',
+      'First body',
+      'Second body',
+    ]);
+    expect(res1.blocks[0]!.sortKey < res1.blocks[1]!.sortKey).toBe(true);
+    expect(res1.blocks[1]!.sortKey < res1.blocks[2]!.sortKey).toBe(true);
+    expect(res1.mutations[0]).toMatchObject({ type: 'insert', afterBlockId: null });
+
+    // Apply those exact deltas to NotebookStore AND ProjectionCore -> both prepend at index 0
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'DSA', colorHex: '#2563EB' });
+    const lec = store.createLecture(course.id, 'Prepend Test');
+    store.setBlocks(lec.id, [
+      { ...b0, lectureId: lec.id },
+      { ...b1, lectureId: lec.id },
+    ]);
+    store.applyBlockDeltas(lec.id, res1.mutations);
+    expect(store.getActiveBlocks(lec.id).map((b) => b.contentMd)).toEqual([
+      'Document Title',
+      'Section 1',
+      'First body',
+      'Second body',
+    ]);
+
+    // Normal afterBlockId: null append with larger sortKey still appends to tail!
+    const tailBlock = makeBlock({
+      id: 'b_tail',
+      lectureId: lec.id,
+      sortKey: 'z9999',
+      contentMd: 'Tail append',
+    });
+    store.applyBlockDeltas(lec.id, [{ type: 'insert', block: tailBlock, afterBlockId: null }]);
+    expect(store.getActiveBlocks(lec.id).at(-1)?.id).toBe('b_tail');
+
+    const proj = new ProjectionCore();
+    proj.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 1,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: lec.id,
+        blocks: [
+          { ...b0, lectureId: lec.id },
+          { ...b1, lectureId: lec.id },
+        ],
+        revision: 1,
+      },
+    });
+    proj.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 2,
+      patch: { lectureId: lec.id, revision: 2, mutations: res1.mutations },
+    });
+    proj.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 3,
+      patch: {
+        lectureId: lec.id,
+        revision: 3,
+        mutations: [{ type: 'insert', block: tailBlock, afterBlockId: null }],
+      },
+    });
+    expect(proj.read().document.blocks.map((b) => b.contentMd)).toEqual([
+      'Document Title',
+      'Section 1',
+      'First body',
+      'Second body',
+      'Tail append',
+    ]);
+    proj.dispose();
+
+    // Case 2: insert_before(b0) WITH leading retracted tombstone still produces sortKey < tombstone.sortKey and prepends at index 0
+    const tombstone = makeBlock({
+      id: 'b_tomb',
+      sortKey: '0000V',
+      type: 'paragraph',
+      contentMd: 'Old retracted',
+      status: 'retracted',
+    });
+    const resTomb = applySanitizedOpsToBlocks('lec_track_b', [tombstone, b0], 3, [
+      {
+        kind: 'insert_before',
+        beforeBlockId: 'b0',
+        type: 'h1',
+        contentMd: 'Prepended Heading',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 5000,
+        status: 'stable',
+      },
+    ]);
+    expect(resTomb.blocks[0]!.contentMd).toBe('Prepended Heading');
+    expect(resTomb.blocks[0]!.sortKey < tombstone.sortKey).toBe(true);
+    expect(resTomb.blocks[0]!.sortKey < b0.sortKey).toBe(true);
+    expect(resTomb.mutations[0]).toMatchObject({ type: 'insert', afterBlockId: null });
+  });
+
+  it('refreshes globalOverview.headings across runMasterReview windows, fires onReviewError on rebuild failure, and strips heading markdown in auto-titles', async () => {
+    // 1. runMasterReview refreshes globalOverview.headings across multi-window passes (26 blocks -> 2 windows)
+    const keys = FractionalIndex.generateEvenKeys(26);
+    let blocks: NoteBlock[] = keys.map((sortKey, idx) =>
+      makeBlock({
+        id: `m_${idx}`,
+        sortKey,
+        type: 'bullet',
+        contentMd: `Topic point ${idx}`,
+        audioStartMs: idx * 2000,
+        audioEndMs: (idx + 1) * 2000,
+        status: 'draft',
+      }),
+    );
+    let rev = 1;
+    const seenOverviews: Array<{ headings: string[] }> = [];
+    const synthesis = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(async (_s, _sys, payloadJson: string) => {
+          const payload = JSON.parse(payloadJson) as {
+            global_session_overview: { headings: string[] };
+          };
+          seenOverviews.push(payload.global_session_overview);
+          if (seenOverviews.length === 1) {
+            return {
+              rawContent: JSON.stringify({
+                ops: [
+                  {
+                    op: 'insert_before',
+                    before_id: 'm_0',
+                    type: 'h2',
+                    content_md: 'Window 0 Inserted Heading',
+                    target_status: 'stable',
+                  },
+                ],
+              }),
+              latencyMs: 15,
+            };
+          }
+          return { rawContent: '{"ops":[]}', latencyMs: 15 };
+        }),
+      },
+    });
+
+    await synthesis.runMasterReview({
+      lectureId: 'lec_master_win',
+      lectureTitle: 'Master Windows',
+      glossaryHint: '',
+      settings: SETTINGS,
+      getCurrentBlocks: () => blocks,
+      commitOps: (ops) => {
+        blocks = applySanitizedOpsToBlocks('lec_master_win', blocks, ++rev, ops).blocks;
+      },
+    });
+
+    expect(seenOverviews).toHaveLength(2);
+    expect(seenOverviews[0]!.headings).toEqual([]);
+    expect(seenOverviews[1]!.headings).toEqual(['Window 0 Inserted Heading']);
+
+    // 2. rebuildFromSpeechChunks invokes onReviewError when Pass 3 throws without losing Pass 1 blocks
+    const reviewErr = new Error('Pass 3 timeout');
+    const onReviewError = vi.fn();
+    let rebuiltBlocks: NoteBlock[] = [];
+    let rebuiltRev = 1;
+    const dummyWav = encodePcm16Wav(new Float32Array(1600), 16_000);
+    const rebuildEngine = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn().mockResolvedValue({
+          rawContent: JSON.stringify({
+            verbatim_heard: 'Thuật toán Dijkstra yêu cầu trọng số không âm.',
+            no_lecture_content: false,
+            ops: [{ op: 'append_block', type: 'bullet', content_md: 'Dijkstra requires w >= 0.' }],
+          }),
+          latencyMs: 10,
+        }),
+        consolidateDrafts: vi.fn().mockRejectedValue(reviewErr),
+      },
+    });
+
+    await rebuildEngine.rebuildFromSpeechChunks({
+      lectureId: 'lec_rebuild_warn',
+      lectureTitle: 'Rebuild Warn',
+      glossaryHint: '',
+      settings: SETTINGS,
+      speechChunks: [{ wavBytes: dummyWav, startMs: 0, endMs: 4000 }],
+      getCurrentBlocks: () => rebuiltBlocks,
+      commitOps: (ops) => {
+        rebuiltBlocks = applySanitizedOpsToBlocks('lec_rebuild_warn', rebuiltBlocks, ++rebuiltRev, ops).blocks;
+      },
+      onReviewError,
+    });
+    expect(onReviewError).toHaveBeenCalledWith(reviewErr);
+    expect(rebuiltBlocks).toHaveLength(1);
+
+    // 3. BrowserLiveHostLink & BrowserLiveAdapter: clean stripHeadingMarkdown auto-title + rebuild review warning message
+    const speechPcm = new Float32Array(16_000 * 4);
+    for (let i = 0; i < speechPcm.length; i += 1) {
+      speechPcm[i] = Math.sin((2 * Math.PI * 240 * i) / 16_000) * 0.08;
+    }
+    class FakeDecodeAudioContext {
+      decodeAudioData = vi.fn().mockResolvedValue({
+        sampleRate: 16_000,
+        numberOfChannels: 1,
+        getChannelData: () => speechPcm,
+      });
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+    vi.stubGlobal('window', {
+      AudioContext: FakeDecodeAudioContext,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const speechBlob = makeSpeechWavBlob();
+    const expectedWarnMsg = 'Notes rebuilt from audio, but final organization could not finish.';
+
+    try {
+      const hostStore = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+      const hostCourse = hostStore.saveCourse({ title: 'CS', colorHex: '#2563EB' });
+      const hostLec = hostStore.createLecture(hostCourse.id, 'Session 1');
+      hostStore.updateLecture(hostLec.id, { status: 'COMPLETED', endedAt: Date.now() });
+      await savePcAudioBlob(hostLec.id, speechBlob);
+
+      let shouldFailReview = true;
+      const hostLink = new BrowserLiveHostLink({
+        store: hostStore,
+        aiClient: {
+          testConnection: vi.fn(),
+          completeAudioChunk: vi.fn().mockResolvedValue({
+            rawContent: JSON.stringify({
+              verbatim_heard: 'Thuật toán sắp xếp nhanh có độ phức tạp O(n log n).',
+              no_lecture_content: false,
+              ops: [
+                {
+                  op: 'append_block',
+                  type: 'h1',
+                  content_md: '## ==[blue]Quicksort== **$O(n^2)$** [CLRS](https://example.edu)',
+                },
+              ],
+            }),
+            latencyMs: 10,
+          }),
+          consolidateDrafts: vi.fn(async () => {
+            if (shouldFailReview) throw new Error('503 upstream');
+            return { rawContent: '{"ops":[]}', latencyMs: 10 };
+          }),
+        },
+      });
+      const runtime = createHostRuntime(hostLink);
+      runtime.start();
+      const hostReply = await runtime.submit('notebook.runAssistant', {
+        action: 'rebuild',
+        lectureId: hostLec.id,
+      });
+      expect(hostReply).toMatchObject({ ok: true, data: { ok: true, message: expectedWarnMsg } });
+      expect(hostStore.getLectures().find((l) => l.id === hostLec.id)?.title).toBe(
+        'Quicksort O(n^2) CLRS',
+      );
+
+      // When review succeeds, message stays standard success copy
+      shouldFailReview = false;
+      const okReply = await runtime.submit('notebook.runAssistant', {
+        action: 'rebuild',
+        lectureId: hostLec.id,
+      });
+      expect(okReply).toMatchObject({
+        ok: true,
+        data: { ok: true, message: 'Notes rebuilt from audio.' },
+      });
+      await deletePcAudioBlob(hostLec.id);
+      runtime.dispose();
+
+      const adapterStore = new PcNotebookStore({ storage: makeMemStorage() });
+      const adapterCourse = adapterStore.saveCourse({ title: 'CS', colorHex: '#2563EB' });
+      const adapterLec = adapterStore.createLecture(adapterCourse.id, 'Session 2');
+      adapterStore.updateLecture(adapterLec.id, { status: 'COMPLETED', endedAt: Date.now() });
+      await savePcAudioBlob(adapterLec.id, speechBlob);
+
+      const events: KotlinToWebMessage[] = [];
+      const adapter = new BrowserLiveAdapter({
+        store: adapterStore,
+        aiClient: {
+          testConnection: vi.fn(),
+          completeAudioChunk: vi.fn().mockResolvedValue({
+            rawContent: JSON.stringify({
+              verbatim_heard: 'Định lý cơ bản của đại số tuyến tính.',
+              no_lecture_content: false,
+              ops: [
+                {
+                  op: 'append_block',
+                  type: 'h2',
+                  content_md: '### ==Vector== \\(\\vec{x}\\) [Notes](https://example.edu/lin)',
+                },
+              ],
+            }),
+            latencyMs: 10,
+          }),
+          consolidateDrafts: vi.fn().mockRejectedValue(new Error('503 upstream')),
+        },
+      });
+      adapter.subscribe((msg) => events.push(msg));
+      const adapterOk = await adapter.rebuildLectureFromAudio(adapterLec.id);
+      expect(adapterOk).toBe(true);
+      const toast = events.find(
+        (e): e is Extract<KotlinToWebMessage, { type: 'ExportResult' }> => e.type === 'ExportResult',
+      );
+      expect(toast?.payload.message).toBe(expectedWarnMsg);
+      expect(adapterStore.getLectures().find((l) => l.id === adapterLec.id)?.title).toBe(
+        'Vector x Notes',
+      );
+      await deletePcAudioBlob(adapterLec.id);
+      adapter.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

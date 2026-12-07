@@ -1,5 +1,6 @@
 import {
   exportPcLectureMarkdown,
+  stripHeadingMarkdown,
   type NoteCapturePreferences,
 } from '../shared/noteFormatting';
 import { validateImportedAudioFile } from './audioImportValidation';
@@ -1256,6 +1257,7 @@ export class BrowserLiveHostLink implements HostLink {
       this.emitNotebookReset();
 
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
+      let reviewFailed = false;
       await this.synthesis.rebuildFromSpeechChunks({
         lectureId,
         lectureTitle: lecture.title,
@@ -1268,10 +1270,18 @@ export class BrowserLiveHostLink implements HostLink {
         onPendingChunksChange: (pendingChunks) => {
           this.emitCapturePendingDelta(pendingChunks);
         },
+        onReviewError: () => {
+          reviewFailed = true;
+        },
         isCancelled: () => this.disposed,
       });
 
-      return { ok: true, message: 'Notes rebuilt from audio.' };
+      return {
+        ok: true,
+        message: reviewFailed
+          ? 'Notes rebuilt from audio, but final organization could not finish.'
+          : 'Notes rebuilt from audio.',
+      };
     } finally {
       this.consolidating = false;
       this.emitCapturePendingDelta();
@@ -1532,13 +1542,7 @@ export class BrowserLiveHostLink implements HostLink {
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
     if (lecture && /^Session \d+$/i.test(lecture.title.trim())) {
       const headingMd = inferHeadingTitleCandidate(existing, ops);
-      const cleanTitle =
-        headingMd
-          ?.replace(/\$\$?([^$]+)\$\$?/g, '$1')
-          .replace(/[*_`~#]+/g, '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 72) ?? '';
+      const cleanTitle = headingMd ? stripHeadingMarkdown(headingMd).slice(0, 72).trim() : '';
       if (cleanTitle.length >= 3) {
         this.store.updateLecture(lectureId, { title: cleanTitle });
         this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });

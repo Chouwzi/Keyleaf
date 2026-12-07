@@ -1,5 +1,6 @@
 import {
   FRACTIONAL_INDEX_MID_CHAR,
+  FRACTIONAL_INDEX_SOFT_MAX_LENGTH,
   FractionalIndex,
 } from '../shared/fractionalIndex';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
@@ -96,8 +97,19 @@ export function nextFractionalSortKey(lastKey: string | null): string {
   return FractionalIndex.between(lastKey, null) ?? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`;
 }
 
-export function betweenSortKey(afterKey: string, beforeKey: string | null): string {
+export function betweenSortKey(afterKey: string | null, beforeKey: string | null): string {
   if (!beforeKey) return nextFractionalSortKey(afterKey);
+  if (!afterKey) {
+    return (
+      FractionalIndex.between(null, beforeKey) ??
+      FractionalIndex.between(
+        null,
+        beforeKey,
+        Math.max(FRACTIONAL_INDEX_SOFT_MAX_LENGTH, beforeKey.length + 2),
+      ) ??
+      `0${FRACTIONAL_INDEX_MID_CHAR}`
+    );
+  }
   return (
     FractionalIndex.between(afterKey, beforeKey) ??
     FractionalIndex.between(afterKey, null) ??
@@ -920,8 +932,17 @@ export class NotebookStore {
                 ? betweenSortKey(current[idx]!.sortKey, current[idx + 1]?.sortKey ?? null)
                 : nextFractionalSortKey(current[current.length - 1]?.sortKey ?? null);
           const inserted: NoteBlock = { ...delta.block, sortKey };
-          if (idx >= 0) current.splice(idx + 1, 0, inserted);
-          else current.push(inserted);
+          if (idx >= 0) {
+            current.splice(idx + 1, 0, inserted);
+          } else if (
+            delta.afterBlockId == null &&
+            current.length > 0 &&
+            inserted.sortKey < current[0]!.sortKey
+          ) {
+            current.unshift(inserted);
+          } else {
+            current.push(inserted);
+          }
           if (inserted.status === 'user_locked') lockedIds.add(inserted.id);
           applied.push({ ...delta, block: inserted });
           break;
