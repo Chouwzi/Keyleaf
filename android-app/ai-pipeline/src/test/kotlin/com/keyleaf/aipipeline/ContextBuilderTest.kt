@@ -225,6 +225,52 @@ class ContextBuilderTest {
         assertFalse(payload.contains("b4"))
     }
 
+    @Test
+    fun emitsEmptyOutlineHintAndBlocksSinceHeadingCueWhenThresholdReached() {
+        val threeParagraphs = (1..3).map { i ->
+            block("p$i", BlockType.PARAGRAPH, "Paragraph $i", startMs = i * 1000L)
+        }
+        val resShort = builder.buildLiveUserContext(threeParagraphs, emptyList(), 4_000L, 6_000L)
+        assertTrue(
+            resShort.userContext.contains("OUTLINE: (none"),
+            "Empty outline hint missing:\n${resShort.userContext}",
+        )
+        assertFalse(
+            resShort.userContext.contains("BLOCKS_SINCE_HEADING:"),
+            "BLOCKS_SINCE_HEADING must not be emitted below 5:\n${resShort.userContext}",
+        )
+
+        val headingWithHashes = listOf(
+            block("h1", BlockType.H2, "## Algorithms", startMs = 0L),
+        ) + (1..5).map { i ->
+            block("b$i", BlockType.PARAGRAPH, "Point $i", startMs = i * 1000L)
+        }
+        val resLong = builder.buildLiveUserContext(headingWithHashes, emptyList(), 6_000L, 8_000L)
+        assertTrue(
+            resLong.userContext.contains("BLOCKS_SINCE_HEADING: 5"),
+            "BLOCKS_SINCE_HEADING: 5 missing:\n${resLong.userContext}",
+        )
+        assertTrue(
+            resLong.userContext.contains("- [h1] h2: Algorithms"),
+            "Outline must strip duplicate leading #:\n${resLong.userContext}",
+        )
+        assertFalse(resLong.userContext.contains("h2: ##"))
+    }
+
+    @Test
+    fun liveAndConsolidationPromptsIncludeHeadingSubBulletAndNumberedGuidance() {
+        val live = builder.buildLiveSystemPrompt("")
+        assertTrue(live.contains("BLOCKS_SINCE_HEADING"), "Live prompt missing heading cadence cue")
+        assertTrue(live.contains("  - "), "Live prompt missing 2-space sub-bullet example")
+        assertTrue(live.contains("1. "), "Live prompt missing grouped numbered list guidance")
+
+        val consolidation = builder.buildConsolidationSystemPrompt("")
+        assertTrue(consolidation.contains("insert_after"), "Consolidation prompt missing insert_after")
+        assertTrue(consolidation.contains("after_id"), "Consolidation prompt missing after_id")
+        assertTrue(consolidation.contains("  - "), "Consolidation prompt missing 2-space sub-bullet guidance")
+        assertTrue(consolidation.contains("numbered"), "Consolidation prompt missing numbered merge guidance")
+    }
+
     private fun block(
         id: String,
         type: BlockType,

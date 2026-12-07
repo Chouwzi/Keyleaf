@@ -44,6 +44,7 @@ RULES:
 3. If open_construct: true is set in the context, prefer "append_lines" targeting open_construct_target_id to continue the unfinished code/math/fence block instead of starting a new block. Never modify blocks marked user_locked.
 4. Only use "retract_block" (optionally with "replacement") when the speaker genuinely corrects or retracts an earlier statement.
 5. Keep terminology spelling consistent across the entire session (e.g. in Vietnamese math, always write "vectơ" consistently instead of mixing "vectơ" and "vector"). Group short algebraic steps of the same derivation together instead of splitting every trivial step into separate single-line bullets, and use standalone "math" blocks (or \dfrac) for multi-story fractions so formulas remain legible.
+6. Headings & Lists: Start with h1/h2 when OUTLINE is empty, and emit real h2/h3 headings on topic shifts or when BLOCKS_SINCE_HEADING >= 5 (never bold-only bullet pseudo-headings, and never prefix heading content_md with #). Use 2-space indented sub-bullets ("  - detail") for supporting points or examples inside bullets/steps. Group consecutive numbered steps into ONE "numbered" block ("1. ...\n2. ...") or continue a draft numbered block via "append_lines" instead of emitting separate 1. blocks.
 
 CANONICAL OUTPUT JSON SCHEMA (strictly JSON, no extra prose):
 {
@@ -80,12 +81,23 @@ CANONICAL OUTPUT JSON SCHEMA (strictly JSON, no extra prose):
         val lastActive = activeBlocks.lastOrNull()
         val openConstruct = lastActive != null && isOpenConstruct(lastActive)
         val openTargetId = if (openConstruct) lastActive.id else null
+        val lastHeadingIndex = activeBlocks.indexOfLast {
+            it.type == BlockType.H1 || it.type == BlockType.H2 || it.type == BlockType.H3
+        }
+        val blocksSinceHeading = if (lastHeadingIndex < 0) {
+            activeBlocks.size
+        } else {
+            activeBlocks.size - 1 - lastHeadingIndex
+        }
 
         val header = buildString {
             appendLine("CLIP_WINDOW_MS: ${chunkStartMs.coerceAtLeast(0L)}..${chunkEndMs.coerceAtLeast(chunkStartMs.coerceAtLeast(0L))}")
             appendLine("open_construct: $openConstruct")
             if (openTargetId != null) {
                 appendLine("open_construct_target_id: $openTargetId")
+            }
+            if (blocksSinceHeading >= BLOCKS_SINCE_HEADING_THRESHOLD) {
+                appendLine("BLOCKS_SINCE_HEADING: $blocksSinceHeading")
             }
         }
 
@@ -127,13 +139,18 @@ CANONICAL OUTPUT JSON SCHEMA (strictly JSON, no extra prose):
         return """
 You are consolidating draft lecture notes into clean, well-structured, accurate final notes.
 Only modify or replace the provided DRAFT blocks. Preserve all technical formulas, Big-O bounds, numbers, code, and bilingual Vietnamese/English terms.
+Structure rules:
+- Add real h1/h2/h3 headings for missing section boundaries (never prefix heading content_md with #; use insert_after anchored to a draft_blocks id or update pseudo-heading bullets).
+- Use 2-space indented sub-bullets ("  - detail") for hierarchical supporting details and examples.
+- Merge consecutive fragmented single-step "numbered" blocks into one multi-line "numbered" block ("1. ...\n2. ...") via update_block + retract_block on absorbed duplicates.
 Promote cleaned blocks to "target_status": "stable".
 Return strictly JSON matching:
 {
   "ops": [
     {
-      "op": "update_block | retract_block | append_lines",
+      "op": "update_block | retract_block | append_lines | insert_after",
       "target_id": "<exact id from draft_blocks>",
+      "after_id": "<exact anchor id from draft_blocks for insert_after>",
       "type": "optional block type",
       "content_md": "cleaned markdown",
       "target_status": "stable"
@@ -172,10 +189,15 @@ $hintSection""".trimIndent()
         val headings = activeBlocks.filter {
             it.type == BlockType.H1 || it.type == BlockType.H2 || it.type == BlockType.H3
         }
-        if (headings.isEmpty()) return ""
+        if (headings.isEmpty()) return "OUTLINE: (none — start with h1/h2)"
 
         val lines = headings.map { b ->
-            val title = b.contentMd.replace('\n', ' ').trim().take(80)
+            val title = b.contentMd
+                .trim()
+                .replace(LEADING_HEADING_HASH_REGEX, "")
+                .replace('\n', ' ')
+                .trim()
+                .take(80)
             "- [${b.id}] ${b.type.wireName}: $title"
         }
 
@@ -266,6 +288,8 @@ $hintSection""".trimIndent()
         const val MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * CHARS_PER_TOKEN
         const val MAX_OUTLINE_CHARS = 900
         const val MAX_SINGLE_TRANSCRIPT_CHARS = 300
+        const val BLOCKS_SINCE_HEADING_THRESHOLD = 5
+        private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}\\s+")
 
         internal fun isOpenConstruct(block: NoteBlock): Boolean {
             val text = block.contentMd

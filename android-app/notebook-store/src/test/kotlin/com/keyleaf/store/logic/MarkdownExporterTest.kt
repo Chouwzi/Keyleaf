@@ -152,4 +152,107 @@ class MarkdownExporterTest {
         assertFalse(md.contains("```kotlin\n```\nx = 1"))
         assertFalse(md.contains("ignored"))
     }
+
+    @Test
+    fun stripsLeadingHashesFromHeadingsWithoutDuplication() {
+        val blocks = listOf(
+            block("h1", "a1", BlockType.H1, "# Intro"),
+            block("h2", "a2", BlockType.H2, "## Details"),
+            block("h3", "a3", BlockType.H3, "### Edge Cases"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("# Intro"))
+        assertTrue(md.contains("## Details"))
+        assertTrue(md.contains("### Edge Cases"))
+        assertFalse(md.contains("# #"))
+        assertFalse(md.contains("## ##"))
+        assertFalse(md.contains("### ###"))
+    }
+
+    @Test
+    fun exportsNestedMixedListsMultiLineBareBulletsAndDepthCapCleanly() {
+        val deepBullet = listOf(
+            "- L1",
+            "  - L2",
+            "    - L3",
+            "      - L4",
+            "        - L5",
+            "          - L6",
+            "            - L7",
+        ).joinToString("\n")
+        val blocks = listOf(
+            block(
+                "b1",
+                "a1",
+                BlockType.BULLET,
+                "- Parent\n  - Child A\n    - Grandchild\n  - Child B\n- Sibling",
+            ),
+            block(
+                "b2",
+                "a2",
+                BlockType.BULLET,
+                "Alpha\nBeta",
+            ),
+            block(
+                "b3",
+                "a3",
+                BlockType.BULLET,
+                "• Unicode parent\n    • Deep child\n  • Mid child",
+            ),
+            block(
+                "b4",
+                "a4",
+                BlockType.NUMBERED,
+                "1) Step one\n  - Sub-bullet note\n  - Second note\n2) Step two",
+            ),
+            block("b5", "a5", BlockType.BULLET, deepBullet),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(
+            md.contains("- Parent\n  - Child A\n    - Grandchild\n  - Child B\n- Sibling"),
+            "Nested bullet hierarchy corrupted:\n$md",
+        )
+        assertTrue(
+            md.contains("- Alpha\n- Beta"),
+            "Multi-line bare bullets must export as sibling bullets:\n$md",
+        )
+        assertTrue(
+            md.contains("- Unicode parent\n  - Deep child\n  - Mid child"),
+            "Unicode bullets and dedent-to-intermediate failed:\n$md",
+        )
+        assertTrue(
+            md.contains("1. Step one\n  - Sub-bullet note\n  - Second note\n2. Step two"),
+            "Mixed ordered + nested bullet failed:\n$md",
+        )
+        // Depth 7 clamped at MAX_LIST_NESTING_DEPTH = 6 (max indent = 5 * 2 = 10 spaces)
+        assertTrue(
+            md.contains("          - L6\n          - L7"),
+            "Depth cap at 6 not enforced:\n$md",
+        )
+    }
+
+    @Test
+    fun continuesNumberedListsAcrossConsecutiveBlocksAndResetsAfterHeading() {
+        val blocks = listOf(
+            block("n1", "a1", BlockType.NUMBERED, "1. Init\n2. Parse"),
+            block("n2", "a2", BlockType.NUMBERED, "1. Verify\n  - Check bounds"),
+            block("n3", "a3", BlockType.NUMBERED, "1. Emit"),
+            block("h2", "a4", BlockType.H2, "## Next Section"),
+            block("n4", "a5", BlockType.NUMBERED, "4. Resume from four"),
+            block("n5", "a6", BlockType.NUMBERED, "1. Continue to five"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("1. Init\n2. Parse"), "First numbered block failed:\n$md")
+        assertTrue(md.contains("3. Verify\n  - Check bounds"), "Continuous numbering after multi-item block failed:\n$md")
+        assertTrue(md.contains("4. Emit"), "Nested sub-bullet must not inflate top-level numbering:\n$md")
+        assertTrue(md.contains("## Next Section"), "Heading failed:\n$md")
+        assertTrue(md.contains("4. Resume from four"), "Explicit non-1 start after heading failed:\n$md")
+        assertTrue(md.contains("5. Continue to five"), "Continuation after explicit start failed:\n$md")
+    }
 }
