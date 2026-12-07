@@ -233,7 +233,7 @@ export class PcAiClient implements PcAiClientLike {
       }
       if (
         proxyRes &&
-        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-voicenote-proxy') === '1')
+        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
       ) {
         return proxyRes;
       }

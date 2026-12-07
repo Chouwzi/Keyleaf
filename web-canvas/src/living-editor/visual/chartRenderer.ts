@@ -862,7 +862,7 @@ function parseSeriesPoints(
 
 function validateChartSpec(parsed: unknown): { ok: true; spec: ChartSpec } | { ok: false; error: string } {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { ok: false, error: 'Chart specification must be a JSON object' };
+    return { ok: false, error: 'Chart data must be a structured chart definition' };
   }
   const obj = parsed as Record<string, unknown>;
   if (typeof obj.chartType !== 'string' || !VALID_CHART_TYPES.has(obj.chartType)) {
@@ -938,7 +938,7 @@ export function renderChartSpecToSvg(
   try {
     parsed = JSON.parse(stripJsonFences(rawJson));
   } catch {
-    return { ok: false, error: 'Malformed chart JSON' };
+    return { ok: false, error: 'Chart data format is invalid' };
   }
   const validated = validateChartSpec(parsed);
   if (!validated.ok) return validated;

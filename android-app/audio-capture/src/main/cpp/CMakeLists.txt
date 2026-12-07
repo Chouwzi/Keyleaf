@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(voicenote_opus LANGUAGES C CXX)
+project(keyleaf_opus LANGUAGES C CXX)
 
 set(OPUS_SOURCE_DIR "" CACHE PATH "Optional local path to xiph/opus v1.5.2 source")
 
@@ -26,6 +26,6 @@ else()
     FetchContent_MakeAvailable(opus)
 endif()
 
-add_library(voicenote_opus SHARED opus_jni.cpp)
-target_link_options(voicenote_opus PRIVATE "-Wl,-z,max-page-size=16384")
-target_link_libraries(voicenote_opus PRIVATE opus log)
+add_library(keyleaf_opus SHARED opus_jni.cpp)
+target_link_options(keyleaf_opus PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_libraries(keyleaf_opus PRIVATE opus log)

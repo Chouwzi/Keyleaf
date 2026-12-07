@@ -2,29 +2,52 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  INITIAL_CAPTURE_PROJECTION,
+  INITIAL_DOCUMENT_PROJECTION,
+  INITIAL_VAULT_PROJECTION,
+  InMemoryHostLink,
+  type HostLink,
+  type HostRuntime,
+  type HostToWebFrame,
+  type IntentRequest,
+  type NoteBlock,
+} from '../bridge-client';
 import { sanitizePlainError, SettingsDialog, WorkspaceShell } from './index';
+import {
+  ANCHOR_STORAGE_KEY,
+  LEGACY_ANCHOR_STORAGE_KEY,
+  readSavedAnchor,
+  useScrollAnchorSession,
+  writeSavedAnchor,
+} from './useScrollAnchorSession';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let bridge: NativeBridge | null = null;
+let runtime: HostRuntime | null = null;
 
-function mountShell(seedDemo = false): { el: HTMLElement; bridge: NativeBridge } {
-  const adapter = new BrowserMockAdapter({
+function mountShell(seedDemo = false): { el: HTMLElement; runtime: HostRuntime; link: InMemoryHostLink } {
+  const link = new InMemoryHostLink({
     targetWindow: window,
     autoInstallHook: true,
     seedDemo,
   });
-  bridge = new NativeBridge(adapter);
+  runtime = createHostRuntime(link);
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(<WorkspaceShell bridge={bridge!} />);
+    root!.render(
+      <HostRuntimeProvider runtime={runtime!}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
   });
-  return { el: container, bridge };
+  return { el: container, runtime, link };
 }
 
 afterEach(() => {
@@ -34,15 +57,16 @@ afterEach(() => {
     });
     root = null;
   }
-  bridge?.dispose();
-  bridge = null;
+  runtime?.dispose();
+  runtime = null;
   if (container) {
     container.remove();
     container = null;
   }
   document.body.innerHTML = '';
+  sessionStorage.clear();
   vi.useRealTimers();
-  delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+  delete (window as unknown as Record<string, unknown>).__keyleafMock;
 });
 
 describe('workspace-views Flows A–F & UX safeguards', () => {
@@ -132,12 +156,12 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: {
+        __keyleafMock: {
           setOfflineQueue: (pending: number, online?: boolean) => void;
           setMicSilenced: (silenced: boolean) => void;
         };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     // Syncing queue online
     act(() => {
@@ -261,7 +285,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     );
     expect(
       sanitizePlainError(
-        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.voicenote.Main.run(Main.kt:10)',
+        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.keyleaf.Main.run(Main.kt:10)',
       ),
     ).toBe('Could not reach server. Check the address or Wi-Fi.');
     expect(sanitizePlainError('Unexpected EOF from upstream server')).toBe(
@@ -291,17 +315,17 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       } as unknown as Animation;
     });
 
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
-    const current = b.getSnapshot();
+    const current = rt.read().document;
     const lecId = current.activeLectureId!;
     const rev = current.revision;
 
@@ -438,18 +462,18 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
     ] as unknown as DOMRectList);
 
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
-    const snap = b.getSnapshot();
+    const snap = rt.read().document;
     const lecId = snap.activeLectureId!;
     const targetId = snap.blocks[1]!.id;
 
@@ -554,9 +578,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -685,9 +709,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
       id,
@@ -867,9 +891,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const pushState = (
       lectureId: string,
@@ -1051,9 +1075,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -1140,9 +1164,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -1244,16 +1268,35 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(el.querySelector('[aria-label="Live audio text"]')).toBeNull();
   });
 
-  it('does not emit SearchQuery on whitespace-only sidebar search input and renders failed file ExportResult message verbatim', async () => {
+  it('does not emit notebook.search on whitespace-only sidebar search input and renders failed file ExportResult message verbatim', async () => {
     vi.useFakeTimers();
-    const sent: unknown[] = [];
-    const transport = {
-      send: (msg: unknown) => sent.push(msg),
-      subscribe: (listener: (msg: unknown) => void) => {
+    const sent: IntentRequest[] = [];
+    const customLink: HostLink = {
+      send: (frame: IntentRequest) => sent.push(frame),
+      subscribe: (listener: (frame: HostToWebFrame) => void) => {
         setTimeout(() => {
           listener({
-            type: 'HydrateState',
-            payload: {
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'vault',
+            patch: { ...INITIAL_VAULT_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'capture',
+            patch: { ...INITIAL_CAPTURE_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'notebook',
+            revision: 1,
+            patch: {
+              ...INITIAL_DOCUMENT_PROJECTION,
               courses: [
                 {
                   id: 'c_1',
@@ -1280,34 +1323,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
               activeLectureId: 'l_1',
               blocks: [],
               revision: 1,
-              theme: 'light',
-              settings: {
-                baseUrl: 'http://127.0.0.1:8045/v1',
-                apiKey: 'sk-test',
-                liveModel: 'gemini-4-hydrogen-low',
-                consolidatorModel: 'gemini-4-hydrogen-medium',
-                cfAccessClientId: '',
-                cfAccessClientSecret: '',
-                theme: 'light',
-              },
-              audioStatus: {
-                lectureId: null,
-                captureState: 'IDLE',
-                elapsedMs: 0,
-                rmsDb: -60,
-                pendingChunks: 0,
-                isSilenced: false,
-              },
-              permissions: {
-                microphoneGranted: true,
-                notificationsGranted: true,
-                batteryUnrestricted: true,
-              },
             },
           });
           listener({
-            type: 'ExportResult',
-            payload: {
+            frame: 'intent_res',
+            intentId: 'exp_file_fail',
+            ok: true,
+            data: {
               ok: false,
               mode: 'file',
               message: 'Could not save note file. Please try again.',
@@ -1318,12 +1340,16 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       },
     };
 
-    const customBridge = new NativeBridge(transport as never);
+    const customRuntime = createHostRuntime(customLink);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(<WorkspaceShell bridge={customBridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={customRuntime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
     });
     await act(async () => {
       vi.advanceTimersByTime(10);
@@ -1340,22 +1366,41 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       vi.advanceTimersByTime(250);
     });
 
-    expect(sent.some((m) => (m as { type?: string }).type === 'SearchQuery')).toBe(false);
-    customBridge.dispose();
+    expect(sent.some((m) => m.op === 'notebook.search')).toBe(false);
+    customRuntime.dispose();
   });
 
-  it('does not clobber #sidebar-search back to "b" when typing "b " then clearing to "" inside 180ms debounce as stale SearchResults("b") arrives', async () => {
+  it('does not clobber #sidebar-search back to "b" when typing "b " then clearing to "" inside 180ms debounce as stale search delta ("b") arrives', async () => {
     vi.useFakeTimers();
-    const sent: unknown[] = [];
-    let emitKotlin: ((msg: unknown) => void) | null = null;
-    const transport = {
-      send: (msg: unknown) => sent.push(msg),
-      subscribe: (listener: (msg: unknown) => void) => {
-        emitKotlin = listener;
+    const sent: IntentRequest[] = [];
+    let emitFrame: ((frame: HostToWebFrame) => void) | null = null;
+    const customLink: HostLink = {
+      send: (frame: IntentRequest) => sent.push(frame),
+      subscribe: (listener: (frame: HostToWebFrame) => void) => {
+        emitFrame = listener;
         setTimeout(() => {
           listener({
-            type: 'HydrateState',
-            payload: {
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'vault',
+            patch: { ...INITIAL_VAULT_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'capture',
+            patch: { ...INITIAL_CAPTURE_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'notebook',
+            revision: 1,
+            patch: {
+              ...INITIAL_DOCUMENT_PROJECTION,
               courses: [
                 {
                   id: 'c_1',
@@ -1382,29 +1427,6 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
               activeLectureId: 'l_1',
               blocks: [],
               revision: 1,
-              theme: 'light',
-              settings: {
-                baseUrl: 'http://127.0.0.1:8045/v1',
-                apiKey: 'sk-test',
-                liveModel: 'gemini-4-hydrogen-low',
-                consolidatorModel: 'gemini-4-hydrogen-medium',
-                cfAccessClientId: '',
-                cfAccessClientSecret: '',
-                theme: 'light',
-              },
-              audioStatus: {
-                lectureId: null,
-                captureState: 'IDLE',
-                elapsedMs: 0,
-                rmsDb: -60,
-                pendingChunks: 0,
-                isSilenced: false,
-              },
-              permissions: {
-                microphoneGranted: true,
-                notificationsGranted: true,
-                batteryUnrestricted: true,
-              },
             },
           });
         }, 0);
@@ -1412,12 +1434,16 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       },
     };
 
-    const customBridge = new NativeBridge(transport as never);
+    const customRuntime = createHostRuntime(customLink);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(<WorkspaceShell bridge={customBridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={customRuntime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
     });
     await act(async () => {
       vi.advanceTimersByTime(10);
@@ -1438,13 +1464,19 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       courseId: 'c_1',
       lectureTitle: 'Lec 1',
       courseTitle: 'Algorithms',
-      blockType: 'paragraph',
+      blockType: 'paragraph' as const,
       snippet: 'Binary search tree',
       audioStartMs: 1000,
       rank: -1,
     };
     await act(async () => {
-      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'notebook',
+        patch: { searchQuery: 'b', searchHits: [hit] },
+      });
     });
     expect(container.textContent).toContain('Binary search tree');
 
@@ -1457,17 +1489,23 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       searchInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    // Stale SearchResults({ query: 'b', hits: [hit] }) arrives
+    // Stale search delta ({ searchQuery: 'b', searchHits: [hit] }) arrives
     await act(async () => {
-      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'notebook',
+        patch: { searchQuery: 'b', searchHits: [hit] },
+      });
       vi.advanceTimersByTime(250);
     });
 
     expect(searchInput.value).toBe('');
-    expect(customBridge.getSnapshot().searchQuery).toBe('');
-    expect(customBridge.getSnapshot().searchHits).toEqual([]);
+    expect(customRuntime.read().document.searchQuery).toBe('');
+    expect(customRuntime.read().document.searchHits).toEqual([]);
     expect(container.textContent).toContain('Algorithms');
-    customBridge.dispose();
+    customRuntime.dispose();
   });
 
   it('compact (<960px) sidebar auto-closes when selecting an empty course so Start Lecture is clickable in 2 taps, but stays open for a course with lectures', async () => {
@@ -1485,8 +1523,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       })),
     });
 
-    const sent: unknown[] = [];
-    let emitKotlin: ((msg: unknown) => void) | null = null;
+    const sent: IntentRequest[] = [];
+    let emitFrame: ((frame: HostToWebFrame) => void) | null = null;
+    let docGen = 0;
     const cWithLec = {
       id: 'c_with_lec',
       title: 'Data Structures',
@@ -1513,45 +1552,41 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       audioPath: '',
       status: 'COMPLETED' as const,
     };
-    const basePayload = {
+    const baseDoc = {
+      ...INITIAL_DOCUMENT_PROJECTION,
       courses: [cWithLec, cEmpty],
       lectures: [lec1],
       blocks: [],
       revision: 1,
-      theme: 'light' as const,
-      settings: {
-        baseUrl: 'http://127.0.0.1:8045/v1',
-        apiKey: 'sk-test',
-        liveModel: 'gemini-4-hydrogen-low',
-        consolidatorModel: 'gemini-4-hydrogen-medium',
-        cfAccessClientId: '',
-        cfAccessClientSecret: '',
-        theme: 'light' as const,
-      },
-      audioStatus: {
-        lectureId: null,
-        captureState: 'IDLE' as const,
-        elapsedMs: 0,
-        rmsDb: -60,
-        pendingChunks: 0,
-        isSilenced: false,
-      },
-      permissions: {
-        microphoneGranted: true,
-        notificationsGranted: true,
-        batteryUnrestricted: true,
-      },
     };
 
-    const transport = {
-      send: (msg: unknown) => sent.push(msg),
-      subscribe: (listener: (msg: unknown) => void) => {
-        emitKotlin = listener;
+    const customLink: HostLink = {
+      send: (frame: IntentRequest) => sent.push(frame),
+      subscribe: (listener: (frame: HostToWebFrame) => void) => {
+        emitFrame = listener;
         queueMicrotask(() => {
           listener({
-            type: 'HydrateState',
-            payload: {
-              ...basePayload,
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'vault',
+            patch: { ...INITIAL_VAULT_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'capture',
+            patch: { ...INITIAL_CAPTURE_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: ++docGen,
+            domain: 'notebook',
+            revision: 1,
+            patch: {
+              ...baseDoc,
               activeCourseId: cEmpty.id,
               activeLectureId: null,
             },
@@ -1561,12 +1596,16 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       },
     };
 
-    const customBridge = new NativeBridge(transport as never);
+    const customRuntime = createHostRuntime(customLink);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root!.render(<WorkspaceShell bridge={customBridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={customRuntime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
       await Promise.resolve();
     });
 
@@ -1583,10 +1622,14 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     ) as HTMLButtonElement;
     await act(async () => {
       courseWithLecBtn.click();
-      emitKotlin?.({
-        type: 'HydrateState',
-        payload: {
-          ...basePayload,
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: ++docGen,
+        domain: 'notebook',
+        revision: 1,
+        patch: {
+          ...baseDoc,
           activeCourseId: cWithLec.id,
           activeLectureId: lec1.id,
         },
@@ -1600,10 +1643,14 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     ) as HTMLButtonElement;
     await act(async () => {
       emptyCourseBtn.click();
-      emitKotlin?.({
-        type: 'HydrateState',
-        payload: {
-          ...basePayload,
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: ++docGen,
+        domain: 'notebook',
+        revision: 1,
+        patch: {
+          ...baseDoc,
           activeCourseId: cEmpty.id,
           activeLectureId: null,
         },
@@ -1620,27 +1667,29 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(sent).toContainEqual(
       expect.objectContaining({
-        type: 'StartLecture',
+        frame: 'intent_req',
+        domain: 'capture',
+        op: 'capture.start',
         payload: expect.objectContaining({ courseId: cEmpty.id }),
       }),
     );
 
-    customBridge.dispose();
+    customRuntime.dispose();
   });
 
   it('shows AudioPlayerBar and hides TranscriptStrip when PlaybackProgress arrives during active RECORDING', async () => {
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
-    const snap = b.getSnapshot();
+    const snap = rt.read().document;
     const lecId = snap.activeLectureId!;
 
     await act(async () => {
@@ -1695,7 +1744,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
   it('closes AudioPlayerBar and reveals TranscriptStrip immediately when StartLecture is triggered while playing back an existing lecture', async () => {
     vi.useFakeTimers();
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
@@ -1706,7 +1755,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       tsBtn.click();
     });
 
-    expect(b.getSnapshot().playback.lectureId).toBe('lec_avl');
+    expect(rt.read().playback.lectureId).toBe('lec_avl');
     expect(el.querySelector('[aria-label="Audio player"]')).not.toBeNull();
 
     const startBtn = Array.from(el.querySelectorAll('button')).find((btn) =>
@@ -1718,8 +1767,8 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       startBtn.click();
     });
 
-    expect(b.getSnapshot().audioStatus.captureState).toBe('RECORDING');
-    expect(b.getSnapshot().playback.lectureId).toBeNull();
+    expect(rt.read().capture.captureState).toBe('RECORDING');
+    expect(rt.read().playback.lectureId).toBeNull();
     expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
     expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
   });
@@ -1735,9 +1784,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const targetBlocks = Array.from({ length: 35 }, (_, idx) => ({
       id: `blk_target_${idx}`,
@@ -2100,5 +2149,200 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
         clearCfAccessSecret: true,
       }),
     );
+  });
+
+  it('useScrollAnchorSession debounces notebook.saveAnchor at 300ms, persists across reload, cancels on stop/delete/course/empty, and migrates legacy anchor key', () => {
+    vi.useFakeTimers();
+    sessionStorage.clear();
+
+    // 1. Legacy key migration on first read
+    sessionStorage.setItem(
+      LEGACY_ANCHOR_STORAGE_KEY,
+      JSON.stringify({ lectureId: 'l_legacy', blockId: 'b_legacy' }),
+    );
+    expect(readSavedAnchor()).toEqual({ lectureId: 'l_legacy', blockId: 'b_legacy' });
+    expect(sessionStorage.getItem(ANCHOR_STORAGE_KEY)).toBe(
+      JSON.stringify({ lectureId: 'l_legacy', blockId: 'b_legacy' }),
+    );
+    expect(sessionStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY)).toBeNull();
+    sessionStorage.clear();
+
+    const makeAnchorBlock = (id: string, lectureId = 'l_1'): NoteBlock => ({
+      id,
+      lectureId,
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: `Block ${id}`,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    });
+
+    const mountAnchorHarness = (opts: {
+      link: HostLink;
+      hydrated: boolean;
+      generation: number;
+      activeLectureId: string | null;
+      blocks: NoteBlock[];
+    }) => {
+      const rt = createHostRuntime(opts.link);
+      let latest!: ReturnType<typeof useScrollAnchorSession>;
+      function Harness(props: {
+        hydrated: boolean;
+        generation: number;
+        activeLectureId: string | null;
+        blocks: NoteBlock[];
+      }) {
+        latest = useScrollAnchorSession({
+          runtime: rt,
+          hydrated: props.hydrated,
+          generation: props.generation,
+          activeLectureId: props.activeLectureId,
+          blocks: props.blocks,
+        });
+        return null;
+      }
+      const el = document.createElement('div');
+      document.body.appendChild(el);
+      const r = createRoot(el);
+      const renderHarness = (next: {
+        hydrated: boolean;
+        generation: number;
+        activeLectureId: string | null;
+        blocks: NoteBlock[];
+      }) => {
+        act(() => {
+          r.render(<Harness {...next} />);
+        });
+      };
+      renderHarness(opts);
+      return {
+        runtime: rt,
+        getApi: () => latest,
+        renderHarness,
+        unmount: () => {
+          act(() => r.unmount());
+          el.remove();
+          rt.dispose();
+        },
+      };
+    };
+
+    const makeRecordingLink = () => {
+      const sent: IntentRequest[] = [];
+      const link: HostLink = {
+        send: (frame) => sent.push(frame),
+        subscribe: () => () => {},
+      };
+      return { link, sent };
+    };
+
+    // 2. Debounces saveAnchor at 300ms, persists in sessionStorage, sends anchorBlockId on reload, and restores
+    const rec1 = makeRecordingLink();
+    const h1 = mountAnchorHarness({
+      link: rec1.link,
+      hydrated: true,
+      generation: 1,
+      activeLectureId: 'l_1',
+      blocks: [makeAnchorBlock('b_1'), makeAnchorBlock('b_2')],
+    });
+    h1.runtime.start(h1.getApi().prepareStartAnchor());
+    expect(rec1.sent[0]).toMatchObject({ op: 'notebook.ready', payload: { anchorBlockId: null } });
+
+    h1.getApi().handleSaveAnchor('l_1', 'b_1');
+    h1.getApi().handleSaveAnchor('l_1', 'b_2');
+    expect(rec1.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(0);
+    vi.advanceTimersByTime(300);
+    expect(rec1.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(1);
+    expect(rec1.sent.filter((m) => m.op === 'notebook.saveAnchor')[0]?.payload).toEqual({
+      lectureId: 'l_1',
+      blockId: 'b_2',
+    });
+    h1.unmount();
+
+    // Simulate reload with fresh runtime -> sends anchorBlockId='b_2' and surfaces restoreAnchorBlockId
+    const rec2 = makeRecordingLink();
+    const h2 = mountAnchorHarness({
+      link: rec2.link,
+      hydrated: false,
+      generation: 0,
+      activeLectureId: null,
+      blocks: [],
+    });
+    h2.runtime.start(h2.getApi().prepareStartAnchor());
+    expect(rec2.sent[0]).toMatchObject({ op: 'notebook.ready', payload: { anchorBlockId: 'b_2' } });
+    h2.renderHarness({
+      hydrated: true,
+      generation: 1,
+      activeLectureId: 'l_1',
+      blocks: [makeAnchorBlock('b_1'), makeAnchorBlock('b_2')],
+    });
+    expect(h2.getApi().restoreAnchorBlockId).toBe('b_2');
+    act(() => {
+      h2.getApi().handleAnchorRestored();
+    });
+    expect(h2.getApi().restoreAnchorBlockId).toBeNull();
+
+    // 3. clearAnchorForLecture (stop/delete) cancels pending 300ms timer and clears saved anchor
+    h2.getApi().handleSaveAnchor('l_1', 'b_1');
+    vi.advanceTimersByTime(50);
+    h2.getApi().clearAnchorForLecture('l_1');
+    vi.advanceTimersByTime(350);
+    expect(readSavedAnchor()).toBeNull();
+    expect(rec2.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(0);
+
+    // 4. clearAnchorsForCourse cancels pending timer and clears saved anchor
+    writeSavedAnchor('l_1', 'b_2');
+    h2.getApi().handleSaveAnchor('l_1', 'b_2');
+    vi.advanceTimersByTime(50);
+    h2.getApi().clearAnchorsForCourse('c_1', 'c_1', [
+      {
+        id: 'l_1',
+        courseId: 'c_1',
+        title: 'Lec 1',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+    ]);
+    vi.advanceTimersByTime(350);
+    expect(readSavedAnchor()).toBeNull();
+    expect(rec2.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(0);
+    h2.unmount();
+
+    // 5. Hydrating with activeLectureId === null clears pendingRestoreAnchor & savedAnchor so later hydration does not restore it
+    writeSavedAnchor('l_1', 'b_2');
+    const rec3 = makeRecordingLink();
+    const h3 = mountAnchorHarness({
+      link: rec3.link,
+      hydrated: false,
+      generation: 0,
+      activeLectureId: null,
+      blocks: [],
+    });
+    h3.runtime.start(h3.getApi().prepareStartAnchor());
+    expect(rec3.sent[0]).toMatchObject({ op: 'notebook.ready', payload: { anchorBlockId: 'b_2' } });
+    h3.renderHarness({
+      hydrated: true,
+      generation: 1,
+      activeLectureId: null,
+      blocks: [],
+    });
+    expect(readSavedAnchor()).toBeNull();
+    h3.renderHarness({
+      hydrated: true,
+      generation: 2,
+      activeLectureId: 'l_1',
+      blocks: [makeAnchorBlock('b_2')],
+    });
+    expect(h3.getApi().restoreAnchorBlockId).toBeNull();
+    h3.unmount();
   });
 });

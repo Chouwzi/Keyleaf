@@ -1,4 +1,4 @@
-// Shared Gitflow, Conventional Commit, version lockstep, and security hygiene patterns.
+// Shared Keyleaf Gitflow, Conventional Commit, version lockstep, and security hygiene patterns.
 // Single source of truth consumed by scripts/verify.mjs, scripts/bump-version.mjs, .githooks/, and .agents/hooks/.
 
 export const PROTECTED_BRANCHES = new Set(['main', 'develop']);
@@ -20,6 +20,8 @@ export const VERSION_FILES = [
   { path: 'tests/e2e/package.json', type: 'json', field: 'version' },
   { path: 'chrome-extension/manifest.json', type: 'json', field: 'version' },
   { path: 'android-app/app/build.gradle.kts', type: 'gradle', field: 'versionName' },
+  { path: 'desktop-app/Cargo.toml', type: 'toml', field: 'version', section: 'workspace.package' },
+  { path: 'apple-app/Config/Version.xcconfig', type: 'xcconfig', field: 'MARKETING_VERSION' },
 ];
 
 export const FORBIDDEN_COMMITTED_FILE_PATTERNS = [

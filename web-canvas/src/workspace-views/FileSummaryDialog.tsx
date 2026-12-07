@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { NativeBridge } from '../bridge-client';
 import {
   MAX_SUMMARY_FILES,
   SUMMARY_FILE_ACCEPT,
   validateSummaryFile,
   type FileSummaryProgress,
+  type LectureFileImporter,
 } from '../shared/fileSummary';
 import { CustomButton, CustomDialog, Icon } from '../ui-primitives';
 
@@ -15,7 +15,7 @@ interface SelectedFile {
 }
 
 interface FileSummaryDialogProps {
-  bridge: NativeBridge;
+  importLectureFile: LectureFileImporter;
   lecture: { id: string; title: string };
   onClose: () => void;
 }
@@ -29,7 +29,7 @@ const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
   saving: 'Saving notes',
 };
 
-export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialogProps) {
+export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileSummaryDialogProps) {
   const [files, setFiles] = useState<SelectedFile[]>([]);
   const [selectionError, setSelectionError] = useState('');
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -65,7 +65,7 @@ export function FileSummaryDialog({ bridge, lecture, onClose }: FileSummaryDialo
         setProgress({ stage: 'uploading', percent: null });
         let error: string | null = null;
         try {
-          await bridge.importLectureFile(lecture.id, item.file, controller.signal, (update) => {
+          await importLectureFile(lecture.id, item.file, controller.signal, (update) => {
             if (!controller.signal.aborted) setProgress(update);
           });
         } catch (cause) {

@@ -1,16 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AudioCaptureMode, RefinementStatus } from '../bridge-client/transport';
-import type {
-  AppTheme,
-  AudioStatusPayload,
-  Course,
-  ExportMode,
-  ExportResultPayload,
-  Lecture,
-} from '../bridge-client/types';
+import {
+  useOptionalHostRuntime,
+  type AppTheme,
+  type AudioStatusPayload,
+  type CaptureSourceOption,
+  type CaptureTelemetryPayload,
+  type Course,
+  type ExportMode,
+  type ExportResultPayload,
+  type HostCaptureState,
+  type Lecture,
+  type RefinementStatus,
+} from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo, Popover, SegmentedControl } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+
+export interface HeaderCaptureSummary {
+  lectureId: string | null;
+  captureState: HostCaptureState;
+  pendingChunks: number;
+  isSilenced: boolean;
+  elapsedMs?: number;
+  rmsDb?: number;
+}
 
 export type LectureHeaderProps = Readonly<{
   isCompact?: boolean;
@@ -18,13 +31,13 @@ export type LectureHeaderProps = Readonly<{
   theme: AppTheme;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
-  audioStatus: AudioStatusPayload;
+  audioStatus: AudioStatusPayload | HeaderCaptureSummary;
   isOnline: boolean;
   editorMode: EditorMode;
   exportResult: ExportResultPayload | null;
   scrollProgress?: number;
-  supportsMeetingAudio?: boolean;
-  captureMode?: AudioCaptureMode;
+  captureSources?: readonly CaptureSourceOption[];
+  activeSourceId?: string;
   supportsLectureQa?: boolean;
   refinementStatus?: RefinementStatus;
   onOpenSidebar: () => void;
@@ -35,7 +48,7 @@ export type LectureHeaderProps = Readonly<{
   onResumeLecture: (lectureId: string) => void;
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onChangeEditorMode: (mode: EditorMode) => void;
-  onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
+  onSelectSource?: (sourceId: string) => void;
   onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onOpenFileSummary?: () => void;
@@ -43,7 +56,7 @@ export type LectureHeaderProps = Readonly<{
 }>;
 
 export function resolveSyncLabel(
-  audioStatus: AudioStatusPayload,
+  audioStatus: HeaderCaptureSummary,
   activeLecture: Lecture | null,
   isOnline: boolean,
   refinementStatus?: RefinementStatus,
@@ -75,6 +88,87 @@ export function resolveSyncLabel(
   return null;
 }
 
+function useHeaderCaptureTelemetry(fallbackElapsedMs?: number, fallbackRmsDb?: number): {
+  elapsedMs: number;
+  rmsDb: number;
+} {
+  const runtime = useOptionalHostRuntime();
+  const [tel, setTel] = useState<CaptureTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('capture') ?? null,
+  );
+  useEffect(() => {
+    if (!runtime) return;
+    setTel(runtime.getLatestTelemetry('capture'));
+    return runtime.observeTelemetryKind('capture', (payload) => {
+      setTel(payload);
+    });
+  }, [runtime]);
+  return {
+    elapsedMs: tel?.elapsedMs ?? fallbackElapsedMs ?? 0,
+    rmsDb: tel?.rmsDb ?? fallbackRmsDb ?? -60,
+  };
+}
+
+function DesktopCaptureMeter({
+  isRecording,
+  isSilenced,
+  fallbackElapsedMs,
+  fallbackRmsDb,
+}: {
+  isRecording: boolean;
+  isSilenced: boolean;
+  fallbackElapsedMs?: number;
+  fallbackRmsDb?: number;
+}) {
+  const { elapsedMs, rmsDb } = useHeaderCaptureTelemetry(fallbackElapsedMs, fallbackRmsDb);
+  const wavePaused = !isRecording || isSilenced;
+  const normalizedLevel = Math.min(1, Math.max(0.25, (rmsDb + 60) / 50));
+
+  return (
+    <div className="flex shrink-0 items-center gap-2 pl-1">
+      <span
+        aria-hidden="true"
+        className="size-2 shrink-0 rounded-full"
+        style={{
+          backgroundColor: isRecording ? 'var(--record-dot)' : 'var(--border-strong)',
+        }}
+      />
+      <div aria-hidden="true" className="flex h-3.5 items-end gap-0.5">
+        {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
+          <span
+            key={idx}
+            className="vn-wave-bar w-0.5 rounded-full"
+            data-paused={wavePaused ? 'true' : 'false'}
+            style={{
+              height: `${Math.round(14 * ratio * normalizedLevel)}px`,
+              minHeight: '4px',
+              backgroundColor: 'var(--text-secondary)',
+              animationDelay: `${idx * 120}ms`,
+            }}
+          />
+        ))}
+      </div>
+      <span
+        className="font-mono text-[12px] font-medium tabular-nums"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        {formatTimestampMs(elapsedMs)}
+      </span>
+    </div>
+  );
+}
+
+function CompactCaptureSubtitle({
+  syncLabel,
+  fallbackElapsedMs,
+}: {
+  syncLabel: string | null;
+  fallbackElapsedMs?: number;
+}) {
+  const { elapsedMs } = useHeaderCaptureTelemetry(fallbackElapsedMs, -60);
+  return <span className="truncate">{`${syncLabel ?? 'Recording'} · ${formatTimestampMs(elapsedMs)}`}</span>;
+}
+
 export function LectureHeader({
   isCompact = false,
   isDesktop = false,
@@ -86,8 +180,8 @@ export function LectureHeader({
   editorMode,
   exportResult,
   scrollProgress = 0,
-  supportsMeetingAudio = false,
-  captureMode = 'mic',
+  captureSources = [],
+  activeSourceId,
   supportsLectureQa = false,
   refinementStatus,
   onOpenSidebar,
@@ -98,7 +192,7 @@ export function LectureHeader({
   onResumeLecture,
   onRequestStopLecture,
   onChangeEditorMode,
-  onChangeCaptureMode,
+  onSelectSource,
   onOpenAsk,
   onExport,
   onOpenFileSummary,
@@ -120,9 +214,6 @@ export function LectureHeader({
   const isPaused = audioStatus.captureState === 'PAUSED';
   const syncLabel = resolveSyncLabel(audioStatus, activeLecture, isOnline, refinementStatus);
 
-  const wavePaused = !isRecording || audioStatus.isSilenced;
-  const normalizedLevel = Math.min(1, Math.max(0.25, (audioStatus.rmsDb + 60) / 50));
-
   const titleText = activeLecture
     ? activeLecture.title
     : activeCourse
@@ -132,15 +223,13 @@ export function LectureHeader({
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));
 
   if (isCompact) {
-    const mobileSubtitle = isCapturing
-      ? `${syncLabel ?? 'Recording'} · ${formatTimestampMs(audioStatus.elapsedMs)}`
-      : syncLabel
-        ? syncLabel
-        : activeLecture
-          ? `Saved · ${editorMode === 'edit' ? 'Edit mode' : 'Read mode'}`
-          : activeCourse
-            ? 'Ready to capture'
-            : 'Spoken flow, living clarity.';
+    const mobileStaticSubtitle = syncLabel
+      ? syncLabel
+      : activeLecture
+        ? `Saved · ${editorMode === 'edit' ? 'Edit mode' : 'Read mode'}`
+        : activeCourse
+          ? 'Ready to capture'
+          : 'Spoken flow, living clarity.';
 
     const dotColor = isRecording
       ? 'var(--record-dot)'
@@ -187,7 +276,14 @@ export function LectureHeader({
               className="size-1.5 shrink-0 rounded-full"
               style={{ backgroundColor: dotColor }}
             />
-            <span className="truncate">{mobileSubtitle}</span>
+            {isCapturing ? (
+              <CompactCaptureSubtitle
+                syncLabel={syncLabel}
+                fallbackElapsedMs={audioStatus.elapsedMs}
+              />
+            ) : (
+              <span className="truncate">{mobileStaticSubtitle}</span>
+            )}
           </span>
         </div>
 
@@ -225,7 +321,8 @@ export function LectureHeader({
   const showTabletAskButton =
     !isDesktop && activeLecture !== null && supportsLectureQa && Boolean(onOpenAsk);
   const showAudioSourcePicker =
-    !isCapturing && activeCourse !== null && supportsMeetingAudio && Boolean(onChangeCaptureMode);
+    !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
 
   return (
     <header
@@ -256,36 +353,12 @@ export function LectureHeader({
         </span>
 
         {isCapturing ? (
-          <div className="flex shrink-0 items-center gap-2 pl-1">
-            <span
-              aria-hidden="true"
-              className="size-2 shrink-0 rounded-full"
-              style={{
-                backgroundColor: isRecording ? 'var(--record-dot)' : 'var(--border-strong)',
-              }}
-            />
-            <div aria-hidden="true" className="flex h-3.5 items-end gap-0.5">
-              {[0.55, 0.95, 0.7, 0.85].map((ratio, idx) => (
-                <span
-                  key={idx}
-                  className="vn-wave-bar w-0.5 rounded-full"
-                  data-paused={wavePaused ? 'true' : 'false'}
-                  style={{
-                    height: `${Math.round(14 * ratio * normalizedLevel)}px`,
-                    minHeight: '4px',
-                    backgroundColor: 'var(--text-secondary)',
-                    animationDelay: `${idx * 120}ms`,
-                  }}
-                />
-              ))}
-            </div>
-            <span
-              className="font-mono text-[12px] font-medium tabular-nums"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              {formatTimestampMs(audioStatus.elapsedMs)}
-            </span>
-          </div>
+          <DesktopCaptureMeter
+            isRecording={isRecording}
+            isSilenced={audioStatus.isSilenced}
+            fallbackElapsedMs={audioStatus.elapsedMs}
+            fallbackRmsDb={audioStatus.rmsDb}
+          />
         ) : null}
 
         {syncLabel ? (
@@ -326,14 +399,11 @@ export function LectureHeader({
         ) : null}
 
         {showAudioSourcePicker ? (
-          <SegmentedControl<'mic' | 'meeting'>
+          <SegmentedControl<string>
             ariaLabel="Audio source"
-            value={captureMode}
-            onChange={onChangeCaptureMode!}
-            options={[
-              { value: 'mic', label: 'Microphone' },
-              { value: 'meeting', label: 'Online meeting' },
-            ]}
+            value={selectedSourceId}
+            onChange={onSelectSource!}
+            options={captureSources.map((src) => ({ value: src.id, label: src.label }))}
           />
         ) : null}
 

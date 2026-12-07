@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -362,7 +363,7 @@ async function main() {
     sandbox.globalThis = sandbox;
     vm.runInNewContext(bgCode, sandbox);
 
-    const createController = sandbox.__VoiceNoteCreateBackgroundController;
+    const createController = sandbox.__KeyleafCreateBackgroundController;
     assert.equal(typeof createController, 'function');
 
     const broadcasted = [];
@@ -484,14 +485,48 @@ async function main() {
     assert.equal(stateResp.captions[0].speaker, 'Prof. Tran');
     assert.equal(stateResp.captions[0].text, 'Eigenvalues satisfy Av = lambda v.');
     assert.ok(broadcasted.some((m) => m.type === 'MEET_CAPTION_LINE'));
+    assert.ok(sessionMem.keyleaf_meet_state_v1, 'Expected session state written under keyleaf_meet_state_v1');
+
+    // 3. One-time legacy storage read-fallback migrates voicenote_meet_state_v1 -> keyleaf_meet_state_v1
+    const legacySessionMem = {
+      voicenote_meet_state_v1: {
+        callStatus: { inCall: true, callCode: 'leg-acyy-123' },
+        captions: [
+          { lineId: 'legacy-1', speaker: 'Dr. Legacy', text: 'Migrated caption', timestampMs: 500 },
+        ],
+      },
+    };
+    const legacyController = createController({
+      ...fakeChrome,
+      storage: {
+        session: {
+          get: async (key) => ({ [key]: legacySessionMem[key] }),
+          set: async (obj) => {
+            Object.assign(legacySessionMem, obj);
+          },
+        },
+      },
+    });
+    const migratedState = await new Promise((resolve) => {
+      legacyController.handleRuntimeMessage({ type: 'GET_MEET_STATE' }, {}, resolve);
+    });
+    assert.equal(migratedState.callStatus.callCode, 'leg-acyy-123');
+    assert.equal(migratedState.captions.length, 1);
+    assert.equal(migratedState.captions[0].text, 'Migrated caption');
+    assert.equal(
+      legacySessionMem.keyleaf_meet_state_v1?.callStatus?.callCode,
+      'leg-acyy-123',
+      'Legacy session state must migrate to keyleaf_meet_state_v1 on read',
+    );
   });
 
-  await runTest('Meet content script detects active call routes and extracts live captions resiliently', () => {
+  await runTest('Meet content script detects active call routes and extracts live captions resiliently', async () => {
     const contentCode = fs.readFileSync(path.join(__dirname, 'meet-content.js'), 'utf8');
     const sandbox = {
-      globalThis: { __VoiceNoteDisableAutoMount: true },
+      globalThis: { __KeyleafDisableAutoMount: true },
       console,
       Date,
+      Promise,
       Math,
       WeakMap,
       Map,
@@ -502,11 +537,40 @@ async function main() {
       String,
     };
     sandbox.globalThis = sandbox;
-    sandbox.__VoiceNoteDisableAutoMount = true;
+    sandbox.__KeyleafDisableAutoMount = true;
     vm.runInNewContext(contentCode, sandbox);
 
-    const internals = sandbox.__VoiceNoteMeetContentInternals;
+    const internals = sandbox.__KeyleafMeetContentInternals;
     assert.ok(internals);
+    assert.equal(internals.POS_STORAGE_KEY, 'keyleaf_meet_pill_pos_v1');
+    assert.equal(internals.LEGACY_POS_STORAGE_KEY, 'voicenote_meet_pill_pos_v1');
+
+    const legacyPos = await internals.readStorageWithLegacyFallback(
+      { get: async (k) => ({ [k]: k === 'voicenote_meet_pill_pos_v1' ? { top: 48, right: 24 } : undefined }) },
+      internals.POS_STORAGE_KEY,
+      internals.LEGACY_POS_STORAGE_KEY,
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(legacyPos)), {
+      value: { top: 48, right: 24 },
+      migratedFromLegacy: true,
+    });
+
+    const primaryPos = await internals.readStorageWithLegacyFallback(
+      {
+        get: async (k) => ({
+          [k]:
+            k === 'keyleaf_meet_pill_pos_v1'
+              ? { top: 12, right: 16 }
+              : { top: 99, right: 99 },
+        }),
+      },
+      internals.POS_STORAGE_KEY,
+      internals.LEGACY_POS_STORAGE_KEY,
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(primaryPos)), {
+      value: { top: 12, right: 16 },
+      migratedFromLegacy: false,
+    });
 
     const emptyDoc = createFakeElement('html');
     assert.equal(internals.extractMeetCallCode('/abc-defg-hij', emptyDoc), 'abc-defg-hij');
@@ -557,11 +621,27 @@ async function main() {
       String,
     };
     sandbox.globalThis = sandbox;
-    sandbox.__VoiceNoteDisableAutoMount = true;
+    sandbox.__KeyleafDisableAutoMount = true;
     vm.runInNewContext(spCode, sandbox);
 
-    const sp = sandbox.__VoiceNoteSidePanelInternals;
+    const sp = sandbox.__KeyleafSidePanelInternals;
     assert.equal(sp.WORKSPACE_URL, 'http://127.0.0.1:5173/?live=1&meet=1');
+    assert.equal(sp.THEME_STORAGE_KEY, 'keyleaf_sidepanel_theme_v1');
+    assert.equal(sp.LEGACY_THEME_STORAGE_KEY, 'voicenote_sidepanel_theme_v1');
+    assert.ok(spCode.includes("source: 'keyleaf-meet-extension'"));
+    assert.equal(spCode.includes('voicenote-meet-extension'), false);
+
+    const legacyTheme = await sp.readThemeWithLegacyFallback({
+      get: async (k) => ({ [k]: k === 'voicenote_sidepanel_theme_v1' ? 'dark' : undefined }),
+    });
+    assert.equal(legacyTheme, 'dark');
+
+    const primaryTheme = await sp.readThemeWithLegacyFallback({
+      get: async (k) => ({
+        [k]: k === 'keyleaf_sidepanel_theme_v1' ? 'light' : 'dark',
+      }),
+    });
+    assert.equal(primaryTheme, 'light');
 
     const okResult = await sp.probeWorkspaceReachable(async () => ({ ok: true }));
     assert.equal(okResult, true);
@@ -570,6 +650,46 @@ async function main() {
       throw new Error('ECONNREFUSED');
     });
     assert.equal(offlineResult, false);
+  });
+
+  await runTest('Pinned RSA SPKI manifest key derives deterministic Chrome extension ID matching web-canvas', () => {
+    const EXPECTED_EXT_ID = 'cpdncineeejjkjfdemcaedklicmohkcl';
+    assert.equal(typeof manifest.key, 'string', 'manifest.json must declare a pinned public SPKI "key"');
+    assert.ok(manifest.key.length > 200, 'manifest.key must be a full base64 DER SPKI public key');
+    assert.ok(!/PRIVATE KEY/i.test(manifest.key), 'manifest.key must never contain private key material');
+
+    const derBytes = Buffer.from(manifest.key, 'base64');
+    assert.equal(derBytes.toString('base64'), manifest.key, 'manifest.key must be canonical base64');
+
+    const pubKey = crypto.createPublicKey({ key: derBytes, format: 'der', type: 'spki' });
+    assert.equal(pubKey.type, 'public');
+    assert.equal(pubKey.asymmetricKeyType, 'rsa');
+
+    const digest = crypto.createHash('sha256').update(derBytes).digest();
+    let derivedId = '';
+    for (let i = 0; i < 16; i += 1) {
+      const byte = digest[i];
+      derivedId += String.fromCharCode(97 + ((byte >> 4) & 0x0f));
+      derivedId += String.fromCharCode(97 + (byte & 0x0f));
+    }
+    assert.equal(derivedId.length, 32);
+    assert.match(derivedId, /^[a-p]{32}$/);
+    assert.equal(
+      derivedId,
+      EXPECTED_EXT_ID,
+      `Derived Chrome extension ID ${derivedId} does not match pinned ${EXPECTED_EXT_ID}`,
+    );
+
+    const hostLinkPath = path.join(REPO_ROOT, 'web-canvas', 'src', 'bridge-client', 'browserLiveHostLink.ts');
+    assert.ok(fs.existsSync(hostLinkPath), 'Expected web-canvas browserLiveHostLink.ts to exist');
+    const hostLinkSrc = fs.readFileSync(hostLinkPath, 'utf8');
+    const idMatch = hostLinkSrc.match(/PINNED_MEET_EXTENSION_ID\s*=\s*['"]([a-p]{32})['"]/);
+    assert.ok(idMatch, 'Expected PINNED_MEET_EXTENSION_ID constant in browserLiveHostLink.ts');
+    assert.equal(
+      idMatch[1],
+      derivedId,
+      `web-canvas PINNED_MEET_EXTENSION_ID (${idMatch[1]}) drifted from manifest.json key ID (${derivedId})`,
+    );
   });
 
   console.log(`\nAll ${passed} extension verification checks passed.`);

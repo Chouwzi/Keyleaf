@@ -9,10 +9,11 @@ Manifest V3 Chrome Side Panel companion that opens **Keyleaf** right beside acti
 ### 1. Start the Local Keyleaf Workspace
 Run the local web workspace so it listens on `http://127.0.0.1:5173`:
 
-```powershell
-. .\scripts\env-setup.ps1
+```bash
 bun run --cwd web-canvas dev
 ```
+
+> **Note (Windows only):** `scripts/env-setup.ps1` is an optional Windows-only helper for Android JDK/SDK and `D:\Caches\` relocation; it is **not** required to run the web workspace or Chrome extension tests.
 
 ### 2. Load the Unpacked Extension in Chrome
 1. Open Google Chrome (or Edge / Brave) and go to `chrome://extensions`.
@@ -33,10 +34,11 @@ bun run --cwd web-canvas dev
 ### 1. Khởi động Keyleaf trên máy tính
 Chạy ứng dụng web cục bộ tại địa chỉ `http://127.0.0.1:5173`:
 
-```powershell
-. .\scripts\env-setup.ps1
+```bash
 bun run --cwd web-canvas dev
 ```
+
+> **Lưu ý (chỉ dành cho Windows):** `scripts/env-setup.ps1` là công cụ tùy chọn trên Windows để cấu hình JDK/Android SDK và thư mục cache; bạn **không** cần chạy tập lệnh này khi phát triển giao diện web hoặc kiểm thử tiện ích Chrome.
 
 ### 2. Cài đặt tiện ích vào Chrome
 1. Mở trình duyệt Chrome (hoặc Edge / Brave) và truy cập `chrome://extensions`.
@@ -54,7 +56,8 @@ bun run --cwd web-canvas dev
 
 ## Automated Verification
 
-```powershell
-. .\scripts\env-setup.ps1
+Run the OS-agnostic Node test suite from the repository root (works on Windows, macOS, and Linux):
+
+```bash
 node chrome-extension/extension.test.mjs
 ```

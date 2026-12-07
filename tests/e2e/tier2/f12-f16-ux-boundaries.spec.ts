@@ -1,15 +1,22 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeAudioStatus,
+  makeAbnormalTermination,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeExportResult,
-  makeHydrateState,
+  makeEndpointHealthResult,
+  makeExportResultData,
+  makeIntentReplyError,
+  makeIntentReplyOk,
   makeLecture,
   makeNoteBlock,
-  makePlaybackProgress,
-  makeSearchResults,
-  makeSettings,
-  makeTestConnectionResult,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makePlaybackDelta,
+  makePlaybackReset,
+  makePlaybackTelemetry,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT, TABLET_VIEWPORTS } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -58,24 +65,28 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       ],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.tapTimestampUi('00:00');
-    const seekStart = await driver.waitForOutbound('SeekAudio');
+    const seekStart = await driver.waitForIntent('playback.seek');
     expect(seekStart.payload.lectureId).toBe(lecture.id);
     expect(seekStart.payload.positionMs).toBe(0);
 
     // Out-of-bounds progress (> durationMs) must clamp slider & displayed position
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 60_000,
+        isPlaying: true,
+        speed: 1.0,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 75_000,
         durationMs: 60_000,
         isPlaying: true,
         speed: 1.0,
       }),
-    });
+    ]);
 
     const slider = page.getByRole('slider', { name: /Audio position/i });
     await expect(slider).toBeVisible();
@@ -108,17 +119,21 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     });
 
     await driver.tapTimestampUi('00:12');
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 120_000,
+        isPlaying: true,
+        speed: 1.0,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 12_000,
         durationMs: 120_000,
         isPlaying: true,
         speed: 1.0,
       }),
-    });
+    ]);
 
     await assertCustomControlsOnly(page);
     const resolveSpeedTrigger = () =>
@@ -138,7 +153,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       const hasListboxPopup =
         (await speedBtn.getAttribute('aria-haspopup')) === 'listbox';
 
-      await driver.drainOutbound();
+      await driver.drainIntents();
       await speedBtn.click();
       const listbox = page.getByRole('listbox');
       const listboxOpened =
@@ -162,20 +177,19 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
               );
         await listbox.getByRole('option', { name: speedOptionPattern }).click();
       }
-      const msg = await driver.waitForOutbound('SetPlaybackSpeed');
+      const msg = await driver.waitForIntent('playback.setSpeed');
       expect(msg.payload.speed).toBeCloseTo(expectedSpeed, 2);
 
-      await driver.injectEnvelope({
-        type: 'PlaybackProgress',
-        requestId: null,
-        payload: makePlaybackProgress({
+      await driver.injectFrames([
+        makePlaybackDelta({ speed: expectedSpeed }),
+        makePlaybackTelemetry({
           lectureId: lecture.id,
           positionMs: 12_000,
           durationMs: 120_000,
           isPlaying: true,
           speed: expectedSpeed,
         }),
-      });
+      ]);
     }
   });
 
@@ -197,17 +211,21 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     });
 
     await driver.tapTimestampUi('00:10');
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 60_000,
+        isPlaying: false,
+        speed: 1.0,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 10_000,
         durationMs: 60_000,
         isPlaying: false,
         speed: 1.0,
       }),
-    });
+    ]);
 
     const slider = page.getByRole('slider', { name: /Audio position/i });
     await expect(slider).toBeVisible();
@@ -220,21 +238,20 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await slider.focus();
 
     const stepAndAssert = async (key: string, expectedPos: number) => {
-      await driver.drainOutbound();
+      await driver.drainIntents();
       await page.keyboard.press(key);
-      const seek = await driver.waitForOutbound('SeekAudio');
+      const seek = await driver.waitForIntent('playback.seek');
       expect(seek.payload.positionMs).toBe(expectedPos);
-      await driver.injectEnvelope({
-        type: 'PlaybackProgress',
-        requestId: null,
-        payload: makePlaybackProgress({
+      await driver.injectFrame(
+        makePlaybackTelemetry({
           lectureId: lecture.id,
           positionMs: expectedPos,
           durationMs: 60_000,
           isPlaying: false,
           speed: 1.0,
         }),
-      });
+      );
+      await expect(slider).toHaveAttribute('aria-valuenow', String(expectedPos));
     };
 
     await stepAndAssert('ArrowRight', 15_000);
@@ -274,16 +291,20 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     });
 
     await driver.tapTimestampUi('00:00').catch(() => null);
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 0,
+        isPlaying: false,
+        available: false,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 0,
         durationMs: 0,
         isPlaying: false,
       }),
-    });
+    ]);
 
     const bodyText = await page.locator('body').innerText();
     expect(bodyText).not.toMatch(/\b(NaN|Infinity)\b/);
@@ -309,26 +330,29 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       ],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     const bmTrigger = page
       .locator('[data-audio-bookmark-label]')
       .or(page.getByText(APPROVED_CONTROL_TEXT.missedAudioCard))
       .first();
     await bmTrigger.click();
 
-    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(119_000);
 
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: 'lec_001',
+        durationMs: 180_000,
+        isPlaying: true,
+      }),
+      makePlaybackTelemetry({
         lectureId: 'lec_001',
         positionMs: 120_000,
         durationMs: 180_000,
         isPlaying: true,
       }),
-    });
+    ]);
 
     const closeBtn = page.getByRole('button', { name: /Close audio player/i });
     await expect(closeBtn).toBeVisible();
@@ -352,26 +376,31 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       lectures: [lecture],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.searchNotesUi('duong di');
-    const queryMsg = await driver.waitForOutbound('SearchQuery');
+    const queryMsg = await driver.waitForIntent('notebook.search');
     expect(queryMsg.payload.query).toBe('duong di');
 
-    await driver.injectEnvelope(
-      makeSearchResults('duong di', [
-        {
-          blockId: 'blk_vi_hit',
-          lectureId: lecture.id,
-          courseId: course.id,
-          lectureTitle: lecture.title,
-          courseTitle: course.title,
-          blockType: 'paragraph',
-          snippet: 'Thuật toán tìm đường đi ngắn nhất trên đồ thị',
-          audioStartMs: 42_000,
-          rank: -1.5,
-        },
-      ]),
-    );
+    const hits = [
+      {
+        blockId: 'blk_vi_hit',
+        lectureId: lecture.id,
+        courseId: course.id,
+        lectureTitle: lecture.title,
+        courseTitle: course.title,
+        blockType: 'paragraph' as const,
+        snippet: 'Thuật toán tìm đường đi ngắn nhất trên đồ thị',
+        audioStartMs: 42_000,
+        rank: -1.5,
+      },
+    ];
+    await driver.injectFrames([
+      makeNotebookDelta({
+        searchQuery: 'duong di',
+        searchHits: hits,
+      }),
+      makeIntentReplyOk(queryMsg.intentId, { query: 'duong di', hits }),
+    ]);
 
     await expect(page.getByText(/đường đi/i).first()).toBeVisible();
     await expect(page.getByText(/00:42/).first()).toBeVisible();
@@ -397,35 +426,40 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       activeLectureId: lec1.id,
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.searchNotesUi('std::vector');
-    const q1 = await driver.waitForOutbound('SearchQuery');
+    const q1 = await driver.waitForIntent('notebook.search');
     expect(q1.payload.query).toBe('std::vector');
 
-    await driver.injectEnvelope(
-      makeSearchResults('std::vector', [
-        {
-          blockId: 'blk_099',
-          lectureId: 'lec_002',
-          courseId: course.id,
-          lectureTitle: lec2.title,
-          courseTitle: course.title,
-          blockType: 'code',
-          snippet: 'std::vector<int> values;',
-          audioStartMs: 90_000,
-          rank: -2.0,
-        },
-      ]),
-    );
+    const vectorHits = [
+      {
+        blockId: 'blk_099',
+        lectureId: 'lec_002',
+        courseId: course.id,
+        lectureTitle: lec2.title,
+        courseTitle: course.title,
+        blockType: 'code' as const,
+        snippet: 'std::vector<int> values;',
+        audioStartMs: 90_000,
+        rank: -2.0,
+      },
+    ];
+    await driver.injectFrames([
+      makeNotebookDelta({
+        searchQuery: 'std::vector',
+        searchHits: vectorHits,
+      }),
+      makeIntentReplyOk(q1.intentId, { query: 'std::vector', hits: vectorHits }),
+    ]);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await page.getByText(/std::vector<int>/i).first().click();
-    const sel = await driver.waitForOutbound('SelectLecture');
+    const sel = await driver.waitForIntent('notebook.selectLecture');
     expect(sel.payload.lectureId).toBe('lec_002');
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.searchNotesUi('O(log n)');
-    const q2 = await driver.waitForOutbound('SearchQuery');
+    const q2 = await driver.waitForIntent('notebook.search');
     expect(q2.payload.query).toBe('O(log n)');
   });
 
@@ -438,8 +472,11 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     });
 
     await driver.searchNotesUi('xyznonexistent');
-    await driver.waitForOutbound('SearchQuery');
-    await driver.injectEnvelope(makeSearchResults('xyznonexistent', []));
+    const queryMsg = await driver.waitForIntent('notebook.search');
+    await driver.injectFrames([
+      makeNotebookDelta({ searchQuery: 'xyznonexistent', searchHits: [] }),
+      makeIntentReplyOk(queryMsg.intentId, { query: 'xyznonexistent', hits: [] }),
+    ]);
 
     await expect(page.getByText(/No matching notes/i)).toBeVisible();
     await assertPageZeroJargon(page);
@@ -462,12 +499,12 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       courses: [makeCourse({ title: 'Algorithms' })],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.searchNotesUi('   ');
     await page.waitForTimeout(400);
 
-    const outbound = await driver.drainOutbound();
-    expect(outbound.some((m) => m.type === 'SearchQuery')).toBe(false);
+    const outbound = await driver.drainIntents();
+    expect(outbound.some((m) => m.op === 'notebook.search')).toBe(false);
     await expect(page.getByText('Algorithms').first()).toBeVisible();
   });
 
@@ -484,48 +521,60 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
 
     const input = page.getByPlaceholder(APPROVED_CONTROL_TEXT.searchPlaceholder);
     await expect(input).toBeVisible();
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     await input.click();
     await input.pressSequentially('binary', { delay: 20 });
     await page.waitForTimeout(500);
 
-    const outbound = await driver.drainOutbound();
-    const searchMsgs = outbound.filter((m) => m.type === 'SearchQuery');
+    const outbound = await driver.drainIntents();
+    const searchMsgs = outbound.filter((m) => m.op === 'notebook.search');
     expect(searchMsgs.length).toBeGreaterThanOrEqual(1);
     expect(searchMsgs.length).toBeLessThan(6);
-    expect(searchMsgs[searchMsgs.length - 1]?.payload.query).toBe('binary');
+    expect((searchMsgs[searchMsgs.length - 1]?.payload as { query: string }).query).toBe('binary');
 
-    // Inject fresh results for 'binary' then stale results for 'b' -> stale must not overwrite fresh
-    await driver.injectEnvelope(
-      makeSearchResults('binary', [
+    // Inject fresh results for 'binary' at generation 2 then stale results for 'b' at generation 1 -> stale must not overwrite fresh
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          blockId: 'blk_fresh',
-          lectureId: lecture.id,
-          courseId: course.id,
-          lectureTitle: lecture.title,
-          courseTitle: course.title,
-          blockType: 'paragraph',
-          snippet: 'Fresh binary search hit',
-          audioStartMs: 12_000,
-          rank: -1.0,
+          searchQuery: 'binary',
+          searchHits: [
+            {
+              blockId: 'blk_fresh',
+              lectureId: lecture.id,
+              courseId: course.id,
+              lectureTitle: lecture.title,
+              courseTitle: course.title,
+              blockType: 'paragraph',
+              snippet: 'Fresh binary search hit',
+              audioStartMs: 12_000,
+              rank: -1.0,
+            },
+          ],
         },
-      ]),
+        { generation: 2 },
+      ),
     );
-    await driver.injectEnvelope(
-      makeSearchResults('b', [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          blockId: 'blk_stale',
-          lectureId: lecture.id,
-          courseId: course.id,
-          lectureTitle: lecture.title,
-          courseTitle: course.title,
-          blockType: 'paragraph',
-          snippet: 'Stale single letter hit',
-          audioStartMs: 5_000,
-          rank: -0.5,
+          searchQuery: 'b',
+          searchHits: [
+            {
+              blockId: 'blk_stale',
+              lectureId: lecture.id,
+              courseId: course.id,
+              lectureTitle: lecture.title,
+              courseTitle: course.title,
+              blockType: 'paragraph',
+              snippet: 'Stale single letter hit',
+              audioStartMs: 5_000,
+              rank: -0.5,
+            },
+          ],
         },
-      ]),
+        { generation: 1 },
+      ),
     );
 
     await expect(page.getByText('Fresh binary search hit')).toBeVisible();
@@ -541,14 +590,24 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
   }) => {
     const driver = new BridgeDriver(page);
     await driver.open('/');
-    await driver.waitForOutbound('Ready', 1_500).catch(() => null);
-    await driver.injectEnvelope(makeHydrateState({ courses: [] }));
+    await driver.waitForIntent('notebook.ready', 1_500).catch(() => null);
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset({
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: null,
+        blocks: [],
+      }),
+    ]);
 
     await page.getByRole('button', { name: /New Course/i }).first().click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await dialog.getByLabel(/Course Name/i).fill('   ');
     const createBtn = dialog.getByRole('button', {
       name: APPROVED_CONTROL_TEXT.createCourse,
@@ -561,15 +620,15 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       await expect(dialog).toBeVisible();
     }
 
-    const afterBlank = await driver.drainOutbound();
-    expect(afterBlank.some((m) => m.type === 'SaveCourse')).toBe(false);
+    const afterBlank = await driver.drainIntents();
+    expect(afterBlank.some((m) => m.op === 'notebook.saveCourse')).toBe(false);
     await assertPageZeroJargon(page);
 
     await dialog.getByLabel(/Course Name/i).fill('  Operating Systems  ');
     await dialog.getByLabel(/Topic Keywords/i).fill('  mutex, deadlock  ');
     await dialog.getByRole('button', { name: APPROVED_CONTROL_TEXT.createCourse }).click();
 
-    const saveMsg = await driver.waitForOutbound('SaveCourse');
+    const saveMsg = await driver.waitForIntent('notebook.saveCourse');
     expect(saveMsg.payload.title).toBe('Operating Systems');
     expect(saveMsg.payload.glossaryHint).toBe('mutex, deadlock');
   });
@@ -582,8 +641,18 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
 
     const driver = new BridgeDriver(page);
     await driver.open('/');
-    await driver.waitForOutbound('Ready', 1_500).catch(() => null);
-    await driver.injectEnvelope(makeHydrateState({ courses: [] }));
+    await driver.waitForIntent('notebook.ready', 1_500).catch(() => null);
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset({
+        courses: [],
+        activeCourseId: null,
+        lectures: [],
+        activeLectureId: null,
+        blocks: [],
+      }),
+    ]);
 
     await page.getByRole('button', { name: /New Course/i }).first().click();
     const dialog = page.getByRole('dialog');
@@ -597,13 +666,19 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     ]);
 
     await dialog.getByRole('button', { name: APPROVED_CONTROL_TEXT.createCourse }).click();
-    await driver.waitForOutbound('SaveCourse');
+    await driver.waitForIntent('notebook.saveCourse');
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [makeCourse({ id: 'course_long', title: longTitle, glossaryHint: longKeywords })],
-        activeCourseId: 'course_long',
-      }),
+    await driver.injectFrame(
+      makeNotebookReset(
+        {
+          courses: [makeCourse({ id: 'course_long', title: longTitle, glossaryHint: longKeywords })],
+          activeCourseId: 'course_long',
+          lectures: [],
+          activeLectureId: null,
+          blocks: [],
+        },
+        { generation: 2 },
+      ),
     );
 
     await assertViewportLayout(page, [
@@ -635,7 +710,8 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       courses: [course],
       lectures: [liveLec, doneLec],
       activeLectureId: liveLec.id,
-      audioStatus: makeAudioStatus({ lectureId: liveLec.id, captureState: 'RECORDING' }),
+      capture: { lectureId: liveLec.id, captureState: 'RECORDING' },
+      captureTelemetry: { lectureId: liveLec.id, captureState: 'RECORDING' },
     });
 
     // Open contextual menu on RECORDING lecture -> Delete must be disabled or blocked
@@ -656,11 +732,19 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     expect(isDisabled).toBe(true);
     await page.keyboard.press('Escape');
 
-    // Open Delete on COMPLETED lecture -> CustomAlertDialog with Cancel focused by default
+    // Switch to COMPLETED lecture in the lecture switcher popover, then open Delete -> CustomAlertDialog with Cancel focused by default
+    await liveMenuBtn.click();
+    await driver.drainIntents();
+    await page.locator('[data-lecture-id="lec_done_del"]').click();
+    const selectDone = await driver.waitForIntent('notebook.selectLecture');
+    expect(selectDone.payload.lectureId).toBe(doneLec.id);
+    await driver.injectFrame(makeNotebookDelta({ activeLectureId: doneLec.id }));
+
     const doneMenuBtn = page
       .locator('aside')
       .getByRole('button', { name: /^(?:More|Lecture) options.*Finished Lecture|Finished Lecture.*options/i })
       .first();
+    await expect(doneMenuBtn).toBeVisible();
     await doneMenuBtn.click();
     await page
       .getByRole('menuitem', { name: /^Delete$/i })
@@ -682,10 +766,10 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       .first()
       .click();
     await expect(alertDlg).toBeVisible();
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await alertDlg.getByRole('button', { name: /^Delete$/i }).click();
 
-    const delMsg = await driver.waitForOutbound('DeleteLecture');
+    const delMsg = await driver.waitForIntent('notebook.deleteLecture');
     expect(delMsg.payload.lectureId).toBe('lec_done_del');
   });
 
@@ -695,7 +779,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await page.getByRole('button', { name: APPROVED_CONTROL_TEXT.end }).first().click();
 
     const alertDlg = page.getByRole('alertdialog');
@@ -706,20 +790,19 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await keepBtn.click();
     await expect(alertDlg).toBeHidden();
 
-    const afterKeep = await driver.drainOutbound();
-    expect(afterKeep.some((m) => m.type === 'StopLecture')).toBe(false);
+    const afterKeep = await driver.drainIntents();
+    expect(afterKeep.some((m) => m.op === 'capture.stop')).toBe(false);
 
     // Transition to PAUSED -> End stops immediately without modal
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({ lectureId: lecture.id, captureState: 'PAUSED' }),
-    });
-    await driver.drainOutbound();
+    await driver.injectFrames([
+      makeCaptureDelta({ lectureId: lecture.id, captureState: 'PAUSED' }),
+      makeCaptureTelemetry({ lectureId: lecture.id, captureState: 'PAUSED' }),
+    ]);
+    await driver.drainIntents();
     await page.getByRole('button', { name: APPROVED_CONTROL_TEXT.end }).first().click();
     await expect(alertDlg).toBeHidden();
 
-    const stopMsg = await driver.waitForOutbound('StopLecture');
+    const stopMsg = await driver.waitForIntent('capture.stop');
     expect(stopMsg.payload.lectureId).toBe(lecture.id);
   });
 
@@ -739,19 +822,22 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       blocks: [makeNoteBlock({ lectureId: lecA.id, contentMd: 'Course A content' })],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.selectCourseUi('Course B');
-    const selCourse = await driver.waitForOutbound('SelectCourse');
+    const selCourse = await driver.waitForIntent('notebook.selectCourse');
     expect(selCourse.payload.courseId).toBe('course_b');
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [courseA, courseB],
-        activeCourseId: 'course_b',
-        lectures: [],
-        activeLectureId: null,
-        blocks: [],
-      }),
+    await driver.injectFrame(
+      makeNotebookReset(
+        {
+          courses: [courseA, courseB],
+          activeCourseId: 'course_b',
+          lectures: [],
+          activeLectureId: null,
+          blocks: [],
+        },
+        { generation: 2 },
+      ),
     );
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.emptyCourseHeadline)).toBeVisible();
@@ -761,9 +847,9 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.startLectureUi();
-    const startMsg = await driver.waitForOutbound('StartLecture');
+    const startMsg = await driver.waitForIntent('capture.start');
     expect(startMsg.payload.courseId).toBe('course_b');
   });
 
@@ -804,9 +890,9 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await expect(page.locator('.ProseMirror')).toContainText('User locked point');
     await expect(page.locator('.ProseMirror')).not.toContainText('Retracted hidden point');
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.exportNotesUi('Save Note File');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload.lectureId).toBe(lecture.id);
     expect(expMsg.payload.mode).toBe('file');
 
@@ -826,12 +912,17 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       blocks: [],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.exportNotesUi('Save Note File');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload).toEqual({ lectureId: lecture.id, mode: 'file' });
 
-    await driver.injectEnvelope(makeExportResult({ ok: true, mode: 'file', message: 'Saved' }));
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        expMsg.intentId,
+        makeExportResultData({ ok: true, mode: 'file', message: 'Saved' }),
+      ),
+    );
     await expect(page.getByText(/^Saved$/i).first()).toBeVisible();
     await assertPageZeroJargon(page);
   });
@@ -845,13 +936,16 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       blocks: [makeNoteBlock({ status: 'stable' })],
     });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.exportNotesUi('Copy Notes');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload).toEqual({ lectureId: lecture.id, mode: 'clipboard' });
 
-    await driver.injectEnvelope(
-      makeExportResult({ ok: true, mode: 'clipboard', message: 'Copied' }),
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        expMsg.intentId,
+        makeExportResultData({ ok: true, mode: 'clipboard', message: 'Copied' }),
+      ),
     );
     await expect(page.getByText(/^Copied$/i).first()).toBeVisible();
     await assertPageZeroJargon(page);
@@ -868,13 +962,13 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     });
 
     await driver.exportNotesUi('Save Note File');
-    await driver.waitForOutbound('ExportMarkdown');
-    await driver.injectEnvelope(
-      makeExportResult({
-        ok: false,
-        mode: 'file',
-        message: 'Could not save note file. Please try again.',
-      }),
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
+    await driver.injectFrame(
+      makeIntentReplyError(
+        expMsg.intentId,
+        'INTERNAL_ERROR',
+        'Could not save note file. Please try again.',
+      ),
     );
 
     await expect(
@@ -919,9 +1013,9 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
       { name: 'splitScreen', width: 600, height: 780 },
     ]);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.exportNotesUi('Copy Notes');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload.lectureId).toBe(lecture.id);
   });
 
@@ -929,7 +1023,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
   // F16 + UX-4..UX-6 — Settings, Theme, Contrast, Viewports & Accessibility
   // ---------------------------------------------------------------------------
 
-  test('F16-T2-21 [UX-4]: Light (#ffffff) and Dark (#090a0d) populated workspace passes >=4.5:1 contrast, 0 gradients, and emits SetTheme', async ({
+  test('F16-T2-21 [UX-4]: Light (#ffffff) and Dark (#0b0d12) populated workspace passes >=4.5:1 contrast, 0 gradients, and emits vault.setTheme', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
@@ -944,28 +1038,31 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     });
 
     await driver.tapTimestampUi('00:10');
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: 'lec_001',
+        durationMs: 120_000,
+        isPlaying: false,
+      }),
+      makePlaybackTelemetry({
         lectureId: 'lec_001',
         positionMs: 10_000,
         durationMs: 120_000,
         isPlaying: false,
       }),
-    });
+    ]);
 
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     expect(lightBg).toBe('rgb(255, 255, 255)');
     await assertLightDarkContrast(page, { toggleThemes: true });
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.setTheme('dark');
-    const themeMsg = await driver.waitForOutbound('SetTheme');
+    const themeMsg = await driver.waitForIntent('vault.setTheme');
     expect(themeMsg.payload.theme).toBe('dark');
 
     const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    expect(darkBg).toBe('rgb(9, 10, 13)');
+    expect(darkBg).toBe('rgb(11, 13, 18)');
     await assertLightDarkContrast(page);
   });
 
@@ -1021,21 +1118,24 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
 
     await assertTouchTargets(page);
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({ lectureId: lecture.id, captureState: 'PAUSED' }),
-    });
+    await driver.injectFrames([
+      makeCaptureDelta({ lectureId: lecture.id, captureState: 'PAUSED' }),
+      makeCaptureTelemetry({ lectureId: lecture.id, captureState: 'PAUSED' }),
+    ]);
     await driver.tapTimestampUi('00:12');
-    await driver.injectEnvelope({
-      type: 'PlaybackProgress',
-      requestId: null,
-      payload: makePlaybackProgress({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 60_000,
+        isPlaying: true,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 12_000,
         durationMs: 60_000,
+        isPlaying: true,
       }),
-    });
+    ]);
     await assertTouchTargets(page);
 
     await driver.openSettingsUi();
@@ -1064,7 +1164,8 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
   }) => {
     const driver = new BridgeDriver(page);
     await hydrateActiveLecture(driver, {
-      settings: makeSettings({ cfAccessClientId: '', cfAccessClientSecret: '' }),
+      endpoint: { cfAccessClientId: '' },
+      hasCfAccess: false,
     });
 
     await driver.openSettingsUi();
@@ -1084,27 +1185,29 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
 
     await idInput.fill('svc-id-123');
     await secretInput.fill('svc-secret-xyz');
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await dialog.getByRole('button', { name: /^Save$/i }).click();
 
-    const saveMsg = await driver.waitForOutbound('SaveSettings');
-    expect(saveMsg.payload.settings.cfAccessClientId).toBe('svc-id-123');
-    expect(saveMsg.payload.settings.cfAccessClientSecret).toBe('svc-secret-xyz');
+    const saveMsg = await driver.waitForIntent('vault.updateEndpoint');
+    expect(saveMsg.payload.config.cfAccessClientId).toBe('svc-id-123');
+    expect(saveMsg.payload.writeOnlySecrets?.cfAccessClientSecret).toBe('svc-secret-xyz');
   });
 
-  test('F16-T2-26: Settings Access Key input is masked by default, allows fill/paste, and toggles Show/Hide visibility', async ({
+  test('F16-T2-26: Settings Access Key stays redacted on load, allows fill/paste, and toggles Show/Hide visibility', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
     await hydrateActiveLecture(driver, {
-      settings: makeSettings({ apiKey: 'sk-test' }),
+      hasApiKey: true,
     });
 
     await driver.openSettingsUi();
     const dialog = page.getByRole('dialog');
-    const keyInput = dialog.getByLabel(APPROVED_CONTROL_TEXT.accessKeyLabel);
+    const keyInput = dialog.getByLabel(APPROVED_CONTROL_TEXT.accessKeyLabel, { exact: true });
     await expect(keyInput).toHaveAttribute('type', 'password');
-    await expect(keyInput).toHaveValue('sk-test');
+    // HostLink VaultProjection never exposes raw credentials back to the WebView DOM
+    await expect(keyInput).toHaveValue('');
+    await expect(dialog.getByText(/Saved securely on this device/i).first()).toBeVisible();
 
     const revealBtn = dialog
       .getByRole('button', { name: /^(?:Show|Hide)(?:\s+value|\s*key)?$/i })
@@ -1118,10 +1221,10 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await revealBtn.click();
     await expect(keyInput).toHaveAttribute('type', 'password');
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await dialog.getByRole('button', { name: /^Save$/i }).click();
-    const saveMsg = await driver.waitForOutbound('SaveSettings');
-    expect(saveMsg.payload.settings.apiKey).toBe('sk-custom-999');
+    const saveMsg = await driver.waitForIntent('vault.updateEndpoint');
+    expect(saveMsg.payload.writeOnlySecrets?.apiKey).toBe('sk-custom-999');
   });
 
   test('F16-T2-27: Settings Test Connection renders inline connected latency and unreachable-server errors with zero jargon/emojis', async ({
@@ -1131,24 +1234,29 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await hydrateActiveLecture(driver);
 
     await driver.openSettingsUi();
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.testConnectionUi();
-    await driver.waitForOutbound('TestConnection');
+    const req1 = await driver.waitForIntent('vault.testEndpoint');
 
-    await driver.injectEnvelope(makeTestConnectionResult({ ok: true, latencyMs: 2_100 }));
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        req1.intentId,
+        makeEndpointHealthResult({ ok: true, latencyMs: 2_100 }),
+      ),
+    );
     await expect(page.getByRole('dialog').getByText(/Connected/i)).toBeVisible();
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.testConnectionUi();
-    await driver.waitForOutbound('TestConnection');
-    await driver.injectEnvelope(
-      makeTestConnectionResult({
-        ok: false,
-        latencyMs: 0,
-        error: 'Could not reach server. Check the address or Wi-Fi.',
-      }),
+    const req2 = await driver.waitForIntent('vault.testEndpoint');
+    await driver.injectFrame(
+      makeIntentReplyError(
+        req2.intentId,
+        'NETWORK_ERROR',
+        'Could not reach server. Check the address or Wi-Fi.',
+      ),
     );
 
     await expect(
@@ -1158,27 +1266,34 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await assertPageZeroEmojis(page);
   });
 
-  test('F16-T2-28: missing Mic & Battery permissions show non-blocking status pills, emit RequestPermissions, and keep Settings usable', async ({
+  test('F16-T2-28: missing Mic permission & post-abnormal-termination battery guidance show non-blocking status pills and keep Settings usable', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
     const course = makeCourse();
 
     await driver.open('/');
-    await driver.waitForOutbound('Ready', 1_500).catch(() => null);
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [],
-        activeLectureId: null,
+    await driver.waitForIntent('notebook.ready', 1_500).catch(() => null);
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        captureState: 'IDLE',
+        lectureId: null,
         permissions: {
           microphoneGranted: false,
           notificationsGranted: false,
           batteryUnrestricted: false,
         },
+        lastAbnormalTermination: null,
       }),
-    );
+      makeNotebookReset({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [],
+        activeLectureId: null,
+        blocks: [],
+      }),
+    ]);
 
     const micBanner = page.getByText(/Allow microphone/i).first();
     const batteryBanner = page.getByText(/Keep recording/i).first();
@@ -1187,23 +1302,29 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await page.getByRole('button', { name: /^Allow$/i }).first().click();
-    const permMsg = await driver.waitForOutbound('RequestPermissions');
+    const permMsg = await driver.waitForIntent('capture.requestPermissions');
     expect(['microphone', 'battery', 'notifications', 'all']).toContain(permMsg.payload.kind);
 
-    // Grant mic while keeping battery unrestricted = false -> Battery pill appears sequentially
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [],
-        activeLectureId: null,
+    // Grant mic without abnormal termination -> Play Vitals policy keeps battery prompt hidden
+    await driver.injectFrame(
+      makeCaptureDelta({
         permissions: {
           microphoneGranted: true,
           notificationsGranted: true,
           batteryUnrestricted: false,
         },
+        lastAbnormalTermination: null,
+      }),
+    );
+    await expect(micBanner).toBeHidden();
+    await expect(batteryBanner).toBeHidden();
+
+    // After an OEM abnormal termination -> recovery battery guidance pill surfaces cleanly
+    await driver.injectFrame(
+      makeCaptureDelta({
+        lastAbnormalTermination: makeAbnormalTermination({ oemGuidanceAvailable: true }),
       }),
     );
     await expect(batteryBanner).toBeVisible();

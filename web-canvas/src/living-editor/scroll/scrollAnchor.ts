@@ -236,7 +236,10 @@ export class ScrollAnchorController {
       return;
     }
     if (this.programmaticScrollTarget !== null) {
-      if (Math.abs(this.scrollEl.scrollTop - this.programmaticScrollTarget) <= 2) {
+      if (
+        Math.abs(this.scrollEl.scrollTop - this.programmaticScrollTarget) <= 2 ||
+        (this.followingBottom && this.scrollEl.scrollTop >= this.programmaticScrollTarget - 2)
+      ) {
         return;
       }
       this.clearProgrammaticScrollTimers();

@@ -3,7 +3,8 @@
 
   const MAX_CAPTION_HISTORY = 80;
   const DEDUPE_WINDOW_MS = 8000;
-  const SESSION_STORAGE_KEY = 'voicenote_meet_state_v1';
+  const SESSION_STORAGE_KEY = 'keyleaf_meet_state_v1';
+  const LEGACY_SESSION_STORAGE_KEY = 'voicenote_meet_state_v1';
 
   function sanitizeText(value, maxLen) {
     if (typeof value !== 'string') return '';
@@ -38,14 +39,26 @@
       const store = getSessionArea();
       if (!store || typeof store.get !== 'function') return;
       try {
-        const result = await store.get(SESSION_STORAGE_KEY);
-        const saved = result && result[SESSION_STORAGE_KEY];
+        const primaryResult = await store.get(SESSION_STORAGE_KEY);
+        let saved = primaryResult && primaryResult[SESSION_STORAGE_KEY];
+        let migratedFromLegacy = false;
+        if (!saved || typeof saved !== 'object') {
+          const legacyResult = await store.get(LEGACY_SESSION_STORAGE_KEY);
+          const legacySaved = legacyResult && legacyResult[LEGACY_SESSION_STORAGE_KEY];
+          if (legacySaved && typeof legacySaved === 'object') {
+            saved = legacySaved;
+            migratedFromLegacy = true;
+          }
+        }
         if (saved && typeof saved === 'object') {
           if (saved.callStatus && typeof saved.callStatus === 'object') {
             state.callStatus = { ...state.callStatus, ...saved.callStatus };
           }
           if (Array.isArray(saved.captions) && state.captions.length === 0) {
             state.captions = saved.captions.slice(-MAX_CAPTION_HISTORY);
+          }
+          if (migratedFromLegacy) {
+            persistSnapshot();
           }
         }
       } catch {
@@ -328,7 +341,7 @@
   }
 
   if (typeof globalThis !== 'undefined') {
-    globalThis.__VoiceNoteCreateBackgroundController = createBackgroundController;
+    globalThis.__KeyleafCreateBackgroundController = createBackgroundController;
     if (globalThis.chrome && globalThis.chrome.runtime) {
       createBackgroundController(globalThis.chrome).install();
     }

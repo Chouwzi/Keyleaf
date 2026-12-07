@@ -1,4 +1,4 @@
-name: Weekly Agent & Repo Hygiene
+name: Keyleaf Weekly Agent & Repo Hygiene
 
 on:
   schedule:
@@ -25,19 +25,32 @@ jobs:
           node-version: '22'
 
       - name: Run harness lint and hook self-tests
-        run: |
-          node scripts/verify.mjs --harness
-          node scripts/harness.test.mjs
-
-      - name: Audit stale remote branches (>14 days old)
         shell: bash
         run: |
           set -euo pipefail
+          node scripts/verify.mjs --harness --json
+          node --test scripts/harness.test.mjs
+
+      - name: Audit main <-> develop drift and stale remote branches (>14 days old)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main develop --quiet || true
+          AHEAD_MAIN="$(git rev-list --count origin/develop..origin/main)"
+          AHEAD_DEV="$(git rev-list --count origin/main..origin/develop)"
           CUTOFF="$(date -d '14 days ago' +%s)"
           {
-            echo "### Weekly VoiceNote Harness & Branch Hygiene"
+            echo "### Weekly Keyleaf Harness & Branch Hygiene"
             echo ""
             echo "Harness lint and hook tests passed on \`develop\`."
+            echo ""
+            echo "#### Branch Sync Drift (\`main\` <-> \`develop\`)"
+            echo ""
+            echo "- Commits on \`main\` not yet in \`develop\` (\`origin/develop..origin/main\`): **${AHEAD_MAIN}**"
+            echo "- Unreleased commits on \`develop\` ahead of \`main\` (\`origin/main..origin/develop\`): **${AHEAD_DEV}**"
+            if [ "$AHEAD_MAIN" -gt 0 ]; then
+              echo "- Action needed: run \`Keyleaf Gitflow Backmerge (main -> develop)\` or merge \`origin/main\` into \`develop\`."
+            fi
             echo ""
             echo "#### Stale Branches (>14 days without commits)"
             echo ""

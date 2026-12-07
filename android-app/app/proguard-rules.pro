@@ -1,4 +1,4 @@
-# VoiceNote Android R8 / ProGuard keep rules
+# Keyleaf Android R8 / ProGuard keep rules
 
 # Preserve Kotlin metadata and serialization reflection hooks
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
@@ -29,10 +29,10 @@
 }
 
 # Core wire-contract models shared with WebView bridge
--keep class com.voicenote.core.model.** { *; }
+-keep class com.keyleaf.core.model.** { *; }
 
 # WebView @JavascriptInterface bridge entrypoints
--keepclassmembers class com.voicenote.app.bridge.** {
+-keepclassmembers class com.keyleaf.app.bridge.** {
     @android.webkit.JavascriptInterface <methods>;
 }
 
@@ -40,11 +40,11 @@
 -keep class ai.onnxruntime.** { *; }
 
 # JNI libopus encoder bridge and native methods
--keep class com.voicenote.audiocapture.opus.JniOpusFrameEncoder {
+-keep class com.keyleaf.audiocapture.opus.JniOpusFrameEncoder {
     native <methods>;
     *;
 }
--keep class com.voicenote.audiocapture.opus.OpusNativeBridge {
+-keep class com.keyleaf.audiocapture.opus.OpusNativeBridge {
     native <methods>;
     *;
 }
@@ -52,10 +52,15 @@
 # Room KSP-generated database implementations, DAOs, entities, and bundled SQLite driver
 -keep class androidx.room.** { *; }
 -keep class androidx.sqlite.** { *; }
--keep class com.voicenote.store.db.** { *; }
+-keep class com.keyleaf.store.db.** { *; }
 
-# Media3 ExoPlayer reflection factories
+# Media3 ExoPlayer & MediaSessionService reflection factories
 -keep class androidx.media3.** { *; }
+-keep class com.keyleaf.audioplayback.KeyleafPlaybackService { *; }
+
+# Cloud backbone sync/synthesis DTOs (Kotlinx Serialization)
+-keep class com.keyleaf.aipipeline.Cloud* { *; }
+-keep class com.keyleaf.aipipeline.Hosted* { *; }
 
 # OkHttp and optional TLS providers not bundled on Android
 -keep class okhttp3.** { *; }

@@ -1,4 +1,4 @@
-name: VoiceNote CI
+name: Keyleaf CI
 
 on:
   pull_request:
@@ -58,7 +58,7 @@ jobs:
             let flowError = '';
 
             if (base === 'main') {
-              if (/^(release|hotfix)\/[a-zA-Z0-9._-]+$/.test(head)) {
+              if (/^(release|hotfix)\/[a-zA-Z0-9._\/-]+$/.test(head)) {
                 flowValid = true;
               } else {
                 flowError = `PRs targeting 'main' MUST come from 'release/*' or 'hotfix/*' (got '${head}').`;
@@ -93,6 +93,7 @@ jobs:
             });
             const fileNames = files.map((f) => f.filename);
             const hotFilesTouched = fileNames.filter((f) =>
+              f.startsWith('contracts/') ||
               f === 'web-canvas/src/bridge-client/types.ts' ||
               f.startsWith('android-app/core-model/') ||
               f === 'web-canvas/src/workspace-views/WorkspaceShell.tsx' ||
@@ -100,6 +101,12 @@ jobs:
               f === 'web-canvas/src/styles/editor.css' ||
               f === 'tests/e2e/fixtures/lexicon/ux-rules.ts'
             );
+
+            if (fileNames.length > 25) {
+              core.warning(
+                `PR touches ${fileNames.length} files (>25 recommended vertical-slice cap). Advisory warning only; split unrelated surfaces when practical.`
+              );
+            }
 
             await core.summary
               .addHeading('Gitflow & PR Policy Check', 3)
@@ -131,6 +138,8 @@ jobs:
       extension: ${{ steps.detect.outputs.extension }}
       e2e: ${{ steps.detect.outputs.e2e }}
       android: ${{ steps.detect.outputs.android }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+      apple: ${{ steps.detect.outputs.apple }}
       force_all: ${{ steps.detect.outputs.force_all }}
     steps:
       - name: Checkout repository
@@ -156,7 +165,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha }}"
             HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-            CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+            CHANGED="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
           else
             BEFORE="${{ github.event.before }}"
             if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
@@ -178,23 +187,31 @@ jobs:
           EXT="false"
           E2E="false"
           ANDROID="false"
+          DESKTOP="false"
+          APPLE="false"
 
           if [ "$FORCE_ALL" = "true" ]; then
             WEB="true"
             EXT="true"
             E2E="true"
             ANDROID="true"
+            DESKTOP="true"
+            APPLE="true"
           else
-            echo "$CHANGED" | grep -Eq '^web-canvas/' && WEB="true" || true
-            echo "$CHANGED" | grep -Eq '^(chrome-extension/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
-            echo "$CHANGED" | grep -Eq '^(tests/e2e/|web-canvas/)' && E2E="true" || true
-            echo "$CHANGED" | grep -Eq '^android-app/' && ANDROID="true" || true
+            echo "$CHANGED" | grep -Eq '^(web-canvas/|contracts/)' && WEB="true" || true
+            echo "$CHANGED" | grep -Eq '^(chrome-extension/|contracts/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
+            echo "$CHANGED" | grep -Eq '^(tests/e2e/|web-canvas/|contracts/|scripts/)' && E2E="true" || true
+            echo "$CHANGED" | grep -Eq '^(android-app/|contracts/)' && ANDROID="true" || true
+            echo "$CHANGED" | grep -Eq '^(desktop-app/|contracts/)' && DESKTOP="true" || true
+            echo "$CHANGED" | grep -Eq '^(apple-app/|contracts/)' && APPLE="true" || true
           fi
 
           echo "web=$WEB" >> "$GITHUB_OUTPUT"
           echo "extension=$EXT" >> "$GITHUB_OUTPUT"
           echo "e2e=$E2E" >> "$GITHUB_OUTPUT"
           echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
+          echo "desktop=$DESKTOP" >> "$GITHUB_OUTPUT"
+          echo "apple=$APPLE" >> "$GITHUB_OUTPUT"
           echo "force_all=$FORCE_ALL" >> "$GITHUB_OUTPUT"
 
   harness:
@@ -215,7 +232,7 @@ jobs:
         run: node scripts/verify.mjs --harness
 
       - name: Run harness & hook unit tests
-        run: node scripts/harness.test.mjs
+        run: node --test scripts/harness.test.mjs scripts/surface-guards.test.mjs
 
   web-canvas:
     name: Web Canvas (Typecheck, Vitest, Build)
@@ -247,7 +264,7 @@ jobs:
         working-directory: web-canvas
         run: bun run typecheck
 
-      - name: Run Vitest unit, UX audit & line-ceiling suite
+      - name: Run Vitest unit, UX audit & ADR-001 Seam Gates
         working-directory: web-canvas
         run: bun run test
 
@@ -276,9 +293,9 @@ jobs:
         run: |
           set -euo pipefail
           cd chrome-extension
-          zip -r "$RUNNER_TEMP/voicenote-chrome-extension-ci.zip" . \
-            -x "extension.test.mjs" "README.md" "*.DS_Store"
-          unzip -l "$RUNNER_TEMP/voicenote-chrome-extension-ci.zip"
+          zip -r "$RUNNER_TEMP/keyleaf-chrome-extension-ci.zip" . \
+            -x "extension.test.mjs" "README.md" "AGENTS.md" "scripts/*" "*.DS_Store"
+          unzip -l "$RUNNER_TEMP/keyleaf-chrome-extension-ci.zip"
 
   web-e2e:
     name: Web E2E & E2E Typecheck
@@ -315,29 +332,45 @@ jobs:
         working-directory: web-canvas
         run: bun run build
 
-      - name: Cache Playwright Chromium browser
+      - name: Ensure ffmpeg/ffprobe is available for audio fixture contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ffprobe >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+
+      - name: Cache Playwright Chromium & WebKit browsers
         id: pw-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          key: playwright-chromium-webkit-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock', 'tests/e2e/bun.lock') }}
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium & WebKit with OS dependencies
         working-directory: web-canvas
-        run: bunx playwright install chromium --with-deps
+        run: bunx playwright install chromium webkit --with-deps
 
-      - name: Run web-canvas Playwright browser suite
+      - name: Run web-canvas Chromium full suite (tablet-landscape)
         working-directory: web-canvas
         run: bunx playwright test --project=tablet-landscape
+
+      - name: Run web-canvas WebKit mobile guardrails, UX audit & smoke suite
+        working-directory: web-canvas
+        run: bunx playwright test --project=webkit-mobile --workers=2 e2e/smoke.spec.ts e2e/ux-audit.spec.ts e2e/webkit-guardrails.spec.ts
+
+      - name: Run deterministic headless contract suite
+        working-directory: tests/e2e
+        run: E2E_LIVE_AI=0 bunx playwright test contract.spec.ts --grep-invert "android-core|live-ai"
 
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: web-e2e-report
+          name: keyleaf-web-e2e-report
           path: |
             web-canvas/test-results
             web-canvas/playwright-report
+            tests/e2e/test-results
+            tests/e2e/playwright-report
           retention-days: 7
           if-no-files-found: ignore
 
@@ -413,7 +446,7 @@ jobs:
             :audio-capture:testDebugUnitTest \
             :app:testDebugUnitTest \
             :app:assembleDebug \
-            --no-daemon --stacktrace
+            --no-daemon --stacktrace --console=plain
 
       - name: Verify 16 KB ELF alignment in APK
         shell: bash
@@ -451,7 +484,207 @@ jobs:
           done
           exit "$FAILED"
 
+  desktop-rust-ubuntu:
+    name: Desktop Rust Core (Ubuntu)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Desktop Rust workspace presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping Desktop Rust Core checks."
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          elif [ ! -f desktop-app/Cargo.toml ]; then
+            echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+            exit 1
+          else
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust stable toolchain via preinstalled rustup
+        if: steps.presence.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target directory
+        if: steps.presence.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop-app/target
+          key: cargo-ubuntu-${{ runner.os }}-${{ hashFiles('desktop-app/Cargo.lock', 'desktop-app/Cargo.toml', 'desktop-app/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-ubuntu-${{ runner.os }}-
+
+      - name: Run Desktop Rust workspace tests
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace
+
+      - name: Run Desktop Rust clippy
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings
+
+  desktop-macos:
+    name: Desktop macOS & Swift Audio Tap
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Desktop macOS & Swift Audio Tap presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_CARGO="false"
+          HAS_SHELL="false"
+          HAS_MACOS_TAP="false"
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping macOS Desktop checks."
+          else
+            if [ ! -f desktop-app/Cargo.toml ]; then
+              echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+              exit 1
+            fi
+            HAS_CARGO="true"
+            if [ -d desktop-app/crates/desktop-shell ]; then
+              if [ ! -f desktop-app/crates/desktop-shell/Cargo.toml ]; then
+                echo "::error::desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing."
+                exit 1
+              fi
+              HAS_SHELL="true"
+            fi
+            if [ -d desktop-app/macos-audio-tap ]; then
+              if [ ! -f desktop-app/macos-audio-tap/Package.swift ]; then
+                echo "::error::desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing."
+                exit 1
+              fi
+              HAS_MACOS_TAP="true"
+            fi
+          fi
+          echo "has_cargo=$HAS_CARGO" >> "$GITHUB_OUTPUT"
+          echo "has_shell=$HAS_SHELL" >> "$GITHUB_OUTPUT"
+          echo "has_macos_tap=$HAS_MACOS_TAP" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust stable toolchain via preinstalled rustup
+        if: steps.presence.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target directory
+        if: steps.presence.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop-app/target
+          key: cargo-macos-${{ runner.os }}-${{ hashFiles('desktop-app/Cargo.lock', 'desktop-app/Cargo.toml', 'desktop-app/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-macos-${{ runner.os }}-
+
+      - name: Run Desktop Rust workspace tests (macOS)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace
+
+      - name: Run Desktop Rust clippy (macOS)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings
+
+      - name: Verify desktop-shell --no-default-features (Store build)
+        if: steps.presence.outputs.has_shell == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-app/Cargo.toml -p desktop-shell --no-default-features
+          cargo clippy --manifest-path desktop-app/Cargo.toml -p desktop-shell --no-default-features --all-targets -- -D warnings
+
+      - name: Run macOS Swift AudioTapBridge tests
+        if: steps.presence.outputs.has_macos_tap == 'true'
+        run: swift test --package-path desktop-app/macos-audio-tap
+
+  apple-ios:
+    name: Apple iOS Swift 6 Core & Shell
+    needs: changes
+    if: needs.changes.outputs.apple == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Apple iOS Swift 6 surface presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_CORE="false"
+          HAS_PROJECT="false"
+          if [ ! -d apple-app ]; then
+            echo "apple-app/ does not exist yet; skipping Apple iOS Swift 6 checks."
+          else
+            if [ ! -f apple-app/KeyleafCore/Package.swift ]; then
+              echo "::error::apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing."
+              exit 1
+            fi
+            HAS_CORE="true"
+            if [ -f apple-app/project.yml ]; then
+              HAS_PROJECT="true"
+            elif [ -d apple-app/KeyleafIOS ]; then
+              echo "::error::apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing."
+              exit 1
+            fi
+          fi
+          echo "has_core=$HAS_CORE" >> "$GITHUB_OUTPUT"
+          echo "has_project=$HAS_PROJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Run KeyleafCore Swift 6 tests
+        if: steps.presence.outputs.has_core == 'true'
+        run: swift test --package-path apple-app/KeyleafCore
+
+      - name: Install XcodeGen via Homebrew
+        if: steps.presence.outputs.has_project == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Generate Xcode project and build iOS Simulator app
+        if: steps.presence.outputs.has_project == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec apple-app/project.yml
+          xcodebuild build \
+            -project apple-app/KeyleafIOS.xcodeproj \
+            -scheme KeyleafIOS \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO
+
   ci-gate:
+    # CRITICAL RULESET CONTRACT: NEVER rename "CI Gate" (required status check in GitHub Rulesets 28849152 & 28849153).
     name: CI Gate
     needs:
       - gitflow-policy
@@ -461,6 +694,9 @@ jobs:
       - chrome-extension
       - web-e2e
       - android
+      - desktop-rust-ubuntu
+      - desktop-macos
+      - apple-ios
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -475,10 +711,13 @@ jobs:
           RES_EXT: ${{ needs.chrome-extension.result }}
           RES_E2E: ${{ needs.web-e2e.result }}
           RES_ANDROID: ${{ needs.android.result }}
+          RES_DESKTOP_UBUNTU: ${{ needs.desktop-rust-ubuntu.result }}
+          RES_DESKTOP_MACOS: ${{ needs.desktop-macos.result }}
+          RES_APPLE_IOS: ${{ needs.apple-ios.result }}
         run: |
           set -euo pipefail
           {
-            echo "### VoiceNote CI Gate Summary"
+            echo "### Keyleaf CI Gate Summary"
             echo ""
             echo "| Job | Result |"
             echo "| :--- | :--- |"
@@ -489,6 +728,9 @@ jobs:
             echo "| Chrome Extension | \`$RES_EXT\` |"
             echo "| Web E2E & Typecheck | \`$RES_E2E\` |"
             echo "| Android (Unit + APK) | \`$RES_ANDROID\` |"
+            echo "| Desktop Rust Core (Ubuntu) | \`$RES_DESKTOP_UBUNTU\` |"
+            echo "| Desktop macOS & Swift Audio Tap | \`$RES_DESKTOP_MACOS\` |"
+            echo "| Apple iOS Swift 6 Core & Shell | \`$RES_APPLE_IOS\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$RES_CHANGES" != "success" ] || [ "$RES_HARNESS" != "success" ]; then
@@ -505,7 +747,10 @@ jobs:
             "web-canvas:$RES_WEB" \
             "chrome-extension:$RES_EXT" \
             "web-e2e:$RES_E2E" \
-            "android:$RES_ANDROID"; do
+            "android:$RES_ANDROID" \
+            "desktop-rust-ubuntu:$RES_DESKTOP_UBUNTU" \
+            "desktop-macos:$RES_DESKTOP_MACOS" \
+            "apple-ios:$RES_APPLE_IOS"; do
             name="${pair%%:*}"
             res="${pair##*:}"
             if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then

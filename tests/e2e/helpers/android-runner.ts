@@ -71,10 +71,10 @@ export interface ApkInspectionResult {
   missingManifestPermissions: string[];
 }
 
-const GLOBAL_GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'voicenote-e2e-gradle-global.lock');
+const GLOBAL_GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'keyleaf-e2e-gradle-global.lock');
 const GLOBAL_GRADLE_RECLAIM_PATH = path.join(
   os.tmpdir(),
-  'voicenote-e2e-gradle-global.reclaim',
+  'keyleaf-e2e-gradle-global.reclaim',
 );
 const GLOBAL_LOCK_STALE_MS = 6 * 60_000;
 const GLOBAL_LOCK_WAIT_MS = 10 * 60_000;
@@ -862,7 +862,7 @@ export async function verifyBridgeSchemaParity(
   // 7. Verify Kotlin :core-model SerializationContractTest consumes the same canonical bridge-roundtrip.json
   const kotlinTestPath = path.join(
     androidRoot,
-    'core-model/src/test/kotlin/com/voicenote/core/model/SerializationContractTest.kt',
+    'core-model/src/test/kotlin/com/keyleaf/core/model/SerializationContractTest.kt',
   );
   if (!fs.existsSync(kotlinTestPath)) {
     mismatches.push(`Missing Kotlin contract test: ${kotlinTestPath}`);
@@ -1068,7 +1068,7 @@ export async function scanAndroidStringsForUx(
   const uiCallStartPattern =
     /\b(setContentTitle|setContentText|setSubText|setTicker|setTitle|setMessage|setPositiveButton|setNegativeButton|setNeutralButton|addAction|Toast\.makeText|NotificationChannel|getString)\s*\(/g;
   const ignoredLiteralPattern =
-    /^(android\.permission\.|https?:|com\.voicenote\.|voicenote_|application\/|audio\/|text\/)/;
+    /^(android\.permission\.|https?:|com\.keyleaf\.|keyleaf_|application\/|audio\/|text\/)/;
   const uiVarNamePattern =
     /(title|text|msg|message|label|body|subtitle|summary|description|prompt|banner|toast|status|error|warning|action|button|notification|dialog)/i;
   const nonUiConstPattern = /^(TAG|.*_(?:ID|KEY|ACTION|EXTRA|PREF|URL))$/;
@@ -1262,8 +1262,8 @@ const REQUIRED_PERMISSIONS = [
   'android.permission.RECORD_AUDIO',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
   'android.permission.POST_NOTIFICATIONS',
-  'android.permission.WAKE_LOCK',
 ] as const;
 
 export async function inspectApkArtifacts(

@@ -1,11 +1,16 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makePlaybackReset,
+  makePlaybackTelemetry,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -15,11 +20,7 @@ import {
   assertPageZeroJargon,
   assertTouchTargets,
 } from '../helpers/ui-audit';
-import {
-  makeAudioStatusEnvelope,
-  makePlaybackProgressEnvelope,
-  runGradleSerialized,
-} from './workload-helpers';
+import { runGradleSerialized } from './workload-helpers';
 
 test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recovery', () => {
   test('Tier 4 Workload 7: System mic silencing (isClientSilenced) shows non-blocking resume banner and 3-retry dead-letter fallback inserts tappable [mm:ss] audio card', async ({
@@ -38,8 +39,20 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
       status: 'RECORDING',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 80_000,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -55,25 +68,24 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
           }),
         ],
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 80_000,
-          isSilenced: false,
-        }),
       }),
-    );
+    ]);
 
     // Incoming call silences microphone
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'PAUSED',
+        isSilenced: true,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'PAUSED',
         elapsedMs: 85_000,
         rmsDb: -65,
         isSilenced: true,
       }),
-    );
+    ]);
 
     const silencedBanner = page
       .locator('[role="status"], [role="alert"]')
@@ -87,39 +99,51 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
 
     // Call ends -> student resumes recording
     await driver.resumeLectureUi();
-    const resumeMsg = await driver.waitForOutbound('ResumeLecture');
+    const resumeMsg = await driver.waitForIntent('capture.resume');
     expect(resumeMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 92_000,
         rmsDb: -18.0,
         isSilenced: false,
       }),
-    );
+    ]);
     await expect(silencedBanner).toBeHidden();
 
     // 3-retry failure inserts dead-letter audio_bookmark fallback
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'insert',
-          afterBlockId: 'blk_w7_intro',
-          block: makeNoteBlock({
-            id: 'blk_w7_bookmark',
-            lectureId: lecture.id,
-            sortKey: 'a0001',
-            type: 'audio_bookmark',
-            contentMd: APPROVED_CONTROL_TEXT.missedAudioCard,
-            audioStartMs: 92_000,
-            audioEndMs: 104_000,
-            status: 'stable',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: 'blk_w7_intro',
+              block: makeNoteBlock({
+                id: 'blk_w7_bookmark',
+                lectureId: lecture.id,
+                sortKey: 'a0001',
+                type: 'audio_bookmark',
+                contentMd: APPROVED_CONTROL_TEXT.missedAudioCard,
+                audioStartMs: 92_000,
+                audioEndMs: 104_000,
+                status: 'stable',
+                revision: 2,
+              }),
+            },
+          ],
         },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     const prose = page.locator('.ProseMirror');
@@ -130,20 +154,27 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
 
     // Tapping bookmark seeks ExoPlayer playback to 01:32 (with optional 80ms pre-roll)
     await driver.tapTimestampUi('01:32');
-    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
     expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(91_920);
     expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(92_000);
 
-    await driver.injectEnvelope(
-      makePlaybackProgressEnvelope({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 180_000,
+        isPlaying: true,
+        speed: 1.0,
+        available: true,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 91_920,
         durationMs: 180_000,
         isPlaying: true,
         speed: 1.0,
       }),
-    );
+    ]);
 
     await expect(page.getByRole('button', { name: /Pause audio/i })).toBeVisible();
     await expect(page.getByRole('slider', { name: /Audio position/i })).toBeVisible();

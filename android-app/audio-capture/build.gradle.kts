@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.voicenote.audiocapture"
+    namespace = "com.keyleaf.audiocapture"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     ndkVersion = "27.0.12077973"
@@ -68,5 +68,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.kotlinx.serialization.json)
     testImplementation(libs.onnxruntime.jvm)
 }

@@ -35,7 +35,7 @@ val extractSqliteNative by tasks.registering(Sync::class) {
 }
 
 android {
-    namespace = "com.voicenote.store"
+    namespace = "com.keyleaf.store"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 

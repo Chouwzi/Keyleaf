@@ -37,8 +37,6 @@ import {
   type StudioCapturePreferences,
 } from './pcStorage';
 import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './pcTutorChat';
-import { summarizeFileAsNotes } from './pcFileSummary';
-import type { FileSummaryProgress } from '../../shared/fileSummary';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
 const PASS2_COOLDOWN_MS = 25_000;
@@ -160,21 +158,6 @@ export class BrowserLiveAdapter implements TransportPort {
 
   supportsMeetingAudio(): boolean {
     return true;
-  }
-
-  async importLectureFile(
-    lectureId: string,
-    file: File,
-    signal: AbortSignal,
-    onProgress?: (progress: FileSummaryProgress) => void,
-  ): Promise<void> {
-    const lectureExists = () => this.store.getLectures().some((lecture) => lecture.id === lectureId);
-    if (!lectureExists()) throw new Error('This session is no longer available.');
-    const notes = await summarizeFileAsNotes(file, signal, onProgress);
-    signal.throwIfAborted();
-    if (this.disposed || !lectureExists()) throw new Error('This session is no longer available.');
-    onProgress?.({ stage: 'saving' });
-    this.commitSanitizedOps(lectureId, notes, { renameSession: false });
   }
   getCaptureMode(): AudioCaptureMode {
     return this.captureMode;
@@ -932,15 +915,11 @@ export class BrowserLiveAdapter implements TransportPort {
     }
   }
 
-  private commitSanitizedOps(
-    lectureId: string,
-    ops: SanitizedPcOp[],
-    { renameSession = true } = {},
-  ): void {
+  private commitSanitizedOps(lectureId: string, ops: SanitizedPcOp[]): void {
     if (ops.length === 0) return;
     const existing = this.store.getBlocks(lectureId);
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (renameSession && lecture && /^Session \d+$/i.test(lecture.title.trim())) {
+    if (lecture && /^Session \d+$/i.test(lecture.title.trim())) {
       const headingMd = inferHeadingTitleCandidate(existing, ops);
       const cleanTitle =
         headingMd

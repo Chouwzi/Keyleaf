@@ -2,15 +2,29 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
-import type { RefinementStatus, TransportPort } from '../bridge-client/transport';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  NotebookStore,
+  type HostRuntime,
+  type RefinementStatus,
+} from '../bridge-client';
+import {
+  PC_NOTEBOOK_STORAGE_KEY,
+  PcStorageNotebookPersistence,
+} from '../bridge-client/live-browser/pcStorage';
+import {
+  LEGACY_STUDIO_PREFERENCES_STORAGE_KEY,
+  STUDIO_PREFERENCES_STORAGE_KEY,
+} from './useStudioPreferences';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let activeBridge: NativeBridge | null = null;
+let activeRuntime: HostRuntime | null = null;
 
 function mockViewportWidth(widthPx: number): void {
   Object.defineProperty(window, 'matchMedia', {
@@ -32,54 +46,55 @@ function mockViewportWidth(widthPx: number): void {
   });
 }
 
-function mountShellWithRefinementHook(): {
+function mountShellWithRefinementHook(useLocalPersistence = true): {
   el: HTMLElement;
-  bridge: NativeBridge;
+  runtime: HostRuntime;
   emitRefinement: (status: RefinementStatus) => void;
 } {
-  const base = new BrowserMockAdapter({
+  const store = useLocalPersistence
+    ? new NotebookStore({
+        persistence: new PcStorageNotebookPersistence({ storage: window.localStorage }),
+        seedDemo: true,
+      })
+    : undefined;
+  const link = new InMemoryHostLink({
+    store,
     targetWindow: window,
     autoInstallHook: false,
     seedDemo: true,
   });
-  let currentStatus: RefinementStatus = { lectureId: null, phase: 'idle', label: '', progress: 0 };
-  const listeners = new Set<(s: RefinementStatus) => void>();
-
-  const transport: TransportPort = {
-    send: (msg) => base.send(msg),
-    subscribe: (fn) => base.subscribe(fn),
-    start: () => base.start(),
-    dispose: () => base.dispose(),
-    supportsMeetingAudio: () => true,
-    getCaptureMode: () => 'mic',
-    setCaptureMode: () => {},
-    supportsLectureQa: () => true,
-    getLectureQaTurns: () => [],
-    askLectureQuestion: async () => [],
-    clearLectureQa: () => {},
-    getRefinementStatus: () => currentStatus,
-    subscribeRefinementStatus: (fn) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-  };
-
-  const bridge = new NativeBridge(transport);
-  activeBridge = bridge;
+  const runtime = createHostRuntime(link);
+  activeRuntime = runtime;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(<WorkspaceShell bridge={bridge} />);
+    root!.render(
+      <HostRuntimeProvider runtime={runtime}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
   });
 
   return {
     el: container,
-    bridge,
+    runtime,
     emitRefinement: (status: RefinementStatus) => {
-      currentStatus = status;
+      const normalizedProgress =
+        status.progress > 1 ? Math.min(1, status.progress / 100) : Math.max(0, status.progress);
       act(() => {
-        for (const fn of listeners) fn(status);
+        link.pushFrame({
+          frame: 'state_patch',
+          kind: 'delta',
+          generation: runtime.read().generations.notebook,
+          domain: 'notebook',
+          patch: {
+            refinement: {
+              ...status,
+              progress: normalizedProgress,
+            },
+          },
+        });
       });
     },
   };
@@ -92,8 +107,8 @@ afterEach(() => {
     });
     root = null;
   }
-  activeBridge?.dispose();
-  activeBridge = null;
+  activeRuntime?.dispose();
+  activeRuntime = null;
   container?.remove();
   container = null;
   document.body.innerHTML = '';
@@ -104,7 +119,7 @@ afterEach(() => {
 describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refinement Banner', () => {
   it('lets users select Note style and type natural-language instructions directly in DesktopStudioRail and persists to localStorage', () => {
     mockViewportWidth(1440);
-    const { el } = mountShellWithRefinementHook();
+    const { el, runtime } = mountShellWithRefinementHook();
 
     const styleTrigger = el.querySelector('#studio-note-style') as HTMLButtonElement;
     expect(styleTrigger).not.toBeNull();
@@ -133,12 +148,17 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       instructionsInput.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
-    const saved = JSON.parse(window.localStorage.getItem('voicenote_studio_preferences_v1') ?? '{}') as {
-      summaryStyle?: string;
-      customSummaryPrompt?: string;
+    expect(runtime.read().vault.preferences.summaryStyle).toBe('custom');
+    expect(runtime.read().vault.preferences.customSummaryPrompt).toBe(
+      'Chỉ lấy câu hỏi, đáp án đúng và giải thích ngắn gọn.',
+    );
+    const saved = JSON.parse(window.localStorage.getItem(PC_NOTEBOOK_STORAGE_KEY) ?? '{}') as {
+      preferences?: { summaryStyle?: string; customSummaryPrompt?: string };
     };
-    expect(saved.summaryStyle).toBe('custom');
-    expect(saved.customSummaryPrompt).toBe('Chỉ lấy câu hỏi, đáp án đúng và giải thích ngắn gọn.');
+    expect(saved.preferences?.summaryStyle).toBe('custom');
+    expect(saved.preferences?.customSummaryPrompt).toBe(
+      'Chỉ lấy câu hỏi, đáp án đúng và giải thích ngắn gọn.',
+    );
 
     // Switching dropdown away from Custom instructions hides Your instructions again
     act(() => {
@@ -155,7 +175,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
 
   it('exposes Note Summary style, custom instructions, and Final note review depth in SettingsDialog', () => {
     mockViewportWidth(1280);
-    const { el } = mountShellWithRefinementHook();
+    const { el, runtime } = mountShellWithRefinementHook();
 
     const settingsBtn = el.querySelector('button[aria-label="Settings"]') as HTMLButtonElement;
     act(() => {
@@ -186,16 +206,17 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       saveBtn!.click();
     });
 
-    const saved = JSON.parse(window.localStorage.getItem('voicenote_studio_preferences_v1') ?? '{}') as {
-      finalReviewDepth?: string;
+    expect(runtime.read().vault.preferences.finalReviewDepth).toBe('standard');
+    const saved = JSON.parse(window.localStorage.getItem(PC_NOTEBOOK_STORAGE_KEY) ?? '{}') as {
+      preferences?: { finalReviewDepth?: string };
     };
-    expect(saved.finalReviewDepth).toBe('standard');
+    expect(saved.preferences?.finalReviewDepth).toBe('standard');
   });
 
   it('renders accessible RefinementStatusBanner and header status transitions during deep_review -> completed', () => {
     mockViewportWidth(1440);
-    const { el, bridge, emitRefinement } = mountShellWithRefinementHook();
-    const activeLectureId = bridge.getSnapshot().activeLectureId!;
+    const { el, runtime, emitRefinement } = mountShellWithRefinementHook();
+    const activeLectureId = runtime.read().document.activeLectureId!;
 
     expect(el.querySelector('[data-testid="refinement-status-banner"]')).toBeNull();
 
@@ -203,7 +224,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       lectureId: activeLectureId,
       phase: 'deep_review',
       label: 'Reviewing full session...',
-      progress: 64,
+      progress: 0.64,
     });
 
     const banner = el.querySelector('[data-testid="refinement-status-banner"]') as HTMLElement;
@@ -220,7 +241,7 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       lectureId: activeLectureId,
       phase: 'completed',
       label: 'Full session reviewed',
-      progress: 100,
+      progress: 1,
     });
 
     const doneBanner = el.querySelector('[data-testid="refinement-status-banner"]') as HTMLElement;
@@ -230,12 +251,40 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
 
     // Switching to a newly created empty course (activeLectureId === null) hides lecture-scoped banner & header status
     act(() => {
-      bridge.saveCourse({ title: 'Empty Course', colorHex: '#059669', glossaryHint: '' });
+      void runtime.submit('notebook.saveCourse', {
+        title: 'Empty Course',
+        colorHex: '#059669',
+        glossaryHint: '',
+      });
     });
-    expect(bridge.getSnapshot().activeLectureId).toBeNull();
+    expect(runtime.read().document.activeLectureId).toBeNull();
     expect(el.querySelector('[data-testid="refinement-status-banner"]')).toBeNull();
     expect(el.querySelector('header[data-studio-header="desktop"]')!.textContent).not.toContain(
       'Full session reviewed',
     );
+  });
+
+  it('migrates legacy studio preferences key into keyleaf_studio_preferences_v1 on first mount', () => {
+    window.localStorage.setItem(
+      LEGACY_STUDIO_PREFERENCES_STORAGE_KEY,
+      JSON.stringify({
+        summaryStyle: 'meeting',
+        finalReviewDepth: 'thorough',
+      }),
+    );
+    mockViewportWidth(1440);
+    const { runtime } = mountShellWithRefinementHook();
+
+    const migratedRaw = window.localStorage.getItem(STUDIO_PREFERENCES_STORAGE_KEY);
+    expect(migratedRaw).not.toBeNull();
+    expect(JSON.parse(migratedRaw ?? '{}')).toMatchObject({
+      summaryStyle: 'meeting',
+      finalReviewDepth: 'thorough',
+    });
+    expect(window.localStorage.getItem(LEGACY_STUDIO_PREFERENCES_STORAGE_KEY)).toBeNull();
+    expect(runtime.read().vault.preferences).toMatchObject({
+      summaryStyle: 'meeting',
+      finalReviewDepth: 'thorough',
+    });
   });
 });

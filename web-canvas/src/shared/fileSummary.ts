@@ -12,6 +12,13 @@ export type FileSummaryProgress =
   | { stage: 'uploading' | 'extracting'; percent: number | null }
   | { stage: 'preparing' | 'summarizing' | 'switchingModel' | 'saving' };
 
+export type LectureFileImporter = (
+  lectureId: string,
+  file: File,
+  signal: AbortSignal,
+  onProgress?: (progress: FileSummaryProgress) => void,
+) => Promise<void>;
+
 export type FileSummaryEvent =
   | { type: 'progress'; progress: FileSummaryProgress }
   | { type: 'result'; summary: FileSummary }

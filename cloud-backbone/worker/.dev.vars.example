@@ -1,0 +1,7 @@
+# Copy to `.dev.vars` for local `wrangler dev` only. NEVER commit `.dev.vars`.
+# In production, provision secrets via `wrangler secret put <NAME>`.
+
+GEMINI_API_KEY=REPLACE_WITH_LOCAL_GEMINI_KEY
+OPENAI_API_KEY=REPLACE_WITH_LOCAL_OPENAI_KEY
+# Optional local-dev inline JWKS JSON override (public verification keys only; never private keys).
+SUPABASE_JWKS_JSON=
