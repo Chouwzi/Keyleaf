@@ -1,5 +1,7 @@
 import type { Editor } from '@tiptap/core';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { useEffect, useReducer, useRef, useState, type MouseEvent } from 'react';
+import { MAX_LIST_NESTING_DEPTH } from '../shared/noteFormatting';
 import { CustomButton, Icon, Popover } from '../ui-primitives';
 import {
   HIGHLIGHT_COLORS,
@@ -9,6 +11,49 @@ import {
 
 export interface EditFormattingBarProps {
   editor: Editor | null;
+}
+
+function countListItemAncestorsAt(
+  resolvedPos: Editor['state']['selection']['$from'],
+): number {
+  let count = 0;
+  for (let d = resolvedPos.depth; d >= 1; d -= 1) {
+    if (resolvedPos.node(d).type.name === 'listItem') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function findEnclosingListItem(
+  resolvedPos: Editor['state']['selection']['$from'],
+): ProseMirrorNode | null {
+  for (let d = resolvedPos.depth; d >= 1; d -= 1) {
+    const node = resolvedPos.node(d);
+    if (node.type.name === 'listItem') {
+      return node;
+    }
+  }
+  return null;
+}
+
+function maxNestedListDepthInSubtree(listItemNode: ProseMirrorNode): number {
+  let maxExtra = 0;
+  listItemNode.forEach((child) => {
+    if (child.type.name === 'bulletList' || child.type.name === 'orderedList') {
+      child.forEach((li) => {
+        const sub = 1 + maxNestedListDepthInSubtree(li);
+        if (sub > maxExtra) {
+          maxExtra = sub;
+        }
+      });
+    }
+  });
+  return maxExtra;
+}
+
+export function countListItemAncestors(editor: Editor): number {
+  return countListItemAncestorsAt(editor.state.selection.$from);
 }
 
 const HIGHLIGHT_LABELS: Record<HighlightColor, string> = {
@@ -47,6 +92,20 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   const activeHighlightColor: HighlightColor = isHighlightColor(activeHighlightAttr)
     ? activeHighlightAttr
     : selectedColor;
+
+  const { $from, $to, empty } = editor.state.selection;
+  const fromListDepth = countListItemAncestors(editor);
+  const toListDepth = empty ? fromListDepth : countListItemAncestorsAt($to);
+  const minListDepth = Math.min(fromListDepth, toListDepth);
+  const fromItem = fromListDepth > 0 ? findEnclosingListItem($from) : null;
+  const toItem = empty ? fromItem : toListDepth > 0 ? findEnclosingListItem($to) : null;
+  const effectiveMaxDepth = Math.max(
+    fromListDepth + (fromItem ? maxNestedListDepthInSubtree(fromItem) : 0),
+    toListDepth + (toItem ? maxNestedListDepthInSubtree(toItem) : 0),
+  );
+  const canIndent =
+    editor.can().sinkListItem('listItem') && effectiveMaxDepth < MAX_LIST_NESTING_DEPTH;
+  const canOutdent = minListDepth >= 2 && editor.can().liftListItem('listItem');
 
   const preventFocusLoss = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
@@ -155,6 +214,68 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           onClick={() => setPickerOpen((prev) => !prev)}
         >
           <Icon name="chevron-down" size={14} />
+        </CustomButton>
+
+        <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+
+        <CustomButton
+          variant="icon"
+          aria-label="Decrease indent"
+          title="Decrease indent"
+          disabled={!canOutdent}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => {
+            if (!canOutdent) return;
+            editor.chain().focus().liftListItem('listItem').run();
+          }}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="7 8 3 12 7 16" />
+            <line x1="21" y1="6" x2="11" y2="6" />
+            <line x1="21" y1="12" x2="11" y2="12" />
+            <line x1="21" y1="18" x2="11" y2="18" />
+          </svg>
+        </CustomButton>
+
+        <CustomButton
+          variant="icon"
+          aria-label="Increase indent"
+          title="Increase indent"
+          disabled={!canIndent}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => {
+            if (!canIndent) return;
+            editor.chain().focus().sinkListItem('listItem').run();
+          }}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="3 8 7 12 3 16" />
+            <line x1="21" y1="6" x2="11" y2="6" />
+            <line x1="21" y1="12" x2="11" y2="12" />
+            <line x1="21" y1="18" x2="11" y2="18" />
+          </svg>
         </CustomButton>
       </div>
 

@@ -2,12 +2,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
 import {
+  blockToTipTapNode,
   createLivingEditor,
+  deleteBlockFromEditor,
   DiffEngine,
+  extractBlockContentMd,
   highlightCodeSync,
   noteBlocksToDoc,
   parseInlineMarkdown,
   renderKatexSafe,
+  updateBlockInEditor,
 } from './index';
 
 function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
@@ -512,5 +516,464 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     expect(host.querySelectorAll('.vn-block')).toHaveLength(0);
 
     editor.destroy();
+  });
+
+  it('parses and round-trips nested bullets, numbered, and mixed lists with zero duplicate chips', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+
+    const nestedBulletMd = [
+      '- Top A',
+      '  - Child A1',
+      '    - Grandchild A1a',
+      '  - Child A2',
+      '- Top B',
+    ].join('\n');
+
+    const mixedListMd = [
+      '1. Step one',
+      '  - Detail alpha',
+      '    3. Sub-step three',
+      '    4. Sub-step four',
+      '  - Detail beta',
+      '2. Step two',
+      '  - Bullet sibling',
+      '  1. Ordered sibling',
+    ].join('\n');
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'b_nested_ul', sortKey: 'a0', type: 'bullet', contentMd: nestedBulletMd }),
+      makeBlock({ id: 'b_mixed_ol', sortKey: 'a1', type: 'numbered', contentMd: mixedListMd }),
+      makeBlock({ id: 'b_empty_ul', sortKey: 'a2', type: 'bullet', contentMd: '' }),
+    ];
+
+    const editor = createLivingEditor({
+      element: host,
+      blocks,
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+
+    // Only 3 top-level blocks have timestamp chips; nested lists render as plain ul/ol
+    expect(host.querySelectorAll('.vn-ts-chip')).toHaveLength(3);
+    expect(host.querySelectorAll('li .vn-ts-chip')).toHaveLength(0);
+    expect(host.querySelectorAll('li .vn-block')).toHaveLength(0);
+
+    // Nested orderedList preserves explicitStart=3 on DOM <ol start="3">
+    const nestedOl = host.querySelector('[data-block-id="b_mixed_ol"] li ol[start="3"]') as HTMLOListElement | null;
+    expect(nestedOl).not.toBeNull();
+    expect(nestedOl?.start).toBe(3);
+
+    // Exact round-trip via extractBlockContentMd
+    expect(extractBlockContentMd(editor.state.doc.child(0))).toEqual({
+      type: 'bullet',
+      contentMd: nestedBulletMd,
+      codeLang: null,
+    });
+    expect(extractBlockContentMd(editor.state.doc.child(1))).toEqual({
+      type: 'numbered',
+      contentMd: mixedListMd,
+      codeLang: null,
+    });
+    expect(extractBlockContentMd(editor.state.doc.child(2))).toEqual({
+      type: 'bullet',
+      contentMd: '',
+      codeLang: null,
+    });
+
+    editor.destroy();
+  });
+
+  it('caps list nesting at depth 6, reuses child lists on dedent-to-intermediate, and collapses Shift+Enter hardBreaks inside listItem', () => {
+    const deepInput = Array.from({ length: 8 }, (_, idx) => `${'  '.repeat(idx)}- Level ${idx + 1}`).join('\n');
+    const dedentInput = '- Parent\n    - Deep\n  - Mid';
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [
+        makeBlock({ id: 'b_deep', sortKey: 'a0', type: 'bullet', contentMd: deepInput }),
+        makeBlock({ id: 'b_dedent', sortKey: 'a1', type: 'bullet', contentMd: dedentInput }),
+        makeBlock({ id: 'b_shift', sortKey: 'a2', type: 'bullet', contentMd: '- First item\n- Second item' }),
+      ],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    // Verify max listItem nesting depth <= 6
+    const maxListItemDepth = (node: typeof editor.state.doc, depth = 0): number => {
+      let best = depth;
+      node.forEach((child) => {
+        const nextDepth = child.type.name === 'listItem' ? depth + 1 : depth;
+        best = Math.max(best, maxListItemDepth(child, nextDepth));
+      });
+      return best;
+    };
+    expect(maxListItemDepth(editor.state.doc.child(0))).toBe(6);
+
+    // Dedent-to-intermediate reuses a single child bulletList under Parent
+    const parentLi = editor.state.doc.child(1).child(0);
+    let childBulletLists = 0;
+    parentLi.forEach((c) => {
+      if (c.type.name === 'bulletList') childBulletLists += 1;
+    });
+    expect(childBulletLists).toBe(1);
+    expect(extractBlockContentMd(editor.state.doc.child(1)).contentMd).toBe(
+      '- Parent\n  - Deep\n  - Mid',
+    );
+
+    // Shift+Enter hardBreak inside a listItem collapses to a space on serialize (no phantom sibling bullet)
+    const shiftBlockPos = editor.state.doc.child(0).nodeSize + editor.state.doc.child(1).nodeSize;
+    // Inside b_shift > listItem(0) > paragraph > "First item": insert hardBreak between "First" and " item"
+    const insertPos = shiftBlockPos + 3 + 'First'.length;
+    editor.view.dispatch(
+      editor.state.tr.insert(insertPos, editor.state.schema.nodes.hardBreak!.create()),
+    );
+    const serializedShift = extractBlockContentMd(editor.state.doc.child(2)).contentMd;
+    expect(serializedShift).toBe('- First  item\n- Second item');
+    expect(serializedShift.split('\n')).toHaveLength(2);
+
+    editor.destroy();
+  });
+
+  it('updateBlockInEditor selection guard ignores legacy bare-line bullet/numbered echo while cursor is inside', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const legacyBullet = makeBlock({
+      id: 'b_legacy_ul',
+      sortKey: 'a0',
+      type: 'bullet',
+      contentMd: 'Item A\nItem B',
+    });
+    const legacyNum = makeBlock({
+      id: 'b_legacy_ol',
+      sortKey: 'a1',
+      type: 'numbered',
+      contentMd: 'Step 1\nStep 2',
+    });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [legacyBullet, legacyNum],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    // Cursor inside legacyBullet
+    editor.commands.setTextSelection(4);
+    const dispatchSpy = vi.spyOn(editor.view, 'dispatch');
+    expect(updateBlockInEditor(editor, { ...legacyBullet, status: 'user_locked', revision: 2 })).toBe(true);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+
+    // Cursor inside legacyNum
+    const numStart = editor.state.doc.child(0).nodeSize;
+    editor.commands.setTextSelection(numStart + 4);
+    dispatchSpy.mockClear();
+    expect(updateBlockInEditor(editor, { ...legacyNum, status: 'user_locked', revision: 2 })).toBe(true);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+
+    // Actual content change DOES dispatch update even when cursor is inside
+    expect(
+      updateBlockInEditor(editor, { ...legacyNum, contentMd: 'Step 1\nStep 2 updated', revision: 3 }),
+    ).toBe(true);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+    expect(extractBlockContentMd(editor.state.doc.child(1)).contentMd).toBe(
+      '1. Step 1\n2. Step 2 updated',
+    );
+
+    editor.destroy();
+  });
+
+  it('maintains continuous ol.start across adjacent numbered blocks, restarts after headings, honors explicitStart, and auto-renumbers on delete', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+
+    const blocks: NoteBlock[] = [
+      makeBlock({
+        id: 'n1',
+        sortKey: 'a0',
+        type: 'numbered',
+        contentMd: '1. First\n  - Sub detail A\n  - Sub detail B\n2. Second',
+      }),
+      makeBlock({
+        id: 'n2',
+        sortKey: 'a1',
+        type: 'numbered',
+        contentMd: '1. Third\n2. Fourth',
+      }),
+      makeBlock({
+        id: 'n3',
+        sortKey: 'a2',
+        type: 'numbered',
+        contentMd: '5. Fifth explicit',
+      }),
+      makeBlock({
+        id: 'h_sep',
+        sortKey: 'a3',
+        type: 'h2',
+        contentMd: 'Phase 2',
+      }),
+      makeBlock({
+        id: 'n4',
+        sortKey: 'a4',
+        type: 'numbered',
+        contentMd: '1. Restarted step',
+      }),
+      makeBlock({
+        id: 'h_sep2',
+        sortKey: 'a5',
+        type: 'h3',
+        contentMd: 'Phase 3',
+      }),
+      makeBlock({
+        id: 'n5',
+        sortKey: 'a6',
+        type: 'numbered',
+        contentMd: '7. Jump to seven\n8. Eight',
+      }),
+      makeBlock({
+        id: 'n6',
+        sortKey: 'a7',
+        type: 'numbered',
+        contentMd: '1. Continues at nine',
+      }),
+    ];
+
+    const editor = createLivingEditor({
+      element: host,
+      blocks,
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+
+    const getOl = (id: string) =>
+      host.querySelector(`[data-block-id="${id}"] ol`) as HTMLOListElement | null;
+
+    // Nested sub-bullets in n1 must NOT inflate top-level numbering: n1=[1,2], n2=[3,4], n3=[5]
+    expect(getOl('n1')?.start).toBe(1);
+    expect(getOl('n1')?.getAttribute('start')).toBeNull();
+    expect(getOl('n2')?.start).toBe(3);
+    expect(getOl('n2')?.getAttribute('start')).toBe('3');
+    expect(getOl('n3')?.start).toBe(5);
+    expect(getOl('n3')?.getAttribute('start')).toBe('5');
+
+    // Heading resets numbering back to 1
+    expect(getOl('n4')?.start).toBe(1);
+    expect(getOl('n4')?.getAttribute('start')).toBeNull();
+
+    // Explicit non-1 start after heading honored, and following block continues sequentially
+    expect(getOl('n5')?.start).toBe(7);
+    expect(getOl('n5')?.getAttribute('start')).toBe('7');
+    expect(getOl('n6')?.start).toBe(9);
+    expect(getOl('n6')?.getAttribute('start')).toBe('9');
+
+    // Non-rendered attributes must NOT leak into DOM HTML
+    expect(host.innerHTML).not.toContain('sortKey');
+    expect(host.innerHTML).not.toContain('explicitStart');
+
+    // Depth-0 extractBlockContentMd never freezes auto-continued start on n2 or n6
+    expect(extractBlockContentMd(editor.state.doc.child(1)).contentMd).toBe('1. Third\n2. Fourth');
+    expect(extractBlockContentMd(editor.state.doc.child(6)).contentMd).toBe('7. Jump to seven\n8. Eight');
+    expect(extractBlockContentMd(editor.state.doc.child(7)).contentMd).toBe('1. Continues at nine');
+
+    // Delete n1 -> n2 becomes start=1 (attr removed), n3 becomes start=3, n2.explicitStart stays null!
+    deleteBlockFromEditor(editor, 'n1');
+    expect(getOl('n2')?.start).toBe(1);
+    expect(getOl('n2')?.getAttribute('start')).toBeNull();
+    expect(editor.state.doc.child(0).attrs.explicitStart).toBeNull();
+    expect(getOl('n3')?.start).toBe(3);
+    expect(editor.state.doc.child(1).attrs.explicitStart).toBe(5);
+
+    // Delete n2 -> n3 is now first after top, so its preserved explicitStart=5 restores start=5!
+    deleteBlockFromEditor(editor, 'n2');
+    expect(getOl('n3')?.start).toBe(5);
+    expect(getOl('n3')?.getAttribute('start')).toBe('5');
+
+    // Delete n5 -> n6 becomes first after h_sep2, resets to start=1
+    deleteBlockFromEditor(editor, 'n5');
+    expect(getOl('n6')?.start).toBe(1);
+    expect(getOl('n6')?.getAttribute('start')).toBeNull();
+
+    // Verify blockChromeNodeView ignores start attribute mutations on both top-level and nested <ol>
+    const topBlockEl = host.querySelector('[data-block-id="n3"]') as HTMLElement & {
+      pmViewDesc?: { spec?: { ignoreMutation?: (m: MutationRecord) => boolean } };
+    };
+    const topOlEl = topBlockEl.querySelector('ol')!;
+    expect(
+      topBlockEl.pmViewDesc?.spec?.ignoreMutation?.({
+        type: 'attributes',
+        target: topOlEl,
+        attributeName: 'start',
+      } as unknown as MutationRecord),
+    ).toBe(true);
+
+    editor.destroy();
+
+    // Also check nested <ol> Branch 1 ignoreMutation and blockIdPreservation sortKey preservation
+    const nestedHost = document.createElement('div');
+    document.body.appendChild(nestedHost);
+    const nestedEd = createLivingEditor({
+      element: nestedHost,
+      blocks: [
+        makeBlock({
+          id: 'nested_ol_blk',
+          sortKey: 'k42',
+          type: 'bullet',
+          contentMd: '- Parent\n  3. Nested three\n  4. Nested four',
+        }),
+      ],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    const nestedOlEl = nestedHost.querySelector('li ol') as HTMLElement & {
+      pmViewDesc?: { spec?: { ignoreMutation?: (m: MutationRecord) => boolean } };
+    };
+    expect(nestedOlEl).not.toBeNull();
+    expect(
+      nestedOlEl.pmViewDesc?.spec?.ignoreMutation?.({
+        type: 'attributes',
+        target: nestedOlEl,
+        attributeName: 'start',
+      } as unknown as MutationRecord),
+    ).toBe(true);
+
+    // Simulate orphan replacement (like heading/list conversion losing blockId) -> blockIdPreservation restores blockId AND sortKey
+    const oldSize = nestedEd.state.doc.child(0).nodeSize;
+    const replacementPara = nestedEd.state.schema.nodes.paragraph!.create(
+      null,
+      nestedEd.state.schema.text('Converted text'),
+    );
+    nestedEd.view.dispatch(nestedEd.state.tr.replaceWith(0, oldSize, replacementPara));
+    expect(nestedEd.state.doc.child(0).attrs.blockId).toBe('nested_ol_blk');
+    expect(nestedEd.state.doc.child(0).attrs.sortKey).toBe('k42');
+
+    nestedEd.destroy();
+  });
+
+  it('handles multi-line hardBreaks, strips heading # markers, and applies all 4 O(n) inline fixes', () => {
+    // 1. Multi-line paragraphs -> hardBreak with zero empty text nodes
+    const multiLine = parseInlineMarkdown('Line 1\nLine 2\r\n\n**Line 4**');
+    expect(multiLine).toEqual([
+      { type: 'text', text: 'Line 1' },
+      { type: 'hardBreak' },
+      { type: 'text', text: 'Line 2' },
+      { type: 'hardBreak' },
+      { type: 'hardBreak' },
+      { type: 'text', text: 'Line 4', marks: [{ type: 'bold' }] },
+    ]);
+    expect(multiLine.some((n) => n.type === 'text' && !n.text)).toBe(false);
+
+    // Round-trip multi-line paragraph through editor
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [
+        makeBlock({ id: 'h1', sortKey: 'a0', type: 'h1', contentMd: '# Main Title\nSecond Line' }),
+        makeBlock({ id: 'h2', sortKey: 'a1', type: 'h2', contentMd: '## Sub Heading' }),
+        makeBlock({ id: 'p1', sortKey: 'a2', type: 'paragraph', contentMd: 'Line 1\nLine 2' }),
+      ],
+      editable: false,
+      onSeekAudio: vi.fn(),
+    });
+    expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe('Main Title Second Line');
+    expect(extractBlockContentMd(editor.state.doc.child(1)).contentMd).toBe('Sub Heading');
+    expect(extractBlockContentMd(editor.state.doc.child(2)).contentMd).toBe('Line 1\nLine 2');
+    expect(host.querySelector('[data-block-id="p1"] br')).not.toBeNull();
+    expect(host.querySelector('[data-block-id="h1"] br')).toBeNull();
+    editor.destroy();
+
+    // 2. Bold allowing single * and italic guarded against 2 * x * y
+    expect(parseInlineMarkdown('**a * b**')).toEqual([
+      { type: 'text', text: 'a * b', marks: [{ type: 'bold' }] },
+    ]);
+    expect(parseInlineMarkdown('**bold *em* end**')).toEqual([
+      { type: 'text', text: 'bold ', marks: [{ type: 'bold' }] },
+      { type: 'text', text: 'em', marks: [{ type: 'italic' }, { type: 'bold' }] },
+      { type: 'text', text: ' end', marks: [{ type: 'bold' }] },
+    ]);
+    expect(parseInlineMarkdown('***a * b***')).toEqual([
+      { type: 'text', text: 'a * b', marks: [{ type: 'italic' }, { type: 'bold' }] },
+    ]);
+    expect(parseInlineMarkdown('2 * x * y')).toEqual([{ type: 'text', text: '2 * x * y' }]);
+    expect(parseInlineMarkdown('a *italic* b')).toEqual([
+      { type: 'text', text: 'a ' },
+      { type: 'text', text: 'italic', marks: [{ type: 'italic' }] },
+      { type: 'text', text: ' b' },
+    ]);
+
+    // 3. Currency & opening-punct guarded single-$ math
+    expect(parseInlineMarkdown('$5 đến $10')).toEqual([{ type: 'text', text: '$5 đến $10' }]);
+    expect(parseInlineMarkdown('$5-$10')).toEqual([{ type: 'text', text: '$5-$10' }]);
+    expect(parseInlineMarkdown('5$–10$')).toEqual([{ type: 'text', text: '5$–10$' }]);
+    expect(parseInlineMarkdown('Giá $5 ($x$)')).toEqual([
+      { type: 'text', text: 'Giá $5 (' },
+      { type: 'inlineMath', attrs: { latex: 'x' } },
+      { type: 'text', text: ')' },
+    ]);
+    expect(parseInlineMarkdown('Giá ($5) + ($x$)')).toEqual([
+      { type: 'text', text: 'Giá ($5) + (' },
+      { type: 'inlineMath', attrs: { latex: 'x' } },
+      { type: 'text', text: ')' },
+    ]);
+    expect(parseInlineMarkdown('$5(x+1)$')).toEqual([
+      { type: 'inlineMath', attrs: { latex: '5(x+1)' } },
+    ]);
+    expect(parseInlineMarkdown('$100 (x)$')).toEqual([
+      { type: 'inlineMath', attrs: { latex: '100 (x)' } },
+    ]);
+    expect(parseInlineMarkdown('$5 m/s$')).toEqual([
+      { type: 'inlineMath', attrs: { latex: '5 m/s' } },
+    ]);
+    expect(parseInlineMarkdown('$a\\\\$')).toEqual([
+      { type: 'inlineMath', attrs: { latex: 'a\\\\' } },
+    ]);
+    expect(parseInlineMarkdown('$a\\$')).toEqual([{ type: 'text', text: '$a\\$' }]);
+
+    // 4. O(n) \(...\) LaTeX (standalone and inside link label)
+    expect(parseInlineMarkdown('Formula \\(E = mc^2\\) and \\( \\frac{a}{b} \\).')).toEqual([
+      { type: 'text', text: 'Formula ' },
+      { type: 'inlineMath', attrs: { latex: 'E = mc^2' } },
+      { type: 'text', text: ' and ' },
+      { type: 'inlineMath', attrs: { latex: '\\frac{a}{b}' } },
+      { type: 'text', text: '.' },
+    ]);
+    expect(parseInlineMarkdown('[See \\(x^2\\)](https://example.com)')).toEqual([
+      {
+        type: 'text',
+        text: 'See ',
+        marks: [{ type: 'link', attrs: { href: 'https://example.com' } }],
+      },
+      { type: 'inlineMath', attrs: { latex: 'x^2' } },
+    ]);
+
+    // Verify blockToTipTapNode populates sortKey & explicitStart cleanly
+    const node = blockToTipTapNode(
+      makeBlock({ id: 'n_sk', sortKey: 'Z1', type: 'numbered', contentMd: '4. Four' }),
+    );
+    expect(node.attrs?.sortKey).toBe('Z1');
+    expect(node.attrs?.explicitStart).toBe(4);
+    expect(node.attrs?.start).toBe(4);
+  });
+
+  it('parseInlineMarkdown completes 40k ReDoS stress inputs for bold, italic, $, and \\( in < 20ms', () => {
+    vi.useRealTimers();
+
+    const stressCases = [
+      '**a '.repeat(10_000),
+      '***a '.repeat(8_000),
+      '*a '.repeat(13_400),
+      '$5 '.repeat(13_400),
+      '\\(a'.repeat(13_400),
+      '\\('.repeat(20_000),
+    ];
+
+    for (const input of stressCases) {
+      const start = performance.now();
+      const result = parseInlineMarkdown(input);
+      const elapsed = performance.now() - start;
+      expect(elapsed, `ReDoS stress exceeded 20ms (${elapsed.toFixed(2)}ms)`).toBeLessThan(20);
+      expect(result.length).toBeGreaterThan(0);
+    }
   });
 });

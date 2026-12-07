@@ -1,5 +1,6 @@
 import { Extension } from '@tiptap/core';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
+import { resolveOrderedListStart } from '../../shared/noteFormatting';
 import { createBlockChromeNodeView } from './blockChromeNodeView';
 import { createBlockIdPreservationPlugin } from './blockIdPreservation';
 
@@ -22,6 +23,62 @@ export interface BlockSchemaOptions {
 }
 
 const blockChromePluginKey = new PluginKey('blockChromeNodeViews');
+const orderedListContinuationKey = new PluginKey('orderedListContinuation');
+
+export function createOrderedListContinuationPlugin(): Plugin {
+  return new Plugin({
+    key: orderedListContinuationKey,
+    appendTransaction(transactions, _oldState, newState) {
+      if (!transactions.some((tr) => tr.docChanged)) {
+        return null;
+      }
+      if (transactions.every((tr) => tr.getMeta('orderedListSync'))) {
+        return null;
+      }
+
+      const doc = newState.doc;
+      let prevWasNumbered = false;
+      let runningNumber = 1;
+      let offset = 0;
+      let tr: Transaction | null = null;
+
+      for (let i = 0; i < doc.childCount; i += 1) {
+        const child = doc.child(i);
+        if (child.type.name === 'orderedList') {
+          const rawExplicit = child.attrs.explicitStart;
+          const explicitStart =
+            typeof rawExplicit === 'number' && Number.isInteger(rawExplicit) && rawExplicit > 1
+              ? rawExplicit
+              : null;
+          const expectedStart = resolveOrderedListStart(
+            prevWasNumbered,
+            runningNumber,
+            explicitStart,
+          );
+          const currentStart = Number(child.attrs.start ?? 1);
+          if (currentStart !== expectedStart) {
+            if (!tr) {
+              tr = newState.tr;
+            }
+            tr.setNodeMarkup(offset, undefined, {
+              ...child.attrs,
+              start: expectedStart,
+            });
+          }
+          runningNumber = expectedStart + Math.max(1, child.childCount);
+          prevWasNumbered = true;
+        } else {
+          prevWasNumbered = false;
+          runningNumber = 1;
+        }
+        offset += child.nodeSize;
+      }
+
+      if (!tr) return null;
+      return tr.setMeta('addToHistory', false).setMeta('orderedListSync', true);
+    },
+  });
+}
 
 export const BlockSchemaExtension = Extension.create<BlockSchemaOptions>({
   name: 'blockSchema',
@@ -42,6 +99,11 @@ export const BlockSchemaExtension = Extension.create<BlockSchemaOptions>({
             parseHTML: (el) => el.getAttribute('data-block-id'),
             renderHTML: (attrs) =>
               attrs.blockId ? { 'data-block-id': String(attrs.blockId) } : {},
+          },
+          sortKey: {
+            default: '',
+            parseHTML: () => '',
+            renderHTML: () => ({}),
           },
           audioStartMs: {
             default: 0,
@@ -73,6 +135,16 @@ export const BlockSchemaExtension = Extension.create<BlockSchemaOptions>({
           },
         },
       },
+      {
+        types: ['orderedList'],
+        attributes: {
+          explicitStart: {
+            default: null,
+            parseHTML: () => null,
+            renderHTML: () => ({}),
+          },
+        },
+      },
     ];
   },
 
@@ -80,6 +152,7 @@ export const BlockSchemaExtension = Extension.create<BlockSchemaOptions>({
     const factory = createBlockChromeNodeView(this.options.onSeekAudio);
     return [
       createBlockIdPreservationPlugin(BLOCK_SCHEMA_TYPES),
+      createOrderedListContinuationPlugin(),
       new Plugin({
         key: blockChromePluginKey,
         props: {

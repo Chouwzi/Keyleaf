@@ -2,6 +2,30 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { EditorView, NodeView } from '@tiptap/pm/view';
 import { formatTimestampMs } from '../types';
 
+function syncOrderedListStart(el: HTMLElement, node: ProseMirrorNode): void {
+  if (node.type.name !== 'orderedList' || el.tagName !== 'OL') {
+    return;
+  }
+  const ol = el as HTMLOListElement;
+  const rawStart = Number(node.attrs.start ?? 1);
+  const start = Number.isInteger(rawStart) && rawStart > 1 ? rawStart : 1;
+  if (start > 1) {
+    if (ol.start !== start) {
+      ol.start = start;
+    }
+    if (ol.getAttribute('start') !== String(start)) {
+      ol.setAttribute('start', String(start));
+    }
+  } else {
+    if (ol.hasAttribute('start')) {
+      ol.removeAttribute('start');
+    }
+    if (ol.start !== 1) {
+      ol.start = 1;
+    }
+  }
+}
+
 function createContentElement(node: ProseMirrorNode): HTMLElement {
   switch (node.type.name) {
     case 'heading': {
@@ -11,8 +35,11 @@ function createContentElement(node: ProseMirrorNode): HTMLElement {
     }
     case 'bulletList':
       return document.createElement('ul');
-    case 'orderedList':
-      return document.createElement('ol');
+    case 'orderedList': {
+      const ol = document.createElement('ol');
+      syncOrderedListStart(ol, node);
+      return ol;
+    }
     case 'horizontalRule': {
       const hr = document.createElement('hr');
       hr.className = 'vn-divider-line';
@@ -43,9 +70,27 @@ export function createBlockChromeNodeView(
         dom: plainElement,
         contentDOM: initialNode.type.name === 'horizontalRule' ? undefined : plainElement,
         update(updatedNode: ProseMirrorNode) {
+          if (
+            updatedNode.type !== initialNode.type ||
+            Boolean(updatedNode.attrs.blockId) !== Boolean(initialNode.attrs.blockId)
+          ) {
+            return false;
+          }
+          if (
+            updatedNode.type.name === 'heading' &&
+            updatedNode.attrs.level !== initialNode.attrs.level
+          ) {
+            return false;
+          }
+          syncOrderedListStart(plainElement, updatedNode);
+          return true;
+        },
+        ignoreMutation(mutation) {
           return (
-            updatedNode.type === initialNode.type &&
-            Boolean(updatedNode.attrs.blockId) === Boolean(initialNode.attrs.blockId)
+            mutation.type === 'attributes' &&
+            mutation.target === plainElement &&
+            mutation.attributeName === 'start' &&
+            initialNode.type.name === 'orderedList'
           );
         },
       };
@@ -78,6 +123,7 @@ export function createBlockChromeNodeView(
       const formatted = formatTimestampMs(startMs);
       tsButton.textContent = formatted;
       tsButton.setAttribute('aria-label', `Play audio from ${formatted}`);
+      syncOrderedListStart(contentElement, node);
     };
 
     syncAttrs(initialNode);
@@ -119,6 +165,14 @@ export function createBlockChromeNodeView(
       ignoreMutation(mutation) {
         const target = mutation.target;
         if (tsButton.contains(target)) return true;
+        if (
+          mutation.type === 'attributes' &&
+          target === contentElement &&
+          mutation.attributeName === 'start' &&
+          currentNode.type.name === 'orderedList'
+        ) {
+          return true;
+        }
         if (
           target instanceof Element &&
           (target.closest('.vn-strike-layer') || target.closest('.vn-insert-bar'))
