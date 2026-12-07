@@ -90,6 +90,28 @@ const GRPC_STATUS_TO_HTTP: Record<string, number> = {
   INTERNAL: 500,
 };
 
+const STRING_ERROR_CODE_TO_HTTP: Record<string, number> = {
+  invalid_api_key: 401,
+  authentication_error: 401,
+  unauthenticated: 401,
+  unauthorized: 401,
+  permission_denied: 403,
+  forbidden: 403,
+  access_denied: 403,
+  model_not_found: 404,
+  not_found: 404,
+  invalid_request_error: 400,
+  invalid_argument: 400,
+  bad_request: 400,
+  insufficient_quota: 429,
+  rate_limit_exceeded: 429,
+  rate_limit_error: 429,
+  resource_exhausted: 429,
+  timeout: 504,
+  request_timeout: 504,
+  deadline_exceeded: 504,
+};
+
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes).toString('base64');
@@ -198,14 +220,14 @@ export function parseRetryAfterMs(
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       const secs = Number.parseFloat(trimmed);
       if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
-      return null;
-    }
-    const durMs = parseDurationStringMs(trimmed);
-    if (durMs !== null) return durMs;
-    const dateMs = Date.parse(trimmed);
-    if (Number.isFinite(dateMs)) {
-      const diff = dateMs - effectiveNowMs;
-      return diff > 0 ? Math.ceil(diff) : null;
+    } else {
+      const durMs = parseDurationStringMs(trimmed);
+      if (durMs !== null) return durMs;
+      const dateMs = Date.parse(trimmed);
+      if (Number.isFinite(dateMs)) {
+        const diff = dateMs - effectiveNowMs;
+        if (diff > 0) return Math.ceil(diff);
+      }
     }
   }
 
@@ -312,6 +334,18 @@ export function classifyHttpErrorPayload(
     } else if (typeof errObj?.status === 'string') {
       const mapped = GRPC_STATUS_TO_HTTP[errObj.status.toUpperCase()];
       if (mapped !== undefined) effectiveStatus = mapped;
+    }
+    if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
+      if (typeof errObj?.code === 'string') {
+        const mapped = STRING_ERROR_CODE_TO_HTTP[errObj.code.trim().toLowerCase()];
+        if (mapped !== undefined) effectiveStatus = mapped;
+      }
+    }
+    if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
+      if (typeof errObj?.type === 'string') {
+        const mapped = STRING_ERROR_CODE_TO_HTTP[errObj.type.trim().toLowerCase()];
+        if (mapped !== undefined) effectiveStatus = mapped;
+      }
     }
     if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
       effectiveStatus = 500;
@@ -903,7 +937,7 @@ export class PcAiClient implements PcAiClientLike {
       let lastErrText: string | null = null;
       let strippedAnyCapability = false;
 
-      for (let attempt = 0; attempt < 2 && res.status === 400; attempt += 1) {
+      for (let attempt = 0; attempt < 3 && res.status === 400; attempt += 1) {
         lastErrText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
         const rejectFormat = withFormat && /response_format/i.test(lastErrText);
         const rejectStream = withStream && /stream|sse/i.test(lastErrText);
@@ -998,11 +1032,12 @@ export class PcAiClient implements PcAiClientLike {
               if (processSseDataLine(line, state)) {
                 chunkHadActivity = true;
               }
+              if (state.sawDone) break;
             }
             if (chunkHadActivity || (!done && lineBuf.trim().length > 0)) {
               lastActivityAt = Date.now();
             }
-            if (done) break;
+            if (done || state.sawDone) break;
           }
         } finally {
           if (!streamDone) {
@@ -1026,6 +1061,7 @@ export class PcAiClient implements PcAiClientLike {
       ) {
         for (const line of rawText.split(/\r?\n/)) {
           processSseDataLine(line, state);
+          if (state.sawDone) break;
         }
         if (isEmptyOrTrivialResponse(state.accumulated, useResponseFormat)) {
           throw new PcAiError('empty_response', 'Server returned an unexpected response.', {

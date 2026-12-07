@@ -166,6 +166,42 @@ describe('2. Google & OpenAI error payload parsing, Retry-After/RetryInfo, and U
     expect(parseRetryAfterMs(null, { error: { message: 'Please retry in 14.5 seconds.' } })).toBe(
       14_500,
     );
+
+    // Retry-After: 0 or past HTTP-date falls through to RetryInfo.retryDelay in error payload
+    expect(parseRetryAfterMs('0', googleRetryInfoArray)).toBe(29_000);
+    expect(parseRetryAfterMs('Wed, 21 Oct 2026 07:27:00 GMT', googleRetryInfoArray, fixedNow)).toBe(
+      29_000,
+    );
+  });
+
+  it('classifies OpenAI-style string error codes on mid-stream SSE / HTTP 200 JSON errors without numeric status', () => {
+    const quota = classifyHttpErrorPayload(0, {
+      error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'Billing limit hit' },
+    });
+    expect(quota.kind).toBe('quota_exhausted');
+    expect(quota.status).toBe(429);
+    expect(quota.retryable).toBe(false);
+
+    const rateLimit = classifyHttpErrorPayload(0, {
+      error: { code: 'rate_limit_exceeded', type: 'requests', message: 'Slow down' },
+    });
+    expect(rateLimit.kind).toBe('rate_limited');
+    expect(rateLimit.status).toBe(429);
+    expect(rateLimit.retryable).toBe(true);
+
+    const badKey = classifyHttpErrorPayload(0, {
+      error: { code: 'invalid_api_key', type: 'invalid_request_error', message: 'Incorrect key' },
+    });
+    expect(badKey.kind).toBe('auth');
+    expect(badKey.status).toBe(401);
+    expect(badKey.retryable).toBe(false);
+
+    const missingModel = classifyHttpErrorPayload(0, {
+      error: { code: 'model_not_found', type: 'invalid_request_error', message: 'Unknown model' },
+    });
+    expect(missingModel.kind).toBe('not_found');
+    expect(missingModel.status).toBe(404);
+    expect(missingModel.retryable).toBe(false);
   });
 
   it('classifies array-wrapped and object Google QuotaFailure PerDay and limit: 0 as non-retryable quota_exhausted', () => {
@@ -434,6 +470,59 @@ describe('3. reasoning_effort scoping, 400 fallback, and in-memory unsupported m
     expect(res2.rawContent).toContain('Fallback succeeded.');
     expect(sentBodies).toHaveLength(3);
     expect(sentBodies[2]!).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('strips reasoning_effort, response_format, and stream sequentially across 3 consecutive HTTP 400 rejections', async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const sequentialRejectFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      sentBodies.push(parsed);
+      if (parsed.reasoning_effort !== undefined) {
+        return new Response('{"error":{"message":"reasoning_effort is unsupported"}}', {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (parsed.response_format !== undefined) {
+        return new Response('{"error":{"message":"response_format json_object not supported"}}', {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (parsed.stream !== undefined) {
+        return new Response('{"error":{"message":"stream mode is not supported"}}', {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  verbatim_heard: 'All three flags stripped cleanly.',
+                  no_lecture_content: false,
+                  ops: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new PcAiClient({ fetchImpl: sequentialRejectFetch });
+    const res = await client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+    expect(res.rawContent).toContain('All three flags stripped cleanly.');
+    expect(sentBodies).toHaveLength(4);
+    expect(sentBodies[0]!.reasoning_effort).toBe('low');
+    expect(sentBodies[1]!).not.toHaveProperty('reasoning_effort');
+    expect(sentBodies[1]!.response_format).toBeDefined();
+    expect(sentBodies[2]!).not.toHaveProperty('response_format');
+    expect(sentBodies[2]!.stream).toBe(true);
+    expect(sentBodies[3]!).not.toHaveProperty('stream');
   });
 });
 
@@ -706,6 +795,42 @@ describe('5. SSE and JSON edge cases ({}, mid-stream error, thought parts, missi
     expect(res.rawContent).not.toContain('secret reasoning');
     expect(res.rawContent).not.toContain('more reasoning');
     expect(res.rawContent).not.toContain('skip me');
+  });
+
+  it('exits SSE read loop immediately on data: [DONE] without timing out when keep-alive stream stays open', async () => {
+    const encoder = new TextEncoder();
+    let streamCancelled = false;
+    const keepAliveFetch = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"choices":[{"delta":{"content":"{\\"verbatim_heard\\":\\"Keep-alive done\\",\\"no_lecture_content\\":false,\\"ops\\":[]}"}}]}\n\ndata: [DONE]\n\n',
+            ),
+          );
+          // Intentionally leave stream open past idleMs/totalMs to simulate HTTP keep-alive proxy
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new PcAiClient({
+      fetchImpl: keepAliveFetch,
+      timeouts: {
+        live: { headerMs: 200, idleMs: 50, totalMs: 120 },
+      },
+    });
+    const res = await client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+    expect(res.rawContent).toBe(
+      '{"verbatim_heard":"Keep-alive done","no_lecture_content":false,"ops":[]}',
+    );
+    await vi.waitFor(() => expect(streamCancelled).toBe(true));
   });
 
   it('classifies HTTP 200 JSON containing array-wrapped Google error and end-to-end HTTP 429 Retry-After responses', async () => {
