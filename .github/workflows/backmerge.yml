@@ -25,7 +25,7 @@ jobs:
       # Passing the same resolved token to BOTH actions/checkout and GH_TOKEN ensures both
       # PR creation (opened) and branch force-with-lease updates (synchronize) trigger CI Gate.
       - name: Checkout repository with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
