@@ -3,6 +3,7 @@ import { encodeBytesToBase64Url, type PublicJwk } from '../src/auth';
 import { createCloudBackboneWorker } from '../src/index';
 import {
   NoteSynthesisModule,
+  sanitizeAiMutations,
   type SynthesisContextBlock,
 } from '../src/noteSynthesis';
 import { InMemorySyncStorageBackend, OpLogSyncEngine } from '../src/opLogSync';
@@ -514,6 +515,124 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
       expect((err as CloudApiError).status).toBe(502);
       expect((err as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
     }
+  });
+
+  test('sends heading cadence, nested sub-bullet, and grouped numbered list guidance plus outline context', async () => {
+    const observed: { system: string; context: Record<string, unknown> | null } = {
+      system: '',
+      context: null,
+    };
+
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          system_instruction: { parts: Array<{ text: string }> };
+          contents: Array<{ parts: Array<{ text?: string }> }>;
+        };
+        observed.system = body.system_instruction.parts[0]?.text ?? '';
+        observed.context = JSON.parse(body.contents[0]?.parts[0]?.text ?? '{}') as Record<
+          string,
+          unknown
+        >;
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Next section.',
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const sixBlocksWithoutNewHeading: SynthesisContextBlock[] = [
+      { id: 'h-1', sortKey: '0001V', type: 'h2', contentMd: '## Intro', status: 'stable' },
+      { id: 'p-1', sortKey: '0002V', type: 'paragraph', contentMd: 'P1', status: 'draft' },
+      { id: 'p-2', sortKey: '0003V', type: 'paragraph', contentMd: 'P2', status: 'draft' },
+      { id: 'p-3', sortKey: '0004V', type: 'paragraph', contentMd: 'P3', status: 'draft' },
+      { id: 'p-4', sortKey: '0005V', type: 'paragraph', contentMd: 'P4', status: 'draft' },
+      { id: 'p-5', sortKey: '0006V', type: 'paragraph', contentMd: 'P5', status: 'draft' },
+    ];
+
+    await module.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-1',
+      provider: 'gemini',
+      existingBlocks: sixBlocksWithoutNewHeading,
+    });
+
+    expect(observed.system).toContain('  - ');
+    expect(observed.system).toContain('blocksSinceHeading');
+    expect(observed.system).toContain('1. ');
+    expect(observed.context?.['blocksSinceHeading']).toBe(5);
+    expect(observed.context?.['outline']).toEqual([{ id: 'h-1', type: 'h2', title: 'Intro' }]);
+  });
+
+  test('sanitizeAiMutations strips heading hashes, promotes single-line hash paragraphs, and coalesces fragmented numbered inserts safely', () => {
+    const raw = [
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: { id: 'h-1', type: 'h2', contentMd: '## Greedy Algorithms', status: 'draft' },
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'h-1',
+        block: { id: 'h-2', type: 'paragraph', contentMd: '### Activity Selection', status: 'draft' },
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'h-2',
+        block: { id: 'p-ml', type: 'paragraph', contentMd: '# Multi-line\nStays paragraph', status: 'draft' },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: { id: 'n-1', type: 'numbered', contentMd: '1. Sort by finish time', status: 'draft', audioStartMs: 1000, audioEndMs: 2000 },
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'n-1',
+        block: { id: 'n-2', type: 'numbered', contentMd: '1. Pick earliest compatible', status: 'draft', audioStartMs: 2000, audioEndMs: 3500 },
+      },
+      {
+        // Referenced by a subsequent insert -> must NOT be absorbed into n-1
+        type: 'insert',
+        afterBlockId: null,
+        block: { id: 'n-ref', type: 'numbered', contentMd: '1. Referenced step', status: 'draft', audioStartMs: 3500, audioEndMs: 4000 },
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'n-ref',
+        block: { id: 'b-after', type: 'bullet', contentMd: '- Detail', status: 'draft' },
+      },
+    ];
+
+    const { mutations } = sanitizeAiMutations(raw, new Set());
+    expect(mutations).toHaveLength(6);
+
+    expect(mutations[0]?.type === 'insert' && mutations[0].block.contentMd).toBe('Greedy Algorithms');
+    expect(mutations[1]?.type === 'insert' && mutations[1].block.type).toBe('h3');
+    expect(mutations[1]?.type === 'insert' && mutations[1].block.contentMd).toBe('Activity Selection');
+    expect(mutations[2]?.type === 'insert' && mutations[2].block.type).toBe('paragraph');
+    expect(mutations[3]?.type === 'insert' && mutations[3].block.id).toBe('n-1');
+    expect(mutations[3]?.type === 'insert' && mutations[3].block.contentMd).toBe(
+      '1. Sort by finish time\n1. Pick earliest compatible',
+    );
+    expect(mutations[3]?.type === 'insert' && mutations[3].block.audioEndMs).toBe(3500);
+    expect(mutations[4]?.type === 'insert' && mutations[4].block.id).toBe('n-ref');
   });
 });
 

@@ -199,6 +199,81 @@ function sanitizeCustomInstruction(raw: string | undefined): string {
   return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 600);
 }
 
+const LEADING_HEADING_HASH_RE = /^#{1,6}\s+/;
+const SINGLE_LINE_HEADING_RE = /^(#{1,3})\s+(.+)$/;
+const ORDERED_LINE_RE = /^(\d+)[.)]\s+.*$/;
+
+function isHeadingBlockType(type: BlockType): boolean {
+  return type === 'h1' || type === 'h2' || type === 'h3';
+}
+
+function stripHeadingPrefix(raw: string): string {
+  return raw.trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+}
+
+function measureLineIndent(line: string): number {
+  let indent = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') indent += 1;
+    else if (ch === '\t') indent += 2;
+    else break;
+  }
+  return indent;
+}
+
+function countTopLevelListItems(contentMd: string): number {
+  const nonBlank = contentMd.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (nonBlank.length === 0) return 0;
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of nonBlank) {
+    const indent = measureLineIndent(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  let count = 0;
+  for (const line of nonBlank) {
+    if (measureLineIndent(line) === minIndent) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parseFirstOrderedNumber(contentMd: string): number | null {
+  const firstLine = contentMd
+    .split(/\r?\n/)
+    .find((line) => line.trim().length > 0)
+    ?.trim();
+  if (!firstLine) return null;
+  const match = ORDERED_LINE_RE.exec(firstLine);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1_000_000 ? parsed : null;
+}
+
+function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[]): {
+  outline: Array<{ id: string; type: BlockType; title: string }>;
+  blocksSinceHeading: number;
+} {
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  const outline: Array<{ id: string; type: BlockType; title: string }> = [];
+  let lastHeadingIdx = -1;
+  for (let i = 0; i < active.length; i += 1) {
+    const block = active[i]!;
+    if (isHeadingBlockType(block.type)) {
+      lastHeadingIdx = i;
+      outline.push({
+        id: block.id,
+        type: block.type,
+        title: stripHeadingPrefix(block.contentMd).replace(/\s+/g, ' ').slice(0, 80),
+      });
+    }
+  }
+  const blocksSinceHeading =
+    lastHeadingIdx < 0 ? active.length : active.length - 1 - lastHeadingIdx;
+  return { outline, blocksSinceHeading };
+}
+
 function buildSystemInstruction(
   action: SynthesisAction,
   lockedBlockIds: readonly string[],
@@ -213,11 +288,21 @@ function buildSystemInstruction(
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
       : 'No user-locked blocks.';
 
+  const actionNote =
+    action === 'polish' || action === 'rebuild'
+      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings.'
+      : action === 'ask'
+        ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
+        : '';
+
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
     `Style: ${style}.`,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
+    'Headings: start with h1/h2 when outline is empty; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
+    'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
+    actionNote,
     lockedNote,
     'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
   ];
@@ -270,12 +355,21 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
     return null;
   }
   const rawType = obj['type'];
-  const type: BlockType =
+  let type: BlockType =
     typeof rawType === 'string' && VALID_BLOCK_TYPES.has(rawType as BlockType)
       ? (rawType as BlockType)
       : 'paragraph';
 
-  const contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
+  let contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
+  if (type === 'paragraph' && !contentMd.includes('\n')) {
+    const headingMatch = SINGLE_LINE_HEADING_RE.exec(contentMd.trim());
+    if (headingMatch?.[1] && headingMatch[2]) {
+      type = headingMatch[1].length === 1 ? 'h1' : headingMatch[1].length === 2 ? 'h2' : 'h3';
+      contentMd = headingMatch[2].trim();
+    }
+  } else if (isHeadingBlockType(type)) {
+    contentMd = stripHeadingPrefix(contentMd);
+  }
   const codeLang =
     typeof obj['codeLang'] === 'string' && obj['codeLang'].trim().length > 0
       ? obj['codeLang'].trim().slice(0, 40)
@@ -391,8 +485,53 @@ export function sanitizeAiMutations(
     }
   }
 
+  const coalesced: SanitizedBlockMutation[] = [];
+  for (let i = 0; i < mutations.length; i += 1) {
+    const curr = mutations[i]!;
+    const prev = coalesced[coalesced.length - 1];
+    if (
+      prev?.type === 'insert' &&
+      curr.type === 'insert' &&
+      prev.block.type === 'numbered' &&
+      curr.block.type === 'numbered' &&
+      prev.block.status === curr.block.status &&
+      (curr.afterBlockId === null || curr.afterBlockId === prev.block.id) &&
+      prev.block.contentMd.trim().length > 0 &&
+      curr.block.contentMd.trim().length > 0
+    ) {
+      let referencedLater = false;
+      for (let j = i + 1; j < mutations.length; j += 1) {
+        const later = mutations[j]!;
+        if (
+          (later.type === 'insert' && later.afterBlockId === curr.block.id) ||
+          (later.type === 'update' && later.block.id === curr.block.id) ||
+          (later.type === 'retract' &&
+            (later.blockId === curr.block.id || later.supersededBy === curr.block.id)) ||
+          (later.type === 'replace' &&
+            (later.retractedBlockId === curr.block.id || later.replacement.id === curr.block.id))
+        ) {
+          referencedLater = true;
+          break;
+        }
+      }
+      const isExplicitRestart =
+        parseFirstOrderedNumber(curr.block.contentMd) === 1 &&
+        countTopLevelListItems(prev.block.contentMd) >= 2;
+      if (!referencedLater && !isExplicitRestart) {
+        const currBody = curr.block.contentMd.replace(/^\r?\n+/, '').trimEnd();
+        prev.block = {
+          ...prev.block,
+          contentMd: `${prev.block.contentMd.trimEnd()}\n${currBody}`,
+          audioEndMs: Math.max(prev.block.audioEndMs, curr.block.audioEndMs),
+        };
+        continue;
+      }
+    }
+    coalesced.push(curr);
+  }
+
   return {
-    mutations,
+    mutations: coalesced,
     skippedLockedBlockIds: [...skippedLocked],
   };
 }
@@ -665,12 +804,16 @@ export class NoteSynthesisModule {
       preferences,
     );
 
+    const { outline, blocksSinceHeading } = computeOutlineAndHeadingCadence(existingBlocks);
+
     const contextPayload = {
       action: input.action,
       lectureId: input.lectureId,
       question: input.question ?? null,
       transcriptHint: input.transcriptHint ?? null,
       fullTranscript: input.fullTranscript ?? null,
+      outline,
+      blocksSinceHeading,
       existingBlocks: existingBlocks.map((b) => ({
         id: b.id,
         sortKey: b.sortKey,
