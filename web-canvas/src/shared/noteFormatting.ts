@@ -991,7 +991,7 @@ export const MAX_LIST_NESTING_DEPTH = 6;
 const MAX_ORDERED_LIST_START = 1_000_000;
 const LIST_ORDERED_MARKER_RE = /^(\d+)[.)]\s+(.*)$/;
 const LIST_BULLET_MARKER_RE = /^[-*•]\s+(.*)$/;
-const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}\s+/;
+const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 const MARKDOWN_LINK_SAFE_RE =
   /\[([^[\]\n]+)\]\(([^()\s\n]+(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g;
 const INLINE_PAREN_LATEX_RE = /\\\(((?:[^\\\n]|\\(?![()]))+)\\\)/g;
@@ -1157,7 +1157,7 @@ function normalizeHighlightsForExport(text: string): string {
 }
 
 function stripLeadingHeadingHashes(text: string): string {
-  return text.replace(LEADING_HEADING_HASHES_RE, '');
+  return text.replace(LEADING_HEADING_HASHES_RE, '').replace(/\r?\n+/g, ' ').trim();
 }
 
 export function stripHeadingMarkdown(raw: string): string {
@@ -1170,7 +1170,7 @@ export function stripHeadingMarkdown(raw: string): string {
     .replace(INLINE_PAREN_LATEX_RE, '$1')
     .replace(INLINE_DISPLAY_MATH_RE, '$1')
     .replace(INLINE_SINGLE_MATH_RE, '$1')
-    .replace(/\\vec\{([^}]+)\}/g, '$1')
+    .replace(/\\vec\{([^{}\n]+)\}/g, '$1')
     .replace(/\\[a-zA-Z]+/g, ' ')
     .replace(/[*_`~#]+/g, '')
     .replace(/\s+/g, ' ')

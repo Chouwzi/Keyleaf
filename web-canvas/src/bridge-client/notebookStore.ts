@@ -1,4 +1,5 @@
 import {
+  FRACTIONAL_INDEX_ALPHABET,
   FRACTIONAL_INDEX_MID_CHAR,
   FRACTIONAL_INDEX_SOFT_MAX_LENGTH,
   FractionalIndex,
@@ -94,26 +95,36 @@ export function foldVietnameseText(input: string): string {
 
 export function nextFractionalSortKey(lastKey: string | null): string {
   if (!lastKey) return FractionalIndex.initialKey();
-  return FractionalIndex.between(lastKey, null) ?? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`;
+  const next = FractionalIndex.between(lastKey, null, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
+  if (next) return next;
+  return lastKey.length < FRACTIONAL_INDEX_SOFT_MAX_LENGTH
+    ? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`
+    : lastKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
 }
 
 export function betweenSortKey(afterKey: string | null, beforeKey: string | null): string {
   if (!beforeKey) return nextFractionalSortKey(afterKey);
   if (!afterKey) {
-    return (
-      FractionalIndex.between(null, beforeKey) ??
-      FractionalIndex.between(
-        null,
-        beforeKey,
-        Math.max(FRACTIONAL_INDEX_SOFT_MAX_LENGTH, beforeKey.length + 2),
-      ) ??
-      `0${FRACTIONAL_INDEX_MID_CHAR}`
-    );
+    const candidate = FractionalIndex.between(null, beforeKey, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
+    if (candidate) return candidate;
+    const trimmed = beforeKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
+    for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+      const chIdx = FRACTIONAL_INDEX_ALPHABET.indexOf(trimmed[i]!);
+      if (chIdx > 1) {
+        return trimmed.slice(0, i) + FRACTIONAL_INDEX_ALPHABET[chIdx - 1]!;
+      }
+      if (chIdx === 1 && i + 2 <= FRACTIONAL_INDEX_SOFT_MAX_LENGTH) {
+        return `${trimmed.slice(0, i)}0${FRACTIONAL_INDEX_MID_CHAR}`;
+      }
+    }
+    return `${'0'.repeat(FRACTIONAL_INDEX_SOFT_MAX_LENGTH - 1)}1`;
   }
   return (
-    FractionalIndex.between(afterKey, beforeKey) ??
-    FractionalIndex.between(afterKey, null) ??
-    `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
+    FractionalIndex.between(afterKey, beforeKey, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
+    FractionalIndex.between(afterKey, null, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
+    (afterKey.length < FRACTIONAL_INDEX_SOFT_MAX_LENGTH
+      ? `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
+      : afterKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH))
   );
 }
 
@@ -934,12 +945,15 @@ export class NotebookStore {
           const inserted: NoteBlock = { ...delta.block, sortKey };
           if (idx >= 0) {
             current.splice(idx + 1, 0, inserted);
-          } else if (
-            delta.afterBlockId == null &&
-            current.length > 0 &&
-            inserted.sortKey < current[0]!.sortKey
-          ) {
-            current.unshift(inserted);
+          } else if (current.length > 0 && inserted.sortKey.length > 0) {
+            const sortPos = current.findIndex(
+              (b) => b.sortKey.length > 0 && inserted.sortKey < b.sortKey,
+            );
+            if (sortPos >= 0) {
+              current.splice(sortPos, 0, inserted);
+            } else {
+              current.push(inserted);
+            }
           } else {
             current.push(inserted);
           }

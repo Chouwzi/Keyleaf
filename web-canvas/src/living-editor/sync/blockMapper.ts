@@ -373,6 +373,14 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
   }
 }
 
+const SAFE_INLINE_LINK_URI_RE = /^(?:https?:\/\/|mailto:)/i;
+
+function isSafeInlineLinkHref(href: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  return SAFE_INLINE_LINK_URI_RE.test(trimmed);
+}
+
 export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   if (!raw) return [];
   const nodes: JSONContent[] = [];
@@ -411,24 +419,34 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
           pushTextWithBreaks(nodes, raw.slice(textStart, linkBracketIdx));
         }
         const labelText = attempt.label || attempt.href;
-        if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<\\]/.test(attempt.label)) {
-          nodes.push(
-            ...attachMarkToNodes(parseInlineMarkdown(attempt.label, depth + 1), {
-              type: 'link',
-              attrs: { href: attempt.href },
-            }),
-          );
-        } else {
-          nodes.push({
-            type: 'text',
-            text: labelText,
-            marks: [{ type: 'link', attrs: { href: attempt.href } }],
-          });
+        const safeHref = isSafeInlineLinkHref(attempt.href) ? attempt.href.trim() : null;
+        if (safeHref) {
+          if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<\\]/.test(attempt.label)) {
+            nodes.push(
+              ...attachMarkToNodes(parseInlineMarkdown(attempt.label, depth + 1), {
+                type: 'link',
+                attrs: { href: safeHref },
+              }),
+            );
+          } else {
+            nodes.push({
+              type: 'text',
+              text: labelText,
+              marks: [{ type: 'link', attrs: { href: safeHref } }],
+            });
+          }
+        } else if (attempt.label) {
+          if (depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<\\]/.test(attempt.label)) {
+            nodes.push(...parseInlineMarkdown(attempt.label, depth + 1));
+          } else {
+            pushTextWithBreaks(nodes, attempt.label);
+          }
         }
         textStart = attempt.endIdx;
         scanPos = attempt.endIdx;
-        cachedSimpleMatch = null;
-        simpleDone = false;
+        if (cachedSimpleMatch !== null && cachedSimpleMatch.index < attempt.endIdx) {
+          cachedSimpleMatch = null;
+        }
       } else {
         if (attempt.skipBracketsBefore > skipBracketsBefore) {
           skipBracketsBefore = attempt.skipBracketsBefore;

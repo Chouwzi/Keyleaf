@@ -1132,8 +1132,16 @@ export function sanitizeAiOps(
 
   const byId = new Map<string, NoteBlock>(existingBlocks.map((b) => [b.id, b]));
   const createdTempIds = new Set<string>();
+  const existingIds = new Set<string>(existingBlocks.map((b) => b.id));
   const tempMeta = new Map<string, { audioStartMs: number; audioEndMs: number }>();
   const tempAliasMap = new Map<string, string>();
+  const claimTempId = (raw: string | undefined): string | undefined => {
+    const trimmed = raw?.trim();
+    if (!trimmed || existingIds.has(trimmed) || createdTempIds.has(trimmed) || tempAliasMap.has(trimmed)) {
+      return undefined;
+    }
+    return trimmed;
+  };
   let simSeq = 0;
   const simulatedActive: Array<{ id: string; type: BlockType; contentMd: string }> = existingBlocks
     .filter((b) => b.status !== 'retracted')
@@ -1268,7 +1276,8 @@ export function sanitizeAiOps(
           calloutKind: op.replacement.calloutKind ?? target.calloutKind,
           status: op.replacement.targetStatus ?? 'stable',
         });
-        if (op.replacement.tempId) tempAliasMap.set(op.replacement.tempId, target.id);
+        const repTempId = claimTempId(op.replacement.tempId);
+        if (repTempId) tempAliasMap.set(repTempId, target.id);
         const simEntry = simulatedActive.find((b) => b.id === target.id);
         if (simEntry) {
           simEntry.type = normRep.type;
@@ -1277,12 +1286,13 @@ export function sanitizeAiOps(
       } else if (op.replacement && normRep && (normRep.contentMd.trim() || normRep.type === 'divider')) {
         const repAudioStart = useAnchorTimestamps ? target.audioStartMs : chunkStartMs;
         const repAudioEnd = useAnchorTimestamps ? target.audioEndMs : chunkEndMs;
+        const repTempId = claimTempId(op.replacement.tempId);
         out.push({
           kind: 'replace',
           targetBlockId: target.id,
           reason: op.reason ?? null,
           replacement: {
-            tempId: op.replacement.tempId,
+            tempId: repTempId,
             type: normRep.type,
             contentMd: normRep.contentMd,
             codeLang: op.replacement.codeLang ?? null,
@@ -1293,13 +1303,13 @@ export function sanitizeAiOps(
           },
         });
         const simIdx = simulatedActive.findIndex((b) => b.id === target.id);
-        const simId = op.replacement.tempId ?? `__sim_${++simSeq}`;
+        const simId = repTempId ?? `__sim_${++simSeq}`;
         if (simIdx >= 0) {
           simulatedActive[simIdx] = { id: simId, type: normRep.type, contentMd: normRep.contentMd };
         }
-        if (op.replacement.tempId) {
-          createdTempIds.add(op.replacement.tempId);
-          tempMeta.set(op.replacement.tempId, {
+        if (repTempId) {
+          createdTempIds.add(repTempId);
+          tempMeta.set(repTempId, {
             audioStartMs: repAudioStart,
             audioEndMs: repAudioEnd,
           });
@@ -1331,9 +1341,10 @@ export function sanitizeAiOps(
               ? anchorIdx + 1
               : anchorIdx
             : simulatedActive.length;
+        const safeTempId = claimTempId(op.tempId);
         const dup = findDuplicateNeighborHeading(insertIdx, type, contentMd);
         if (dup) {
-          if (op.tempId) tempAliasMap.set(op.tempId, dup.id);
+          if (safeTempId) tempAliasMap.set(safeTempId, dup.id);
           continue;
         }
         const audioStartMs = useAnchorTimestamps ? resolved.audioStartMs : chunkStartMs;
@@ -1342,7 +1353,7 @@ export function sanitizeAiOps(
           out.push({
             kind: 'insert_after',
             afterBlockId: resolved.anchorId,
-            tempId: op.tempId,
+            tempId: safeTempId,
             type,
             contentMd,
             codeLang: normLang,
@@ -1355,7 +1366,7 @@ export function sanitizeAiOps(
           out.push({
             kind: 'insert_before',
             beforeBlockId: resolved.anchorId,
-            tempId: op.tempId,
+            tempId: safeTempId,
             type,
             contentMd,
             codeLang: normLang,
@@ -1365,11 +1376,11 @@ export function sanitizeAiOps(
             status: op.targetStatus ?? 'draft',
           });
         }
-        const simId = op.tempId ?? `__sim_${++simSeq}`;
+        const simId = safeTempId ?? `__sim_${++simSeq}`;
         simulatedActive.splice(insertIdx, 0, { id: simId, type, contentMd });
-        if (op.tempId) {
-          createdTempIds.add(op.tempId);
-          tempMeta.set(op.tempId, { audioStartMs, audioEndMs });
+        if (safeTempId) {
+          createdTempIds.add(safeTempId);
+          tempMeta.set(safeTempId, { audioStartMs, audioEndMs });
         }
         continue;
       }
@@ -1481,15 +1492,16 @@ export function sanitizeAiOps(
       }
     }
 
+    const safeAppendTempId = claimTempId(op.tempId);
     const dup = findDuplicateNeighborHeading(simulatedActive.length, type, contentMd);
     if (dup) {
-      if (op.tempId) tempAliasMap.set(op.tempId, dup.id);
+      if (safeAppendTempId) tempAliasMap.set(safeAppendTempId, dup.id);
       continue;
     }
 
     out.push({
       kind: 'append',
-      tempId: op.tempId,
+      tempId: safeAppendTempId,
       type,
       contentMd,
       codeLang: normLang,
@@ -1498,11 +1510,11 @@ export function sanitizeAiOps(
       audioEndMs: chunkEndMs,
       status: op.targetStatus ?? 'draft',
     });
-    const simId = op.tempId ?? `__sim_${++simSeq}`;
+    const simId = safeAppendTempId ?? `__sim_${++simSeq}`;
     simulatedActive.push({ id: simId, type, contentMd });
-    if (op.tempId) {
-      createdTempIds.add(op.tempId);
-      tempMeta.set(op.tempId, { audioStartMs: chunkStartMs, audioEndMs: chunkEndMs });
+    if (safeAppendTempId) {
+      createdTempIds.add(safeAppendTempId);
+      tempMeta.set(safeAppendTempId, { audioStartMs: chunkStartMs, audioEndMs: chunkEndMs });
     }
     lastTail = null;
     tailCodeId = null;
@@ -1520,9 +1532,15 @@ export function applySanitizedOpsToBlocks(
 ): { blocks: NoteBlock[]; mutations: BlockDelta[] } {
   const skipLocked = !options?.allowUserLocked;
   const blocks = [...existingBlocks];
+  const initialIds = new Set<string>(existingBlocks.map((b) => b.id));
   const now = Date.now();
   const mutations: BlockDelta[] = [];
   const tempIdToRealId = new Map<string, string>();
+  const bindTempId = (tempId: string | undefined, realId: string): void => {
+    if (tempId && !initialIds.has(tempId) && !tempIdToRealId.has(tempId)) {
+      tempIdToRealId.set(tempId, realId);
+    }
+  };
   const resolveRefId = (id: string): string => tempIdToRealId.get(id) ?? id;
 
   for (const op of ops) {
@@ -1543,7 +1561,7 @@ export function applySanitizedOpsToBlocks(
         revision: nextRev,
         updatedAt: now,
       };
-      if (op.tempId) tempIdToRealId.set(op.tempId, created.id);
+      bindTempId(op.tempId, created.id);
       const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
       blocks.push(created);
       mutations.push({
@@ -1555,9 +1573,17 @@ export function applySanitizedOpsToBlocks(
       const resolvedAfterId = resolveRefId(op.afterBlockId);
       const idx = blocks.findIndex((b) => b.id === resolvedAfterId);
       const afterBlock = idx >= 0 ? blocks[idx]! : null;
-      const nextBlock = idx >= 0 ? (blocks[idx + 1] ?? null) : null;
+      let nextStrictlyGreater: NoteBlock | null = null;
+      if (afterBlock) {
+        for (let i = idx + 1; i < blocks.length; i += 1) {
+          if (blocks[i]!.sortKey > afterBlock.sortKey) {
+            nextStrictlyGreater = blocks[i]!;
+            break;
+          }
+        }
+      }
       const sortKey = afterBlock
-        ? betweenSortKey(afterBlock.sortKey, nextBlock?.sortKey ?? null)
+        ? betweenSortKey(afterBlock.sortKey, nextStrictlyGreater?.sortKey ?? null)
         : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
       const created: NoteBlock = {
         id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1574,7 +1600,7 @@ export function applySanitizedOpsToBlocks(
         revision: nextRev,
         updatedAt: now,
       };
-      if (op.tempId) tempIdToRealId.set(op.tempId, created.id);
+      bindTempId(op.tempId, created.id);
       if (idx >= 0) {
         blocks.splice(idx + 1, 0, created);
       } else {
@@ -1605,7 +1631,7 @@ export function applySanitizedOpsToBlocks(
           revision: nextRev,
           updatedAt: now,
         };
-        if (op.tempId) tempIdToRealId.set(op.tempId, created.id);
+        bindTempId(op.tempId, created.id);
         const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
         blocks.push(created);
         mutations.push({
@@ -1616,6 +1642,7 @@ export function applySanitizedOpsToBlocks(
         continue;
       }
 
+      const targetSortKey = blocks[idx]!.sortKey;
       let prevActive: NoteBlock | null = null;
       for (let i = idx - 1; i >= 0; i -= 1) {
         if (blocks[i]!.status !== 'retracted') {
@@ -1623,8 +1650,17 @@ export function applySanitizedOpsToBlocks(
           break;
         }
       }
+      let strictLeftIdx = -1;
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (blocks[i]!.sortKey < targetSortKey) {
+          strictLeftIdx = i;
+          break;
+        }
+      }
       const sortKey = prevActive
-        ? betweenSortKey(blocks[idx - 1]!.sortKey, blocks[idx]!.sortKey)
+        ? strictLeftIdx >= 0
+          ? betweenSortKey(blocks[strictLeftIdx]!.sortKey, targetSortKey)
+          : betweenSortKey(null, blocks[0]!.sortKey)
         : betweenSortKey(null, blocks[0]!.sortKey);
       const created: NoteBlock = {
         id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1641,9 +1677,10 @@ export function applySanitizedOpsToBlocks(
         revision: nextRev,
         updatedAt: now,
       };
-      if (op.tempId) tempIdToRealId.set(op.tempId, created.id);
+      bindTempId(op.tempId, created.id);
       if (prevActive) {
-        blocks.splice(idx, 0, created);
+        const splicePos = strictLeftIdx >= 0 ? strictLeftIdx + 1 : 0;
+        blocks.splice(splicePos, 0, created);
         mutations.push({
           type: 'insert',
           block: created,
@@ -1720,7 +1757,7 @@ export function applySanitizedOpsToBlocks(
         revision: nextRev,
         updatedAt: now,
       };
-      if (op.replacement.tempId) tempIdToRealId.set(op.replacement.tempId, replacement.id);
+      bindTempId(op.replacement.tempId, replacement.id);
       blocks[idx] = {
         ...prev,
         status: 'retracted',
@@ -2117,6 +2154,7 @@ export interface RebuildFromChunksInput {
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
   onPendingChunksChange?: (remaining: number) => void;
+  onChunkError?: (err: unknown, failedCount: number, totalCount: number) => void;
   onReviewError?: (err: unknown) => void;
   isCancelled?: () => boolean;
 }
@@ -2169,6 +2207,19 @@ export function filterCasSafeOps(
 ): ParsedAiOp[] {
   const createdTempIds = new Set<string>();
   const liveById = new Map<string, NoteBlock>(currentBlocks.map((b) => [b.id, b]));
+  const existingIds = new Set<string>([
+    ...liveById.keys(),
+    ...mutableRevisions.keys(),
+    ...anchorRevisions.keys(),
+  ]);
+  const registerTempId = (raw: string | undefined): string | undefined => {
+    const trimmed = raw?.trim();
+    if (!trimmed || existingIds.has(trimmed) || createdTempIds.has(trimmed)) {
+      return undefined;
+    }
+    createdTempIds.add(trimmed);
+    return trimmed;
+  };
   const safe: ParsedAiOp[] = [];
 
   for (const op of ops) {
@@ -2186,9 +2237,8 @@ export function filterCasSafeOps(
         accepted = Boolean(live && live.status !== 'retracted' && live.revision === expRev);
       }
       if (!accepted) continue;
-      const tempId = op.tempId?.trim();
-      if (tempId) createdTempIds.add(tempId);
-      safe.push(op);
+      const safeTempId = registerTempId(op.tempId);
+      safe.push(safeTempId === op.tempId ? op : { ...op, tempId: safeTempId });
       continue;
     }
     if (!op.targetId) continue;
@@ -2200,10 +2250,16 @@ export function filterCasSafeOps(
       live.status !== 'retracted' &&
       live.revision === expRev
     ) {
-      if (op.op === 'retract_block' && op.replacement?.tempId?.trim()) {
-        createdTempIds.add(op.replacement.tempId.trim());
+      if (op.op === 'retract_block' && op.replacement) {
+        const safeRepTempId = registerTempId(op.replacement.tempId);
+        safe.push(
+          safeRepTempId === op.replacement.tempId
+            ? op
+            : { ...op, replacement: { ...op.replacement, tempId: safeRepTempId } },
+        );
+      } else {
+        safe.push(op);
       }
-      safe.push(op);
     }
   }
 
@@ -2487,8 +2543,11 @@ export class LiveNoteSynthesisEngine {
     const isCancelled = input.isCancelled ?? (() => false);
     this.clearLecture(input.lectureId);
 
-    for (let i = 0; i < input.speechChunks.length && !isCancelled(); i += 1) {
-      input.onPendingChunksChange?.(input.speechChunks.length - i);
+    const totalChunks = input.speechChunks.length;
+    let failedChunks = 0;
+
+    for (let i = 0; i < totalChunks && !isCancelled(); i += 1) {
+      input.onPendingChunksChange?.(totalChunks - i);
       const chunk = input.speechChunks[i]!;
       try {
         const result = await this.processAudioChunk({
@@ -2506,9 +2565,16 @@ export class LiveNoteSynthesisEngine {
         if (result.committed && result.ops.length > 0) {
           input.commitOps(result.ops);
         }
-      } catch {
+      } catch (err) {
+        failedChunks += 1;
+        input.onChunkError?.(err, failedChunks, totalChunks);
         // Continue processing remaining audio sections cleanly
       }
+    }
+
+    if (totalChunks > 0 && failedChunks >= totalChunks) {
+      input.onPendingChunksChange?.(0);
+      return;
     }
 
     input.onPendingChunksChange?.(1);
