@@ -731,7 +731,7 @@ jobs:
 
       - name: Set up Bun
         if: steps.presence.outputs.has_cloud == 'true'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -758,7 +758,7 @@ jobs:
       - name: Install web-canvas pinned TypeScript toolchain
         if: steps.presence.outputs.has_cloud == 'true'
         working-directory: web-canvas
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Typecheck Cloud Backbone with pinned TypeScript
         if: steps.presence.outputs.has_cloud == 'true'
