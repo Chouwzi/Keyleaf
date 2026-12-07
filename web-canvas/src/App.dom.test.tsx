@@ -44,7 +44,7 @@ describe('App under React.StrictMode', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps NativeBridge and BrowserMockAdapter active after StrictMode double-mount so Start Lecture and pushKotlinMessage work', async () => {
+  it('keeps HostRuntime and InMemoryHostLink active after StrictMode double-mount so Start Lecture and pushKotlinMessage work', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);

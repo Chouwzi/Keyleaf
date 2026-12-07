@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: Chouwzi.Keyleaf
+PackageVersion: 1.5.0
+PackageLocale: en-US
+Publisher: Keyleaf
+PublisherUrl: https://github.com/Chouwzi/Keyleaf
+PackageName: Keyleaf
+PackageUrl: https://github.com/Chouwzi/Keyleaf
+License: MIT
+ShortDescription: Structured lecture note-taking and audio study studio.
+Description: Record lectures, organize course notes, and review audio with linked timestamps in a calm study workspace.
+Moniker: keyleaf
+Tags:
+  - notes
+  - lectures
+  - study
+  - audio
+Installers:
+  - Architecture: x64
+    InstallerType: nullsoft
+    Scope: user
+    InstallerUrl: https://releases.keyleaf.app/v1.5.0/Keyleaf_1.5.0_x64-setup.exe
+    InstallerSha256: REPLACE_WITH_WINDOWS_NSIS_SHA256
+    UpgradeBehavior: install
+ManifestType: singleton
+ManifestVersion: 1.6.0

@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  makeAudioStatus,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
+  makeIntentReplyError,
   makeLecture,
   makeNoteBlock,
-  makeSettings,
-  makeTestConnectionResult,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -51,15 +52,18 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
       colorHex: '#0D9488',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: null, captureState: 'IDLE' }),
+      makeCaptureTelemetry({ lectureId: null, captureState: 'IDLE', elapsedMs: 0 }),
+      makeNotebookReset({
         courses: [c1, c2],
         activeCourseId: c1.id,
         lectures: [],
         activeLectureId: null,
-        audioStatus: makeAudioStatus({ lectureId: null, captureState: 'IDLE', elapsedMs: 0 }),
+        blocks: [],
       }),
-    );
+    ]);
 
     const showSidebarBtn = page.getByRole('button', { name: 'Show sidebar' });
     await expect(showSidebarBtn).toBeVisible();
@@ -67,21 +71,24 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
 
     await showSidebarBtn.click();
     await driver.selectCourseUi('Operating Systems');
-    const selectCourseMsg = await driver.waitForOutbound('SelectCourse');
+    const selectCourseMsg = await driver.waitForIntent('notebook.selectCourse');
     expect(selectCourseMsg.payload.courseId).toBe(c2.id);
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [c1, c2],
-        activeCourseId: c2.id,
-        lectures: [],
-        activeLectureId: null,
-        audioStatus: makeAudioStatus({ lectureId: null, captureState: 'IDLE', elapsedMs: 0 }),
-      }),
+    await driver.injectFrame(
+      makeNotebookReset(
+        {
+          courses: [c1, c2],
+          activeCourseId: c2.id,
+          lectures: [],
+          activeLectureId: null,
+          blocks: [],
+        },
+        { generation: 2 },
+      ),
     );
 
     await driver.startLectureUi();
-    const startMsg = await driver.waitForOutbound('StartLecture');
+    const startMsg = await driver.waitForIntent('capture.start');
     expect(startMsg.payload.courseId).toBe(c2.id);
     await assertTouchTargets(page);
   });
@@ -101,13 +108,14 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
       durationMs: 60_000,
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset({ theme: 'light' }),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
-        theme: 'light',
         blocks: [
           makeNoteBlock({
             id: 'blk_t3_10_h1',
@@ -138,7 +146,7 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
         ],
         revision: 1,
       }),
-    );
+    ]);
 
     const readSurfaces = async () =>
       await page.evaluate(() => {
@@ -152,7 +160,7 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
     await assertLightDarkContrast(page, { toggleThemes: false });
 
     await driver.setTheme('dark');
-    const themeMsg = await driver.waitForOutbound('SetTheme');
+    const themeMsg = await driver.waitForIntent('vault.setTheme');
     expect(themeMsg.payload.theme).toBe('dark');
     expect(await driver.getTheme()).toBe('dark');
 
@@ -172,7 +180,7 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
       .join('\n');
 
     expect(ktSources).toMatch(/WindowInsetsControllerCompat|isAppearanceLightStatusBars/);
-    expect(ktSources).toMatch(/SetTheme|setTheme/);
+    expect(ktSources).toMatch(/vault\.setTheme|SetTheme|setTheme/);
   });
 
   test('T3-16: Settings Server Address and Test Connection fail gracefully while offline recording passes UX-1..UX-3', async ({
@@ -182,18 +190,25 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
     await driver.open('/');
 
     const course = makeCourse({ id: 'course_t3_16', title: 'Software Design' });
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        settings: makeSettings(),
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        captureState: 'IDLE',
+        lectureId: null,
         permissions: {
           microphoneGranted: true,
           notificationsGranted: true,
           batteryUnrestricted: true,
         },
       }),
-    );
+      makeNotebookReset({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [],
+        activeLectureId: null,
+        blocks: [],
+      }),
+    ]);
 
     await driver.openSettingsUi();
     const dialog = page.getByRole('dialog');
@@ -218,16 +233,12 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
       .fill('http://127.0.0.1:59999/v1');
     await driver.testConnectionUi();
 
-    const tcMsg = await driver.waitForOutbound('TestConnection');
-    expect(tcMsg.payload.settings?.baseUrl).toBe('http://127.0.0.1:59999/v1');
+    const tcMsg = await driver.waitForIntent('vault.testEndpoint');
+    expect(tcMsg.payload.config?.baseUrl).toBe('http://127.0.0.1:59999/v1');
 
     const offlineErr = 'Could not reach server. Check the server address or Wi-Fi.';
-    await driver.injectEnvelope(
-      makeTestConnectionResult({
-        ok: false,
-        latencyMs: 120,
-        error: offlineErr,
-      }),
+    await driver.injectFrame(
+      makeIntentReplyError(tcMsg.intentId, 'NETWORK_ERROR', offlineErr),
     );
 
     await expect(dialog).toContainText(offlineErr);
@@ -236,11 +247,11 @@ test.describe('Tier 3: Responsive Layout, Theme Sync & Settings (T3-09, T3-10, T
     await dialog.getByRole('button', { name: /^Save$/i }).click();
     await expect(dialog).toBeHidden();
 
-    const saveMsg = await driver.waitForOutbound('SaveSettings');
-    expect(saveMsg.payload.settings.baseUrl).toBe('http://127.0.0.1:59999/v1');
+    const saveMsg = await driver.waitForIntent('vault.updateEndpoint');
+    expect(saveMsg.payload.config.baseUrl).toBe('http://127.0.0.1:59999/v1');
 
     await driver.startLectureUi();
-    const startMsg = await driver.waitForOutbound('StartLecture');
+    const startMsg = await driver.waitForIntent('capture.start');
     expect(startMsg.payload.courseId).toBe(course.id);
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(page.getByRole('alertdialog')).toHaveCount(0);

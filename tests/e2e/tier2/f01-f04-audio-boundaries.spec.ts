@@ -1,13 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { parseKotlinMessage } from '../../../web-canvas/src/bridge-client/types';
+import { parseHostToWebFrame } from '../../../web-canvas/src/bridge-client/hostLink';
 import {
-  makeAudioStatus,
+  makeAbnormalTermination,
+  makeCaptionTelemetry,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
-  makeLiveTranscript,
   makeNoteBlock,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import {
@@ -63,17 +67,20 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     await expect(page.locator('.ProseMirror')).toBeVisible();
     await expect(page.locator('.ProseMirror')).toContainText('Dijkstra shortest path');
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        isSilenced: true,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 42_000,
         rmsDb: -90,
         isSilenced: true,
       }),
-    });
+    ]);
 
     const notice = page.getByText(/Microphone paused/i).first();
     await expect(notice).toBeVisible();
@@ -83,42 +90,51 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     await assertPageZeroEmojis(page);
     await assertCustomControlsOnly(page);
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 45_000,
         rmsDb: -18.5,
         isSilenced: false,
       }),
-    });
+    ]);
 
     await expect(notice).toBeHidden();
   });
 
-  test('F1-B2: missing mic and battery permissions display non-blocking setup pills and allow starting lecture once mic granted', async ({
+  test('F1-B2: missing mic and OEM-interrupted battery permissions display non-blocking setup pills and allow starting lecture once mic granted', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
     const course = makeCourse({ id: 'course_f1_perm', title: 'Systems Programming' });
 
     await driver.open('/');
-    await driver.waitForOutbound('Ready', 1_500).catch(() => null);
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [],
-        activeLectureId: null,
+    await driver.waitForIntent('notebook.ready', 1_500).catch(() => null);
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: null,
+        captureState: 'IDLE',
         permissions: {
           microphoneGranted: false,
           notificationsGranted: false,
           batteryUnrestricted: false,
         },
+        lastAbnormalTermination: null,
       }),
-    );
+      makeNotebookReset({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [],
+        activeLectureId: null,
+      }),
+    ]);
 
     const micBanner = page.getByText(/Allow microphone/i).first();
     const batteryBanner = page.getByText(/Keep recording/i).first();
@@ -128,67 +144,51 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await page.getByRole('button', { name: /^Allow$/i }).first().click();
-    const permReq = await driver.waitForOutbound('RequestPermissions');
+    const permReq = await driver.waitForIntent('capture.requestPermissions');
     expect(['microphone', 'battery', 'notifications', 'all']).toContain(permReq.payload.kind);
 
-    // Grant mic while keeping battery unrestricted = false -> Battery pill appears sequentially and Start Lecture remains unblocked
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [],
-        activeLectureId: null,
+    // Grant mic with OEM abnormal termination guidance -> Battery pill appears sequentially and Start Lecture remains unblocked
+    await driver.injectFrame(
+      makeCaptureDelta({
         permissions: {
           microphoneGranted: true,
           notificationsGranted: true,
           batteryUnrestricted: false,
         },
+        lastAbnormalTermination: makeAbnormalTermination({
+          lectureId: null,
+          reason: 'Interrupted in background',
+          oemGuidanceAvailable: true,
+        }),
       }),
     );
 
     await expect(batteryBanner).toBeVisible();
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.startLectureUi();
-    const startMsg = await driver.waitForOutbound('StartLecture');
+    const startMsg = await driver.waitForIntent('capture.start');
     expect(startMsg.payload.courseId).toBe(course.id);
   });
 
-  test('F1-B3: IDLE/RECORDING/PAUSED UI controls, >=8px Pause/End gap, and AudioStatus wire bounds', async ({
+  test('F1-B3: IDLE/RECORDING/PAUSED UI controls, >=8px Pause/End gap, and capture telemetry wire bounds', async ({
     page,
   }) => {
-    // Wire boundary validation for AudioStatus
-    const validZero = parseKotlinMessage({
-      type: 'AudioStatus',
-      payload: makeAudioStatus({ elapsedMs: 0, pendingChunks: 0, rmsDb: -120 }),
-    });
+    // Wire boundary validation for 4-frame HostLink capture telemetry
+    const validZero = parseHostToWebFrame(
+      makeCaptureTelemetry({ elapsedMs: 0, pendingChunks: 0, rmsDb: -120 }),
+    );
     expect(validZero).not.toBeNull();
 
-    const validThreeHours = parseKotlinMessage({
-      type: 'AudioStatus',
-      payload: makeAudioStatus({ elapsedMs: 10_800_000, pendingChunks: 12, rmsDb: 0 }),
-    });
+    const validThreeHours = parseHostToWebFrame(
+      makeCaptureTelemetry({ elapsedMs: 10_800_000, pendingChunks: 12, rmsDb: 0 }),
+    );
     expect(validThreeHours).not.toBeNull();
 
-    expect(
-      parseKotlinMessage({
-        type: 'AudioStatus',
-        payload: makeAudioStatus({ elapsedMs: -1 }),
-      }),
-    ).toBeNull();
-    expect(
-      parseKotlinMessage({
-        type: 'AudioStatus',
-        payload: makeAudioStatus({ pendingChunks: -1 }),
-      }),
-    ).toBeNull();
-    expect(
-      parseKotlinMessage({
-        type: 'AudioStatus',
-        payload: makeAudioStatus({ rmsDb: Number.NaN }),
-      }),
-    ).toBeNull();
+    expect(parseHostToWebFrame(makeCaptureTelemetry({ elapsedMs: -1 }))).toBeNull();
+    expect(parseHostToWebFrame(makeCaptureTelemetry({ pendingChunks: -1 }))).toBeNull();
+    expect(parseHostToWebFrame(makeCaptureTelemetry({ rmsDb: Number.NaN }))).toBeNull();
 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
@@ -202,43 +202,45 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     await assertTouchTargets(page);
 
     // Clicking End while RECORDING requires CustomAlertDialog confirmation
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await page.getByRole('button', { name: APPROVED_CONTROL_TEXT.end }).first().click();
     const alertDialog = page.getByRole('alertdialog');
     await expect(alertDialog).toBeVisible();
     await expect(alertDialog).toContainText(APPROVED_CONTROL_TEXT.endLectureConfirmTitle);
     await alertDialog.getByRole('button', { name: APPROVED_CONTROL_TEXT.keepRecording }).click();
     await expect(alertDialog).toBeHidden();
-    const afterCancel = await driver.drainOutbound();
-    expect(afterCancel.some((m) => m.type === 'StopLecture')).toBe(false);
+    const afterCancel = await driver.drainIntents();
+    expect(afterCancel.some((m) => m.op === 'capture.stop')).toBe(false);
 
     // Pause -> PAUSED state -> End stops immediately without confirmation modal
     await driver.pauseLectureUi();
-    const pauseMsg = await driver.waitForOutbound('PauseLecture');
+    const pauseMsg = await driver.waitForIntent('capture.pause');
     expect(pauseMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'PAUSED',
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'PAUSED',
         elapsedMs: 16_000,
       }),
-    });
+    ]);
     await expect(
       page.getByRole('button', { name: APPROVED_CONTROL_TEXT.resume }),
     ).toBeVisible();
     await assertTouchTargets(page);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await page.getByRole('button', { name: APPROVED_CONTROL_TEXT.end }).first().click();
     await expect(page.getByRole('alertdialog')).toBeHidden();
-    const stopMsg = await driver.waitForOutbound('StopLecture');
+    const stopMsg = await driver.waitForIntent('capture.stop');
     expect(stopMsg.payload.lectureId).toBe(lecture.id);
   });
 
-  test('F1-B4: AndroidManifest declares microphone foreground service + 6 permissions and passes UX string scan', async () => {
+  test('F1-B4: AndroidManifest declares microphone foreground service + Play Vitals permissions and passes UX string scan', async () => {
     const cfg = readE2eConfig();
     const manifestPath = path.join(
       cfg.androidRoot,
@@ -251,10 +253,20 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
       'android.permission.RECORD_AUDIO',
       'android.permission.FOREGROUND_SERVICE',
       'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+      'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
       'android.permission.POST_NOTIFICATIONS',
-      'android.permission.WAKE_LOCK',
     ]) {
       expect(xml, `Missing permission ${perm}`).toContain(perm);
+    }
+
+    for (const forbiddenPerm of [
+      'android.permission.WAKE_LOCK',
+      'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+    ]) {
+      expect(
+        xml,
+        `Play Vitals compliance forbids ${forbiddenPerm} in AndroidManifest.xml`,
+      ).not.toContain(forbiddenPerm);
     }
 
     expect(xml).toMatch(/<service\b[^>]*foregroundServiceType="[^"]*microphone[^"]*"/);
@@ -347,15 +359,13 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({
+    await driver.injectFrame(
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         rmsDb: -90,
       }),
-    });
+    );
     await assertPageZeroJargon(page);
 
     const summary = await runModuleGradleOnce(
@@ -396,15 +406,13 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: makeAudioStatus({
+    await driver.injectFrame(
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         rmsDb: -1.0,
       }),
-    });
+    );
     await assertPageZeroJargon(page);
 
     const summary = await runModuleGradleOnce(
@@ -467,15 +475,13 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     await expect(page.locator('.ProseMirror')).toBeVisible();
 
     for (const rmsDb of [-120, -45, -18, -1, 0]) {
-      await driver.injectEnvelope({
-        type: 'AudioStatus',
-        requestId: null,
-        payload: makeAudioStatus({
+      await driver.injectFrame(
+        makeCaptureTelemetry({
           lectureId: lecture.id,
           captureState: 'RECORDING',
           rmsDb,
         }),
-      });
+      );
     }
 
     const bodyText = await page.locator('body').innerText();
@@ -656,7 +662,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, '   ', 4_500));
+    await driver.injectFrame(makeCaptionTelemetry(lecture.id, '   ', { timestampMs: 4_500 }));
     await expect(page.getByText(APPROVED_CONTROL_TEXT.liveHearingIdle)).toBeVisible();
     await assertPageZeroJargon(page);
 
@@ -677,7 +683,7 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
 
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver, { blocks: [] });
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, '', 5_000));
+    await driver.injectFrame(makeCaptionTelemetry(lecture.id, '', { timestampMs: 5_000 }));
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.liveHearingIdle)).toBeVisible();
     await expect(page.getByText(APPROVED_CONTROL_TEXT.emptyLectureListening)).toBeVisible();
@@ -915,15 +921,18 @@ test.describe('Tier 2 Boundaries: F1-F4 Audio Capture, Conditioning, VAD & Ogg O
     const { lecture } = await hydrateActiveLecture(driver);
 
     for (const pendingChunks of [0, 4, 5]) {
-      await driver.injectEnvelope({
-        type: 'AudioStatus',
-        requestId: null,
-        payload: makeAudioStatus({
+      await driver.injectFrames([
+        makeCaptureDelta({
           lectureId: lecture.id,
           captureState: 'RECORDING',
           pendingChunks,
         }),
-      });
+        makeCaptureTelemetry({
+          lectureId: lecture.id,
+          captureState: 'RECORDING',
+          pendingChunks,
+        }),
+      ]);
     }
 
     await expect(page.getByText(/(?:Offline|Saving locally|Syncing).*5|5\s*(?:waiting|left)/i)).toBeVisible();

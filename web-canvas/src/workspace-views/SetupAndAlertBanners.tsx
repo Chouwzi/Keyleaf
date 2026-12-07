@@ -1,9 +1,15 @@
-import type { AudioStatusPayload, PermissionKind, PermissionStatus } from '../bridge-client/types';
+import type {
+  AbnormalTerminationInfo,
+  PermissionKind,
+  PermissionStatus,
+} from '../bridge-client';
 import { CustomButton, Icon } from '../ui-primitives';
 
 export interface SetupAndAlertBannersProps {
   permissions: PermissionStatus;
-  audioStatus: AudioStatusPayload;
+  lectureId: string | null;
+  isSilenced: boolean;
+  lastAbnormalTermination?: AbnormalTerminationInfo | null;
   batteryDismissed: boolean;
   onDismissBattery: () => void;
   onRequestPermission: (kind: PermissionKind) => void;
@@ -12,16 +18,22 @@ export interface SetupAndAlertBannersProps {
 
 export function SetupAndAlertBanners({
   permissions,
-  audioStatus,
+  lectureId,
+  isSilenced,
+  lastAbnormalTermination = null,
   batteryDismissed,
   onDismissBattery,
   onRequestPermission,
   onResumeLecture,
 }: SetupAndAlertBannersProps) {
-  const showSilenced = audioStatus.isSilenced && audioStatus.lectureId !== null;
+  const showSilenced = isSilenced && lectureId !== null;
   const showMicPrompt = !permissions.microphoneGranted;
   const showBatteryPrompt =
-    permissions.microphoneGranted && !permissions.batteryUnrestricted && !batteryDismissed;
+    permissions.microphoneGranted &&
+    !permissions.batteryUnrestricted &&
+    !batteryDismissed &&
+    lastAbnormalTermination != null &&
+    lastAbnormalTermination.oemGuidanceAvailable;
 
   if (!showSilenced && !showMicPrompt && !showBatteryPrompt) {
     return null;
@@ -29,7 +41,7 @@ export function SetupAndAlertBanners({
 
   return (
     <div className="flex shrink-0 flex-col gap-2 px-4 pt-3">
-      {showSilenced && audioStatus.lectureId ? (
+      {showSilenced && lectureId ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
@@ -46,7 +58,7 @@ export function SetupAndAlertBanners({
           <CustomButton
             variant="secondary"
             size="sm"
-            onClick={() => onResumeLecture(audioStatus.lectureId!)}
+            onClick={() => onResumeLecture(lectureId)}
           >
             Resume
           </CustomButton>

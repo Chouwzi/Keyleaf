@@ -2,10 +2,16 @@ import {
   createContext,
   createElement,
   useContext,
+  useEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
+import { BrowserLiveHostLink } from './browserLiveHostLink';
+import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
+import { WebKitHostLink, hasWebKitHostLink } from './webkitHostLink';
 import {
   createIntentRequest,
   type AppTheme,
@@ -33,6 +39,7 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from './hostLink';
+import { InMemoryHostLink } from './inMemoryHostLink';
 import {
   ProjectionCore,
   type EditorAttachmentHandle,
@@ -64,6 +71,7 @@ export interface HostRuntime {
     kind: TKind,
     listener: (payload: TelemetryPayloadForKind<TKind>) => void,
   ): () => void;
+  observeIntentReply(listener: (reply: IntentReply) => void): () => void;
   getLatestTelemetry<TKind extends TelemetryKind>(kind: TKind): TelemetryPayloadForKind<TKind> | null;
   markBlockLocallyLocked(lectureId: string, blockId: string): void;
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice;
@@ -80,6 +88,7 @@ export class DefaultHostRuntime implements HostRuntime {
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
+  private readonly replyListeners = new Set<(reply: IntentReply) => void>();
   private unsubLink: (() => void) | null = null;
   private started = false;
   private disposed = false;
@@ -97,6 +106,11 @@ export class DefaultHostRuntime implements HostRuntime {
     this.started = true;
     this.unsubLink = this.link.subscribe((frame) => {
       this.core.handleFrame(frame);
+      if (frame.frame === 'intent_res') {
+        for (const listener of this.replyListeners) {
+          listener(frame);
+        }
+      }
     });
     void this.submit('notebook.ready', { anchorBlockId });
     this.link.start?.();
@@ -116,13 +130,33 @@ export class DefaultHostRuntime implements HostRuntime {
     options: SubmitOptions = {},
   ): Promise<IntentReply<TData>> {
     const intentId = options.intentId ?? this.generateIntentId();
+    let outboundPayload = payload;
     if (op === 'notebook.editBlock') {
       const edit = payload as IntentPayloadForOp<'notebook.editBlock'>;
       this.core.applyOptimisticEditBlock(edit);
+    } else if (op === 'notebook.search') {
+      const searchPayload = payload as IntentPayloadForOp<'notebook.search'>;
+      const shouldSend = this.core.applyOptimisticSearchQuery(searchPayload.query);
+      if (!shouldSend) {
+        return Promise.resolve({
+          frame: 'intent_res',
+          intentId,
+          ok: true,
+          data: { query: '', hits: [] } as TData,
+        });
+      }
+      if (searchPayload.query.trim().length === 0 && searchPayload.query.length > 0) {
+        outboundPayload = { query: '' } as IntentPayloadForOp<TOp>;
+      }
+    } else if (op === 'playback.togglePlayPause') {
+      const togglePayload = payload as IntentPayloadForOp<'playback.togglePlayPause'>;
+      if (togglePayload.lectureId === null) {
+        this.core.applyOptimisticClearPlayback();
+      }
     }
     const pending = this.core.registerPendingIntent<TData>(intentId, options.timeoutMs);
     if (!this.disposed) {
-      const frame = createIntentRequest(op, payload, intentId);
+      const frame = createIntentRequest(op, outboundPayload, intentId);
       this.link.send(frame);
     }
     return pending;
@@ -141,6 +175,13 @@ export class DefaultHostRuntime implements HostRuntime {
     listener: (payload: TelemetryPayloadForKind<TKind>) => void,
   ): () => void {
     return this.core.observeTelemetryKind(kind, listener);
+  }
+
+  observeIntentReply(listener: (reply: IntentReply) => void): () => void {
+    this.replyListeners.add(listener);
+    return () => {
+      this.replyListeners.delete(listener);
+    };
   }
 
   getLatestTelemetry<TKind extends TelemetryKind>(kind: TKind): TelemetryPayloadForKind<TKind> | null {
@@ -164,6 +205,7 @@ export class DefaultHostRuntime implements HostRuntime {
     this.disposed = true;
     this.unsubLink?.();
     this.unsubLink = null;
+    this.replyListeners.clear();
     this.link.dispose?.();
     this.core.dispose();
     this.started = false;
@@ -172,6 +214,43 @@ export class DefaultHostRuntime implements HostRuntime {
 
 export function createHostRuntime(link: HostLink, options?: DefaultHostRuntimeOptions): HostRuntime {
   return new DefaultHostRuntime(link, options);
+}
+
+export function createDefaultHostLink(targetWindow?: Window): HostLink {
+  const win = targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!win) {
+    return new InMemoryHostLink({ autoInstallHook: false });
+  }
+  if (hasAndroidHostLink(win)) {
+    return new AndroidHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  if (hasWebKitHostLink(win)) {
+    return new WebKitHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  if (hasTauriHostLink(win)) {
+    return new TauriHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  const search = win.location?.search ?? '';
+  if (search.includes('live=1')) {
+    return new BrowserLiveHostLink({ targetWindow: win });
+  }
+  const isDemoOrMock = search.includes('demo=1') || search.includes('mock=1');
+  const isAutomatedBrowser = win.navigator?.webdriver === true;
+  const isUnitTestDom =
+    targetWindow === undefined &&
+    (/HappyDOM|jsdom/i.test(win.navigator?.userAgent ?? '') ||
+      (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test');
+  if (isDemoOrMock || isAutomatedBrowser || isUnitTestDom) {
+    return new InMemoryHostLink({ targetWindow: win });
+  }
+  return new BrowserLiveHostLink({ targetWindow: win });
+}
+
+export function createDefaultHostRuntime(
+  targetWindow?: Window,
+  options?: DefaultHostRuntimeOptions,
+): HostRuntime {
+  return createHostRuntime(createDefaultHostLink(targetWindow), options);
 }
 
 // ─── 4 Narrow View Facets (Editor Cannot Touch Credentials By Type) ──────────
@@ -266,12 +345,69 @@ export function HostRuntimeProvider({ runtime, children }: HostRuntimeProviderPr
   return createElement(HostRuntimeContext.Provider, { value: runtime }, children);
 }
 
+export function useOptionalHostRuntime(): HostRuntime | null {
+  return useContext(HostRuntimeContext);
+}
+
 export function useHostRuntime(): HostRuntime {
   const runtime = useContext(HostRuntimeContext);
   if (!runtime) {
     throw new Error('useHostRuntime must be used inside a HostRuntimeProvider.');
   }
   return runtime;
+}
+
+export function useCaptureTelemetry(): CaptureTelemetryPayload | null {
+  const runtime = useHostRuntime();
+  const [telemetry, setTelemetry] = useState<CaptureTelemetryPayload | null>(() =>
+    runtime.getLatestTelemetry('capture'),
+  );
+  useEffect(() => {
+    setTelemetry(runtime.getLatestTelemetry('capture'));
+    return runtime.observeTelemetryKind('capture', (payload) => {
+      setTelemetry(payload);
+    });
+  }, [runtime]);
+  return telemetry;
+}
+
+export function usePlaybackTelemetry(): PlaybackTelemetryPayload | null {
+  const runtime = useHostRuntime();
+  const [telemetry, setTelemetry] = useState<PlaybackTelemetryPayload | null>(() =>
+    runtime.getLatestTelemetry('playback'),
+  );
+  useEffect(() => {
+    setTelemetry(runtime.getLatestTelemetry('playback'));
+    return runtime.observeTelemetryKind('playback', (payload) => {
+      setTelemetry(payload);
+    });
+  }, [runtime]);
+  return telemetry;
+}
+
+export function useCaptionTelemetry(lectureId: string | null): CaptionTelemetryPayload | null {
+  const runtime = useHostRuntime();
+  const [caption, setCaption] = useState<CaptionTelemetryPayload | null>(() => {
+    const latest = runtime.getLatestTelemetry('caption');
+    if (!latest) return null;
+    if (lectureId && latest.lectureId && latest.lectureId !== lectureId) return null;
+    return latest;
+  });
+
+  useEffect(() => {
+    const latest = runtime.getLatestTelemetry('caption');
+    if (latest && (!lectureId || !latest.lectureId || latest.lectureId === lectureId)) {
+      setCaption(latest);
+    } else {
+      setCaption(null);
+    }
+    return runtime.observeTelemetryKind('caption', (payload) => {
+      if (lectureId && payload.lectureId && payload.lectureId !== lectureId) return;
+      setCaption(payload);
+    });
+  }, [runtime, lectureId]);
+
+  return caption;
 }
 
 export function useHostCapabilities(): HostCapabilities {
@@ -301,29 +437,58 @@ export function useDocumentFacet(): DocumentFacet {
     () => runtime.read().notices,
   );
 
+  const methods = useMemo(
+    () => ({
+      selectCourse: (courseId: string) => runtime.submit('notebook.selectCourse', { courseId }),
+      saveCourse: (input: {
+        id?: string | null;
+        title: string;
+        colorHex: string;
+        glossaryHint?: string;
+      }) => runtime.submit('notebook.saveCourse', input),
+      deleteCourse: (courseId: string) => runtime.submit('notebook.deleteCourse', { courseId }),
+      selectLecture: (lectureId: string) => runtime.submit('notebook.selectLecture', { lectureId }),
+      deleteLecture: (lectureId: string) => runtime.submit('notebook.deleteLecture', { lectureId }),
+      editBlock: (input: {
+        lectureId: string;
+        blockId: string;
+        type?: BlockType | null;
+        contentMd: string;
+        codeLang?: string | null;
+      }) => runtime.submit('notebook.editBlock', input),
+      createBlock: (input: {
+        lectureId: string;
+        afterBlockId?: string | null;
+        type: BlockType;
+        contentMd: string;
+        codeLang?: string | null;
+        calloutKind?: CalloutKind | null;
+      }) => runtime.submit('notebook.createBlock', input),
+      deleteBlock: (lectureId: string, blockId: string) =>
+        runtime.submit('notebook.deleteBlock', { lectureId, blockId }),
+      search: (query: string) => runtime.submit('notebook.search', { query }),
+      exportMarkdown: (lectureId: string, mode: ExportMode) =>
+        runtime.submit('notebook.exportMarkdown', { lectureId, mode }),
+      saveAnchor: (lectureId: string, blockId: string | null) =>
+        runtime.submit('notebook.saveAnchor', { lectureId, blockId }),
+      runAssistant: (payload: RunAssistantPayload) => runtime.submit('notebook.runAssistant', payload),
+      markBlockLocallyLocked: (lectureId: string, blockId: string) =>
+        runtime.markBlockLocallyLocked(lectureId, blockId),
+      attachEditor: (sink: EditorProjectionSink) => runtime.attachEditor(sink),
+      dismissNotice: (id: string) => runtime.dismissNotice(id),
+    }),
+    [runtime],
+  );
+
   return useMemo<DocumentFacet>(
     () => ({
       state,
       hydrated,
       generation,
       notices,
-      selectCourse: (courseId) => runtime.submit('notebook.selectCourse', { courseId }),
-      saveCourse: (input) => runtime.submit('notebook.saveCourse', input),
-      deleteCourse: (courseId) => runtime.submit('notebook.deleteCourse', { courseId }),
-      selectLecture: (lectureId) => runtime.submit('notebook.selectLecture', { lectureId }),
-      deleteLecture: (lectureId) => runtime.submit('notebook.deleteLecture', { lectureId }),
-      editBlock: (input) => runtime.submit('notebook.editBlock', input),
-      createBlock: (input) => runtime.submit('notebook.createBlock', input),
-      deleteBlock: (lectureId, blockId) => runtime.submit('notebook.deleteBlock', { lectureId, blockId }),
-      search: (query) => runtime.submit('notebook.search', { query }),
-      exportMarkdown: (lectureId, mode) => runtime.submit('notebook.exportMarkdown', { lectureId, mode }),
-      saveAnchor: (lectureId, blockId) => runtime.submit('notebook.saveAnchor', { lectureId, blockId }),
-      runAssistant: (payload) => runtime.submit('notebook.runAssistant', payload),
-      markBlockLocallyLocked: (lectureId, blockId) => runtime.markBlockLocallyLocked(lectureId, blockId),
-      attachEditor: (sink) => runtime.attachEditor(sink),
-      dismissNotice: (id) => runtime.dismissNotice(id),
+      ...methods,
     }),
-    [runtime, state, hydrated, generation, notices],
+    [state, hydrated, generation, notices, methods],
   );
 }
 
@@ -338,22 +503,33 @@ export function useCaptureFacet(): CaptureFacet {
     () => runtime.read().generations.capture,
   );
 
+  const methods = useMemo(
+    () => ({
+      start: (input: { courseId: string; title?: string | null; sourceId?: string | null }) =>
+        runtime.submit('capture.start', input),
+      pause: (lectureId: string) => runtime.submit('capture.pause', { lectureId }),
+      resume: (lectureId: string) => runtime.submit('capture.resume', { lectureId }),
+      stop: (lectureId: string) => runtime.submit('capture.stop', { lectureId }),
+      selectSource: (sourceId: string) => runtime.submit('capture.selectSource', { sourceId }),
+      requestPermissions: (kind: PermissionKind) =>
+        runtime.submit('capture.requestPermissions', { kind }),
+      observeTelemetry: (listener: (payload: CaptureTelemetryPayload) => void) =>
+        runtime.observeTelemetryKind('capture', listener),
+      observeCaptions: (listener: (payload: CaptionTelemetryPayload) => void) =>
+        runtime.observeTelemetryKind('caption', listener),
+      getLatestTelemetry: () => runtime.getLatestTelemetry('capture'),
+      getLatestCaption: () => runtime.getLatestTelemetry('caption'),
+    }),
+    [runtime],
+  );
+
   return useMemo<CaptureFacet>(
     () => ({
       state,
       generation,
-      start: (input) => runtime.submit('capture.start', input),
-      pause: (lectureId) => runtime.submit('capture.pause', { lectureId }),
-      resume: (lectureId) => runtime.submit('capture.resume', { lectureId }),
-      stop: (lectureId) => runtime.submit('capture.stop', { lectureId }),
-      selectSource: (sourceId) => runtime.submit('capture.selectSource', { sourceId }),
-      requestPermissions: (kind) => runtime.submit('capture.requestPermissions', { kind }),
-      observeTelemetry: (listener) => runtime.observeTelemetryKind('capture', listener),
-      observeCaptions: (listener) => runtime.observeTelemetryKind('caption', listener),
-      getLatestTelemetry: () => runtime.getLatestTelemetry('capture'),
-      getLatestCaption: () => runtime.getLatestTelemetry('caption'),
+      ...methods,
     }),
-    [runtime, state, generation],
+    [state, generation, methods],
   );
 }
 
@@ -368,19 +544,28 @@ export function usePlaybackFacet(): PlaybackFacet {
     () => runtime.read().generations.playback,
   );
 
+  const methods = useMemo(
+    () => ({
+      seek: (lectureId: string, positionMs: number) =>
+        runtime.submit('playback.seek', { lectureId, positionMs }),
+      togglePlayPause: (lectureId?: string | null) =>
+        runtime.submit('playback.togglePlayPause', lectureId === undefined ? {} : { lectureId }),
+      setSpeed: (speed: number, lectureId?: string | null) =>
+        runtime.submit('playback.setSpeed', lectureId === undefined ? { speed } : { lectureId, speed }),
+      observeTelemetry: (listener: (payload: PlaybackTelemetryPayload) => void) =>
+        runtime.observeTelemetryKind('playback', listener),
+      getLatestTelemetry: () => runtime.getLatestTelemetry('playback'),
+    }),
+    [runtime],
+  );
+
   return useMemo<PlaybackFacet>(
     () => ({
       state,
       generation,
-      seek: (lectureId, positionMs) => runtime.submit('playback.seek', { lectureId, positionMs }),
-      togglePlayPause: (lectureId) =>
-        runtime.submit('playback.togglePlayPause', lectureId === undefined ? {} : { lectureId }),
-      setSpeed: (speed, lectureId) =>
-        runtime.submit('playback.setSpeed', lectureId === undefined ? { speed } : { lectureId, speed }),
-      observeTelemetry: (listener) => runtime.observeTelemetryKind('playback', listener),
-      getLatestTelemetry: () => runtime.getLatestTelemetry('playback'),
+      ...methods,
     }),
-    [runtime, state, generation],
+    [state, generation, methods],
   );
 }
 
@@ -395,21 +580,32 @@ export function useVaultFacet(): VaultFacet {
     () => runtime.read().generations.vault,
   );
 
-  return useMemo<VaultFacet>(
+  const methods = useMemo(
     () => ({
-      state,
-      generation,
-      setTheme: (theme) => runtime.submit('vault.setTheme', { theme }),
-      updatePreferences: (patch) => runtime.submit('vault.updatePreferences', patch),
-      updateEndpoint: (config, writeOnlySecrets) =>
+      setTheme: (theme: AppTheme) => runtime.submit('vault.setTheme', { theme }),
+      updatePreferences: (patch: StudioPreferencesPatch) =>
+        runtime.submit('vault.updatePreferences', patch),
+      updateEndpoint: (config: EndpointConfigPatch, writeOnlySecrets?: WriteOnlySecrets) =>
         runtime.submit(
           'vault.updateEndpoint',
           writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
         ),
-      testEndpoint: (overrides) =>
+      testEndpoint: (overrides?: {
+        config?: EndpointConfigPatch;
+        writeOnlySecrets?: WriteOnlySecrets;
+      }) =>
         runtime.submit<'vault.testEndpoint', EndpointHealthResult>('vault.testEndpoint', overrides ?? {}),
       reset: () => runtime.submit('vault.reset', {}),
     }),
-    [runtime, state, generation],
+    [runtime],
+  );
+
+  return useMemo<VaultFacet>(
+    () => ({
+      state,
+      generation,
+      ...methods,
+    }),
+    [state, generation, methods],
   );
 }
