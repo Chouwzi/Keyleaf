@@ -823,4 +823,60 @@ describe('Additive HostLink/HostRuntime methods (createBlankLecture, importAudio
 
     runtime.dispose();
   });
+
+  it('DR-04 & DR-09: stripHeadingMarkdown runs in O(n) on unclosed \\vec{ and export collapses multiline/degenerate headings', () => {
+    const start = performance.now();
+    const cleaned = stripHeadingMarkdown('\\vec{'.repeat(6000));
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(20);
+    expect(cleaned.length).toBeGreaterThan(0);
+
+    const exported = formatLectureMarkdown(
+      {
+        id: 'lec_h',
+        courseId: 'c1',
+        title: 'Title',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      [
+        {
+          id: 'h_ml',
+          lectureId: 'lec_h',
+          sortKey: 'a0',
+          type: 'h2',
+          contentMd: '## Line one\nLine two',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 0,
+          audioEndMs: 1000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'h_deg',
+          lectureId: 'lec_h',
+          sortKey: 'a1',
+          type: 'h2',
+          contentMd: '##   ',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+      ],
+    );
+    expect(exported).toContain('## Line one Line two');
+    expect(exported).not.toContain('## Line one\nLine two');
+    expect(exported).not.toContain('## ##');
+  });
 });

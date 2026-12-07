@@ -1107,4 +1107,73 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       vi.useRealTimers();
     }
   });
+
+  it('DR-08: EditFormattingBar disables Increase indent when multi-item selection spans an intermediate depth-6 nested subtree', () => {
+    const editorHost = document.createElement('div');
+    document.body.appendChild(editorHost);
+    const editor = createLivingEditor({
+      element: editorHost,
+      blocks: [
+        makeBlock({
+          id: 'b_multi_depth',
+          type: 'bullet',
+          contentMd: [
+            '- Anchor Top',
+            '- Start Shallow',
+            '- Middle Deep',
+            '  - D2',
+            '    - D3',
+            '      - D4',
+            '        - D5',
+            '          - D6',
+            '- End Shallow',
+          ].join('\n'),
+        }),
+      ],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    const barHost = document.createElement('div');
+    document.body.appendChild(barHost);
+    const barRoot = createRoot(barHost);
+    act(() => {
+      barRoot.render(<EditFormattingBar editor={editor} />);
+    });
+
+    const findTextPos = (needle: string): number => {
+      let found = -1;
+      editor.state.doc.descendants((node, pos) => {
+        if (found !== -1) return false;
+        if (node.isText && node.text?.includes(needle)) {
+          found = pos + 1;
+          return false;
+        }
+        return true;
+      });
+      return found;
+    };
+
+    const startPos = findTextPos('Start Shallow');
+    const endPos = findTextPos('End Shallow');
+    expect(startPos).toBeGreaterThan(0);
+    expect(endPos).toBeGreaterThan(startPos);
+
+    act(() => {
+      editor.commands.setTextSelection({ from: startPos, to: endPos });
+    });
+
+    const indentBtn = barHost.querySelector(
+      'button[aria-label="Increase indent"]',
+    ) as HTMLButtonElement;
+    // Endpoints are depth 1, but intermediate item "Middle Deep" reaches depth 6 -> sinking would hit depth 7
+    expect(indentBtn.disabled).toBe(true);
+
+    act(() => {
+      barRoot.unmount();
+    });
+    barHost.remove();
+    editor.destroy();
+    editorHost.remove();
+  });
 });

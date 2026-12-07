@@ -736,6 +736,8 @@ export class BrowserLiveAdapter implements TransportPort {
 
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
       let reviewFailed = false;
+      let failedParts = 0;
+      const totalParts = decoded.chunks.length;
       await this.synthesis.rebuildFromSpeechChunks({
         lectureId,
         lectureTitle: lecture.title,
@@ -749,17 +751,29 @@ export class BrowserLiveAdapter implements TransportPort {
           this.audioStatus = { ...this.audioStatus, pendingChunks };
           this.emitAudioStatus();
         },
+        onChunkError: (_err, failedCount) => {
+          failedParts = failedCount;
+        },
         onReviewError: () => {
           reviewFailed = true;
         },
         isCancelled: () => this.disposed,
       });
 
+      if (totalParts > 0 && failedParts >= totalParts) {
+        this.emitToast(
+          false,
+          'Could not rebuild notes from audio. Check your connection and try again.',
+        );
+        return false;
+      }
       this.emitToast(
         true,
-        reviewFailed
-          ? 'Notes rebuilt from audio, but final organization could not finish.'
-          : 'Notes rebuilt from audio.',
+        failedParts > 0
+          ? 'Notes rebuilt from audio, but some parts could not be processed.'
+          : reviewFailed
+            ? 'Notes rebuilt from audio, but final organization could not finish.'
+            : 'Notes rebuilt from audio.',
       );
       return true;
     } finally {

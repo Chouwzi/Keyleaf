@@ -96,13 +96,30 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   const { $from, $to, empty } = editor.state.selection;
   const fromListDepth = countListItemAncestors(editor);
   const toListDepth = empty ? fromListDepth : countListItemAncestorsAt($to);
-  const minListDepth = Math.min(fromListDepth, toListDepth);
+  let minListDepth = Math.min(fromListDepth, toListDepth);
   const fromItem = fromListDepth > 0 ? findEnclosingListItem($from) : null;
   const toItem = empty ? fromItem : toListDepth > 0 ? findEnclosingListItem($to) : null;
-  const effectiveMaxDepth = Math.max(
+  let effectiveMaxDepth = Math.max(
     fromListDepth + (fromItem ? maxNestedListDepthInSubtree(fromItem) : 0),
     toListDepth + (toItem ? maxNestedListDepthInSubtree(toItem) : 0),
   );
+  if (!empty) {
+    editor.state.doc.nodesBetween($from.pos, $to.pos, (node, pos) => {
+      if (node.type.name === 'listItem') {
+        const itemDepth = countListItemAncestorsAt(editor.state.doc.resolve(pos + 1));
+        if (itemDepth > 0) {
+          if (minListDepth === 0 || itemDepth < minListDepth) {
+            minListDepth = itemDepth;
+          }
+          const subtreeMax = itemDepth + maxNestedListDepthInSubtree(node);
+          if (subtreeMax > effectiveMaxDepth) {
+            effectiveMaxDepth = subtreeMax;
+          }
+        }
+      }
+      return true;
+    });
+  }
   const canIndent =
     editor.can().sinkListItem('listItem') && effectiveMaxDepth < MAX_LIST_NESTING_DEPTH;
   const canOutdent = minListDepth >= 2 && editor.can().liftListItem('listItem');

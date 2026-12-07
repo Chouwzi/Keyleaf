@@ -1303,4 +1303,161 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
       vi.unstubAllGlobals();
     }
   });
+
+  it('DR-01: insert_before after same-sortKey replace tombstone stays strictly sorted and betweenSortKey respects 128-char Cloud limit', () => {
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'a', sortKey: 'V', type: 'paragraph', contentMd: 'Section A', status: 'stable', audioStartMs: 0, audioEndMs: 1000 }),
+      makeBlock({ id: 'b_old', sortKey: 'W', type: 'paragraph', contentMd: 'Old B', status: 'retracted', audioStartMs: 1000, audioEndMs: 2000 }),
+      makeBlock({ id: 'b_new', sortKey: 'W', type: 'paragraph', contentMd: 'New B', status: 'stable', audioStartMs: 1000, audioEndMs: 2000 }),
+      makeBlock({ id: 'c', sortKey: 'X', type: 'paragraph', contentMd: 'Section C', status: 'stable', audioStartMs: 2000, audioEndMs: 3000 }),
+    ];
+
+    const res = applySanitizedOpsToBlocks('lec_1', blocks, 2, [
+      {
+        kind: 'insert_before',
+        beforeBlockId: 'b_new',
+        type: 'h2',
+        contentMd: 'Section B',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 1000,
+        audioEndMs: 2000,
+        status: 'stable',
+      },
+    ]);
+
+    const inserted = res.mutations[0]?.type === 'insert' ? res.mutations[0].block : null;
+    expect(inserted).not.toBeNull();
+    expect(inserted!.sortKey > 'V').toBe(true);
+    expect(inserted!.sortKey < 'W').toBe(true);
+    const activeOrder = res.blocks
+      .filter((b) => b.status !== 'retracted')
+      .sort((x, y) => (x.sortKey < y.sortKey ? -1 : x.sortKey > y.sortKey ? 1 : 0))
+      .map((b) => b.contentMd);
+    expect(activeOrder).toEqual(['Section A', 'Section B', 'New B', 'Section C']);
+
+    // betweenSortKey(null, 128-char key) must stay <= 128 chars and never invert
+    const key128Two = `${'0'.repeat(127)}2`;
+    const beforeTwo = betweenSortKey(null, key128Two);
+    expect(beforeTwo.length).toBeLessThanOrEqual(128);
+    expect(beforeTwo < key128Two).toBe(true);
+
+    const key128Min = `${'0'.repeat(127)}1`;
+    const beforeMin = betweenSortKey(null, key128Min);
+    expect(beforeMin.length).toBeLessThanOrEqual(128);
+    expect(beforeMin <= key128Min).toBe(true);
+
+    // NotebookStore & ProjectionCore sort-insert when afterBlockId is missing/null for mid-document sortKey
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence(), seedDemo: false });
+    const course = store.saveCourse({ title: 'Algo', colorHex: '#2563EB' });
+    const lec = store.createLecture(course.id, 'Sort Test');
+    const blkA = makeBlock({ id: 'a', lectureId: lec.id, sortKey: 'V', contentMd: 'A', status: 'stable' });
+    const blkC = makeBlock({ id: 'c', lectureId: lec.id, sortKey: 'X', contentMd: 'C', status: 'stable' });
+    const midBlock = makeBlock({ id: 'mid', lectureId: lec.id, sortKey: 'W', type: 'h2', contentMd: 'Mid', status: 'stable' });
+    store.setBlocks(lec.id, [blkA, blkC]);
+    store.applyBlockDeltas(lec.id, [{ type: 'insert', afterBlockId: 'deleted_anchor', block: midBlock }]);
+    expect(store.getBlocks(lec.id).map((b) => b.id)).toEqual(['a', 'mid', 'c']);
+
+    const proj = new ProjectionCore();
+    proj.handleFrame({
+      frame: 'state_patch',
+      kind: 'reset',
+      generation: 1,
+      domain: 'notebook',
+      revision: 1,
+      patch: {
+        ...INITIAL_DOCUMENT_PROJECTION,
+        activeLectureId: lec.id,
+        blocks: [blkA, blkC],
+        revision: 1,
+      },
+    });
+    proj.handleFrame({
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'notebook',
+      revision: 2,
+      patch: {
+        lectureId: lec.id,
+        revision: 2,
+        mutations: [{ type: 'insert', afterBlockId: 'deleted_anchor', block: midBlock }],
+      },
+    });
+    expect(proj.read().document.blocks.map((b) => b.id)).toEqual(['a', 'mid', 'c']);
+    proj.dispose();
+  });
+
+  it('DR-02: AI temp_id colliding with existing or stale user_locked block ID cannot bypass CAS or hijack batch targets', () => {
+    const bDraft = makeBlock({ id: 'b_draft', sortKey: 'V', contentMd: 'Draft 1', status: 'draft', audioStartMs: 0, audioEndMs: 1000, revision: 1 });
+    const bLockedStale = makeBlock({ id: 'b_locked', sortKey: 'W', contentMd: 'User locked edited', status: 'user_locked', audioStartMs: 1000, audioEndMs: 2000, revision: 99 });
+    const bDraft2 = makeBlock({ id: 'b_draft2', sortKey: 'X', contentMd: 'Draft 2', status: 'draft', audioStartMs: 2000, audioEndMs: 3000, revision: 1 });
+
+    const mutableRevs = new Map<string, number>([
+      ['b_draft', 1],
+      ['b_draft2', 1],
+    ]);
+    const anchorRevs = new Map<string, number>([
+      ['b_draft', 1],
+      ['b_locked', 1], // stale snapshot rev 1 vs live rev 99
+      ['b_draft2', 1],
+    ]);
+
+    const maliciousOps = [
+      { op: 'insert_after' as const, afterId: 'b_draft', tempId: 'b_locked', type: 'paragraph' as const, contentMd: 'Decoy' },
+      { op: 'insert_before' as const, beforeId: 'b_locked', type: 'h2' as const, contentMd: 'CAS bypassed heading' },
+      { op: 'insert_after' as const, afterId: 'b_draft', tempId: 'b_draft2', type: 'paragraph' as const, contentMd: 'Inserted decoy' },
+      { op: 'update_block' as const, targetId: 'b_draft2', type: 'paragraph' as const, contentMd: 'Updated real draft 2' },
+    ];
+
+    const casSafe = filterCasSafeOps(maliciousOps, mutableRevs, anchorRevs, [bDraft, bLockedStale, bDraft2]);
+    // Op 2 targeting stale b_locked MUST be rejected even though Op 1 tried temp_id: "b_locked"
+    expect(casSafe.some((op) => op.contentMd === 'CAS bypassed heading')).toBe(false);
+
+    const sanitized = sanitizeAiOps(casSafe, [bDraft, bLockedStale, bDraft2], null, 0, 3000, {
+      strictAnchors: true,
+      useAnchorTimestamps: true,
+      coalesceNumbered: false,
+    });
+    const applied = applySanitizedOpsToBlocks('lec_1', [bDraft, bLockedStale, bDraft2], 100, sanitized);
+
+    // Real b_draft2 MUST receive the update (not hijacked onto Op 3's inserted block!)
+    const updatedReal = applied.blocks.find((b) => b.id === 'b_draft2');
+    expect(updatedReal?.contentMd).toBe('Updated real draft 2');
+    const insertedDecoy = applied.blocks.find((b) => b.contentMd === 'Inserted decoy');
+    expect(insertedDecoy).toBeDefined();
+  });
+
+  it('DR-09: rebuildFromSpeechChunks reports per-chunk failures and skips final review when all chunks fail', async () => {
+    const consolidateDrafts = vi.fn();
+    const engine = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn().mockRejectedValue(new Error('network down')),
+        consolidateDrafts,
+      },
+    });
+    const chunkErrors: Array<{ failed: number; total: number }> = [];
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence(), seedDemo: false });
+    await engine.rebuildFromSpeechChunks({
+      lectureId: 'lec_fail',
+      lectureTitle: 'Lecture',
+      glossaryHint: '',
+      settings: store.getInternalSettings(),
+      speechChunks: [
+        { wavBytes: new Uint8Array([1, 2]), startMs: 0, endMs: 5000 },
+        { wavBytes: new Uint8Array([3, 4]), startMs: 5000, endMs: 10000 },
+      ],
+      getCurrentBlocks: () => [],
+      commitOps: vi.fn(),
+      onChunkError: (_err, failed, total) => {
+        chunkErrors.push({ failed, total });
+      },
+    });
+    expect(chunkErrors).toEqual([
+      { failed: 1, total: 2 },
+      { failed: 2, total: 2 },
+    ]);
+    expect(consolidateDrafts).not.toHaveBeenCalled();
+  });
 });
