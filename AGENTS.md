@@ -4,7 +4,7 @@ description: Keyleaf Agent-First Engineering Constitution, Gitflow Contract, and
 
 # Keyleaf — Agent-First Constitution (`AGENTS.md`)
 
-Keyleaf is a 4-surface polyglot monorepo built by a **4-developer vibe-coding team**. Every AI agent (Antigravity, Claude Code, Cursor, Copilot, Codex) MUST follow this file as the single source of truth. Keep this file concise (`<= 120` lines); put deep details in scoped `AGENTS.md`, `.agents/skills/`, or `docs/`.
+Keyleaf is a multi-surface polyglot monorepo built by a **4-developer vibe-coding team**. Every AI agent (Antigravity, Claude Code, Cursor, Copilot, Codex) MUST follow this file as the single source of truth. Keep this file concise (`<= 120` lines); put deep details in scoped `AGENTS.md`, `.agents/skills/`, or `docs/`.
 
 > **Naming Boundary:** Product, brand, docs, packages, Android `com.keyleaf.*` (`applicationId = "com.keyleaf.app"`), JNI (`libkeyleaf_opus.so`), skills, and CI are **Keyleaf** (`Chouwzi/Keyleaf`).
 
@@ -26,8 +26,11 @@ Keyleaf is a 4-surface polyglot monorepo built by a **4-developer vibe-coding te
 
 | Surface / Area | Path | Scoped Guide (Read Before Editing) |
 | :--- | :--- | :--- |
-| Web Canvas (React 19 + TipTap + Vite) | `web-canvas/` | `web-canvas/AGENTS.md` |
+| Web Canvas (React 19 + TipTap + Vite PWA) | `web-canvas/` | `web-canvas/AGENTS.md` |
 | Android App (Kotlin 2.2 + Gradle + NDK/Opus) | `android-app/` | `android-app/AGENTS.md` |
+| Desktop App (Rust/Tauri v2 Win + macOS) | `desktop-app/` | `desktop-app/AGENTS.md` |
+| Apple iOS App (Swift 6 + WKWebView + Ext) | `apple-app/` | `apple-app/AGENTS.md` |
+| Cloud Backbone (Supabase RLS + CF Workers) | `cloud-backbone/` | `cloud-backbone/AGENTS.md` |
 | Chrome Extension (MV3 Google Meet) | `chrome-extension/` | `chrome-extension/AGENTS.md` |
 | End-to-End Suite (Playwright 5-Tier) | `tests/e2e/` | `tests/e2e/AGENTS.md` |
 | Architecture & Hot-File Registry | `docs/architecture/` | `docs/architecture/repo-map.md` |
@@ -61,7 +64,7 @@ Keyleaf is a 4-surface polyglot monorepo built by a **4-developer vibe-coding te
 2. **Protect Hot-Conflict Files:** Treat `contracts/`, `web-canvas/src/bridge-client/types.ts`, `android-app/core-model/`, `web-canvas/src/workspace-views/WorkspaceShell.tsx`, `web-canvas/src/styles/tokens.css`, `web-canvas/src/styles/editor.css`, and `tests/e2e/fixtures/lexicon/ux-rules.ts` as high-contention zones. Extract new UI into new component/hook files and keep hot-file diffs minimal.
 3. **Wire-Contract Freeze by Default:** Do NOT alter `contracts/`, `web-canvas/src/bridge-client/types.ts`, or Android bridge DTOs unless explicitly required — and update TypeScript, Kotlin, schemas, and parity tests in the same PR.
 4. **No Unrequested Dependencies:** Do not install new npm/Gradle packages without explicit human confirmation. Keep `chrome-extension/` zero-dependency and `android-app/` free of Jetpack Compose.
-5. **5-File Version Lockstep:** Never hand-edit version strings individually across `contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, and `android-app/app/build.gradle.kts`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
+5. **8-File Version Lockstep:** Never hand-edit version strings individually across `contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`, `desktop-app/Cargo.toml`, `apple-app/Config/Version.xcconfig`, and `cloud-backbone/package.json`. Use `node scripts/bump-version.mjs <X.Y.Z>`.
 6. **Zero Secret Leaks:** Never commit `.env`, API keys, tokens, `local.properties`, `*.keystore`, `*.p12`, `*.pfx`, or `id_rsa`.
 7. **Depth-First Harness Fixing:** If a mistake repeats across sessions, add a deterministic test or check to `scripts/verify.mjs` instead of only patching one symptom.
 
@@ -75,5 +78,5 @@ Keyleaf is a 4-surface polyglot monorepo built by a **4-developer vibe-coding te
   ```bash
   node scripts/verify.mjs
   ```
-  - Targeted/machine modes: `--harness`, `--contracts`, `--ux`, `--seam`, `--check-gitflow`, `--json`, or `--all` (add `--android` when modifying `android-app/`).
+  - Targeted/machine modes: `--harness`, `--contracts`, `--ux`, `--seam`, `--cloud`, `--desktop`, `--apple`, `--android`, `--check-gitflow`, `--json`, or `--all`.
   - Rebase onto latest `origin/develop` (`git fetch origin && git rebase origin/develop`), re-run verification, and paste fresh command output in the PR body.

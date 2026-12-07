@@ -140,6 +140,7 @@ jobs:
       android: ${{ steps.detect.outputs.android }}
       desktop: ${{ steps.detect.outputs.desktop }}
       apple: ${{ steps.detect.outputs.apple }}
+      cloud: ${{ steps.detect.outputs.cloud }}
       force_all: ${{ steps.detect.outputs.force_all }}
     steps:
       - name: Checkout repository
@@ -189,6 +190,7 @@ jobs:
           ANDROID="false"
           DESKTOP="false"
           APPLE="false"
+          CLOUD="false"
 
           if [ "$FORCE_ALL" = "true" ]; then
             WEB="true"
@@ -197,6 +199,7 @@ jobs:
             ANDROID="true"
             DESKTOP="true"
             APPLE="true"
+            CLOUD="true"
           else
             echo "$CHANGED" | grep -Eq '^(web-canvas/|contracts/)' && WEB="true" || true
             echo "$CHANGED" | grep -Eq '^(chrome-extension/|contracts/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
@@ -204,6 +207,7 @@ jobs:
             echo "$CHANGED" | grep -Eq '^(android-app/|contracts/)' && ANDROID="true" || true
             echo "$CHANGED" | grep -Eq '^(desktop-app/|contracts/)' && DESKTOP="true" || true
             echo "$CHANGED" | grep -Eq '^(apple-app/|contracts/)' && APPLE="true" || true
+            echo "$CHANGED" | grep -Eq '^(cloud-backbone/|contracts/)' && CLOUD="true" || true
           fi
 
           echo "web=$WEB" >> "$GITHUB_OUTPUT"
@@ -212,6 +216,7 @@ jobs:
           echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
           echo "desktop=$DESKTOP" >> "$GITHUB_OUTPUT"
           echo "apple=$APPLE" >> "$GITHUB_OUTPUT"
+          echo "cloud=$CLOUD" >> "$GITHUB_OUTPUT"
           echo "force_all=$FORCE_ALL" >> "$GITHUB_OUTPUT"
 
   harness:
@@ -683,6 +688,71 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO
 
+  cloud-backbone:
+    name: Cloud Backbone (Supabase SQL & CF Workers)
+    needs: changes
+    if: needs.changes.outputs.cloud == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Cloud Backbone surface presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d cloud-backbone ]; then
+            echo "cloud-backbone/ does not exist yet; skipping Cloud Backbone checks."
+            echo "has_cloud=false" >> "$GITHUB_OUTPUT"
+          elif [ ! -f cloud-backbone/package.json ]; then
+            echo "::error::cloud-backbone/ exists but cloud-backbone/package.json is missing."
+            exit 1
+          elif [ ! -f cloud-backbone/tsconfig.json ]; then
+            echo "::error::cloud-backbone/ exists but cloud-backbone/tsconfig.json is missing."
+            exit 1
+          elif [ ! -d cloud-backbone/supabase/migrations ]; then
+            echo "::error::cloud-backbone/ exists but cloud-backbone/supabase/migrations/ is missing."
+            exit 1
+          else
+            echo "has_cloud=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Bun
+        if: steps.presence.outputs.has_cloud == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Set up Node.js
+        if: steps.presence.outputs.has_cloud == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run Cloud Backbone Bun test suite
+        if: steps.presence.outputs.has_cloud == 'true'
+        working-directory: cloud-backbone
+        run: bun test
+
+      - name: Cache Bun install cache for pinned TypeScript compiler
+        if: steps.presence.outputs.has_cloud == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
+
+      - name: Install web-canvas pinned TypeScript toolchain
+        if: steps.presence.outputs.has_cloud == 'true'
+        working-directory: web-canvas
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck Cloud Backbone with pinned TypeScript
+        if: steps.presence.outputs.has_cloud == 'true'
+        run: node web-canvas/node_modules/typescript/bin/tsc -p cloud-backbone/tsconfig.json --noEmit
+
   ci-gate:
     # CRITICAL RULESET CONTRACT: NEVER rename "CI Gate" (required status check in GitHub Rulesets 28849152 & 28849153).
     name: CI Gate
@@ -697,6 +767,7 @@ jobs:
       - desktop-rust-ubuntu
       - desktop-macos
       - apple-ios
+      - cloud-backbone
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -714,6 +785,7 @@ jobs:
           RES_DESKTOP_UBUNTU: ${{ needs.desktop-rust-ubuntu.result }}
           RES_DESKTOP_MACOS: ${{ needs.desktop-macos.result }}
           RES_APPLE_IOS: ${{ needs.apple-ios.result }}
+          RES_CLOUD: ${{ needs.cloud-backbone.result }}
         run: |
           set -euo pipefail
           {
@@ -731,6 +803,7 @@ jobs:
             echo "| Desktop Rust Core (Ubuntu) | \`$RES_DESKTOP_UBUNTU\` |"
             echo "| Desktop macOS & Swift Audio Tap | \`$RES_DESKTOP_MACOS\` |"
             echo "| Apple iOS Swift 6 Core & Shell | \`$RES_APPLE_IOS\` |"
+            echo "| Cloud Backbone (Supabase SQL & CF Workers) | \`$RES_CLOUD\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$RES_CHANGES" != "success" ] || [ "$RES_HARNESS" != "success" ]; then
@@ -750,7 +823,8 @@ jobs:
             "android:$RES_ANDROID" \
             "desktop-rust-ubuntu:$RES_DESKTOP_UBUNTU" \
             "desktop-macos:$RES_DESKTOP_MACOS" \
-            "apple-ios:$RES_APPLE_IOS"; do
+            "apple-ios:$RES_APPLE_IOS" \
+            "cloud-backbone:$RES_CLOUD"; do
             name="${pair%%:*}"
             res="${pair##*:}"
             if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then

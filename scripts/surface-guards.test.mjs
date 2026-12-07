@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runAppleChecks, runDesktopChecks } from './verify.mjs';
+import { fileURLToPath } from 'node:url';
+import { runAppleChecks, runCloudChecks, runDesktopChecks } from './verify.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 function makeMemoryReporter() {
   const checks = [];
@@ -102,4 +106,56 @@ test('runAppleChecks enforces 3-state presence guard (dir absent -> warn/pass; m
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test('runCloudChecks enforces 3-state fail-closed guard (absent -> warn/pass; missing package.json, tsconfig.json, or supabase/migrations -> fail)', () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'keyleaf-cloud-guard-'));
+  try {
+    // 1. cloud-backbone/ absent -> clean warn & pass
+    const absentRep = makeMemoryReporter();
+    assert.equal(runCloudChecks(absentRep, tmpRepo), true);
+    assert.equal(absentRep.checks[0]?.status, 'warn');
+
+    // 2. cloud-backbone/ present without package.json -> hard fail (no silent green)
+    fs.mkdirSync(path.join(tmpRepo, 'cloud-backbone'), { recursive: true });
+    const missingPkgRep = makeMemoryReporter();
+    assert.equal(runCloudChecks(missingPkgRep, tmpRepo), false);
+    assert.equal(missingPkgRep.checks[0]?.status, 'fail');
+    assert.ok(missingPkgRep.checks[0]?.message.includes('cloud-backbone/package.json is missing'));
+
+    // 3. cloud-backbone/ present with package.json but without tsconfig.json -> hard fail
+    fs.writeFileSync(
+      path.join(tmpRepo, 'cloud-backbone', 'package.json'),
+      JSON.stringify({ name: '@keyleaf/cloud-backbone', version: '1.5.0' }),
+      'utf8',
+    );
+    const missingTsconfigRep = makeMemoryReporter();
+    assert.equal(runCloudChecks(missingTsconfigRep, tmpRepo), false);
+    assert.equal(missingTsconfigRep.checks[0]?.status, 'fail');
+    assert.ok(missingTsconfigRep.checks[0]?.message.includes('cloud-backbone/tsconfig.json is missing'));
+
+    // 4. cloud-backbone/ present with package.json & tsconfig.json but without supabase/migrations -> hard fail
+    fs.writeFileSync(
+      path.join(tmpRepo, 'cloud-backbone', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { noEmit: true } }),
+      'utf8',
+    );
+    const missingMigrationsRep = makeMemoryReporter();
+    assert.equal(runCloudChecks(missingMigrationsRep, tmpRepo), false);
+    assert.equal(missingMigrationsRep.checks[0]?.status, 'fail');
+    assert.ok(missingMigrationsRep.checks[0]?.message.includes('cloud-backbone/supabase/migrations/ is missing'));
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('CI workflow wires cloud-backbone into changes, fail-closed presence check, and required CI Gate without renaming it', () => {
+  const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('name: CI Gate'), 'CI Gate required ruleset check name must never be renamed');
+  assert.ok(ciYml.includes('cloud: ${{ steps.detect.outputs.cloud }}'));
+  assert.ok(ciYml.includes('^(cloud-backbone/|contracts/)'));
+  assert.ok(ciYml.includes('name: Cloud Backbone (Supabase SQL & CF Workers)'));
+  assert.ok(ciYml.includes('RES_CLOUD: ${{ needs.cloud-backbone.result }}'));
+  assert.ok(ciYml.includes('"cloud-backbone:$RES_CLOUD"'));
+  assert.ok(ciYml.includes('node web-canvas/node_modules/typescript/bin/tsc -p cloud-backbone/tsconfig.json --noEmit'));
 });

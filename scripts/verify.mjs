@@ -29,6 +29,9 @@ const REQUIRED_AGENT_FILES = [
   'android-app/AGENTS.md',
   'chrome-extension/AGENTS.md',
   'tests/e2e/AGENTS.md',
+  'desktop-app/AGENTS.md',
+  'apple-app/AGENTS.md',
+  'cloud-backbone/AGENTS.md',
   '.agents/hooks.json',
 ];
 
@@ -42,6 +45,9 @@ const AGENT_DOCS_TO_LINT = [
   'android-app/AGENTS.md',
   'chrome-extension/AGENTS.md',
   'tests/e2e/AGENTS.md',
+  'desktop-app/AGENTS.md',
+  'apple-app/AGENTS.md',
+  'cloud-backbone/AGENTS.md',
   '.cursor/rules/00-keyleaf-agents.mdc',
   '.github/copilot-instructions.md',
   '.github/PULL_REQUEST_TEMPLATE.md',
@@ -64,6 +70,8 @@ const KNOWN_GENERATED_PATHS = new Set([
   'android-app/app/src/main/assets/web',
   'android-app/audio-capture/src/main/cpp/third_party/opus',
   'android-app/local.properties',
+  'apple-app/KeyleafIOS.xcodeproj',
+  'apple-app/KeyleafIOS.xcodeproj/',
 ]);
 
 const SKIP_SECRET_SCAN_PREFIXES = [
@@ -164,6 +172,7 @@ function parseArgs(argv) {
     android: false,
     desktop: false,
     apple: false,
+    cloud: false,
     ux: false,
     seam: false,
     json: false,
@@ -182,6 +191,7 @@ function parseArgs(argv) {
     else if (arg === '--android') opts.android = true;
     else if (arg === '--desktop') opts.desktop = true;
     else if (arg === '--apple') opts.apple = true;
+    else if (arg === '--cloud') opts.cloud = true;
     else if (arg === '--ux') opts.ux = true;
     else if (arg === '--seam') opts.seam = true;
     else if (arg === '--json') opts.json = true;
@@ -199,14 +209,15 @@ Usage:
   node scripts/verify.mjs --contracts               Validate contracts/** JSON, manifest, schemas & wire parity
   node scripts/verify.mjs --ux                      Run Web Canvas UX audit + Chrome Extension MV3 tests
   node scripts/verify.mjs --seam                    Run ADR-001 Seam Gates (liveStreamCoverage.test.ts)
-  node scripts/verify.mjs --all                     Harness + Contracts + Web + Extension + E2E typecheck
+  node scripts/verify.mjs --all                     Harness + Contracts + Web + Extension + E2E typecheck + Cloud
   node scripts/verify.mjs --all --android           Include Android Gradle unit tests (with OPUS preflight)
   node scripts/verify.mjs --desktop                 Run Desktop Rust cargo test + clippy (when desktop-app/Cargo.toml exists)
   node scripts/verify.mjs --apple                   Run Apple Swift package tests (on macOS with swift installed)
+  node scripts/verify.mjs --cloud                   Run Cloud Backbone bun test + pinned tsc typecheck
   node scripts/verify.mjs --release vX.Y.Z          Validate SemVer tag & ${VERSION_FILES.length}-file version lockstep
   node scripts/verify.mjs --check-gitflow           Validate active branch (rejects main/develop unless --allow-protected)
   node scripts/verify.mjs --json                    Emit machine-readable JSON summary on stdout
-  node scripts/verify.mjs --web --ext --e2e --android --desktop --apple`);
+  node scripts/verify.mjs --web --ext --e2e --android --desktop --apple --cloud`);
       process.exit(0);
     } else {
       const wantJson = argv.includes('--json');
@@ -353,6 +364,9 @@ export function extractBacktickedRepoPaths(markdownContent) {
     'web-canvas/',
     'android-app/',
     'chrome-extension/',
+    'desktop-app/',
+    'apple-app/',
+    'cloud-backbone/',
     'tests/',
     'scripts/',
     'docs/',
@@ -1423,6 +1437,79 @@ export function runAppleChecks(reporter, repoRoot = REPO_ROOT, platform = proces
   );
 }
 
+export function runCloudChecks(reporter, repoRoot = REPO_ROOT) {
+  const cloudDir = path.join(repoRoot, 'cloud-backbone');
+  if (!fs.existsSync(cloudDir)) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'warn',
+      'cloud-backbone/ directory not present yet; skipping Cloud Backbone checks.',
+    );
+  }
+
+  const pkgPath = path.join(cloudDir, 'package.json');
+  if (!fs.existsSync(pkgPath) || !fs.statSync(pkgPath).isFile()) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/package.json is missing.',
+    );
+  }
+
+  const tsconfigPath = path.join(cloudDir, 'tsconfig.json');
+  if (!fs.existsSync(tsconfigPath) || !fs.statSync(tsconfigPath).isFile()) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/tsconfig.json is missing.',
+    );
+  }
+
+  const migrationsDir = path.join(cloudDir, 'supabase', 'migrations');
+  if (!fs.existsSync(migrationsDir) || !fs.statSync(migrationsDir).isDirectory()) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/supabase/migrations/ is missing.',
+    );
+  }
+
+  let ok = runStep(
+    'Cloud Backbone: Bun Test',
+    'cloud:test',
+    'bun',
+    ['test'],
+    cloudDir,
+    reporter,
+  );
+
+  const tscBin = path.join(repoRoot, 'web-canvas', 'node_modules', 'typescript', 'bin', 'tsc');
+  if (fs.existsSync(tscBin)) {
+    ok =
+      runStep(
+        'Cloud Backbone: TypeScript Typecheck',
+        'cloud:typecheck',
+        process.execPath,
+        [tscBin, '-p', 'cloud-backbone/tsconfig.json', '--noEmit'],
+        repoRoot,
+        reporter,
+      ) && ok;
+  } else {
+    recordSurfaceStatus(
+      reporter,
+      'cloud:typecheck',
+      'warn',
+      'web-canvas/node_modules/typescript/bin/tsc not found; skipping Cloud Backbone tsc typecheck (run `bun install` in web-canvas/).',
+    );
+  }
+
+  return ok;
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const reporter = createReporter(opts.json);
@@ -1451,6 +1538,7 @@ function main() {
       !opts.android &&
       !opts.desktop &&
       !opts.apple &&
+      !opts.cloud &&
       !opts.ux &&
       !opts.seam &&
       opts.releaseTag === null;
@@ -1469,6 +1557,7 @@ function main() {
     !opts.android &&
     !opts.desktop &&
     !opts.apple &&
+    !opts.cloud &&
     !opts.ux &&
     !opts.seam &&
     opts.releaseTag === null;
@@ -1514,6 +1603,7 @@ function main() {
     !opts.android &&
     !opts.desktop &&
     !opts.apple &&
+    !opts.cloud &&
     opts.releaseTag === null;
 
   if (targetedUxOrSeamOnly) {
@@ -1564,13 +1654,22 @@ function main() {
   }
 
   const explicitSurface =
-    opts.web || opts.ext || opts.e2e || opts.android || opts.desktop || opts.apple || opts.ux || opts.seam;
+    opts.web ||
+    opts.ext ||
+    opts.e2e ||
+    opts.android ||
+    opts.desktop ||
+    opts.apple ||
+    opts.cloud ||
+    opts.ux ||
+    opts.seam;
   let runWeb = opts.all || opts.web;
   let runExt = opts.all || opts.ext;
   let runE2e = opts.all || opts.e2e;
   const runAndroid = opts.android;
   const runDesktop = opts.desktop;
   const runApple = opts.apple;
+  let runCloud = opts.all || opts.cloud;
 
   if (!opts.all && !explicitSurface) {
     const changed = getChangedFiles();
@@ -1583,6 +1682,7 @@ function main() {
         (f) => f.startsWith('chrome-extension/') || f === 'tests/e2e/fixtures/lexicon/ux-rules.ts',
       );
     runE2e = contractsTouched || changed.some((f) => f.startsWith('tests/e2e/'));
+    runCloud = contractsTouched || changed.some((f) => f.startsWith('cloud-backbone/'));
     const androidTouched = changed.some((f) => f.startsWith('android-app/'));
     if (androidTouched && !runAndroid) {
       reporter.warn(
@@ -1689,6 +1789,10 @@ function main() {
 
   if (runApple) {
     ok = runAppleChecks(reporter) && ok;
+  }
+
+  if (runCloud) {
+    ok = runCloudChecks(reporter) && ok;
   }
 
   reporter.log(
