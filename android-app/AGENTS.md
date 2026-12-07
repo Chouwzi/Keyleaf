@@ -34,6 +34,6 @@ From `android-app/`:
 1. **No Jetpack Compose:** Keep `:app` as a thin native `View` shell + direct `WebView` to protect 120Hz scrolling and workstation RAM limits.
 2. **Memory Caps:** Preserve `org.gradle.jvmargs` and `kotlin.daemon.jvm.options` in `android-app/gradle.properties`.
 3. **UX Copy Cleanliness:** Android XML strings and notification copy must remain free of emojis and internal technical jargon (scanned by `tests/e2e/helpers/android-runner.ts` against `contracts/lexicon/ux-rules.json`).
-4. **5-File Version Sync:** Do not hand-edit `versionName` or `versionCode` in `android-app/app/build.gradle.kts` independently; use `node scripts/bump-version.mjs <X.Y.Z>`.
+4. **8-File Version Sync:** Do not hand-edit `versionName` or `versionCode` in `android-app/app/build.gradle.kts` independently; use `node scripts/bump-version.mjs <X.Y.Z>`.
 5. **Zero Secrets:** Never commit `local.properties`, signing keystores (`*.jks`, `*.keystore`, `*.p12`, `*.pfx`), or API tokens.
 6. **Single Inset Seam:** `android-app/app/src/main/kotlin/com/keyleaf/app/MainActivity.kt` calls `enableEdgeToEdge()`, pads `rootContainer` with `SystemBarsSync.INSET_TYPES` (`systemBars() or displayCutout() or ime()`), and returns `WindowInsetsCompat.CONSUMED` so Chromium WebView receives `0px` CSS `env(safe-area-inset-*)` without double-padding `web-canvas/src/workspace-views/WorkspaceShell.tsx`. Keep `android-app/app/src/main/kotlin/com/keyleaf/app/ui/SystemBarsSync.kt` free of deprecated `window.statusBarColor` / `window.navigationBarColor` assignments.

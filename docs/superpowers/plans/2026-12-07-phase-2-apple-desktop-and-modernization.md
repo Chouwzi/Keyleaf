@@ -64,7 +64,7 @@ flowchart LR
 
 ## Vertical PR Slice Map
 
-### Slice 2.0 (`feature/phase-2-web-hostlinks-and-apple-ci`, ~10 files)
+### Slice 2.0 (`feature/phase-2-web-hostlinks-and-apple-ci`, ~10 files) — Completed (PR `#36`, `56bd4ab`)
 **Files:**
 - Create: `web-canvas/src/bridge-client/tauriHostLink.ts`
 - Create: `web-canvas/src/bridge-client/tauriHostLink.test.ts`
@@ -81,15 +81,15 @@ flowchart LR
   - `hasTauriHostLink(targetWindow?: Window): boolean` and `class TauriHostLink implements HostLink` invoking `host_intent` command and listening on Tauri channel/event stream (`keyleaf://host-frame`).
   - `hasWebKitHostLink(targetWindow?: Window): boolean` and `class WebKitHostLink implements HostLink` posting JSON via `window.webkit.messageHandlers.keyleafHostLink.postMessage(json)` (`Promise<string>` reply) and receiving inbound frames via `window.__keyleafWebKitHostLinkReceive(raw: string)`.
 
-- [ ] **Step 1:** Write failing unit tests in `tauriHostLink.test.ts` and `webkitHostLink.test.ts` covering detection, `notebook.ready` single-send deduplication, `IntentReply` resolution, `StatePatch`/`TelemetryFrame` streaming, malformed-frame dropping, and `dispose()` cleanup.
-- [ ] **Step 2:** Run `vitest run src/bridge-client/tauriHostLink.test.ts src/bridge-client/webkitHostLink.test.ts` and confirm RED.
-- [ ] **Step 3:** Implement `tauriHostLink.ts`, `webkitHostLink.ts`, wire detection in `hostRuntime.ts` (Android -> WebKit iOS -> Tauri Desktop -> BrowserLive -> InMemory), export from `index.ts`.
-- [ ] **Step 4:** Add path-filtered `desktop` / `apple` CI jobs in `.github/workflows/ci.yml` (skipping cleanly when `desktop-app/` or `apple-app/` do not exist yet or are untouched) and `--desktop`/`--apple` hooks in `scripts/verify.mjs`.
-- [ ] **Step 5:** Run `node scripts/verify.mjs --all --check-gitflow` -> PASS; commit and hand off to `@code-verifier` for `/differential-review`.
+- [x] **Step 1:** Write failing unit tests in `tauriHostLink.test.ts` and `webkitHostLink.test.ts` covering detection, `notebook.ready` single-send deduplication, `IntentReply` resolution, `StatePatch`/`TelemetryFrame` streaming, malformed-frame dropping, and `dispose()` cleanup.
+- [x] **Step 2:** Run `vitest run src/bridge-client/tauriHostLink.test.ts src/bridge-client/webkitHostLink.test.ts` and confirm RED.
+- [x] **Step 3:** Implement `tauriHostLink.ts`, `webkitHostLink.ts`, wire detection in `hostRuntime.ts` (Android -> WebKit iOS -> Tauri Desktop -> BrowserLive -> InMemory), export from `index.ts`.
+- [x] **Step 4:** Add path-filtered `desktop` / `apple` CI jobs in `.github/workflows/ci.yml` (skipping cleanly when `desktop-app/` or `apple-app/` do not exist yet or are untouched) and `--desktop`/`--apple` hooks in `scripts/verify.mjs`.
+- [x] **Step 5:** Run `node scripts/verify.mjs --all --check-gitflow` -> PASS; commit and hand off to `@code-verifier` for `/differential-review`.
 
 ---
 
-### Slice 2.1 (`feature/phase-2-desktop-rust-core`, ~16 files)
+### Slice 2.1 (`feature/phase-2-desktop-rust-core`, ~16 files) — Completed (PR `#37`, `b108c0e`)
 **Files:**
 - Create: `desktop-app/Cargo.toml` (Cargo workspace, edition `2024`, `version = "1.5.0"`, `rust-version = "1.92"`)
 - Create: `desktop-app/AGENTS.md` (scoped surface guide)
@@ -109,15 +109,15 @@ flowchart LR
 - Consumes: `contracts/seam/*.schema.json` and `contracts/golden-vectors/host-link-v2.json`.
 - Produces: `desktop_core::{HostLinkRouter, PcmInputPort, PcmFrame, CaptureSourceDescriptor, StorageSyncEngine, CredentialVault, SecretStore, PlaybackEngine, HostToWebFrame, IntentRequest, FractionalIndex}`.
 
-- [ ] **Step 1:** Scaffold `desktop-app/Cargo.toml`, `desktop-core/Cargo.toml`, and failing `tests/golden_vectors.rs` loading `contracts/golden-vectors/host-link-v2.json`.
-- [ ] **Step 2:** Implement `host_link.rs`, `fractional_index.rs`, `storage.rs`, `audio.rs`, `vault.rs`, `router.rs` with unit tests covering all Review Focus cases (Vietnamese `đ/Đ` FTS5 search, `user_locked` preservation, partial-secret merge & corruption preservation, truncated-Ogg seek clamping + 80 ms pre-roll, `UNSUPPORTED_CAPABILITY` on `notebook.runAssistant`).
-- [ ] **Step 3:** Register `desktop-app/Cargo.toml` (`1.5.0`) in `VERSION_FILES`.
-- [ ] **Step 4:** Verify locally: `cargo test --manifest-path desktop-app/Cargo.toml`, `cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings`, and `node scripts/verify.mjs --harness --check-gitflow` -> PASS.
-- [ ] **Step 5:** Commit and hand off to `@code-verifier` for `/differential-review` + CI (`ubuntu-latest` + `macos-15` Rust!).
+- [x] **Step 1:** Scaffold `desktop-app/Cargo.toml`, `desktop-core/Cargo.toml`, and failing `tests/golden_vectors.rs` loading `contracts/golden-vectors/host-link-v2.json`.
+- [x] **Step 2:** Implement `host_link.rs`, `fractional_index.rs`, `storage.rs`, `audio.rs`, `vault.rs`, `router.rs` with unit tests covering all Review Focus cases (Vietnamese `đ/Đ` FTS5 search, `user_locked` preservation, partial-secret merge & corruption preservation, truncated-Ogg seek clamping + 80 ms pre-roll, `UNSUPPORTED_CAPABILITY` on `notebook.runAssistant`).
+- [x] **Step 3:** Register `desktop-app/Cargo.toml` (`1.5.0`) in `VERSION_FILES`.
+- [x] **Step 4:** Verify locally: `cargo test --manifest-path desktop-app/Cargo.toml`, `cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings`, and `node scripts/verify.mjs --harness --check-gitflow` -> PASS.
+- [x] **Step 5:** Commit and hand off to `@code-verifier` for `/differential-review` + CI (`ubuntu-latest` + `macos-15` Rust!).
 
 ---
 
-### Slice 2.2 (`feature/phase-2-macos-audiotap-and-tauri-shell`, ~18 files)
+### Slice 2.2 (`feature/phase-2-macos-audiotap-and-tauri-shell`, ~18 files) — Completed (PR `#39`, `4af5936`)
 **Files:**
 - Create: `desktop-app/macos-audio-tap/Package.swift` (`swift-tools-version: 6.0`, macOS 14.2+ static library `AudioTapBridge`)
 - Create: `desktop-app/macos-audio-tap/Sources/AudioTapBridge/AudioTapBridge.swift` (`public @_cdecl` C-ABI `keyleaf_audio_tap_*`, `AudioHardwareCreateProcessTap` adapter, silent-frame TCC watchdog emitting `PERMISSION_DENIED`)
@@ -134,15 +134,15 @@ flowchart LR
 - Consumes: `desktop_core::{HostLinkRouter, PcmInputPort, CredentialVault, SecretStore}` and C ABI from `audio_tap_bridge.h`.
 - Produces: `desktop_shell::{DesktopAppRuntime, handle_host_intent, UpdaterPolicy, verify_update_manifest}` and Swift C-ABI `keyleaf_audio_tap_{create,start,stop,destroy,poll_watchdog_status}`.
 
-- [ ] **Step 1:** Implement `desktop-app/macos-audio-tap/` Swift 6 package with `AudioTapBridge.swift`, C header, and `AudioTapBridgeTests.swift` (tested on real `macos-15` CI!).
-- [ ] **Step 2:** Implement `desktop-app/crates/desktop-shell/` wrapping `desktop-core` with `host_intent` dispatcher, `direct-updater` Cargo feature flag (`#[cfg(feature = "direct-updater")]` enabled for `.dmg`/NSIS, compiled out for Store MSIX!), `macos_tap.rs` FFI adapter + mock fallback for cross-OS unit tests, and unit tests for BOTH `--features direct-updater` and `--no-default-features`.
-- [ ] **Step 3:** Add Tauri v2 config (`tauri.conf.json`), non-sandboxed macOS `Info.plist`/`Entitlements.plist`, and macOS `.dmg` notarization + Homebrew Cask packaging files.
-- [ ] **Step 4:** Verify locally (`cargo test --workspace`, `cargo test --manifest-path desktop-app/Cargo.toml -p desktop-shell --no-default-features`, `cargo clippy --all-targets -- -D warnings`, `node scripts/verify.mjs --harness --check-gitflow`) AND confirm real `macos-15` CI runs `swift test` + `cargo test` -> PASS.
-- [ ] **Step 5:** Commit and hand off to `@code-verifier` for `/differential-review`.
+- [x] **Step 1:** Implement `desktop-app/macos-audio-tap/` Swift 6 package with `AudioTapBridge.swift`, C header, and `AudioTapBridgeTests.swift` (tested on real `macos-15` CI!).
+- [x] **Step 2:** Implement `desktop-app/crates/desktop-shell/` wrapping `desktop-core` with `host_intent` dispatcher, `direct-updater` Cargo feature flag (`#[cfg(feature = "direct-updater")]` enabled for `.dmg`/NSIS, compiled out for Store MSIX!), `macos_tap.rs` FFI adapter + mock fallback for cross-OS unit tests, and unit tests for BOTH `--features direct-updater` and `--no-default-features`.
+- [x] **Step 3:** Add Tauri v2 config (`tauri.conf.json`), non-sandboxed macOS `Info.plist`/`Entitlements.plist`, and macOS `.dmg` notarization + Homebrew Cask packaging files.
+- [x] **Step 4:** Verify locally (`cargo test --workspace`, `cargo test --manifest-path desktop-app/Cargo.toml -p desktop-shell --no-default-features`, `cargo clippy --all-targets -- -D warnings`, `node scripts/verify.mjs --harness --check-gitflow`) AND confirm real `macos-15` CI runs `swift test` + `cargo test` -> PASS.
+- [x] **Step 5:** Commit and hand off to `@code-verifier` for `/differential-review`.
 
 ---
 
-### Slice 2.3 (`feature/phase-2-ios-keyleaf-core-swift6`, ~18 files)
+### Slice 2.3 (`feature/phase-2-ios-keyleaf-core-swift6`, ~18 files) — Completed (PR `#40`, `e2467aa`)
 **Files:**
 - Create: `apple-app/Config/Version.xcconfig` (`MARKETING_VERSION = 1.5.0`, `CURRENT_PROJECT_VERSION = 1`)
 - Create: `apple-app/AGENTS.md` (scoped Apple surface constitution)
@@ -166,15 +166,15 @@ flowchart LR
 - Consumes: `contracts/seam/*.schema.json` and `contracts/golden-vectors/host-link-v2.json`.
 - Produces: `KeyleafCore::{HostLinkRouter, LoopbackAssetAdapter, OggRangeBisection, KeyleafSQLiteStore, KeychainVault, FractionalIndex, IntentRequest, IntentReply, StatePatch, TelemetryFrame, LiveActivitySnapshot, WebViewNavigationPolicy}`.
 
-- [ ] **Step 1:** Create `apple-app/Config/Version.xcconfig`, `apple-app/AGENTS.md`, and `KeyleafCore` Swift 6 package manifest + `HostLinkContractTests.swift` validating every vector in `contracts/golden-vectors/host-link-v2.json`.
-- [ ] **Step 2:** Implement `HostLinkFrames.swift`, `FractionalIndex.swift`, `LoopbackAssetAdapter.swift`, `OggRangeBisection.swift`, `KeyleafSQLiteStore.swift`, `KeychainVault.swift`, and `HostLinkRouter.swift` with strict Swift 6 `Sendable` / actor isolation.
-- [ ] **Step 3:** Add comprehensive unit tests covering all Review Focus cases (constant-time loopback token + `..` traversal rejection, truncated Ogg seek + 80 ms pre-roll, Vietnamese `đ/Đ` FTS5 search, `user_locked` CAS, Keychain corruption preserving `StudioPreferences`, zero raw secret serialization).
-- [ ] **Step 4:** Register `apple-app/Config/Version.xcconfig` in `VERSION_FILES`; verify `node scripts/verify.mjs --harness --check-gitflow` locally AND verify real `swift test` passes 100% on GitHub Actions `macos-15` CI!
-- [ ] **Step 5:** Commit and hand off to `@code-verifier` for `/differential-review`.
+- [x] **Step 1:** Create `apple-app/Config/Version.xcconfig`, `apple-app/AGENTS.md`, and `KeyleafCore` Swift 6 package manifest + `HostLinkContractTests.swift` validating every vector in `contracts/golden-vectors/host-link-v2.json`.
+- [x] **Step 2:** Implement `HostLinkFrames.swift`, `FractionalIndex.swift`, `LoopbackAssetAdapter.swift`, `OggRangeBisection.swift`, `KeyleafSQLiteStore.swift`, `KeychainVault.swift`, and `HostLinkRouter.swift` with strict Swift 6 `Sendable` / actor isolation.
+- [x] **Step 3:** Add comprehensive unit tests covering all Review Focus cases (constant-time loopback token + `..` traversal rejection, truncated Ogg seek + 80 ms pre-roll, Vietnamese `đ/Đ` FTS5 search, `user_locked` CAS, Keychain corruption preserving `StudioPreferences`, zero raw secret serialization).
+- [x] **Step 4:** Register `apple-app/Config/Version.xcconfig` in `VERSION_FILES`; verify `node scripts/verify.mjs --harness --check-gitflow` locally AND verify real `swift test` passes 100% on GitHub Actions `macos-15` CI!
+- [x] **Step 5:** Commit and hand off to `@code-verifier` for `/differential-review`.
 
 ---
 
-### Slice 2.4 (`feature/phase-2-ios-thin-shell-and-extensions`, ~20 files)
+### Slice 2.4 (`feature/phase-2-ios-thin-shell-and-extensions`, ~20 files) — Completed (PR `#43`, `0c24162`)
 **Files:**
 - Create: `apple-app/project.yml` (XcodeGen specification: `KeyleafIOS`, `KeyleafWidgetsExtension`, `KeyleafShareExtension`, shared App Group `group.com.keyleaf.shared`, `Config/Version.xcconfig`, Swift 6)
 - Create: `apple-app/KeyleafCore/Sources/KeyleafCore/WebViewPolicy.swift` (pure testable navigation & message origin policy: main-frame loopback allowlist, external `https` -> SafariVC, subframe/unsafe scheme block)
@@ -196,14 +196,14 @@ flowchart LR
 - Consumes: `KeyleafCore::{HostLinkRouter, LoopbackAssetAdapter, OggRangeBisection, KeyleafSQLiteStore, KeychainVault, WebViewNavigationPolicy, LiveActivitySnapshot, ShareInboxItem}`.
 - Produces: Complete buildable iOS 17/18 thin shell + Widget/LiveActivity + Share Extension targets compiled on `macos-15` CI via `xcodegen` + `xcodebuild -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO` (plus `swift test` for all policy/model tests!).
 
-- [ ] **Step 1:** Add `WebViewPolicy.swift`, `NativeCapabilitiesModel.swift`, and `WebViewPolicyAndCapabilitiesTests.swift` in `KeyleafCore` covering main-frame loopback pinning, subframe blocking, external Safari routing, Live Activity transitions, Share Extension file-type/size validation, and Spotlight zero-secret payloads.
-- [ ] **Step 2:** Implement `KeyleafIOS`, `KeyleafWidgets`, `KeyleafShareExtension`, entitlements, and `apple-app/project.yml` cleanly using `#if canImport(UIKit)` / availability guards (`@available(iOS 18.0, *)` for `ControlWidget`).
-- [ ] **Step 3:** Update `macos-15` Apple CI job (if needed) to run both `swift test` on `KeyleafCore` AND `xcodegen generate && xcodebuild build -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO` so every SwiftUI / UIKit / WidgetKit / ActivityKit file compiles for real!
-- [ ] **Step 4:** Run `node scripts/verify.mjs --harness --check-gitflow` locally, confirm `macos-15` CI builds & tests pass 100%, and hand off to `@code-verifier` for `/differential-review`.
+- [x] **Step 1:** Add `WebViewPolicy.swift`, `NativeCapabilitiesModel.swift`, and `WebViewPolicyAndCapabilitiesTests.swift` in `KeyleafCore` covering main-frame loopback pinning, subframe blocking, external Safari routing, Live Activity transitions, Share Extension file-type/size validation, and Spotlight zero-secret payloads.
+- [x] **Step 2:** Implement `KeyleafIOS`, `KeyleafWidgets`, `KeyleafShareExtension`, entitlements, and `apple-app/project.yml` cleanly using `#if canImport(UIKit)` / availability guards (`@available(iOS 18.0, *)` for `ControlWidget`).
+- [x] **Step 3:** Update `macos-15` Apple CI job (if needed) to run both `swift test` on `KeyleafCore` AND `xcodegen generate && xcodebuild build -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO` so every SwiftUI / UIKit / WidgetKit / ActivityKit file compiles for real!
+- [x] **Step 4:** Run `node scripts/verify.mjs --harness --check-gitflow` locally, confirm `macos-15` CI builds & tests pass 100%, and hand off to `@code-verifier` for `/differential-review`.
 
 ---
 
-### Slice 2.5 (`chore/phase-2-android-modernization-and-docs`, ~12 files)
+### Slice 2.5 (`chore/phase-2-modernization-ci-and-docs`, ~11 files) — Implemented (Ready for Final Verification & Review)
 **Files:**
 - Modify: `android-app/gradle/wrapper/gradle-wrapper.properties` & `android-app/gradle/libs.versions.toml` (and module `build.gradle.kts` files only as needed): evaluate & upgrade Android minor/patch dependencies and Gradle/AGP cleanly (verifying Kotlin `2.2.21` + KSP + Room `2.8.5` + NDK `27.0.12077973` + 16 KB ELF alignment + `:app:assembleDebug` + `:app:assembleRelease` R8 PASS both locally and in CI; if AGP 9.x breaks KSP/Room compatibility, keep verified latest AGP 8.13.x and record exact technical reason in spec/ADR).
 - Modify: `AGENTS.md` (add `desktop-app/` and `apple-app/` rows to Repository Map while keeping strictly `<= 120` lines!)
@@ -211,7 +211,7 @@ flowchart LR
 - Modify: `scripts/verify.mjs` (add `desktop-app/AGENTS.md` and `apple-app/AGENTS.md` to `DOC_FRESHNESS_FILES`)
 - Modify: `docs/superpowers/specs/2026-12-06-multi-platform-architecture-design.md` (mark Phase 1A & Phase 2 milestones implemented)
 
-- [ ] **Step 1:** Test Android dependency/Gradle upgrade locally with Temurin `JAVA_HOME` + `OPUS_SOURCE_DIR`: run `node scripts/verify.mjs --all --android --check-gitflow` AND `.\gradlew.bat :app:assembleDebug :app:assembleRelease --no-daemon --max-workers=2` + 16 KB ELF check!
-- [ ] **Step 2:** Update root `AGENTS.md` (`<= 120` lines), `docs/architecture/repo-map.md`, `scripts/verify.mjs` `DOC_FRESHNESS_FILES`, and spec status.
-- [ ] **Step 3:** Run full `node scripts/verify.mjs --all --android --check-gitflow` + `cargo test --manifest-path desktop-app/Cargo.toml` -> PASS.
-- [ ] **Step 4:** Commit and hand off to `@code-verifier` for `/differential-review` + green CI Gate -> owner squash-merge.
+- [x] **Step 1:** Test Android dependency/Gradle upgrade locally with Temurin `JAVA_HOME` + `OPUS_SOURCE_DIR`: run `node scripts/verify.mjs --all --cloud --desktop --apple --android --check-gitflow` AND `.\gradlew.bat :app:assembleDebug :app:assembleRelease --no-daemon --max-workers=2` + 16 KB ELF check!
+- [x] **Step 2:** Update root `AGENTS.md` (`<= 120` lines), `docs/architecture/repo-map.md`, `scripts/verify.mjs` (`REQUIRED_AGENT_FILES`, `AGENT_DOCS_TO_LINT`, `--cloud`), `.github/workflows/ci.yml` (`cloud-backbone` job), 8-file lockstep (`cloud-backbone/package.json`), and spec status/verdict.
+- [x] **Step 3:** Run full `node scripts/verify.mjs --all --cloud --desktop --apple --android --check-gitflow`, `node --test scripts/harness.test.mjs scripts/surface-guards.test.mjs`, `cargo test --manifest-path desktop-app/Cargo.toml --workspace`, and `cd cloud-backbone && bun test` -> PASS.
+- [ ] **Step 4:** Commit and hand off to `@p2-verifier` and `@security-critic` for `/differential-review` + `/security-audit` + green CI Gate -> owner squash-merge.

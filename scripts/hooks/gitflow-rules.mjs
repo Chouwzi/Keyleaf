@@ -22,6 +22,7 @@ export const VERSION_FILES = [
   { path: 'android-app/app/build.gradle.kts', type: 'gradle', field: 'versionName' },
   { path: 'desktop-app/Cargo.toml', type: 'toml', field: 'version', section: 'workspace.package' },
   { path: 'apple-app/Config/Version.xcconfig', type: 'xcconfig', field: 'MARKETING_VERSION' },
+  { path: 'cloud-backbone/package.json', type: 'json', field: 'version' },
 ];
 
 export const FORBIDDEN_COMMITTED_FILE_PATTERNS = [
