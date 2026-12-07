@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { openAsBlob } from 'node:fs';
 import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
-import { createServer, request, type IncomingMessage, type Server } from 'node:http';
+import { createServer, request, type Server } from 'node:http';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -86,42 +86,35 @@ describe('file summary middleware', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('drains a chunked upload that is still open after returning 413', { timeout: 12_000 }, async () => {
+  it.each(['chunked', 'declared'])('returns 413 and closes a %s upload without waiting for the rest of the body', async (framing) => {
     const upstream = vi.fn<typeof fetch>().mockImplementation(async () => completedSummary());
     const url = await listen(upstream);
     const address = new URL(url);
-    const deadline = AbortSignal.timeout(9_000);
-    const serverErrors: Error[] = [];
-    const received = new Promise<IncomingMessage>((resolve) => {
-      server!.prependOnceListener('request', (req) => {
-        req.on('error', (error) => serverErrors.push(error));
-        resolve(req);
-      });
-    });
+    const deadline = AbortSignal.timeout(4_000);
     const socket = createConnection({ host: address.hostname, port: Number(address.port) });
     try {
       await once(socket, 'connect', { signal: deadline });
-      const rejection = once(socket, 'data', { signal: deadline });
+      const closed = once(socket, 'close', { signal: deadline });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk));
       const size = MAX_SUMMARY_FILE_BYTES + 1;
       socket.write([
         'POST ' + address.pathname + ' HTTP/1.1',
         'Host: ' + address.host,
-        'Transfer-Encoding: chunked',
+        framing === 'chunked' ? 'Transfer-Encoding: chunked' : 'Content-Length: ' + size,
+        'Connection: keep-alive',
         ...Object.entries(PDF_HEADERS).map(([name, value]) => name + ': ' + value),
-        '', size.toString(16), '',
+        '', '',
       ].join('\r\n'));
-      socket.write(Buffer.alloc(size));
-      socket.write('\r\n');
-
-      const [response] = await rejection;
-      expect(String(response)).toMatch(/^HTTP\/1\.1 413 /);
-      const req = await received;
-      const drained = once(req, 'end', { signal: deadline });
-      // Keep sending on the original HTTP connection after receiving the error.
-      socket.write('4\r\ntail\r\n0\r\n\r\n');
-      await drained;
-      expect(req.complete).toBe(true);
-      expect(serverErrors).toEqual([]);
+      if (framing === 'chunked') {
+        socket.write(size.toString(16) + '\r\n');
+        socket.write(Buffer.alloc(size));
+      }
+      await closed;
+      const response = Buffer.concat(chunks).toString('utf8');
+      expect(response).toMatch(/^HTTP\/1\.1 413 /);
+      expect(response).toMatch(/\r\nConnection: close\r\n/i);
+      expect(response).toContain('error');
       expect(upstream).not.toHaveBeenCalled();
 
       const next = await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'another PDF' });
@@ -236,7 +229,7 @@ describe('file summary middleware', () => {
     expect(new Headers(request?.headers).get('x-goog-api-key')).toBe('test-key');
     expect(request?.redirect).toBe('error');
     expect(JSON.parse(String(request?.body))).toMatchObject({
-      model: 'gemini-3.1-flash-lite',
+      model: 'gemini-3.5-flash-lite',
       store: false,
       input: [expect.objectContaining({ type: 'text' }), { type, mime_type: mime, data: 'AQID' }],
     });
@@ -271,7 +264,7 @@ describe('file summary middleware', () => {
       ]);
     }
     const requests = upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-    expect(requests.map(({ model }) => model)).toEqual(['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.8-flash']);
+    expect(requests.map(({ model }) => model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.8-flash']);
     expect(requests[0].input).toEqual(requests[1].input);
   });
 
@@ -521,6 +514,7 @@ describe('file summary middleware', () => {
     expect((await post('pdf', 'bytes', { Origin: sameOrigin.replace('http:', 'https:') })).status).toBe(403);
     expect((await post('pdf', 'bytes', { 'Sec-Fetch-Site': 'same-site' })).status).toBe(403);
     expect((await post('pdf', 'bytes', { Origin: 'null' })).status).toBe(403);
+    expect((await post('pdf', 'bytes', { 'X-Keyleaf-Proxy-Hop': '1' })).status).toBe(403);
     expect(upstream).not.toHaveBeenCalled();
   });
 

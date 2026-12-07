@@ -6,6 +6,8 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import { createFileSummaryMiddleware } from './server/fileSummary.ts';
+import { AI_PROXY_PATH, isLocalAiRequest, PROXY_HOP_HEADER } from './server/localAiRequest.ts';
+import { FILE_SUMMARY_PATH } from './src/shared/fileSummary.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const androidWebAssetsDir = path.resolve(
@@ -189,32 +191,6 @@ function isBlockedMetadataOrLinkLocalHost(rawHostname: string): boolean {
   return false;
 }
 
-export function isAllowedProxyRequestOrigin(headers?: IncomingMessage['headers']): boolean {
-  if (!headers) return true;
-  const rawSecFetchSite = headers['sec-fetch-site'];
-  const secFetchSite = Array.isArray(rawSecFetchSite)
-    ? (rawSecFetchSite[0] ?? '')
-    : (rawSecFetchSite ?? '');
-  if (secFetchSite.toLowerCase().trim() === 'cross-site') {
-    return false;
-  }
-  const rawOrigin = headers.origin;
-  const origin = Array.isArray(rawOrigin) ? (rawOrigin[0] ?? '') : (rawOrigin ?? '');
-  if (!origin.trim()) {
-    return true;
-  }
-  try {
-    const parsedOrigin = new URL(origin.trim());
-    if (parsedOrigin.protocol !== 'http:') {
-      return false;
-    }
-    const host = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-  } catch {
-    return false;
-  }
-}
-
 export type ProxyUrlValidationResult =
   | { ok: true; url: string }
   | { ok: false; status: 400 | 403; error: string };
@@ -224,8 +200,10 @@ export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationRes
     return { ok: false, status: 400, error: 'Invalid target URL' };
   }
   let parsed: URL;
+  let pathname: string;
   try {
     parsed = new URL(rawUrl);
+    pathname = decodeURIComponent(parsed.pathname);
   } catch {
     return { ok: false, status: 400, error: 'Invalid target URL' };
   }
@@ -234,6 +212,9 @@ export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationRes
   }
   if (parsed.username || parsed.password) {
     return { ok: false, status: 400, error: 'Invalid target URL' };
+  }
+  if (pathname === AI_PROXY_PATH || pathname === FILE_SUMMARY_PATH) {
+    return { ok: false, status: 403, error: 'Target path is not allowed' };
   }
   if (isBlockedMetadataOrLinkLocalHost(parsed.hostname)) {
     return { ok: false, status: 403, error: 'Target host is not allowed' };
@@ -247,11 +228,11 @@ export function handleAiProxyRequest(
   next: () => void,
   fetchImpl: typeof fetch = fetch,
 ): void {
-  if (req.url !== '/__ai_proxy' || req.method !== 'POST') {
+  if (req.url !== AI_PROXY_PATH || req.method !== 'POST') {
     next();
     return;
   }
-  if (!isAllowedProxyRequestOrigin(req.headers)) {
+  if (!isLocalAiRequest(req)) {
     res.statusCode = 403;
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('x-keyleaf-proxy', '1');
@@ -289,9 +270,11 @@ export function handleAiProxyRequest(
           res.end(JSON.stringify({ error: validation.error }));
           return;
         }
+        const upstreamHeaders = new Headers(parsed.headers ?? { 'Content-Type': 'application/json' });
+        upstreamHeaders.set(PROXY_HOP_HEADER, '1');
         const upstream = await fetchImpl(validation.url, {
           method: 'POST',
-          headers: parsed.headers ?? { 'Content-Type': 'application/json' },
+          headers: upstreamHeaders,
           body: parsed.body ?? '{}',
           redirect: 'manual',
           signal: abortController.signal,

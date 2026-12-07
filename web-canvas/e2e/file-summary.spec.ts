@@ -140,9 +140,25 @@ test('imports through the real Vite preview endpoint when opted in', async ({ pa
     server = await preview({ logLevel: 'silent', preview: { host: '127.0.0.1', port: 0, strictPort: true } });
     const address = server.httpServer.address();
     if (!address || typeof address === 'string') throw new Error('Expected a TCP preview server address.');
+    const previewUrl = 'http://127.0.0.1:' + address.port;
+
+    const differentOrigin = address.port === 5173 ? 'http://127.0.0.1:4173' : 'http://127.0.0.1:5173';
+    const proxyResponse = await page.request.post(previewUrl + '/__ai_proxy', {
+      headers: { Origin: differentOrigin, 'Sec-Fetch-Site': 'same-site' },
+      data: { targetUrl: 'https://example.test/v1/chat/completions' },
+    });
+    expect(proxyResponse.status()).toBe(403);
+    const summaryResponse = await page.request.post(previewUrl + FILE_SUMMARY_PATH, {
+      headers: {
+        'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf', 'X-Keyleaf-Proxy-Hop': '1',
+      },
+      data: Buffer.from('preview fixture'),
+    });
+    expect(summaryResponse.status()).toBe(403);
+    expect(providerInputs).toHaveLength(0);
 
     await seedSession(page);
-    await page.goto('http://127.0.0.1:' + address.port + '/?live=1');
+    await page.goto(previewUrl + '/?live=1');
     await openFileSummary(page);
     const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
     const document = Buffer.from('%PDF-1.4\nPreview fixture');

@@ -1,7 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isIPv4 } from 'node:net';
 import { addAbortSignal } from 'node:stream';
-import { TLSSocket } from 'node:tls';
 import {
   FILE_SUMMARY_PATH,
   FILE_SUMMARY_STREAM,
@@ -15,28 +13,10 @@ import {
 } from '../src/shared/fileSummary.ts';
 import { createGeminiFileSummarizer, GeminiFileSummaryError, type GeminiSummaryInput } from './geminiFileSummary.ts';
 import { GeminiWordFileError, withGeminiWordFile } from './geminiWordFile.ts';
+import { isLocalAiRequest } from './localAiRequest.ts';
 import { extractVideoAudio, VideoAudioError, type VideoAudioTools } from './videoAudio.ts';
 
-const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
 const MAX_ACTIVE_SUMMARIES = 2;
-
-function isLocalSummaryRequest(req: IncomingMessage): boolean {
-  const { host = '', origin } = req.headers;
-  const address = req.socket.remoteAddress ?? '';
-  const ipv4 = address.replace(/^::ffff:/i, '');
-  const isLoopback = address === '::1' || (isIPv4(ipv4) && ipv4.startsWith('127.'));
-  if (!LOOPBACK_HOST.test(host) || !isLoopback) return false;
-  const fetchSite = req.headers['sec-fetch-site'];
-  if (fetchSite === 'cross-site' || fetchSite === 'same-site') return false;
-  if (origin === undefined) return true;
-  try {
-    const parsed = new URL(origin);
-    const expectedProtocol = req.socket instanceof TLSSocket ? 'https:' : 'http:';
-    return parsed.origin === origin && parsed.protocol === expectedProtocol && parsed.host === host.toLowerCase();
-  } catch {
-    return false;
-  }
-}
 
 class SummaryError extends Error {
   constructor(readonly status: number, message: string) {
@@ -52,9 +32,19 @@ function reply(res: ServerResponse, status: number, data: FileSummary | { error:
   res.end(JSON.stringify(data));
 }
 
-function discardUpload(req: IncomingMessage): void {
-  req.on('error', () => {});
-  req.resume();
+function closeOversizedUpload(req: IncomingMessage, res: ServerResponse): void {
+  const socket = req.socket;
+  if (socket.destroyed) return;
+  req.on('error', () => {
+    // Closing the connection can interrupt the remaining request body.
+  });
+  req.pause();
+  res.shouldKeepAlive = false;
+  if (!res.headersSent) res.setHeader('Connection', 'close');
+  const deadline = setTimeout(() => socket.destroy(), 2_000);
+  deadline.unref();
+  socket.once('close', () => clearTimeout(deadline));
+  res.once('finish', () => socket.destroySoon());
 }
 
 async function* checkedUpload(
@@ -127,7 +117,7 @@ export function createFileSummaryMiddleware(
       return;
     }
 
-    if (!isLocalSummaryRequest(req)) {
+    if (!isLocalAiRequest(req)) {
       reply(res, 403, { error: 'Open Keyleaf on this computer to summarize files.' });
       return;
     }
@@ -190,7 +180,7 @@ export function createFileSummaryMiddleware(
         disconnect.signal.throwIfAborted();
         response.success(summary);
       } catch (error) {
-        if (error instanceof SummaryError && error.status === 413) discardUpload(req);
+        if (error instanceof SummaryError && error.status === 413) closeOversizedUpload(req, res);
         if (error instanceof SummaryError || error instanceof VideoAudioError ||
             error instanceof GeminiWordFileError || error instanceof GeminiFileSummaryError) {
           response.failure(error.status, error.message);
