@@ -66,6 +66,7 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
@@ -459,6 +460,13 @@ function WorkspaceShellInner() {
     prevSilencedRef.current = silenced;
   }, [capture.state.isSilenced, pushToast]);
 
+  useHostNoticeToasts({
+    notices: doc.notices,
+    dismissNotice: doc.dismissNotice,
+    pushToast,
+    onOpenSettings: () => setSettingsOpen(true),
+  });
+
   const activeCourse = useMemo(
     () => doc.state.courses.find((c) => c.id === doc.state.activeCourseId) ?? null,
     [doc.state.courses, doc.state.activeCourseId],
@@ -741,21 +749,35 @@ function WorkspaceShellInner() {
   const handlePolishLecture = useCallback(
     async (lectureId: string): Promise<boolean> => {
       const reply = await doc.runAssistant({ action: 'polish', lectureId });
-      if (!reply.ok) return false;
+      if (!reply.ok) {
+        pushToast({
+          kind: 'error',
+          title: 'Could not polish notes',
+          description: sanitizePlainError(reply.error?.userMessage, 'Could not polish notes right now.'),
+        });
+        return false;
+      }
       const data = reply.data as { updated?: boolean } | undefined;
       return data?.updated ?? true;
     },
-    [doc],
+    [doc, pushToast],
   );
 
   const handleRebuildFromAudio = useCallback(
     async (lectureId: string): Promise<boolean> => {
       const reply = await doc.runAssistant({ action: 'rebuild', lectureId });
-      if (!reply.ok) return false;
+      if (!reply.ok) {
+        pushToast({
+          kind: 'error',
+          title: 'Could not rebuild notes',
+          description: sanitizePlainError(reply.error?.userMessage, 'Could not rebuild notes right now.'),
+        });
+        return false;
+      }
       const data = reply.data as { updated?: boolean } | undefined;
       return data?.updated ?? true;
     },
-    [doc],
+    [doc, pushToast],
   );
 
   const handleStartLecture = useCallback(
