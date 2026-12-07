@@ -159,29 +159,84 @@ test('runCloudChecks enforces 3-state fail-closed guard (absent -> warn/pass; mi
   }
 });
 
+function hasBunInstalled() {
+  const candidates =
+    process.platform === 'win32'
+      ? ['bun', 'bun.cmd', path.join(os.homedir(), '.bun', 'bin', 'bun.exe')]
+      : ['bun'];
+  for (const candidate of candidates) {
+    const isWinBatch = process.platform === 'win32' && /\.(bat|cmd)$/i.test(candidate);
+    const probe = spawnSync(
+      isWinBatch ? 'cmd.exe' : candidate,
+      isWinBatch ? ['/c', candidate, '--version'] : ['--version'],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    if (!probe.error && probe.status === 0) return true;
+  }
+  return false;
+}
+
 test('verify.mjs does not silently skip surface checks when combining --harness or --release with explicit surface flags', () => {
+  const bunAvailable = hasBunInstalled();
   const harnessCloud = spawnSync(
     process.execPath,
     [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--harness', '--cloud', '--json'],
     { cwd: REPO_ROOT, encoding: 'utf8' },
   );
-  assert.equal(harnessCloud.status, 0, `verify.mjs --harness --cloud --json failed:\n${harnessCloud.stdout}\n${harnessCloud.stderr}`);
   const parsedCloud = JSON.parse(harnessCloud.stdout);
-  assert.equal(parsedCloud.ok, true);
   const cloudByName = new Map(parsedCloud.checks.map((c) => [c.name, c]));
   assert.equal(cloudByName.get('harness:version-lockstep')?.status, 'pass');
-  assert.equal(cloudByName.get('cloud:test')?.status, 'pass');
+  assert.ok(
+    cloudByName.has('cloud:test'),
+    'Expected --harness --cloud to execute cloud:test instead of exiting early',
+  );
   assert.ok(
     cloudByName.has('cloud:typecheck'),
     'Expected --harness --cloud to execute cloud:typecheck (pass or warn) instead of exiting early',
   );
+  if (bunAvailable) {
+    assert.equal(
+      harnessCloud.status,
+      0,
+      `verify.mjs --harness --cloud --json failed:\n${harnessCloud.stdout}\n${harnessCloud.stderr}`,
+    );
+    assert.equal(parsedCloud.ok, true);
+    assert.equal(cloudByName.get('cloud:test')?.status, 'pass');
+  } else {
+    // Node-only CI runners (without bun) must fail closed on cloud:test with ENOENT (never silent green)
+    assert.notEqual(harnessCloud.status, 0);
+    assert.equal(parsedCloud.ok, false);
+    assert.equal(cloudByName.get('cloud:test')?.status, 'fail');
+    assert.match(cloudByName.get('cloud:test')?.message ?? '', /ENOENT/i);
+  }
+
+  // Pure Node combination: passes exit 0 on every runner (including Node-only harness CI)
+  const harnessExt = spawnSync(
+    process.execPath,
+    [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--harness', '--ext', '--json'],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  );
+  assert.equal(
+    harnessExt.status,
+    0,
+    `verify.mjs --harness --ext --json failed:\n${harnessExt.stdout}\n${harnessExt.stderr}`,
+  );
+  const parsedExt = JSON.parse(harnessExt.stdout);
+  assert.equal(parsedExt.ok, true);
+  const extByName = new Map(parsedExt.checks.map((c) => [c.name, c]));
+  assert.equal(extByName.get('harness:version-lockstep')?.status, 'pass');
+  assert.equal(extByName.get('harness:extension-tests')?.status, 'pass');
 
   const releaseApple = spawnSync(
     process.execPath,
     [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--release', 'v1.5.0', '--apple', '--json'],
     { cwd: REPO_ROOT, encoding: 'utf8' },
   );
-  assert.equal(releaseApple.status, 0, `verify.mjs --release v1.5.0 --apple --json failed:\n${releaseApple.stdout}\n${releaseApple.stderr}`);
+  assert.equal(
+    releaseApple.status,
+    0,
+    `verify.mjs --release v1.5.0 --apple --json failed:\n${releaseApple.stdout}\n${releaseApple.stderr}`,
+  );
   const parsedApple = JSON.parse(releaseApple.stdout);
   assert.equal(parsedApple.ok, true);
   const appleByName = new Map(parsedApple.checks.map((c) => [c.name, c]));
