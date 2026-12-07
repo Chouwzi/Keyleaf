@@ -67,6 +67,19 @@ async function mediaCommand(
   }
 }
 
+type ProbeOutput = { streams?: { duration?: string }[]; format?: { duration?: string } };
+
+function parseProbeOutput(raw: string): ProbeOutput {
+  try {
+    const info = JSON.parse(raw) as ProbeOutput | null;
+    if (info && typeof info === 'object' && !Array.isArray(info) &&
+        (info.streams === undefined || Array.isArray(info.streams))) return info;
+  } catch {
+    // An invalid probe response is handled like unreadable audio.
+  }
+  throw new VideoAudioError(422, 'Could not read the video audio. Try another copy or format.');
+}
+
 export async function extractVideoAudio(
   source: AsyncIterable<Buffer>,
   signal: AbortSignal,
@@ -79,11 +92,11 @@ export async function extractVideoAudio(
   try {
     await pipeline(source, createWriteStream(input), { signal });
     onProgress(null);
-    const raw = await mediaCommand(tools.ffprobe ?? 'ffprobe', [
+    const raw = await mediaCommand(tools.ffprobe?.trim() || 'ffprobe', [
       '-v', 'error', ...LOCAL_INPUT, '-select_streams', 'a:0',
       '-show_entries', 'stream=duration:format=duration', '-of', 'json', input,
     ], signal);
-    const info = JSON.parse(raw) as { streams?: { duration?: string }[]; format?: { duration?: string } };
+    const info = parseProbeOutput(raw);
     const track = info.streams?.[0];
     if (!track) throw new VideoAudioError(422, 'This video does not have an audio track.');
     const trackDuration = Number(track.duration);
@@ -92,7 +105,7 @@ export async function extractVideoAudio(
     const hasDuration = Number.isFinite(duration) && duration > 0;
     if (hasDuration) onProgress(0);
     let lastPercent = 0;
-    await mediaCommand(tools.ffmpeg ?? 'ffmpeg', [
+    await mediaCommand(tools.ffmpeg?.trim() || 'ffmpeg', [
       '-v', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', ...LOCAL_INPUT, '-i', input,
       '-map', '0:a:0', '-vn', '-sn', '-dn', '-map_metadata', '-1',
       '-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame', '-b:a', '40k',

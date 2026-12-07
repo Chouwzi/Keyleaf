@@ -9,6 +9,7 @@ import {
   type FileSummaryEvent,
   type FileSummaryProgress,
 } from '../../shared/fileSummary';
+import { escapeMarkdownText } from '../../shared/markdownText';
 import type { SanitizedPcOp } from './pcAiPipeline';
 
 const FAILURE_MESSAGE = 'Could not summarize this file. Please try again.';
@@ -54,7 +55,7 @@ function requestSummary(
             if (progress) report(progress);
           }
           if (event.type === 'result') summary = readFileSummary(event.summary);
-          if (event.type === 'error') error = event.error;
+          if (event.type === 'error') error = typeof event.error === 'string' ? event.error : FAILURE_MESSAGE;
         } catch {
           error = FAILURE_MESSAGE;
         }
@@ -94,7 +95,12 @@ function requestSummary(
     xhr.onabort = () => reject(signal.reason ?? new DOMException('Upload canceled.', 'AbortError'));
     xhr.onloadend = () => signal.removeEventListener('abort', abort);
     signal.addEventListener('abort', abort, { once: true });
-    xhr.send(file);
+    try {
+      xhr.send(file);
+    } catch (cause) {
+      signal.removeEventListener('abort', abort);
+      reject(cause);
+    }
   });
 }
 
@@ -120,8 +126,8 @@ export async function summarizeFileAsNotes(
     status: 'stable',
   });
   return [
-    append('h2', 'Summary: ' + name),
-    append('paragraph', summary.overview),
-    ...(summary.points.length ? [append('bullet', summary.points.map((point) => '- ' + point).join('\n'))] : []),
+    append('h2', 'Summary: ' + escapeMarkdownText(name)),
+    append('paragraph', escapeMarkdownText(summary.overview)),
+    ...(summary.points.length ? [append('bullet', summary.points.map((point) => '- ' + escapeMarkdownText(point)).join('\n'))] : []),
   ];
 }

@@ -34,6 +34,9 @@ function parseUploadId(header: string | null): string | null {
 async function checkResponse(response: Response): Promise<void> {
   if (response.ok) return;
   await response.body?.cancel().catch(() => {});
+  if (response.status === 401 || response.status === 403) {
+    throw new GeminiWordFileError(503, 'Gemini access was denied. Check your local server settings.');
+  }
   if (response.status === 413) throw new GeminiWordFileError(422, 'Gemini could not accept a Word file this large.');
   if (response.status === 400 || response.status === 415) {
     throw new GeminiWordFileError(422, 'Gemini could not read this Word file. Try another copy.');

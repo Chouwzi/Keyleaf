@@ -73,6 +73,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
           error = cause instanceof Error && cause.name !== 'TypeError'
             ? cause.message : 'Could not summarize this file. Please try again.';
         }
+        if (controller.signal.aborted) break;
         setFiles((current) => current.map((entry, i) => i === index
           ? { ...entry, error, saved: error === null }
           : entry));
@@ -126,7 +127,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
           Up to 10 files. Word can be up to 200 MB, PDF and audio up to 50 MB, and video up to 2 GB per file.
           Keyleaf extracts video audio on this computer and sends only the audio to Gemini.
         </p>
-        {selectionError ? <p role="alert" className="m-0 text-sm">{selectionError}</p> : null}
+        {selectionError ? <p role="alert" className="m-0 text-sm text-[var(--danger-text)]">{selectionError}</p> : null}
         {files.length ? (
           <ul className="m-0 list-none divide-y divide-[var(--border-hairline)] p-0">
             {files.map((item, index) => {
@@ -141,7 +142,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
                     role={error ? 'alert' : undefined}
                     className={error ? 'text-[var(--danger-text)]' : 'text-[var(--text-secondary)]'}
                   >
-                    {stage ?? (item.saved ? 'Added to notes' : error ?? (isWorking ? 'Queued' : 'Ready'))}
+                    {stage ?? (item.saved ? 'Added to notes' : error ?? (isWorking ? 'Waiting' : 'Ready'))}
                     {percent !== null ? ' · ' + percent + '%' : null}
                   </span>
                   {stage ? (

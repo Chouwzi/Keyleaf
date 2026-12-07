@@ -4,7 +4,7 @@ import { FILE_SUMMARY_PATH, FILE_SUMMARY_STREAM, type FileSummaryEvent } from '.
 
 async function seedSession(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    const key = 'voicenote:pc:notebook:v1';
+    const key = 'keyleaf:pc:notebook:v1';
     if (localStorage.getItem(key)) return;
     localStorage.setItem(key, JSON.stringify({
       courses: [{ id: 'course', title: 'Course', colorHex: '#2563eb', createdAt: 1, updatedAt: 1 }],
@@ -25,13 +25,14 @@ async function seedSession(page: Page): Promise<void> {
 test('imports files from Export, retries failures, and preserves the existing notes', async ({ page }) => {
   await seedSession(page);
   const uploads: string[] = [];
+  const literalOverview = 'Overview for pdf: [source](https://example.com) and **bold**';
   await page.route('**/__file_summary', (route) => {
     const extension = route.request().headers()['x-keyleaf-file-extension'] ?? '';
     uploads.push(extension);
     if (extension === 'mp4' && uploads.filter((ext) => ext === 'mp4').length === 1) {
       return route.fulfill({ status: 503, json: { error: 'Gemini is busy. Try again later.' } });
     }
-    return route.fulfill({ json: { overview: 'Overview for ' + extension, points: ['One key point'] } });
+    return route.fulfill({ json: { overview: extension === 'pdf' ? literalOverview : 'Overview for ' + extension, points: ['One key point'] } });
   });
   await page.goto('/?live=1');
   const main = page.getByRole('main');
@@ -55,11 +56,13 @@ test('imports files from Export, retries failures, and preserves the existing no
   await expect(dialog.getByText('Added to notes', { exact: true })).toHaveCount(2);
   expect(uploads).toEqual(['pdf', 'mp4', 'mp4']);
   await dialog.getByRole('button', { name: 'Close' }).last().click();
-  await expect(main.getByText('Overview for pdf')).toBeVisible();
+  await expect(main.getByText(literalOverview, { exact: true })).toBeVisible();
+  await expect(main.locator('a[href="https://example.com"]')).toHaveCount(0);
   await expect(main.getByText('Overview for mp4')).toBeVisible();
   await expect(main.getByText('Original note kept')).toBeVisible();
   await page.reload();
-  await expect(main.getByText('Overview for pdf')).toHaveCount(1);
+  await expect(main.getByText(literalOverview, { exact: true })).toHaveCount(1);
+  await expect(main.locator('a[href="https://example.com"]')).toHaveCount(0);
   await expect(main.getByText('Overview for mp4')).toHaveCount(1);
   await expect(main.getByText('Original note kept')).toBeVisible();
 
@@ -88,6 +91,14 @@ test('imports files from Export, retries failures, and preserves the existing no
   await expect(main.getByText('Original note kept')).toBeVisible();
   await expect(main.getByText('Canceled note')).toHaveCount(0);
   expect(canceledUploads).toEqual(['pdf']);
+});
+
+test('leaves the file summary route off in preview by default', async ({ request }) => {
+  const response = await request.post(FILE_SUMMARY_PATH, {
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' },
+    data: Buffer.from('sample'),
+  });
+  expect(response.status()).toBe(404);
 });
 
 test('shows PDF model fallback and video extraction progress before the summaries finish', async ({ page, baseURL }) => {
@@ -152,7 +163,7 @@ test('shows PDF model fallback and video extraction progress before the summarie
     const pdfProgress = dialog.getByRole('progressbar', { name: 'Gemini is summarizing: lecture.pdf' });
     await expect(pdfProgress).toBeVisible();
     await expect(pdfProgress).not.toHaveAttribute('value');
-    await expect(dialog.getByText('Queued', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('Waiting', { exact: true })).toBeVisible();
     switchPdfModel();
     await expect(dialog.getByRole('progressbar', { name: 'Trying another Gemini model: lecture.pdf' })).toBeVisible();
     finishPdf();

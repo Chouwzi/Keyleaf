@@ -7,6 +7,18 @@ async function* documentBytes() {
 }
 
 describe('Gemini Word file sessions', () => {
+  it.each([401, 403])('reports a denied upload as a local Gemini settings error (%i)', async (status) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status }));
+    const useFile = vi.fn();
+    await expect(withGeminiWordFile({
+      source: documentBytes(), mimeType, apiKey: 'test-key',
+      signal: new AbortController().signal, fetchImpl, onUpload() {},
+    }, useFile)).rejects.toMatchObject({
+      status: 503, message: 'Gemini access was denied. Check your local server settings.',
+    });
+    expect(useFile).not.toHaveBeenCalled();
+  });
+
   it.each([
     'https://example.com/upload/v1beta/files?upload_id=test&upload_protocol=resumable',
     'https://generativelanguage.googleapis.com/another-path?upload_id=test&upload_protocol=resumable',

@@ -370,6 +370,7 @@ function fileSummaryPlugin(env: NodeJS.ProcessEnv): Plugin {
       server.middlewares.use(summarize);
     },
     configurePreviewServer(server) {
+      if (!isPreviewAiProxyEnabled()) return;
       server.middlewares.use(summarize);
     },
   };

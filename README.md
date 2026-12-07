@@ -54,6 +54,8 @@ the session's notes and saved locally.
 
 To enable uploads, copy .env.example to .env at the repository root, set
 GEMINI_API_KEY to your Google AI Studio key, and restart the local web server.
+Local summaries are available in development. To enable them in preview, start
+the process with `E2E_ALLOW_LOCAL_AI_PROXY=1`.
 For video files, install FFmpeg and FFprobe on the machine running Keyleaf.
 Put both on PATH, or set KEYLEAF_FFMPEG_PATH and KEYLEAF_FFPROBE_PATH in .env
 to the full paths of the executables. Restart the local web server after setup.

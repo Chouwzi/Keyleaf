@@ -16,7 +16,15 @@ import { createFileSummaryMiddleware } from './fileSummary.ts';
 import type { VideoAudioTools } from './videoAudio.ts';
 
 const summary = { overview: 'Sample lecture', points: ['First takeaway'] };
+const PDF_HEADERS = { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' };
 let server: Server | undefined;
+
+function completedSummary(value = summary): Response {
+  return Response.json({
+    status: 'completed',
+    steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(value) }] }],
+  });
+}
 
 const ffmpeg = process.env.KEYLEAF_FFMPEG_PATH ?? 'ffmpeg';
 const ffprobe = process.env.KEYLEAF_FFPROBE_PATH ?? 'ffprobe';
@@ -41,6 +49,108 @@ afterEach(async () => {
 });
 
 describe('file summary middleware', () => {
+  it('rejects a third active summary and accepts files again when work finishes', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => {
+      await pending;
+      return completedSummary();
+    });
+    const url = await listen(upstream);
+    const first = fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'one' });
+    const second = fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'two' });
+    try {
+      await vi.waitFor(() => expect(upstream).toHaveBeenCalledTimes(2), { timeout: 3000 });
+      const busy = await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'three' });
+      expect(busy.status).toBe(429);
+      expect(await busy.json()).toEqual({ error: 'Other files are still being summarized. Try again shortly.' });
+    } finally {
+      release();
+      for (const result of await Promise.all([first, second])) await result.text();
+    }
+    expect((await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'four' })).status).toBe(200);
+  });
+
+  it('enforces the file size limit on a chunked request without Content-Length', async () => {
+    const upstream = vi.fn<typeof fetch>();
+    const url = await listen(upstream);
+    const code = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(url, { method: 'POST', headers: { ...PDF_HEADERS, 'Transfer-Encoding': 'chunked' } },
+        (res) => { res.resume(); res.once('end', () => resolve(res.statusCode)); });
+      req.once('error', reject);
+      req.end(Buffer.alloc(MAX_SUMMARY_FILE_BYTES + 1));
+    });
+    expect(code).toBe(413);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('cancels the provider request on disconnect and releases the active slot', async () => {
+    let captured: AbortSignal | null = null;
+    const upstream = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async (_, init) => {
+        const signal = init?.signal;
+        if (!signal) throw new Error('Expected signal');
+        captured = signal;
+        await new Promise<void>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        throw new Error('Should have aborted');
+      })
+      .mockImplementation(async () => completedSummary());
+    const url = await listen(upstream);
+    const controller = new AbortController();
+    const disconnected = fetch(url, {
+      method: 'POST', headers: PDF_HEADERS, body: 'interrupted', signal: controller.signal,
+    }).catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(captured).not.toBeNull(), { timeout: 3000 });
+    } finally {
+      controller.abort();
+      await disconnected;
+    }
+    await vi.waitFor(() => expect(captured?.aborted).toBe(true), { timeout: 3000 });
+    const results = await Promise.all(['first retry', 'second retry'].map((body) =>
+      fetch(url, { method: 'POST', headers: PDF_HEADERS, body }).then(async (reply) => {
+        await reply.text();
+        return reply.status;
+      })));
+    expect(results).toEqual([200, 200]);
+  });
+
+  it('returns 504 when the summary deadline expires', async () => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((milliseconds) => milliseconds === 180_000
+      ? AbortSignal.abort(new DOMException('Deadline expired', 'TimeoutError'))
+      : timeout(milliseconds));
+    try {
+      const upstream = vi.fn<typeof fetch>();
+      const url = await listen(upstream);
+      const result = await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'sample' });
+      expect(result.status).toBe(504);
+      expect(await result.json()).toEqual({ error: 'This file took too long to process. Try a shorter file.' });
+      expect(upstream).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([401, 403])('maps provider access failure %i to a settings error', async (status) => {
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => new Response(null, { status }));
+    const url = await listen(upstream);
+    const response = await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'sample' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'Gemini access was denied. Check your local server settings.' });
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 422 if successful provider responses contain no readable summary', async () => {
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => completedSummary({ overview: ' ', points: [] }));
+    const url = await listen(upstream);
+    const response = await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'sample' });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toEqual({ error: 'No readable content was found to summarize.' });
+  });
+
   it.each([
     ['doc', 'document', 'application/msword'],
     ['docx', 'document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
