@@ -66,7 +66,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             let vault = KeychainVault(backend: keychainBackend)
 
             let telemetrySink = ClosureTelemetrySink { [weak self] frame in
-                guard let encoded = try? HostLinkCodec.encode(.telemetry(frame)) else { return }
+                guard let encoded = try? HostLinkCodec.encode(HostToWebFrame.telemetry(frame)) else { return }
                 Task { @MainActor [weak self] in
                     self?.pushSink?(encoded)
                 }
@@ -135,7 +135,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                 code: .internalError,
                 userMessage: NativeCopyCatalog.startupFailed
             )
-            let encoded = (try? HostLinkCodec.encode(.intentRes(fallback))) ?? "{}"
+            let encoded = (try? HostLinkCodec.encode(HostToWebFrame.intentRes(fallback))) ?? "{}"
             return (encoded, [])
         }
 
@@ -151,7 +151,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                 code: .validationError,
                 userMessage: HostLinkMessages.invalidRequest
             )
-            let encoded = (try? HostLinkCodec.encode(.intentRes(reply))) ?? "{}"
+            let encoded = (try? HostLinkCodec.encode(HostToWebFrame.intentRes(reply))) ?? "{}"
             return (encoded, [])
         }
 
@@ -169,8 +169,8 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
         let (reply, patches) = await router.handleIntent(intent)
         await applyNativeSideEffects(for: intent, reply: reply, patches: patches)
 
-        let replyJSON = (try? HostLinkCodec.encode(.intentRes(reply))) ?? "{}"
-        let patchJSONs = patches.compactMap { try? HostLinkCodec.encode(.statePatch($0)) }
+        let replyJSON = (try? HostLinkCodec.encode(HostToWebFrame.intentRes(reply))) ?? "{}"
+        let patchJSONs = patches.compactMap { try? HostLinkCodec.encode(HostToWebFrame.statePatch($0)) }
         return (replyJSON, patchJSONs)
     }
 
@@ -219,7 +219,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                     let (reply, patches) = await router.handleIntent(stopIntent)
                     await applyNativeSideEffects(for: stopIntent, reply: reply, patches: patches)
                     for patch in patches {
-                        if let json = try? HostLinkCodec.encode(.statePatch(patch)) {
+                        if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                             pushSink?(json)
                         }
                     }
@@ -253,7 +253,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                         await liveActivity.end()
                         await applyNativeSideEffects(for: startIntent, reply: reply, patches: patches)
                         for patch in patches {
-                            if let json = try? HostLinkCodec.encode(.statePatch(patch)) {
+                            if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                                 pushSink?(json)
                             }
                         }
@@ -293,7 +293,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             )
             let (_, patches) = await router.handleIntent(req)
             for patch in patches {
-                if let json = try? HostLinkCodec.encode(.statePatch(patch)) {
+                if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                     pushSink?(json)
                 }
             }
