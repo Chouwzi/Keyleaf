@@ -1875,7 +1875,7 @@ function WorkspaceShellInner() {
         onClose={() => setExportModalOpen(false)}
         onExportBridge={handleExportMarkdown}
         onDownloadAudio={handleDownloadAudio}
-        onOpenFileSummary={runtime.importLectureFile ? (lecture) => {
+        onOpenFileSummary={!isCapturing && runtime.importLectureFile ? (lecture) => {
           setExportModalOpen(false);
           setFileSummaryLecture(lecture);
         } : undefined}

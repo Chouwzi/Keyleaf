@@ -1534,12 +1534,17 @@ export class BrowserLiveHostLink implements HostLink {
     signal: AbortSignal,
     onProgress?: (progress: FileSummaryProgress) => void,
   ): Promise<void> {
-    const lectureExists = () => this.store.getLectures().some((lecture) => lecture.id === lectureId);
-    signal.throwIfAborted();
-    if (this.disposed || !lectureExists()) throw new Error('This session is no longer available.');
+    const ensureCanSummarize = () => {
+      signal.throwIfAborted();
+      const lecture = this.store.getLectures().find((item) => item.id === lectureId);
+      if (this.disposed || !lecture) throw new Error('This session is no longer available.');
+      if (this.captureState !== 'IDLE' || lecture.status !== 'COMPLETED') {
+        throw new Error('Finish recording before summarizing files.');
+      }
+    };
+    ensureCanSummarize();
     const notes = await summarizeFileAsNotes(file, signal, onProgress);
-    signal.throwIfAborted();
-    if (this.disposed || !lectureExists()) throw new Error('This session is no longer available.');
+    ensureCanSummarize();
     onProgress?.({ stage: 'saving' });
     this.commitSanitizedOps(lectureId, notes, { renameSession: false });
   }

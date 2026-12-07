@@ -545,11 +545,12 @@ export function ExportShareModal({
       ? `${lecture.title} · ${course.title}`
       : lecture?.title ?? course?.title ?? 'Lecture notes';
 
-  const fileSummaryAction = lecture && onOpenFileSummary ? (
+  const fileSummaryAction = lecture?.status === 'COMPLETED' && onOpenFileSummary ? (
     <CustomButton
       variant={isCompact ? 'secondary' : 'outline'}
-      visualSize={isCompact ? undefined : 'md'}
+      visualSize="md"
       className={isCompact ? 'w-full' : undefined}
+      pillClassName={isCompact ? 'h-[42px] w-full rounded-[12px] text-[13.5px] font-medium' : undefined}
       onClick={() => onOpenFileSummary(lecture)}
     >
       <Icon name="file-text" size={15} />
@@ -1172,6 +1173,7 @@ export function ExportShareModal({
                 {exportPrimaryAction()}
                 <CustomButton
                   variant="secondary"
+                  visualSize="md"
                   className="w-full"
                   pillClassName="h-[42px] w-full rounded-[12px] text-[13.5px] font-medium"
                   disabled={!lecture}

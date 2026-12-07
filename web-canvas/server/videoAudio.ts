@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { MAX_SUMMARY_FILE_BYTES } from '../src/shared/fileSummary.ts';
 
+// Leave room for a complete MP3 frame beyond the accepted limit so a capped output is rejected.
+const EXTRA_AUDIO_BYTES = 64 * 1024;
 const VIDEO_INPUT_FORMATS = 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,asf';
 const LOCAL_INPUT = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', VIDEO_INPUT_FORMATS];
 
@@ -109,7 +111,7 @@ export async function extractVideoAudio(
       '-v', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', ...LOCAL_INPUT, '-i', input,
       '-map', '0:a:0', '-vn', '-sn', '-dn', '-map_metadata', '-1',
       '-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame', '-b:a', '40k',
-      '-fs', String(MAX_SUMMARY_FILE_BYTES), output,
+      '-fs', String(MAX_SUMMARY_FILE_BYTES + EXTRA_AUDIO_BYTES), output,
     ], signal, (line) => {
       if (!hasDuration || !line.startsWith('out_time_us=')) return;
       const timestamp = Number(line.slice('out_time_us='.length));
@@ -121,7 +123,7 @@ export async function extractVideoAudio(
     });
     const { size } = await stat(output);
     if (!size) throw new VideoAudioError(422, 'This video has no readable audio.');
-    if (size >= MAX_SUMMARY_FILE_BYTES) {
+    if (size > MAX_SUMMARY_FILE_BYTES) {
       throw new VideoAudioError(422, 'The video audio is too long to summarize in one file. Try splitting the video.');
     }
     const audio = await readFile(output, { signal });

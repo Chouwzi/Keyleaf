@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { openAsBlob } from 'node:fs';
 import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
-import { createServer, request, type Server } from 'node:http';
+import { once } from 'node:events';
+import { createServer, request, type IncomingMessage, type Server } from 'node:http';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -82,6 +84,52 @@ describe('file summary middleware', () => {
     });
     expect(code).toBe(413);
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('drains a chunked upload that is still open after returning 413', { timeout: 12_000 }, async () => {
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => completedSummary());
+    const url = await listen(upstream);
+    const address = new URL(url);
+    const deadline = AbortSignal.timeout(9_000);
+    const serverErrors: Error[] = [];
+    const received = new Promise<IncomingMessage>((resolve) => {
+      server!.prependOnceListener('request', (req) => {
+        req.on('error', (error) => serverErrors.push(error));
+        resolve(req);
+      });
+    });
+    const socket = createConnection({ host: address.hostname, port: Number(address.port) });
+    try {
+      await once(socket, 'connect', { signal: deadline });
+      const rejection = once(socket, 'data', { signal: deadline });
+      const size = MAX_SUMMARY_FILE_BYTES + 1;
+      socket.write([
+        'POST ' + address.pathname + ' HTTP/1.1',
+        'Host: ' + address.host,
+        'Transfer-Encoding: chunked',
+        ...Object.entries(PDF_HEADERS).map(([name, value]) => name + ': ' + value),
+        '', size.toString(16), '',
+      ].join('\r\n'));
+      socket.write(Buffer.alloc(size));
+      socket.write('\r\n');
+
+      const [response] = await rejection;
+      expect(String(response)).toMatch(/^HTTP\/1\.1 413 /);
+      const req = await received;
+      const drained = once(req, 'end', { signal: deadline });
+      // Keep sending on the original HTTP connection after receiving the error.
+      socket.write('4\r\ntail\r\n0\r\n\r\n');
+      await drained;
+      expect(req.complete).toBe(true);
+      expect(serverErrors).toEqual([]);
+      expect(upstream).not.toHaveBeenCalled();
+
+      const next = await fetch(url, { method: 'POST', headers: PDF_HEADERS, body: 'another PDF' });
+      expect(next.status).toBe(200);
+      expect(await next.json()).toEqual(summary);
+    } finally {
+      socket.destroy();
+    }
   });
 
   it('cancels the provider request on disconnect and releases the active slot', async () => {

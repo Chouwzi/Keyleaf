@@ -1,5 +1,6 @@
 import { createServer, request } from 'node:http';
 import { expect, test, type Page } from '@playwright/test';
+import { preview } from 'vite';
 import type { Course } from '../src/bridge-client/types';
 import { FILE_SUMMARY_PATH, FILE_SUMMARY_STREAM, type FileSummaryEvent } from '../src/shared/fileSummary.ts';
 
@@ -109,6 +110,58 @@ test('leaves the file summary route off in preview by default', async ({ request
     data: Buffer.from('sample'),
   });
   expect(response.status()).toBe(404);
+});
+
+test('imports through the real Vite preview endpoint when opted in', async ({ page }) => {
+  const originalFetch = globalThis.fetch;
+  const originalOptIn = process.env.E2E_ALLOW_LOCAL_AI_PROXY;
+  const originalApiKey = process.env.GEMINI_API_KEY;
+  const providerInputs: unknown[] = [];
+  process.env.E2E_ALLOW_LOCAL_AI_PROXY = '1';
+  process.env.GEMINI_API_KEY = 'preview-test-key';
+  globalThis.fetch = async (input, init) => {
+    if (String(input) !== 'https://generativelanguage.googleapis.com/v1beta/interactions') {
+      return originalFetch(input, init);
+    }
+    providerInputs.push(JSON.parse(String(init?.body)).input[1]);
+    return Response.json({
+      status: 'completed',
+      steps: [{
+        type: 'model_output',
+        content: [{ type: 'text', text: JSON.stringify({
+          overview: 'Preview summary with [literal text]',
+          points: ['Upload passed through the preview server'],
+        }) }],
+      }],
+    });
+  };
+  let server: Awaited<ReturnType<typeof preview>> | undefined;
+  try {
+    server = await preview({ logLevel: 'silent', preview: { host: '127.0.0.1', port: 0, strictPort: true } });
+    const address = server.httpServer.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP preview server address.');
+
+    await seedSession(page);
+    await page.goto('http://127.0.0.1:' + address.port + '/?live=1');
+    await openFileSummary(page);
+    const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
+    const document = Buffer.from('%PDF-1.4\nPreview fixture');
+    await dialog.locator('input[type=file]').setInputFiles({
+      name: 'lecture_01.pdf', mimeType: 'application/pdf', buffer: document,
+    });
+    await dialog.getByRole('button', { name: 'Summarize' }).click();
+    await expect(dialog.getByText('Added to notes', { exact: true })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Close' }).last().click();
+    await expect(page.getByRole('main').getByText('Preview summary with [literal text]')).toBeVisible();
+    expect(providerInputs).toEqual([{ type: 'document', mime_type: 'application/pdf', data: document.toString('base64') }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalOptIn === undefined) delete process.env.E2E_ALLOW_LOCAL_AI_PROXY;
+    else process.env.E2E_ALLOW_LOCAL_AI_PROXY = originalOptIn;
+    if (originalApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalApiKey;
+    await server?.close();
+  }
 });
 
 test('shows PDF model fallback and video extraction progress before the summaries finish', async ({ page, baseURL }) => {

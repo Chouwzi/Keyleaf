@@ -52,6 +52,11 @@ function reply(res: ServerResponse, status: number, data: FileSummary | { error:
   res.end(JSON.stringify(data));
 }
 
+function discardUpload(req: IncomingMessage): void {
+  req.on('error', () => {});
+  req.resume();
+}
+
 async function* checkedUpload(
   req: IncomingMessage,
   media: FileFormat,
@@ -59,7 +64,6 @@ async function* checkedUpload(
 ): AsyncGenerator<Buffer> {
   const { bytes: limit, message: sizeMessage } = summaryFileLimit(media);
   if (Number(req.headers['content-length']) > limit) {
-    req.resume();
     throw new SummaryError(413, sizeMessage);
   }
   let bytes = 0;
@@ -67,7 +71,6 @@ async function* checkedUpload(
   for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     bytes += chunk.length;
     if (bytes > limit) {
-      req.resume();
       throw new SummaryError(413, sizeMessage);
     }
     yield chunk;
@@ -146,7 +149,9 @@ export function createFileSummaryMiddleware(
     }
 
     const disconnect = new AbortController();
-    res.once('close', () => disconnect.abort());
+    res.once('close', () => {
+      if (!res.writableEnded) disconnect.abort();
+    });
     const response = summaryResponse(req, res);
     const isVideo = media.type === 'video';
     const size = Number(req.headers['content-length']);
@@ -185,6 +190,7 @@ export function createFileSummaryMiddleware(
         disconnect.signal.throwIfAborted();
         response.success(summary);
       } catch (error) {
+        if (error instanceof SummaryError && error.status === 413) discardUpload(req);
         if (error instanceof SummaryError || error instanceof VideoAudioError ||
             error instanceof GeminiWordFileError || error instanceof GeminiFileSummaryError) {
           response.failure(error.status, error.message);

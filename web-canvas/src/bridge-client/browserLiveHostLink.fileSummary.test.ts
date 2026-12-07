@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { createHostRuntime } from './hostRuntime';
 import { summarizeFileAsNotes } from './live-browser/pcFileSummary';
@@ -9,7 +10,7 @@ vi.mock('./live-browser/pcFileSummary', () => ({ summarizeFileAsNotes: vi.fn() }
 
 const summarize = vi.mocked(summarizeFileAsNotes);
 const imported: SanitizedPcOp = {
-  kind: 'append', type: 'h2', contentMd: 'Summary: lecture.pdf', codeLang: null,
+  kind: 'append', type: 'h2', contentMd: escapeMarkdownText('Summary: lecture_01.pdf'), codeLang: null,
   calloutKind: null, audioStartMs: 0, audioEndMs: 0, status: 'stable',
 };
 
@@ -22,7 +23,11 @@ beforeEach(() => {
   store = new NotebookStore({ seedDemo: false });
   const course = store.saveCourse({ title: 'Course', colorHex: '#2563eb' });
   lectureId = store.createLecture(course.id).id;
-  link = new BrowserLiveHostLink({ store });
+  store.updateLecture(lectureId, { status: 'COMPLETED', endedAt: 2 });
+  link = new BrowserLiveHostLink({
+    store,
+    audioSessionFactory: () => ({ async start() {}, pause() {}, async resume() {}, async stop() { return null; } }),
+  });
 });
 
 afterEach(() => link.dispose());
@@ -38,6 +43,8 @@ it('commits imported notes through the browser runtime and retains the session t
     expect(runtime.read().document.blocks.map((block) => block.contentMd)).toEqual([imported.contentMd]);
     expect(store.getLectures().find((lecture) => lecture.id === lectureId)?.title).toBe('Session 1');
     expect(onProgress).toHaveBeenLastCalledWith({ stage: 'saving' });
+    expect(store.search('lecture_01.pdf').map(({ snippet }) => decodeMarkdownText(snippet)))
+      .toEqual(['Summary: lecture_01.pdf']);
   } finally {
     runtime.dispose();
   }
@@ -64,4 +71,31 @@ it('never saves a summary that finishes after cancellation', async () => {
     .rejects.toMatchObject({ name: 'AbortError' });
   expect(store.getBlocks(lectureId)).toEqual([]);
   expect(onProgress).not.toHaveBeenCalled();
+});
+
+it.each(['RECORDING', 'PAUSED'] as const)('does not start an import for a %s session', async (status) => {
+  store.updateLecture(lectureId, { status });
+  await expect(link.importLectureFile(lectureId, new File(['pdf'], 'lecture.pdf'), new AbortController().signal))
+    .rejects.toThrow('Finish recording before summarizing files.');
+  expect(summarize).not.toHaveBeenCalled();
+});
+
+it('does not save an in-flight summary if recording starts in another session', async () => {
+  const runtime = createHostRuntime(link);
+  runtime.start();
+  let finish!: (notes: SanitizedPcOp[]) => void;
+  summarize.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+  const signal = new AbortController().signal;
+  const pending = runtime.importLectureFile!(lectureId, new File(['pdf'], 'lecture.pdf'), signal);
+  try {
+    const course = store.getCourses()[0]!;
+    const started = await runtime.submit('capture.start', { courseId: course.id });
+    expect(started.ok).toBe(true);
+    expect(store.getLectures().find((lecture) => lecture.id === lectureId)?.status).toBe('COMPLETED');
+    finish([imported]);
+    await expect(pending).rejects.toThrow('Finish recording before summarizing files.');
+    expect(store.getBlocks(lectureId)).toEqual([]);
+  } finally {
+    runtime.dispose();
+  }
 });
