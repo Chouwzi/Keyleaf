@@ -8,6 +8,10 @@ import {
   isHighlightColor,
   type HighlightColor,
 } from './extensions/HighlightMark';
+import {
+  convertTopLevelBlockType,
+  getTopLevelBlockConversionState,
+} from './sync/blockTypeConvert';
 
 export interface EditFormattingBarProps {
   editor: Editor | null;
@@ -88,6 +92,12 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   const isUnderline = editor.isActive('underline');
   const isStrike = editor.isActive('strike');
   const isHighlight = editor.isActive('highlight');
+  const { canConvert: canConvertBlock, activeType: activeBlockType } =
+    getTopLevelBlockConversionState(editor);
+  const isH2 = activeBlockType === 'h2';
+  const isH3 = activeBlockType === 'h3';
+  const isBullet = activeBlockType === 'bullet';
+  const isNumbered = activeBlockType === 'numbered';
   const activeHighlightAttr = editor.getAttributes('highlight')?.color;
   const activeHighlightColor: HighlightColor = isHighlightColor(activeHighlightAttr)
     ? activeHighlightAttr
@@ -114,6 +124,112 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   return (
     <div role="toolbar" aria-label="Text formatting" className="vn-edit-toolbar">
       <div className="vn-edit-toolbar-group">
+        <CustomButton
+          variant="icon"
+          aria-label="Heading 2"
+          title="Heading 2"
+          aria-pressed={isH2}
+          data-active={isH2 ? 'true' : undefined}
+          disabled={!canConvertBlock}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => convertTopLevelBlockType(editor, 'h2')}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M4 12h8" />
+            <path d="M4 18V6" />
+            <path d="M12 18V6" />
+            <path d="M21 18h-4c0-4 4-3 4-6 0-1.5-2-2.5-4-1" />
+          </svg>
+        </CustomButton>
+
+        <CustomButton
+          variant="icon"
+          aria-label="Heading 3"
+          title="Heading 3"
+          aria-pressed={isH3}
+          data-active={isH3 ? 'true' : undefined}
+          disabled={!canConvertBlock}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => convertTopLevelBlockType(editor, 'h3')}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M4 12h8" />
+            <path d="M4 18V6" />
+            <path d="M12 18V6" />
+            <path d="M17.5 10.5c1.7-1 3.5 0 3.5 1.5a2 2 0 0 1-2 2" />
+            <path d="M17 17.5c2 1.5 4 .3 4-1.5a2 2 0 0 0-2-2" />
+          </svg>
+        </CustomButton>
+
+        <CustomButton
+          variant="icon"
+          aria-label="Bullet list"
+          title="Bullet list"
+          aria-pressed={isBullet}
+          data-active={isBullet ? 'true' : undefined}
+          disabled={!canConvertBlock}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => convertTopLevelBlockType(editor, 'bullet')}
+        >
+          <Icon name="list" size={16} />
+        </CustomButton>
+
+        <CustomButton
+          variant="icon"
+          aria-label="Numbered list"
+          title="Numbered list"
+          aria-pressed={isNumbered}
+          data-active={isNumbered ? 'true' : undefined}
+          disabled={!canConvertBlock}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => convertTopLevelBlockType(editor, 'numbered')}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <line x1="10" y1="6" x2="21" y2="6" />
+            <line x1="10" y1="12" x2="21" y2="12" />
+            <line x1="10" y1="18" x2="21" y2="18" />
+            <path d="M4 6h1v4" />
+            <path d="M4 10h2" />
+            <path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1" />
+          </svg>
+        </CustomButton>
+
+        <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+
         <CustomButton
           variant="icon"
           aria-label="Bold"
