@@ -15,9 +15,11 @@ import {
   checkWireContractSync,
   checkWireContractSyncDetailed,
   extractBacktickedRepoPaths,
+  extractEnvironmentScriptRef,
   getChangedFiles,
   isAgentInstructionFile,
   readVersionFromContent,
+  resolveEnvInstallScriptRel,
   runContractsAudit,
   scanHiddenUnicode,
   validateEnvironmentJson,
@@ -775,9 +777,10 @@ test('verify.mjs --harness --json emits valid machine-readable JSON with all har
   }
 });
 
-test('validateEnvironmentJson validates schema, script containment, bash syntax, and repo pins', () => {
+test('validateEnvironmentJson validates schema, script containment, flags, symlinks, bash syntax, and repo pins', () => {
   const realEnv = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.agents', 'environment.json'), 'utf8'));
   assert.deepEqual(validateEnvironmentJson(realEnv, REPO_ROOT), []);
+  assert.equal(isAgentInstructionFile('scripts/setup-cloud-env.sh'), true);
 
   const setupScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'setup-cloud-env.sh'), 'utf8');
   const ciWorkflow = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
@@ -785,40 +788,156 @@ test('validateEnvironmentJson validates schema, script containment, bash syntax,
     path.join(REPO_ROOT, 'android-app', 'audio-capture', 'src', 'main', 'cpp', 'CMakeLists.txt'),
     'utf8',
   );
+
   const ciBunMatch = ciWorkflow.match(/BUN_VERSION:\s*'([^']+)'/);
   const scriptBunMatch = setupScript.match(/DEFAULT_BUN_VERSION="([^"]+)"/);
   assert.ok(ciBunMatch && scriptBunMatch, 'Expected BUN_VERSION in ci.yml and DEFAULT_BUN_VERSION in setup-cloud-env.sh');
   assert.equal(scriptBunMatch[1], ciBunMatch[1]);
+
+  const ciOpusMatch = ciWorkflow.match(/OPUS_TAG:\s*'v([^']+)'/);
+  const scriptOpusMatch = setupScript.match(/DEFAULT_OPUS_VERSION="([^"]+)"/);
+  assert.ok(ciOpusMatch && scriptOpusMatch, 'Expected OPUS_TAG in ci.yml and DEFAULT_OPUS_VERSION in setup-cloud-env.sh');
+  assert.equal(scriptOpusMatch[1], ciOpusMatch[1]);
 
   const cmakeHashMatch = opusCmake.match(/URL_HASH\s+SHA256=([0-9a-f]{64})/);
   const scriptHashMatch = setupScript.match(/DEFAULT_OPUS_SHA256="([0-9a-f]{64})"/);
   assert.ok(cmakeHashMatch && scriptHashMatch, 'Expected SHA256 hash in CMakeLists.txt and setup-cloud-env.sh');
   assert.equal(scriptHashMatch[1], cmakeHashMatch[1]);
 
+  const androidPinChecks = [
+    ['ANDROID_PLATFORM_VERSION', /"platforms;(android-\d+)"/, /ANDROID_PLATFORM_VERSION="([^"]+)"/],
+    ['ANDROID_BUILD_TOOLS_VERSION', /"build-tools;([^"]+)"/, /ANDROID_BUILD_TOOLS_VERSION="([^"]+)"/],
+    ['ANDROID_NDK_VERSION', /"ndk;([^"]+)"/, /ANDROID_NDK_VERSION="([^"]+)"/],
+    ['ANDROID_CMAKE_VERSION', /"cmake;([^"]+)"/, /ANDROID_CMAKE_VERSION="([^"]+)"/],
+  ];
+  for (const [varName, ciRegex, scriptRegex] of androidPinChecks) {
+    const ciMatch = ciWorkflow.match(ciRegex);
+    const scriptMatch = setupScript.match(scriptRegex);
+    assert.ok(ciMatch && scriptMatch, `Expected ${varName} parity with ci.yml`);
+    assert.equal(scriptMatch[1], ciMatch[1], `${varName} drifted from ci.yml`);
+  }
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyleaf-env-json-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyleaf-env-outside-'));
   try {
     fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'scripts', 'ok.sh'), '#!/usr/bin/env bash\necho ok\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'scripts', '..env.sh'), '#!/usr/bin/env bash\necho ok\n', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'evil.sh'), '#!/usr/bin/env bash\necho evil\n', 'utf8');
+
     assert.ok(validateEnvironmentJson(null, tmpDir).some((f) => f.includes('JSON object')));
     assert.ok(validateEnvironmentJson({ install: '' }, tmpDir).some((f) => f.includes('"install"')));
     assert.ok(validateEnvironmentJson({ install: 'echo a\necho b' }, tmpDir).some((f) => f.includes('single line')));
     assert.ok(validateEnvironmentJson({ install: 'echo ok', extra: true }, tmpDir).some((f) => f.includes('unknown top-level key')));
     assert.ok(validateEnvironmentJson({ install: 'bash ../outside.sh' }, tmpDir).some((f) => f.includes('escapes repository root')));
-    assert.ok(validateEnvironmentJson({ install: 'bash scripts/missing.sh' }, tmpDir).some((f) => f.includes('missing install script')));
+    assert.ok(validateEnvironmentJson({ install: 'bash -- ../outside.sh' }, tmpDir).some((f) => f.includes('escapes repository root')));
+    assert.ok(validateEnvironmentJson({ install: 'bash "../outside.sh"' }, tmpDir).some((f) => f.includes('escapes repository root')));
+    assert.ok(
+      validateEnvironmentJson({ install: 'bash --rcfile scripts/ok.sh ../outside.sh' }, tmpDir).some((f) =>
+        f.includes('escapes repository root'),
+      ),
+    );
+    assert.ok(
+      validateEnvironmentJson({ install: 'bash --init-file scripts/ok.sh ../outside.sh' }, tmpDir).some((f) =>
+        f.includes('escapes repository root'),
+      ),
+    );
+    assert.ok(validateEnvironmentJson({ install: 'bash "scripts/ok.sh' }, tmpDir).some((f) => f.includes('unbalanced quotes')));
+    assert.ok(validateEnvironmentJson({ install: 'bash -e scripts/missing.sh' }, tmpDir).some((f) => f.includes('missing install script')));
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -e scripts/ok.sh --verbose' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -euo pipefail scripts/ok.sh' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -oe pipefail scripts/ok.sh' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -O extglob +O nullglob scripts/ok.sh' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash "scripts/ok.sh"' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -ec "echo inline"' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: "echo don\\'t" }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: "bash -c 'echo don'\\''t'" }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -c "echo \\"it\'s ok\\""' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'node -e "console.log(\\"can\'t\\")"' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash -s arg1' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'node --eval="console.log(1)" arg' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'node -pe "1+1" arg' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'bash scripts/..env.sh' }, tmpDir), []);
+    assert.deepEqual(validateEnvironmentJson({ install: 'echo ok', terminals: [{ name: 'web', command: 'bun run dev' }] }, tmpDir), []);
+
+    assert.deepEqual(extractEnvironmentScriptRef('bash scripts/my\\ setup.sh'), {
+      runner: 'bash',
+      scriptRel: 'scripts/my setup.sh',
+    });
+    assert.deepEqual(extractEnvironmentScriptRef('bash -euo pipefail "scripts/ok.sh" --flag'), {
+      runner: 'bash',
+      scriptRel: 'scripts/ok.sh',
+    });
+    assert.deepEqual(extractEnvironmentScriptRef('bash -oO pipefail extglob scripts/ok.sh'), {
+      runner: 'bash',
+      scriptRel: 'scripts/ok.sh',
+    });
+    assert.deepEqual(extractEnvironmentScriptRef('node --env-file .env scripts/setup-dev.mjs'), {
+      runner: 'node',
+      scriptRel: 'scripts/setup-dev.mjs',
+    });
+    assert.equal(extractEnvironmentScriptRef(`bash -${'c'.repeat(10000)}! scripts/ok.sh`)?.scriptRel, 'scripts/ok.sh');
+
+    fs.mkdirSync(path.join(tmpDir, '.agents'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, '.agents', 'environment.json'),
+      JSON.stringify({ install: 'bash -euo pipefail scripts/ok.sh' }),
+      'utf8',
+    );
+    assert.equal(resolveEnvInstallScriptRel(tmpDir), 'scripts/ok.sh');
+
+    assert.ok(
+      validateEnvironmentJson({ install: 'echo ok', terminals: 'not-an-array' }, tmpDir).some((f) =>
+        f.includes('"terminals" must be an array'),
+      ),
+    );
+    assert.ok(
+      validateEnvironmentJson({ install: 'echo ok', terminals: ['bad-item'] }, tmpDir).some((f) =>
+        f.includes('terminals[0] must be an object'),
+      ),
+    );
     assert.ok(
       validateEnvironmentJson({ install: 'echo ok', terminals: [{ name: '', command: 'bun run dev' }] }, tmpDir).some((f) =>
         f.includes('terminals[0].name'),
       ),
     );
+    assert.ok(
+      validateEnvironmentJson({ install: 'echo ok', terminals: [{ name: 'web', command: '   ' }] }, tmpDir).some((f) =>
+        f.includes('terminals[0].command'),
+      ),
+    );
+    assert.ok(
+      validateEnvironmentJson({ install: 'echo ok', terminals: [{ name: 'web', command: 'echo a\necho b' }] }, tmpDir).some((f) =>
+        f.includes('single line'),
+      ),
+    );
 
     if (process.platform !== 'win32') {
-      fs.writeFileSync(path.join(tmpDir, 'scripts', 'bad.sh'), '#!/usr/bin/env bash\nif [[ 1 -eq 1 ]]; then\n', 'utf8');
+      fs.symlinkSync(path.join(outsideDir, 'evil.sh'), path.join(tmpDir, 'scripts', 'escape.sh'));
       assert.ok(
-        validateEnvironmentJson({ install: 'bash scripts/bad.sh' }, tmpDir, { checkBashSyntax: true }).some((f) =>
-          f.includes('bash syntax error'),
+        validateEnvironmentJson({ install: 'bash scripts/escape.sh' }, tmpDir).some((f) =>
+          f.includes('escapes repository root'),
         ),
       );
+
+      fs.symlinkSync(outsideDir, path.join(tmpDir, 'scripts', 'linkdir'));
+      assert.ok(
+        validateEnvironmentJson({ install: 'bash scripts/linkdir/nonexistent.sh' }, tmpDir).some((f) =>
+          f.includes('escapes repository root'),
+        ),
+      );
+
+      if (fs.existsSync('/bin/bash') || fs.existsSync('/usr/bin/bash')) {
+        fs.writeFileSync(path.join(tmpDir, 'scripts', 'bad.sh'), '#!/usr/bin/env bash\nif [[ 1 -eq 1 ]]; then\n', 'utf8');
+        assert.ok(
+          validateEnvironmentJson({ install: 'bash -e scripts/bad.sh' }, tmpDir, { checkBashSyntax: true }).some((f) =>
+            f.includes('bash syntax error'),
+          ),
+        );
+      }
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });

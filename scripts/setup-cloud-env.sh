@@ -4,28 +4,34 @@ set -euo pipefail
 # Idempotent, non-interactive Linux cloud environment bootstrap for Keyleaf.
 # Invoked automatically by `.agents/environment.json` at repository root.
 # Versions align with `.github/workflows/ci.yml` and `android-app/`.
+#
+# Trust note: this script runs as the workspace user in a developer/agent VM
+# and trusts the caller's PATH and repository `node_modules` (do not expose
+# this script as a restricted NOPASSWD sudo target to untrusted users).
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "[error] scripts/setup-cloud-env.sh supports Linux only (detected: $(uname -s))." >&2
   exit 1
 fi
 
-for required_cmd in node git; do
+: "${HOME:?HOME environment variable must be set}"
+
+for required_cmd in node git realpath readlink; do
   if ! command -v "$required_cmd" >/dev/null 2>&1; then
     echo "[error] Required command not found on PATH: $required_cmd" >&2
     exit 1
   fi
 done
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." >/dev/null && pwd)"
 
 DEFAULT_BUN_VERSION="1.3.14"
 BUN_VERSION="${BUN_VERSION:-$DEFAULT_BUN_VERSION}"
 DEFAULT_OPUS_VERSION="1.5.2"
 OPUS_VERSION="${OPUS_VERSION:-$DEFAULT_OPUS_VERSION}"
 DEFAULT_OPUS_SHA256="65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
-DEFAULT_OPUS_DIR="$HOME/.local/src/opus"
+DEFAULT_OPUS_DIR="$(realpath -m -- "$HOME/.local/src")/opus"
 OPUS_SOURCE_WAS_SET=0
 if [[ -n "${OPUS_SOURCE_DIR:-}" ]]; then
   OPUS_SOURCE_WAS_SET=1
@@ -53,8 +59,8 @@ CLEANUP_PATHS=()
 cleanup() {
   local p
   for p in "${CLEANUP_PATHS[@]}"; do
-    if [[ -n "$p" && "$p" != "/" && -e "$p" ]]; then
-      rm -rf -- "$p"
+    if [[ -n "$p" && "$p" != "/" && ( -e "$p" || -L "$p" ) ]]; then
+      rm -rf -- "$p" || true
     fi
   done
 }
@@ -64,9 +70,21 @@ register_cleanup() {
   CLEANUP_PATHS+=("$1")
 }
 
+unregister_cleanup() {
+  local target="$1"
+  local remaining=()
+  local p
+  for p in "${CLEANUP_PATHS[@]}"; do
+    if [[ "$p" != "$target" ]]; then
+      remaining+=("$p")
+    fi
+  done
+  CLEANUP_PATHS=("${remaining[@]}")
+}
+
 SUDO_CMD=()
 if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-  SUDO_CMD=(sudo -n)
+  SUDO_CMD=(sudo -n --)
 fi
 
 run_privileged() {
@@ -78,6 +96,13 @@ run_privileged() {
     echo "[error] Root or passwordless sudo (NOPASSWD) is required to run: $*" >&2
     exit 1
   fi
+}
+
+is_root_owned() {
+  local path_to_check="$1"
+  local uid
+  uid="$(stat -L -c '%u' -- "$path_to_check" 2>/dev/null || true)"
+  [[ "$uid" == "0" ]]
 }
 
 reject_control_newlines() {
@@ -112,23 +137,56 @@ update_bashrc_block() {
     const [rcPath, block] = process.argv.slice(1);
     const startMarker = "# >>> keyleaf cloud env >>>";
     const endMarker = "# <<< keyleaf cloud env <<<";
+
     let targetPath = rcPath;
-    if (fs.existsSync(rcPath)) {
-      targetPath = fs.realpathSync(rcPath);
-    } else {
+    let isDanglingSymlink = false;
+    try {
+      const lst = fs.lstatSync(rcPath);
+      if (lst.isSymbolicLink()) {
+        try {
+          targetPath = fs.realpathSync(rcPath);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+          isDanglingSymlink = true;
+          targetPath = path.resolve(path.dirname(rcPath), fs.readlinkSync(rcPath));
+        }
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
       fs.mkdirSync(path.dirname(rcPath), { recursive: true });
     }
-    let existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : "";
-    const startIdx = existing.indexOf(startMarker);
-    if (startIdx !== -1) {
-      const endIdx = existing.indexOf(endMarker, startIdx + startMarker.length);
-      if (endIdx !== -1) {
-        let after = endIdx + endMarker.length;
-        while (existing[after] === "\r" || existing[after] === "\n") after += 1;
-        existing = existing.slice(0, startIdx) + existing.slice(after);
-      }
+    if (isDanglingSymlink) {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }
-    const trimmedRest = existing.replace(/^\r?\n+/, "");
+
+    const existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : "";
+    const rawLines = existing.length > 0 ? existing.split("\n") : [];
+    const startIdxs = [];
+    const endIdxs = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const normalized = rawLines[i].replace(/\r$/, "");
+      if (normalized === startMarker) startIdxs.push(i);
+      else if (normalized === endMarker) endIdxs.push(i);
+    }
+
+    if (
+      startIdxs.length !== endIdxs.length ||
+      startIdxs.length > 1 ||
+      (startIdxs.length === 1 && endIdxs[0] <= startIdxs[0])
+    ) {
+      process.stderr.write(
+        `[error] Unbalanced or duplicate Keyleaf env markers in ${targetPath}; refusing to corrupt file.\n`,
+      );
+      process.exit(1);
+    }
+
+    let rest = existing;
+    if (startIdxs.length === 1) {
+      const kept = [...rawLines.slice(0, startIdxs[0]), ...rawLines.slice(endIdxs[0] + 1)];
+      rest = kept.join("\n");
+    }
+
+    const trimmedRest = rest.replace(/^(?:\r?\n)+/, "");
     const wrapped = `${startMarker}\n${block.trimEnd()}\n${endMarker}\n`;
     let next = trimmedRest ? `${wrapped}\n${trimmedRest}` : wrapped;
     if (!next.endsWith("\n")) next += "\n";
@@ -160,7 +218,6 @@ resolve_bun_asset() {
 resolve_bun_sha256() {
   local version="$1"
   local asset="$2"
-  local tmp_dir="$3"
   if [[ -n "${BUN_SHA256:-}" ]]; then
     if [[ ! "$BUN_SHA256" =~ $SHA256_RE ]]; then
       echo "[error] Invalid BUN_SHA256 (expected 64 lowercase hex chars)." >&2
@@ -191,34 +248,28 @@ resolve_bun_sha256() {
     esac
   fi
 
-  local sums_file="$tmp_dir/SHASUMS256.txt"
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    "https://github.com/oven-sh/bun/releases/download/bun-v${version}/SHASUMS256.txt" \
-    -o "$sums_file"
-  local parsed
-  parsed="$(awk -v target="$asset" '$2 == target { print $1; exit }' "$sums_file")"
-  if [[ ! "$parsed" =~ $SHA256_RE ]]; then
-    echo "[error] Could not locate valid SHA-256 for $asset in bun-v${version} SHASUMS256.txt" >&2
-    exit 1
-  fi
-  printf '%s' "$parsed"
+  echo "[error] BUN_SHA256 must be provided when overriding BUN_VERSION (${version})." >&2
+  exit 1
 }
 
 playwright_missing_marker() {
   local pw_dir="$1"
   local browsers_json="$2"
   local marker="$3"
+  local include_ffmpeg="${4:-1}"
   node -e '
     const fs = require("node:fs");
     const path = require("node:path");
-    const [pwDir, browsersJson, markerName] = process.argv.slice(1);
+    const [pwDir, browsersJson, markerName, includeFfmpeg] = process.argv.slice(1);
     const { browsers } = JSON.parse(fs.readFileSync(browsersJson, "utf8"));
     const wanted = new Map([
       ["chromium", "chromium"],
       ["chromium-headless-shell", "chromium_headless_shell"],
       ["webkit", "webkit"],
-      ["ffmpeg", "ffmpeg"],
     ]);
+    if (includeFfmpeg === "1") {
+      wanted.set("ffmpeg", "ffmpeg");
+    }
     const missing = [];
     for (const b of browsers) {
       const prefix = wanted.get(b.name);
@@ -227,7 +278,7 @@ playwright_missing_marker() {
       if (!fs.existsSync(target)) missing.push(`${b.name}:${b.revision}`);
     }
     process.stdout.write(missing.join(" "));
-  ' "$pw_dir" "$browsers_json" "$marker"
+  ' "$pw_dir" "$browsers_json" "$marker" "$include_ffmpeg"
 }
 
 derive_android_sdk_from_bin() {
@@ -244,12 +295,12 @@ derive_android_sdk_from_bin() {
 assert_safe_managed_opus_dir() {
   local candidate="$1"
   local resolved_candidate resolved_home resolved_repo resolved_parent
-  resolved_candidate="$(realpath -m -- "$candidate")"
-  resolved_home="$(realpath -m -- "$HOME")"
-  resolved_repo="$(realpath -m -- "$REPO_ROOT")"
-  resolved_parent="$(realpath -m -- "$HOME/.local/src")"
-  if [[ -z "$resolved_candidate" || "$resolved_candidate" == "/" || "$resolved_candidate" == "$resolved_home" || "$resolved_candidate" == "$resolved_repo" ]]; then
-    echo "[error] Refusing to manage unsafe Opus directory: $resolved_candidate" >&2
+  resolved_candidate="$(realpath -m -- "$candidate" 2>/dev/null || true)"
+  resolved_home="$(realpath -m -- "$HOME" 2>/dev/null || true)"
+  resolved_repo="$(realpath -m -- "$REPO_ROOT" 2>/dev/null || true)"
+  resolved_parent="$(realpath -m -- "$HOME/.local/src" 2>/dev/null || true)"
+  if [[ -z "$resolved_candidate" || -z "$resolved_parent" || "$resolved_candidate" == "/" || "$resolved_candidate" == "$resolved_home" || "$resolved_candidate" == "$resolved_repo" ]]; then
+    echo "[error] Refusing to manage unsafe Opus directory: ${resolved_candidate:-$candidate}" >&2
     exit 1
   fi
   if [[ "$resolved_candidate" != "$resolved_parent/"* ]]; then
@@ -292,10 +343,11 @@ install_managed_opus() {
 
   tar -xzf "$tarball" -C "$stage_dir"
   local extracted_dir="$stage_dir/opus-${version}"
-  if [[ ! -f "$extracted_dir/CMakeLists.txt" ]]; then
-    echo "[error] Extracted Opus archive missing CMakeLists.txt: $extracted_dir" >&2
+  if [[ ! -d "$extracted_dir" || -L "$extracted_dir" || ! -f "$extracted_dir/CMakeLists.txt" || -L "$extracted_dir/CMakeLists.txt" ]]; then
+    echo "[error] Extracted Opus archive invalid or missing CMakeLists.txt: $extracted_dir" >&2
     exit 1
   fi
+  rm -f -- "$extracted_dir/.keyleaf-opus-sha256"
   printf '%s\n' "$expected_sha" > "$extracted_dir/.keyleaf-opus-sha256"
 
   local backup_dir="$stage_dir/.previous"
@@ -306,14 +358,19 @@ install_managed_opus() {
   fi
 
   if ! mv -- "$extracted_dir" "$target_dir"; then
-    if [[ "$had_previous" -eq 1 && -e "$backup_dir" ]]; then
-      mv -- "$backup_dir" "$target_dir" || true
+    if [[ "$had_previous" -eq 1 && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
+      if ! mv -- "$backup_dir" "$target_dir"; then
+        unregister_cleanup "$stage_dir"
+        echo "[error] Failed to install Opus and rollback failed; previous directory preserved at: $backup_dir" >&2
+        exit 1
+      fi
     fi
     echo "[error] Failed to install verified Opus source into $target_dir" >&2
     exit 1
   fi
 
   rm -rf -- "$stage_dir"
+  unregister_cleanup "$stage_dir"
   echo "[ok] xiph/opus v${version} installed and SHA-256 verified at ${target_dir}"
 }
 
@@ -344,8 +401,10 @@ fi
 BASHRC_EXPORTS=()
 
 # 2. Install pinned Bun version (with SHA-256 verification and bunx symlink).
-BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+DEFAULT_BUN_INSTALL="$(realpath -m -- "$HOME/.bun")"
+BUN_INSTALL="${BUN_INSTALL:-$DEFAULT_BUN_INSTALL}"
 reject_control_newlines "BUN_INSTALL" "$BUN_INSTALL"
+BUN_INSTALL="$(realpath -m -- "$BUN_INSTALL")"
 BUN_BIN="$BUN_INSTALL/bin/bun"
 CURRENT_BUN_VERSION=""
 if [[ -x "$BUN_BIN" ]]; then
@@ -354,31 +413,35 @@ fi
 
 if [[ "$CURRENT_BUN_VERSION" != "$BUN_VERSION" ]]; then
   BUN_ASSET="$(resolve_bun_asset)"
+  EXPECTED_BUN_SHA="$(resolve_bun_sha256 "$BUN_VERSION" "$BUN_ASSET")"
   echo "[setup] Installing Bun v${BUN_VERSION} (${BUN_ASSET}) into ${BUN_INSTALL}/bin"
   TMP_BUN_DIR="$(mktemp -d)"
   register_cleanup "$TMP_BUN_DIR"
 
-  EXPECTED_BUN_SHA="$(resolve_bun_sha256 "$BUN_VERSION" "$BUN_ASSET" "$TMP_BUN_DIR")"
   curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
     "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ASSET}" \
     -o "$TMP_BUN_DIR/$BUN_ASSET"
   printf '%s  %s\n' "$EXPECTED_BUN_SHA" "$TMP_BUN_DIR/$BUN_ASSET" | sha256sum -c - >/dev/null
 
   unzip -qo "$TMP_BUN_DIR/$BUN_ASSET" -d "$TMP_BUN_DIR"
-  EXTRACTED_BUN="$TMP_BUN_DIR/${BUN_ASSET%.zip}/bun"
-  if [[ ! -f "$EXTRACTED_BUN" ]]; then
-    echo "[error] Expected Bun binary not found in archive: $EXTRACTED_BUN" >&2
+  EXTRACTED_BUN_DIR="$TMP_BUN_DIR/${BUN_ASSET%.zip}"
+  EXTRACTED_BUN="$EXTRACTED_BUN_DIR/bun"
+  if [[ ! -d "$EXTRACTED_BUN_DIR" || -L "$EXTRACTED_BUN_DIR" || ! -f "$EXTRACTED_BUN" || -L "$EXTRACTED_BUN" ]]; then
+    echo "[error] Expected regular Bun binary not found in archive: $EXTRACTED_BUN" >&2
     exit 1
   fi
   mkdir -p -- "$BUN_INSTALL/bin"
   install -m 755 -- "$EXTRACTED_BUN" "$BUN_BIN"
+  ln -sfn -- "bun" "$BUN_INSTALL/bin/bunx"
   rm -rf -- "$TMP_BUN_DIR"
+  unregister_cleanup "$TMP_BUN_DIR"
+elif [[ ! -x "$BUN_INSTALL/bin/bunx" ]]; then
+  ln -sfn -- "bun" "$BUN_INSTALL/bin/bunx"
 fi
-ln -sfn -- "$BUN_BIN" "$BUN_INSTALL/bin/bunx"
 
 export BUN_INSTALL
 export PATH="$BUN_INSTALL/bin:$PATH"
-BASHRC_EXPORTS+=("$(format_export_line "BUN_INSTALL" "$BUN_INSTALL" "$HOME/.bun" '"$HOME/.bun"')")
+BASHRC_EXPORTS+=("$(format_export_line "BUN_INSTALL" "$BUN_INSTALL" "$DEFAULT_BUN_INSTALL" '"$HOME/.bun"')")
 BASHRC_EXPORTS+=('export PATH="$BUN_INSTALL/bin:$PATH"')
 echo "[ok] Bun $("$BUN_BIN" --version) and bunx ready"
 
@@ -387,24 +450,53 @@ echo "[setup] Syncing web-canvas and tests/e2e dependencies..."
 bun install --cwd "$REPO_ROOT/web-canvas" --frozen-lockfile
 bun install --cwd "$REPO_ROOT/tests/e2e" --frozen-lockfile
 
-# 4. Ensure Playwright Chromium & WebKit revisions matching web-canvas are installed.
+# 4. Ensure Playwright OS deps and Chromium & WebKit revisions matching web-canvas are installed.
+#    Install OS deps BEFORE `playwright install` (matching `--with-deps`) so Playwright writes
+#    user-owned `DEPENDENCIES_VALIDATED` markers and subsequent runs stay idempotent.
 PW_BIN="$REPO_ROOT/web-canvas/node_modules/.bin/playwright"
 PW_BROWSERS_JSON="$REPO_ROOT/web-canvas/node_modules/playwright-core/browsers.json"
-PW_DIR="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+PW_RAW_DIR="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+reject_control_newlines "PLAYWRIGHT_BROWSERS_PATH" "$PW_RAW_DIR"
+if [[ "$PW_RAW_DIR" == "0" ]]; then
+  PW_DIR="$(realpath -m -- "$REPO_ROOT/web-canvas/node_modules/playwright-core/.local-browsers")"
+  PW_ENV_PATH="0"
+else
+  PW_DIR="$(realpath -m -- "$PW_RAW_DIR")"
+  PW_ENV_PATH="$PW_DIR"
+fi
 
 if [[ -x "$PW_BIN" && -f "$PW_BROWSERS_JSON" ]]; then
-  PW_MISSING_BROWSERS="$(playwright_missing_marker "$PW_DIR" "$PW_BROWSERS_JSON" "INSTALLATION_COMPLETE")"
-  if [[ -n "$PW_MISSING_BROWSERS" ]]; then
-    echo "[setup] Installing Playwright browsers ($PW_MISSING_BROWSERS) into $PW_DIR"
-    "$PW_BIN" install chromium webkit
-  else
-    echo "[ok] Playwright Chromium and WebKit already installed in $PW_DIR"
+  PW_MISSING_BROWSERS="$(playwright_missing_marker "$PW_DIR" "$PW_BROWSERS_JSON" "INSTALLATION_COMPLETE" "1")"
+  PW_MISSING_DEPS="$(playwright_missing_marker "$PW_DIR" "$PW_BROWSERS_JSON" "DEPENDENCIES_VALIDATED" "0")"
+  PW_RAN_INSTALL_DEPS=0
+
+  if [[ -n "$PW_MISSING_DEPS" ]] && command -v apt-get >/dev/null 2>&1; then
+    NODE_BIN_REAL="$(readlink -f -- "$(command -v node)" 2>/dev/null || true)"
+    PW_BIN_REAL="$(readlink -f -- "$PW_BIN" 2>/dev/null || true)"
+    PW_NM_REAL="$(readlink -f -- "$REPO_ROOT/web-canvas/node_modules" 2>/dev/null || true)"
+    if [[ -z "$NODE_BIN_REAL" || ! -f "$NODE_BIN_REAL" || ! -x "$NODE_BIN_REAL" ]]; then
+      echo "[error] Resolved node binary is not an executable regular file: $NODE_BIN_REAL" >&2
+      exit 1
+    fi
+    if [[ -z "$PW_NM_REAL" || "$PW_BIN_REAL" != "$PW_NM_REAL/"* || ! -f "$PW_BIN_REAL" ]]; then
+      echo "[error] Refusing to elevate Playwright CLI outside node_modules: $PW_BIN_REAL" >&2
+      exit 1
+    fi
+    echo "[setup] Installing Playwright OS dependencies ($PW_MISSING_DEPS)"
+    run_privileged env \
+      DEBIAN_FRONTEND=noninteractive \
+      "PLAYWRIGHT_BROWSERS_PATH=$PW_ENV_PATH" \
+      "$NODE_BIN_REAL" "$PW_BIN_REAL" install-deps chromium webkit
+    PW_RAN_INSTALL_DEPS=1
   fi
 
-  PW_MISSING_DEPS="$(playwright_missing_marker "$PW_DIR" "$PW_BROWSERS_JSON" "DEPENDENCIES_VALIDATED")"
-  if [[ -n "$PW_MISSING_DEPS" ]] && command -v apt-get >/dev/null 2>&1; then
-    echo "[setup] Installing Playwright OS dependencies ($PW_MISSING_DEPS)"
-    run_privileged env DEBIAN_FRONTEND=noninteractive PATH="$PATH" "$PW_BIN" install-deps chromium webkit
+  if [[ -n "$PW_MISSING_BROWSERS" ]] || [[ "$PW_RAN_INSTALL_DEPS" -eq 1 && ( ! -e "$PW_DIR" || -w "$PW_DIR" ) ]]; then
+    echo "[setup] Installing/validating Playwright browsers (${PW_MISSING_BROWSERS:-deps-check}) into $PW_DIR"
+    env "PLAYWRIGHT_BROWSERS_PATH=$PW_ENV_PATH" "$PW_BIN" install chromium webkit
+  elif [[ "$PW_RAN_INSTALL_DEPS" -eq 1 ]]; then
+    echo "[ok] Playwright browsers present in read-only cache $PW_DIR (skipping marker write)"
+  else
+    echo "[ok] Playwright Chromium and WebKit already installed in $PW_DIR"
   fi
 fi
 
@@ -428,6 +520,11 @@ if [[ -z "$ANDROID_SDK_DIR" ]]; then
   fi
 fi
 
+if [[ -n "$ANDROID_SDK_DIR" ]]; then
+  reject_control_newlines "ANDROID_SDK_DIR" "$ANDROID_SDK_DIR"
+  ANDROID_SDK_DIR="$(realpath -m -- "$ANDROID_SDK_DIR")"
+fi
+
 if [[ -z "$SDK_MANAGER" && -n "$ANDROID_SDK_DIR" && -x "$ANDROID_SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]]; then
   SDK_MANAGER="$ANDROID_SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
 elif [[ -z "$SDK_MANAGER" ]] && command -v sdkmanager >/dev/null 2>&1; then
@@ -435,7 +532,6 @@ elif [[ -z "$SDK_MANAGER" ]] && command -v sdkmanager >/dev/null 2>&1; then
 fi
 
 if [[ -n "$SDK_MANAGER" && -n "$ANDROID_SDK_DIR" ]]; then
-  reject_control_newlines "ANDROID_SDK_DIR" "$ANDROID_SDK_DIR"
   export ANDROID_HOME="$ANDROID_SDK_DIR"
   export ANDROID_SDK_ROOT="$ANDROID_SDK_DIR"
   BASHRC_EXPORTS+=("$(format_export_line "ANDROID_HOME" "$ANDROID_SDK_DIR" "" "")")
@@ -450,11 +546,31 @@ if [[ -n "$SDK_MANAGER" && -n "$ANDROID_SDK_DIR" ]]; then
   if [[ "${#MISSING_SDK[@]}" -gt 0 ]]; then
     echo "[setup] Installing Android SDK packages: ${MISSING_SDK[*]}"
     if [[ -w "$ANDROID_SDK_DIR" ]]; then
-      (yes || true) | "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --licenses >/dev/null 2>&1 || true
+      (yes 2>/dev/null || true) | "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --licenses >/dev/null 2>&1 || true
       "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --install "${MISSING_SDK[@]}"
     else
-      (yes || true) | run_privileged "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --licenses >/dev/null 2>&1 || true
-      run_privileged "$SDK_MANAGER" --sdk_root="$ANDROID_SDK_DIR" --install "${MISSING_SDK[@]}"
+      SDK_DIR_REAL="$(readlink -f -- "$ANDROID_SDK_DIR" 2>/dev/null || true)"
+      SDK_MANAGER_REAL="$(readlink -f -- "$SDK_MANAGER" 2>/dev/null || true)"
+      if [[ -z "$SDK_DIR_REAL" || ! -d "$SDK_DIR_REAL" || "$SDK_MANAGER_REAL" != "$SDK_DIR_REAL/"* || ! -f "$SDK_MANAGER_REAL" || ! -x "$SDK_MANAGER_REAL" ]]; then
+        echo "[error] Refusing to elevate sdkmanager outside existing ANDROID_SDK_DIR: ${SDK_MANAGER_REAL:-$SDK_MANAGER}" >&2
+        exit 1
+      fi
+      if [[ "$(id -u)" -ne 0 ]] && ( ! is_root_owned "$SDK_DIR_REAL" || ! is_root_owned "$SDK_MANAGER_REAL" ); then
+        echo "[error] Refusing to elevate non-root-owned Android SDK/sdkmanager under sudo: $SDK_MANAGER_REAL" >&2
+        exit 1
+      fi
+      SDK_ENV_ARGS=()
+      if [[ -n "${JAVA_HOME:-}" ]]; then
+        reject_control_newlines "JAVA_HOME" "$JAVA_HOME"
+        JAVA_HOME_REAL="$(readlink -f -- "$JAVA_HOME" 2>/dev/null || true)"
+        if [[ -n "$JAVA_HOME_REAL" && -d "$JAVA_HOME_REAL" && -f "$JAVA_HOME_REAL/bin/java" && -x "$JAVA_HOME_REAL/bin/java" ]]; then
+          if [[ "$(id -u)" -eq 0 ]] || ( is_root_owned "$JAVA_HOME_REAL" && is_root_owned "$JAVA_HOME_REAL/bin/java" ); then
+            SDK_ENV_ARGS=(env "JAVA_HOME=$JAVA_HOME_REAL")
+          fi
+        fi
+      fi
+      (yes 2>/dev/null || true) | run_privileged "${SDK_ENV_ARGS[@]}" "$SDK_MANAGER_REAL" --sdk_root="$SDK_DIR_REAL" --licenses >/dev/null 2>&1 || true
+      run_privileged "${SDK_ENV_ARGS[@]}" "$SDK_MANAGER_REAL" --sdk_root="$SDK_DIR_REAL" --install "${MISSING_SDK[@]}"
     fi
   else
     echo "[ok] Android SDK packages present ($ANDROID_PLATFORM_VERSION, build-tools $ANDROID_BUILD_TOOLS_VERSION, NDK $ANDROID_NDK_VERSION, CMake $ANDROID_CMAKE_VERSION)"
@@ -465,14 +581,18 @@ fi
 
 # 6. Prepare verified xiph/opus source for offline Android :audio-capture native builds.
 reject_control_newlines "OPUS_SOURCE_DIR" "$OPUS_DIR"
-RESOLVED_OPUS_DIR="$(realpath -m -- "$OPUS_DIR")"
-RESOLVED_DEFAULT_OPUS_DIR="$(realpath -m -- "$DEFAULT_OPUS_DIR")"
+RESOLVED_OPUS_DIR="$(realpath -m -- "$OPUS_DIR" 2>/dev/null || true)"
+if [[ -z "$RESOLVED_OPUS_DIR" ]]; then
+  echo "[error] Could not resolve OPUS_SOURCE_DIR (possible symlink loop): $OPUS_DIR" >&2
+  exit 1
+fi
 
-if [[ "$OPUS_SOURCE_WAS_SET" -eq 1 && "$RESOLVED_OPUS_DIR" != "$RESOLVED_DEFAULT_OPUS_DIR" ]]; then
-  if [[ -f "$OPUS_DIR/CMakeLists.txt" ]]; then
-    echo "[ok] Using caller-provided OPUS_SOURCE_DIR=${OPUS_DIR} (read-only)"
+if [[ "$OPUS_SOURCE_WAS_SET" -eq 1 && "$RESOLVED_OPUS_DIR" != "$DEFAULT_OPUS_DIR" ]]; then
+  if [[ -f "$RESOLVED_OPUS_DIR/CMakeLists.txt" ]]; then
+    echo "[ok] Using caller-provided OPUS_SOURCE_DIR=${RESOLVED_OPUS_DIR} (read-only)"
+    OPUS_DIR="$RESOLVED_OPUS_DIR"
   else
-    echo "[error] OPUS_SOURCE_DIR is set to '${OPUS_DIR}' without CMakeLists.txt; refusing to overwrite custom directory." >&2
+    echo "[error] OPUS_SOURCE_DIR is set to '${RESOLVED_OPUS_DIR}' without CMakeLists.txt; refusing to overwrite custom directory." >&2
     exit 1
   fi
 else
@@ -503,7 +623,8 @@ update_bashrc_block "$BASHRC_BLOCK"
 # 8. Enable full-branch remote fetch for Gitflow (single-branch clones omit origin/develop)
 #    and activate shared repository git hooks via scripts/setup-dev.mjs.
 if git -C "$REPO_ROOT" remote get-url origin >/dev/null 2>&1; then
-  if ! git -C "$REPO_ROOT" config --get-all remote.origin.fetch | grep -qxF -- '+refs/heads/*:refs/remotes/origin/*'; then
+  ORIGIN_FETCH_SPECS="$(git -C "$REPO_ROOT" config --get-all remote.origin.fetch 2>/dev/null || true)"
+  if ! grep -qxF -- '+refs/heads/*:refs/remotes/origin/*' <<< "$ORIGIN_FETCH_SPECS"; then
     git -C "$REPO_ROOT" config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
   fi
   if ! git -C "$REPO_ROOT" rev-parse --verify --quiet refs/remotes/origin/develop >/dev/null; then

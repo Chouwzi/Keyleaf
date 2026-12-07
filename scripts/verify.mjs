@@ -505,10 +505,208 @@ export function validateHooksJson(hooksObj, agentsDir) {
 
 const ALLOWED_ENV_JSON_KEYS = new Set(['install', 'terminals']);
 const ALLOWED_ENV_SCRIPT_RUNNERS = new Set(['bash', 'sh', 'node']);
+const SHELL_ARG_FLAGS = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
+const NODE_INLINE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+const NODE_INLINE_PREFIXES = ['-e=', '--eval=', '-p=', '--print='];
+const NODE_ARG_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '-C',
+  '--conditions',
+  '--env-file',
+  '--env-file-if-exists',
+  '--input-type',
+]);
+
+function isLexicallyInsideDir(targetPath, baseDir) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isSameOrInsideDir(targetPath, baseDir) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function findNearestExistingPath(candidatePath) {
+  let current = path.resolve(candidatePath);
+  for (;;) {
+    try {
+      fs.lstatSync(current);
+      return current;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return null;
+      const parent = path.dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+  }
+}
 
 function isContainedInDir(targetPath, baseDir) {
-  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  if (!isLexicallyInsideDir(targetPath, baseDir)) {
+    return false;
+  }
+  const resolvedBase = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : path.resolve(baseDir);
+  const nearest = findNearestExistingPath(targetPath);
+  if (!nearest) return false;
+  try {
+    const resolvedNearest = fs.realpathSync(nearest);
+    if (path.resolve(nearest) === path.resolve(targetPath)) {
+      return isLexicallyInsideDir(resolvedNearest, resolvedBase);
+    }
+    return isSameOrInsideDir(resolvedNearest, resolvedBase);
+  } catch {
+    return false;
+  }
+}
+
+function flushToken(tokens, state) {
+  if (!state.hasToken) return;
+  tokens.push(state.current);
+  state.current = '';
+  state.hasToken = false;
+}
+
+function consumeQuotedChar(state, ch) {
+  if (state.quote === '\'') {
+    if (ch === '\'') state.quote = '';
+    else state.current += ch;
+    return;
+  }
+  if (state.escaped) {
+    state.current += ch === '"' || ch === '\\' ? ch : `\\${ch}`;
+    state.escaped = false;
+    return;
+  }
+  if (ch === '\\') {
+    state.escaped = true;
+    return;
+  }
+  if (ch === '"') {
+    state.quote = '';
+    return;
+  }
+  state.current += ch;
+}
+
+function consumeCommandChar(tokens, state, ch) {
+  if (state.quote) {
+    consumeQuotedChar(state, ch);
+    return;
+  }
+  if (state.escaped) {
+    state.current += ch;
+    state.hasToken = true;
+    state.escaped = false;
+    return;
+  }
+  if (ch === '\\') {
+    state.escaped = true;
+    state.hasToken = true;
+    return;
+  }
+  if (ch === '\'' || ch === '"') {
+    state.quote = ch;
+    state.hasToken = true;
+    return;
+  }
+  if (/\s/.test(ch)) {
+    flushToken(tokens, state);
+    return;
+  }
+  state.current += ch;
+  state.hasToken = true;
+}
+
+function tokenizeSimpleCommand(cmd) {
+  const tokens = [];
+  const state = { current: '', quote: '', hasToken: false, escaped: false };
+  for (const ch of cmd) {
+    consumeCommandChar(tokens, state, ch);
+  }
+  if (state.quote) return null;
+  if (state.escaped) state.current += '\\';
+  flushToken(tokens, state);
+  return tokens;
+}
+
+function isShellInlineFlag(token) {
+  return /^-[a-zA-Z]+$/.test(token) && (token.includes('c') || token.includes('s'));
+}
+
+function countShellFlagArgs(token) {
+  if (SHELL_ARG_FLAGS.has(token)) return 1;
+  if (token.length < 2 || (token[0] !== '-' && token[0] !== '+')) return 0;
+  const body = token.slice(1);
+  if (!/^[a-zA-Z]+$/.test(body)) return 0;
+  let count = 0;
+  for (const ch of body) {
+    if (ch === 'o' || ch === 'O') count += 1;
+  }
+  return count;
+}
+
+function isNodeInlineFlag(token) {
+  if (NODE_INLINE_FLAGS.has(token)) return true;
+  if (NODE_INLINE_PREFIXES.some((prefix) => token.startsWith(prefix))) return true;
+  return /^-[a-zA-Z]+$/.test(token) && (token.includes('e') || token.includes('p'));
+}
+
+function classifyRunnerToken(isShell, token) {
+  if (token === '--') return { kind: 'end', skip: 0 };
+  if (isShell) {
+    if (isShellInlineFlag(token)) return { kind: 'inline', skip: 0 };
+    const argCount = countShellFlagArgs(token);
+    if (argCount > 0) return { kind: 'skip', skip: argCount };
+    return { kind: token.startsWith('-') || token.startsWith('+') ? 'skip' : 'script', skip: 0 };
+  }
+  if (isNodeInlineFlag(token)) return { kind: 'inline', skip: 0 };
+  if (NODE_ARG_FLAGS.has(token)) return { kind: 'skip', skip: 1 };
+  return { kind: token.startsWith('-') ? 'skip' : 'script', skip: 0 };
+}
+
+export function extractEnvironmentScriptRef(installCmd) {
+  if (typeof installCmd !== 'string') return null;
+  const parts = tokenizeSimpleCommand(installCmd.trim());
+  if (!parts || parts.length < 2 || !ALLOWED_ENV_SCRIPT_RUNNERS.has(parts[0])) {
+    return null;
+  }
+  const runner = parts[0];
+  const isShell = runner === 'bash' || runner === 'sh';
+  for (let i = 1; i < parts.length; i += 1) {
+    const step = classifyRunnerToken(isShell, parts[i]);
+    switch (step.kind) {
+      case 'end':
+        return i + 1 < parts.length ? { runner, scriptRel: parts[i + 1] } : null;
+      case 'inline':
+        return null;
+      case 'script':
+        return { runner, scriptRel: parts[i] };
+      default:
+        i += step.skip;
+        break;
+    }
+  }
+  return null;
+}
+
+export function resolveEnvInstallScriptRel(repoRoot) {
+  const envJsonPath = path.join(repoRoot, '.agents', 'environment.json');
+  if (!fs.existsSync(envJsonPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(envJsonPath, 'utf8'));
+    const ref = extractEnvironmentScriptRef(parsed?.install);
+    if (!ref) return null;
+    const absRef = path.resolve(repoRoot, ref.scriptRel);
+    if (!isContainedInDir(absRef, repoRoot)) return null;
+    if (!fs.existsSync(absRef) || !fs.statSync(absRef).isFile()) return null;
+    return path.relative(repoRoot, absRef).replaceAll('\\', '/');
+  } catch {
+    return null;
+  }
 }
 
 function validateEnvironmentTerminals(terminals) {
@@ -527,20 +725,44 @@ function validateEnvironmentTerminals(terminals) {
     }
     if (typeof entry.command !== 'string' || entry.command.trim().length === 0) {
       failures.push(`.agents/environment.json terminals[${i}].command must be a non-empty string`);
+    } else if (/[\r\n]/.test(entry.command)) {
+      failures.push(`.agents/environment.json terminals[${i}].command must be a single line`);
     }
   }
   return failures;
 }
 
+function checkBashFileSyntax(scriptAbs, scriptRel) {
+  let bashBin = '';
+  if (fs.existsSync('/bin/bash')) {
+    bashBin = '/bin/bash';
+  } else if (fs.existsSync('/usr/bin/bash')) {
+    bashBin = '/usr/bin/bash';
+  } else {
+    return [];
+  }
+  const res = spawnSync(bashBin, ['-n', '--', scriptAbs], {
+    encoding: 'utf8',
+    env: { PATH: '/usr/bin:/bin' },
+  });
+  if (res.error) {
+    if (res.error.code === 'ENOENT') return [];
+    return [`.agents/environment.json bash -n failed to execute on ${scriptRel}: ${res.error.message}`];
+  }
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || '').trim();
+    return [`.agents/environment.json bash syntax error in ${scriptRel}: ${detail}`];
+  }
+  return [];
+}
+
 function validateEnvironmentScript(installCmd, repoRoot, checkBashSyntax) {
-  const parts = installCmd.trim().split(/\s+/);
-  if (parts.length !== 2 || !ALLOWED_ENV_SCRIPT_RUNNERS.has(parts[0])) {
-    return [];
+  if (tokenizeSimpleCommand(installCmd.trim()) === null) {
+    return ['.agents/environment.json "install" command has unbalanced quotes'];
   }
-  const [runner, scriptRel] = parts;
-  if (scriptRel.startsWith('-')) {
-    return [];
-  }
+  const ref = extractEnvironmentScriptRef(installCmd);
+  if (!ref) return [];
+  const { runner, scriptRel } = ref;
   const scriptAbs = path.resolve(repoRoot, scriptRel);
   if (!isContainedInDir(scriptAbs, repoRoot)) {
     return [`.agents/environment.json install script escapes repository root: ${scriptRel}`];
@@ -548,29 +770,8 @@ function validateEnvironmentScript(installCmd, repoRoot, checkBashSyntax) {
   if (!fs.existsSync(scriptAbs) || !fs.statSync(scriptAbs).isFile()) {
     return [`.agents/environment.json references missing install script: ${scriptRel}`];
   }
-  if (checkBashSyntax && runner === 'bash') {
-    let bashBin = '';
-    if (fs.existsSync('/bin/bash')) {
-      bashBin = '/bin/bash';
-    } else if (fs.existsSync('/usr/bin/bash')) {
-      bashBin = '/usr/bin/bash';
-    } else {
-      return [];
-    }
-    const res = spawnSync(bashBin, ['-n', scriptAbs], {
-      encoding: 'utf8',
-      env: { PATH: '/usr/bin:/bin' },
-    });
-    if (res.error) {
-      if (res.error.code === 'ENOENT') return [];
-      return [`.agents/environment.json bash -n failed to execute on ${scriptRel}: ${res.error.message}`];
-    }
-    if (res.status !== 0) {
-      const detail = (res.stderr || res.stdout || '').trim();
-      return [`.agents/environment.json bash syntax error in ${scriptRel}: ${detail}`];
-    }
-  }
-  return [];
+  if (!checkBashSyntax || runner !== 'bash') return [];
+  return checkBashFileSyntax(scriptAbs, scriptRel);
 }
 
 export function validateEnvironmentJson(envObj, repoRoot, options = {}) {
@@ -597,8 +798,35 @@ export function validateEnvironmentJson(envObj, repoRoot, options = {}) {
   return failures;
 }
 
+function runEnvironmentJsonAudit(reporter) {
+  const t0 = Date.now();
+  const failures = [];
+  const envJsonPath = path.join(REPO_ROOT, '.agents', 'environment.json');
+  const exists = fs.existsSync(envJsonPath);
+  if (exists) {
+    try {
+      const envObj = JSON.parse(fs.readFileSync(envJsonPath, 'utf8'));
+      failures.push(...validateEnvironmentJson(envObj, REPO_ROOT));
+    } catch (err) {
+      failures.push(`Invalid JSON in .agents/environment.json: ${err.message}`);
+    }
+  }
+  const durationMs = Date.now() - t0;
+  if (failures.length === 0) {
+    const msg = exists
+      ? '.agents/environment.json schema and install script verified'
+      : '.agents/environment.json absent (optional)';
+    reporter.log(`[PASS] ${msg}`);
+    reporter.record({ name: 'harness:environment-json', status: 'pass', durationMs, message: msg });
+    return true;
+  }
+  for (const f of failures) reporter.error(`[FAIL] ${f}`);
+  reporter.record({ name: 'harness:environment-json', status: 'fail', durationMs, details: failures });
+  return false;
+}
+
 export function isAgentInstructionFile(rel) {
-  const norm = rel.replace(/\\/g, '/');
+  const norm = rel.replaceAll('\\', '/');
   if (
     norm === 'AGENTS.md' ||
     norm.endsWith('/AGENTS.md') ||
@@ -607,7 +835,8 @@ export function isAgentInstructionFile(rel) {
     norm === 'GEMINI.md' ||
     norm.endsWith('/GEMINI.md') ||
     norm === 'README.md' ||
-    norm === 'GLOSSARY.md'
+    norm === 'GLOSSARY.md' ||
+    norm === 'scripts/setup-cloud-env.sh'
   ) {
     return true;
   }
@@ -1101,31 +1330,8 @@ function runHarnessAudit(releaseTag, reporter) {
   }
 
   // 4b. Cloud agent .agents/environment.json schema and install script syntax validation
-  {
-    const t0 = Date.now();
-    const failures = [];
-    const envJsonPath = path.join(REPO_ROOT, '.agents', 'environment.json');
-    if (fs.existsSync(envJsonPath)) {
-      try {
-        const envObj = JSON.parse(fs.readFileSync(envJsonPath, 'utf8'));
-        failures.push(...validateEnvironmentJson(envObj, REPO_ROOT));
-      } catch (err) {
-        failures.push(`Invalid JSON in .agents/environment.json: ${err.message}`);
-      }
-    }
-
-    const durationMs = Date.now() - t0;
-    if (failures.length === 0) {
-      const msg = fs.existsSync(envJsonPath)
-        ? '.agents/environment.json schema and install script verified'
-        : '.agents/environment.json absent (optional)';
-      reporter.log(`[PASS] ${msg}`);
-      reporter.record({ name: 'harness:environment-json', status: 'pass', durationMs, message: msg });
-    } else {
-      allOk = false;
-      for (const f of failures) reporter.error(`[FAIL] ${f}`);
-      reporter.record({ name: 'harness:environment-json', status: 'fail', durationMs, details: failures });
-    }
+  if (!runEnvironmentJsonAudit(reporter)) {
+    allOk = false;
   }
 
   // 5. Tracked files hygiene (secrets, forbidden files, conflict markers) + hidden-Unicode/Bidi prompt-injection scan
@@ -1136,11 +1342,15 @@ function runHarnessAudit(releaseTag, reporter) {
     const trackedRaw = runGit(['ls-files']);
     const trackedFiles = trackedRaw ? trackedRaw.split(/\r?\n/).filter(Boolean) : [];
     const unicodeTargets = new Set(trackedFiles.filter(isAgentInstructionFile));
-    // Also include living docs on disk in case newly created before git add
+    // Also include living docs and any .agents/environment.json install script on disk
     for (const docRel of AGENT_DOCS_TO_LINT) {
       if (fs.existsSync(path.join(REPO_ROOT, docRel))) {
         unicodeTargets.add(docRel);
       }
+    }
+    const envScriptRel = resolveEnvInstallScriptRel(REPO_ROOT);
+    if (envScriptRel) {
+      unicodeTargets.add(envScriptRel);
     }
 
     let scannedTextFiles = 0;
