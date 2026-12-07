@@ -18,6 +18,7 @@ import {
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
+import { stripHeadingMarkdown } from '../shared/noteFormatting';
 import {
   CustomButton,
   CustomSelect,
@@ -49,13 +50,7 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
     if (block.type !== 'h1' && block.type !== 'h2' && block.type !== 'h3') continue;
-    const cleaned = block.contentMd
-      .replace(/\$\$?([^$]+)\$\$?/g, '$1')
-      .replace(/\\vec\{([^}]+)\}/g, '$1')
-      .replace(/\\[a-zA-Z]+/g, ' ')
-      .replace(/[*_`~#]+/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const cleaned = stripHeadingMarkdown(block.contentMd);
     if (!cleaned) continue;
     items.push({
       id: block.id,
