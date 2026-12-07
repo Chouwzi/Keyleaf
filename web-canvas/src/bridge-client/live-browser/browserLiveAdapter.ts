@@ -285,7 +285,7 @@ export class BrowserLiveAdapter implements TransportPort {
 
     const settings = this.store.getSettings();
     if (settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0) {
-      void this.rebuildLectureFromAudio(lecture.id);
+      void this.rebuildLectureFromAudio(lecture.id).catch(() => {});
     }
     return lecture.id;
   }
@@ -786,9 +786,13 @@ export class BrowserLiveAdapter implements TransportPort {
         isCancelled: () => this.disposed,
       });
 
-      if (summary.processedChunks === 0 && (summary.fatalError || summary.lastError)) {
+      if (summary.fatalError || (summary.processedChunks === 0 && summary.lastError)) {
         const classified = classifyPipelineError(summary.fatalError ?? summary.lastError);
-        if (!this.disposed && this.store.getLectures().some((l) => l.id === lectureId)) {
+        if (
+          summary.processedChunks === 0 &&
+          !this.disposed &&
+          this.store.getLectures().some((l) => l.id === lectureId)
+        ) {
           this.store.setBlocks(lectureId, previousBlocks);
           this.emitHydrate(null);
         }

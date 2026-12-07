@@ -1267,16 +1267,18 @@ export class BrowserLiveHostLink implements HostLink {
 
     const settings = this.store.getInternalSettings();
     if (settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0) {
-      void this.rebuildLectureFromAudio(lecture.id).then((res) => {
-        if (!res.ok && !this.disposed) {
-          this.captureNoticeSeq += 1;
-          this.replyError(
-            `capture_notice_${this.captureNoticeSeq}`,
-            res.errorCode ?? 'NETWORK_ERROR',
-            res.message,
-          );
-        }
-      });
+      void this.rebuildLectureFromAudio(lecture.id)
+        .then((res) => {
+          if (!res.ok && !this.disposed) {
+            this.captureNoticeSeq += 1;
+            this.replyError(
+              `capture_notice_${this.captureNoticeSeq}`,
+              res.errorCode ?? 'NETWORK_ERROR',
+              res.message,
+            );
+          }
+        })
+        .catch(() => {});
     }
     return lecture.id;
   }
@@ -1334,9 +1336,13 @@ export class BrowserLiveHostLink implements HostLink {
         isCancelled: () => this.disposed,
       });
 
-      if (summary.processedChunks === 0 && (summary.fatalError || summary.lastError)) {
+      if (summary.fatalError || (summary.processedChunks === 0 && summary.lastError)) {
         const classified = classifyPipelineError(summary.fatalError ?? summary.lastError);
-        if (!this.disposed && this.store.getLectures().some((l) => l.id === lectureId)) {
+        if (
+          summary.processedChunks === 0 &&
+          !this.disposed &&
+          this.store.getLectures().some((l) => l.id === lectureId)
+        ) {
           this.store.setBlocks(lectureId, previousBlocks);
           this.emitNotebookReset();
         }

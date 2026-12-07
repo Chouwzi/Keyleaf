@@ -69,6 +69,24 @@ function makeMultiChunkSpeechPcm(): Float32Array {
   return pcm;
 }
 
+function makeThreeChunkSpeechPcm(): Float32Array {
+  // 3 distinct speech bursts (~6s each separated by 1s silence) at 16kHz -> >=3 speech chunks
+  const sampleRate = 16_000;
+  const totalSamples = sampleRate * 21;
+  const pcm = new Float32Array(totalSamples);
+  const fillTone = (startSec: number, endSec: number) => {
+    const from = Math.floor(startSec * sampleRate);
+    const to = Math.floor(endSec * sampleRate);
+    for (let i = from; i < to; i += 1) {
+      pcm[i] = Math.sin((2 * Math.PI * 260 * i) / sampleRate) * 0.09;
+    }
+  };
+  fillTone(0.3, 6.2);
+  fillTone(7.2, 13.0);
+  fillTone(14.0, 19.8);
+  return pcm;
+}
+
 function stubAudioContextForDecode(pcm: Float32Array, sampleRate = 16_000): void {
   class FakeDecodeAudioContext {
     decodeAudioData = vi.fn().mockResolvedValue({
@@ -1661,6 +1679,111 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
       expect(notices[0]!.error.userMessage).toBe('Invalid access key.');
     });
     link.dispose();
+  });
+
+  it('BrowserLiveHostLink & BrowserLiveAdapter: mid-rebuild fatal abort after chunk 1 succeeds surfaces error without wiping chunk 1 rebuilt notes', async () => {
+    stubAudioContextForDecode(makeThreeChunkSpeechPcm());
+
+    // 1. BrowserLiveHostLink: chunk 1 succeeds, chunk 2 hits fatal quota_exhausted -> stops (2 calls, not 3), keeps chunk 1 note, returns ok=false
+    const hostStore = makeHostStore();
+    const hostCourse = hostStore.saveCourse({ title: 'MidAbort', colorHex: '#2563EB', glossaryHint: '' });
+    const hostLecture = hostStore.createLecture(hostCourse.id, 'Partial Quota');
+    hostStore.updateLecture(hostLecture.id, { status: 'COMPLETED', audioPath: 'partial.wav' });
+    await seedLectureWithBlocksAndAudio(hostStore, hostLecture.id);
+
+    let hostChunkCalls = 0;
+    const hostComplete = vi.fn(async () => {
+      hostChunkCalls += 1;
+      if (hostChunkCalls === 1) {
+        return makeDraftResponse('First rebuilt chunk', ['Chunk 1 rebuilt cleanly']);
+      }
+      throw new PcAiError(
+        'quota_exhausted',
+        'Usage limit reached for this note mode. Switch modes or try again later.',
+        { status: 429, retryable: false },
+      );
+    });
+    const hostConsolidate = vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 }));
+
+    const link = new BrowserLiveHostLink({
+      store: hostStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: hostComplete,
+        consolidateDrafts: hostConsolidate,
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const hostReply = await runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: hostLecture.id,
+    });
+    expect(hostReply.ok).toBe(false);
+    if (!hostReply.ok) {
+      expect(hostReply.error.userMessage).toBe(
+        'Usage limit reached for this note mode. Switch modes or try again later.',
+      );
+    }
+    expect(hostComplete).toHaveBeenCalledTimes(2);
+    expect(hostConsolidate).not.toHaveBeenCalled();
+    expect(runtime.read().capture.pendingChunks).toBe(0);
+    // Chunk 1 rebuilt note + user_locked note are kept (NOT rolled back to old non-locked blocks)
+    expect(
+      hostStore.getBlocks(hostLecture.id).some((b) => b.contentMd.includes('Chunk 1 rebuilt cleanly')),
+    ).toBe(true);
+    expect(hostStore.getBlocks(hostLecture.id).some((b) => b.id === 'b_locked_1')).toBe(true);
+    expect(hostStore.getBlocks(hostLecture.id).some((b) => b.id === 'b_draft_1')).toBe(false);
+    runtime.dispose();
+
+    // 2. BrowserLiveAdapter: chunk 1 succeeds, chunk 2 hits fatal auth -> stops (2 calls), keeps chunk 1 note, emits error toast and returns false
+    const adapterStore = makeAdapterStore();
+    const adapterCourse = adapterStore.saveCourse({ title: 'MidAbort2', colorHex: '#2563EB', glossaryHint: '' });
+    const adapterLecture = adapterStore.createLecture(adapterCourse.id, 'Partial Auth');
+    adapterStore.updateLecture(adapterLecture.id, { status: 'COMPLETED', audioPath: 'partial2.wav' });
+    await seedLectureWithBlocksAndAudio(adapterStore, adapterLecture.id);
+
+    let adapterChunkCalls = 0;
+    const adapterComplete = vi.fn(async () => {
+      adapterChunkCalls += 1;
+      if (adapterChunkCalls === 1) {
+        return makeDraftResponse('Adapter first rebuilt chunk', ['Adapter chunk 1 rebuilt cleanly']);
+      }
+      throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+    });
+    const adapterConsolidate = vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 }));
+
+    const adapter = new BrowserLiveAdapter({
+      store: adapterStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: adapterComplete,
+        consolidateDrafts: adapterConsolidate,
+      },
+    });
+    const events: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => events.push(m));
+
+    const adapterOk = await adapter.rebuildLectureFromAudio(adapterLecture.id);
+    expect(adapterOk).toBe(false);
+    expect(adapterComplete).toHaveBeenCalledTimes(2);
+    expect(adapterConsolidate).not.toHaveBeenCalled();
+    expect(
+      adapterStore
+        .getBlocks(adapterLecture.id)
+        .some((b) => b.contentMd.includes('Adapter chunk 1 rebuilt cleanly')),
+    ).toBe(true);
+    expect(adapterStore.getBlocks(adapterLecture.id).some((b) => b.id === 'b_locked_1')).toBe(true);
+    expect(adapterStore.getBlocks(adapterLecture.id).some((b) => b.id === 'b_draft_1')).toBe(false);
+    const toast = events
+      .filter((e): e is Extract<KotlinToWebMessage, { type: 'ExportResult' }> => e.type === 'ExportResult')
+      .at(-1);
+    expect(toast?.payload.ok).toBe(false);
+    expect(toast?.payload.message).toBe('Invalid access key.');
+    adapter.dispose();
   });
 });
 
