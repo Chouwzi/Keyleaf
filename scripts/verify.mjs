@@ -1478,6 +1478,18 @@ export function runCloudChecks(reporter, repoRoot = REPO_ROOT) {
     );
   }
 
+  const hasSqlMigration = fs
+    .readdirSync(migrationsDir, { withFileTypes: true })
+    .some((entry) => entry.isFile() && entry.name.endsWith('.sql'));
+  if (!hasSqlMigration) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/supabase/migrations/ has no .sql migration files.',
+    );
+  }
+
   let ok = runStep(
     'Cloud Backbone: Bun Test',
     'cloud:test',
@@ -1649,10 +1661,6 @@ function main() {
   ok = runHarnessAudit(opts.releaseTag, reporter) && ok;
   const harnessRanExt = true;
 
-  if (opts.harness || opts.releaseTag !== null) {
-    reporter.finish(ok);
-  }
-
   const explicitSurface =
     opts.web ||
     opts.ext ||
@@ -1663,6 +1671,11 @@ function main() {
     opts.cloud ||
     opts.ux ||
     opts.seam;
+
+  if ((opts.harness || opts.releaseTag !== null) && !opts.all && !explicitSurface) {
+    reporter.finish(ok);
+  }
+
   let runWeb = opts.all || opts.web;
   let runExt = opts.all || opts.ext;
   let runE2e = opts.all || opts.e2e;

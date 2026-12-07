@@ -715,6 +715,17 @@ jobs:
             echo "::error::cloud-backbone/ exists but cloud-backbone/supabase/migrations/ is missing."
             exit 1
           else
+            HAS_SQL="false"
+            for sql_file in cloud-backbone/supabase/migrations/*.sql; do
+              if [ -f "$sql_file" ]; then
+                HAS_SQL="true"
+                break
+              fi
+            done
+            if [ "$HAS_SQL" != "true" ]; then
+              echo "::error::cloud-backbone/ exists but cloud-backbone/supabase/migrations/ has no .sql migration files."
+              exit 1
+            fi
             echo "has_cloud=true" >> "$GITHUB_OUTPUT"
           fi
 

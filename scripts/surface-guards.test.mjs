@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -144,9 +145,51 @@ test('runCloudChecks enforces 3-state fail-closed guard (absent -> warn/pass; mi
     assert.equal(runCloudChecks(missingMigrationsRep, tmpRepo), false);
     assert.equal(missingMigrationsRep.checks[0]?.status, 'fail');
     assert.ok(missingMigrationsRep.checks[0]?.message.includes('cloud-backbone/supabase/migrations/ is missing'));
+
+    // 5. cloud-backbone/supabase/migrations/ present but empty (or lacking regular .sql files) -> hard fail
+    fs.mkdirSync(path.join(tmpRepo, 'cloud-backbone', 'supabase', 'migrations', 'not-a-file.sql'), {
+      recursive: true,
+    });
+    const emptyMigrationsRep = makeMemoryReporter();
+    assert.equal(runCloudChecks(emptyMigrationsRep, tmpRepo), false);
+    assert.equal(emptyMigrationsRep.checks[0]?.status, 'fail');
+    assert.ok(emptyMigrationsRep.checks[0]?.message.includes('has no .sql migration files'));
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test('verify.mjs does not silently skip surface checks when combining --harness or --release with explicit surface flags', () => {
+  const harnessCloud = spawnSync(
+    process.execPath,
+    [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--harness', '--cloud', '--json'],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  );
+  assert.equal(harnessCloud.status, 0, `verify.mjs --harness --cloud --json failed:\n${harnessCloud.stdout}\n${harnessCloud.stderr}`);
+  const parsedCloud = JSON.parse(harnessCloud.stdout);
+  assert.equal(parsedCloud.ok, true);
+  const cloudByName = new Map(parsedCloud.checks.map((c) => [c.name, c]));
+  assert.equal(cloudByName.get('harness:version-lockstep')?.status, 'pass');
+  assert.equal(cloudByName.get('cloud:test')?.status, 'pass');
+  assert.ok(
+    cloudByName.has('cloud:typecheck'),
+    'Expected --harness --cloud to execute cloud:typecheck (pass or warn) instead of exiting early',
+  );
+
+  const releaseApple = spawnSync(
+    process.execPath,
+    [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--release', 'v1.5.0', '--apple', '--json'],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  );
+  assert.equal(releaseApple.status, 0, `verify.mjs --release v1.5.0 --apple --json failed:\n${releaseApple.stdout}\n${releaseApple.stderr}`);
+  const parsedApple = JSON.parse(releaseApple.stdout);
+  assert.equal(parsedApple.ok, true);
+  const appleByName = new Map(parsedApple.checks.map((c) => [c.name, c]));
+  assert.equal(appleByName.get('harness:version-lockstep')?.status, 'pass');
+  assert.ok(
+    appleByName.has('apple:swift-test'),
+    'Expected --release v1.5.0 --apple to execute apple:swift-test instead of exiting early',
+  );
 });
 
 test('CI workflow wires cloud-backbone into changes, fail-closed presence check, and required CI Gate without renaming it', () => {
@@ -155,6 +198,7 @@ test('CI workflow wires cloud-backbone into changes, fail-closed presence check,
   assert.ok(ciYml.includes('cloud: ${{ steps.detect.outputs.cloud }}'));
   assert.ok(ciYml.includes('^(cloud-backbone/|contracts/)'));
   assert.ok(ciYml.includes('name: Cloud Backbone (Supabase SQL & CF Workers)'));
+  assert.ok(ciYml.includes('has no .sql migration files'));
   assert.ok(ciYml.includes('RES_CLOUD: ${{ needs.cloud-backbone.result }}'));
   assert.ok(ciYml.includes('"cloud-backbone:$RES_CLOUD"'));
   assert.ok(ciYml.includes('node web-canvas/node_modules/typescript/bin/tsc -p cloud-backbone/tsconfig.json --noEmit'));
