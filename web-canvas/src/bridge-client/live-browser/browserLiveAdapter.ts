@@ -5,6 +5,7 @@ import {
 import { validateImportedAudioFile } from '../audioImportValidation';
 import type { AudioCaptureMode, QaTurn, RefinementStatus, TransportPort } from '../transport';
 import type {
+  AppSettings,
   AudioStatusPayload,
   BlockDelta,
   KotlinToWebMessage,
@@ -38,6 +39,15 @@ import {
   type StudioCapturePreferences,
 } from './pcStorage';
 import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './pcTutorChat';
+import {
+  buildAiConfigFingerprint,
+  classifyPipelineError,
+  computeRetryBackoffMs,
+  createCancelableSleeper,
+  type CancelableSleeper,
+  type ClassifiedPipelineError,
+  type PipelineErrorKind,
+} from './pipelineRetry';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
 const PASS2_COOLDOWN_MS = 25_000;
@@ -58,6 +68,13 @@ interface QueuedAudioChunk {
   retries: number;
 }
 
+interface AiCircuitBreakerState {
+  configFingerprint: string;
+  kind: PipelineErrorKind;
+  openUntilMs: number;
+  userMessage: string;
+}
+
 export interface BrowserLiveAdapterOptions {
   store?: PcNotebookStore;
   audioSessionFactory?: BrowserAudioSessionFactory;
@@ -65,10 +82,14 @@ export interface BrowserLiveAdapterOptions {
   targetWindow?: Window;
   enableWebSpeechPreview?: boolean;
   getStudioPreferences?: () => StudioCapturePreferences;
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export class BrowserLiveAdapter implements TransportPort {
   private readonly store: PcNotebookStore;
+  private readonly clock: () => number;
+  private readonly sleeper: CancelableSleeper;
   private readonly audioSessionFactory: BrowserAudioSessionFactory;
   private readonly aiClient: PcAiClientLike;
   private readonly synthesis: LiveNoteSynthesisEngine;
@@ -91,6 +112,8 @@ export class BrowserLiveAdapter implements TransportPort {
   private sseCaptionLockUntilMs = 0;
   private disposed = false;
   private refinementResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private aiCircuitBreaker: AiCircuitBreakerState | null = null;
+  private lastPipelineNoticeKey: string | null = null;
   private refinementStatus: RefinementStatus = {
     lectureId: null,
     phase: 'idle',
@@ -117,6 +140,8 @@ export class BrowserLiveAdapter implements TransportPort {
   constructor(options: BrowserLiveAdapterOptions = {}) {
     const win = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
     this.store = options.store ?? new PcNotebookStore();
+    this.clock = options.clock ?? (() => Date.now());
+    this.sleeper = createCancelableSleeper(options.sleep);
     this.audioSessionFactory = options.audioSessionFactory ?? createRealBrowserAudioSession;
     this.aiClient = options.aiClient ?? new PcAiClient();
     const synthesisAiClient: PcAiClientLike = {
@@ -246,7 +271,7 @@ export class BrowserLiveAdapter implements TransportPort {
       }
       this.store.updateLecture(lecture.id, {
         status: 'COMPLETED',
-        endedAt: Date.now(),
+        endedAt: this.clock(),
         durationMs,
         audioPath: validated.filename,
       });
@@ -304,6 +329,9 @@ export class BrowserLiveAdapter implements TransportPort {
 
   dispose(): void {
     this.disposed = true;
+    this.sleeper.cancel();
+    this.aiCircuitBreaker = null;
+    this.lastPipelineNoticeKey = null;
     if (this.refinementResetTimer) clearTimeout(this.refinementResetTimer);
     this.refinementResetTimer = null;
     void this.activeSession?.stop();
@@ -415,6 +443,7 @@ export class BrowserLiveAdapter implements TransportPort {
         break;
       case 'SaveSettings':
         this.store.saveSettings(message.payload.settings);
+        this.resetPipelineRecoveryState(true);
         this.emitHydrate(reqId);
         break;
       case 'TestConnection': {
@@ -462,6 +491,7 @@ export class BrowserLiveAdapter implements TransportPort {
     this.player.reset();
     this.sseCaptionLockUntilMs = 0;
     this.lastConsolidationAtMs = 0;
+    this.resetPipelineRecoveryState(true);
 
     const lecture = this.store.createLecture(courseId, title);
     this.recordingLectureId = lecture.id;
@@ -502,7 +532,10 @@ export class BrowserLiveAdapter implements TransportPort {
       },
       onIdleSilence: (silenceMs) => {
         if (silenceMs < 5000) return;
-        if (this.lastConsolidationAtMs > 0 && Date.now() - this.lastConsolidationAtMs < PASS2_COOLDOWN_MS) {
+        if (
+          this.lastConsolidationAtMs > 0 &&
+          this.clock() - this.lastConsolidationAtMs < PASS2_COOLDOWN_MS
+        ) {
           return;
         }
         if (this.drainingQueue || this.consolidating) {
@@ -515,7 +548,7 @@ export class BrowserLiveAdapter implements TransportPort {
         if (this.recordingLectureId !== lecture.id || this.audioStatus.captureState !== 'RECORDING') {
           return;
         }
-        if (Date.now() < this.sseCaptionLockUntilMs) return;
+        if (this.clock() < this.sseCaptionLockUntilMs) return;
         const cleaned = interimText.replace(/\s+/g, ' ').trim();
         if (!cleaned) return;
         this.emit({
@@ -527,7 +560,7 @@ export class BrowserLiveAdapter implements TransportPort {
       onMicError: (msg) => {
         this.permissions = { ...this.permissions, microphoneGranted: false };
         this.audioStatus = { ...this.audioStatus, captureState: 'IDLE', lectureId: null };
-        this.store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: Date.now() });
+        this.store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: this.clock() });
         this.recordingLectureId = null;
         this.emitHydrate(null);
         this.emitToast(false, msg);
@@ -575,7 +608,7 @@ export class BrowserLiveAdapter implements TransportPort {
 
     this.store.updateLecture(lectureId, {
       status: 'COMPLETED',
-      endedAt: Date.now(),
+      endedAt: this.clock(),
       durationMs: Math.max(elapsed, 1000),
     });
     this.audioStatus = {
@@ -689,9 +722,12 @@ export class BrowserLiveAdapter implements TransportPort {
         this.emitToast(true, updated > 0 ? 'Notes polished.' : 'Notes are already clean.');
       }
       return updated > 0;
-    } catch {
+    } catch (err) {
       this.setRefinementStatus({ lectureId: null, phase: 'idle', label: '', progress: 0 });
-      if (emitToastResult) this.emitToast(false, 'Could not polish notes right now.');
+      if (emitToastResult) {
+        const classified = classifyPipelineError(err);
+        this.emitToast(false, classified.userMessage || 'Could not polish notes right now.');
+      }
       return false;
     } finally {
       this.consolidating = false;
@@ -727,14 +763,13 @@ export class BrowserLiveAdapter implements TransportPort {
         return false;
       }
 
-      const lockedBlocks = this.store
-        .getBlocks(lectureId)
-        .filter((b) => b.status === 'user_locked');
+      const previousBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
+      const lockedBlocks = previousBlocks.filter((b) => b.status === 'user_locked');
       this.store.setBlocks(lectureId, lockedBlocks);
       this.emitHydrate(null);
 
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
-      await this.synthesis.rebuildFromSpeechChunks({
+      const summary = await this.synthesis.rebuildFromSpeechChunks({
         lectureId,
         lectureTitle: lecture.title,
         glossaryHint: course?.glossaryHint ?? '',
@@ -747,8 +782,21 @@ export class BrowserLiveAdapter implements TransportPort {
           this.audioStatus = { ...this.audioStatus, pendingChunks };
           this.emitAudioStatus();
         },
+        sleep: (ms) => this.sleeper.sleep(ms),
         isCancelled: () => this.disposed,
       });
+
+      if (summary.processedChunks === 0 && (summary.fatalError || summary.lastError)) {
+        const classified = classifyPipelineError(summary.fatalError ?? summary.lastError);
+        if (!this.disposed && this.store.getLectures().some((l) => l.id === lectureId)) {
+          this.store.setBlocks(lectureId, previousBlocks);
+          this.emitHydrate(null);
+        }
+        this.emitToast(false, classified.userMessage || 'Could not rebuild notes right now.');
+        return false;
+      }
+
+      if (this.disposed) return false;
 
       this.emitToast(true, 'Notes rebuilt from audio.');
       return true;
@@ -759,17 +807,74 @@ export class BrowserLiveAdapter implements TransportPort {
     }
   }
 
-  private async drainChunkQueue(): Promise<void> {
-    if (this.activeDrain) return this.activeDrain;
-    this.drainingQueue = true;
-    const run = this.runDrainLoop();
-    this.activeDrain = run;
-    try {
-      await run;
-    } finally {
-      this.activeDrain = null;
-      this.drainingQueue = false;
+  private resetPipelineRecoveryState(kickDrain: boolean): void {
+    this.aiCircuitBreaker = null;
+    this.lastPipelineNoticeKey = null;
+    this.sleeper.wake();
+    if (kickDrain && !this.disposed && this.chunkQueue.length > 0) {
+      void this.drainChunkQueue();
     }
+  }
+
+  private getOpenCircuitBreaker(settings: AppSettings): AiCircuitBreakerState | null {
+    if (!this.aiCircuitBreaker) return null;
+    const fp = buildAiConfigFingerprint(settings);
+    if (this.aiCircuitBreaker.configFingerprint !== fp) {
+      this.aiCircuitBreaker = null;
+      this.lastPipelineNoticeKey = null;
+      return null;
+    }
+    if (
+      this.aiCircuitBreaker.openUntilMs !== Number.POSITIVE_INFINITY &&
+      this.clock() >= this.aiCircuitBreaker.openUntilMs
+    ) {
+      this.aiCircuitBreaker = null;
+      return null;
+    }
+    return this.aiCircuitBreaker;
+  }
+
+  private emitPipelineNoticeOnce(
+    classified: ClassifiedPipelineError,
+    configFingerprint: string,
+  ): void {
+    if (this.disposed || !classified.userMessage) return;
+    const key = `${configFingerprint}|${classified.kind}|${classified.userMessage}`;
+    if (this.lastPipelineNoticeKey === key) return;
+    this.lastPipelineNoticeKey = key;
+    this.emitToast(false, classified.userMessage);
+  }
+
+  private bookmarkAndDropChunk(chunk: QueuedAudioChunk, consumedCount: number): void {
+    this.emitPatch(
+      chunk.lectureId,
+      this.store.insertAudioBookmark(chunk.lectureId, chunk.startMs, chunk.endMs),
+    );
+    this.chunkQueue.splice(0, consumedCount);
+    this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+    this.emitAudioStatus();
+  }
+
+  private drainChunkQueue(): Promise<void> {
+    if (this.activeDrain) return this.activeDrain;
+    if (this.chunkQueue.length === 0 || this.disposed) return Promise.resolve();
+    this.drainingQueue = true;
+    let finished = false;
+    const run = (async () => {
+      try {
+        while (this.chunkQueue.length > 0 && !this.disposed) {
+          await this.runDrainLoop();
+        }
+      } finally {
+        finished = true;
+        this.activeDrain = null;
+        this.drainingQueue = false;
+      }
+    })();
+    if (!finished) {
+      this.activeDrain = run;
+    }
+    return run;
   }
 
   private async runDrainLoop(): Promise<void> {
@@ -781,10 +886,18 @@ export class BrowserLiveAdapter implements TransportPort {
       const lecture = this.store.getLectures().find((l) => l.id === chunk.lectureId);
       if (!lecture) {
         this.chunkQueue.splice(0, consumedCount);
+        this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+        this.emitAudioStatus();
         continue;
       }
 
       const settings = this.store.getSettings();
+      const configFingerprint = buildAiConfigFingerprint(settings);
+      if (this.getOpenCircuitBreaker(settings)) {
+        this.bookmarkAndDropChunk(chunk, consumedCount);
+        continue;
+      }
+
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
 
       try {
@@ -799,7 +912,7 @@ export class BrowserLiveAdapter implements TransportPort {
           endMs: chunk.endMs,
           shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
           onPartialTranscript: (display) => {
-            this.sseCaptionLockUntilMs = Date.now() + 1800;
+            this.sseCaptionLockUntilMs = this.clock() + 1800;
             this.emit({
               type: 'LiveTranscript',
               requestId: null,
@@ -814,8 +927,11 @@ export class BrowserLiveAdapter implements TransportPort {
           continue;
         }
 
+        this.aiCircuitBreaker = null;
+        this.lastPipelineNoticeKey = null;
+
         if (result.displayTranscript && isMeaningfulTranscriptLine(result.displayTranscript)) {
-          this.sseCaptionLockUntilMs = Date.now() + 3500;
+          this.sseCaptionLockUntilMs = this.clock() + 3500;
           this.emit({
             type: 'LiveTranscript',
             requestId: null,
@@ -840,7 +956,7 @@ export class BrowserLiveAdapter implements TransportPort {
           .filter((b) => b.status === 'draft').length;
         const isFirstConsolidation = this.lastConsolidationAtMs === 0;
         const cooledDown =
-          isFirstConsolidation || Date.now() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS;
+          isFirstConsolidation || this.clock() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS;
         const midDrainMinDrafts = isFirstConsolidation
           ? PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS
           : PASS2_STEADY_MID_DRAIN_MIN_DRAFTS;
@@ -853,32 +969,58 @@ export class BrowserLiveAdapter implements TransportPort {
           void this.tryIdleConsolidation(chunk.lectureId, midDrainMinDrafts, 1);
         }
       } catch (err) {
+        if (this.disposed) break;
         const head = this.chunkQueue[0];
         if (!head || head !== headRef) {
           this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
           this.emitAudioStatus();
           continue;
         }
-        if (err instanceof Error && err.message === 'Recorded audio clip was empty.') {
+        const classified = classifyPipelineError(err);
+        if (classified.kind === 'empty_clip') {
           this.chunkQueue.splice(0, consumedCount);
           this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
           this.emitAudioStatus();
           continue;
         }
-        head.retries += 1;
+        if (!classified.retryable) {
+          this.bookmarkAndDropChunk(chunk, consumedCount);
+          this.aiCircuitBreaker = {
+            configFingerprint,
+            kind: classified.kind,
+            openUntilMs:
+              classified.kind === 'quota_exhausted'
+                ? this.clock() + 60_000
+                : Number.POSITIVE_INFINITY,
+            userMessage: classified.userMessage,
+          };
+          this.emitPipelineNoticeOnce(classified, configFingerprint);
+          continue;
+        }
+
+        const nextAttempt = head.retries + 1;
+        const backoff = computeRetryBackoffMs(classified, nextAttempt);
+        if (backoff.deferToCooldownMs !== undefined) {
+          this.bookmarkAndDropChunk(chunk, consumedCount);
+          this.aiCircuitBreaker = {
+            configFingerprint,
+            kind: classified.kind,
+            openUntilMs: this.clock() + backoff.deferToCooldownMs,
+            userMessage: classified.userMessage,
+          };
+          this.emitPipelineNoticeOnce(classified, configFingerprint);
+          continue;
+        }
+
+        head.retries = nextAttempt;
         if (head.retries >= 3) {
-          this.emitPatch(
-            chunk.lectureId,
-            this.store.insertAudioBookmark(chunk.lectureId, chunk.startMs, chunk.endMs),
-          );
-          this.chunkQueue.splice(0, consumedCount);
-          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
-          this.emitAudioStatus();
+          this.bookmarkAndDropChunk(chunk, consumedCount);
+          this.emitPipelineNoticeOnce(classified, configFingerprint);
         } else {
           if (consumedCount > 1) {
             this.chunkQueue.splice(0, consumedCount, { ...chunk, retries: head.retries });
           }
-          await new Promise((r) => setTimeout(r, 1200));
+          await this.sleeper.sleep(backoff.delayMs);
         }
       }
     }
@@ -887,16 +1029,17 @@ export class BrowserLiveAdapter implements TransportPort {
     const deferredId = this.pendingIdleConsolidationLectureId;
     if (deferredId && this.recordingLectureId === deferredId) {
       this.pendingIdleConsolidationLectureId = null;
-      await this.tryIdleConsolidation(deferredId, 3, 0);
+      void this.tryIdleConsolidation(deferredId, 3, 0);
     } else if (lastProcessedLectureId && this.recordingLectureId === lastProcessedLectureId) {
       const drafts = this.store
         .getBlocks(lastProcessedLectureId)
         .filter((b) => b.status === 'draft').length;
       if (
-        Date.now() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS ||
+        this.lastConsolidationAtMs === 0 ||
+        this.clock() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS ||
         drafts >= PASS2_BURST_BYPASS_DRAFTS
       ) {
-        await this.tryIdleConsolidation(lastProcessedLectureId, 4, 2);
+        void this.tryIdleConsolidation(lastProcessedLectureId, 4, 2);
       }
     }
   }
@@ -906,8 +1049,12 @@ export class BrowserLiveAdapter implements TransportPort {
     minDrafts = 3,
     excludeTrailingCount = 0,
   ): Promise<void> {
-    if (this.consolidating || this.disposed) {
+    if (this.disposed) return;
+    if (this.consolidating) {
       this.pendingIdleConsolidationLectureId = lectureId;
+      return;
+    }
+    if (this.getOpenCircuitBreaker(this.store.getSettings())) {
       return;
     }
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
@@ -920,7 +1067,7 @@ export class BrowserLiveAdapter implements TransportPort {
         excludeTrailingCount >=
       minDrafts;
     if (eligible) {
-      this.lastConsolidationAtMs = Date.now();
+      this.lastConsolidationAtMs = this.clock();
       if (this.refinementStatus.phase === 'idle') {
         this.setRefinementStatus({
           lectureId,
