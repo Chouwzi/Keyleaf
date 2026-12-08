@@ -46,6 +46,15 @@
     '.ygicle',
   ];
 
+  function hasJoinedCall(doc, captionEvidence) {
+    if (captionEvidence) return true;
+    const controls = doc.querySelectorAll('button[aria-label*="Leave call" i], button[data-tooltip*="Leave call" i], button[aria-label*="Leave meeting" i], button[aria-label*="R?i kh?i cu?c g?i" i], button[aria-label*="??????"]');
+    if (Array.from(controls).some((button) => button.getClientRects().length)) return true;
+    const icons = doc.querySelectorAll('button i, button .google-symbols, button .material-icons');
+    return Array.from(icons).some((icon) => icon.textContent.trim() === 'call_end' &&
+      icon.closest('button')?.getClientRects().length);
+  }
+
   function normalizeWhitespace(value) {
     if (typeof value !== 'string') return '';
     return value.replace(/\s+/g, ' ').trim();
@@ -461,7 +470,7 @@
       sendRuntimeMessage(
         {
           type: 'OPEN_SIDE_PANEL',
-          inCall: hasJoinedCall(),
+          inCall: hasJoinedCall(document, captionsActive && captionEvidence),
           callCode,
           callTitle,
         },
@@ -557,11 +566,6 @@
       applyPosition(posTop, posRight);
     });
 
-    function hasJoinedCall() {
-      const leave = document.querySelector('button[aria-label*="Leave call" i], button[data-tooltip*="Leave call" i], button[aria-label*="Rời khỏi cuộc gọi" i]');
-      return Boolean(leave?.getClientRects().length || (captionsActive && captionEvidence));
-    }
-
     function syncSessionVisibility() {
       const active = isActiveMeetSession(window.location, document);
       root.hidden = !active;
@@ -571,7 +575,7 @@
       }
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
-      joinedCall = active && hasJoinedCall();
+      joinedCall = active && hasJoinedCall(document, captionsActive && captionEvidence);
       sendRuntimeMessage(
         {
           type: 'MEET_CALL_STATUS',
@@ -601,7 +605,7 @@
         captionsActive = nextActive;
         renderSubstatus();
       }
-      if (captionsChanged || joinedCall !== hasJoinedCall()) {
+      if (captionsChanged || joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
         syncSessionVisibility();
       }
       if (result.turns.length === 0) return;
@@ -665,7 +669,7 @@
         syncSessionVisibility();
       } else if (root.hidden && isActiveMeetSession(window.location, document)) {
         syncSessionVisibility();
-      } else if (!root.hidden && joinedCall !== hasJoinedCall()) {
+      } else if (!root.hidden && joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
         syncSessionVisibility();
       }
     }, 1200);
@@ -682,6 +686,7 @@
       POS_STORAGE_KEY,
       LEGACY_POS_STORAGE_KEY,
       extractMeetCallCode,
+    hasJoinedCall,
       isActiveMeetSession,
       extractCaptionTurnsFromRoot,
       readStorageWithLegacyFallback,

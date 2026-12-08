@@ -106,14 +106,14 @@
       }
     }
 
-    function clearForNewMeeting(tabId, provider, code) {
+    function clearForNewMeeting(tabId, provider, code, windowId) {
       const previous = state.callStatus;
       if (previous.inCall && previous.tabId === tabId && previous.provider === provider &&
           (!code || !previous.callCode || code === previous.callCode)) return;
       if (previous.inCall) broadcastToExtensionViews({ type: 'MEET_STATUS_SYNC', callStatus: { ...previous, inCall: false } });
       state.captions = [];
       state.callStatus = { ...previous, panelOpened: previous.tabId === tabId && previous.panelOpened };
-      broadcastToExtensionViews({ type: 'MEET_CAPTIONS_CLEARED' });
+      broadcastToExtensionViews({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId } });
     }
 
     function configureSidePanelBehavior() {
@@ -229,7 +229,7 @@
           const provider = meetingProvider(message.provider);
           const sameMeeting = state.callStatus.inCall && state.callStatus.tabId === tabId && state.callStatus.provider === provider &&
             (!callCode || state.callStatus.callCode === callCode);
-          clearForNewMeeting(tabId, provider, callCode);
+          clearForNewMeeting(tabId, provider, callCode, windowId);
           state.callStatus = {
             ...state.callStatus, provider, inCall: message.inCall !== false, panelOpened: true,
             captionsEnabled: sameMeeting && state.callStatus.captionsEnabled,
@@ -295,7 +295,7 @@
           }
           const provider = meetingProvider(message.provider);
           const callCode = sanitizeText(message.callCode, 40);
-          if (inCall) clearForNewMeeting(senderTabId, provider, callCode);
+          if (inCall) clearForNewMeeting(senderTabId, provider, callCode, sender.tab.windowId ?? null);
           state.callStatus = {
             ...state.callStatus,
             inCall,

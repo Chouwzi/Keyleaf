@@ -113,6 +113,7 @@ function createFakeElement(tagName, attrs = {}, children = [], text = '') {
     parentElement: null,
     _text: text,
     getClientRects() { return [{ width: 100, height: 20 }]; },
+    matches(selector) { return matchesSimpleSelectorList(this, selector); },
     contains(node) {
       for (let cursor = node; cursor; cursor = cursor.parentElement) if (cursor === this) return true;
       return false;
@@ -241,10 +242,9 @@ async function main() {
       manifest.host_permissions.includes('https://meet.google.com/*'),
       'Missing Google Meet host permission',
     );
-    assert.ok(
-      manifest.host_permissions.includes('http://127.0.0.1/*'),
-      'Missing loopback host permission',
-    );
+    assert.deepEqual(manifest.host_permissions, [
+      'https://meet.google.com/*', 'http://127.0.0.1:5173/*', 'http://localhost:5173/*',
+    ]);
 
     assert.equal(manifest.background?.service_worker, 'background.js');
     assert.ok(fs.existsSync(path.join(__dirname, manifest.background.service_worker)));
@@ -359,6 +359,7 @@ async function main() {
     const meetCss = fs.readFileSync(path.join(__dirname, 'meet-content.css'), 'utf8');
     const sidepanelCss = fs.readFileSync(path.join(__dirname, 'sidepanel.css'), 'utf8');
     const sidepanelHtml = fs.readFileSync(path.join(__dirname, 'sidepanel.html'), 'utf8');
+    const sidepanelJs = fs.readFileSync(path.join(__dirname, 'sidepanel.js'), 'utf8');
 
     for (const [name, css] of [
       ['meet-content.css', meetCss],
@@ -372,11 +373,9 @@ async function main() {
 
     assert.equal(/<select[\s>]/i.test(sidepanelHtml), false);
     assert.equal(/type=["'](?:checkbox|range)["']/i.test(sidepanelHtml), false);
-    assert.match(
-      sidepanelHtml,
-      /allow="microphone;\s*display-capture;\s*clipboard-write"/,
-      'sidepanel.html iframe must grant microphone, display-capture, and clipboard-write',
-    );
+    assert.doesNotMatch(sidepanelHtml, /allow="microphone/);
+    assert.match(sidepanelJs, /if \(canConnect\) frameEl\?\.setAttribute\('allow', 'microphone; display-capture; clipboard-write'\)/);
+    assert.match(sidepanelCss, /button:disabled/);
   });
 
   await runTest('Background controller opens Side Panel synchronously and deduplicates/relays Meet captions', async () => {
@@ -393,7 +392,12 @@ async function main() {
     let panelBehavior = null;
     const sessionMem = {};
 
+    const tabListeners = {};
     const fakeChrome = {
+      tabs: {
+        onRemoved: { addListener: (listener) => { tabListeners.removed = listener; } },
+        onUpdated: { addListener: (listener) => { tabListeners.updated = listener; } },
+      },
       sidePanel: {
         setPanelBehavior(opts) {
           panelBehavior = opts;
@@ -526,7 +530,18 @@ async function main() {
     assert.equal(teamsState.callStatus.inCall, true);
     assert.equal(teamsState.callStatus.windowId, 6);
     assert.deepEqual(Array.from(teamsState.captions, (entry) => entry.speaker), ['An']);
-    await request({ type: 'MEET_CALL_STATUS', inCall: false, provider: 'teams' }, 88, 6);
+    const meetingClears = broadcasted.filter((event) => event.type === 'MEET_CAPTIONS_CLEARED');
+    assert.equal(meetingClears.at(-1).callStatus.windowId, 6);
+    assert.equal((await request({ type: 'CLEAR_MEET_CAPTIONS', windowId: 5 })).ok, false);
+    assert.equal((await request({ type: 'GET_MEET_STATE' })).captions.length, 1);
+    tabListeners.updated(77, { status: 'loading' });
+    tabListeners.updated(88, { status: 'complete' });
+    assert.equal((await request({ type: 'GET_MEET_STATE' })).callStatus.inCall, true);
+    tabListeners.updated(88, { status: 'loading' });
+    assert.equal((await request({ type: 'GET_MEET_STATE' })).callStatus.inCall, false);
+    await request({ type: 'MEET_CALL_STATUS', inCall: true, provider: 'teams' }, 88, 6);
+    tabListeners.removed(88);
+    assert.equal((await request({ type: 'GET_MEET_STATE' })).callStatus.inCall, false);
     assert.equal((await request(teamLine, 88, 6)).stored, false);
 
     // 3. One-time legacy storage read-fallback migrates voicenote_meet_state_v1 -> keyleaf_meet_state_v1
@@ -632,6 +647,11 @@ async function main() {
     );
     const docRoot = createFakeElement('body', {}, [captionRegion]);
 
+    const joinedByIcon = createFakeElement('button', { 'aria-label': 'Anruf verlassen' }, [createFakeElement('i', {}, [], 'call_end')]);
+    assert.equal(internals.hasJoinedCall(emptyDoc, false), false);
+    assert.equal(internals.hasJoinedCall({ querySelectorAll: (selector) => selector.startsWith('button i') ? joinedByIcon.children : [] }, false), true);
+    assert.equal(internals.hasJoinedCall(emptyDoc, true), true);
+
     const turnMap = new WeakMap();
     const counter = { value: 0 };
     const firstScan = internals.extractCaptionTurnsFromRoot(docRoot, turnMap, counter);
@@ -692,6 +712,39 @@ async function main() {
     assert.equal(result.lines.length, 1);
     assert.equal(result.lines[0].speaker, 'An');
     assert.equal(result.lines[0].text, 'Teams caption');
+
+    const grouped = el('main', {}, [el('button', { id: 'hangup-button' }), el('section', { 'data-tid': 'closed-captions-renderer' }, [
+      el('article', {}, [el('span', { 'data-tid': 'author' }, [], 'An'),
+        el('span', { 'data-tid': 'closed-caption-text' }, [], 'First sentence'),
+        el('span', { 'data-tid': 'closed-caption-text' }, [], 'Second sentence')]),
+    ])]);
+    assert.deepEqual(Array.from(readers.readMeeting(grouped, teams, 'teams').lines, (line) => line.speaker), ['An', 'An']);
+
+    const overlayText = el('span', { class: 'subtitle-text' }, [], 'We need chemistry.');
+    const overlay = el('div', { id: 'live-transcription-subtitle' }, [overlayText]);
+    const zoomOverlay = el('main', {}, [el('button', { class: 'footer__leave-btn' }),
+      el('section', { class: 'lt-full-transcript__list' }, [el('p', {}, [], 'Waiting')]), overlay]);
+    zoomOverlay.documentElement = zoomOverlay;
+    const overlayLines = [];
+    let scanOverlay;
+    const stopOverlay = readers.observeMeeting(zoomOverlay, zoom, (event) => {
+      if (event.line) overlayLines.push(event.line);
+    }, class {
+      constructor(callback) { scanOverlay = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    try {
+      assert.equal(overlayLines[0].text, 'We need chemistry.');
+      overlayText._text = 'We need physics.';
+      scanOverlay();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.notEqual(overlayLines[1].lineId, overlayLines[0].lineId);
+      overlayText._text = 'We need physical examples.';
+      scanOverlay();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(overlayLines.length, 3);
+    } finally { stopOverlay(); }
   });
 
   await runTest('Side panel defaults to localhost, validates workspace addresses and probes local health safely', async () => {
@@ -723,6 +776,16 @@ async function main() {
     assert.equal(hosted.url, 'https://keyleaf.example/notes?lang=vi&live=1&meet=1');
     assert.equal(hosted.origin, 'https://keyleaf.example');
     assert.equal(hosted.probeLocally, false);
+    assert.equal(sp.isTrustedWorkspace(local, null), true);
+    assert.equal(sp.isTrustedWorkspace(hosted, null), false);
+    assert.equal(sp.isTrustedWorkspace(hosted, hosted.origin), true);
+    assert.equal(sp.isTrustedWorkspace(hosted, 'https://keyleaf.example:444'), false);
+    const customLocal = sp.readWorkspaceTarget('http://127.0.0.1:5174');
+    assert.equal(sp.isTrustedWorkspace(customLocal, null), false);
+    assert.equal(customLocal.probeLocally, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(sp.workspaceCallStatus({
+      inCall: true, provider: 'teams', tabId: 9, windowId: 5,
+    }))), { inCall: true, provider: 'teams' });
     for (const unsafe of ['file:///tmp/a', 'http://keyleaf.example/', 'https://user:secret@keyleaf.example/', 'https://github.com/Chouwzi/Keyleaf.git']) {
       assert.equal(sp.readWorkspaceTarget(unsafe), null);
     }

@@ -495,3 +495,16 @@ body {
     scroll-behavior: auto !important;
   }
 }
+
+.vn-sp-workspace-origin {
+  margin: 0;
+  padding: 6px 12px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.vn-sp-shell button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

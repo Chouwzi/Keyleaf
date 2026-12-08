@@ -40,36 +40,54 @@
     if (!platform) return { inCall: false, callCode: '', callTitle: '', captionsEnabled: false, lines: [] };
     const firstVisible = (selector) => selector && [...doc.querySelectorAll(selector)].find(isVisible);
     const inCall = Boolean(firstVisible(platform.leave + ', button[aria-label="Leave meeting" i], button[aria-label="Leave call" i], button[aria-label="Rời khỏi cuộc gọi" i]'));
-    const transcript = inCall && firstVisible(platform.regions);
-    const overlay = inCall && !transcript && firstVisible(platform.overlay);
-    const region = transcript || overlay;
-    const candidates = region ? [...region.querySelectorAll(platform.text)].filter((element) =>
-      isVisible(element) && !element.querySelector(platform.text)) : [];
-    if (overlay && candidates.length === 0) {
-      const items = [...overlay.querySelectorAll('.live-transcription-subtitle__item')].filter(isVisible);
-      candidates.push(...(items.length ? items : [overlay]));
+    const captionNodes = (region) => [...region.querySelectorAll(platform.text)].filter((element) =>
+      isVisible(element) && !element.querySelector(platform.text) && readText(element));
+    const transcripts = inCall ? [...doc.querySelectorAll(platform.regions)].filter(isVisible) : [];
+    let region;
+    let candidates = [];
+    for (const transcript of transcripts) {
+      const nodes = captionNodes(transcript);
+      if (nodes.length === 0) continue;
+      region = transcript;
+      candidates = nodes;
+      break;
+    }
+    const overlay = inCall && !region && firstVisible(platform.overlay);
+    if (overlay) {
+      region = overlay;
+      candidates = captionNodes(overlay);
+      if (candidates.length === 0) {
+        const items = [...overlay.querySelectorAll('.live-transcription-subtitle__item')].filter(isVisible);
+        candidates = items.length ? items : [overlay];
+      }
     }
 
     const lastCaption = candidates.at(-1);
     const lines = candidates.slice(-30).map((element) => {
-      let row = element.parentElement;
+      let row = overlay && !element.matches(platform.text) ? element : element.parentElement;
       let author = null;
       while (row && row !== region) {
-        if (candidates.some((other) => other !== element && row.contains(other))) break;
-        author = row.querySelector(platform.name);
-        if (author) break;
+        const names = [...row.querySelectorAll(platform.name)].filter(isVisible);
+        if (names.length > 1) break;
+        if (names.length === 1) {
+          [author] = names;
+          break;
+        }
         row = row.parentElement;
       }
       const namedSpeaker = readText(author);
       const inferred = overlay && element === lastCaption && platform.activeSpeaker && readText(firstVisible(platform.activeSpeaker));
-      return { element, speaker: namedSpeaker || inferred || 'Speaker', inferred: !namedSpeaker, overlay: Boolean(overlay), text: readText(element) };
+      const text = readText(element);
+      const spoken = author && element.contains(author) && text.startsWith(namedSpeaker)
+        ? text.slice(namedSpeaker.length).replace(/^[:\s]+/, '') : text;
+      return { element, speaker: namedSpeaker || inferred || 'Speaker', inferred: !namedSpeaker, overlay: Boolean(overlay), text: spoken };
     }).filter(({ text }) => text);
 
     return {
       inCall,
       callCode: kind === 'zoom' ? location.pathname.match(/\d{6,}/)?.[0] ?? '' : '',
       callTitle: inCall ? readText(doc.querySelector(platform.title)) : '',
-      captionsEnabled: Boolean(region),
+      captionsEnabled: Boolean(region || transcripts.length),
       lines,
     };
   }
@@ -83,8 +101,13 @@
     let lastHref = location.href;
 
     function continuesCaption(previous, text) {
-      return previous.startsWith(text) || text.startsWith(previous) ||
-        previous.split(' ', 2).join(' ') === text.split(' ', 2).join(' ');
+      if (previous.startsWith(text) || text.startsWith(previous)) return true;
+      const left = previous.split(' ');
+      const right = text.split(' ');
+      if (left.length !== right.length || left.length < 3) return false;
+      const last = left.length - 1;
+      return left.slice(0, last).every((word, index) => word === right[index]) &&
+        left[last].length >= 4 && left[last].slice(0, 3) === right[last].slice(0, 3);
     }
 
     function scan() {

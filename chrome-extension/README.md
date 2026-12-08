@@ -25,7 +25,7 @@ bun run --cwd web-canvas dev
 2. Open Keyleaf from Chrome's toolbar. In Google Meet, **Take Notes** in the meeting also opens it.
 3. Turn on live captions in your meeting. In Zoom Web, **View Full Transcript** provides speaker names when available. The side panel uses a generic speaker label when the meeting does not expose a name.
 4. To read and copy captions without opening the workspace or using a microphone, choose **Workspace settings → Captions Only**.
-5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Clear the field and save to return to the default. Only use an address you trust to receive meeting captions. If the hosted site blocks embedding, use **Open in Tab** to open it separately.
+5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed origin with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. If the hosted site blocks embedding, use **Open in Tab** to open it separately.
 
 ---
 

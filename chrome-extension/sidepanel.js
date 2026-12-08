@@ -3,6 +3,7 @@
 
   const WORKSPACE_PREFERENCES_KEY = 'keyleaf_meeting_workspace_v1';
   const DEFAULT_WORKSPACE_ADDRESS = 'http://127.0.0.1:5173';
+  const WORKSPACE_TRUST_KEY = 'keyleaf_trusted_workspace_origin_v1';
   const THEME_STORAGE_KEY = 'keyleaf_sidepanel_theme_v1';
   const LEGACY_THEME_STORAGE_KEY = 'voicenote_sidepanel_theme_v1';
   const POLL_INTERVAL_MS = 4000;
@@ -44,10 +45,20 @@
       url.hash = '';
       url.searchParams.set('live', '1');
       url.searchParams.set('meet', '1');
-      return { url: url.href, origin: url.origin, probeLocally: local && url.protocol === 'http:' };
+      const probeLocally = local && url.protocol === 'http:' && url.port === '5173';
+      return { url: url.href, origin: url.origin, probeLocally };
     } catch {
       return null;
     }
+  }
+
+  function isTrustedWorkspace(target, approvedOrigin) {
+    return Boolean(target && (target.origin === DEFAULT_WORKSPACE_ADDRESS || target.origin === approvedOrigin));
+  }
+
+  function workspaceCallStatus(status) {
+    const { inCall, captionsEnabled, callCode, callTitle, provider } = status;
+    return { inCall, captionsEnabled, callCode, callTitle, provider };
   }
 
   async function probeWorkspaceReachable(fetchImpl, workspaceUrl) {
@@ -61,7 +72,7 @@
         redirect: 'error',
         signal: controller.signal,
       });
-      return Boolean(response && response.ok);
+      return Boolean(response?.ok);
     } catch {
       return false;
     } finally {
@@ -104,12 +115,18 @@
     const workspaceInput = document.getElementById('vn-workspace-url');
     const workspaceFeedback = document.getElementById('vn-workspace-feedback');
     const captionsOnlyBtn = document.getElementById('vn-captions-only-btn');
+    const originNotice = document.getElementById('vn-workspace-origin');
+    const approvalCard = document.getElementById('vn-workspace-approval');
+    const approvalBtn = document.getElementById('vn-approve-workspace');
 
     let currentTheme =
       window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
         ? 'dark'
         : 'light';
     let workspaceConnected = false;
+    let frameReady = false;
+    let approvedOrigin = null;
+    let approvingWorkspace = false;
     let checkingConnection = false;
     let connectionVersion = 0;
     let target = null;
@@ -121,6 +138,7 @@
     let drawerOpen = false;
     let autoOpenedOnFirstCaption = false;
     const captionsById = new Map();
+    const pendingWorkspaceCaptions = new Map();
     const captionDomNodes = new Map();
 
     function applyTheme(theme) {
@@ -184,7 +202,7 @@
     }
 
     function postToWorkspace(type, payload) {
-      if (captionsOnly || !target || !workspaceConnected || !frameEl?.contentWindow) return;
+      if (captionsOnly || !isTrustedWorkspace(target, approvedOrigin) || !frameReady || !workspaceConnected || !frameEl?.contentWindow) return;
       try {
         frameEl.contentWindow.postMessage(
           { source: 'keyleaf-meet-extension', type, ...payload },
@@ -193,6 +211,20 @@
       } catch {
         // Ignore cross-frame post error while frame navigates.
       }
+    }
+
+    function sendWorkspaceStatus() {
+      if (callStatus) postToWorkspace('MEET_CALL_STATUS', { callStatus: workspaceCallStatus(callStatus) });
+    }
+
+    function sendWorkspaceCaption(line) {
+      if (captionsOnly || !isTrustedWorkspace(target, approvedOrigin)) return;
+      if (frameReady) {
+        postToWorkspace('MEET_CAPTION_LINE', { line });
+        return;
+      }
+      pendingWorkspaceCaptions.set(line.lineId, line);
+      if (pendingWorkspaceCaptions.size > 80) pendingWorkspaceCaptions.delete(pendingWorkspaceCaptions.keys().next().value);
     }
 
     function updateCaptionsHeaderMeta() {
@@ -272,6 +304,7 @@
 
     function clearRenderedCaptions() {
       captionsById.clear();
+      pendingWorkspaceCaptions.clear();
       for (const node of captionDomNodes.values()) {
         node.remove();
       }
@@ -280,7 +313,7 @@
     }
 
     async function checkAndConnectWorkspace(manualTrigger = false) {
-      if (checkingConnection || captionsOnly || !target) return;
+      if (checkingConnection || captionsOnly || !isTrustedWorkspace(target, approvedOrigin)) return;
       checkingConnection = true;
       const version = connectionVersion;
       if (manualTrigger && retryBtn) {
@@ -306,7 +339,7 @@
         if (frameEl) frameEl.hidden = false;
         if (offlineSection) offlineSection.hidden = true;
       } else {
-        workspaceConnected = false;
+        resetConnection();
         if (frameEl) frameEl.hidden = true;
         if (offlineSection) offlineSection.hidden = false;
         if (offlineDescEl) {
@@ -316,7 +349,7 @@
     }
 
     function openFullWorkspaceTab() {
-      if (!target || captionsOnly) return;
+      if (!isTrustedWorkspace(target, approvedOrigin) || captionsOnly) return;
       if (chromeApi && chromeApi.tabs && typeof chromeApi.tabs.create === 'function') {
         chromeApi.tabs.create({ url: target.url });
       } else {
@@ -328,8 +361,29 @@
       connectionVersion += 1;
       checkingConnection = false;
       workspaceConnected = false;
+      frameReady = false;
+      pendingWorkspaceCaptions.clear();
       frameEl?.removeAttribute('src');
       if (frameEl) frameEl.hidden = true;
+    }
+
+    function refreshWorkspaceConnection() {
+      resetConnection();
+      const needsApproval = !captionsOnly && !isTrustedWorkspace(target, approvedOrigin);
+      if (workspaceStage) workspaceStage.hidden = captionsOnly;
+      if (approvalCard) approvalCard.hidden = !needsApproval;
+      if (originNotice) {
+        originNotice.hidden = !target || target.origin === DEFAULT_WORKSPACE_ADDRESS;
+        originNotice.textContent = target ? `Workspace: ${target.origin}` : '';
+      }
+      const canConnect = !captionsOnly && !needsApproval && Boolean(target);
+      if (canConnect) frameEl?.setAttribute('allow', 'microphone; display-capture; clipboard-write');
+      else frameEl?.removeAttribute('allow');
+      for (const button of [openTabBtn, offlineOpenTabBtn, reloadBtn, retryBtn]) if (button) button.disabled = !canConnect;
+      if (offlineSection) offlineSection.hidden = !canConnect;
+      if (offlineDescEl) offlineDescEl.textContent = 'Connecting to Keyleaf?';
+      if (captionsOnly) setDrawerOpen(true);
+      void checkAndConnectWorkspace();
     }
 
     function applyWorkspacePreferences(value) {
@@ -339,19 +393,37 @@
       workspaceAddress = address;
       target = readWorkspaceTarget(address);
       captionsOnly = nextCaptionsOnly;
-      if (workspaceStage) workspaceStage.hidden = captionsOnly;
       if (workspaceInput) workspaceInput.value = workspaceAddress;
       if (workspaceSettings) workspaceSettings.hidden = false;
       captionsOnlyBtn?.setAttribute('aria-pressed', String(captionsOnly));
-      if (captionsOnly) frameEl?.removeAttribute('allow');
-      else frameEl?.setAttribute('allow', 'microphone; display-capture; clipboard-write');
-      for (const button of [openTabBtn, offlineOpenTabBtn, reloadBtn, retryBtn]) if (button) button.disabled = captionsOnly || !target;
-      resetConnection();
-      if (offlineSection) offlineSection.hidden = captionsOnly;
-      if (offlineDescEl) offlineDescEl.textContent = target ? 'Connecting to Keyleaf…' : 'Enter your Keyleaf web address in Workspace settings.';
-      if (captionsOnly) setDrawerOpen(true);
-      void checkAndConnectWorkspace();
+      if (workspaceFeedback) workspaceFeedback.textContent = '';
+      refreshWorkspaceConnection();
     }
+
+    function applyApprovedOrigin(origin) {
+      const nextOrigin = typeof origin === 'string' ? origin : null;
+      if (nextOrigin === approvedOrigin) return;
+      approvedOrigin = nextOrigin;
+      if (target) refreshWorkspaceConnection();
+    }
+
+    async function approveWorkspace() {
+      if (!target || captionsOnly || approvingWorkspace) return;
+      const { origin } = target;
+      approvingWorkspace = true;
+      approvalBtn.disabled = true;
+      try {
+        await chromeApi.storage.local.set({ [WORKSPACE_TRUST_KEY]: origin });
+        applyApprovedOrigin(origin);
+      } catch {
+        if (workspaceFeedback) workspaceFeedback.textContent = 'Could not confirm this address. Try again.';
+        workspaceSettings?.closest('details')?.setAttribute('open', '');
+      } finally {
+        approvingWorkspace = false;
+        approvalBtn.disabled = false;
+      }
+    }
+    approvalBtn?.addEventListener('click', () => void approveWorkspace());
 
     async function saveWorkspacePreferences(value) {
       if (savingPreferences) return;
@@ -378,11 +450,24 @@
     });
     captionsOnlyBtn?.addEventListener('click', () => void saveWorkspacePreferences({ url: workspaceAddress, captionsOnly: !captionsOnly }));
 
+    let syncChanged = false;
+    let trustChanged = false;
     chromeApi?.storage?.onChanged?.addListener((changes, area) => {
-      if (area === 'sync' && changes[WORKSPACE_PREFERENCES_KEY]) applyWorkspacePreferences(changes[WORKSPACE_PREFERENCES_KEY].newValue);
+      if (area === 'sync' && changes[WORKSPACE_PREFERENCES_KEY]) {
+        syncChanged = true;
+        applyWorkspacePreferences(changes[WORKSPACE_PREFERENCES_KEY].newValue);
+      } else if (area === 'local' && changes[WORKSPACE_TRUST_KEY]) {
+        trustChanged = true;
+        applyApprovedOrigin(changes[WORKSPACE_TRUST_KEY].newValue);
+      }
     });
     frameEl?.addEventListener('load', () => {
-      if (callStatus) postToWorkspace('MEET_CALL_STATUS', { callStatus });
+      if (!workspaceConnected || !target || frameEl.getAttribute('src') !== target.url ||
+          frameEl.contentDocument?.URL === 'about:blank') return;
+      frameReady = true;
+      sendWorkspaceStatus();
+      for (const line of pendingWorkspaceCaptions.values()) sendWorkspaceCaption(line);
+      pendingWorkspaceCaptions.clear();
     });
 
     if (themeBtn) {
@@ -446,14 +531,16 @@
 
     void panelWindow.then((windowId) => {
       if (!chromeApi?.runtime) return;
+      let liveUpdateSeen = false;
       if (typeof chromeApi.runtime.sendMessage === 'function') {
         try {
           chromeApi.runtime.sendMessage({ type: 'GET_MEET_STATE' }, (res) => {
-            if (chromeApi.runtime.lastError || !res || !res.ok) return;
+            if (chromeApi.runtime.lastError || !res?.ok || liveUpdateSeen) return;
             if (!belongsToPanel(res.callStatus, windowId)) return;
             if (res.callStatus) {
               callStatus = res.callStatus;
               updateCallBadge(res.callStatus);
+              sendWorkspaceStatus();
             }
             if (Array.isArray(res.captions)) {
               for (const line of res.captions) {
@@ -472,14 +559,22 @@
       if (chromeApi.runtime.onMessage && typeof chromeApi.runtime.onMessage.addListener === 'function') {
         chromeApi.runtime.onMessage.addListener((message) => {
           if (!message || typeof message.type !== 'string' || !belongsToPanel(message.callStatus, windowId)) return;
+          if (['MEET_CAPTION_LINE', 'MEET_STATUS_SYNC', 'MEET_CAPTIONS_CLEARED'].includes(message.type)) liveUpdateSeen = true;
           if (message.type === 'MEET_CAPTION_LINE' && message.line) {
-            if (message.callStatus) updateCallBadge(message.callStatus);
+            if (message.callStatus) {
+              if (message.callStatus.inCall && !callStatus?.inCall) {
+                callStatus = message.callStatus;
+                sendWorkspaceStatus();
+              }
+              callStatus = message.callStatus;
+              updateCallBadge(callStatus);
+            }
             renderOrUpdateCaptionLine(message.line, true);
-            postToWorkspace('MEET_CAPTION_LINE', { line: message.line });
+            sendWorkspaceCaption(message.line);
           } else if (message.type === 'MEET_STATUS_SYNC' && message.callStatus) {
             callStatus = message.callStatus;
             updateCallBadge(message.callStatus);
-            postToWorkspace('MEET_CALL_STATUS', { callStatus });
+            sendWorkspaceStatus();
           } else if (message.type === 'MEET_CAPTIONS_CLEARED') {
             clearRenderedCaptions();
           }
@@ -487,9 +582,13 @@
       }
     });
 
-    Promise.resolve(chromeApi?.storage?.sync?.get(WORKSPACE_PREFERENCES_KEY))
-      .then((saved) => applyWorkspacePreferences(saved?.[WORKSPACE_PREFERENCES_KEY]))
-      .catch(() => applyWorkspacePreferences(null));
+    void Promise.allSettled([
+      chromeApi?.storage?.local?.get(WORKSPACE_TRUST_KEY),
+      chromeApi?.storage?.sync?.get(WORKSPACE_PREFERENCES_KEY),
+    ]).then(([local, sync]) => {
+      if (!trustChanged && local.status === 'fulfilled') applyApprovedOrigin(local.value?.[WORKSPACE_TRUST_KEY]);
+      if (!syncChanged) applyWorkspacePreferences(sync.status === 'fulfilled' ? sync.value?.[WORKSPACE_PREFERENCES_KEY] : null);
+    });
     setInterval(() => {
       if (!workspaceConnected) {
         void checkAndConnectWorkspace(false);
@@ -501,6 +600,8 @@
     globalThis.__KeyleafSidePanelInternals = {
       DEFAULT_WORKSPACE_ADDRESS,
       readWorkspaceTarget,
+      isTrustedWorkspace,
+      workspaceCallStatus,
       THEME_STORAGE_KEY,
       LEGACY_THEME_STORAGE_KEY,
       probeWorkspaceReachable,

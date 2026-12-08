@@ -100,15 +100,23 @@
         </form>
       </details>
 
+      <p id="vn-workspace-origin" class="vn-sp-workspace-origin" hidden></p>
       <main class="vn-sp-stage" id="vn-workspace-stage">
         <iframe
           id="vn-workspace-frame"
           class="vn-sp-frame"
           title="Keyleaf workspace"
-          allow="microphone; display-capture; clipboard-write"
           referrerpolicy="no-referrer"
           hidden
         ></iframe>
+
+        <section id="vn-workspace-approval" class="vn-sp-offline" aria-label="Confirm workspace address" hidden>
+          <div class="vn-sp-offline-card">
+            <h1 class="vn-sp-offline-title">Confirm this workspace</h1>
+            <p class="vn-sp-offline-body">Only continue if you recognize this address. This workspace will receive live captions and can ask for recording access.</p>
+            <button type="button" id="vn-approve-workspace" class="vn-sp-primary-btn">Trust This Address</button>
+          </div>
+        </section>
 
         <section
           id="vn-offline-card"
