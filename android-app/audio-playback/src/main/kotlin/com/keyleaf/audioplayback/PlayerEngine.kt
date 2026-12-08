@@ -88,6 +88,7 @@ internal interface PlayerEngine {
         fun onStateChanged(state: EnginePlaybackState, positionMs: Long, durationMs: Long)
         fun onIsPlayingChanged(isPlaying: Boolean, positionMs: Long, durationMs: Long)
         fun onError(userMessage: String)
+        fun onDisconnected() {}
     }
 
     fun setListener(listener: Listener?)

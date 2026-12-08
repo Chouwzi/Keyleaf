@@ -1194,6 +1194,29 @@ class WebBridgeTest {
         assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "sel_usb" }.ok)
         assertTrue(platform.requestedPermissions.isEmpty())
 
+        // Malformed Bluetooth-like IDs return VALIDATION_ERROR without prompting BLUETOOTH_CONNECT or resetting active usb_9 (M2)
+        val malformedIds = listOf("ble_", "sco_", "ble_abc", "ble_0", "sco_-1", "ble_01", "ble_+1", " ble_42 ", "ble_42 ", "ble_99999999999999")
+        for ((idx, badId) in malformedIds.withIndex()) {
+            assertFalse(CaptureHostHandler.isBluetoothSourceId(badId), "Expected '$badId' to be rejected as malformed")
+            bridge.onRawMessage(
+                encodeIntent("sel_bad_$idx", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", badId) }),
+            )
+            bridge.onRawMessage(
+                encodeIntent("start_bad_$idx", HostDomain.CAPTURE, HostIntentOp.CAPTURE_START, buildJsonObject { put("courseId", course.id); put("sourceId", badId) }),
+            )
+        }
+        advanceUntilIdle()
+        for (idx in malformedIds.indices) {
+            val selReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "sel_bad_$idx" }
+            assertFalse(selReply.ok)
+            assertEquals(HostErrorCode.VALIDATION_ERROR, selReply.error?.code)
+            val startReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "start_bad_$idx" }
+            assertFalse(startReply.ok)
+            assertEquals(HostErrorCode.VALIDATION_ERROR, startReply.error?.code)
+        }
+        assertTrue(platform.requestedPermissions.isEmpty(), "Malformed IDs must never trigger BLUETOOTH_CONNECT prompt")
+        assertEquals("usb_9", selectedLog.last(), "Malformed IDs must not reset active usb_9 source")
+
         // Explicitly selecting Bluetooth source (ble_42 / sco_7) without BLUETOOTH_CONNECT requests opt-in permission & falls back to mic_default
         bridge.onRawMessage(
             encodeIntent("sel_ble_denied", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "ble_42") }),

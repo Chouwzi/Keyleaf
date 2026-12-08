@@ -119,6 +119,9 @@ class PermissionHelper(
             return
         }
         if (ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.BLUETOOTH_CONNECT)) {
+            if (activity.isFinishing || activity.isDestroyed) {
+                return
+            }
             val dialogTheme = if (currentThemeProvider() == AppTheme.DARK) {
                 androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
             } else {

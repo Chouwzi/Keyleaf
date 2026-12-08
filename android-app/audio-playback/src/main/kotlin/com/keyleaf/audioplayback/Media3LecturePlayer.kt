@@ -125,9 +125,7 @@ class Media3LecturePlayer internal constructor(
                     }
                     EnginePlaybackState.IDLE -> {
                         if (!awaitingLoad) {
-                            desiredPlaying = false
-                            stopPollingLocked()
-                            emitProgress(0L, 0L, isPlaying = false)
+                            clearActiveSessionLocked()
                         }
                     }
                 }
@@ -160,6 +158,13 @@ class Media3LecturePlayer internal constructor(
                 handlePlaybackFailureLocked(currentAudioPath.orEmpty(), targetLectureId = currentLectureId)
             }
         }
+
+        override fun onDisconnected() {
+            synchronized(stateLock) {
+                if (released || hasError || currentAudioPath == null) return
+                clearActiveSessionLocked()
+            }
+        }
     }
 
     init {
@@ -170,10 +175,14 @@ class Media3LecturePlayer internal constructor(
         synchronized(stateLock) {
             if (released) return
             val sanitized = PlaybackMediaMetadata.create(lectureTitle, courseTitle)
-            pendingMetadata = sanitized
-            if (currentAudioPath != null && !hasError && sanitized != currentMetadata) {
-                currentMetadata = sanitized
-                engine.updateMetadata(sanitized)
+            if (currentAudioPath != null && !hasError) {
+                pendingMetadata = null
+                if (sanitized != currentMetadata) {
+                    currentMetadata = sanitized
+                    engine.updateMetadata(sanitized)
+                }
+            } else {
+                pendingMetadata = sanitized
             }
         }
     }
@@ -216,7 +225,8 @@ class Media3LecturePlayer internal constructor(
 
             val preRolledMs = (startMs.coerceAtLeast(0L) - PRE_ROLL_MS).coerceAtLeast(0L)
             val engineState = engine.playbackState()
-            val isSameActiveFile = currentAudioPath == file.absolutePath
+            val isSameActiveFile = currentAudioPath == file.absolutePath &&
+                (engineState != EnginePlaybackState.IDLE || awaitingLoad)
 
             if (isSameActiveFile) {
                 currentLectureId = lectureId
@@ -382,6 +392,18 @@ class Media3LecturePlayer internal constructor(
                 scope.cancel()
             }
         }
+    }
+
+    private fun clearActiveSessionLocked() {
+        stopPollingLocked()
+        pendingSeekMs = null
+        desiredPlaying = false
+        awaitingLoad = false
+        currentAudioPath = null
+        currentLectureId = null
+        currentMetadata = PlaybackMediaMetadata.DEFAULT
+        pendingMetadata = null
+        emitProgress(0L, 0L, isPlaying = false)
     }
 
     private fun handlePlaybackFailureLocked(audioPath: String, targetLectureId: String? = null) {

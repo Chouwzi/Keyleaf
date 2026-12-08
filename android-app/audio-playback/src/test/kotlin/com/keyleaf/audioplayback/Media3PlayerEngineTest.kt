@@ -1,5 +1,8 @@
 package com.keyleaf.audioplayback
 
+import kotlinx.coroutines.test.runTest
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -7,6 +10,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Media3PlayerEngineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private class ManualLooperScheduler : LooperScheduler {
         private val queue = ArrayDeque<() -> Unit>()
@@ -507,5 +513,121 @@ class Media3PlayerEngineTest {
         scheduler.drain()
         assertEquals(1, secondCtrl.detachCount)
         assertEquals(1, connector.connections[1].futureReleaseCount)
+    }
+
+    @Test
+    fun preConnectDisconnectClearsPendingCommandsNotifiesListenerAndPreventsStuckPlaySeek() {
+        val scheduler = ManualLooperScheduler()
+        val connector = FakeBackendConnector()
+        val engine = Media3PlayerEngine(scheduler, connector)
+        var disconnectCount = 0
+        val states = mutableListOf<EnginePlaybackState>()
+        engine.setListener(
+            object : PlayerEngine.Listener {
+                override fun onStateChanged(state: EnginePlaybackState, positionMs: Long, durationMs: Long) {
+                    states.add(state)
+                }
+                override fun onIsPlayingChanged(isPlaying: Boolean, positionMs: Long, durationMs: Long) {}
+                override fun onError(userMessage: String) {}
+                override fun onDisconnected() { disconnectCount += 1 }
+            },
+        )
+        scheduler.drain()
+
+        // Queue loadAndPlay while MediaController is still connecting, then disconnect pre-connect
+        engine.loadAndPlay("/files/lectures/pending.ogg", 2_000L, 1.0f, PlaybackMediaMetadata("Pending", "CS"))
+        engine.seekTo(4_000L)
+        scheduler.drain()
+
+        connector.connections[0].onDisconnected()
+        scheduler.drain()
+
+        assertEquals(1, disconnectCount)
+        assertEquals(listOf(EnginePlaybackState.IDLE), states)
+        assertEquals(1, connector.connections[0].futureReleaseCount)
+        assertFalse(engine.isPlaying())
+        assertEquals(0L, engine.currentPositionMs())
+        assertEquals(EnginePlaybackState.IDLE, engine.playbackState())
+
+        // Calling play()/seekTo() while disconnected must NOT leave cachedIsPlaying=true or stale position
+        engine.seekTo(9_000L)
+        engine.play()
+        assertFalse(engine.isPlaying())
+        assertEquals(0L, engine.currentPositionMs())
+        scheduler.drain()
+        assertFalse(engine.isPlaying())
+        assertEquals(0L, engine.currentPositionMs())
+
+        // Next loadAndPlay opens a fresh connection and must NOT replay the old orphaned pending.ogg command
+        engine.loadAndPlay("/files/lectures/fresh.ogg", 500L, 1.0f, PlaybackMediaMetadata("Fresh", "CS"))
+        scheduler.drain()
+        assertEquals(2, connector.connections.size)
+        val secondCtrl = RecordingBackend("ctrl#2")
+        connector.connections[1].onConnected(secondCtrl)
+        scheduler.drain()
+        assertEquals(
+            listOf(
+                "ctrl#2:attach",
+                "ctrl#2:load(/files/lectures/fresh.ogg,500,1.0,Fresh|CS)",
+            ),
+            secondCtrl.events,
+        )
+    }
+
+    @Test
+    fun media3LecturePlayerReplaysSameLectureAfterConnectedAndPreConnectDisconnect() = runTest {
+        val file = tempFolder.newFile("same_lecture.ogg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val scheduler = ManualLooperScheduler()
+        val connector = FakeBackendConnector()
+        val engine = Media3PlayerEngine(scheduler, connector)
+        val player = Media3LecturePlayer(engine = engine, scope = backgroundScope)
+        scheduler.drain()
+
+        // 1. Pre-connect disconnect while awaitingLoad == true clears state cleanly
+        player.playAt("lec_1", file.absolutePath, 1_000L, "Intro", "Bio 101")
+        scheduler.drain()
+        assertTrue(player.progressFlow.value.isPlaying)
+        assertEquals("lec_1", player.progressFlow.value.lectureId)
+
+        connector.connections[0].onDisconnected()
+        scheduler.drain()
+        assertFalse(player.progressFlow.value.isPlaying)
+        assertNull(player.progressFlow.value.lectureId)
+        assertEquals(0L, player.progressFlow.value.positionMs)
+
+        // 2. Replay same lecture -> binds connection #2 and reaches READY
+        player.playAt("lec_1", file.absolutePath, 5_000L, "Intro", "Bio 101")
+        scheduler.drain()
+        assertEquals(2, connector.connections.size)
+        val ctrl2 = RecordingBackend("ctrl#2")
+        connector.connections[1].onConnected(ctrl2)
+        scheduler.drain()
+        ctrl2.state = EnginePlaybackState.READY
+        ctrl2.durMs = 60_000L
+        ctrl2.posMs = 4_920L
+        ctrl2.playing = true
+        ctrl2.callbacks?.onPlaybackStateChanged()
+        assertTrue(player.progressFlow.value.isPlaying)
+        assertEquals("lec_1", player.progressFlow.value.lectureId)
+        assertEquals(4_920L, player.progressFlow.value.positionMs)
+
+        // 3. Connected disconnect -> clears state; replaying same lecture reconnects via connection #3 (no deadlock!)
+        connector.connections[1].onDisconnected()
+        scheduler.drain()
+        assertFalse(player.progressFlow.value.isPlaying)
+        assertNull(player.progressFlow.value.lectureId)
+        assertEquals(0L, player.progressFlow.value.positionMs)
+
+        player.playAt("lec_1", file.absolutePath, 8_000L, "Intro", "Bio 101")
+        scheduler.drain()
+        assertEquals(3, connector.connections.size)
+        val ctrl3 = RecordingBackend("ctrl#3")
+        connector.connections[2].onConnected(ctrl3)
+        scheduler.drain()
+        assertEquals(1, ctrl3.loadCount)
+        assertEquals(PlaybackMediaMetadata("Intro", "Bio 101"), ctrl3.lastMetadata)
+
+        player.release()
+        scheduler.drain()
     }
 }

@@ -290,14 +290,15 @@ internal class CaptureHostHandler(
             "Allow Bluetooth access to use a wireless headset. Using the built-in microphone for now."
 
         internal fun isBluetoothSourceId(sourceId: String): Boolean {
-            val trimmed = sourceId.trim()
-            return (
-                trimmed.startsWith(AudioInputDeviceSelector.BLE_PREFIX) &&
-                    trimmed.length > AudioInputDeviceSelector.BLE_PREFIX.length
-                ) || (
-                trimmed.startsWith(AudioInputDeviceSelector.SCO_PREFIX) &&
-                    trimmed.length > AudioInputDeviceSelector.SCO_PREFIX.length
-                )
+            val suffix = when {
+                sourceId.startsWith(AudioInputDeviceSelector.BLE_PREFIX) ->
+                    sourceId.removePrefix(AudioInputDeviceSelector.BLE_PREFIX)
+                sourceId.startsWith(AudioInputDeviceSelector.SCO_PREFIX) ->
+                    sourceId.removePrefix(AudioInputDeviceSelector.SCO_PREFIX)
+                else -> return false
+            }
+            val deviceId = suffix.toIntOrNull() ?: return false
+            return deviceId > 0 && suffix == deviceId.toString()
         }
     }
 }

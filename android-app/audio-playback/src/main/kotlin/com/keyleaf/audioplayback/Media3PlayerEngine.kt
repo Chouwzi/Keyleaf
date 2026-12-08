@@ -124,11 +124,13 @@ internal class Media3PlayerEngine internal constructor(
     private val released = AtomicBoolean(false)
     private val callbackGate = EngineCallbackGate()
 
-    // Accessed strictly on the configured Looper thread.
+    // Mutated strictly on the configured Looper thread; @Volatile allows safe off-looper reads.
     private val pendingCommands = ArrayDeque<PendingCommand>()
+    @Volatile
     private var activeBackend: PlaybackBackend? = null
     private var activeBackendIsController: Boolean = false
     private var controllerHandle: ControllerFutureHandle? = null
+    @Volatile
     private var connectionInFlight: Boolean = false
     private var activeConnectionToken: Long = 0L
 
@@ -232,15 +234,21 @@ internal class Media3PlayerEngine internal constructor(
     override fun play() {
         if (released.get()) return
         val gen = callbackGate.currentCommandGeneration()
-        cachedIsPlaying = true
+        if (activeBackend != null || connectionInFlight || cachedState != EnginePlaybackState.IDLE) {
+            cachedIsPlaying = true
+        }
         val command = PendingCommand.Play(gen)
         runOnLooper {
             if (released.get() || !callbackGate.isCurrentCommand(gen)) return@runOnLooper
             val backend = activeBackend
             if (backend != null) {
+                cachedIsPlaying = true
                 executeCommandOnLooper(backend, command)
             } else if (connectionInFlight || pendingCommands.isNotEmpty()) {
+                cachedIsPlaying = true
                 pendingCommands.addLast(command)
+            } else {
+                cachedIsPlaying = false
             }
         }
     }
@@ -288,7 +296,9 @@ internal class Media3PlayerEngine internal constructor(
         if (released.get()) return
         val safePos = positionMs.coerceAtLeast(0L)
         val gen = callbackGate.currentCommandGeneration()
-        cachedPositionMs = if (cachedDurationMs > 0L) safePos.coerceIn(0L, cachedDurationMs) else safePos
+        if (activeBackend != null || connectionInFlight || cachedState != EnginePlaybackState.IDLE) {
+            cachedPositionMs = if (cachedDurationMs > 0L) safePos.coerceIn(0L, cachedDurationMs) else safePos
+        }
         val command = PendingCommand.SeekTo(gen, safePos)
         runOnLooper {
             if (released.get() || !callbackGate.isCurrentCommand(gen)) return@runOnLooper
@@ -296,7 +306,10 @@ internal class Media3PlayerEngine internal constructor(
             if (backend != null) {
                 executeCommandOnLooper(backend, command)
             } else if (connectionInFlight || pendingCommands.isNotEmpty()) {
+                cachedPositionMs = if (cachedDurationMs > 0L) safePos.coerceIn(0L, cachedDurationMs) else safePos
                 pendingCommands.addLast(command)
+            } else {
+                cachedPositionMs = 0L
             }
         }
     }
@@ -318,33 +331,29 @@ internal class Media3PlayerEngine internal constructor(
     }
 
     override fun currentPositionMs(): Long {
-        val backend = activeBackend
-        if (backend != null && looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
-            cachedPositionMs = normalizePosition(backend.currentPositionMs())
+        if (looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
+            activeBackend?.let { cachedPositionMs = normalizePosition(it.currentPositionMs()) }
         }
         return cachedPositionMs
     }
 
     override fun durationMs(): Long {
-        val backend = activeBackend
-        if (backend != null && looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
-            cachedDurationMs = normalizeDuration(backend.durationMs())
+        if (looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
+            activeBackend?.let { cachedDurationMs = normalizeDuration(it.durationMs()) }
         }
         return cachedDurationMs
     }
 
     override fun playbackState(): EnginePlaybackState {
-        val backend = activeBackend
-        if (backend != null && looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
-            cachedState = backend.playbackState()
+        if (looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
+            activeBackend?.let { cachedState = it.playbackState() }
         }
         return cachedState
     }
 
     override fun isPlaying(): Boolean {
-        val backend = activeBackend
-        if (backend != null && looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
-            cachedIsPlaying = backend.isPlaying()
+        if (looperScheduler.isOnLooperThread() && callbackGate.shouldDeliverCallback()) {
+            activeBackend?.let { cachedIsPlaying = it.isPlaying() }
         }
         return cachedIsPlaying
     }
@@ -446,6 +455,10 @@ internal class Media3PlayerEngine internal constructor(
         if (released.get() || token != activeConnectionToken) return
         activeConnectionToken += 1L
         connectionInFlight = false
+        val hadPendingLoad = pendingCommands.any {
+            it is PendingCommand.LoadAndPlay && callbackGate.isCurrentCommand(it.generation)
+        }
+        pendingCommands.clear()
         val disconnectedBackend = activeBackend
         activeBackend = null
         activeBackendIsController = false
@@ -454,12 +467,13 @@ internal class Media3PlayerEngine internal constructor(
         controllerHandle = null
         runCatching { staleHandle?.releaseFuture() }
         val wasActive = callbackGate.shouldDeliverCallback()
-        if (wasActive) {
+        cachedState = EnginePlaybackState.IDLE
+        cachedPositionMs = 0L
+        cachedDurationMs = 0L
+        cachedIsPlaying = false
+        if (wasActive || hadPendingLoad) {
             callbackGate.deactivateAll()
-            cachedState = EnginePlaybackState.IDLE
-            cachedPositionMs = 0L
-            cachedDurationMs = 0L
-            cachedIsPlaying = false
+            listener?.onDisconnected()
             listener?.onStateChanged(EnginePlaybackState.IDLE, 0L, 0L)
         }
     }
@@ -726,6 +740,7 @@ internal class Media3PlayerEngine internal constructor(
             val index = player.currentMediaItemIndex
             if (player.mediaItemCount <= 0 || index !in 0 until player.mediaItemCount) return
             val current = player.currentMediaItem ?: return
+            if (current.localConfiguration?.uri == null) return
             if (
                 current.mediaMetadata.title?.toString() == metadata.title &&
                 current.mediaMetadata.artist?.toString() == metadata.artist

@@ -19,6 +19,7 @@ import com.keyleaf.core.model.TelemetryFrame
 import com.keyleaf.core.model.TelemetryKind
 import com.keyleaf.core.port.LecturePlayer
 import com.keyleaf.core.port.NotebookRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -154,11 +155,20 @@ internal class PlaybackHostHandler(
 
     private suspend fun loadLectureWithCourseTitle(lectureId: String): Pair<Lecture, String?>? =
         withContext(ioDispatcher) {
-            val lecture = runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
-                ?: return@withContext null
-            val courseTitle = runCatching {
+            val lecture = try {
+                repository.getLectureSnapshot(lectureId).lecture
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return@withContext null
+            }
+            val courseTitle = try {
                 repository.listCourses().firstOrNull { it.id == lecture.courseId }?.title
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             lecture to courseTitle
         }
 

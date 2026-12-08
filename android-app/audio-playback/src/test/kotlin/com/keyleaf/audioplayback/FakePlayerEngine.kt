@@ -153,6 +153,24 @@ internal class FakePlayerEngine : PlayerEngine {
         listener?.onError(message)
     }
 
+    fun emitExternalStop() {
+        this.playing = false
+        this.state = EnginePlaybackState.IDLE
+        this.positionMs = 0L
+        this.durationMs = 0L
+        listener?.onIsPlayingChanged(false, 0L, 0L)
+        listener?.onStateChanged(EnginePlaybackState.IDLE, 0L, 0L)
+    }
+
+    fun emitDisconnected() {
+        this.playing = false
+        this.state = EnginePlaybackState.IDLE
+        this.positionMs = 0L
+        this.durationMs = 0L
+        listener?.onDisconnected()
+        listener?.onStateChanged(EnginePlaybackState.IDLE, 0L, 0L)
+    }
+
     fun advancePositionBy(deltaMs: Long) {
         val next = positionMs + deltaMs
         positionMs = if (durationMs > 0L) next.coerceIn(0L, durationMs) else next.coerceAtLeast(0L)

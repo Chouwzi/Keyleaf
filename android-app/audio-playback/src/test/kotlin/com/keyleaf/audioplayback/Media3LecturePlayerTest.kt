@@ -584,11 +584,24 @@ class Media3LecturePlayerTest {
         assertEquals(2, engine.loadCount)
         assertEquals(PlaybackMediaMetadata.DEFAULT, engine.lastMetadata)
 
-        // setMediaMetadata applies to next load when stopped and live-updates when active
+        // setMediaMetadata live-updates an active track without leaking onto next 3-arg playAt switch (M3)
         player.setMediaMetadata("Graphs & Shortest Paths", "Algorithms")
         assertEquals(2, engine.metadataUpdateCount)
         assertEquals(
             PlaybackMediaMetadata(title = "Graphs & Shortest Paths", artist = "Algorithms"),
+            engine.lastMetadata,
+        )
+        port.playAt("lec_a", fileA.absolutePath, 100L)
+        assertEquals(3, engine.loadCount)
+        assertEquals(PlaybackMediaMetadata.DEFAULT, engine.lastMetadata)
+
+        // When stopped (no active track), setMediaMetadata applies to the next 3-arg playAt and is then consumed
+        player.stop()
+        player.setMediaMetadata("Dynamic Programming", "Algorithms")
+        port.playAt("lec_b", fileB.absolutePath, 100L)
+        assertEquals(4, engine.loadCount)
+        assertEquals(
+            PlaybackMediaMetadata(title = "Dynamic Programming", artist = "Algorithms"),
             engine.lastMetadata,
         )
         player.stop()
@@ -598,5 +611,45 @@ class Media3LecturePlayerTest {
             PlaybackMediaMetadata(title = "Lecture", artist = "Keyleaf"),
             engine.lastMetadata,
         )
+    }
+
+    @Test
+    fun externalStopAndDisconnectClearSessionSoSameLectureReloadsCleanly() = runTest {
+        val fileA = createAudioFile("reconnect_a.ogg")
+        val engine = FakePlayerEngine()
+        val (player, _) = createPlayer(this, engine)
+
+        // 1. External COMMAND_STOP transitions READY -> IDLE: clears lectureId & active file so same lecture reloads
+        player.playAt("lec_a", fileA.absolutePath, 5_000L, "Trees", "CS 201")
+        assertEquals(1, engine.loadCount)
+        assertTrue(player.progressFlow.value.isPlaying)
+        assertEquals("lec_a", player.progressFlow.value.lectureId)
+
+        engine.emitExternalStop()
+        assertFalse(player.progressFlow.value.isPlaying)
+        assertNull(player.progressFlow.value.lectureId)
+        assertEquals(0L, player.progressFlow.value.positionMs)
+
+        player.playAt("lec_a", fileA.absolutePath, 3_000L, "Trees", "CS 201")
+        assertEquals(2, engine.loadCount, "Same lecture must reload via loadAndPlay after external stop")
+        assertTrue(player.progressFlow.value.isPlaying)
+        assertEquals("lec_a", player.progressFlow.value.lectureId)
+
+        // 2. Disconnect while awaitingLoad == true clears awaitingLoad and resets isPlaying = false
+        val bufferingEngine = FakePlayerEngine().apply { autoReadyOnLoad = false }
+        val (bufferingPlayer, _) = createPlayer(this, bufferingEngine)
+        bufferingPlayer.playAt("lec_a", fileA.absolutePath, 1_000L, "Trees", "CS 201")
+        assertTrue(bufferingPlayer.progressFlow.value.isPlaying)
+        assertEquals(1, bufferingEngine.loadCount)
+
+        bufferingEngine.emitDisconnected()
+        assertFalse(bufferingPlayer.progressFlow.value.isPlaying)
+        assertNull(bufferingPlayer.progressFlow.value.lectureId)
+        assertEquals(0L, bufferingPlayer.progressFlow.value.positionMs)
+
+        // Replaying the same lecture reloads cleanly
+        bufferingPlayer.playAt("lec_a", fileA.absolutePath, 2_000L, "Trees", "CS 201")
+        assertEquals(2, bufferingEngine.loadCount)
+        assertTrue(bufferingPlayer.progressFlow.value.isPlaying)
     }
 }
