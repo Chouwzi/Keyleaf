@@ -435,11 +435,7 @@
       clearCaptionsBtn.addEventListener('click', () => {
         clearRenderedCaptions();
         if (chromeApi && chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
-          try {
-            void panelWindow.then((windowId) => chromeApi.runtime.sendMessage({ type: 'CLEAR_MEET_CAPTIONS', windowId })).catch(() => {});
-          } catch {
-            // Ignore send error.
-          }
+          void panelWindow.then((windowId) => chromeApi.runtime.sendMessage({ type: 'CLEAR_MEET_CAPTIONS', windowId })).catch(() => {});
         }
       });
     }
