@@ -66,11 +66,24 @@ class PermissionHelper(
         )
     }
 
+    fun isBluetoothConnectGranted(): Boolean {
+        if (!requiresBluetoothConnectPermission(Build.VERSION.SDK_INT)) {
+            return true
+        }
+        return runCatching {
+            ContextCompat.checkSelfPermission(
+                activity,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            ) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
     fun request(kind: PermissionKind) {
         when (kind) {
             PermissionKind.MICROPHONE -> requestMicrophone()
             PermissionKind.NOTIFICATIONS -> requestNotifications()
             PermissionKind.BATTERY -> requestUnrestrictedBattery()
+            PermissionKind.BLUETOOTH_CONNECT -> requestBluetoothConnect()
             PermissionKind.ALL -> requestAllMissing()
         }
     }
@@ -98,6 +111,38 @@ class PermissionHelper(
 
     private fun requestUnrestrictedBattery() {
         launchSafeSettings(buildBatterySettingsIntent())
+    }
+
+    private fun requestBluetoothConnect() {
+        if (!requiresBluetoothConnectPermission(Build.VERSION.SDK_INT) || isBluetoothConnectGranted()) {
+            onPermissionsUpdated()
+            return
+        }
+        if (ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.BLUETOOTH_CONNECT)) {
+            if (activity.isFinishing || activity.isDestroyed) {
+                return
+            }
+            val dialogTheme = if (currentThemeProvider() == AppTheme.DARK) {
+                androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+            } else {
+                androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert
+            }
+            AlertDialog.Builder(ContextThemeWrapper(activity, dialogTheme))
+                .setTitle(BLUETOOTH_RATIONALE_TITLE)
+                .setMessage(BLUETOOTH_RATIONALE_MESSAGE)
+                .setPositiveButton(BLUETOOTH_RATIONALE_ALLOW) { _, _ ->
+                    singlePermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                }
+                .setNegativeButton(BLUETOOTH_RATIONALE_DECLINE) { _, _ ->
+                    onPermissionsUpdated()
+                }
+                .setOnCancelListener {
+                    onPermissionsUpdated()
+                }
+                .show()
+        } else {
+            singlePermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
     }
 
     private fun requestAllMissing() {
@@ -161,6 +206,15 @@ class PermissionHelper(
     }
 
     companion object {
+        internal const val BLUETOOTH_RATIONALE_TITLE = "Bluetooth access needed"
+        internal const val BLUETOOTH_RATIONALE_MESSAGE =
+            "Allow Bluetooth access so Keyleaf can use your wireless headset microphone."
+        internal const val BLUETOOTH_RATIONALE_ALLOW = "Allow"
+        internal const val BLUETOOTH_RATIONALE_DECLINE = "Use phone mic"
+
+        internal fun requiresBluetoothConnectPermission(sdkInt: Int): Boolean =
+            sdkInt >= Build.VERSION_CODES.S
+
         internal fun batterySettingsAction(): String =
             Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
 

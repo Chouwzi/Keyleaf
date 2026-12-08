@@ -270,6 +270,12 @@ class WebBridge(
         }
     }
 
+    fun refreshCaptureSources() {
+        enqueueMutation {
+            captureHandler.emitCaptureReset()
+        }
+    }
+
     fun onFileExportCompleted(ok: Boolean) {
         notebookHandler.onFileExportCompleted(ok)
     }

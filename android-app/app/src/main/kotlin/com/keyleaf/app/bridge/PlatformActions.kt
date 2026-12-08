@@ -7,6 +7,7 @@ enum class PermissionKind(val wireName: String) {
     MICROPHONE("microphone"),
     NOTIFICATIONS("notifications"),
     BATTERY("battery"),
+    BLUETOOTH_CONNECT("bluetooth_connect"),
     ALL("all");
 
     companion object {
@@ -17,6 +18,7 @@ enum class PermissionKind(val wireName: String) {
 
 interface PlatformActions {
     fun currentPermissions(): PermissionStatus
+    fun isBluetoothConnectGranted(): Boolean = true
     fun requestPermissions(kind: PermissionKind)
     fun copyToClipboard(text: String): Boolean
     fun launchFileExport(suggestedFileName: String, content: String)

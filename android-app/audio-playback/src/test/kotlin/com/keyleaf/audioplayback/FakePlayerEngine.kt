@@ -24,6 +24,10 @@ internal class FakePlayerEngine : PlayerEngine {
         private set
     var appliedSpeed: Float = 1.0f
         private set
+    var lastMetadata: PlaybackMediaMetadata? = null
+        private set
+    var metadataUpdateCount: Int = 0
+        private set
 
     var autoReadyOnLoad: Boolean = true
     var simulatedDurationMs: Long = 60_000L
@@ -33,9 +37,19 @@ internal class FakePlayerEngine : PlayerEngine {
     }
 
     override fun loadAndPlay(audioPath: String, startMs: Long, speed: Float) {
+        loadAndPlay(audioPath, startMs, speed, PlaybackMediaMetadata.DEFAULT)
+    }
+
+    override fun loadAndPlay(
+        audioPath: String,
+        startMs: Long,
+        speed: Float,
+        metadata: PlaybackMediaMetadata,
+    ) {
         loadCount += 1
         lastLoadedPath = audioPath
         lastStartMs = startMs
+        lastMetadata = metadata
         this.speed = speed
         this.appliedSpeed = speed
         positionMs = startMs.coerceAtLeast(0L)
@@ -56,6 +70,11 @@ internal class FakePlayerEngine : PlayerEngine {
             playing = false
             listener?.onStateChanged(state, positionMs, durationMs)
         }
+    }
+
+    override fun updateMetadata(metadata: PlaybackMediaMetadata) {
+        metadataUpdateCount += 1
+        lastMetadata = metadata
     }
 
     override fun play() {
@@ -132,6 +151,24 @@ internal class FakePlayerEngine : PlayerEngine {
         this.positionMs = 0L
         this.durationMs = 0L
         listener?.onError(message)
+    }
+
+    fun emitExternalStop() {
+        this.playing = false
+        this.state = EnginePlaybackState.IDLE
+        this.positionMs = 0L
+        this.durationMs = 0L
+        listener?.onIsPlayingChanged(false, 0L, 0L)
+        listener?.onStateChanged(EnginePlaybackState.IDLE, 0L, 0L)
+    }
+
+    fun emitDisconnected() {
+        this.playing = false
+        this.state = EnginePlaybackState.IDLE
+        this.positionMs = 0L
+        this.durationMs = 0L
+        listener?.onDisconnected()
+        listener?.onStateChanged(EnginePlaybackState.IDLE, 0L, 0L)
     }
 
     fun advancePositionBy(deltaMs: Long) {
