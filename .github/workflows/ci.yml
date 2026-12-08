@@ -720,34 +720,34 @@ jobs:
 
       - name: Run Desktop Rust workspace tests (Windows)
         if: steps.presence.outputs.has_cargo == 'true'
-        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace --locked
 
       - name: Run Desktop Rust clippy (Windows)
         if: steps.presence.outputs.has_cargo == 'true'
-        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Run Tauri desktop crate tests and clippy
         if: steps.presence.outputs.has_tauri == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml
-          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Verify Tauri desktop crate --no-default-features (Store build)
         if: steps.presence.outputs.has_tauri == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features
-          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
+          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --locked
+          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --all-targets --locked -- -D warnings
 
       - name: Build release keyleaf.exe and verify artifact
         if: steps.presence.outputs.has_tauri == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release
+          cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release --locked
           BIN="desktop-app/src-tauri/target/release/keyleaf.exe"
           if [ ! -s "$BIN" ]; then
             echo "::error::Expected non-empty Windows binary at $BIN"

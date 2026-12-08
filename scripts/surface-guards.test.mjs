@@ -267,8 +267,8 @@ test('CI workflow wires desktop-windows into fail-closed presence check, SHA-pin
   assert.ok(ciYml.includes('runs-on: windows-latest'));
   assert.ok(ciYml.includes('desktop-app/src-tauri/Cargo.toml is missing'));
   assert.ok(ciYml.includes('oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6'));
-  assert.ok(ciYml.includes('cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features'));
-  assert.ok(ciYml.includes('cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release'));
+  assert.ok(ciYml.includes('cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --locked'));
+  assert.ok(ciYml.includes('cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release --locked'));
   assert.ok(ciYml.includes('desktop-app/src-tauri/target/release/keyleaf.exe'));
   assert.ok(ciYml.includes('RES_DESKTOP_WINDOWS: ${{ needs.desktop-windows.result }}'));
   assert.ok(ciYml.includes('"desktop-windows:$RES_DESKTOP_WINDOWS"'));
