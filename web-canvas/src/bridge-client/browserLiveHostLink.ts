@@ -991,6 +991,8 @@ export class BrowserLiveHostLink implements HostLink {
     const elapsed = this.elapsedMs;
     const session = this.activeSession;
     const wasOwningLecture = this.recordingLectureId === lectureId;
+    if (!wasOwningLecture && !discardAudio) return;
+    const keepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
     if (wasOwningLecture) {
       this.activeSession = null;
       this.recordingLectureId = null;
@@ -1009,7 +1011,7 @@ export class BrowserLiveHostLink implements HostLink {
 
     const blob = session && wasOwningLecture ? await session.stop().catch(() => null) : null;
     const lectureStillExists = this.store.getLectures().some((l) => l.id === lectureId);
-    if (discardAudio || this.disposed || !lectureStillExists) {
+    if (discardAudio || !keepLocalAudio || this.disposed || !lectureStillExists) {
       await deletePcAudioBlob(lectureId);
     } else if (blob && blob.size > 0) {
       await savePcAudioBlob(lectureId, blob);

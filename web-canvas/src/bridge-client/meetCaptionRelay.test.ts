@@ -118,6 +118,31 @@ function createStubAiClient() {
 }
 
 describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', () => {
+  it.each([false, true])('finalizes new browser recordings with local audio backup %s', async (saveLocalAudioBackup) => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Backup Test', colorHex: '#15803D' });
+    const blob = new Blob(['sample audio'], { type: 'audio/webm' });
+    const link = new BrowserLiveHostLink({
+      store, aiClient: createStubAiClient().client, enableWebSpeechPreview: false,
+      audioSessionFactory: () => ({ async start() {}, pause() {}, async resume() {}, async stop() { return blob; } }),
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    try {
+      await runtime.submit('vault.updatePreferences', { saveLocalAudioBackup, finalReviewDepth: 'off' });
+      expect((await runtime.submit('capture.start', { courseId: course.id })).ok).toBe(true);
+      const lectureId = runtime.read().capture.lectureId!;
+      expect((await runtime.submit('capture.stop', { lectureId })).ok).toBe(true);
+      expect(store.getLectures().find((lecture) => lecture.id === lectureId)?.status).toBe('COMPLETED');
+      expect(await loadPcAudioBlob(lectureId)).toEqual(saveLocalAudioBackup ? blob : null);
+      await runtime.submit('vault.updatePreferences', { saveLocalAudioBackup: false });
+      await runtime.submit('capture.stop', { lectureId });
+      expect(await loadPcAudioBlob(lectureId)).toEqual(saveLocalAudioBackup ? blob : null);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it('validates exact pinned extension origin and VITE_MEET_EXTENSION_ORIGIN while rejecting wildcards/subdomains/null', () => {
     expect(PINNED_MEET_EXTENSION_ID).toBe('cpdncineeejjkjfdemcaedklicmohkcl');
     expect(PINNED_MEET_EXTENSION_ORIGIN).toBe('chrome-extension://cpdncineeejjkjfdemcaedklicmohkcl');

@@ -404,11 +404,14 @@ describe('ExportShareModal', () => {
     expect(buttons.filter((b) => b.textContent?.trim() === 'Copy Notes')).toHaveLength(1);
     expect(buttons.filter((b) => b.textContent?.trim() === 'Save Note File')).toHaveLength(1);
 
-    // 4 accessible format radios + 3 switches
+    // Accessible format radios and export options.
     const formatRadios = Array.from(
       dialog.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Export format"] [role="radio"]'),
     );
-    expect(formatRadios).toHaveLength(4);
+    expect(formatRadios).toHaveLength(7);
+    expect(formatRadios.map((radio) => radio.textContent)).toEqual(expect.arrayContaining([
+      expect.stringContaining('Word (.docx)'), expect.stringContaining('Captions (.vtt)'), expect.stringContaining('Captions (.srt)'),
+    ]));
     expect(dialog.querySelectorAll('[role="switch"]')).toHaveLength(3);
 
     // Default 1-click Copy Notes emits ExportMarkdown('clipboard') via onExportBridge + toast

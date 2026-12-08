@@ -1,3 +1,4 @@
+import { buildWordDocument, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
 
 // ---------------------------------------------------------------------------
@@ -1632,6 +1633,105 @@ export function formatLecturePrintableHtml(
     `<body>${bodyParts.join('\n')}</body>`,
     '</html>',
   ].join('\n');
+}
+
+export function formatLectureDocx(
+  lecture: Lecture,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): Uint8Array<ArrayBuffer> {
+  const opts = resolveExportOptions(options);
+  const sections: WordSection[] = [{ kind: 'heading', level: 1, text: lecture.title }];
+  const moments: NoteBlock[] = [];
+
+  for (const block of blocks) {
+    if (block.status === 'retracted' || (block.type === 'callout' && !opts.includeCallouts)) continue;
+    if (block.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) moments.push(block);
+      continue;
+    }
+    if (block.type === 'divider') continue;
+
+    const timestamp = opts.includeTimestamps ? formatExportTimestampMs(block.audioStartMs) : '';
+    const raw = block.contentMd;
+    const text = stripInlineFormatting(raw);
+    switch (block.type) {
+      case 'h1':
+      case 'h2':
+      case 'h3': {
+        const level = block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3;
+        const heading = text.replace(/^\s*#{1,6}\s+/, '').trim();
+        sections.push({ kind: 'heading', level, text: timestamp ? `${heading} · ${timestamp}` : heading });
+        break;
+      }
+      case 'bullet':
+      case 'numbered': {
+        if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+        const lines = raw.split(/\r?\n/).filter((line) => line.trim());
+        sections.push({
+          kind: 'list', ordered: block.type === 'numbered',
+          items: lines.map((line) => ({
+            text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')),
+            level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
+          })),
+        });
+        break;
+      }
+      case 'callout':
+        sections.push({ kind: 'paragraph', text: [timestamp, `${resolveCalloutLabel(block.calloutKind)} — ${text}`].filter(Boolean).join('  ') });
+        break;
+      case 'paragraph': {
+        const table = parseMarkdownTable(raw);
+        if (table) {
+          if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+          sections.push({ kind: 'table', rows: [table.headers, ...table.rows].map((row) => row.map(stripInlineFormatting)) });
+        } else {
+          sections.push({ kind: 'paragraph', text: [timestamp, text].filter(Boolean).join('  ') });
+        }
+        break;
+      }
+      default:
+        sections.push({ kind: 'paragraph', text: [timestamp, raw].filter(Boolean).join('  ') });
+    }
+  }
+
+  if (moments.length) {
+    sections.push({ kind: 'heading', level: 2, text: 'Saved Audio Moments' }, {
+      kind: 'list', ordered: false,
+      items: moments.map((block) => ({ level: 0, text: `${formatExportTimestampMs(block.audioStartMs)}  ${stripInlineFormatting(block.contentMd).trim() || 'Saved audio moment'}` })),
+    });
+  }
+  return buildWordDocument(sections);
+}
+
+export interface TranscriptCue {
+  startMs: number;
+  endMs: number;
+  speaker?: string;
+  text: string;
+}
+
+export function formatTranscriptSubtitles(cues: readonly TranscriptCue[], format: 'vtt' | 'srt'): string | null {
+  const unit = format === 'vtt' ? '.' : ',';
+  const timestamp = (ms: number) => {
+    const fields = [Math.floor(ms / 3_600_000), Math.floor(ms / 60_000) % 60, Math.floor(ms / 1000) % 60];
+    return fields.map((value) => String(value).padStart(2, '0')).join(':') + unit + String(ms % 1000).padStart(3, '0');
+  };
+  const sanitize = (text: string) => text.replace(EXPORT_CONTROL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+  const entries = cues.flatMap((cue) => {
+    const start = Math.floor(cue.startMs);
+    const end = Math.floor(cue.endMs);
+    const text = sanitize(cue.text);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || !text) return [];
+    const speaker = sanitize(cue.speaker ?? '');
+    return [{ start, end, text: (speaker ? `${speaker}: ${text}` : text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }];
+  }).sort((a, b) => a.start - b.start || a.end - b.end);
+  if (!entries.length) return null;
+  const lines = entries.map(({ start, end, text }, index) => {
+    const timing = `${timestamp(start)} --> ${timestamp(end)}\n${text}`;
+    return format === 'srt' ? `${index + 1}\n${timing}` : timing;
+  });
+  return (format === 'vtt' ? 'WEBVTT\n\n' : '') + lines.join('\n\n') + '\n';
 }
 
 export async function exportPcLectureMarkdown(

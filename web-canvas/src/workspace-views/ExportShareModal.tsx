@@ -12,12 +12,16 @@ import type { Course, ExportMode, Lecture, NoteBlock } from '../bridge-client/ty
 import {
   DEFAULT_EXPORT_OPTIONS,
   formatExportTimestampMs,
+  formatLectureDocx,
   formatLectureExport,
   formatLecturePlainText,
   formatLecturePrintableHtml,
+  formatTranscriptSubtitles,
   toSafeExportFilename,
   type LectureExportOptions,
+  type TranscriptCue,
 } from '../shared/noteFormatting';
+import { WORD_DOCUMENT_MIME } from '../shared/wordDocument';
 import {
   CustomButton,
   CustomSwitch,
@@ -28,7 +32,7 @@ import {
 } from '../ui-primitives';
 
 export type ExportShareTab = 'export' | 'share';
-export type ExportFileFormat = 'formatted' | 'note_file' | 'pdf' | 'audio';
+export type ExportFileFormat = 'formatted' | 'note_file' | 'pdf' | 'audio' | 'docx' | 'vtt' | 'srt';
 export type ShareAccessMode = 'view_only' | 'summary' | 'portable';
 
 export type ExportShareModalProps = Readonly<{
@@ -38,6 +42,7 @@ export type ExportShareModalProps = Readonly<{
   lecture: Lecture | null;
   blocks: readonly NoteBlock[];
   hasSavedAudio: boolean;
+  subtitleCues?: readonly TranscriptCue[];
   onClose: () => void;
   onExportBridge: (lectureId: string, mode: ExportMode) => void;
   onDownloadAudio?: (lectureId: string) => Promise<boolean>;
@@ -98,7 +103,7 @@ function buildLocalShareUrl(course: Course | null, lecture: Lecture | null): str
   return query ? `keyleaf://lecture?${query}` : 'keyleaf://lecture';
 }
 
-function triggerBrowserFileDownload(content: string, filename: string, mimeType: string): boolean {
+function triggerBrowserFileDownload(content: string | Uint8Array<ArrayBuffer>, filename: string, mimeType: string): boolean {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return false;
   let url: string | null = null;
   let anchor: HTMLAnchorElement | null = null;
@@ -149,6 +154,7 @@ export function ExportShareModal({
   lecture,
   blocks,
   hasSavedAudio,
+  subtitleCues,
   onClose,
   onExportBridge,
   onDownloadAudio,
@@ -235,6 +241,10 @@ export function ExportShareModal({
     );
   }, [blocks, options.includeCallouts]);
 
+  const subtitleFormat = selectedFormat === 'vtt' || selectedFormat === 'srt' ? selectedFormat : null;
+  const subtitleContent = useMemo(() => subtitleFormat && subtitleCues
+    ? formatTranscriptSubtitles(subtitleCues, subtitleFormat) : null, [subtitleFormat, subtitleCues]);
+
   const formatOptions = useMemo<ReadonlyArray<FormatOption>>(
     () => [
       {
@@ -263,8 +273,19 @@ export function ExportShareModal({
           ? `${formatExportTimestampMs(lecture?.durationMs ?? 0)} · Full recording`
           : 'No audio recorded yet',
       },
+      {
+        id: 'docx', badge: 'DOCX', name: 'Word (.docx)', description: 'Headings, lists and tables',
+      },
+      {
+        id: 'vtt', badge: 'VTT', name: 'Captions (.vtt)',
+        description: subtitleCues?.length ? 'Timed captions for web players' : 'Needs a saved transcript',
+      },
+      {
+        id: 'srt', badge: 'SRT', name: 'Captions (.srt)',
+        description: subtitleCues?.length ? 'Timed captions for media players' : 'Needs a saved transcript',
+      },
     ],
-    [hasSavedAudio, lecture?.durationMs],
+    [hasSavedAudio, lecture?.durationMs, subtitleCues?.length],
   );
 
   const shareUrl = useMemo(() => buildLocalShareUrl(course, lecture), [course, lecture]);
@@ -413,6 +434,23 @@ export function ExportShareModal({
     });
     onClose();
   }, [effectiveBlocks, lecture, onClose, options, pushToast]);
+
+  const handleDownloadDocument = useCallback(() => {
+    if (!lecture) return;
+    const format = selectedFormat === 'docx' ? 'docx' : subtitleFormat;
+    if (!format || (format !== 'docx' && !subtitleContent)) return;
+    const filename = toSafeExportFilename(lecture.title, format);
+    let saved = false;
+    try {
+      const content = format === 'docx' ? formatLectureDocx(lecture, blocks, options) : subtitleContent!;
+      const mimeType = format === 'docx' ? WORD_DOCUMENT_MIME : format === 'vtt' ? 'text/vtt;charset=utf-8' : 'application/x-subrip;charset=utf-8';
+      saved = triggerBrowserFileDownload(content, filename, mimeType);
+    } catch {
+      // A large document can exceed the browser's buffer allocation limit.
+    }
+    pushToast({ kind: saved ? 'success' : 'error', title: saved ? 'Export ready' : 'Could not export this file', description: filename });
+    if (saved) onClose();
+  }, [lecture, blocks, options, selectedFormat, subtitleFormat, subtitleContent, pushToast, onClose]);
 
   const handleDownloadAudio = useCallback(async () => {
     if (!lecture) return;
@@ -577,6 +615,15 @@ export function ExportShareModal({
         >
           <Icon name="download" size={15} />
           <span>Download Audio</span>
+        </CustomButton>
+      );
+    }
+    if (selectedFormat === 'docx' || subtitleFormat) {
+      return (
+        <CustomButton variant="primary" visualSize="md" className={mobileClass} pillClassName={mobilePillClass}
+          disabled={!lecture || (subtitleFormat !== null && !subtitleContent)} onClick={handleDownloadDocument}>
+          <Icon name="download" size={15} />
+          <span>{selectedFormat === 'docx' ? 'Download Word' : 'Download Captions'}</span>
         </CustomButton>
       );
     }

@@ -65,6 +65,7 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
@@ -757,13 +758,13 @@ function WorkspaceShellInner() {
   );
 
   const handleStartLecture = useCallback(
-    (courseId: string) => {
+    (courseId: string, sourceId = capture.state.activeSourceId) => {
       if (isCompact) {
         setSidebarOpen(false);
       }
       setEditorMode('live');
       setActiveView('lecture');
-      void capture.start({ courseId, sourceId: capture.state.activeSourceId });
+      void capture.start({ courseId, sourceId });
       const targetCourse = runtime.read().document.courses.find((c) => c.id === courseId);
       pushToast({
         id: 'recording-status',
@@ -777,6 +778,14 @@ function WorkspaceShellInner() {
     [capture, isCompact, pushToast, runtime],
   );
 
+  useMeetingRecordingPrompt({
+    enabled: preferences.autoRecordMeetings,
+    ready: capture.state.captureState === 'IDLE',
+    courseId: activeCourse?.id ?? doc.state.courses[0]?.id ?? null,
+    sourceId: capture.state.captureSources.find((source) => source.kind === 'meeting')?.id,
+    onRecord: handleStartLecture,
+  });
+
   const handleStopLectureWithFeedback = useCallback(
     (lectureId: string) => {
       const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
@@ -786,7 +795,7 @@ function WorkspaceShellInner() {
         id: 'recording-status',
         kind: 'success',
         icon: 'check',
-        title: 'Recording saved',
+        title: 'Recording ended',
         description: target?.title,
       });
     },
