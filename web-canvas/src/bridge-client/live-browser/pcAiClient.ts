@@ -78,6 +78,12 @@ const REASONING_REJECT_RE =
   /reasoning_effort|thinking_(?:level|budget|config)|(?:does not support|not supported|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|unsupported|disabled|invalid)/i;
 
 const EXPLICIT_EFFORT_SUFFIX_RE = /-(?:none|minimal|low|medium|high|xhigh)$/i;
+const STREAM_REJECT_RE = /\b(?:stream(?:ing)?|sse)\b/i;
+const SSE_FALLBACK_SNIFF_RE = /^[ \t]*\uFEFF?data:[ \t]*(\{|\[|\[DONE\])/m;
+const MAX_AI_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_AI_RESPONSE_CHARS = 4 * 1024 * 1024;
+const MAX_UNSUPPORTED_REASONING_MODELS = 64;
+const CANONICAL_NETWORK_ERROR = 'Could not reach server. Check the server address or Wi-Fi.';
 
 const GRPC_STATUS_TO_HTTP: Record<string, number> = {
   UNAUTHENTICATED: 401,
@@ -135,12 +141,23 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
     return null;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+
+  const lowerHost = parsed.hostname.toLowerCase();
+  const normalizedHost = lowerHost.replace(/\.+$/, '');
+  if (!normalizedHost) return null;
+  if (normalizedHost !== lowerHost) {
+    parsed.hostname = normalizedHost;
+  }
+  if (normalizedHost === 'generativelanguage.googleapis.com' && parsed.protocol !== 'https:') {
+    return null;
+  }
 
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (cleanPath.endsWith('/chat/completions')) {
     parsed.pathname = cleanPath;
   } else if (
-    parsed.hostname.toLowerCase() === 'generativelanguage.googleapis.com' &&
+    normalizedHost === 'generativelanguage.googleapis.com' &&
     (cleanPath === '' || /^\/v\d+(?:beta\d*|alpha\d*)?$/i.test(cleanPath))
   ) {
     parsed.pathname = '/v1beta/openai/chat/completions';
@@ -154,7 +171,10 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
 
 function isGoogleOpenAiUrl(targetUrl: string): boolean {
   try {
-    return new URL(targetUrl).hostname.toLowerCase() === 'generativelanguage.googleapis.com';
+    return (
+      new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, '') ===
+      'generativelanguage.googleapis.com'
+    );
   } catch {
     return false;
   }
@@ -174,7 +194,9 @@ function parseDurationStringMs(raw: string): number | null {
   const value = Number.parseFloat(match[1]!);
   if (!Number.isFinite(value) || value <= 0) return null;
   const unit = match[2]!.toLowerCase();
-  return Math.ceil(unit === 'ms' ? value : value * 1000);
+  const ms = unit === 'ms' ? value : value * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.ceil(ms);
 }
 
 function unwrapErrorPayload(payload: unknown): {
@@ -219,14 +241,15 @@ export function parseRetryAfterMs(
     const trimmed = retryAfterHeader.trim();
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       const secs = Number.parseFloat(trimmed);
-      if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
+      const ms = secs * 1000;
+      if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms);
     } else {
       const durMs = parseDurationStringMs(trimmed);
       if (durMs !== null) return durMs;
       const dateMs = Date.parse(trimmed);
       if (Number.isFinite(dateMs)) {
         const diff = dateMs - effectiveNowMs;
-        if (diff > 0) return Math.ceil(diff);
+        if (Number.isFinite(diff) && diff > 0) return Math.ceil(diff);
       }
     }
   }
@@ -265,7 +288,8 @@ export function parseRetryAfterMs(
         const val = Number.parseFloat(msgMatch[1]!);
         if (Number.isFinite(val) && val > 0) {
           const unit = msgMatch[2]!.toLowerCase();
-          return Math.ceil(unit === 'ms' ? val : val * 1000);
+          const ms = unit === 'ms' ? val : val * 1000;
+          if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms);
         }
       }
     }
@@ -299,7 +323,7 @@ function isQuotaExhaustedError(
         if (v.limit === '0' || v.limit === 0) return true;
         if (
           typeof v.description === 'string' &&
-          /\blimit:\s*0\b|per\s*day|daily\s+(?:limit|quota)/i.test(v.description)
+          /\blimit:\s*0\b|\bper\s*day\b|daily\s+(?:limit|quota)/i.test(v.description)
         ) {
           return true;
         }
@@ -310,7 +334,7 @@ function isQuotaExhaustedError(
   const errCode = typeof errObj?.code === 'string' ? errObj.code.toLowerCase() : '';
   const errType = typeof errObj?.type === 'string' ? errObj.type.toLowerCase() : '';
   if (errCode === 'insufficient_quota' || errType === 'insufficient_quota') return true;
-  if (/\blimit:\s*0\b|per\s*day|daily\s+(?:limit|quota)|insufficient_quota/i.test(errMessage)) {
+  if (/\blimit:\s*0\b|\bper\s*day\b|daily\s+(?:limit|quota)|insufficient_quota/i.test(errMessage)) {
     return true;
   }
   return false;
@@ -324,27 +348,38 @@ export function classifyHttpErrorPayload(
   const { root, errObj, rawText } = unwrapErrorPayload(bodyTextOrJson);
 
   let effectiveStatus = status;
-  if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
+  const shouldInferEmbeddedStatus =
+    !Number.isFinite(effectiveStatus) ||
+    effectiveStatus === 0 ||
+    (effectiveStatus >= 200 && effectiveStatus < 300);
+  if (shouldInferEmbeddedStatus) {
     if (
       typeof errObj?.code === 'number' &&
+      Number.isInteger(errObj.code) &&
       errObj.code >= 400 &&
       errObj.code < 600
     ) {
       effectiveStatus = errObj.code;
     } else if (typeof errObj?.status === 'string') {
-      const mapped = GRPC_STATUS_TO_HTTP[errObj.status.toUpperCase()];
-      if (mapped !== undefined) effectiveStatus = mapped;
+      const grpcKey = errObj.status.toUpperCase();
+      if (Object.hasOwn(GRPC_STATUS_TO_HTTP, grpcKey)) {
+        effectiveStatus = GRPC_STATUS_TO_HTTP[grpcKey]!;
+      }
     }
     if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
       if (typeof errObj?.code === 'string') {
-        const mapped = STRING_ERROR_CODE_TO_HTTP[errObj.code.trim().toLowerCase()];
-        if (mapped !== undefined) effectiveStatus = mapped;
+        const codeKey = errObj.code.trim().toLowerCase();
+        if (Object.hasOwn(STRING_ERROR_CODE_TO_HTTP, codeKey)) {
+          effectiveStatus = STRING_ERROR_CODE_TO_HTTP[codeKey]!;
+        }
       }
     }
     if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
       if (typeof errObj?.type === 'string') {
-        const mapped = STRING_ERROR_CODE_TO_HTTP[errObj.type.trim().toLowerCase()];
-        if (mapped !== undefined) effectiveStatus = mapped;
+        const typeKey = errObj.type.trim().toLowerCase();
+        if (Object.hasOwn(STRING_ERROR_CODE_TO_HTTP, typeKey)) {
+          effectiveStatus = STRING_ERROR_CODE_TO_HTTP[typeKey]!;
+        }
       }
     }
     if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
@@ -523,14 +558,36 @@ function createTimeoutError(cause?: unknown): PcAiError {
   });
 }
 
+function createResponseTooLargeError(): PcAiError {
+  return new PcAiError('bad_request', 'Server returned an unexpected response.', {
+    retryable: false,
+  });
+}
+
+function cancelResponseBody(response: Response | null | undefined): void {
+  const body = response?.body;
+  if (!body || body.locked || typeof body.cancel !== 'function') return;
+  try {
+    void body.cancel().catch(() => {});
+  } catch {
+    // Ignore sync cancel errors on mock streams
+  }
+}
+
 function raceWithTimer<T>(
   promise: Promise<T>,
   timeoutMs: number,
   onTimeout: () => void,
+  onLateResolve?: (value: T) => void,
 ): Promise<T> {
-  if (timeoutMs <= 0) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     onTimeout();
-    void promise.catch(() => {});
+    void promise.then(
+      (val) => {
+        onLateResolve?.(val);
+      },
+      () => {},
+    );
     return Promise.reject(createTimeoutError());
   }
   return new Promise<T>((resolve, reject) => {
@@ -543,7 +600,10 @@ function raceWithTimer<T>(
     }, timeoutMs);
     promise.then(
       (val) => {
-        if (settled) return;
+        if (settled) {
+          onLateResolve?.(val);
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         resolve(val);
@@ -558,11 +618,182 @@ function raceWithTimer<T>(
   });
 }
 
+function matchesAsciiTagAt(text: string, pos: number, lowerTag: string): boolean {
+  if (pos + lowerTag.length > text.length) return false;
+  for (let i = 0; i < lowerTag.length; i += 1) {
+    const code = text.charCodeAt(pos + i);
+    const lowered = code >= 65 && code <= 90 ? code + 32 : code;
+    if (lowered !== lowerTag.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function findAsciiTag(text: string, lowerTag: string, fromIndex: number): number {
+  let idx = text.indexOf('<', fromIndex);
+  while (idx !== -1) {
+    if (matchesAsciiTagAt(text, idx, lowerTag)) return idx;
+    idx = text.indexOf('<', idx + 1);
+  }
+  return -1;
+}
+
+function stripCompletedThinkBlocks(input: string): {
+  stripped: string;
+  hasUnclosedThink: boolean;
+} {
+  let cursor = 0;
+  let out = '';
+  while (cursor < input.length) {
+    const openIdx = findAsciiTag(input, '<think>', cursor);
+    if (openIdx === -1) {
+      return {
+        stripped: cursor === 0 ? input : out + input.slice(cursor),
+        hasUnclosedThink: false,
+      };
+    }
+    out += input.slice(cursor, openIdx);
+    const closeIdx = findAsciiTag(input, '</think>', openIdx + 7);
+    if (closeIdx === -1) {
+      return { stripped: out + input.slice(openIdx), hasUnclosedThink: true };
+    }
+    cursor = closeIdx + 8;
+  }
+  return { stripped: out, hasUnclosedThink: false };
+}
+
+function hasBalancedJsonStructure(raw: string): boolean {
+  const withoutBom = raw.replace(/^\uFEFF/, '');
+  const { stripped, hasUnclosedThink } = stripCompletedThinkBlocks(withoutBom);
+  if (hasUnclosedThink) return false;
+
+  let text = stripped.trim();
+  if (text.startsWith('```')) {
+    const firstNewline = text.indexOf('\n');
+    if (firstNewline === -1) return false;
+    text = text.slice(firstNewline + 1).trim();
+    text = text.replace(/(?:\r?\n)?[ \t]*`{1,3}[ \t]*$/, '').trim();
+  }
+
+  if (text.length === 0) return false;
+  const firstChar = text.charCodeAt(0);
+  if (firstChar !== 0x7b && firstChar !== 0x5b) return false; // '{' or '['
+
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  let rootClosed = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (inString) {
+      if (escaped) {
+        // Consumes any single escaped char, including unescaped LaTeX like \theta or \frac
+        escaped = false;
+      } else if (code === 0x5c) {
+        // '\'
+        escaped = true;
+      } else if (code === 0x22) {
+        // '"'
+        inString = false;
+      }
+      continue;
+    }
+
+    if (rootClosed) {
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) continue;
+      return false;
+    }
+
+    if (code === 0x22) {
+      inString = true;
+    } else if (code === 0x7b) {
+      stack.push(0x7d); // expect '}'
+    } else if (code === 0x5b) {
+      stack.push(0x5d); // expect ']'
+    } else if (code === 0x7d || code === 0x5d) {
+      if (stack.length === 0 || stack.pop() !== code) return false;
+      if (stack.length === 0) rootClosed = true;
+    }
+  }
+
+  return rootClosed && !inString && !escaped && stack.length === 0;
+}
+
+function rangeHasNonWhitespace(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c <= 0x20) continue;
+    if (c < 0x7f) return true;
+    if (/\S/.test(text[i]!)) return true;
+  }
+  return false;
+}
+
+function skipHorizontalWsAndBom(line: string): number {
+  let i = 0;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0xfeff) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function hasDataPrefix(line: string): boolean {
+  return line.startsWith('data:', skipHorizontalWsAndBom(line));
+}
+
+function isTrailingDoneLine(line: string): boolean {
+  let i = skipHorizontalWsAndBom(line);
+  if (!line.startsWith('data:', i)) return false;
+  i += 5;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 0x20 || c === 0x09) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (!line.startsWith('[DONE]', i)) return false;
+  i += 6;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0x0d) {
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function isEmptyOrTrivialResponse(rawContent: string, useResponseFormat: boolean): boolean {
   const trimmed = rawContent.trim();
   if (!trimmed) return true;
   if (useResponseFormat && /^\{\s*\}$/.test(trimmed)) return true;
   return false;
+}
+
+function assertCompleteSseContent(state: SseStreamState, useResponseFormat: boolean): void {
+  if (isEmptyOrTrivialResponse(state.accumulated, useResponseFormat)) {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
+  }
+  if (
+    useResponseFormat &&
+    !state.sawDone &&
+    !state.finishReason &&
+    !hasBalancedJsonStructure(state.accumulated)
+  ) {
+    throw new PcAiError('network', CANONICAL_NETWORK_ERROR, {
+      retryable: true,
+    });
+  }
 }
 
 interface SseStreamState {
@@ -638,6 +869,9 @@ function processSseDataLine(rawLine: string, state: SseStreamState): boolean {
   if (!piece) return sawActivity;
 
   sawActivity = true;
+  if (state.accumulated.length + piece.length > MAX_AI_RESPONSE_CHARS) {
+    throw createResponseTooLargeError();
+  }
   state.accumulated += piece;
   state.onContentChunk?.(piece, state.accumulated);
   if (state.onPartialVerbatim && !state.verbatimClosed) {
@@ -726,6 +960,18 @@ export class PcAiClient implements PcAiClientLike {
     return !this.unsupportedReasoningModels.has(reasoningCacheKey(targetUrl, trimmedModel));
   }
 
+  private rememberUnsupportedReasoningModel(targetUrl: string, model: string): void {
+    const key = reasoningCacheKey(targetUrl, model);
+    if (this.unsupportedReasoningModels.has(key)) return;
+    if (this.unsupportedReasoningModels.size >= MAX_UNSUPPORTED_REASONING_MODELS) {
+      const oldest = this.unsupportedReasoningModels.values().next().value;
+      if (oldest !== undefined) {
+        this.unsupportedReasoningModels.delete(oldest);
+      }
+    }
+    this.unsupportedReasoningModels.add(key);
+  }
+
   private async sendViaProxyOrDirect(
     targetUrl: string,
     settings: AppSettings,
@@ -763,6 +1009,7 @@ export class PcAiClient implements PcAiClientLike {
         proxyRes = null;
       }
       if (signal.aborted) {
+        cancelResponseBody(proxyRes);
         throw createTimeoutError();
       }
       if (
@@ -771,6 +1018,7 @@ export class PcAiClient implements PcAiClientLike {
       ) {
         return proxyRes;
       }
+      cancelResponseBody(proxyRes);
     }
 
     if (signal.aborted) {
@@ -801,17 +1049,14 @@ export class PcAiClient implements PcAiClientLike {
         this.sendViaProxyOrDirect(targetUrl, settings, payload, acceptStream, controller.signal),
         waitMs,
         () => controller.abort(createTimeoutError()),
+        (lateRes) => cancelResponseBody(lateRes),
       );
     } catch (err) {
       if (isPcAiError(err)) throw err;
       if (controller.signal.aborted || isAbortLikeError(err)) {
         throw createTimeoutError(err);
       }
-      throw new PcAiError(
-        'network',
-        'Could not reach server. Check the server address or Wi-Fi.',
-        { retryable: true, cause: err },
-      );
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
   }
 
@@ -820,21 +1065,60 @@ export class PcAiClient implements PcAiClientLike {
     controller: AbortController,
     deadlineAt: number,
   ): Promise<string> {
-    const remaining = deadlineAt - Date.now();
     try {
-      return await raceWithTimer(res.text(), remaining, () =>
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let totalBytes = 0;
+        let text = '';
+        let doneReading = false;
+        try {
+          while (true) {
+            const { value, done } = await raceWithTimer(
+              reader.read(),
+              deadlineAt - Date.now(),
+              () => controller.abort(createTimeoutError()),
+            );
+            if (done) {
+              doneReading = true;
+              text += decoder.decode();
+              if (text.length > MAX_AI_RESPONSE_CHARS) {
+                throw createResponseTooLargeError();
+              }
+              break;
+            }
+            if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > MAX_AI_RESPONSE_BYTES) {
+                throw createResponseTooLargeError();
+              }
+              text += decoder.decode(value, { stream: true });
+              if (text.length > MAX_AI_RESPONSE_CHARS) {
+                throw createResponseTooLargeError();
+              }
+            }
+          }
+          return text;
+        } finally {
+          if (!doneReading) {
+            void reader.cancel().catch(() => {});
+          }
+        }
+      }
+
+      const text = await raceWithTimer(res.text(), deadlineAt - Date.now(), () =>
         controller.abort(createTimeoutError()),
       );
+      if (text.length > MAX_AI_RESPONSE_CHARS) {
+        throw createResponseTooLargeError();
+      }
+      return text;
     } catch (err) {
       if (isPcAiError(err)) throw err;
       if (controller.signal.aborted || isAbortLikeError(err)) {
         throw createTimeoutError(err);
       }
-      throw new PcAiError(
-        'network',
-        'Could not reach server. Check the server address or Wi-Fi.',
-        { retryable: true, cause: err },
-      );
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
   }
 
@@ -848,9 +1132,15 @@ export class PcAiClient implements PcAiClientLike {
     const t0 = performance.now();
     const deadlineAt = Date.now() + options.timeouts.totalMs;
     const controller = new AbortController();
-    const totalTimer = setTimeout(() => {
+    const totalTimer =
+      Number.isFinite(options.timeouts.totalMs) && options.timeouts.totalMs > 0
+        ? setTimeout(() => {
+            controller.abort(createTimeoutError());
+          }, options.timeouts.totalMs)
+        : null;
+    if (totalTimer === null) {
       controller.abort(createTimeoutError());
-    }, options.timeouts.totalMs);
+    }
 
     try {
       let withFormat = options.useResponseFormat ?? false;
@@ -872,7 +1162,7 @@ export class PcAiClient implements PcAiClientLike {
         if (!rejectFormat && !rejectReasoning) break;
         if (rejectFormat) withFormat = false;
         if (rejectReasoning) {
-          this.unsupportedReasoningModels.add(reasoningCacheKey(targetUrl, model));
+          this.rememberUnsupportedReasoningModel(targetUrl, model);
           withReasoning = false;
         }
         res = await this.sendWithHeaderTimeout(
@@ -896,7 +1186,7 @@ export class PcAiClient implements PcAiClientLike {
         latencyMs,
       };
     } finally {
-      clearTimeout(totalTimer);
+      if (totalTimer !== null) clearTimeout(totalTimer);
     }
   }
 
@@ -913,9 +1203,15 @@ export class PcAiClient implements PcAiClientLike {
     const t0 = performance.now();
     const deadlineAt = Date.now() + options.timeouts.totalMs;
     const controller = new AbortController();
-    const totalTimer = setTimeout(() => {
+    const totalTimer =
+      Number.isFinite(options.timeouts.totalMs) && options.timeouts.totalMs > 0
+        ? setTimeout(() => {
+            controller.abort(createTimeoutError());
+          }, options.timeouts.totalMs)
+        : null;
+    if (totalTimer === null) {
       controller.abort(createTimeoutError());
-    }, options.timeouts.totalMs);
+    }
 
     const useResponseFormat = options.useResponseFormat ?? true;
 
@@ -940,7 +1236,7 @@ export class PcAiClient implements PcAiClientLike {
       for (let attempt = 0; attempt < 3 && res.status === 400; attempt += 1) {
         lastErrText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
         const rejectFormat = withFormat && /response_format/i.test(lastErrText);
-        const rejectStream = withStream && /stream|sse/i.test(lastErrText);
+        const rejectStream = withStream && STREAM_REJECT_RE.test(lastErrText);
         const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(lastErrText);
 
         if (rejectFormat || rejectStream || rejectReasoning) {
@@ -948,7 +1244,7 @@ export class PcAiClient implements PcAiClientLike {
           if (rejectFormat) withFormat = false;
           if (rejectStream) withStream = false;
           if (rejectReasoning) {
-            this.unsupportedReasoningModels.add(reasoningCacheKey(targetUrl, options.model));
+            this.rememberUnsupportedReasoningModel(targetUrl, options.model);
             withReasoning = false;
           }
         } else if (strippedAnyCapability && (withFormat || withStream || withReasoning)) {
@@ -998,6 +1294,7 @@ export class PcAiClient implements PcAiClientLike {
         const reader = res.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let lineBuf = '';
+        let scanFrom = 0;
         let streamDone = false;
         let lastActivityAt = Date.now();
         try {
@@ -1014,27 +1311,73 @@ export class PcAiClient implements PcAiClientLike {
               if (controller.signal.aborted || isAbortLikeError(err)) {
                 throw createTimeoutError(err);
               }
-              throw new PcAiError(
-                'network',
-                'Could not reach server. Check the server address or Wi-Fi.',
-                { retryable: true, cause: err },
-              );
+              throw new PcAiError('network', CANONICAL_NETWORK_ERROR, {
+                retryable: true,
+                cause: err,
+              });
             }
             const { value, done } = readResult;
             if (done) {
               streamDone = true;
+            } else if (value && value.byteLength > MAX_AI_RESPONSE_BYTES) {
+              throw createResponseTooLargeError();
             }
-            lineBuf += done ? decoder.decode() : decoder.decode(value, { stream: true });
-            const lines = lineBuf.split(/\r?\n/);
-            lineBuf = done ? '' : (lines.pop() ?? '');
+            const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true });
+            const prevLineBufLen = lineBuf.length;
+            if (decoded.length > 0) {
+              if (lineBuf.length + decoded.length > MAX_AI_RESPONSE_CHARS) {
+                throw createResponseTooLargeError();
+              }
+              lineBuf += decoded;
+            }
+
+            let lineStart = 0;
+            let searchStart = scanFrom;
             let chunkHadActivity = false;
-            for (const line of lines) {
-              if (processSseDataLine(line, state)) {
+            while (true) {
+              const nlIdx = lineBuf.indexOf('\n', searchStart);
+              if (nlIdx === -1) break;
+              const lineEnd =
+                nlIdx > lineStart && lineBuf.charCodeAt(nlIdx - 1) === 0x0d ? nlIdx - 1 : nlIdx;
+              if (processSseDataLine(lineBuf.slice(lineStart, lineEnd), state)) {
                 chunkHadActivity = true;
               }
+              lineStart = nlIdx + 1;
+              searchStart = lineStart;
               if (state.sawDone) break;
             }
-            if (chunkHadActivity || (!done && lineBuf.trim().length > 0)) {
+
+            let tailGainedNonWs = false;
+            if (!state.sawDone) {
+              if (done) {
+                if (lineStart < lineBuf.length) {
+                  const lastEnd =
+                    lineBuf.charCodeAt(lineBuf.length - 1) === 0x0d
+                      ? lineBuf.length - 1
+                      : lineBuf.length;
+                  if (processSseDataLine(lineBuf.slice(lineStart, lastEnd), state)) {
+                    chunkHadActivity = true;
+                  }
+                }
+                lineBuf = '';
+                scanFrom = 0;
+              } else {
+                const newPartStart = Math.max(lineStart, prevLineBufLen);
+                tailGainedNonWs = rangeHasNonWhitespace(lineBuf, newPartStart, lineBuf.length);
+                if (lineStart > 0) {
+                  lineBuf = lineBuf.slice(lineStart);
+                }
+                scanFrom = lineBuf.length;
+                if (tailGainedNonWs && isTrailingDoneLine(lineBuf)) {
+                  state.sawDone = true;
+                  chunkHadActivity = true;
+                  lineBuf = '';
+                  scanFrom = 0;
+                }
+              }
+            }
+
+            if (chunkHadActivity || (!done && tailGainedNonWs && hasDataPrefix(lineBuf))) {
               lastActivityAt = Date.now();
             }
             if (done || state.sawDone) break;
@@ -1045,29 +1388,24 @@ export class PcAiClient implements PcAiClientLike {
           }
         }
         const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-        if (isEmptyOrTrivialResponse(state.accumulated, useResponseFormat)) {
-          throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
-            retryable: true,
-          });
-        }
+        assertCompleteSseContent(state, useResponseFormat);
         return { rawContent: state.accumulated, latencyMs };
       }
 
       const rawText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-      if (
-        /text\/event-stream/i.test(contentType) ||
-        /^\s*\uFEFF?data:\s*(\{|\[|\[DONE\])/m.test(rawText)
-      ) {
-        for (const line of rawText.split(/\r?\n/)) {
-          processSseDataLine(line, state);
-          if (state.sawDone) break;
+      if (/text\/event-stream/i.test(contentType) || SSE_FALLBACK_SNIFF_RE.test(rawText)) {
+        let lineStart = 0;
+        while (lineStart <= rawText.length) {
+          const nlIdx = rawText.indexOf('\n', lineStart);
+          const rawEnd = nlIdx === -1 ? rawText.length : nlIdx;
+          const lineEnd =
+            rawEnd > lineStart && rawText.charCodeAt(rawEnd - 1) === 0x0d ? rawEnd - 1 : rawEnd;
+          processSseDataLine(rawText.slice(lineStart, lineEnd), state);
+          if (state.sawDone || nlIdx === -1) break;
+          lineStart = nlIdx + 1;
         }
-        if (isEmptyOrTrivialResponse(state.accumulated, useResponseFormat)) {
-          throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
-            retryable: true,
-          });
-        }
+        assertCompleteSseContent(state, useResponseFormat);
         return { rawContent: state.accumulated, latencyMs };
       }
 
@@ -1079,7 +1417,7 @@ export class PcAiClient implements PcAiClientLike {
       }
       return { rawContent, latencyMs };
     } finally {
-      clearTimeout(totalTimer);
+      if (totalTimer !== null) clearTimeout(totalTimer);
     }
   }
 
@@ -1110,11 +1448,9 @@ export class PcAiClient implements PcAiClientLike {
     } catch (err) {
       const msg = isPcAiError(err)
         ? err.message
-        : err instanceof Error &&
-            !err.message.includes('Failed to fetch') &&
-            !err.message.includes('Load failed')
-          ? err.message
-          : 'Could not reach server. Check the server address or Wi-Fi.';
+        : isAbortLikeError(err)
+          ? 'Server took too long to respond.'
+          : CANONICAL_NETWORK_ERROR;
       return {
         ok: false,
         latencyMs: Math.max(1, Math.round(performance.now() - t0)),
@@ -1292,8 +1628,8 @@ export class PcAiClient implements PcAiClientLike {
             : undefined,
           onContentChunk: onStreamEvent
             ? (_piece, accumulated) => {
-                const stripped = accumulated.replace(/<think>[\s\S]*?<\/think>/gi, '');
-                if (/<think>/i.test(stripped)) {
+                const { stripped, hasUnclosedThink } = stripCompletedThinkBlocks(accumulated);
+                if (hasUnclosedThink) {
                   if (!emittedContent) {
                     onStreamEvent({ phase: 'thinking', text: '' });
                   }
@@ -1317,13 +1653,10 @@ export class PcAiClient implements PcAiClientLike {
       return { answerMd, latencyMs: result.latencyMs };
     } catch (err) {
       if (isPcAiError(err)) throw err;
-      const plain =
-        err instanceof Error &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('Load failed')
-          ? err.message
-          : 'Could not reach server. Check the server address or Wi-Fi.';
-      throw new PcAiError('network', plain, { retryable: true, cause: err });
+      if (isAbortLikeError(err)) {
+        throw createTimeoutError(err);
+      }
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
   }
 }

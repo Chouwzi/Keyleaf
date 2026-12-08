@@ -223,16 +223,31 @@ export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationRes
 }
 
 export interface AiProxyTimeouts {
+  bodyReadTimeoutMs?: number;
   headersTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
   totalTimeoutMs?: number;
 }
 
 const DEFAULT_AI_PROXY_TIMEOUTS = {
+  bodyReadTimeoutMs: 30_000,
   headersTimeoutMs: 65_000,
   streamIdleTimeoutMs: 45_000,
   totalTimeoutMs: 180_000,
 } as const;
+
+const MAX_AI_PROXY_REQUEST_BYTES = 25 * 1024 * 1024;
+const MAX_AI_PROXY_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_RETRY_AFTER_HEADER_LENGTH = 64;
+const PRINTABLE_ASCII_HEADER_RE = /^[\x20-\x7e]{1,64}$/;
+
+const ALLOWED_PROXY_OUTBOUND_HEADERS = new Set([
+  'content-type',
+  'accept',
+  'authorization',
+  'cf-access-client-id',
+  'cf-access-client-secret',
+]);
 
 class ProxyTimeoutError extends Error {
   constructor(message = 'Upstream request timed out') {
@@ -241,14 +256,71 @@ class ProxyTimeoutError extends Error {
   }
 }
 
+class ProxyResponseTooLargeError extends Error {
+  constructor(message = 'Upstream response too large') {
+    super(message);
+    this.name = 'ProxyResponseTooLargeError';
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeRetryAfterHeader(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_RETRY_AFTER_HEADER_LENGTH) return null;
+  return PRINTABLE_ASCII_HEADER_RE.test(trimmed) ? trimmed : null;
+}
+
+function cancelResponseBody(response: Response | null | undefined): void {
+  const body = response?.body;
+  if (!body || body.locked || typeof body.cancel !== 'function') return;
+  try {
+    void body.cancel().catch(() => {});
+  } catch {
+    // Ignore sync cancel errors on mock streams
+  }
+}
+
+function sendProxyJsonError(res: ServerResponse, status: number, error: string): void {
+  if (res.headersSent || res.writableEnded) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('x-keyleaf-proxy', '1');
+  res.end(JSON.stringify({ error }));
+}
+
+function emitSseErrorFrame(res: ServerResponse, code: 502 | 504): void {
+  if (res.writableEnded) return;
+  const message = code === 504 ? 'Upstream stream timed out' : 'Upstream stream failed';
+  try {
+    res.write(`\n\ndata: ${JSON.stringify({ error: { code, message } })}\n\n`);
+  } catch {
+    // Socket already closed
+  }
+}
+
 function raceProxyTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   onTimeout: () => void,
+  onLateResolve?: (value: T) => void,
 ): Promise<T> {
-  if (timeoutMs <= 0) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     onTimeout();
-    void promise.catch(() => {});
+    void promise.then(
+      (value) => {
+        onLateResolve?.(value);
+      },
+      () => {},
+    );
     return Promise.reject(new ProxyTimeoutError());
   }
   return new Promise<T>((resolve, reject) => {
@@ -262,7 +334,10 @@ function raceProxyTimeout<T>(
     }, timeoutMs);
     promise.then(
       (value) => {
-        if (settled) return;
+        if (settled) {
+          onLateResolve?.(value);
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         resolve(value);
@@ -277,6 +352,133 @@ function raceProxyTimeout<T>(
   });
 }
 
+async function writeSseChunkWithBackpressure(
+  res: ServerResponse,
+  chunk: Uint8Array,
+  waitMs: number,
+  signal: AbortSignal,
+  isClientClosed: () => boolean,
+  onTimeout: () => void,
+): Promise<void> {
+  if (res.writableEnded || isClientClosed()) return;
+  const canContinue = res.write(chunk);
+  if (canContinue || typeof res.once !== 'function') return;
+  if (res.writableEnded || isClientClosed() || signal.aborted) return;
+
+  let onDrain!: () => void;
+  let onClose!: () => void;
+  let onAbort!: () => void;
+  const drainPromise = new Promise<void>((resolve, reject) => {
+    onDrain = () => resolve();
+    onClose = () => resolve();
+    onAbort = () => {
+      if (isClientClosed()) {
+        resolve();
+      } else {
+        reject(new ProxyTimeoutError());
+      }
+    };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await raceProxyTimeout(drainPromise, waitMs, onTimeout);
+  } finally {
+    if (typeof res.off === 'function') {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+    } else if (typeof res.removeListener === 'function') {
+      res.removeListener('drain', onDrain);
+      res.removeListener('close', onClose);
+    }
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function readResponseTextWithCap(
+  upstream: Response,
+  maxBytes: number,
+  getRemainingMs: () => number,
+  onTimeout: () => void,
+  onBodyClaimed: () => void,
+): Promise<string> {
+  const body = upstream.body;
+  if (body && typeof body.getReader === 'function') {
+    onBodyClaimed();
+    const reader = body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let text = '';
+    let doneReading = false;
+    try {
+      while (true) {
+        const { value, done } = await raceProxyTimeout(reader.read(), getRemainingMs(), onTimeout);
+        if (done) {
+          doneReading = true;
+          text += decoder.decode();
+          break;
+        }
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            throw new ProxyResponseTooLargeError();
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      return text;
+    } finally {
+      if (!doneReading) {
+        void reader.cancel().catch(() => {});
+      }
+    }
+  }
+
+  if (body && typeof (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === 'function') {
+    onBodyClaimed();
+    const iterator = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let text = '';
+    let doneReading = false;
+    try {
+      while (true) {
+        const step = await raceProxyTimeout(iterator.next(), getRemainingMs(), onTimeout);
+        if (step.done) {
+          doneReading = true;
+          text += decoder.decode();
+          break;
+        }
+        if (step.value) {
+          const chunk =
+            step.value instanceof Uint8Array ? step.value : Buffer.from(step.value);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            throw new ProxyResponseTooLargeError();
+          }
+          text += decoder.decode(chunk, { stream: true });
+        }
+      }
+      return text;
+    } finally {
+      if (!doneReading && typeof iterator.return === 'function') {
+        try {
+          void Promise.resolve(iterator.return()).catch(() => {});
+        } catch {
+          // Ignore sync iterator.return errors
+        }
+      }
+    }
+  }
+
+  const text = await raceProxyTimeout(upstream.text(), getRemainingMs(), onTimeout);
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new ProxyResponseTooLargeError();
+  }
+  return text;
+}
+
 export function handleAiProxyRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -289,65 +491,180 @@ export function handleAiProxyRequest(
     return;
   }
   if (!isLocalAiRequest(req)) {
-    res.statusCode = 403;
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('x-keyleaf-proxy', '1');
-    res.end(JSON.stringify({ error: 'Cross-site proxy requests are not allowed' }));
+    sendProxyJsonError(res, 403, 'Cross-site proxy requests are not allowed');
     return;
   }
+  const rawContentLength = req.headers['content-length'];
+  const declaredLength =
+    typeof rawContentLength === 'string'
+      ? Number(rawContentLength)
+      : Array.isArray(rawContentLength)
+        ? Number(rawContentLength[0])
+        : Number.NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_AI_PROXY_REQUEST_BYTES) {
+    sendProxyJsonError(res, 413, 'Request body too large');
+    return;
+  }
+
+  const bodyReadTimeoutMs =
+    timeouts?.bodyReadTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.bodyReadTimeoutMs;
   const headersTimeoutMs = timeouts?.headersTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.headersTimeoutMs;
   const streamIdleTimeoutMs =
     timeouts?.streamIdleTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.streamIdleTimeoutMs;
   const totalTimeoutMs = timeouts?.totalTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.totalTimeoutMs;
 
+  if (!Number.isFinite(bodyReadTimeoutMs) || bodyReadTimeoutMs <= 0) {
+    sendProxyJsonError(res, 408, 'Request body read timed out');
+    return;
+  }
+
   const abortController = new AbortController();
   let requestEnded = false;
+  let inboundClosed = false;
+  let clientClosed = false;
+  let bodyReadTimer: ReturnType<typeof setTimeout> | null = null;
   let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearBodyReadTimer = () => {
+    if (bodyReadTimer !== null) {
+      clearTimeout(bodyReadTimer);
+      bodyReadTimer = null;
+    }
+  };
   const clearTotalTimer = () => {
     if (totalTimer !== null) {
       clearTimeout(totalTimer);
       totalTimer = null;
     }
   };
+
+  const chunks: Buffer[] = [];
+  let receivedBytes = 0;
+
+  bodyReadTimer = setTimeout(() => {
+    if (requestEnded || inboundClosed) return;
+    inboundClosed = true;
+    chunks.length = 0;
+    abortController.abort();
+    sendProxyJsonError(res, 408, 'Request body read timed out');
+  }, bodyReadTimeoutMs);
+  bodyReadTimer.unref?.();
+
   res.on?.('close', () => {
+    clearBodyReadTimer();
     clearTotalTimer();
-    if (!res.writableEnded) abortController.abort();
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
   });
   req.on('close', () => {
     if (!res.writableEnded && (!requestEnded || !req.socket || req.socket.destroyed)) {
+      clientClosed = true;
+      clearBodyReadTimer();
       clearTotalTimer();
       abortController.abort();
     }
   });
+  req.on('error', () => {
+    clientClosed = true;
+    inboundClosed = true;
+    chunks.length = 0;
+    clearBodyReadTimer();
+    clearTotalTimer();
+    abortController.abort();
+    if (!res.writableEnded) {
+      if (!res.headersSent) {
+        sendProxyJsonError(res, 400, 'Request stream failed');
+      } else {
+        res.end();
+      }
+    }
+  });
 
-  const chunks: Buffer[] = [];
-  req.on('data', (chunk: Buffer) => chunks.push(chunk));
+  req.on('data', (chunk: Buffer | Uint8Array | string) => {
+    if (inboundClosed || requestEnded || clientClosed || res.writableEnded) return;
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === 'string'
+        ? Buffer.from(chunk, 'utf8')
+        : Buffer.from(chunk);
+    receivedBytes += buf.byteLength;
+    if (receivedBytes > MAX_AI_PROXY_REQUEST_BYTES) {
+      inboundClosed = true;
+      chunks.length = 0;
+      clearBodyReadTimer();
+      sendProxyJsonError(res, 413, 'Request body too large');
+      return;
+    }
+    chunks.push(buf);
+  });
   req.on('end', () => {
+    clearBodyReadTimer();
     requestEnded = true;
+    if (inboundClosed || clientClosed || res.writableEnded) return;
     void (async () => {
       const deadlineAt = Date.now() + totalTimeoutMs;
       let timedOut = false;
-      totalTimer = setTimeout(() => {
+      let upstreamResponse: Response | null = null;
+      let upstreamBodyConsumed = false;
+      if (Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0) {
+        totalTimer = setTimeout(() => {
+          timedOut = true;
+          abortController.abort();
+        }, totalTimeoutMs);
+      } else {
         timedOut = true;
         abortController.abort();
-      }, totalTimeoutMs);
+      }
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
-        const parsed = JSON.parse(raw) as {
-          targetUrl?: string;
-          headers?: Record<string, string>;
-          body?: string;
-        };
-        const validation = validateAiProxyTargetUrl(parsed.targetUrl);
-        if (!validation.ok) {
-          res.statusCode = validation.status;
-          res.setHeader('Content-Type', 'application/json');
-          res.setHeader('x-keyleaf-proxy', '1');
-          res.end(JSON.stringify({ error: validation.error }));
+        chunks.length = 0;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
           return;
         }
-        const upstreamHeaders = new Headers(parsed.headers ?? { 'Content-Type': 'application/json' });
+        if (!isPlainObject(parsed)) {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
+          return;
+        }
+        const validation = validateAiProxyTargetUrl(parsed.targetUrl);
+        if (!validation.ok) {
+          sendProxyJsonError(res, validation.status, validation.error);
+          return;
+        }
+        if (parsed.body !== undefined && typeof parsed.body !== 'string') {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
+          return;
+        }
+        if (parsed.headers !== undefined && !isPlainObject(parsed.headers)) {
+          sendProxyJsonError(res, 400, 'Invalid proxy request headers');
+          return;
+        }
+        const upstreamHeaders = new Headers();
+        if (parsed.headers !== undefined) {
+          for (const [rawKey, rawVal] of Object.entries(parsed.headers)) {
+            if (typeof rawVal !== 'string') {
+              sendProxyJsonError(res, 400, 'Invalid proxy request headers');
+              return;
+            }
+            const lowerKey = rawKey.toLowerCase();
+            if (!ALLOWED_PROXY_OUTBOUND_HEADERS.has(lowerKey)) continue;
+            try {
+              upstreamHeaders.set(lowerKey, rawVal);
+            } catch {
+              sendProxyJsonError(res, 400, 'Invalid proxy request headers');
+              return;
+            }
+          }
+        }
+        if (!upstreamHeaders.has('content-type')) {
+          upstreamHeaders.set('content-type', 'application/json');
+        }
         upstreamHeaders.set(PROXY_HOP_HEADER, '1');
+
         const upstream = await raceProxyTimeout(
           fetchImpl(validation.url, {
             method: 'POST',
@@ -361,7 +678,17 @@ export function handleAiProxyRequest(
             timedOut = true;
             abortController.abort();
           },
+          (lateRes) => {
+            cancelResponseBody(lateRes);
+          },
         );
+        upstreamResponse = upstream;
+        if (clientClosed || res.writableEnded) {
+          cancelResponseBody(upstream);
+          upstreamBodyConsumed = true;
+          return;
+        }
+
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
         const retryAfter = upstream.headers.get('retry-after');
         if (
@@ -375,32 +702,46 @@ export function handleAiProxyRequest(
           res.setHeader('Cache-Control', 'no-cache, no-transform');
           res.setHeader('Connection', 'keep-alive');
           res.setHeader('X-Accel-Buffering', 'no');
-          if (retryAfter) {
-            res.setHeader('Retry-After', retryAfter);
-          }
           res.setHeader('x-keyleaf-proxy', '1');
           res.flushHeaders?.();
 
+          const triggerTimeout = () => {
+            timedOut = true;
+            abortController.abort();
+          };
+
           if (typeof upstream.body.getReader === 'function') {
+            upstreamBodyConsumed = true;
             const reader = upstream.body.getReader();
             let streamDone = false;
             try {
-              while (!res.writableEnded) {
+              while (!res.writableEnded && !clientClosed) {
                 const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
-                const { value, done } = await raceProxyTimeout(reader.read(), waitMs, () => {
-                  timedOut = true;
-                  abortController.abort();
-                });
+                const { value, done } = await raceProxyTimeout(
+                  reader.read(),
+                  waitMs,
+                  triggerTimeout,
+                );
                 if (done) {
                   streamDone = true;
                   break;
                 }
-                if (value && !res.writableEnded) {
-                  res.write(value);
+                if (value && !res.writableEnded && !clientClosed) {
+                  await writeSseChunkWithBackpressure(
+                    res,
+                    value,
+                    Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()),
+                    abortController.signal,
+                    () => clientClosed,
+                    triggerTimeout,
+                  );
                 }
               }
-            } catch {
-              // Client disconnected, upstream SSE terminated mid-flight, or idle/total timeout fired
+            } catch (streamErr) {
+              if (!clientClosed && !res.writableEnded) {
+                const isTimeout = timedOut || streamErr instanceof ProxyTimeoutError;
+                emitSseErrorFrame(res, isTimeout ? 504 : 502);
+              }
             } finally {
               if (!streamDone) {
                 void reader.cancel().catch(() => {});
@@ -410,64 +751,85 @@ export function handleAiProxyRequest(
             return;
           }
 
-          let idleTimer: ReturnType<typeof setTimeout> | null = null;
-          const armIdleTimer = () => {
-            if (idleTimer !== null) clearTimeout(idleTimer);
-            const waitMs = Math.max(1, Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()));
-            idleTimer = setTimeout(() => {
-              timedOut = true;
-              abortController.abort();
-            }, waitMs);
-          };
+          upstreamBodyConsumed = true;
+          const iterator = (
+            upstream.body as unknown as AsyncIterable<Uint8Array>
+          )[Symbol.asyncIterator]();
+          let streamDone = false;
           try {
-            armIdleTimer();
-            for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
-              if (res.writableEnded) break;
-              armIdleTimer();
-              res.write(chunk);
+            while (!res.writableEnded && !clientClosed) {
+              const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
+              const step = await raceProxyTimeout(iterator.next(), waitMs, triggerTimeout);
+              if (step.done) {
+                streamDone = true;
+                break;
+              }
+              if (step.value && !res.writableEnded && !clientClosed) {
+                await writeSseChunkWithBackpressure(
+                  res,
+                  step.value,
+                  Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()),
+                  abortController.signal,
+                  () => clientClosed,
+                  triggerTimeout,
+                );
+              }
             }
-          } catch {
-            // Client disconnected or upstream SSE terminated mid-flight
+          } catch (streamErr) {
+            if (!clientClosed && !res.writableEnded) {
+              const isTimeout = timedOut || streamErr instanceof ProxyTimeoutError;
+              emitSseErrorFrame(res, isTimeout ? 504 : 502);
+            }
           } finally {
-            if (idleTimer !== null) clearTimeout(idleTimer);
+            if (!streamDone && typeof iterator.return === 'function') {
+              try {
+                void Promise.resolve(iterator.return()).catch(() => {});
+              } catch {
+                // Ignore sync iterator.return errors
+              }
+            }
             if (!res.writableEnded) res.end();
           }
           return;
         }
-        const text = await raceProxyTimeout(
-          upstream.text(),
-          deadlineAt - Date.now(),
+        const text = await readResponseTextWithCap(
+          upstream,
+          MAX_AI_PROXY_RESPONSE_BYTES,
+          () => deadlineAt - Date.now(),
           () => {
             timedOut = true;
             abortController.abort();
           },
+          () => {
+            upstreamBodyConsumed = true;
+          },
         );
         res.statusCode = upstream.status;
         res.setHeader('Content-Type', contentType);
-        if (retryAfter) {
-          res.setHeader('Retry-After', retryAfter);
+        if (upstream.status === 429 || upstream.status === 503) {
+          const safeRetryAfter = sanitizeRetryAfterHeader(retryAfter);
+          if (safeRetryAfter) {
+            res.setHeader('Retry-After', safeRetryAfter);
+          }
         }
         res.setHeader('x-keyleaf-proxy', '1');
         res.end(text);
       } catch (err) {
+        if (!upstreamBodyConsumed) {
+          cancelResponseBody(upstreamResponse);
+        }
         if (res.headersSent || res.writableEnded) {
           if (!res.writableEnded) res.end();
           return;
         }
         if (timedOut || err instanceof ProxyTimeoutError) {
-          res.statusCode = 504;
-          res.setHeader('Content-Type', 'application/json');
-          res.setHeader('x-keyleaf-proxy', '1');
-          res.end(JSON.stringify({ error: 'Upstream request timed out' }));
+          sendProxyJsonError(res, 504, 'Upstream request timed out');
           return;
         }
-        res.statusCode = 502;
-        res.setHeader('Content-Type', 'application/json');
-        res.setHeader('x-keyleaf-proxy', '1');
-        res.end(
-          JSON.stringify({
-            error: err instanceof Error ? err.message : 'Upstream unreachable',
-          }),
+        sendProxyJsonError(
+          res,
+          502,
+          err instanceof Error ? err.message : 'Upstream unreachable',
         );
       } finally {
         clearTotalTimer();

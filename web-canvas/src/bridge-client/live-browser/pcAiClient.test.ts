@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { validateHeaderValue, type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1391,5 +1391,1117 @@ describe('8. pcAiPipeline — re-exports, processAudioChunk {} defense-in-depth,
     expect(pendingUpdates.at(-1)).toBe(0);
     expect(summary.processedChunks).toBe(0);
     expect(summary.abortedEarly).toBe(true);
+  });
+});
+
+describe('9. Differential-review proxy & PcAiClient hardening', () => {
+  const TARGET_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+
+  function emitProxyPayload(
+    pair: ReturnType<typeof makeMockProxyPair>,
+    payload: unknown,
+  ): void {
+    const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    pair.reqEmitter.emit('data', Buffer.from(raw, 'utf8'));
+    pair.reqEmitter.emit('end');
+  }
+
+  describe('DA-3 / RT-1 + RT-11b — mid-stream SSE error frames, AsyncIterable timeout, and truncated JSON check', () => {
+    it('writes a newline-prefixed 504 SSE error frame on mid-stream proxy timeout (even mid-line) and preserves resEnded', async () => {
+      const encoder = new TextEncoder();
+      const midLineStallFetch = vi.fn(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Partial line with NO trailing newline
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"partial'));
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        });
+      }) as unknown as typeof fetch;
+
+      const pair = makeMockProxyPair();
+      handleAiProxyRequest(pair.req, pair.res, vi.fn(), midLineStallFetch, {
+        headersTimeoutMs: 200,
+        streamIdleTimeoutMs: 35,
+        totalTimeoutMs: 500,
+      });
+      emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{"stream":true}' });
+
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true), { timeout: 1000 });
+      const combined = pair.writtenChunks.join('');
+      expect(combined).toContain(
+        '\n\ndata: {"error":{"code":504,"message":"Upstream stream timed out"}}\n\n',
+      );
+
+      // End-to-end: PcAiClient parses that mid-line-separated SSE error frame as retryable 504 timeout
+      const client = new PcAiClient({
+        fetchImpl: vi.fn(async () => makeSseResponse([combined])) as unknown as typeof fetch,
+      });
+      await expect(
+        client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'timeout', status: 504, retryable: true });
+    });
+
+    it('writes a newline-prefixed 502 SSE error frame on mid-stream upstream read error when client is open, and omits it after client close', async () => {
+      const encoder = new TextEncoder();
+      let errorStream!: (err: unknown) => void;
+      const errFetch = vi.fn(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n'));
+            errorStream = (e) => controller.error(e);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as unknown as typeof fetch;
+
+      const openPair = makeMockProxyPair();
+      handleAiProxyRequest(openPair.req, openPair.res, vi.fn(), errFetch);
+      emitProxyPayload(openPair, { targetUrl: TARGET_URL, body: '{"stream":true}' });
+      await vi.waitFor(() => expect(openPair.writtenChunks.length).toBeGreaterThan(0));
+      errorStream(new Error('ECONNRESET'));
+
+      await vi.waitFor(() => expect(openPair.state.resEnded).toBe(true), { timeout: 1000 });
+      expect(openPair.writtenChunks.join('')).toContain(
+        '\n\ndata: {"error":{"code":502,"message":"Upstream stream failed"}}\n\n',
+      );
+
+      // When client closed first, proxy MUST NOT emit an SSE error frame
+      let errorClosedStream!: (err: unknown) => void;
+      const closedFetch = vi.fn(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n'));
+            errorClosedStream = (e) => controller.error(e);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as unknown as typeof fetch;
+
+      const closedPair = makeMockProxyPair();
+      handleAiProxyRequest(closedPair.req, closedPair.res, vi.fn(), closedFetch);
+      emitProxyPayload(closedPair, { targetUrl: TARGET_URL, body: '{"stream":true}' });
+      await vi.waitFor(() => expect(closedPair.writtenChunks.length).toBeGreaterThan(0));
+      (closedPair.req.socket as { destroyed: boolean }).destroyed = true;
+      closedPair.reqEmitter.emit('close');
+      errorClosedStream(new Error('aborted'));
+
+      await vi.waitFor(() => expect(closedPair.state.resEnded).toBe(true), { timeout: 1000 });
+      expect(closedPair.writtenChunks.join('')).not.toContain('"error"');
+    });
+
+    it('races AsyncIterable fallback iterator.next() with timeout when iterator ignores AbortSignal', async () => {
+      const encoder = new TextEncoder();
+      let returned = false;
+      let calls = 0;
+      const stalledAsyncBody = {
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              calls += 1;
+              if (calls === 1) {
+                return Promise.resolve({
+                  done: false as const,
+                  value: encoder.encode('data: {"choices":[{"delta":{"content":"chunk1"}}]}\n\n'),
+                });
+              }
+              return new Promise<IteratorResult<Uint8Array>>(() => {
+                // Intentionally ignores AbortSignal
+              });
+            },
+            return() {
+              returned = true;
+              return Promise.resolve({ done: true as const, value: undefined });
+            },
+          };
+        },
+      };
+
+      const asyncIterFetch = vi.fn(async () => ({
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+        body: stalledAsyncBody,
+      })) as unknown as typeof fetch;
+
+      const pair = makeMockProxyPair();
+      handleAiProxyRequest(pair.req, pair.res, vi.fn(), asyncIterFetch, {
+        headersTimeoutMs: 200,
+        streamIdleTimeoutMs: 35,
+        totalTimeoutMs: 500,
+      });
+      emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{"stream":true}' });
+
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true), { timeout: 1000 });
+      expect(returned).toBe(true);
+      expect(pair.writtenChunks.join('')).toContain(
+        '\n\ndata: {"error":{"code":504,"message":"Upstream stream timed out"}}\n\n',
+      );
+    });
+
+    it('rejects truncated JSON on SSE EOF without [DONE] or finish_reason, while accepting balanced LaTeX and fenced JSON', async () => {
+      for (const truncated of [
+        '{"verbatim_heard":"partial","ops":[',
+        '{"verbatim_heard":"unclosed string',
+        '```json\n{"verbatim_heard":"cut off","ops":[{',
+        '<think>still thinking without close',
+        '{"a":1}]',
+      ]) {
+        const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: truncated } }] })}\n\n`;
+        const client = new PcAiClient({
+          fetchImpl: vi.fn(async () => makeSseResponse([sse])) as unknown as typeof fetch,
+        });
+        await expect(
+          client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+          `Expected truncated JSON rejected: ${truncated}`,
+        ).rejects.toMatchObject({ kind: 'network', retryable: true });
+      }
+
+      // Buffered SSE fallback (no getReader) also rejects truncated JSON without [DONE]/finish_reason
+      const bufferedTruncatedSse = `data: ${JSON.stringify({
+        choices: [{ delta: { content: '{"verbatim_heard":"cut","ops":[' } }],
+      })}\n\n`;
+      const bufferedClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => ({
+          status: 200,
+          headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+          body: null,
+          text: async () => bufferedTruncatedSse,
+        })) as unknown as typeof fetch,
+      });
+      await expect(
+        bufferedClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'network', retryable: true });
+
+      // Valid unescaped LaTeX (\theta, \frac), escaped quotes, and ```json fences MUST pass without [DONE]
+      const validRawLatex =
+        '{"verbatim_heard":"Độ phức tạp \\theta(n) và \\frac{n}{2} \\"ok\\"","no_lecture_content":false,"ops":[]}';
+      const validFenced =
+        '```json\n{"verbatim_heard":"Định lý \\alpha + \\beta","no_lecture_content":false,"ops":[]}\n```';
+      const validWithThink =
+        '<think>notes</think>```json\n{"verbatim_heard":"\\frac{1}{n}","no_lecture_content":false,"ops":[]}\n```';
+      for (const valid of [validRawLatex, validFenced, validWithThink]) {
+        const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: valid } }] })}\n\n`;
+        const client = new PcAiClient({
+          fetchImpl: vi.fn(async () => makeSseResponse([sse])) as unknown as typeof fetch,
+        });
+        const res = await client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+        expect(res.rawContent).toBe(valid);
+      }
+
+      // Explicit finish_reason or [DONE] allows downstream repair instead of throwing truncation network error
+      const withFinishReason = `data: ${JSON.stringify({
+        choices: [{ delta: { content: '{"verbatim_heard":"cut' }, finish_reason: 'stop' }],
+      })}\n\n`;
+      const finishClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => makeSseResponse([withFinishReason])) as unknown as typeof fetch,
+      });
+      const finishRes = await finishClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+      expect(finishRes.rawContent).toBe('{"verbatim_heard":"cut');
+    });
+  });
+
+  describe('RT-2 — linear SSE sniffer and inline <think> scanner (no polynomial ReDoS)', () => {
+    it('evaluates 20k-newline non-SSE buffered fallback in linear time and still sniffs horizontal-indented SSE', async () => {
+      const payload = `${'\n'.repeat(20_000)}not-sse`;
+      const client = new PcAiClient({
+        fetchImpl: vi.fn(async () => ({
+          status: 200,
+          headers: new Headers({ 'Content-Type': 'text/plain' }),
+          body: null,
+          text: async () => payload,
+        })) as unknown as typeof fetch,
+      });
+
+      const t0 = performance.now();
+      await expect(
+        client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'empty_response' });
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(80);
+
+      const indentedSse =
+        '  \t\uFEFFdata: \t{"choices":[{"delta":{"content":"{\\"verbatim_heard\\":\\"ok\\",\\"ops\\":[]}"}}]}\n\ndata: [DONE]\n';
+      const sseClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => ({
+          status: 200,
+          headers: new Headers({ 'Content-Type': 'text/plain' }),
+          body: null,
+          text: async () => indentedSse,
+        })) as unknown as typeof fetch,
+      });
+      const res = await sseClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+      expect(res.rawContent).toBe('{"verbatim_heard":"ok","ops":[]}');
+    });
+
+    it('strips <think> blocks in askLectureQuestion in linear time and handles uppercase tags and Unicode İ safely', async () => {
+      const manyUnclosed = '<think>'.repeat(12_000);
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: manyUnclosed } }] })}\n\n`,
+        'data: {"choices":[{"delta":{"content":"</think>Final answer."}}]}\n\n',
+        'data: [DONE]\n\n',
+      ];
+      const events: Array<{ phase: string; text: string }> = [];
+      const client = new PcAiClient({
+        fetchImpl: vi.fn(async () => makeSseResponse(sse)) as unknown as typeof fetch,
+      });
+      const t0 = performance.now();
+      const res = await client.askLectureQuestion(
+        GOOGLE_SETTINGS,
+        [{ role: 'user', content: 'Hi' }],
+        (ev) => events.push(ev),
+      );
+      expect(performance.now() - t0).toBeLessThan(100);
+      expect(events[0]).toEqual({ phase: 'thinking', text: '' });
+      expect(events.at(-1)).toEqual({ phase: 'content', text: 'Final answer.' });
+      expect(res.answerMd).toBe('Final answer.');
+
+      // Dotted capital İ (\u0130) expands length under .toLowerCase() in JS; ASCII scan preserves indices
+      const unicodeEvents: Array<{ phase: string; text: string }> = [];
+      const unicodeClient = new PcAiClient({
+        fetchImpl: vi.fn(async () =>
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"İstanbul <THINK>hidden</THINK> rocks"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        ) as unknown as typeof fetch,
+      });
+      await unicodeClient.askLectureQuestion(
+        GOOGLE_SETTINGS,
+        [{ role: 'user', content: 'Hi' }],
+        (ev) => unicodeEvents.push(ev),
+      );
+      expect(unicodeEvents.at(-1)).toEqual({ phase: 'content', text: 'İstanbul  rocks' });
+    });
+  });
+
+  describe('RT-9 — Retry-After validation, non-2xx scoping, and unconsumed upstream body cancel', () => {
+    it('does not forward Retry-After on 2xx responses and drops CTL/oversized Retry-After on 429/503 without throwing', async () => {
+      // 2xx SSE should NOT forward Retry-After
+      const pair2xxSse = makeMockProxyPair();
+      handleAiProxyRequest(
+        pair2xxSse.req,
+        pair2xxSse.res,
+        vi.fn(),
+        vi.fn(async () => makeSseResponse(['data: [DONE]\n\n'], { 'Retry-After': '10' })) as unknown as typeof fetch,
+      );
+      emitProxyPayload(pair2xxSse, { targetUrl: TARGET_URL, body: '{}' });
+      await vi.waitFor(() => expect(pair2xxSse.state.resEnded).toBe(true));
+      expect(pair2xxSse.res.statusCode).toBe(200);
+      expect(pair2xxSse.headers.has('retry-after')).toBe(false);
+
+      // 2xx JSON should NOT forward Retry-After
+      const pair2xxJson = makeMockProxyPair();
+      handleAiProxyRequest(
+        pair2xxJson.req,
+        pair2xxJson.res,
+        vi.fn(),
+        vi.fn(
+          async () =>
+            new Response('{"ok":true}', {
+              status: 200,
+              headers: { 'Content-Type': 'application/json', 'Retry-After': '10' },
+            }),
+        ) as unknown as typeof fetch,
+      );
+      emitProxyPayload(pair2xxJson, { targetUrl: TARGET_URL, body: '{}' });
+      await vi.waitFor(() => expect(pair2xxJson.state.resEnded).toBe(true));
+      expect(pair2xxJson.headers.has('retry-after')).toBe(false);
+
+      // 429 with CTL byte (\x01) or >64 chars must NOT throw ERR_INVALID_CHAR and must preserve 429
+      for (const badRetryAfter of ['5\x01', '5\x7f', '1'.repeat(65)]) {
+        const pair429 = makeMockProxyPair();
+        const origSetHeader = pair429.res.setHeader.bind(pair429.res);
+        pair429.res.setHeader = ((name: string, value: string) => {
+          validateHeaderValue(name, value);
+          return origSetHeader(name, value);
+        }) as ServerResponse['setHeader'];
+
+        handleAiProxyRequest(
+          pair429.req,
+          pair429.res,
+          vi.fn(),
+          vi.fn(
+            async () =>
+              new Response('{"error":{"code":429,"message":"slow"}}', {
+                status: 429,
+                headers: { 'Content-Type': 'application/json', 'Retry-After': badRetryAfter },
+              }),
+          ) as unknown as typeof fetch,
+        );
+        emitProxyPayload(pair429, { targetUrl: TARGET_URL, body: '{}' });
+        await vi.waitFor(() => expect(pair429.state.resEnded).toBe(true));
+        expect(pair429.res.statusCode).toBe(429);
+        expect(pair429.headers.has('retry-after')).toBe(false);
+      }
+    });
+
+    it('cancels unconsumed upstream.body in outer catch when header handling throws before streaming', async () => {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const pair = makeMockProxyPair();
+      const origSetHeader = pair.res.setHeader.bind(pair.res);
+      let threwOnce = false;
+      pair.res.setHeader = ((name: string, value: string) => {
+        if (!threwOnce && name.toLowerCase() === 'cache-control') {
+          threwOnce = true;
+          throw new Error('forced setHeader failure');
+        }
+        return origSetHeader(name, value);
+      }) as ServerResponse['setHeader'];
+
+      handleAiProxyRequest(
+        pair.req,
+        pair.res,
+        vi.fn(),
+        vi.fn(
+          async () =>
+            new Response(body, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            }),
+        ) as unknown as typeof fetch,
+      );
+      emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{}' });
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+      expect(pair.res.statusCode).toBe(502);
+      await vi.waitFor(() => expect(cancelled).toBe(true));
+    });
+  });
+
+  describe('RT-11a/c/d — outbound header allowlist, 400 body validation, and late fetch body cancel', () => {
+    it('forwards only allowlisted outbound headers, defaults content-type, and forces PROXY_HOP_HEADER=1', async () => {
+      const fakeFetch = vi.fn(
+        async () =>
+          new Response('{"ok":true}', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ) as unknown as typeof fetch;
+
+      const pair = makeMockProxyPair();
+      handleAiProxyRequest(pair.req, pair.res, vi.fn(), fakeFetch);
+      emitProxyPayload(pair, {
+        targetUrl: TARGET_URL,
+        headers: {
+          Accept: 'text/event-stream',
+          Authorization: 'Bearer tok',
+          'CF-Access-Client-Id': 'cid',
+          'CF-Access-Client-Secret': 'csec',
+          Cookie: 'session=secret',
+          'X-Forwarded-For': '127.0.0.1',
+          'Metadata-Flavor': 'Google',
+          'Proxy-Authorization': 'Basic abc',
+          Origin: 'https://evil.example',
+          Referer: 'https://evil.example/',
+          'X-Keyleaf-Proxy-Hop': '0',
+        },
+        body: '{}',
+      });
+
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+      const [, init] = vi.mocked(fakeFetch).mock.calls[0]!;
+      const sent = new Headers(init?.headers);
+      expect(sent.get('content-type')).toBe('application/json');
+      expect(sent.get('accept')).toBe('text/event-stream');
+      expect(sent.get('authorization')).toBe('Bearer tok');
+      expect(sent.get('cf-access-client-id')).toBe('cid');
+      expect(sent.get('cf-access-client-secret')).toBe('csec');
+      expect(sent.get('x-keyleaf-proxy-hop')).toBe('1');
+      expect(sent.has('cookie')).toBe(false);
+      expect(sent.has('x-forwarded-for')).toBe(false);
+      expect(sent.has('metadata-flavor')).toBe(false);
+      expect(sent.has('proxy-authorization')).toBe(false);
+      expect(sent.has('origin')).toBe(false);
+      expect(sent.has('referer')).toBe(false);
+    });
+
+    it('returns HTTP 400 (not 502) on malformed JSON or invalid body/headers shape', async () => {
+      const badPayloads: Array<string | unknown> = [
+        '{not-json',
+        'null',
+        '[]',
+        '"string"',
+        { targetUrl: 123 },
+        { targetUrl: TARGET_URL, headers: 'bad' },
+        { targetUrl: TARGET_URL, headers: [] },
+        { targetUrl: TARGET_URL, headers: null },
+        { targetUrl: TARGET_URL, headers: { Authorization: 123 } },
+        { targetUrl: TARGET_URL, headers: { Authorization: 'bad\r\nheader' } },
+        { targetUrl: TARGET_URL, body: { nested: true } },
+      ];
+
+      for (const bad of badPayloads) {
+        const fakeFetch = vi.fn() as unknown as typeof fetch;
+        const pair = makeMockProxyPair();
+        handleAiProxyRequest(pair.req, pair.res, vi.fn(), fakeFetch);
+        emitProxyPayload(pair, bad);
+        await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+        expect(pair.res.statusCode, `Expected 400 for ${JSON.stringify(bad)}`).toBe(400);
+        expect(pair.headers.get('x-keyleaf-proxy')).toBe('1');
+        expect(fakeFetch).not.toHaveBeenCalled();
+      }
+    });
+
+    it('cancels late-resolved fetch Response.body after timeout in both proxy and PcAiClient', async () => {
+      let proxyLateCancelled = false;
+      const proxyLateFetch = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => {
+              const body = new ReadableStream<Uint8Array>({
+                cancel() {
+                  proxyLateCancelled = true;
+                },
+              });
+              resolve(new Response(body, { status: 200 }));
+            }, 40);
+          }),
+      ) as unknown as typeof fetch;
+
+      const pair = makeMockProxyPair();
+      handleAiProxyRequest(pair.req, pair.res, vi.fn(), proxyLateFetch, {
+        headersTimeoutMs: 15,
+        streamIdleTimeoutMs: 100,
+        totalTimeoutMs: 200,
+      });
+      emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{}' });
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+      expect(pair.res.statusCode).toBe(504);
+      await vi.waitFor(() => expect(proxyLateCancelled).toBe(true), { timeout: 500 });
+
+      let clientLateCancelled = false;
+      const clientLateFetch = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => {
+              const body = new ReadableStream<Uint8Array>({
+                cancel() {
+                  clientLateCancelled = true;
+                },
+              });
+              resolve(new Response(body, { status: 200 }));
+            }, 40);
+          }),
+      ) as unknown as typeof fetch;
+
+      const client = new PcAiClient({
+        fetchImpl: clientLateFetch,
+        timeouts: { live: { headerMs: 15, idleMs: 100, totalMs: 200 } },
+      });
+      await expect(
+        client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'timeout' });
+      await vi.waitFor(() => expect(clientLateCancelled).toBe(true), { timeout: 500 });
+    });
+  });
+
+  describe('RT-3 / DA-11 + RT-6 — body/stream byte caps, body-read timeout, req error, backpressure, idle reset, and no-newline [DONE]', () => {
+    it('returns 413 when proxy inbound request exceeds 25 MiB (header or streamed chunks)', async () => {
+      const fakeFetch = vi.fn() as unknown as typeof fetch;
+
+      // Via Content-Length header
+      const headerPair = makeMockProxyPair();
+      headerPair.req.headers['content-length'] = String(25 * 1024 * 1024 + 1);
+      handleAiProxyRequest(headerPair.req, headerPair.res, vi.fn(), fakeFetch);
+      await vi.waitFor(() => expect(headerPair.state.resEnded).toBe(true));
+      expect(headerPair.res.statusCode).toBe(413);
+
+      // Via streamed chunks without Content-Length
+      const streamPair = makeMockProxyPair();
+      handleAiProxyRequest(streamPair.req, streamPair.res, vi.fn(), fakeFetch);
+      const bigChunk = Buffer.alloc(9 * 1024 * 1024, 0x61);
+      streamPair.reqEmitter.emit('data', bigChunk);
+      streamPair.reqEmitter.emit('data', bigChunk);
+      streamPair.reqEmitter.emit('data', bigChunk); // 27 MiB > 25 MiB
+      streamPair.reqEmitter.emit('end');
+      await vi.waitFor(() => expect(streamPair.state.resEnded).toBe(true));
+      expect(streamPair.res.statusCode).toBe(413);
+      expect(fakeFetch).not.toHaveBeenCalled();
+    });
+
+    it('times out stalled inbound request body before end (408) and handles req error events cleanly', async () => {
+      const slowPair = makeMockProxyPair();
+      handleAiProxyRequest(slowPair.req, slowPair.res, vi.fn(), vi.fn() as unknown as typeof fetch, {
+        bodyReadTimeoutMs: 30,
+      });
+      slowPair.reqEmitter.emit('data', Buffer.from('{"targetUrl":'));
+      await vi.waitFor(() => expect(slowPair.state.resEnded).toBe(true), { timeout: 500 });
+      expect(slowPair.res.statusCode).toBe(408);
+
+      const errPair = makeMockProxyPair();
+      handleAiProxyRequest(errPair.req, errPair.res, vi.fn(), vi.fn() as unknown as typeof fetch);
+      expect(() => errPair.reqEmitter.emit('error', new Error('socket reset'))).not.toThrow();
+      expect(errPair.state.resEnded).toBe(true);
+    });
+
+    it('caps proxy non-SSE upstream response at 4 MiB via streaming read, cancelling upstream.body and returning 502', async () => {
+      let cancelled = false;
+      let pulls = 0;
+      const hugeBody = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          if (pulls > 8) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(new Uint8Array(1024 * 1024)); // 1 MiB per pull
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const pair = makeMockProxyPair();
+      handleAiProxyRequest(
+        pair.req,
+        pair.res,
+        vi.fn(),
+        vi.fn(
+          async () =>
+            new Response(hugeBody, {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        ) as unknown as typeof fetch,
+      );
+      emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{}' });
+
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true), { timeout: 1000 });
+      expect(pair.res.statusCode).toBe(502);
+      await vi.waitFor(() => expect(cancelled).toBe(true));
+      expect(pulls).toBeLessThanOrEqual(6);
+    });
+
+    it('waits for drain on SSE backpressure when res.once exists and skips cleanly when absent', async () => {
+      const encoder = new TextEncoder();
+      let reads = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          reads += 1;
+          if (reads === 1) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'));
+          } else if (reads === 2) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"b"}}]}\n\n'));
+          } else {
+            controller.close();
+          }
+        },
+      });
+
+      const pair = makeMockProxyPair();
+      let writeCount = 0;
+      pair.res.write = ((chunk: Uint8Array | string) => {
+        writeCount += 1;
+        pair.writtenChunks.push(
+          typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'),
+        );
+        return writeCount !== 1; // Apply backpressure on first chunk
+      }) as ServerResponse['write'];
+
+      handleAiProxyRequest(
+        pair.req,
+        pair.res,
+        vi.fn(),
+        vi.fn(
+          async () =>
+            new Response(body, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            }),
+        ) as unknown as typeof fetch,
+      );
+      emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{}' });
+
+      await vi.waitFor(() => expect(writeCount).toBe(1));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(writeCount).toBe(1); // Still paused awaiting drain
+      (pair.res as unknown as EventEmitter).emit('drain');
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+      expect(writeCount).toBe(2);
+
+      // Mock res without .once() must still complete when write() returns false
+      const noOnceHeaders = new Map<string, string>();
+      const noOnceState = { ended: false };
+      const reqEmitter = new EventEmitter();
+      const noOnceReq = Object.assign(reqEmitter, {
+        url: '/__ai_proxy',
+        method: 'POST',
+        headers: { host: '127.0.0.1:5173' },
+        socket: { remoteAddress: '127.0.0.1', destroyed: false },
+      }) as unknown as IncomingMessage;
+      const noOnceRes = {
+        statusCode: 200,
+        writableEnded: false,
+        setHeader: (k: string, v: string) => noOnceHeaders.set(k.toLowerCase(), v),
+        flushHeaders: () => {},
+        write: () => false,
+        end: () => {
+          noOnceState.ended = true;
+          (noOnceRes as { writableEnded: boolean }).writableEnded = true;
+        },
+      } as unknown as ServerResponse;
+
+      handleAiProxyRequest(
+        noOnceReq,
+        noOnceRes,
+        vi.fn(),
+        vi.fn(async () => makeSseResponse(['data: [DONE]\n\n'])) as unknown as typeof fetch,
+      );
+      reqEmitter.emit('data', Buffer.from(JSON.stringify({ targetUrl: TARGET_URL, body: '{}' })));
+      reqEmitter.emit('end');
+      await vi.waitFor(() => expect(noOnceState.ended).toBe(true));
+    });
+
+    it('caps PcAiClient lineBuf, accumulated SSE content, and non-SSE response text at 4 MiB', async () => {
+      // 1. lineBuf without newline > 4 MiB
+      let lineBufCancelled = false;
+      let linePulls = 0;
+      const longLineStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          linePulls += 1;
+          if (linePulls > 6) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+        },
+        cancel() {
+          lineBufCancelled = true;
+        },
+      });
+      const lineBufClient = new PcAiClient({
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(longLineStream, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            }),
+        ) as unknown as typeof fetch,
+      });
+      await expect(
+        lineBufClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'bad_request', retryable: false });
+      await vi.waitFor(() => expect(lineBufCancelled).toBe(true));
+
+      // 2. accumulated content > 4 MiB across many valid SSE lines
+      let accCancelled = false;
+      const halfMbLine = new TextEncoder().encode(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'x'.repeat(512 * 1024) } }] })}\n\n`,
+      );
+      let accPulls = 0;
+      const accStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          accPulls += 1;
+          if (accPulls > 10) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(halfMbLine);
+        },
+        cancel() {
+          accCancelled = true;
+        },
+      });
+      const accClient = new PcAiClient({
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(accStream, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            }),
+        ) as unknown as typeof fetch,
+      });
+      await expect(
+        accClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'bad_request', retryable: false });
+      await vi.waitFor(() => expect(accCancelled).toBe(true));
+
+      // 3. non-SSE response text > 4 MiB
+      let jsonCancelled = false;
+      let jsonPulls = 0;
+      const hugeJsonStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          jsonPulls += 1;
+          if (jsonPulls > 6) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(new Uint8Array(1024 * 1024).fill(0x20));
+        },
+        cancel() {
+          jsonCancelled = true;
+        },
+      });
+      const jsonClient = new PcAiClient({
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(hugeJsonStream, {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        ) as unknown as typeof fetch,
+      });
+      await expect(
+        jsonClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'bad_request', retryable: false });
+      await vi.waitFor(() => expect(jsonCancelled).toBe(true));
+    });
+
+    it('does not refresh SSE idle timer on comment/whitespace-only trickles, and exits immediately on no-newline data: [DONE]', async () => {
+      const encoder = new TextEncoder();
+
+      // Case A: SSE comment ':' then spaces every 20ms must still time out at idleMs (60ms), well before totalMs (400ms)
+      let timerA: ReturnType<typeof setInterval> | null = null;
+      const commentClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(':'));
+              timerA = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode(' '));
+                } catch {
+                  if (timerA) clearInterval(timerA);
+                }
+              }, 20);
+            },
+            cancel() {
+              if (timerA) clearInterval(timerA);
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }) as unknown as typeof fetch,
+        timeouts: { live: { headerMs: 200, idleMs: 60, totalMs: 400 } },
+      });
+      const t0 = performance.now();
+      await expect(
+        commentClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'timeout' });
+      expect(performance.now() - t0).toBeLessThan(250);
+      if (timerA) clearInterval(timerA);
+
+      // Case B: Incomplete `data:` line receiving ONLY spaces must also time out at idleMs (60ms)
+      let timerB: ReturnType<typeof setInterval> | null = null;
+      const wsDataClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"choices":'));
+              timerB = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode('   '));
+                } catch {
+                  if (timerB) clearInterval(timerB);
+                }
+              }, 20);
+            },
+            cancel() {
+              if (timerB) clearInterval(timerB);
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }) as unknown as typeof fetch,
+        timeouts: { live: { headerMs: 200, idleMs: 60, totalMs: 400 } },
+      });
+      const t1 = performance.now();
+      await expect(
+        wsDataClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'timeout' });
+      expect(performance.now() - t1).toBeLessThan(250);
+      if (timerB) clearInterval(timerB);
+
+      // Case C: Trailing `data: [DONE]` without '\n' on an open keep-alive stream finishes immediately
+      let doneCancelled = false;
+      const doneNoNewlineClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'data: {"choices":[{"delta":{"content":"{\\"verbatim_heard\\":\\"no-nl\\",\\"ops\\":[]}"}}]}\n\ndata: [DONE]',
+                ),
+              );
+            },
+            cancel() {
+              doneCancelled = true;
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }) as unknown as typeof fetch,
+        timeouts: { live: { headerMs: 200, idleMs: 50, totalMs: 150 } },
+      });
+      const res = await doneNoNewlineClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+      expect(res.rawContent).toBe('{"verbatim_heard":"no-nl","ops":[]}');
+      await vi.waitFor(() => expect(doneCancelled).toBe(true));
+
+      // Case D: Incomplete `data:` line receiving new non-whitespace bytes DOES refresh idleMs
+      const partialDataClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => {
+          const body = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const parts = [
+                'data: {"choices":[{"delta":{"content":',
+                '"{\\"verbatim_heard\\":\\"split',
+                '-line\\",\\"ops\\":[]}"}}]}\n\n',
+                'data: [DONE]\n\n',
+              ];
+              for (const part of parts) {
+                await new Promise((r) => setTimeout(r, 35));
+                controller.enqueue(encoder.encode(part));
+              }
+              controller.close();
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }) as unknown as typeof fetch,
+        timeouts: { live: { headerMs: 200, idleMs: 75, totalMs: 500 } },
+      });
+      const partialRes = await partialDataClient.completeAudioChunk(
+        GOOGLE_SETTINGS,
+        'sys',
+        'ctx',
+        SAMPLE_WAV,
+      );
+      expect(partialRes.rawContent).toBe('{"verbatim_heard":"split-line","ops":[]}');
+    });
+  });
+
+  describe('DA-6 — no raw unknown err.message leaks from testConnection or askLectureQuestion', () => {
+    it('returns canonical allowlisted message when unexpected non-PcAiError throws', async () => {
+      const throwingResFetch = vi.fn(async () => ({
+        status: 200,
+        headers: {
+          get() {
+            throw new Error('SECRET_INTERNAL_STACK 10.0.0.42 key=xyz');
+          },
+        },
+        body: null,
+        text: async () => '{"choices":[{"message":{"content":"OK"}}]}',
+      })) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: throwingResFetch });
+
+      // testConnection receives throwing headers only on non-2xx; trigger via status 500
+      const testConnClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => ({
+          status: 500,
+          headers: {
+            get() {
+              throw new Error('SECRET_INTERNAL_STACK 10.0.0.42 key=xyz');
+            },
+          },
+          body: null,
+          text: async () => '{}',
+        })) as unknown as typeof fetch,
+      });
+      const health = await testConnClient.testConnection(GOOGLE_SETTINGS);
+      expect(health.ok).toBe(false);
+      expect(health.error).toBe('Could not reach server. Check the server address or Wi-Fi.');
+      expect(health.error).not.toContain('SECRET_INTERNAL_STACK');
+
+      await expect(
+        client.askLectureQuestion(GOOGLE_SETTINGS, [{ role: 'user', content: 'Hi' }]),
+      ).rejects.toMatchObject({
+        kind: 'network',
+        message: 'Could not reach server. Check the server address or Wi-Fi.',
+      });
+    });
+  });
+
+  describe('DA-9 / RT-13 — word-boundary stream/per-day regexes and non-retryable 3xx classification', () => {
+    it('does not trigger stream fallback on English words containing stream/sse substrings', async () => {
+      for (const word of ['upstream', 'asset', 'passed', 'assess', 'essential', 'processed']) {
+        const fakeFetch = vi.fn(
+          async () =>
+            new Response(JSON.stringify({ error: { message: `Invalid ${word} parameter` } }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        ) as unknown as typeof fetch;
+        const client = new PcAiClient({ fetchImpl: fakeFetch });
+        await expect(
+          client.completeAudioChunk(LOCAL_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+        ).rejects.toMatchObject({ kind: 'bad_request', status: 400 });
+        expect(fakeFetch, `Should not retry 400 for "${word}"`).toHaveBeenCalledTimes(1);
+      }
+
+      // True word-boundary "streaming" and "SSE" still strip stream and succeed
+      for (const msg of ['streaming is not supported', 'SSE disabled for this endpoint']) {
+        let calls = 0;
+        const fakeFetch = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+          calls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { stream?: boolean };
+          if (body.stream) {
+            return new Response(JSON.stringify({ error: { message: msg } }), { status: 400 });
+          }
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"verbatim_heard":"ok","ops":[]}' } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }) as unknown as typeof fetch;
+        const client = new PcAiClient({ fetchImpl: fakeFetch });
+        const res = await client.completeAudioChunk(LOCAL_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+        expect(res.rawContent).toContain('"ok"');
+        expect(calls).toBe(2);
+      }
+    });
+
+    it('requires word boundary on per day in 429 quota detection and classifies 3xx redirects as non-retryable bad_request', () => {
+      const notDaily = classifyHttpErrorPayload(429, { error: { message: 'superday burst throttle' } });
+      expect(notDaily.kind).toBe('rate_limited');
+      expect(notDaily.retryable).toBe(true);
+
+      const daily = classifyHttpErrorPayload(429, { error: { message: 'Exceeded 100 requests per day' } });
+      expect(daily.kind).toBe('quota_exhausted');
+      expect(daily.retryable).toBe(false);
+
+      for (const status of [301, 302, 307, 308]) {
+        const redirectErr = classifyHttpErrorPayload(status, '');
+        expect(redirectErr.kind).toBe('bad_request');
+        expect(redirectErr.status).toBe(status);
+        expect(redirectErr.retryable).toBe(false);
+      }
+    });
+  });
+
+  describe('DA-12e — non-finite timeoutMs rejected immediately', () => {
+    it('immediately rejects NaN/Infinity timeouts without scheduling timers in proxy and PcAiClient', async () => {
+      vi.useFakeTimers();
+      try {
+        const neverFetch = vi.fn(() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+
+        const pair = makeMockProxyPair();
+        handleAiProxyRequest(pair.req, pair.res, vi.fn(), neverFetch, {
+          headersTimeoutMs: Number.NaN,
+          streamIdleTimeoutMs: 100,
+          totalTimeoutMs: 500,
+        });
+        emitProxyPayload(pair, { targetUrl: TARGET_URL, body: '{}' });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(pair.state.resEnded).toBe(true);
+        expect(pair.res.statusCode).toBe(504);
+
+        for (const badTimeout of [Number.NaN, Number.POSITIVE_INFINITY]) {
+          const client = new PcAiClient({
+            fetchImpl: neverFetch,
+            timeouts: {
+              live: {
+                headerMs: badTimeout,
+                idleMs: 100,
+                totalMs: Number.isNaN(badTimeout) ? 500 : badTimeout,
+              },
+            },
+          });
+          let caught: unknown = null;
+          void client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV).catch((e) => {
+            caught = e;
+          });
+          for (let i = 0; i < 8; i += 1) {
+            await Promise.resolve();
+          }
+          expect(caught).toMatchObject({ kind: 'timeout', retryable: true });
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('RT-15 — normalizeCompletionsUrl credentials, trailing dot, and Google HTTPS enforcement', () => {
+    it('rejects embedded credentials and plaintext http for generativelanguage.googleapis.com, and strips trailing dots', () => {
+      expect(normalizeCompletionsUrl('https://user:pass@api.example.com/v1')).toBeNull();
+      expect(normalizeCompletionsUrl('https://user@api.example.com/v1')).toBeNull();
+      expect(normalizeCompletionsUrl('http://generativelanguage.googleapis.com/v1beta')).toBeNull();
+      expect(normalizeCompletionsUrl('http://generativelanguage.googleapis.com./v1beta/openai')).toBeNull();
+      expect(normalizeCompletionsUrl('https://generativelanguage.googleapis.com./v1beta')).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      );
+      expect(normalizeCompletionsUrl('https://api.example.com./v1')).toBe(
+        'https://api.example.com/v1/chat/completions',
+      );
+    });
+  });
+
+  describe('RT-18 — parseRetryAfterMs overflow, Object.hasOwn + isInteger error codes, and FIFO reasoning cache cap', () => {
+    it('returns null instead of Infinity for oversized numeric Retry-After values', () => {
+      const huge = '9'.repeat(306);
+      expect(parseRetryAfterMs(huge)).toBeNull();
+      expect(parseRetryAfterMs(`${huge}s`)).toBeNull();
+      expect(parseRetryAfterMs(null, { error: { message: `Please retry in ${huge} seconds.` } })).toBeNull();
+    });
+
+    it('guards error-code map lookups with Object.hasOwn and requires integer HTTP status codes', () => {
+      const protoErr = classifyHttpErrorPayload(0, {
+        error: { code: 'constructor', status: 'toString', type: 'valueOf' },
+      });
+      expect(protoErr.kind).toBe('server_overloaded');
+      expect(protoErr.status).toBe(500);
+
+      const floatErr = classifyHttpErrorPayload(0, { error: { code: 404.5 } });
+      expect(floatErr.kind).toBe('server_overloaded');
+      expect(floatErr.status).toBe(500);
+    });
+
+    it('evicts oldest entry from unsupportedReasoningModels once size exceeds 64 (FIFO)', async () => {
+      const sentReasoning: Array<{ model: string; hasReasoning: boolean }> = [];
+      const fakeFetch = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          model: string;
+          reasoning_effort?: string;
+        };
+        const hasReasoning = body.reasoning_effort !== undefined;
+        sentReasoning.push({ model: body.model, hasReasoning });
+        if (hasReasoning) {
+          return new Response('{"error":{"message":"reasoning_effort is unsupported"}}', {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: fakeFetch });
+      for (let i = 0; i < 65; i += 1) {
+        await client.testConnection({ ...GOOGLE_SETTINGS, liveModel: `gemini-model-${i}` });
+      }
+
+      sentReasoning.length = 0;
+      // Model 1 is still in the 64-entry cache -> skips reasoning_effort
+      await client.testConnection({ ...GOOGLE_SETTINGS, liveModel: 'gemini-model-1' });
+      expect(sentReasoning).toEqual([{ model: 'gemini-model-1', hasReasoning: false }]);
+
+      sentReasoning.length = 0;
+      // Model 0 was evicted (FIFO) -> sends reasoning_effort again on first attempt
+      await client.testConnection({ ...GOOGLE_SETTINGS, liveModel: 'gemini-model-0' });
+      expect(sentReasoning[0]).toEqual({ model: 'gemini-model-0', hasReasoning: true });
+    });
   });
 });
