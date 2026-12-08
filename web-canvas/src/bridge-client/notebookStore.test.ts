@@ -244,6 +244,51 @@ describe('NotebookStore', () => {
     expect(markdown).toContain('Suất điện động tỷ lệ với tốc độ biến thiên từ thông.');
   });
 
+  it('keeps verbatim transcript lines verbatim, suppressing only true near-duplicates and capping growth', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Giải tích 1', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'Tuần 1');
+
+    const first = store.appendTranscriptSegment(lecture.id, {
+      startMs: 1_000,
+      text: '  Định   nghĩa   giới hạn  ',
+    });
+    expect(first).toMatchObject({
+      startMs: 1_000,
+      endMs: 1_000,
+      speaker: null,
+      source: 'live_audio',
+      text: 'Định nghĩa giới hạn',
+    });
+
+    // Same words within the duplicate window are dropped, not stored twice.
+    expect(
+      store.appendTranscriptSegment(lecture.id, {
+        startMs: 2_400,
+        text: 'Định nghĩa giới hạn',
+      }),
+    ).toBeNull();
+    // Same words much later are real speech and must survive.
+    expect(
+      store.appendTranscriptSegment(lecture.id, {
+        startMs: 90_000,
+        text: 'Định nghĩa giới hạn',
+      }),
+    ).not.toBeNull();
+
+    // Empty text and unknown lectures are rejected without side effects.
+    expect(store.appendTranscriptSegment(lecture.id, { startMs: 5_000, text: '   ' })).toBeNull();
+    expect(store.appendTranscriptSegment('lec_missing', { startMs: 5_000, text: 'Xin chào' })).toBeNull();
+
+    const lines = store.getTranscriptSegments(lecture.id);
+    expect(lines.map((line) => line.startMs)).toEqual([1_000, 90_000]);
+    expect(lines[0]!.id).toBe('trn_' + lecture.id + '_1');
+
+    // Deleting the lecture clears its spoken lines with the rest of its data.
+    store.deleteLecture(lecture.id);
+    expect(store.getTranscriptSegments(lecture.id)).toHaveLength(0);
+  });
+
   it('enforces redacted VaultProjection, partial-secret merge, corrupted recovery, and 8 StudioPreferences across persistence adapters', () => {
     // 1. InMemory persistence
     const memStore = new NotebookStore({

@@ -4,6 +4,7 @@ import {
   type NoteCapturePreferences,
 } from '../../shared/noteFormatting';
 import {
+  BASE62_SORT_KEY_SCHEMA_VERSION,
   betweenSortKey,
   foldVietnameseText,
   migrateBlocksToBase62,
@@ -11,11 +12,13 @@ import {
   NOTEBOOK_SCHEMA_VERSION,
   NotebookStore,
   normalizeStudioPreferences,
+  normalizeTranscriptsByLecture,
   type NotebookPersistedSnapshot,
   type NotebookPersistenceAdapter,
   type NotebookPersistenceDefaults,
   type NotebookPersistenceLoadResult,
   type NotebookStoredSecrets,
+  type TranscriptSegmentsByLecture,
 } from '../notebookStore';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -164,6 +167,7 @@ interface StoredNotebookPayload {
   lectures: Lecture[];
   blocksByLecture: Record<string, NoteBlock[]>;
   qaByLecture: Record<string, QaTurn[]>;
+  transcriptsByLecture?: TranscriptSegmentsByLecture;
   activeCourseId: string | null;
   activeLectureId: string | null;
   settings: NonSecretAppSettings;
@@ -280,6 +284,8 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
             const storedVersion =
               typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
             const needsSchemaMigration = storedVersion < PC_NOTEBOOK_SCHEMA_VERSION;
+            // Base-62 keys are only generated once; later schema bumps must not re-key blocks.
+            const needsSortKeyMigration = storedVersion < BASE62_SORT_KEY_SCHEMA_VERSION;
             const rawSettings = (parsed.settings ?? {}) as Partial<AppSettings>;
             const hasLegacyLocalSecrets =
               Object.prototype.hasOwnProperty.call(rawSettings, 'apiKey') ||
@@ -307,7 +313,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
               (legacyCfSecret.length > 0 && sessionSecrets.cfAccessClientSecret === undefined);
 
             const rawBlocks = parsed.blocksByLecture ?? {};
-            const blocksByLecture = needsSchemaMigration
+            const blocksByLecture = needsSortKeyMigration
               ? migrateBlocksToBase62(rawBlocks)
               : rawBlocks;
 
@@ -323,6 +329,9 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                 ),
                 blocksByLecture,
                 qaByLecture: parsed.qaByLecture ?? {},
+                transcriptsByLecture: normalizeTranscriptsByLecture(
+                  parsed.transcriptsByLecture,
+                ),
                 activeCourseId: parsed.activeCourseId ?? parsed.courses[0]?.id ?? null,
                 activeLectureId: parsed.activeLectureId ?? null,
                 theme:
@@ -373,6 +382,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
         lectures: [],
         blocksByLecture: {},
         qaByLecture: {},
+        transcriptsByLecture: {},
         activeCourseId: null,
         activeLectureId: null,
         theme: defaults.theme,
@@ -401,6 +411,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
       lectures: snapshot.lectures,
       blocksByLecture: snapshot.blocksByLecture,
       qaByLecture: snapshot.qaByLecture,
+      transcriptsByLecture: snapshot.transcriptsByLecture,
       activeCourseId: snapshot.activeCourseId,
       activeLectureId: snapshot.activeLectureId,
       // Explicitly omit apiKey and cfAccessClientSecret so BYOK secrets never enter localStorage.

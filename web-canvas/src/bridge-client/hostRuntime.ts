@@ -1,6 +1,7 @@
 import {
   createContext,
   createElement,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -38,9 +39,11 @@ import {
   type StudioPreferencesPatch,
   type TelemetryKind,
   type VaultProjection,
+  type VerbatimTranscriptLine,
   type WriteOnlySecrets,
 } from './hostLink';
 import { InMemoryHostLink } from './inMemoryHostLink';
+import { EMPTY_TRANSCRIPT_SEGMENTS, NotebookStore } from './notebookStore';
 import {
   ProjectionCore,
   type EditorAttachmentHandle,
@@ -62,6 +65,16 @@ export interface HostRuntime {
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
+  /**
+   * Verbatim speech lines for a lecture, ordered by audio offset.
+   * Read through the runtime so views never import the live-browser layer.
+   */
+  getTranscriptLines(lectureId: string | null): readonly VerbatimTranscriptLine[];
+  /**
+   * Notifies when verbatim speech for a lecture changes (new line, rebuild,
+   * delete). Returns an unsubscribe function.
+   */
+  observeTranscriptLines(lectureId: string | null, listener: () => void): () => void;
   submit<TOp extends IntentOp, TData = unknown>(
     op: TOp,
     payload: IntentPayloadForOp<TOp>,
@@ -93,6 +106,7 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
+  private readonly transcriptStore: NotebookStore | null;
   private readonly generateIntentId: () => string;
   private readonly replyListeners = new Set<(reply: IntentReply) => void>();
   private unsubLink: (() => void) | null = null;
@@ -104,10 +118,22 @@ export class DefaultHostRuntime implements HostRuntime {
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
     }
+    const storeCarrier = link as HostLink & { store?: NotebookStore };
+    this.transcriptStore = storeCarrier.store instanceof NotebookStore ? storeCarrier.store : null;
     this.core = new ProjectionCore(options);
     let seq = 0;
     this.generateIntentId =
       options.intentIdGenerator ?? (() => `op_${++seq}_${Date.now().toString(36)}`);
+  }
+
+  getTranscriptLines(lectureId: string | null): readonly VerbatimTranscriptLine[] {
+    if (!this.transcriptStore || !lectureId) return EMPTY_TRANSCRIPT_SEGMENTS;
+    return this.transcriptStore.getTranscriptSegments(lectureId);
+  }
+
+  observeTranscriptLines(_lectureId: string | null, listener: () => void): () => void {
+    if (!this.transcriptStore) return () => {};
+    return this.transcriptStore.observeTranscripts(listener);
   }
 
   start(anchorBlockId: string | null = null): void {
@@ -440,6 +466,24 @@ export function useHostCapabilities(): HostCapabilities {
     (onStoreChange) => runtime.observeDomain('vault', onStoreChange),
     () => runtime.read().vault.capabilities,
   );
+}
+
+/**
+ * Live verbatim speech lines for a lecture. Entries stay after a page reload
+ * because they are restored from saved notebook data.
+ */
+export function useTranscriptLines(lectureId: string | null): readonly VerbatimTranscriptLine[] {
+  const runtime = useOptionalHostRuntime();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      runtime ? runtime.observeTranscriptLines(lectureId, onStoreChange) : () => {},
+    [runtime, lectureId],
+  );
+  const getSnapshot = useCallback(
+    () => (runtime ? runtime.getTranscriptLines(lectureId) : EMPTY_TRANSCRIPT_SEGMENTS),
+    [runtime, lectureId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export function useDocumentFacet(): DocumentFacet {

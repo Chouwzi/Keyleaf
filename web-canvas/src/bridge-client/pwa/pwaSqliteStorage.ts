@@ -16,14 +16,17 @@ import {
   type StudioPreferences,
 } from '../hostLink';
 import {
+  BASE62_SORT_KEY_SCHEMA_VERSION,
   NOTEBOOK_SCHEMA_VERSION,
   migrateBlocksToBase62,
   normalizeStudioPreferences,
+  normalizeTranscriptsByLecture,
   type NotebookPersistedSnapshot,
   type NotebookPersistenceAdapter,
   type NotebookPersistenceDefaults,
   type NotebookPersistenceLoadResult,
   type NotebookStoredSecrets,
+  type TranscriptSegmentsByLecture,
 } from '../notebookStore';
 
 export const PWA_SQLITE_DB_NAME = 'keyleaf_notebook_v1.sqlite3';
@@ -157,6 +160,17 @@ export const PWA_SQLITE_SCHEMA_STATEMENTS: readonly string[] = Object.freeze([
   );`,
   `CREATE INDEX IF NOT EXISTS idx_qa_turns_lecture_created
     ON qa_turns(lecture_id, created_at ASC, id ASC);`,
+  `CREATE TABLE IF NOT EXISTS transcript_segments (
+    id TEXT PRIMARY KEY NOT NULL,
+    lecture_id TEXT NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,
+    start_ms INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms INTEGER NOT NULL CHECK (end_ms >= start_ms),
+    speaker TEXT,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('live_audio', 'meet_caption'))
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_transcript_segments_lecture_start
+    ON transcript_segments(lecture_id, start_ms ASC, id ASC);`,
   `CREATE TABLE IF NOT EXISTS studio_preferences (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     summary_style TEXT NOT NULL,
@@ -313,6 +327,7 @@ function createEmptySnapshot(defaults: NotebookPersistenceDefaults): NotebookPer
     lectures: [],
     blocksByLecture: {},
     qaByLecture: {},
+    transcriptsByLecture: {},
     activeCourseId: null,
     activeLectureId: null,
     theme: defaults.theme,
@@ -348,12 +363,17 @@ function cloneNonSecretSnapshot(snapshot: NotebookPersistedSnapshot): NotebookPe
     consolidatorModel: snapshot.endpoint.consolidatorModel,
     cfAccessClientId: snapshot.endpoint.cfAccessClientId,
   };
+  const transcriptsByLecture: TranscriptSegmentsByLecture = {};
+  for (const [lectureId, lines] of Object.entries(snapshot.transcriptsByLecture ?? {})) {
+    transcriptsByLecture[lectureId] = lines.map((line) => ({ ...line }));
+  }
   return {
     schemaVersion: snapshot.schemaVersion,
     courses: snapshot.courses.map((c) => ({ ...c })),
     lectures: snapshot.lectures.map((l) => ({ ...l })),
     blocksByLecture,
     qaByLecture,
+    transcriptsByLecture,
     activeCourseId: snapshot.activeCourseId,
     activeLectureId: snapshot.activeLectureId,
     theme: snapshot.theme === 'dark' ? 'dark' : 'light',
@@ -460,6 +480,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
   private knownLectureIds = new Set<string>();
   private knownBlockIds = new Set<string>();
   private knownQaIds = new Set<string>();
+  private knownTranscriptIds = new Set<string>();
 
   constructor(options: PwaSqliteNotebookPersistenceOptions) {
     this.driverFactory = options.driverFactory;
@@ -865,6 +886,25 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       });
     }
 
+    const transcriptRows = await driver.query(
+      'SELECT id, lecture_id, start_ms, end_ms, speaker, text, source FROM transcript_segments ORDER BY lecture_id ASC, start_ms ASC, id ASC',
+    );
+    const rawTranscriptsByLecture: TranscriptSegmentsByLecture = {};
+    for (const r of transcriptRows) {
+      const lectureId = toStringVal(r['lecture_id']);
+      if (!lectureId) continue;
+      if (!rawTranscriptsByLecture[lectureId]) rawTranscriptsByLecture[lectureId] = [];
+      rawTranscriptsByLecture[lectureId]!.push({
+        id: toStringVal(r['id']),
+        startMs: Math.max(0, toNumberVal(r['start_ms'], 0)),
+        endMs: Math.max(0, toNumberVal(r['end_ms'], 0)),
+        speaker: toNullableStringVal(r['speaker']),
+        text: toStringVal(r['text']),
+        source: toStringVal(r['source'], 'live_audio') === 'meet_caption' ? 'meet_caption' : 'live_audio',
+      });
+    }
+    const transcriptsByLecture = normalizeTranscriptsByLecture(rawTranscriptsByLecture);
+
     const prefRows = await driver.query(
       `SELECT summary_style, custom_summary_prompt, final_review_depth, capture_pace,
               mic_sensitivity, noise_suppression, auto_record_meetings, save_local_audio_backup
@@ -926,7 +966,8 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     const metaRow = metaRows[0];
     const storedVersion = metaRow ? toNumberVal(metaRow['schema_version'], NOTEBOOK_SCHEMA_VERSION) : NOTEBOOK_SCHEMA_VERSION;
     const needsMigration = storedVersion < NOTEBOOK_SCHEMA_VERSION;
-    const blocksByLecture = needsMigration
+    const needsSortKeyMigration = storedVersion < BASE62_SORT_KEY_SCHEMA_VERSION;
+    const blocksByLecture = needsSortKeyMigration
       ? migrateBlocksToBase62(rawBlocksByLecture)
       : rawBlocksByLecture;
 
@@ -934,6 +975,9 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     this.knownLectureIds = new Set(lectures.map((l) => l.id));
     this.knownBlockIds = new Set(Object.values(blocksByLecture).flat().map((b) => b.id));
     this.knownQaIds = new Set(Object.values(qaByLecture).flat().map((q) => q.id));
+    this.knownTranscriptIds = new Set(
+      Object.values(transcriptsByLecture).flat().map((t) => t.id),
+    );
     this.needsSaveSnapshotAfterLoad = needsMigration;
 
     this.cachedSnapshot = {
@@ -942,6 +986,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       lectures,
       blocksByLecture,
       qaByLecture,
+      transcriptsByLecture,
       activeCourseId: metaRow ? toNullableStringVal(metaRow['active_course_id']) : courses[0]?.id ?? null,
       activeLectureId: metaRow ? toNullableStringVal(metaRow['active_lecture_id']) : null,
       theme,
@@ -958,6 +1003,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     nextLectureIds: Set<string>;
     nextBlockIds: Set<string>;
     nextQaIds: Set<string>;
+    nextTranscriptIds: Set<string>;
   } {
     const operations: RowOperation[] = [];
     const nextCourseIds = new Set(snapshot.courses.map((c) => c.id));
@@ -966,8 +1012,17 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     const nextBlockIds = new Set(allBlocks.map((b) => b.id));
     const allQa = Object.values(snapshot.qaByLecture).flat();
     const nextQaIds = new Set(allQa.map((q) => q.id));
+    const allTranscripts = Object.values(snapshot.transcriptsByLecture ?? {}).flat();
+    const nextTranscriptIds = new Set(allTranscripts.map((t) => t.id));
 
     // Delete removed children before parents to respect foreign_keys = ON
+    for (const oldTranscriptId of this.knownTranscriptIds) {
+      if (!nextTranscriptIds.has(oldTranscriptId)) {
+        operations.push(
+          buildParameterizedQuery('DELETE FROM transcript_segments WHERE id = ?1', [oldTranscriptId]),
+        );
+      }
+    }
     for (const oldQaId of this.knownQaIds) {
       if (!nextQaIds.has(oldQaId)) {
         operations.push(buildParameterizedQuery('DELETE FROM qa_turns WHERE id = ?1', [oldQaId]));
@@ -1103,6 +1158,33 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       );
     }
 
+    for (const [lectureId, lines] of Object.entries(snapshot.transcriptsByLecture ?? {})) {
+      for (const transcript of lines) {
+        operations.push(
+          buildParameterizedQuery(
+            `INSERT INTO transcript_segments (id, lecture_id, start_ms, end_ms, speaker, text, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               lecture_id = excluded.lecture_id,
+               start_ms = excluded.start_ms,
+               end_ms = excluded.end_ms,
+               speaker = excluded.speaker,
+               text = excluded.text,
+               source = excluded.source`,
+            [
+              transcript.id,
+              lectureId,
+              transcript.startMs,
+              transcript.endMs,
+              transcript.speaker,
+              transcript.text,
+              transcript.source,
+            ],
+          ),
+        );
+      }
+    }
+
     const prefs = snapshot.preferences;
     operations.push(
       buildParameterizedQuery(
@@ -1167,7 +1249,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       ),
     );
 
-    return { operations, nextCourseIds, nextLectureIds, nextBlockIds, nextQaIds };
+    return { operations, nextCourseIds, nextLectureIds, nextBlockIds, nextQaIds, nextTranscriptIds };
   }
 
   private async persistSnapshotToSqlite(
@@ -1180,7 +1262,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       return;
     }
     const driver = await this.ensureOpenDriver();
-    const { operations, nextCourseIds, nextLectureIds, nextBlockIds, nextQaIds } =
+    const { operations, nextCourseIds, nextLectureIds, nextBlockIds, nextQaIds, nextTranscriptIds } =
       this.buildSnapshotOperations(snapshot);
 
     if (driver.vfs === PWA_IDB_VFS_NAME) {
@@ -1205,5 +1287,6 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     this.knownLectureIds = nextLectureIds;
     this.knownBlockIds = nextBlockIds;
     this.knownQaIds = nextQaIds;
+    this.knownTranscriptIds = nextTranscriptIds;
   }
 }

@@ -264,6 +264,13 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     // Before chunk 2 finishes, rolling Pass-2 MUST have fired concurrently without waiting for silence!
     await vi.waitFor(() => expect(consolidateMock).toHaveBeenCalledTimes(1));
 
+    // The committed chunk's verbatim speech is saved with the audio offsets it covered
+    const lectureId = runtime.read().document.activeLectureId!;
+    const savedLines = runtime.getTranscriptLines(lectureId);
+    expect(savedLines.length).toBeGreaterThanOrEqual(1);
+    expect(savedLines[0]).toMatchObject({ startMs: 0, endMs: 5000, source: 'live_audio' });
+    expect(savedLines[0]!.text).toContain('Đoạn giảng liên tục số 1');
+
     releaseChunk2();
     runtime.dispose();
   });

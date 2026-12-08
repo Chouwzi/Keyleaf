@@ -720,6 +720,15 @@ export class BrowserLiveHostLink implements HostLink {
         text: parsed.text,
         lineId: parsed.lineId,
       });
+      // Persist the verbatim line against the recording offset so it survives a
+      // reload and can be tapped to replay that exact moment.
+      this.store.appendTranscriptSegment(this.recordingLectureId, {
+        startMs: this.elapsedMs,
+        endMs: this.elapsedMs,
+        speaker: parsed.speaker,
+        text: parsed.text,
+        source: 'meet_caption',
+      });
     }
   };
 
@@ -1265,6 +1274,8 @@ export class BrowserLiveHostLink implements HostLink {
         .getBlocks(lectureId)
         .filter((b) => b.status === 'user_locked');
       this.store.setBlocks(lectureId, lockedBlocks);
+      // A rebuild re-hears the whole recording, so it replaces the saved speech too.
+      this.store.clearTranscriptSegments(lectureId);
       this.emitNotebookReset();
 
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
@@ -1277,6 +1288,14 @@ export class BrowserLiveHostLink implements HostLink {
         speechChunks: decoded.chunks,
         getCurrentBlocks: () => this.store.getBlocks(lectureId),
         commitOps: (ops) => this.commitSanitizedOps(lectureId, ops),
+        onTranscriptLine: ({ startMs, endMs, text }) => {
+          this.store.appendTranscriptSegment(lectureId, {
+            startMs,
+            endMs,
+            text,
+            source: 'live_audio',
+          });
+        },
         onPendingChunksChange: (pendingChunks) => {
           this.emitCapturePendingDelta(pendingChunks);
         },
@@ -1360,6 +1379,12 @@ export class BrowserLiveHostLink implements HostLink {
               timestampMs: chunk.endMs,
               source: 'live_audio',
             },
+          });
+          this.store.appendTranscriptSegment(chunk.lectureId, {
+            startMs: chunk.startMs,
+            endMs: chunk.endMs,
+            text: result.displayTranscript,
+            source: 'live_audio',
           });
         }
 

@@ -1719,6 +1719,8 @@ export interface RebuildFromChunksInput {
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
   onPendingChunksChange?: (remaining: number) => void;
+  /** Called with the verbatim speech of each rebuilt section, in audio order. */
+  onTranscriptLine?: (line: { startMs: number; endMs: number; text: string }) => void;
   isCancelled?: () => boolean;
 }
 
@@ -2061,6 +2063,13 @@ export class LiveNoteSynthesisEngine {
         });
         if (result.committed && result.ops.length > 0) {
           input.commitOps(result.ops);
+        }
+        if (result.displayTranscript && result.displayTranscript.trim().length > 0) {
+          input.onTranscriptLine?.({
+            startMs: chunk.startMs,
+            endMs: chunk.endMs,
+            text: result.displayTranscript,
+          });
         }
       } catch {
         // Continue processing remaining audio sections cleanly

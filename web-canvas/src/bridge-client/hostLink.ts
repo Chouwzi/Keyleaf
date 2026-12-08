@@ -416,6 +416,19 @@ export interface PlaybackTelemetryPayload {
 
 export type CaptionSource = 'live_audio' | 'meet_caption';
 
+/**
+ * One persisted, verbatim spoken line. `startMs`/`endMs` are offsets into the
+ * saved recording, so tapping a line can jump straight to that audio moment.
+ */
+export interface VerbatimTranscriptLine {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speaker: string | null;
+  text: string;
+  source: CaptionSource;
+}
+
 export interface CaptionTelemetryPayload {
   lectureId: string | null;
   lineId?: string | null;
