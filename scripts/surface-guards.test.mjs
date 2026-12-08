@@ -258,3 +258,18 @@ test('CI workflow wires cloud-backbone into changes, fail-closed presence check,
   assert.ok(ciYml.includes('"cloud-backbone:$RES_CLOUD"'));
   assert.ok(ciYml.includes('node web-canvas/node_modules/typescript/bin/tsc -p cloud-backbone/tsconfig.json --noEmit'));
 });
+
+test('CI workflow wires desktop-windows into fail-closed presence check, SHA-pinned Bun, and required CI Gate', () => {
+  const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('name: CI Gate'), 'CI Gate required ruleset check name must never be renamed');
+  assert.ok(ciYml.includes('desktop-windows:'));
+  assert.ok(ciYml.includes('name: Desktop Windows (Tauri Binary & WASAPI)'));
+  assert.ok(ciYml.includes('runs-on: windows-latest'));
+  assert.ok(ciYml.includes('desktop-app/src-tauri/Cargo.toml is missing'));
+  assert.ok(ciYml.includes('oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6'));
+  assert.ok(ciYml.includes('cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features'));
+  assert.ok(ciYml.includes('cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release'));
+  assert.ok(ciYml.includes('desktop-app/src-tauri/target/release/keyleaf.exe'));
+  assert.ok(ciYml.includes('RES_DESKTOP_WINDOWS: ${{ needs.desktop-windows.result }}'));
+  assert.ok(ciYml.includes('"desktop-windows:$RES_DESKTOP_WINDOWS"'));
+});

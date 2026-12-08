@@ -14,6 +14,8 @@ use std::io;
 use desktop_core::{AudioError, CaptureSourceKind, CaptureSourceOption, PcmFrame, PcmInputPort};
 use thiserror::Error;
 
+use crate::local_audio_io::WavFileRecorder;
+
 pub const SOURCE_ID_MIC_DEFAULT: &str = "mic_default";
 pub const SOURCE_ID_SYSTEM_LOOPBACK: &str = "system_loopback";
 pub const APP_LOOPBACK_PREFIX: &str = "app_loopback:";
@@ -711,6 +713,7 @@ pub struct WindowsWasapiPort<B: WasapiBackend> {
     backend: B,
     ring: BoundedPcmRingBuffer,
     active_source: Option<String>,
+    wav_recorder: Option<WavFileRecorder>,
 }
 
 impl<B: WasapiBackend> WindowsWasapiPort<B> {
@@ -723,6 +726,37 @@ impl<B: WasapiBackend> WindowsWasapiPort<B> {
             backend,
             ring: BoundedPcmRingBuffer::new(ring_capacity_frames),
             active_source: None,
+            wav_recorder: None,
+        }
+    }
+
+    /// Attaches or clears an incremental [`WavFileRecorder`] that receives every normalized
+    /// 16 kHz mono frame yielded by [`PcmInputPort::poll_frame`], returning any prior recorder.
+    pub fn set_wav_recorder(
+        &mut self,
+        recorder: Option<WavFileRecorder>,
+    ) -> Option<WavFileRecorder> {
+        std::mem::replace(&mut self.wav_recorder, recorder)
+    }
+
+    /// Detaches and returns the active [`WavFileRecorder`], if any, for explicit finalization.
+    pub fn take_wav_recorder(&mut self) -> Option<WavFileRecorder> {
+        self.wav_recorder.take()
+    }
+
+    /// Flushes and syncs any attached [`WavFileRecorder`] (e.g. when pausing capture).
+    pub fn flush_wav_recorder(&mut self) {
+        if let Some(rec) = self.wav_recorder.as_mut() {
+            let _ = rec.flush_and_sync();
+        }
+    }
+
+    fn record_samples(&mut self, samples: &[f32]) {
+        if let Some(rec) = self.wav_recorder.as_mut()
+            && rec.append_f32_samples(samples).is_err()
+            && let Some(failed) = self.wav_recorder.take()
+        {
+            let _ = failed.finalize();
         }
     }
 
@@ -768,6 +802,7 @@ impl<B: WasapiBackend> WindowsWasapiPort<B> {
                     if err.is_fatal_stream_error() {
                         self.active_source = None;
                         self.ring.clear();
+                        self.flush_wav_recorder();
                         let _ = self.backend.close();
                     }
                     return Err(err.into_audio_error());
@@ -825,12 +860,14 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
             return Err(AudioError::NotCapturing);
         }
         if let Some(buffered) = self.ring.pop() {
+            self.record_samples(&buffered.samples);
             return Ok(Some(buffered));
         }
         match self.backend.read_raw_frame() {
             Ok(Some(raw)) => {
                 let normalized =
                     normalize_to_16khz_mono(&raw.samples, raw.sample_rate_hz, raw.channels)?;
+                self.record_samples(&normalized);
                 Ok(Some(PcmFrame {
                     samples: normalized,
                     sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
@@ -843,6 +880,7 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
                 if err.is_fatal_stream_error() {
                     self.active_source = None;
                     self.ring.clear();
+                    self.flush_wav_recorder();
                     let _ = self.backend.close();
                 }
                 Err(err.into_audio_error())
@@ -853,6 +891,7 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
     fn stop(&mut self) -> Result<(), AudioError> {
         self.active_source = None;
         self.ring.clear();
+        self.flush_wav_recorder();
         let _ = self.backend.close();
         Ok(())
     }
@@ -1079,5 +1118,55 @@ mod tests {
         );
         assert_eq!(sanitize_device_label("Stereo Mix (Realtek)"), None);
         assert_eq!(sanitize_device_label("   \t\r\n  "), None);
+    }
+
+    #[test]
+    fn attached_wav_recorder_persists_normalized_polled_frames_and_flushes_on_stop() {
+        let dir =
+            std::env::temp_dir().join(format!("keyleaf_wasapi_wav_hook_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp audio dir");
+
+        let mut backend = MockWasapiBackend::new(Vec::new());
+        // Two 48 kHz stereo frames (960 stereo frames = 320 mono 16 kHz samples each)
+        backend.push_raw_frame(PcmFrame {
+            samples: vec![0.25; 960 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 20,
+        });
+        backend.push_raw_frame(PcmFrame {
+            samples: vec![-0.25; 960 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 40,
+        });
+
+        let mut port = WindowsWasapiPort::new(backend);
+        let recorder = WavFileRecorder::create(&dir, "lecture_live.wav").expect("create wav");
+        assert!(port.set_wav_recorder(Some(recorder)).is_none());
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("start mic");
+
+        // Pump first frame into ring buffer and verify both ring + direct poll paths record
+        assert_eq!(port.pump_available_frames().expect("pump"), 2);
+        assert!(port.poll_frame().expect("poll 1").is_some());
+        port.flush_wav_recorder();
+        assert!(port.poll_frame().expect("poll 2").is_some());
+        port.stop().expect("stop");
+
+        let summary = port
+            .take_wav_recorder()
+            .expect("recorder still attached until explicitly taken")
+            .finalize()
+            .expect("finalize wav");
+        assert_eq!(summary.sample_count, 640);
+        assert_eq!(summary.data_bytes, 1_280);
+        assert_eq!(summary.total_bytes, 1_324);
+
+        let bytes = std::fs::read(&summary.path).expect("read wav");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
