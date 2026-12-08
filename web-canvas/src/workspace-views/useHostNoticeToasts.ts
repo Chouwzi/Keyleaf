@@ -5,6 +5,16 @@ import { sanitizePlainError } from './plainErrors';
 
 const CAPTURE_NOTICE_PREFIX = 'capture_notice_';
 const LIVE_AI_NOTICE_TOAST_ID = 'live-ai-notice';
+const MAX_SEEN_NOTICE_IDS = 200;
+
+function rememberNoticeId(seen: Set<string>, id: string): void {
+  seen.add(id);
+  while (seen.size > MAX_SEEN_NOTICE_IDS) {
+    const oldest = seen.values().next().value;
+    if (oldest === undefined) break;
+    seen.delete(oldest);
+  }
+}
 
 const PAUSED_LIVE_NOTICE_MESSAGES = new Set<string>([
   'Invalid access key.',
@@ -31,24 +41,41 @@ export function useHostNoticeToasts({
   onOpenSettings,
 }: UseHostNoticeToastsOptions): void {
   const onOpenSettingsRef = useRef(onOpenSettings);
+  const seenIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     onOpenSettingsRef.current = onOpenSettings;
   }, [onOpenSettings]);
 
   useEffect(() => {
+    const seen = seenIdsRef.current;
+    let selected: { description: string; isPaused: boolean } | null = null;
+    const toDismiss: string[] = [];
+
     for (const notice of notices) {
       if (!notice.intentId?.startsWith(CAPTURE_NOTICE_PREFIX)) continue;
+      if (seen.has(notice.id)) continue;
+
+      rememberNoticeId(seen, notice.id);
+      toDismiss.push(notice.id);
 
       const description = sanitizePlainError(notice.message);
       const isPaused = PAUSED_LIVE_NOTICE_MESSAGES.has(description);
 
+      // Paused notices (with Settings action) win over transient notices arriving
+      // together; among equal priority, the latest notice wins.
+      if (!selected || isPaused || !selected.isPaused) {
+        selected = { description, isPaused };
+      }
+    }
+
+    if (selected) {
       pushToast({
         id: LIVE_AI_NOTICE_TOAST_ID,
         kind: 'error',
-        title: isPaused ? 'Live notes paused' : 'Could not update live notes',
-        description,
-        ...(isPaused
+        title: selected.isPaused ? 'Live notes paused' : 'Could not update live notes',
+        description: selected.description,
+        ...(selected.isPaused
           ? {
               action: {
                 label: 'Settings',
@@ -57,8 +84,10 @@ export function useHostNoticeToasts({
             }
           : {}),
       });
+    }
 
-      dismissNotice(notice.id);
+    for (const id of toDismiss) {
+      dismissNotice(id);
     }
   }, [notices, dismissNotice, pushToast]);
 }

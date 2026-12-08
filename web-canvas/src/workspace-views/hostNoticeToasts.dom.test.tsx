@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import uxRulesJson from '../../../contracts/lexicon/ux-rules.json';
@@ -14,6 +14,7 @@ import {
   type Course,
   type DocumentFacet,
   type HostLink,
+  type HostNotice,
   type HostRuntime,
   type HostToWebFrame,
   type IntentReply,
@@ -21,7 +22,9 @@ import {
   type Lecture,
   type NoteBlock,
 } from '../bridge-client';
+import type { ToastInput } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -264,6 +267,29 @@ describe('plainErrors allowlist & UX lexicon compliance', () => {
         ).toBe(false);
       }
     }
+  });
+
+  it('matches invalid-key errors linearly regardless of word order, case, or newlines without ReDoS', () => {
+    expect(sanitizePlainError('Invalid API key provided')).toBe('Invalid access key.');
+    expect(sanitizePlainError('The provided API KEY is INVALID')).toBe('Invalid access key.');
+    expect(sanitizePlainError('Error: INVALID\nserver KEY rejected')).toBe('Invalid access key.');
+
+    // Only one of the two tokens must not trigger the auth error message
+    expect(sanitizePlainError('Invalid request payload')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+    expect(sanitizePlainError('Missing key in response')).toBe(
+      'Could not reach server. Check the address or Wi-Fi.',
+    );
+
+    // Pathological repeated "invalid" without "key" used to backtrack O(n^2) on /invalid.*key/
+    const pathological = 'invalid '.repeat(12_000);
+    const start = performance.now();
+    const result = sanitizePlainError(pathological);
+    const elapsedMs = performance.now() - start;
+
+    expect(result).toBe('Could not reach server. Check the address or Wi-Fi.');
+    expect(elapsedMs).toBeLessThan(100);
   });
 });
 
@@ -612,10 +638,220 @@ describe('WorkspaceShell host notice toasts', () => {
     expect(toasts[1]?.textContent).toContain('Could not rebuild notes');
     expect(toasts[1]?.textContent).toContain('Could not rebuild notes right now.');
   });
+
+  it('keeps a paused notice with Settings action when a trailing transient notice arrives in the same batch', () => {
+    const { el, runtime: rt, link } = mountControlledShell();
+
+    act(() => {
+      link.emit({
+        frame: 'intent_res',
+        intentId: 'capture_notice_paused_first',
+        ok: false,
+        error: {
+          code: 'NETWORK_ERROR',
+          userMessage: 'Invalid access key.',
+        },
+      });
+      link.emit({
+        frame: 'intent_res',
+        intentId: 'capture_notice_transient_second',
+        ok: false,
+        error: {
+          code: 'NETWORK_ERROR',
+          userMessage: 'Server is busy right now. Please try again shortly.',
+        },
+      });
+    });
+
+    const toasts = el.querySelectorAll('[data-toast-id="live-ai-notice"]');
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]?.textContent).toContain('Live notes paused');
+    expect(toasts[0]?.textContent).toContain('Invalid access key.');
+    const settingsBtn = Array.from(toasts[0]!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Settings',
+    );
+    expect(settingsBtn).toBeDefined();
+    expect(rt.read().notices).toHaveLength(0);
+  });
+});
+
+describe('useHostNoticeToasts dedup and same-batch priority', () => {
+  function makeCaptureNotice(id: string, message: string): HostNotice {
+    return {
+      id,
+      intentId: `capture_notice_${id}`,
+      kind: 'error',
+      code: 'NETWORK_ERROR',
+      message,
+      createdAt: 1_700_000_000_000,
+    };
+  }
+
+  it('deduplicates already-seen notice IDs across StrictMode double-effects and async dismissNotice', () => {
+    const pushToast = vi.fn(() => 'live-ai-notice');
+    const dismissNotice = vi.fn();
+    const onOpenSettings = vi.fn();
+
+    function Harness({ notices }: { notices: readonly HostNotice[] }) {
+      useHostNoticeToasts({ notices, dismissNotice, pushToast, onOpenSettings });
+      return null;
+    }
+
+    const first = makeCaptureNotice('n_1', 'Server is busy right now. Please try again shortly.');
+    const second = makeCaptureNotice('n_2', 'Server took too long to respond.');
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // StrictMode mounts, cleans up, and re-runs effects with the same stale notices closure
+    act(() => {
+      root!.render(
+        <StrictMode>
+          <Harness notices={[first]} />
+        </StrictMode>,
+      );
+    });
+
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(dismissNotice).toHaveBeenCalledTimes(1);
+    expect(dismissNotice).toHaveBeenCalledWith('n_1');
+
+    // Simulate async dismissNotice: n_1 is still present when n_2 arrives
+    act(() => {
+      root!.render(
+        <StrictMode>
+          <Harness notices={[first, second]} />
+        </StrictMode>,
+      );
+    });
+
+    expect(pushToast).toHaveBeenCalledTimes(2);
+    expect(pushToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: 'live-ai-notice',
+        title: 'Could not update live notes',
+        description: 'Server took too long to respond.',
+      }),
+    );
+    expect(dismissNotice).toHaveBeenCalledTimes(2);
+    expect(dismissNotice).toHaveBeenLastCalledWith('n_2');
+  });
+
+  it('selects paused over transient within one batch and latest among equal priority while dismissing all new notices', () => {
+    const pushToast = vi.fn<(input: ToastInput) => string>(() => 'live-ai-notice');
+    const dismissNotice = vi.fn<(id: string) => void>();
+    const onOpenSettings = vi.fn<() => void>();
+
+    function Harness({ notices }: { notices: readonly HostNotice[] }) {
+      useHostNoticeToasts({ notices, dismissNotice, pushToast, onOpenSettings });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // Multiple paused + trailing transient: latest paused wins
+    act(() => {
+      root!.render(
+        <Harness
+          notices={[
+            makeCaptureNotice('p1', 'Invalid access key.'),
+            makeCaptureNotice('t1', 'Server is busy right now. Please try again shortly.'),
+            makeCaptureNotice('p2', 'Selected note mode was not found on the server.'),
+            makeCaptureNotice('t2', 'Server took too long to respond.'),
+          ]}
+        />,
+      );
+    });
+
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: 'live-ai-notice',
+        kind: 'error',
+        title: 'Live notes paused',
+        description: 'Selected note mode was not found on the server.',
+        action: expect.objectContaining({ label: 'Settings' }),
+      }),
+    );
+    expect(dismissNotice.mock.calls.map(([id]) => id)).toEqual(['p1', 't1', 'p2', 't2']);
+
+    // Multiple transient only: latest transient wins without Settings action
+    act(() => {
+      root!.render(
+        <Harness
+          notices={[
+            makeCaptureNotice('t3', 'Server is busy right now. Please try again shortly.'),
+            makeCaptureNotice('t4', 'Server had a temporary problem. Please try again.'),
+          ]}
+        />,
+      );
+    });
+
+    expect(pushToast).toHaveBeenCalledTimes(2);
+    const secondCall = pushToast.mock.calls[1]![0];
+    expect(secondCall.id).toBe('live-ai-notice');
+    expect(secondCall.title).toBe('Could not update live notes');
+    expect(secondCall.description).toBe('Server had a temporary problem. Please try again.');
+    expect(secondCall.action).toBeUndefined();
+    expect(dismissNotice.mock.calls.slice(4).map(([id]) => id)).toEqual(['t3', 't4']);
+  });
+
+  it('bounds seenIdsRef to 200 entries by evicting the oldest seen notice ID', () => {
+    const pushToast = vi.fn(() => 'live-ai-notice');
+    const dismissNotice = vi.fn();
+    const onOpenSettings = vi.fn();
+
+    function Harness({ notices }: { notices: readonly HostNotice[] }) {
+      useHostNoticeToasts({ notices, dismissNotice, pushToast, onOpenSettings });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const oldest = makeCaptureNotice('cap_0', 'Server is busy right now. Please try again shortly.');
+    act(() => {
+      root!.render(<Harness notices={[oldest]} />);
+    });
+    expect(pushToast).toHaveBeenCalledTimes(1);
+
+    // Push 199 more unique IDs -> cap_0 is still the 200th entry and stays deduped
+    const next199 = Array.from({ length: 199 }, (_, i) =>
+      makeCaptureNotice(`cap_${i + 1}`, 'Server took too long to respond.'),
+    );
+    act(() => {
+      root!.render(<Harness notices={next199} />);
+    });
+    expect(pushToast).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      root!.render(<Harness notices={[oldest]} />);
+    });
+    expect(pushToast).toHaveBeenCalledTimes(2);
+
+    // One more unique ID pushes seen size past 200 and evicts cap_0
+    act(() => {
+      root!.render(
+        <Harness
+          notices={[makeCaptureNotice('cap_200', 'Server had a temporary problem. Please try again.')]}
+        />,
+      );
+    });
+    expect(pushToast).toHaveBeenCalledTimes(3);
+
+    act(() => {
+      root!.render(<Harness notices={[oldest]} />);
+    });
+    expect(pushToast).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe('useDocumentFacet().runAssistant timeout policy', () => {
-  it('submits polish and rebuild with timeoutMs: 180_000 while keeping default 30_000ms for ask', async () => {
+  it('submits polish/rebuild with 180_000ms, ask with 95_000ms, and keeps default 30_000ms for clearQa', async () => {
     vi.useFakeTimers();
     const link = createControlledHostLink();
     runtime = createHostRuntime(link);
@@ -696,21 +932,49 @@ describe('useDocumentFacet().runAssistant timeout policy', () => {
     const rebuildReply = await rebuildPromise;
     expect(rebuildReply.ok).toBe(true);
 
-    // 3. ask retains default 30s timeout without 180_000 override
-    const askPromise = capturedFacet!.runAssistant({
-      action: 'ask',
-      lectureId: 'lec_1',
-      question: 'Summarize Dijkstra',
-    });
+    // 3. ask uses 95_000ms timeout (PcAiClient.ask.totalMs = 90_000 + 5s headroom)
+    let askResolved: IntentReply | null = null;
+    const askPromise = capturedFacet!
+      .runAssistant({
+        action: 'ask',
+        lectureId: 'lec_1',
+        question: 'Summarize Dijkstra',
+      })
+      .then((reply) => {
+        askResolved = reply;
+        return reply;
+      });
     expect(submitSpy).toHaveBeenLastCalledWith(
       'notebook.runAssistant',
       { action: 'ask', lectureId: 'lec_1', question: 'Summarize Dijkstra' },
+      { timeoutMs: 95_000 },
     );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(94_000);
+    });
+    expect(askResolved).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    const askReply = await askPromise;
+    expect(askReply.ok).toBe(false);
+
+    // 4. local assistant actions (e.g. clearQa) retain default 30_000ms timeout without override
+    const clearQaPromise = capturedFacet!.runAssistant({
+      action: 'clearQa',
+      lectureId: 'lec_1',
+    });
+    expect(submitSpy).toHaveBeenLastCalledWith('notebook.runAssistant', {
+      action: 'clearQa',
+      lectureId: 'lec_1',
+    });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    const askReply = await askPromise;
-    expect(askReply.ok).toBe(false);
+    const clearQaReply = await clearQaPromise;
+    expect(clearQaReply.ok).toBe(false);
   });
 });

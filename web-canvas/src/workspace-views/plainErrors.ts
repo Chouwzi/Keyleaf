@@ -51,7 +51,7 @@ export function sanitizePlainError(
     /\b(401|403)\b/.test(lower) ||
     lower.includes('unauthorized') ||
     lower.includes('forbidden') ||
-    /invalid.*key/.test(lower) ||
+    (lower.includes('invalid') && lower.includes('key')) ||
     lower.includes('authentication')
   ) {
     return 'Invalid access key.';
