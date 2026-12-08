@@ -85,6 +85,52 @@ body {
   background-color: var(--bg-canvas);
 }
 
+.vn-sp-preferences {
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.vn-sp-preferences > summary {
+  min-height: 44px;
+  padding: 11px 0;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.vn-sp-preferences form {
+  display: grid;
+  gap: 6px;
+  padding: 0 0 12px;
+}
+
+.vn-sp-preferences input {
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.vn-sp-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vn-sp-settings-actions [aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+#vn-workspace-feedback {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
 .vn-sp-header {
   display: flex;
   align-items: center;

@@ -112,6 +112,11 @@ function createFakeElement(tagName, attrs = {}, children = [], text = '') {
     children: [...children],
     parentElement: null,
     _text: text,
+    getClientRects() { return [{ width: 100, height: 20 }]; },
+    contains(node) {
+      for (let cursor = node; cursor; cursor = cursor.parentElement) if (cursor === this) return true;
+      return false;
+    },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(this.attributes, name)
         ? this.attributes[name]
@@ -194,6 +199,13 @@ function matchesSingleSelector(el, rawSel) {
   if (attrEq) {
     return el.getAttribute(attrEq[1]) === attrEq[2];
   }
+  const attrPart = sel.match(/^\[([a-z0-9-]+)([\*$^])="([^"]+)"\]$/i);
+  if (attrPart) {
+    const value = el.getAttribute(attrPart[1]) ?? '';
+    if (attrPart[2] === '$') return value.endsWith(attrPart[3]);
+    if (attrPart[2] === '^') return value.startsWith(attrPart[3]);
+    return value.includes(attrPart[3]);
+  }
   const attrExists = sel.match(/^\[([a-z0-9-]+)\]$/i);
   if (attrExists) {
     return el.getAttribute(attrExists[1]) !== null;
@@ -214,7 +226,7 @@ async function main() {
 
   await runTest('Manifest V3 schema, permissions, host permissions, and referenced assets', () => {
     assert.equal(manifest.manifest_version, 3);
-    assert.equal(manifest.name, 'Keyleaf for Google Meet');
+    assert.equal(manifest.name, 'Keyleaf for Meetings');
     assert.equal(manifest.short_name, 'Keyleaf');
     assert.equal(manifest.action?.default_title, 'Open Keyleaf');
 
@@ -230,8 +242,8 @@ async function main() {
       'Missing Google Meet host permission',
     );
     assert.ok(
-      manifest.host_permissions.includes('http://127.0.0.1:5173/*'),
-      'Missing 127.0.0.1:5173 host permission',
+      manifest.host_permissions.includes('http://127.0.0.1/*'),
+      'Missing loopback host permission',
     );
 
     assert.equal(manifest.background?.service_worker, 'background.js');
@@ -245,8 +257,16 @@ async function main() {
     assert.ok(meetCs.matches.includes('https://meet.google.com/*'));
     assert.ok(meetCs.js.includes('meet-content.js'));
     assert.ok(meetCs.css.includes('meet-content.css'));
-    for (const rel of [...meetCs.js, ...meetCs.css]) {
-      assert.ok(fs.existsSync(path.join(__dirname, rel)), `Missing content script file: ${rel}`);
+    const otherMeetings = manifest.content_scripts.find((entry) => entry.js.includes('meeting-captions.js'));
+    assert.deepEqual(otherMeetings?.matches, [
+      'https://*.zoom.us/wc/*', 'https://teams.microsoft.com/*', 'https://teams.live.com/*', 'https://teams.cloud.microsoft/*',
+    ]);
+    assert.ok(![...manifest.host_permissions, ...manifest.content_scripts.flatMap(({ matches }) => matches)]
+      .some((pattern) => pattern === '<all_urls>' || /^https?:\/\/\*\//.test(pattern)));
+    for (const content of manifest.content_scripts) {
+      for (const rel of [...content.js, ...(content.css ?? [])]) {
+        assert.ok(fs.existsSync(path.join(__dirname, rel)), `Missing content script file: ${rel}`);
+      }
     }
 
     for (const size of [16, 32, 48, 128]) {
@@ -267,6 +287,7 @@ async function main() {
     const scripts = [
       'background.js',
       'meet-content.js',
+      'meeting-captions.js',
       'sidepanel.js',
       'scripts/generate-icons.mjs',
       'extension.test.mjs',
@@ -283,6 +304,7 @@ async function main() {
       'manifest.json',
       'background.js',
       'meet-content.js',
+      'meeting-captions.js',
       'meet-content.css',
       'sidepanel.html',
       'sidepanel.css',
@@ -487,6 +509,26 @@ async function main() {
     assert.ok(broadcasted.some((m) => m.type === 'MEET_CAPTION_LINE'));
     assert.ok(sessionMem.keyleaf_meet_state_v1, 'Expected session state written under keyleaf_meet_state_v1');
 
+    const request = (message, id, windowId = 5) => new Promise((resolve) => {
+      controller.handleRuntimeMessage(message, id ? { tab: { id, windowId } } : {}, resolve);
+    });
+    const teamLine = { type: 'MEET_CAPTION_LINE', provider: 'teams', line: { lineId: 'teams-1', speaker: 'An', text: 'Meeting update' } };
+    const [teamsJoined, teamsCaption] = await Promise.all([
+      request({ type: 'MEET_CALL_STATUS', inCall: true, provider: 'teams' }, 88, 6),
+      request(teamLine, 88, 6),
+    ]);
+    assert.equal(teamsJoined.ok, true);
+    assert.equal(teamsCaption.stored, true);
+    assert.equal((await request(teamLine, 77)).stored, false);
+    await request({ type: 'MEET_CALL_STATUS', inCall: false, provider: 'meet' }, 77);
+    const teamsState = await request({ type: 'GET_MEET_STATE' });
+    assert.equal(teamsState.callStatus.provider, 'teams');
+    assert.equal(teamsState.callStatus.inCall, true);
+    assert.equal(teamsState.callStatus.windowId, 6);
+    assert.deepEqual(Array.from(teamsState.captions, (entry) => entry.speaker), ['An']);
+    await request({ type: 'MEET_CALL_STATUS', inCall: false, provider: 'teams' }, 88, 6);
+    assert.equal((await request(teamLine, 88, 6)).stored, false);
+
     // 3. One-time legacy storage read-fallback migrates voicenote_meet_state_v1 -> keyleaf_meet_state_v1
     const legacySessionMem = {
       voicenote_meet_state_v1: {
@@ -605,12 +647,60 @@ async function main() {
     assert.equal(secondScan.turns[0].text, 'Let us check convergence on step two and three.');
   });
 
-  await runTest('Side panel controller targets http://127.0.0.1:5173/?live=1&meet=1 and probes health safely', async () => {
+  await runTest('Zoom and Teams readers select active caption regions, attribute speakers and keep one line per revision', async () => {
+    const vmContext = { setTimeout, clearTimeout, setInterval, clearInterval };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'meeting-captions.js'), 'utf8'), vmContext);
+    const readers = vmContext.__KeyleafMeetingReaders;
+    const el = createFakeElement;
+    const zoom = new URL('https://app.zoom.us/wc/join/123456789');
+    assert.equal(readers.identifyPlatform(zoom), 'zoom');
+    assert.equal(readers.identifyPlatform(new URL('https://zoom.us/account')), null);
+    assert.equal(readers.identifyPlatform(new URL('https://zoom.us.example.test/wc/join/123456789')), null);
+    assert.equal(readers.identifyPlatform(new URL('https://teams.live.com/v2')), 'teams');
+    const spoken = el('span', { class: 'lt-full-transcript__message' }, [], 'Zoom caption');
+    const region = el('section', { class: 'lt-full-transcript__list' }, [el('div', {}, [
+      el('span', { class: 'lt-full-transcript__display-name' }, [], 'Minh'), spoken,
+    ])]);
+    const zoomDoc = el('main', {}, [el('button', { class: 'footer__leave-btn' }), region]);
+    zoomDoc.documentElement = zoomDoc;
+    const messages = [];
+    let rescan;
+    const stop = readers.observeMeeting(zoomDoc, zoom, (message) => messages.push(message), class {
+      constructor(callback) { rescan = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    try {
+      assert.equal(messages[0].provider, 'zoom');
+      assert.equal(messages[0].inCall, true);
+      assert.equal(messages[1].line.speaker, 'Minh');
+      spoken._text = 'Zoom caption revised';
+      rescan();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(messages[2].line.lineId, messages[1].line.lineId);
+      assert.equal(messages[2].line.text, 'Zoom caption revised');
+    } finally { stop(); }
+
+    const teamRow = el('div', {}, [el('span', { 'data-tid': 'author' }, [], 'An'),
+      el('div', { 'data-tid': 'closed-caption-message' }, [el('span', { 'data-tid': 'closed-caption-text' }, [], 'Teams caption')])]);
+    const teamsRegion = el('div', { 'data-tid': 'closed-caption-v2-window-wrapper' }, [teamRow]);
+    const teams = new URL('https://teams.cloud.microsoft/v2');
+    const inactive = el('main', {}, [teamsRegion]);
+    assert.equal(readers.readMeeting(inactive, teams, 'teams').lines.length, 0);
+    const active = el('main', {}, [el('button', { id: 'hangup-button' }), teamsRegion]);
+    const result = readers.readMeeting(active, teams, 'teams');
+    assert.equal(result.lines.length, 1);
+    assert.equal(result.lines[0].speaker, 'An');
+    assert.equal(result.lines[0].text, 'Teams caption');
+  });
+
+  await runTest('Side panel defaults to localhost, validates workspace addresses and probes local health safely', async () => {
     const spCode = fs.readFileSync(path.join(__dirname, 'sidepanel.js'), 'utf8');
     const sandbox = {
       globalThis: {},
       console,
       Date,
+      URL,
       AbortController,
       setTimeout,
       clearTimeout,
@@ -625,7 +715,17 @@ async function main() {
     vm.runInNewContext(spCode, sandbox);
 
     const sp = sandbox.__KeyleafSidePanelInternals;
-    assert.equal(sp.WORKSPACE_URL, 'http://127.0.0.1:5173/?live=1&meet=1');
+    assert.equal(sp.DEFAULT_WORKSPACE_ADDRESS, 'http://127.0.0.1:5173');
+    const local = sp.readWorkspaceTarget(sp.DEFAULT_WORKSPACE_ADDRESS);
+    assert.equal(local.url, 'http://127.0.0.1:5173/?live=1&meet=1');
+    assert.equal(local.probeLocally, true);
+    const hosted = sp.readWorkspaceTarget('https://keyleaf.example/notes?lang=vi#navigation');
+    assert.equal(hosted.url, 'https://keyleaf.example/notes?lang=vi&live=1&meet=1');
+    assert.equal(hosted.origin, 'https://keyleaf.example');
+    assert.equal(hosted.probeLocally, false);
+    for (const unsafe of ['file:///tmp/a', 'http://keyleaf.example/', 'https://user:secret@keyleaf.example/', 'https://github.com/Chouwzi/Keyleaf.git']) {
+      assert.equal(sp.readWorkspaceTarget(unsafe), null);
+    }
     assert.equal(sp.THEME_STORAGE_KEY, 'keyleaf_sidepanel_theme_v1');
     assert.equal(sp.LEGACY_THEME_STORAGE_KEY, 'voicenote_sidepanel_theme_v1');
     assert.ok(spCode.includes("source: 'keyleaf-meet-extension'"));
@@ -643,12 +743,17 @@ async function main() {
     });
     assert.equal(primaryTheme, 'light');
 
-    const okResult = await sp.probeWorkspaceReachable(async () => ({ ok: true }));
+    const okResult = await sp.probeWorkspaceReachable(async (url, options) => {
+      assert.equal(url, local.url);
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.redirect, 'error');
+      return { ok: true };
+    }, local.url);
     assert.equal(okResult, true);
 
     const offlineResult = await sp.probeWorkspaceReachable(async () => {
       throw new Error('ECONNREFUSED');
-    });
+    }, local.url);
     assert.equal(offlineResult, false);
   });
 

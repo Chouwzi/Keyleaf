@@ -1,0 +1,143 @@
+(() => {
+  'use strict';
+
+  const platforms = {
+    teams: {
+      regions: '[data-tid="closed-caption-v2-window-wrapper"], [data-tid="closed-captions-renderer"], [data-tid="closed-caption-renderer-wrapper"], [data-tid*="closed-caption"][role="log"]',
+      text: '[data-tid="closed-caption-text"], [data-tid="closed-caption-message"]',
+      name: '[data-tid="author"], [data-tid="closed-caption-author"]',
+      leave: '#hangup-button, [data-tid="hangup-main-btn"], [data-tid="call-hangup"], [data-tid="hangup-button"]',
+      title: '[data-tid="call-title"], [data-tid="meeting-title"]',
+    },
+    zoom: {
+      regions: '.lt-full-transcript__list, [role="list"][aria-label*="transcript" i]',
+      overlay: '#live-transcription-subtitle, .live-transcription-subtitle__box',
+      activeSpeaker: '.speaker-active-container__video-frame .video-avatar__avatar-name, .speaker-bar-container__video-frame--active .video-avatar__avatar-name',
+      text: '[class*="__message"], [class*="__text"], [class*="caption-text"], [class*="subtitle-text"]',
+      name: '[class*="speaker-name"], [class*="display-name"], [class$="__name"]',
+      leave: '.footer__leave-btn, .footer-button__leave-btn, [class*="leave-meeting"] button',
+      title: '.meeting-info-container__topic, [class*="meeting-topic"]',
+    },
+  };
+
+  function identifyPlatform(location) {
+    const { hostname, pathname } = location;
+    if ((hostname === 'zoom.us' || hostname.endsWith('.zoom.us')) && /^\/wc\/(?:join\/)?\d+(?:\/|$)/.test(pathname)) return 'zoom';
+    if (['teams.microsoft.com', 'teams.live.com', 'teams.cloud.microsoft'].includes(hostname)) return 'teams';
+    return null;
+  }
+
+  function readText(element) {
+    return element?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  }
+
+  function isVisible(element) {
+    return Boolean(element && !element.closest('[hidden], [aria-hidden="true"]') && element.getClientRects().length);
+  }
+
+  function readMeeting(doc, location, kind) {
+    const platform = platforms[kind];
+    if (!platform) return { inCall: false, callCode: '', callTitle: '', captionsEnabled: false, lines: [] };
+    const firstVisible = (selector) => selector && [...doc.querySelectorAll(selector)].find(isVisible);
+    const inCall = Boolean(firstVisible(platform.leave + ', button[aria-label="Leave meeting" i], button[aria-label="Leave call" i], button[aria-label="Rời khỏi cuộc gọi" i]'));
+    const transcript = inCall && firstVisible(platform.regions);
+    const overlay = inCall && !transcript && firstVisible(platform.overlay);
+    const region = transcript || overlay;
+    const candidates = region ? [...region.querySelectorAll(platform.text)].filter((element) =>
+      isVisible(element) && !element.querySelector(platform.text)) : [];
+    if (overlay && candidates.length === 0) {
+      const items = [...overlay.querySelectorAll('.live-transcription-subtitle__item')].filter(isVisible);
+      candidates.push(...(items.length ? items : [overlay]));
+    }
+
+    const lastCaption = candidates.at(-1);
+    const lines = candidates.slice(-30).map((element) => {
+      let row = element.parentElement;
+      let author = null;
+      while (row && row !== region) {
+        if (candidates.some((other) => other !== element && row.contains(other))) break;
+        author = row.querySelector(platform.name);
+        if (author) break;
+        row = row.parentElement;
+      }
+      const namedSpeaker = readText(author);
+      const inferred = overlay && element === lastCaption && platform.activeSpeaker && readText(firstVisible(platform.activeSpeaker));
+      return { element, speaker: namedSpeaker || inferred || 'Speaker', inferred: !namedSpeaker, overlay: Boolean(overlay), text: readText(element) };
+    }).filter(({ text }) => text);
+
+    return {
+      inCall,
+      callCode: kind === 'zoom' ? location.pathname.match(/\d{6,}/)?.[0] ?? '' : '',
+      callTitle: inCall ? readText(doc.querySelector(platform.title)) : '',
+      captionsEnabled: Boolean(region),
+      lines,
+    };
+  }
+
+  function observeMeeting(doc, location, send, Observer) {
+    const prefix = Math.random().toString(36).slice(2, 9);
+    let previousStatus = '';
+    let counter = 0;
+    let activeLines = new WeakMap();
+    let timer;
+    let lastHref = location.href;
+
+    function continuesCaption(previous, text) {
+      return previous.startsWith(text) || text.startsWith(previous) ||
+        previous.split(' ', 2).join(' ') === text.split(' ', 2).join(' ');
+    }
+
+    function scan() {
+      const provider = identifyPlatform(location);
+      const { lines, ...status } = readMeeting(doc, location, provider);
+      const nextStatus = JSON.stringify([provider, status]);
+      if (previousStatus !== nextStatus) {
+        previousStatus = nextStatus;
+        send({ type: 'MEET_CALL_STATUS', provider, ...status });
+      }
+      const nextLines = new WeakMap();
+      for (const { element, speaker: currentSpeaker, text, inferred, overlay } of lines) {
+        const previous = activeLines.get(element);
+        const continuing = previous && (!overlay || continuesCaption(previous.text, text));
+        const speaker = inferred && continuing ? previous.speaker : currentSpeaker;
+        const lineId = continuing && previous.speaker === speaker ? previous.lineId : `${provider}-${prefix}-${++counter}`;
+        nextLines.set(element, { lineId, speaker, text });
+        if (previous?.text === text && previous.lineId === lineId) continue;
+        send({ type: 'MEET_CAPTION_LINE', provider, line: { lineId, speaker, text, timestampMs: Date.now(), callCode: status.callCode } });
+      }
+      activeLines = nextLines;
+    }
+
+    const observer = new Observer(() => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = undefined; scan(); }, 150);
+    });
+    observer.observe(doc.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-hidden'] });
+    const routeTimer = setInterval(() => {
+      if (lastHref === location.href) return;
+      lastHref = location.href;
+      scan();
+    }, 1000);
+    const onVisibility = () => {
+      if (doc.hidden) return;
+      previousStatus = '';
+      scan();
+    };
+    doc.addEventListener?.('visibilitychange', onVisibility);
+    scan();
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+      clearInterval(routeTimer);
+      doc.removeEventListener?.('visibilitychange', onVisibility);
+    };
+  }
+
+  globalThis.__KeyleafMeetingReaders = { identifyPlatform, readMeeting, observeMeeting };
+  if (typeof document !== 'undefined' && globalThis.chrome?.runtime?.sendMessage) {
+    const stop = observeMeeting(document, location, (data) => {
+      try { chrome.runtime.sendMessage(data).catch(() => {}); } catch { /* Extension reloaded. */ }
+    }, MutationObserver);
+    window.addEventListener('pagehide', (event) => { if (!event.persisted) stop(); });
+  }
+})();

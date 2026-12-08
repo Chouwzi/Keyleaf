@@ -11,16 +11,22 @@
     return value.replace(/\s+/g, ' ').trim().slice(0, maxLen);
   }
 
+  function meetingProvider(value) {
+    return value === 'zoom' || value === 'teams' ? value : 'meet';
+  }
+
   function createBackgroundController(chromeApi) {
+    let hydration;
     const state = {
-      hydrated: false,
       callStatus: {
         inCall: false,
         captionsEnabled: false,
         panelOpened: false,
         callCode: '',
         callTitle: '',
+        provider: 'meet',
         tabId: null,
+        windowId: null,
         updatedAt: 0,
       },
       captions: [],
@@ -33,9 +39,12 @@
       return null;
     }
 
-    async function hydrateIfNeeded() {
-      if (state.hydrated) return;
-      state.hydrated = true;
+    function hydrateIfNeeded() {
+      hydration ??= loadSnapshot();
+      return hydration;
+    }
+
+    async function loadSnapshot() {
       const store = getSessionArea();
       if (!store || typeof store.get !== 'function') return;
       try {
@@ -95,6 +104,16 @@
       } catch {
         // Receiving end may not be open yet; safe to ignore.
       }
+    }
+
+    function clearForNewMeeting(tabId, provider, code) {
+      const previous = state.callStatus;
+      if (previous.inCall && previous.tabId === tabId && previous.provider === provider &&
+          (!code || !previous.callCode || code === previous.callCode)) return;
+      if (previous.inCall) broadcastToExtensionViews({ type: 'MEET_STATUS_SYNC', callStatus: { ...previous, inCall: false } });
+      state.captions = [];
+      state.callStatus = { ...previous, panelOpened: previous.tabId === tabId && previous.panelOpened };
+      broadcastToExtensionViews({ type: 'MEET_CAPTIONS_CLEARED' });
     }
 
     function configureSidePanelBehavior() {
@@ -204,20 +223,21 @@
       }
 
       const callCode = sanitizeText(message.callCode, 40);
-      const callTitle = sanitizeText(message.callTitle, 120);
-      state.callStatus = {
-        ...state.callStatus,
-        inCall: true,
-        panelOpened: true,
-        callCode: callCode || state.callStatus.callCode,
-        callTitle: callTitle || state.callStatus.callTitle,
-        tabId: tabId ?? state.callStatus.tabId,
-        updatedAt: Date.now(),
-      };
-      persistSnapshot();
-
       Promise.resolve(openPromise)
-        .then(() => {
+        .then(async () => {
+          await hydrateIfNeeded();
+          const provider = meetingProvider(message.provider);
+          const sameMeeting = state.callStatus.inCall && state.callStatus.tabId === tabId && state.callStatus.provider === provider &&
+            (!callCode || state.callStatus.callCode === callCode);
+          clearForNewMeeting(tabId, provider, callCode);
+          state.callStatus = {
+            ...state.callStatus, provider, inCall: message.inCall !== false, panelOpened: true,
+            captionsEnabled: sameMeeting && state.callStatus.captionsEnabled,
+            callCode: callCode || (sameMeeting ? state.callStatus.callCode : ''),
+            callTitle: sanitizeText(message.callTitle, 120) || (sameMeeting ? state.callStatus.callTitle : ''),
+            tabId, windowId, updatedAt: Date.now(),
+          };
+          persistSnapshot();
           broadcastToExtensionViews({
             type: 'MEET_STATUS_SYNC',
             callStatus: { ...state.callStatus },
@@ -245,6 +265,11 @@
           sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
         const rawPayload = message.line && typeof message.line === 'object' ? message.line : message;
         void hydrateIfNeeded().then(() => {
+          if (senderTabId === null || !state.callStatus.inCall || state.callStatus.tabId !== senderTabId ||
+              state.callStatus.provider !== meetingProvider(message.provider)) {
+            sendResponse({ ok: true, stored: false });
+            return;
+          }
           const updated = upsertCaptionLine(rawPayload, senderTabId);
           if (updated) {
             broadcastToExtensionViews({
@@ -262,16 +287,27 @@
         const senderTabId =
           sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
         void hydrateIfNeeded().then(() => {
+          const inCall = Boolean(message.inCall);
+          const otherTab = state.callStatus.tabId !== senderTabId;
+          if (senderTabId === null || (otherTab && (!inCall || (state.callStatus.inCall && sender.tab.active === false)))) {
+            sendResponse({ ok: true, panelOpened: false });
+            return;
+          }
+          const provider = meetingProvider(message.provider);
+          const callCode = sanitizeText(message.callCode, 40);
+          if (inCall) clearForNewMeeting(senderTabId, provider, callCode);
           state.callStatus = {
             ...state.callStatus,
-            inCall: Boolean(message.inCall),
+            inCall,
             captionsEnabled:
               typeof message.captionsEnabled === 'boolean'
                 ? message.captionsEnabled
                 : state.callStatus.captionsEnabled,
-            callCode: sanitizeText(message.callCode, 40) || state.callStatus.callCode,
-            callTitle: sanitizeText(message.callTitle, 120) || state.callStatus.callTitle,
+            provider,
+            callCode,
+            callTitle: sanitizeText(message.callTitle, 120),
             tabId: senderTabId ?? state.callStatus.tabId,
+            windowId: sender.tab.windowId ?? null,
             updatedAt: Date.now(),
           };
           persistSnapshot();
@@ -297,6 +333,10 @@
 
       if (message.type === 'CLEAR_MEET_CAPTIONS') {
         void hydrateIfNeeded().then(() => {
+          if (state.callStatus.windowId !== null && message.windowId !== state.callStatus.windowId) {
+            sendResponse({ ok: false });
+            return;
+          }
           state.captions = [];
           persistSnapshot();
           broadcastToExtensionViews({
@@ -328,6 +368,18 @@
           chromeApi.runtime.onMessage.addListener(handleRuntimeMessage);
         }
       }
+      const endMeeting = (tabId) => {
+        void hydrateIfNeeded().then(() => {
+          if (state.callStatus.tabId !== tabId || !state.callStatus.inCall) return;
+          state.callStatus = { ...state.callStatus, inCall: false, captionsEnabled: false, panelOpened: false, tabId: null, updatedAt: Date.now() };
+          persistSnapshot();
+          broadcastToExtensionViews({ type: 'MEET_STATUS_SYNC', callStatus: { ...state.callStatus } });
+        });
+      };
+      chromeApi?.tabs?.onRemoved?.addListener(endMeeting);
+      chromeApi?.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+        if (changeInfo.status === 'loading') endMeeting(tabId);
+      });
     }
 
     return {

@@ -280,6 +280,8 @@
 
     let panelOpenedInSession = false;
     let captionsActive = false;
+    let captionEvidence = false;
+    let joinedCall = false;
     let minimized = false;
     let posTop = 16;
     let posRight = 16;
@@ -459,6 +461,7 @@
       sendRuntimeMessage(
         {
           type: 'OPEN_SIDE_PANEL',
+          inCall: hasJoinedCall(),
           callCode,
           callTitle,
         },
@@ -554,6 +557,11 @@
       applyPosition(posTop, posRight);
     });
 
+    function hasJoinedCall() {
+      const leave = document.querySelector('button[aria-label*="Leave call" i], button[data-tooltip*="Leave call" i], button[aria-label*="Rời khỏi cuộc gọi" i]');
+      return Boolean(leave?.getClientRects().length || (captionsActive && captionEvidence));
+    }
+
     function syncSessionVisibility() {
       const active = isActiveMeetSession(window.location, document);
       root.hidden = !active;
@@ -563,10 +571,11 @@
       }
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
+      joinedCall = active && hasJoinedCall();
       sendRuntimeMessage(
         {
           type: 'MEET_CALL_STATUS',
-          inCall: active,
+          inCall: joinedCall,
           captionsEnabled: captionsActive,
           callCode,
           callTitle,
@@ -586,9 +595,14 @@
       if (root.hidden) return;
       const result = extractCaptionTurnsFromRoot(document, turnIdMap, nextIdCounter);
       const nextActive = result.regionsFound;
-      if (nextActive !== captionsActive) {
+      const captionsChanged = nextActive !== captionsActive;
+      captionEvidence = nextActive && (captionEvidence || result.turns.length > 0);
+      if (captionsChanged) {
         captionsActive = nextActive;
         renderSubstatus();
+      }
+      if (captionsChanged || joinedCall !== hasJoinedCall()) {
+        syncSessionVisibility();
       }
       if (result.turns.length === 0) return;
 
@@ -646,13 +660,18 @@
     setInterval(() => {
       if (window.location.href !== lastHref) {
         lastHref = window.location.href;
+        captionsActive = false;
+        captionEvidence = false;
         syncSessionVisibility();
       } else if (root.hidden && isActiveMeetSession(window.location, document)) {
+        syncSessionVisibility();
+      } else if (!root.hidden && joinedCall !== hasJoinedCall()) {
         syncSessionVisibility();
       }
     }, 1200);
 
     window.addEventListener('popstate', syncSessionVisibility);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSessionVisibility(); });
     applyPosition(posTop, posRight);
     syncSessionVisibility();
     scanCaptionsNow();
