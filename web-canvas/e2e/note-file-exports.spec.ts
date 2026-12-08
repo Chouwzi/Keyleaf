@@ -22,24 +22,49 @@ test('downloads structured Word notes and waits for a saved transcript before ex
   await page.goto('/?live=1');
   await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
   const dialog = page.getByRole('dialog', { name: /^Export & Share/ });
+  const saveButtonHeight = (await dialog.getByRole('button', { name: 'Save Note File' }).boundingBox())!.height;
   for (const type of ['vtt', 'srt']) {
     await dialog.getByRole('radio', { name: new RegExp(`Captions \\(\\.${type}\\)`) }).click();
-    await expect(dialog.getByRole('button', { name: 'Download Captions' })).toBeDisabled();
+    const captions = dialog.getByRole('button', { name: 'Download Captions' });
+    await expect(captions).toBeDisabled();
+    expect((await captions.boundingBox())!.height).toBeCloseTo(saveButtonHeight);
   }
 
-  await dialog.getByRole('radio', { name: /Word \(\.docx\)/ }).click();
-  const [download] = await Promise.all([
-    page.waitForEvent('download'), dialog.getByRole('button', { name: 'Download Word' }).click(),
-  ]);
-  expect(download.suggestedFilename()).toBe('study-session.docx');
-  const bytes = await readFile((await download.path())!);
-  expect(bytes.readUInt32LE(0)).toBe(0x04034b50);
-  const content = bytes.toString('utf8');
+  const word = dialog.getByRole('radio', { name: /Word \(\.docx\)/ });
+  const downloadWord = async () => {
+    const [download] = await Promise.all([
+      page.waitForEvent('download'), dialog.getByRole('button', { name: 'Download Word' }).click(),
+    ]);
+    expect(download.suggestedFilename()).toBe('study-session.docx');
+    const bytes = await readFile((await download.path())!);
+    expect(bytes.readUInt32LE(0)).toBe(0x04034b50);
+    const document = bytes.toString('utf8').match(/<w:document[\s\S]*?<\/w:document>/)?.[0];
+    expect(document).toBeDefined();
+    return document!;
+  };
+
+  await word.click();
+  const wordButtonHeight = (await dialog.getByRole('button', { name: 'Download Word' }).boundingBox())!.height;
+  expect(wordButtonHeight).toBeCloseTo(saveButtonHeight);
+  const content = await downloadWord();
   expect(content).toContain('<w:pStyle w:val="Heading2"/>');
   expect(content).toContain('Bài ôn tập');
   expect(content).toContain('<w:numPr>');
   expect(content).toContain('<w:tbl>');
   expect(content).toContain('Kết quả');
+
+  await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+  await word.click();
+  const outline = dialog.getByRole('switch', { name: 'Include headings & outline' });
+  await expect(outline).toHaveAttribute('aria-checked', 'true');
+  await outline.click();
+  await expect(outline).toHaveAttribute('aria-checked', 'false');
+  const withoutOutline = await downloadWord();
+  expect(withoutOutline).toContain('Study Session');
+  expect(withoutOutline).not.toContain('<w:pStyle w:val="Heading2"/>');
+  expect(withoutOutline).not.toContain('Bài ôn tập');
+  expect(withoutOutline).toContain('<w:numPr>');
+  expect(withoutOutline).toContain('<w:tbl>');
 });
 
 test('waits for audio permission before reporting a successful recording', async ({ page }) => {

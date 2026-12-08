@@ -17,6 +17,7 @@ import {
   formatLecturePlainText,
   formatLecturePrintableHtml,
   formatTranscriptSubtitles,
+  hasExportableTranscriptCues,
   toSafeExportFilename,
   type LectureExportOptions,
   type TranscriptCue,
@@ -247,6 +248,8 @@ export function ExportShareModal({
   const subtitleContent = useMemo(() => subtitleFormat && subtitleCues
     ? formatTranscriptSubtitles(subtitleCues, subtitleFormat) : null, [subtitleFormat, subtitleCues]);
 
+  const hasSubtitles = useMemo(() => hasExportableTranscriptCues(subtitleCues ?? []), [subtitleCues]);
+
   const formatOptions = useMemo<ReadonlyArray<FormatOption>>(
     () => [
       {
@@ -280,14 +283,14 @@ export function ExportShareModal({
       },
       {
         id: 'vtt', badge: 'VTT', name: 'Captions (.vtt)',
-        description: subtitleCues?.length ? 'Timed captions for web players' : 'Needs a saved transcript',
+        description: hasSubtitles ? 'Timed captions for web players' : 'Needs a saved transcript',
       },
       {
         id: 'srt', badge: 'SRT', name: 'Captions (.srt)',
-        description: subtitleCues?.length ? 'Timed captions for media players' : 'Needs a saved transcript',
+        description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
       },
     ],
-    [hasSavedAudio, lecture?.durationMs, subtitleCues?.length],
+    [hasSavedAudio, lecture?.durationMs, hasSubtitles],
   );
 
   const shareUrl = useMemo(() => buildLocalShareUrl(course, lecture), [course, lecture]);
@@ -444,7 +447,7 @@ export function ExportShareModal({
     const filename = toSafeExportFilename(lecture.title, format);
     let saved = false;
     try {
-      const content = format === 'docx' ? formatLectureDocx(lecture, blocks, options) : subtitleContent!;
+      const content = format === 'docx' ? formatLectureDocx(lecture, effectiveBlocks, options) : subtitleContent!;
       const mimeType = format === 'docx' ? WORD_DOCUMENT_MIME : format === 'vtt' ? 'text/vtt;charset=utf-8' : 'application/x-subrip;charset=utf-8';
       saved = triggerBrowserFileDownload(content, filename, mimeType);
     } catch {
@@ -452,7 +455,7 @@ export function ExportShareModal({
     }
     pushToast({ kind: saved ? 'success' : 'error', title: saved ? 'Export ready' : 'Could not export this file', description: filename });
     if (saved) onClose();
-  }, [lecture, blocks, options, selectedFormat, subtitleFormat, subtitleContent, pushToast, onClose]);
+  }, [lecture, effectiveBlocks, options, selectedFormat, subtitleFormat, subtitleContent, pushToast, onClose]);
 
   const handleDownloadAudio = useCallback(async () => {
     if (!lecture) return;
@@ -635,7 +638,7 @@ export function ExportShareModal({
     }
     if (selectedFormat === 'docx' || subtitleFormat) {
       return (
-        <CustomButton variant="primary" visualSize="md" className={mobileClass} pillClassName={mobilePillClass}
+        <CustomButton variant="primary" visualSize={isCompact ? undefined : 'md'} className={mobileClass} pillClassName={mobilePillClass}
           disabled={!lecture || (subtitleFormat !== null && !subtitleContent)} onClick={handleDownloadDocument}>
           <Icon name="download" size={15} />
           <span>{selectedFormat === 'docx' ? 'Download Word' : 'Download Captions'}</span>

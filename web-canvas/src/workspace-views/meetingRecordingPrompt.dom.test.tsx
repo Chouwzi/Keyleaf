@@ -62,6 +62,8 @@ it('offers one recording action for a trusted meeting and only starts capture af
     send(status(true));
     expect(recordButton()).toBeUndefined();
     send(status(false));
+    send({ source, type: 'MEET_CAPTION_LINE', line: { text: 'Delayed caption', callCode: 'meeting-1' } });
+    expect(recordButton()).toBeUndefined();
     render(true, false);
     send(status(true));
     expect(recordButton()).toBeUndefined();

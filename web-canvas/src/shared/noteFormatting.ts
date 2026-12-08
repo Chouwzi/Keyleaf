@@ -1670,15 +1670,18 @@ export function formatLectureDocx(
       }
       case 'bullet':
       case 'numbered': {
+        const items = raw.split(/\r?\n/).map((line) => ({
+          text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '')).trim(),
+          level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
+        })).filter((item) => item.text);
+        if (items.length === 0) break;
         if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
-        const lines = raw.split(/\r?\n/).filter((line) => line.trim());
-        sections.push({
-          kind: 'list', ordered: block.type === 'numbered',
-          items: lines.map((line) => ({
-            text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')),
-            level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
-          })),
-        });
+        sections.push({ kind: 'list', ordered: block.type === 'numbered', items });
+        break;
+      }
+      case 'math': {
+        const expression = raw.trim().replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+        if (expression) sections.push({ kind: 'paragraph', text: [timestamp, expression].filter(Boolean).join('  ') });
         break;
       }
       case 'callout':
@@ -1715,20 +1718,39 @@ export interface TranscriptCue {
   text: string;
 }
 
+function normalizeSubtitleText(text: string): string {
+  return text.replace(EXPORT_CONTROL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeSubtitleCue(cue: TranscriptCue) {
+  const start = Math.floor(cue.startMs);
+  const end = Math.floor(cue.endMs);
+  const text = normalizeSubtitleText(cue.text);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || !text) return null;
+  return { start, end, text };
+}
+
+export function hasExportableTranscriptCues(cues: readonly TranscriptCue[]): boolean {
+  return cues.some((cue) => normalizeSubtitleCue(cue) !== null);
+}
+
 export function formatTranscriptSubtitles(cues: readonly TranscriptCue[], format: 'vtt' | 'srt'): string | null {
   const unit = format === 'vtt' ? '.' : ',';
   const timestamp = (ms: number) => {
     const fields = [Math.floor(ms / 3_600_000), Math.floor(ms / 60_000) % 60, Math.floor(ms / 1000) % 60];
     return fields.map((value) => String(value).padStart(2, '0')).join(':') + unit + String(ms % 1000).padStart(3, '0');
   };
-  const sanitize = (text: string) => text.replace(EXPORT_CONTROL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
   const entries = cues.flatMap((cue) => {
-    const start = Math.floor(cue.startMs);
-    const end = Math.floor(cue.endMs);
-    const text = sanitize(cue.text);
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || !text) return [];
-    const speaker = sanitize(cue.speaker ?? '');
-    return [{ start, end, text: (speaker ? `${speaker}: ${text}` : text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }];
+    const normalized = normalizeSubtitleCue(cue);
+    if (!normalized) return [];
+    const speaker = normalizeSubtitleText(cue.speaker ?? '');
+    const text = speaker ? `${speaker}: ${normalized.text}` : normalized.text;
+    const payload = format === 'vtt'
+      ? text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      // A word joiner keeps literal angle-bracket text from being interpreted as SubRip styling.
+      // Replace the arrow only when the cue text could be mistaken for its timing line.
+      : text.replace(/<(?=[^<>]*>)/g, '<\u2060').replace(/^(\d+:\d{2}:\d{2}[,.]\d+\s*)-->/, '$1→');
+    return [{ ...normalized, text: payload }];
   }).sort((a, b) => a.start - b.start || a.end - b.end);
   if (!entries.length) return null;
   const lines = entries.map(({ start, end, text }, index) => {
