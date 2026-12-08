@@ -7,6 +7,7 @@ import type {
   SearchHit,
 } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
+import { decodeMarkdownText } from '../shared/markdownText';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 import type { UserProfile } from './useWorkspaceStorage';
@@ -53,12 +54,13 @@ export function formatLectureShortMeta(lecture: Lecture): string {
 }
 
 export function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
+  const displayed = decodeMarkdownText(snippet);
   const trimmed = query.trim();
-  if (!trimmed) return snippet;
+  if (!trimmed) return displayed;
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const regex = new RegExp(`(${escaped})`, 'ig');
-  const parts = snippet.split(regex);
-  if (parts.length <= 1) return snippet;
+  const parts = displayed.split(regex);
+  if (parts.length <= 1) return displayed;
 
   return parts.map((part, idx) =>
     idx % 2 === 1 ? (

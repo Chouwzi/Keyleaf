@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import type { LectureFileImporter } from '../shared/fileSummary';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -57,6 +58,7 @@ export interface SubmitOptions {
 }
 
 export interface HostRuntime {
+  readonly importLectureFile?: LectureFileImporter;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -88,6 +90,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 }
 
 export class DefaultHostRuntime implements HostRuntime {
+  readonly importLectureFile?: LectureFileImporter;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -98,6 +101,9 @@ export class DefaultHostRuntime implements HostRuntime {
 
   constructor(link: HostLink, options: DefaultHostRuntimeOptions = {}) {
     this.link = link;
+    if (link instanceof BrowserLiveHostLink) {
+      this.importLectureFile = link.importLectureFile.bind(link);
+    }
     this.core = new ProjectionCore(options);
     let seq = 0;
     this.generateIntentId =

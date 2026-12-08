@@ -9,6 +9,7 @@ import type {
   NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
+import { escapeMarkdownText } from '../shared/markdownText';
 import { ToastProvider, ToastViewport } from '../ui-primitives';
 import { ExportShareModal } from './ExportShareModal';
 import { GlobalSearchModal } from './GlobalSearchModal';
@@ -195,6 +196,35 @@ afterEach(() => {
 });
 
 describe('GlobalSearchModal', () => {
+  it('shows decoded file titles and matches their original punctuation from stored hits and active notes', () => {
+    const first = 'Summary: lecture_01.pdf #topic &#95;';
+    const second = 'Active: lecture_01.pdf & outline';
+    mount(
+      <GlobalSearchModal
+        open
+        isCompact={false}
+        theme="light"
+        courses={SAMPLE_COURSES}
+        lectures={SAMPLE_LECTURES}
+        activeBlocks={[{ ...SAMPLE_BLOCKS[0]!, id: 'file-active', contentMd: escapeMarkdownText(second) }]}
+        searchQuery="lecture_01.pdf"
+        searchHits={[{ ...SAMPLE_HITS[0]!, blockId: 'file-stored', snippet: escapeMarkdownText(first) }]}
+        supportsLectureQa
+        onClose={vi.fn()}
+        onSearchChange={vi.fn()}
+        onSelectHit={vi.fn()}
+        onSelectCourse={vi.fn()}
+        onAskAiWithQuery={vi.fn()}
+        onToggleTheme={vi.fn()}
+      />,
+    );
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(first);
+    expect(dialog.textContent).toContain(second);
+    expect(Array.from(dialog.querySelectorAll('mark'), (mark) => mark.textContent))
+      .toEqual(expect.arrayContaining(['lecture_01.pdf', 'lecture_01.pdf']));
+  });
+
   it('renders PC command palette with highlighted matches, scope filter tabs, keyboard navigation, and Ask AI shortcut', () => {
     const onClose = vi.fn();
     const onSearchChange = vi.fn();
@@ -367,6 +397,36 @@ describe('GlobalSearchModal', () => {
 });
 
 describe('ExportShareModal', () => {
+  it.each(['COMPLETED', 'PAUSED', 'RECORDING'] as const)('only offers upload for completed sessions on mobile (%s)', (status) => {
+    const onOpenFileSummary = vi.fn();
+    const lecture = { ...SAMPLE_LECTURES[0]!, status };
+    mount(
+      <ExportShareModal
+        open
+        isCompact
+        course={SAMPLE_COURSES[0]!}
+        lecture={lecture}
+        blocks={SAMPLE_BLOCKS}
+        hasSavedAudio
+        onClose={vi.fn()}
+        onExportBridge={vi.fn()}
+        onOpenFileSummary={onOpenFileSummary}
+      />,
+    );
+    const buttons = Array.from(document.body.querySelectorAll('button'));
+    const upload = buttons.find((button) => button.textContent?.trim() === 'Up File and Video');
+    if (status === 'COMPLETED') {
+      const copy = buttons.find((button) => button.textContent?.trim() === 'Copy Notes');
+      expect(upload?.firstElementChild?.classList.contains('h-[42px]')).toBe(true);
+      expect(upload?.firstElementChild?.className).toBe(copy?.firstElementChild?.className);
+      act(() => { upload!.click(); });
+      expect(onOpenFileSummary).toHaveBeenCalledExactlyOnceWith(lecture);
+    } else {
+      expect(upload).toBeUndefined();
+      expect(onOpenFileSummary).not.toHaveBeenCalled();
+    }
+  });
+
   it('renders single unique Copy Notes and Save Note File buttons, radiogroup format selector, switches, and triggers real export actions + toasts', async () => {
     const onClose = vi.fn();
     const onExportBridge = vi.fn();
@@ -403,6 +463,7 @@ describe('ExportShareModal', () => {
     );
     expect(buttons.filter((b) => b.textContent?.trim() === 'Copy Notes')).toHaveLength(1);
     expect(buttons.filter((b) => b.textContent?.trim() === 'Save Note File')).toHaveLength(1);
+    expect(buttons.some((b) => b.textContent?.trim() === 'Up File and Video')).toBe(false);
 
     // Accessible format radios and export options.
     const formatRadios = Array.from(

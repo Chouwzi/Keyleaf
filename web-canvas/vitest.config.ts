@@ -4,7 +4,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     maxWorkers: 2,
-    include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'server/**/*.test.ts'],
     reporters: ['default'],
   },
 });

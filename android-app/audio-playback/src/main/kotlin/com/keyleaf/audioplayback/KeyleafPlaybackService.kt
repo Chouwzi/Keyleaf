@@ -1,5 +1,6 @@
 package com.keyleaf.audioplayback
 
+import android.app.PendingIntent
 import android.content.Intent
 import android.os.Process
 import androidx.annotation.OptIn
@@ -28,10 +29,32 @@ enum class ControllerAccessTier {
  */
 object PlaybackSessionPolicy {
     const val SESSION_ID: String = "keyleaf_lecture_playback"
+    const val SESSION_ACTIVITY_REQUEST_CODE: Int = 1004
+    const val SESSION_ACTIVITY_INTENT_FLAGS: Int =
+        Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
     const val AUDIO_USAGE: Int = C.USAGE_MEDIA
     const val AUDIO_CONTENT_TYPE: Int = C.AUDIO_CONTENT_TYPE_SPEECH
     const val HANDLE_AUDIO_FOCUS: Boolean = true
     const val HANDLE_AUDIO_BECOMING_NOISY: Boolean = true
+
+    /**
+     * Explicit, immutable [PendingIntent] flags for reopening the app from the media notification
+     * or lock screen (`FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE`; never `FLAG_MUTABLE`).
+     */
+    fun sessionActivityPendingIntentFlags(): Int =
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+    /**
+     * Validates that a resolved launch intent names an explicit component belonging to this app.
+     */
+    fun isValidExplicitLaunchComponent(
+        componentPackage: String?,
+        componentClass: String?,
+        expectedPackage: String,
+    ): Boolean =
+        expectedPackage.isNotBlank() &&
+            componentPackage == expectedPackage &&
+            !componentClass.isNullOrBlank()
 
     fun buildAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
         .setUsage(AUDIO_USAGE)
@@ -216,14 +239,42 @@ class KeyleafPlaybackService : MediaSessionService() {
             .build()
 
         mediaSession = try {
-            MediaSession.Builder(this, player)
+            val builder = MediaSession.Builder(this, player)
                 .setId(PlaybackSessionPolicy.SESSION_ID)
                 .setCallback(sessionCallback)
-                .build()
+            buildSessionActivityPendingIntent()?.let { pendingIntent ->
+                builder.setSessionActivity(pendingIntent)
+            }
+            builder.build()
         } catch (t: Throwable) {
             runCatching { player.release() }
             throw t
         }
+    }
+
+    private fun buildSessionActivityPendingIntent(): PendingIntent? {
+        val launchIntent = runCatching {
+            packageManager.getLaunchIntentForPackage(packageName)
+        }.getOrNull() ?: return null
+        val component = launchIntent.component
+        if (
+            !PlaybackSessionPolicy.isValidExplicitLaunchComponent(
+                componentPackage = component?.packageName,
+                componentClass = component?.className,
+                expectedPackage = packageName,
+            )
+        ) {
+            return null
+        }
+        launchIntent.addFlags(PlaybackSessionPolicy.SESSION_ACTIVITY_INTENT_FLAGS)
+        return runCatching {
+            PendingIntent.getActivity(
+                this,
+                PlaybackSessionPolicy.SESSION_ACTIVITY_REQUEST_CODE,
+                launchIntent,
+                PlaybackSessionPolicy.sessionActivityPendingIntentFlags(),
+            )
+        }.getOrNull()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
