@@ -1147,11 +1147,19 @@ mod tests {
         assert!(port.set_wav_recorder(Some(recorder)).is_none());
         port.start(SOURCE_ID_MIC_DEFAULT).expect("start mic");
 
-        // Pump first frame into ring buffer and verify both ring + direct poll paths record
+        // Pump first two frames into ring buffer, then push a third frame directly on the backend
+        // so both the buffered ring path and direct backend poll path are verified.
         assert_eq!(port.pump_available_frames().expect("pump"), 2);
-        assert!(port.poll_frame().expect("poll 1").is_some());
+        port.backend_mut().push_raw_frame(PcmFrame {
+            samples: vec![0.125; 960 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 60,
+        });
+        assert!(port.poll_frame().expect("poll 1 (ring)").is_some());
         port.flush_wav_recorder();
-        assert!(port.poll_frame().expect("poll 2").is_some());
+        assert!(port.poll_frame().expect("poll 2 (ring)").is_some());
+        assert!(port.poll_frame().expect("poll 3 (direct)").is_some());
         port.stop().expect("stop");
 
         let summary = port
@@ -1159,9 +1167,9 @@ mod tests {
             .expect("recorder still attached until explicitly taken")
             .finalize()
             .expect("finalize wav");
-        assert_eq!(summary.sample_count, 640);
-        assert_eq!(summary.data_bytes, 1_280);
-        assert_eq!(summary.total_bytes, 1_324);
+        assert_eq!(summary.sample_count, 960);
+        assert_eq!(summary.data_bytes, 1_920);
+        assert_eq!(summary.total_bytes, 1_964);
 
         let bytes = std::fs::read(&summary.path).expect("read wav");
         assert_eq!(&bytes[0..4], b"RIFF");

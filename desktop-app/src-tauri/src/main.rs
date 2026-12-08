@@ -107,7 +107,7 @@ type PlatformRuntime = NonWindowsRuntime;
 
 struct RuntimeContainer {
     live: PlatformRuntime,
-    active_wav_lecture_id: Option<String>,
+    wav_lifecycle: bridge::WavLifecycleTracker,
     last_tray_state: Option<TrayState>,
     tray_intent_seq: u64,
 }
@@ -122,7 +122,7 @@ impl RuntimeContainer {
         let initial_state = live.runtime().tray_menu().state;
         Ok(Self {
             live,
-            active_wav_lecture_id: None,
+            wav_lifecycle: bridge::WavLifecycleTracker::default(),
             last_tray_state: Some(initial_state),
             tray_intent_seq: 0,
         })
@@ -159,7 +159,7 @@ impl RuntimeContainer {
                 _audio_server: audio_server,
                 paths,
             },
-            active_wav_lecture_id: None,
+            wav_lifecycle: bridge::WavLifecycleTracker::default(),
             last_tray_state: Some(initial_state),
             tray_intent_seq: 0,
         })
@@ -258,62 +258,66 @@ impl RuntimeContainer {
     #[cfg(target_os = "windows")]
     fn sync_wav_recorder(&mut self) {
         let (state, lecture_id) = self.capture_state_and_lecture();
-        match (state, lecture_id.as_deref()) {
-            (CaptureState::Recording, Some(lid)) => {
-                if self.active_wav_lecture_id.as_deref() != Some(lid) {
-                    self.finalize_active_wav();
-                    if let Some(filename) = bridge::safe_wav_filename_for_lecture(lid) {
-                        let audio_dir = self.live.paths().audio_dir.clone();
-                        match WavFileRecorder::create(&audio_dir, &filename) {
-                            Ok(recorder) => {
-                                if let Some(prev) = self
-                                    .live
-                                    .runtime_mut()
-                                    .router_mut()
-                                    .pcm_input_mut()
-                                    .set_wav_recorder(Some(recorder))
-                                {
-                                    let _ = prev.finalize();
-                                }
-                                self.active_wav_lecture_id = Some(lid.to_string());
-                            }
-                            Err(_) => {
-                                eprintln!("keyleaf: could not initialize local audio file");
-                            }
+        match self.wav_lifecycle.plan(state, lecture_id.as_deref()) {
+            bridge::WavLifecycleAction::CreateForLecture(lid) => {
+                if let Some(prev) = self
+                    .live
+                    .runtime_mut()
+                    .router_mut()
+                    .pcm_input_mut()
+                    .take_wav_recorder()
+                {
+                    let _ = prev.finalize();
+                }
+                if let Some(filename) = bridge::safe_wav_filename_for_lecture(lid) {
+                    let audio_dir = self.live.paths().audio_dir.clone();
+                    match WavFileRecorder::create(&audio_dir, &filename) {
+                        Ok(recorder) => {
+                            let _ = self
+                                .live
+                                .runtime_mut()
+                                .router_mut()
+                                .pcm_input_mut()
+                                .set_wav_recorder(Some(recorder));
+                            self.wav_lifecycle.mark_recorder_attached(true);
+                        }
+                        Err(_) => {
+                            self.wav_lifecycle.mark_recorder_attached(false);
+                            eprintln!("keyleaf: could not initialize local audio file");
                         }
                     }
+                } else {
+                    self.wav_lifecycle.mark_recorder_attached(false);
                 }
             }
-            (CaptureState::Paused, Some(lid))
-                if self.active_wav_lecture_id.as_deref() == Some(lid) =>
-            {
+            bridge::WavLifecycleAction::FlushForPause => {
                 self.live
                     .runtime_mut()
                     .router_mut()
                     .pcm_input_mut()
                     .flush_wav_recorder();
             }
-            (CaptureState::Idle, _) | (_, None) => {
+            bridge::WavLifecycleAction::Finalize => {
                 self.finalize_active_wav();
             }
-            _ => {}
+            bridge::WavLifecycleAction::Noop => {}
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     fn sync_wav_recorder(&mut self) {
         let (state, lecture_id) = self.capture_state_and_lecture();
-        if state == CaptureState::Idle || lecture_id.is_none() {
-            self.active_wav_lecture_id = None;
-        } else {
-            let _ = (&self.live.paths.audio_dir, WavFileRecorder::create);
-            self.active_wav_lecture_id = lecture_id;
+        let _ = (&self.live.paths.audio_dir, WavFileRecorder::create);
+        if let bridge::WavLifecycleAction::CreateForLecture(_) =
+            self.wav_lifecycle.plan(state, lecture_id.as_deref())
+        {
+            self.wav_lifecycle.mark_recorder_attached(false);
         }
     }
 
     #[cfg(target_os = "windows")]
     fn finalize_active_wav(&mut self) {
-        self.active_wav_lecture_id = None;
+        self.wav_lifecycle.reset();
         if let Some(recorder) = self
             .live
             .runtime_mut()
@@ -327,7 +331,7 @@ impl RuntimeContainer {
 
     #[cfg(not(target_os = "windows"))]
     fn finalize_active_wav(&mut self) {
-        self.active_wav_lecture_id = None;
+        self.wav_lifecycle.reset();
     }
 
     fn stop_active_capture_for_shutdown(&mut self) {
@@ -371,6 +375,10 @@ impl AppState {
         if let Ok(mut slot) = self.telemetry_thread.lock() {
             *slot = Some(handle);
         }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     /// Idempotently stops the background telemetry worker, finishes any active audio capture,
@@ -418,10 +426,22 @@ async fn host_intent(
         ));
     }
 
+    if let Some(size_err_reply) = bridge::validate_inbound_frame_size(&frame) {
+        return Ok(size_err_reply);
+    }
+
+    let fallback_intent_id = bridge::extract_safe_intent_id(&frame);
+    if state.is_shutting_down() {
+        return Ok(bridge::build_fail_closed_reply_for_id(
+            fallback_intent_id,
+            HostErrorCode::InternalError,
+            bridge::MSG_HOST_INTERNAL_ERROR,
+        ));
+    }
+
     let app = window.app_handle().clone();
     let caller_label = window.label().to_string();
     let shared = state.inner().clone();
-    let raw_for_fallback = frame.clone();
 
     let reply = match tauri::async_runtime::spawn_blocking(move || {
         let (reply, pending_tray) = {
@@ -432,6 +452,13 @@ async fn host_intent(
                     bridge::MSG_HOST_INTERNAL_ERROR,
                 );
             };
+            if shared.is_shutting_down() {
+                return bridge::build_fail_closed_reply(
+                    &frame,
+                    HostErrorCode::InternalError,
+                    bridge::MSG_HOST_INTERNAL_ERROR,
+                );
+            }
             let reply = guard.dispatch_intent(&caller_label, &frame);
             let pending_tray = guard.take_pending_tray_update();
             (reply, pending_tray)
@@ -445,8 +472,8 @@ async fn host_intent(
     .await
     {
         Ok(reply) => reply,
-        Err(_) => bridge::build_fail_closed_reply(
-            &raw_for_fallback,
+        Err(_) => bridge::build_fail_closed_reply_for_id(
+            fallback_intent_id,
             HostErrorCode::InternalError,
             bridge::MSG_HOST_INTERNAL_ERROR,
         ),
@@ -510,6 +537,9 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
                     let Ok(mut guard) = state.runtime.lock() else {
                         return;
                     };
+                    if state.is_shutting_down() {
+                        return;
+                    }
                     let (cap_state, _) = guard.capture_state_and_lecture();
                     if cap_state == CaptureState::Idle
                         && let Some(course_id) = guard.active_course_id()
@@ -539,6 +569,9 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
                     let Ok(mut guard) = state.runtime.lock() else {
                         return;
                     };
+                    if state.is_shutting_down() {
+                        return;
+                    }
                     let (cap_state, lecture_id) = guard.capture_state_and_lecture();
                     if let Some(lid) = lecture_id {
                         match (action, cap_state) {

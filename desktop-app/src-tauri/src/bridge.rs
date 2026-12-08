@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use desktop_core::router::MSG_INVALID_REQUEST;
 use desktop_core::{
     CaptureState, HostErrorCode, HostToWebFrame, IntentReply, encode_host_to_web_frame,
 };
@@ -118,6 +119,7 @@ pub fn is_allowed_webview_url(raw_url: &str, allow_dev_server: bool) -> bool {
 
 /// Derives a strictly validated `<lecture_id>.wav` filename, returning `None` fail-closed
 /// if `lecture_id` contains path traversal, separators, reserved DOS names, or unsafe characters.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn safe_wav_filename_for_lecture(lecture_id: &str) -> Option<String> {
     if lecture_id.is_empty() {
         return None;
@@ -128,6 +130,104 @@ pub fn safe_wav_filename_for_lecture(lecture_id: &str) -> Option<String> {
         .map(|()| candidate)
 }
 
+/// Edge-triggered local WAV recorder action computed by [`WavLifecycleTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WavLifecycleAction<'a> {
+    Noop,
+    CreateForLecture(&'a str),
+    FlushForPause,
+    Finalize,
+}
+
+/// Tracks per-lecture WAV creation attempts and pause-flush edges so the background
+/// capture loop neither loops `File::sync_data()` while paused nor retry-storms failed
+/// file creation at 20 Hz.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WavLifecycleTracker {
+    attempted_lecture_id: Option<String>,
+    has_active_recorder: bool,
+    flushed_for_pause: bool,
+}
+
+impl WavLifecycleTracker {
+    pub fn plan<'a>(
+        &mut self,
+        state: CaptureState,
+        lecture_id: Option<&'a str>,
+    ) -> WavLifecycleAction<'a> {
+        match (state, lecture_id) {
+            (CaptureState::Recording, Some(lid)) => {
+                self.flushed_for_pause = false;
+                if self.attempted_lecture_id.as_deref() == Some(lid) {
+                    return WavLifecycleAction::Noop;
+                }
+                self.attempted_lecture_id = Some(lid.to_string());
+                self.has_active_recorder = false;
+                WavLifecycleAction::CreateForLecture(lid)
+            }
+            (CaptureState::Paused, Some(lid)) => {
+                if self.attempted_lecture_id.as_deref() == Some(lid)
+                    && self.has_active_recorder
+                    && !self.flushed_for_pause
+                {
+                    self.flushed_for_pause = true;
+                    WavLifecycleAction::FlushForPause
+                } else {
+                    WavLifecycleAction::Noop
+                }
+            }
+            (CaptureState::Idle, _) | (_, None) => {
+                let should_finalize = self.has_active_recorder;
+                self.reset();
+                if should_finalize {
+                    WavLifecycleAction::Finalize
+                } else {
+                    WavLifecycleAction::Noop
+                }
+            }
+            (CaptureState::Finalizing, Some(_)) => WavLifecycleAction::Noop,
+        }
+    }
+
+    pub fn mark_recorder_attached(&mut self, attached: bool) {
+        self.has_active_recorder = attached;
+    }
+
+    pub fn reset(&mut self) {
+        self.attempted_lecture_id = None;
+        self.has_active_recorder = false;
+        self.flushed_for_pause = false;
+    }
+}
+
+/// Rejects inbound IPC frames exceeding [`MAX_INBOUND_FRAME_BYTES`] before cloning or
+/// queuing work onto the blocking thread pool.
+pub fn validate_inbound_frame_size(raw_frame_json: &str) -> Option<String> {
+    if raw_frame_json.len() > MAX_INBOUND_FRAME_BYTES {
+        Some(build_fail_closed_reply_for_id(
+            "unknown",
+            HostErrorCode::ValidationError,
+            MSG_INVALID_REQUEST,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Builds a sanitized `intent_res` error frame using a pre-validated `intent_id`.
+pub fn build_fail_closed_reply_for_id(
+    intent_id: impl Into<String>,
+    code: HostErrorCode,
+    user_message: &str,
+) -> String {
+    let reply = IntentReply::err(intent_id.into(), code, user_message);
+    encode_host_to_web_frame(&HostToWebFrame::from(reply)).unwrap_or_else(|_| {
+        format!(
+            r#"{{"frame":"intent_res","intentId":"unknown","ok":false,"error":{{"code":"INTERNAL_ERROR","userMessage":"{MSG_HOST_INTERNAL_ERROR}"}}}}"#
+        )
+    })
+}
+
 /// Builds a sanitized `intent_res` error frame without leaking raw inbound input or secrets.
 pub fn build_fail_closed_reply(
     raw_frame_json: &str,
@@ -135,12 +235,7 @@ pub fn build_fail_closed_reply(
     user_message: &str,
 ) -> String {
     let intent_id = extract_safe_intent_id(raw_frame_json);
-    let reply = IntentReply::err(intent_id, code, user_message);
-    encode_host_to_web_frame(&HostToWebFrame::from(reply)).unwrap_or_else(|_| {
-        format!(
-            r#"{{"frame":"intent_res","intentId":"unknown","ok":false,"error":{{"code":"INTERNAL_ERROR","userMessage":"{MSG_HOST_INTERNAL_ERROR}"}}}}"#
-        )
-    })
+    build_fail_closed_reply_for_id(intent_id, code, user_message)
 }
 
 /// Maps a native tray menu item ID onto its canonical [`TrayAction`].
@@ -168,7 +263,9 @@ pub const fn capture_poll_interval(state: CaptureState) -> Duration {
     }
 }
 
-fn extract_safe_intent_id(raw_frame_json: &str) -> String {
+/// Extracts a bounded (`<= 128` chars), control-char-free `intentId` from a raw frame string,
+/// returning `"unknown"` when oversized, malformed, or unsafe.
+pub fn extract_safe_intent_id(raw_frame_json: &str) -> String {
     if raw_frame_json.len() > MAX_INBOUND_FRAME_BYTES {
         return "unknown".to_string();
     }
@@ -596,6 +693,11 @@ mod tests {
                             | 0x2600..=0x27BF
                             | 0x2300..=0x23FF
                             | 0x2B00..=0x2BFF
+                            | 0x1F1E6..=0x1F1FF
+                            | 0x2139
+                            | 0x25B6
+                            | 0x2193
+                            | 0x2570
                             | 0xFE0E
                             | 0xFE0F
                             | 0x200D
@@ -648,5 +750,118 @@ mod tests {
             capture_poll_interval(CaptureState::Finalizing),
             IDLE_POLL_INTERVAL
         );
+    }
+
+    #[test]
+    fn wav_lifecycle_tracker_flushes_once_per_pause_and_avoids_create_retry_storms() {
+        let mut tracker = WavLifecycleTracker::default();
+
+        // Idle -> Noop
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Noop
+        );
+
+        // Start recording lecture 1 -> single CreateForLecture
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::CreateForLecture("l_1")
+        );
+        tracker.mark_recorder_attached(true);
+        for _ in 0..5 {
+            assert_eq!(
+                tracker.plan(CaptureState::Recording, Some("l_1")),
+                WavLifecycleAction::Noop
+            );
+        }
+
+        // Pause -> flush ONCE, then Noop on repeated 200 ms polls
+        assert_eq!(
+            tracker.plan(CaptureState::Paused, Some("l_1")),
+            WavLifecycleAction::FlushForPause
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                tracker.plan(CaptureState::Paused, Some("l_1")),
+                WavLifecycleAction::Noop
+            );
+        }
+
+        // Resume then pause again -> flush once more on the new pause edge
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Paused, Some("l_1")),
+            WavLifecycleAction::FlushForPause
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Paused, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+
+        // Stop -> single Finalize, then Noop
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Finalize
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Noop
+        );
+
+        // Failed create for lecture 2 must NOT retry at 20 Hz or flush on pause
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_2")),
+            WavLifecycleAction::CreateForLecture("l_2")
+        );
+        tracker.mark_recorder_attached(false);
+        for _ in 0..10 {
+            assert_eq!(
+                tracker.plan(CaptureState::Recording, Some("l_2")),
+                WavLifecycleAction::Noop
+            );
+        }
+        assert_eq!(
+            tracker.plan(CaptureState::Paused, Some("l_2")),
+            WavLifecycleAction::Noop
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Noop
+        );
+
+        // Subsequent new lecture 3 attempts creation cleanly
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_3")),
+            WavLifecycleAction::CreateForLecture("l_3")
+        );
+        tracker.mark_recorder_attached(true);
+        // Direct switch to lecture 4 triggers creation for lecture 4
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_4")),
+            WavLifecycleAction::CreateForLecture("l_4")
+        );
+    }
+
+    #[test]
+    fn oversized_inbound_frame_is_rejected_before_blocking_dispatch() {
+        let within_limit = "x".repeat(MAX_INBOUND_FRAME_BYTES);
+        assert!(validate_inbound_frame_size(&within_limit).is_none());
+
+        let oversized = "x".repeat(MAX_INBOUND_FRAME_BYTES + 1);
+        let reply_json =
+            validate_inbound_frame_size(&oversized).expect("oversized frame must return error");
+        assert!(!reply_json.contains("xxxx"));
+        match parse_and_validate_frame(&reply_json).expect("valid IntentRes") {
+            HostLinkFrame::IntentRes(res) => {
+                assert_eq!(res.intent_id, "unknown");
+                let err = res.error().expect("error details");
+                assert_eq!(err.code, HostErrorCode::ValidationError);
+                assert_eq!(err.user_message, MSG_INVALID_REQUEST);
+            }
+            other => panic!("expected IntentRes, got {other:?}"),
+        }
     }
 }
