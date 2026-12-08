@@ -68,7 +68,7 @@ export function useMeetingRecordingPrompt({ enabled, ready, courseId, sourceId, 
   useEffect(() => {
     const allowed = resolveAllowedMeetExtensionOrigins();
     const receive = (event: MessageEvent) => {
-      if (window.parent === window || event.source !== window.parent) return;
+      if (window.parent === window || event.source !== window.parent || !allowed.has(event.origin)) return;
       const notice = readMeetingNotice(event, allowed);
       if (!notice) return;
       if (!notice.inCall) {

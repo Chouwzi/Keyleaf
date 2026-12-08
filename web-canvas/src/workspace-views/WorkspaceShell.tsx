@@ -302,6 +302,7 @@ function WorkspaceShellInner() {
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
+  const startingCaptureRef = useRef(false);
 
   const {
     restoreAnchorBlockId,
@@ -761,20 +762,35 @@ function WorkspaceShellInner() {
 
   const handleStartLecture = useCallback(
     (courseId: string, sourceId = capture.state.activeSourceId) => {
+      if (startingCaptureRef.current || runtime.read().capture.captureState !== 'IDLE') return;
+      startingCaptureRef.current = true;
       if (isCompact) {
         setSidebarOpen(false);
       }
       setEditorMode('live');
       setActiveView('lecture');
-      void capture.start({ courseId, sourceId });
-      const targetCourse = runtime.read().document.courses.find((c) => c.id === courseId);
-      pushToast({
-        id: 'recording-status',
-        kind: 'info',
-        icon: 'recording',
-        title: 'Recording started',
-        description: targetCourse?.title,
-        livePulse: true,
+      const id = 'recording-status';
+      void capture.start({ courseId, sourceId }).then((reply) => {
+        if (!reply.ok) {
+          pushToast({
+            id,
+            kind: 'error',
+            title: 'Recording could not start',
+            description: reply.error.userMessage,
+          });
+          return;
+        }
+        const targetCourse = runtime.read().document.courses.find((course) => course.id === courseId);
+        pushToast({
+          id,
+          kind: 'info',
+          icon: 'recording',
+          title: 'Recording started',
+          description: targetCourse?.title,
+          livePulse: true,
+        });
+      }).finally(() => {
+        startingCaptureRef.current = false;
       });
     },
     [capture, isCompact, pushToast, runtime],
