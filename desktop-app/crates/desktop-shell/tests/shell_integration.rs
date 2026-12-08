@@ -129,6 +129,21 @@ fn shell_tray_and_plist_user_copy_satisfy_canonical_ux_lexicon() {
         !contains_banned_emoji(&winget),
         "winget.yaml must not contain emojis"
     );
+
+    // Every single canonical bannedJargon term from contracts/lexicon/ux-rules.json must be
+    // stripped or filtered when appearing in a raw OS audio device/app label (including punctuated forms).
+    for rule in banned {
+        let term = rule["term"].as_str().expect("term");
+        for synthetic in [
+            format!("Microphone {term} Device"),
+            format!("USB Mic ({term}/48)"),
+            format!("USB-{term}-Mic"),
+        ] {
+            if let Some(sanitized) = desktop_shell::sanitize_device_label(&synthetic) {
+                assert_clean_ux_copy("sanitized device label", &sanitized, banned);
+            }
+        }
+    }
 }
 
 #[test]
@@ -521,4 +536,45 @@ fn feature_flag_controls_updater_policy_and_tray_menu() {
         assert!(!is_direct_updater_enabled());
         assert!(!has_update_item);
     }
+}
+
+#[test]
+fn wav_recorder_integrates_with_authenticated_loopback_range_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let root = std::env::temp_dir().join(format!("keyleaf_int_wav_srv_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let paths = desktop_shell::DesktopDataPaths::from_data_dir(&root).expect("paths");
+    paths.ensure_initialized().expect("init paths");
+
+    let mut recorder = desktop_shell::WavFileRecorder::create(&paths.audio_dir, "lecture_int.wav")
+        .expect("create wav");
+    recorder
+        .append_f32_samples(&vec![0.25_f32; 16_000])
+        .expect("append 1s");
+    let summary = recorder.finalize().expect("finalize");
+    assert_eq!(summary.total_bytes, 32_044);
+
+    let server = desktop_shell::LoopbackAudioServer::start(&paths.audio_dir).expect("start server");
+    let req_path = server.path_for_file("lecture_int.wav").expect("path");
+    let mut stream = TcpStream::connect(server.addr()).expect("connect");
+    let req = format!(
+        "GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nRange: bytes=0-43\r\n\r\n",
+        server.port()
+    );
+    stream.write_all(req.as_bytes()).expect("send");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).expect("read");
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let headers = std::str::from_utf8(&resp[..split]).unwrap();
+    let body = &resp[split..];
+    assert!(headers.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+    assert!(headers.contains("Content-Range: bytes 0-43/32044\r\n"));
+    assert_eq!(body.len(), 44);
+    assert_eq!(&body[0..4], b"RIFF");
+    assert_eq!(&body[8..12], b"WAVE");
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
 }

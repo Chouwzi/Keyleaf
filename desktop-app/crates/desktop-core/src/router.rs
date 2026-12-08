@@ -248,6 +248,14 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
         self
     }
 
+    pub fn set_endpoint_probe(&mut self, probe: Box<dyn EndpointProbe>) {
+        self.endpoint_probe = probe;
+    }
+
+    pub fn build_corrupted_vault_reset_patch(&mut self) -> StatePatch {
+        self.make_vault_reset_with_health(VaultHealth::corrupted())
+    }
+
     pub fn set_permissions(&mut self, permissions: PermissionStatus) {
         self.permissions = permissions;
     }
