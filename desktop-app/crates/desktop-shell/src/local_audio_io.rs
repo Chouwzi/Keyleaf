@@ -451,6 +451,7 @@ impl WavFileRecorder {
     }
 
     /// Updates RIFF/data lengths in the WAV header and calls `File::sync_data()`.
+    /// Restores the write cursor to the end of valid audio data even on partial I/O failure.
     pub fn flush_and_sync(&mut self) -> Result<(), AudioIoError> {
         let riff_size = self
             .data_bytes
@@ -458,14 +459,20 @@ impl WavFileRecorder {
             .ok_or(AudioIoError::MaxSizeExceeded {
                 max_bytes: self.max_data_bytes,
             })?;
-        self.file.seek(SeekFrom::Start(4))?;
-        self.file.write_all(&riff_size.to_le_bytes())?;
-        self.file.seek(SeekFrom::Start(40))?;
-        self.file.write_all(&self.data_bytes.to_le_bytes())?;
         let end_pos = (WAV_HEADER_BYTES as u64) + u64::from(self.data_bytes);
-        self.file.seek(SeekFrom::Start(end_pos))?;
-        self.file.flush()?;
-        self.file.sync_data()?;
+        let write_result: io::Result<()> = (|| {
+            self.file.seek(SeekFrom::Start(4))?;
+            self.file.write_all(&riff_size.to_le_bytes())?;
+            self.file.seek(SeekFrom::Start(40))?;
+            self.file.write_all(&self.data_bytes.to_le_bytes())?;
+            self.file.seek(SeekFrom::Start(end_pos))?;
+            self.file.flush()?;
+            self.file.sync_data()
+        })();
+        if let Err(err) = write_result {
+            let _ = self.file.seek(SeekFrom::Start(end_pos));
+            return Err(AudioIoError::Io(err));
+        }
         self.unsynced_bytes = 0;
         self.last_sync = Instant::now();
         self.sync_count = self.sync_count.saturating_add(1);
@@ -1095,18 +1102,44 @@ const fn unix_nofollow_flag() -> Option<i32> {
     {
         Some(0x0100)
     }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm", target_arch = "m68k")
+    ))]
     {
         Some(0o100000)
     }
     #[cfg(all(
         target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         Some(0o400000)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
     {
         None
     }
@@ -1121,6 +1154,14 @@ fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
         if let Some(flags) = unix_nofollow_flag() {
             opts.custom_flags(flags);
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_FLAG_OPEN_REPARSE_POINT` (0x0020_0000): opens any symlink/reparse point itself
+        // instead of following it so the post-open `file.metadata()` check rejects TOCTOU swaps.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts.open(path)
 }

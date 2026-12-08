@@ -39,6 +39,8 @@ const MAX_ASSISTANT_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_QA_TURNS_PER_LECTURE: usize = 100;
 /// Maximum lectures retained in the in-memory Q&A cache.
 const MAX_CACHED_QA_LECTURES: usize = 64;
+/// Maximum UTF-8 bytes stored per cached Q&A turn to keep memory strictly bounded (`64 KiB`).
+const MAX_QA_TURN_CONTENT_BYTES: usize = 64 * 1024;
 
 /// Optional host-supplied callback answering `notebook.runAssistant` (`action: "ask"`).
 pub type AssistantAskCallback = Box<
@@ -415,11 +417,15 @@ impl<S: SecretStore, P: PcmInputPort, E: MainWindowEmitter> DesktopAppRuntime<S,
                             .qa_turns_by_lecture
                             .entry(lecture_id.clone())
                             .or_default();
+                        let bounded_question =
+                            truncate_utf8_bytes(&question, MAX_QA_TURN_CONTENT_BYTES).to_string();
+                        let bounded_answer =
+                            truncate_utf8_bytes(&answer, MAX_QA_TURN_CONTENT_BYTES).to_string();
                         turns.push(QaTurn {
                             id: user_turn_id,
                             lecture_id: lecture_id.clone(),
                             role: QaRole::User,
-                            content_md: question,
+                            content_md: bounded_question,
                             created_at: now_ms,
                             citations: None,
                             applied_edit: None,
@@ -428,7 +434,7 @@ impl<S: SecretStore, P: PcmInputPort, E: MainWindowEmitter> DesktopAppRuntime<S,
                             id: assistant_turn_id,
                             lecture_id: lecture_id.clone(),
                             role: QaRole::Assistant,
-                            content_md: answer.clone(),
+                            content_md: bounded_answer,
                             created_at: now_ms,
                             citations: None,
                             applied_edit: None,
@@ -543,6 +549,9 @@ impl<S: SecretStore, P: PcmInputPort, E: MainWindowEmitter> DesktopAppRuntime<S,
                     std::io::ErrorKind::BrokenPipe
                         | std::io::ErrorKind::NotConnected
                         | std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::Other
                 );
                 if is_fatal_disconnect {
                     if let Some(lecture_id) = self.router.build_capture_projection().lecture_id {

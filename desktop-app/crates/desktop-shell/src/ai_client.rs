@@ -450,7 +450,9 @@ pub fn validate_server_base_url(raw: &str) -> Result<ValidatedServerUrl, AiClien
             let raw_host_part = raw_after_scheme
                 .split_once(':')
                 .map_or(raw_after_scheme, |(h, _)| h);
-            if raw_host_part.eq_ignore_ascii_case("localhost") {
+            if raw_host_part.eq_ignore_ascii_case("localhost")
+                && matches!(host, Host::Domain(d) if d.eq_ignore_ascii_case("localhost"))
+            {
                 HostPolicy::LoopbackLocalhost
             } else if raw_host_part == "127.0.0.1"
                 && matches!(host, Host::Ipv4(v4) if v4 == Ipv4Addr::LOCALHOST)
@@ -626,7 +628,7 @@ impl DesktopAiClient {
         let body = match validated.provider {
             AiProviderKind::OpenAiCompatible => json!({
                 "model": model,
-                "max_tokens": 1,
+                "max_tokens": 16,
                 "messages": [
                     { "role": "user", "content": "ping" }
                 ]
@@ -635,7 +637,7 @@ impl DesktopAiClient {
                 "contents": [
                     { "role": "user", "parts": [{ "text": "ping" }] }
                 ],
-                "generationConfig": { "maxOutputTokens": 1 }
+                "generationConfig": { "maxOutputTokens": 16 }
             }),
         };
 
@@ -650,7 +652,7 @@ impl DesktopAiClient {
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
             Ok(parsed) => {
-                if extract_reply_text(validated.provider, &parsed).is_ok() {
+                if is_valid_health_response(validated.provider, &parsed) {
                     EndpointHealthResult {
                         ok: true,
                         latency_ms,
@@ -824,7 +826,7 @@ impl DesktopAiClient {
             .timeout_recv_response(Some(self.config.read_timeout))
             .timeout_recv_body(Some(self.config.read_timeout))
             .timeout_global(Some(total_timeout))
-            .user_agent("Keyleaf-Desktop/1.5.0")
+            .user_agent(concat!("Keyleaf-Desktop/", env!("CARGO_PKG_VERSION")))
             .build();
         let resolver = SsrfSafeResolver {
             inner: DefaultResolver::default(),
@@ -968,6 +970,22 @@ fn map_ureq_error(err: ureq::Error) -> AiClientError {
         }
         _ => AiClientError::Unreachable,
     }
+}
+
+fn is_valid_health_response(provider: AiProviderKind, parsed: &Value) -> bool {
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    if obj.get("error").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    let key = match provider {
+        AiProviderKind::OpenAiCompatible => "choices",
+        AiProviderKind::Gemini => "candidates",
+    };
+    obj.get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty() && arr[0].is_object())
 }
 
 fn extract_reply_text(provider: AiProviderKind, parsed: &Value) -> Result<String, AiClientError> {
@@ -1424,5 +1442,65 @@ mod tests {
         assert_eq!(msg, MSG_AI_UNAUTHORIZED);
         assert!(!msg.contains("super-secret-token-never-echo"));
         u_handle.join().unwrap();
+
+        // Healthy Gemini 2.5 Flash thinking/MAX_TOKENS response without `parts` text succeeds probe
+        let g_max_body =
+            r#"{"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}]}"#;
+        let g_max_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            g_max_body.len(),
+            g_max_body
+        );
+        let (gm_port, _gm_rx, gm_handle) = spawn_one_shot_server(g_max_resp.into_bytes());
+        let gm_ep = EndpointConfig {
+            base_url: format!("http://127.0.0.1:{gm_port}/v1beta"),
+            live_model: "gemini-2.5-flash".to_string(),
+            consolidator_model: String::new(),
+            cf_access_client_id: String::new(),
+        };
+        let gm_health = DesktopAiClient::new().test_connection(&gm_ep, &secrets);
+        assert!(gm_health.ok, "expected Gemini MAX_TOKENS probe to pass");
+        assert_eq!(gm_health.error, Some(None));
+        gm_handle.join().unwrap();
+
+        // Empty-content 1-token OpenAI reasoning response succeeds probe
+        let oa_empty_body = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}]}"#;
+        let oa_empty_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oa_empty_body.len(),
+            oa_empty_body
+        );
+        let (oe_port, _oe_rx, oe_handle) = spawn_one_shot_server(oa_empty_resp.into_bytes());
+        let oe_ep = EndpointConfig {
+            base_url: format!("http://127.0.0.1:{oe_port}/v1"),
+            live_model: "reasoning-mode".to_string(),
+            consolidator_model: String::new(),
+            cf_access_client_id: String::new(),
+        };
+        assert!(DesktopAiClient::new().test_connection(&oe_ep, &secrets).ok);
+        oe_handle.join().unwrap();
+
+        // Non-AI JSON `{}` and empty `{"candidates":[]}` still fail probe with UnexpectedResponse
+        for bogus in ["{}", r#"{"candidates":[]}"#, r#"{"error":"bad"}"#] {
+            let bogus_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bogus.len(),
+                bogus
+            );
+            let (b_port, _b_rx, b_handle) = spawn_one_shot_server(bogus_resp.into_bytes());
+            let b_ep = EndpointConfig {
+                base_url: format!("http://127.0.0.1:{b_port}/v1beta"),
+                live_model: "gemini-2.5-flash".to_string(),
+                consolidator_model: String::new(),
+                cf_access_client_id: String::new(),
+            };
+            let b_health = DesktopAiClient::new().test_connection(&b_ep, &secrets);
+            assert!(!b_health.ok, "expected bogus body {bogus} to fail probe");
+            assert_eq!(
+                b_health.error.flatten().as_deref(),
+                Some(MSG_AI_UNEXPECTED_RESPONSE)
+            );
+            b_handle.join().unwrap();
+        }
     }
 }

@@ -164,6 +164,7 @@ pub fn sanitize_device_label(raw: &str) -> Option<String> {
         "isclientsilenced",
         "audiorecordingcallback",
         "wakelock",
+        "foregroundservice",
         "freecess",
         "buffer",
         "buffers",
@@ -254,6 +255,8 @@ pub fn sanitize_device_label(raw: &str) -> Option<String> {
         "api key",
         "bearer token",
         "cloudflare access",
+        "cf access",
+        "dead letter",
         "user locked",
         "syntax ast",
         "raw tex",
@@ -277,7 +280,12 @@ pub fn sanitize_device_label(raw: &str) -> Option<String> {
                 | 0x2570
                 | 0xFE0E
                 | 0xFE0F
-                | 0x200D
+                | 0x061C
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xE0000..=0xE007F
         );
         if ch.is_control() || is_emoji_or_format {
             stripped.push(' ');
@@ -294,15 +302,32 @@ pub fn sanitize_device_label(raw: &str) -> Option<String> {
         return None;
     }
 
+    let is_banned_token = |tok: &str| -> bool {
+        if tok.is_empty() {
+            return false;
+        }
+        let is_case_sensitive_banned = matches!(tok, "WAL" | "CAS" | "AST" | "401");
+        if is_case_sensitive_banned {
+            return true;
+        }
+        let tok_lower = tok.to_lowercase();
+        BANNED_TOKENS_CI.contains(&tok_lower.as_str())
+    };
+
     let mut kept_words: Vec<&str> = Vec::new();
     for word in stripped.split_whitespace() {
         let core = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
         if core.is_empty() {
             continue;
         }
-        let core_lower = core.to_lowercase();
-        let is_case_sensitive_banned = matches!(core, "WAL" | "CAS" | "AST" | "401");
-        if is_case_sensitive_banned || BANNED_TOKENS_CI.contains(&core_lower.as_str()) {
+        if is_banned_token(core) {
+            continue;
+        }
+        // Check internal word-bounded alphanumeric/underscore sub-tokens (e.g. `(PCM/48)`, `USB-VAD-Mic`, `401-Room`).
+        if core
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(is_banned_token)
+        {
             continue;
         }
         kept_words.push(word);
@@ -310,9 +335,16 @@ pub fn sanitize_device_label(raw: &str) -> Option<String> {
 
     let joined = kept_words.join(" ");
     let joined_lower = joined.to_lowercase();
+    let normalized_words = kept_words
+        .iter()
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
     if BANNED_PHRASES_CI
         .iter()
-        .any(|phrase| joined_lower.contains(phrase))
+        .any(|phrase| joined_lower.contains(phrase) || normalized_words.contains(phrase))
     {
         return None;
     }
@@ -393,6 +425,18 @@ pub enum WasapiError {
 }
 
 impl WasapiError {
+    /// Returns `true` when this error terminates the underlying capture stream/worker thread.
+    pub const fn is_fatal_stream_error(&self) -> bool {
+        matches!(
+            self,
+            Self::AccessDenied
+                | Self::DeviceInvalidated
+                | Self::AudioServiceStopped
+                | Self::ExclusiveModeNotAllowed
+                | Self::Hresult(_)
+        )
+    }
+
     pub fn from_hresult(hr: u32) -> Self {
         match hr {
             E_ACCESSDENIED => Self::AccessDenied,
@@ -721,12 +765,7 @@ impl<B: WasapiBackend> WindowsWasapiPort<B> {
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    if matches!(
-                        err,
-                        WasapiError::AccessDenied
-                            | WasapiError::DeviceInvalidated
-                            | WasapiError::AudioServiceStopped
-                    ) {
+                    if err.is_fatal_stream_error() {
                         self.active_source = None;
                         self.ring.clear();
                         let _ = self.backend.close();
@@ -801,12 +840,7 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
             }
             Ok(None) => Ok(None),
             Err(err) => {
-                if matches!(
-                    err,
-                    WasapiError::AccessDenied
-                        | WasapiError::DeviceInvalidated
-                        | WasapiError::AudioServiceStopped
-                ) {
+                if err.is_fatal_stream_error() {
                     self.active_source = None;
                     self.ring.clear();
                     let _ = self.backend.close();
@@ -942,6 +976,24 @@ mod tests {
         let raw_hr_err = WasapiError::from_hresult(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED);
         assert_eq!(raw_hr_err, WasapiError::ExclusiveModeNotAllowed);
         assert!(!raw_hr_err.into_audio_error().to_string().contains("0x8889"));
+
+        // ExclusiveModeNotAllowed and unmapped Hresult tear down active_source & close backend
+        // in both poll_frame and pump_available_frames so callers never stall on Ok(None) forever.
+        port.backend_mut().set_close_error(None);
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("start for excl");
+        port.backend_mut()
+            .set_poll_error(Some(WasapiError::ExclusiveModeNotAllowed));
+        assert!(port.poll_frame().is_err());
+        assert!(port.active_source().is_none());
+        assert!(port.backend().active_target().is_none());
+        assert!(matches!(port.poll_frame(), Err(AudioError::NotCapturing)));
+
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("start for hres");
+        port.backend_mut()
+            .set_poll_error(Some(WasapiError::Hresult(0x8889_0099)));
+        assert!(port.pump_available_frames().is_err());
+        assert!(port.active_source().is_none());
+        assert!(port.backend().active_target().is_none());
     }
 
     #[test]
@@ -997,6 +1049,29 @@ mod tests {
         assert_eq!(
             sanitize_device_label("USB Mic 🎙️ PCM 48 kHz"),
             Some("USB Mic 48".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("USB Mic (PCM/Opus)"),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("USB Mic (PCM/48)"),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("Headset (Opus-Codec)"),
+            Some("Headset".to_string())
+        );
+        assert_eq!(sanitize_device_label("USB-VAD-Mic"), None);
+        assert_eq!(sanitize_device_label("401-Room"), None);
+        assert_eq!(
+            sanitize_device_label("Microphone ForegroundService Device"),
+            Some("Microphone Device".to_string())
+        );
+        assert_eq!(sanitize_device_label("Mic (API/Key)"), None);
+        assert_eq!(
+            sanitize_device_label("\u{202E}spoofed\u{200B}\u{2066}\u{FEFF}\u{E0001}\u{061C}"),
+            Some("spoofed".to_string())
         );
         assert_eq!(
             sanitize_device_label("CABLE Output (VB-Audio Virtual Cable)"),

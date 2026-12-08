@@ -131,7 +131,12 @@ impl DesktopDataPaths {
     /// `data_dir`, `audio_dir`, and existing `db_path`, checks canonical containment, and sets
     /// `0700` permissions on Unix.
     pub fn ensure_initialized(&self) -> Result<(), AppStorageError> {
-        if !is_clean_absolute_path(&self.data_dir) {
+        if !is_clean_absolute_path(&self.data_dir)
+            || !is_clean_absolute_path(&self.audio_dir)
+            || !is_clean_absolute_path(&self.db_path)
+            || self.audio_dir.parent() != Some(self.data_dir.as_path())
+            || self.db_path.parent() != Some(self.data_dir.as_path())
+        {
             return Err(AppStorageError::InvalidDataPath);
         }
 
@@ -288,8 +293,7 @@ pub fn build_windows_live_runtime<E: crate::commands::MainWindowEmitter>(
     };
 
     let router = desktop_core::HostLinkRouter::new(storage, vault, wasapi_port)
-        .with_capabilities(capabilities)
-        .with_endpoint_probe(Box::new(ai_client.clone()));
+        .with_capabilities(capabilities);
     let runtime =
         crate::commands::DesktopAppRuntime::new(router, emitter).with_ai_client(ai_client.clone());
     let audio_server = crate::local_audio_io::LoopbackAudioServer::start(&paths.audio_dir)?;
@@ -380,6 +384,19 @@ mod tests {
             DesktopDataPaths::from_data_dir(root.0.join("a").join("..").join("b")),
             Err(AppStorageError::InvalidDataPath)
         ));
+
+        // Manually constructed paths with audio_dir outside data_dir must fail BEFORE creating dirs
+        let escaped_audio = root.0.join("escaped_audio");
+        let forged_paths = DesktopDataPaths {
+            data_dir: root.0.join("data_ok"),
+            db_path: root.0.join("data_ok").join(DATABASE_FILENAME),
+            audio_dir: escaped_audio.clone(),
+        };
+        assert!(matches!(
+            forged_paths.ensure_initialized(),
+            Err(AppStorageError::InvalidDataPath)
+        ));
+        assert!(!escaped_audio.exists());
 
         // Regular file where directory is expected fails closed
         let file_collision = root.0.join("not_a_dir");

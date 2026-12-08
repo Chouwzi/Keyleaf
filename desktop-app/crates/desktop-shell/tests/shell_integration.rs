@@ -131,12 +131,17 @@ fn shell_tray_and_plist_user_copy_satisfy_canonical_ux_lexicon() {
     );
 
     // Every single canonical bannedJargon term from contracts/lexicon/ux-rules.json must be
-    // stripped or filtered when appearing in a raw OS audio device/app label.
+    // stripped or filtered when appearing in a raw OS audio device/app label (including punctuated forms).
     for rule in banned {
         let term = rule["term"].as_str().expect("term");
-        let synthetic = format!("Microphone {term} Device");
-        if let Some(sanitized) = desktop_shell::sanitize_device_label(&synthetic) {
-            assert_clean_ux_copy("sanitized device label", &sanitized, banned);
+        for synthetic in [
+            format!("Microphone {term} Device"),
+            format!("USB Mic ({term}/48)"),
+            format!("USB-{term}-Mic"),
+        ] {
+            if let Some(sanitized) = desktop_shell::sanitize_device_label(&synthetic) {
+                assert_clean_ux_copy("sanitized device label", &sanitized, banned);
+            }
         }
     }
 }
