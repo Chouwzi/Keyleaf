@@ -6,6 +6,7 @@ import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import type { AppSettings, KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiError, type PcAiClientLike } from './pcAiClient';
+import { LiveNoteSynthesisEngine } from './pcAiPipeline';
 import { encodePcm16Wav } from './pcAudioEngine';
 import { deletePcAudioBlob, PcNotebookStore, savePcAudioBlob } from './pcStorage';
 import {
@@ -355,15 +356,27 @@ describe('1. pipelineRetry pure helpers — classification, backoff, fingerprint
     expect(computeRetryBackoffMs(veryLongRateLimit, 1)).toEqual({ deferToCooldownMs: 60_000 });
   });
 
-  it('builds distinct config fingerprints when endpoint, model, key, or Cloudflare headers change', () => {
+  it('builds deterministic non-reversible config fingerprints without plaintext secrets or delimiter collisions', () => {
+    const withSecret: AppSettings = {
+      ...BASE_SETTINGS,
+      cfAccessClientId: 'cf-client-id',
+      cfAccessClientSecret: 'cf-super-secret',
+    };
     const base = buildAiConfigFingerprint(BASE_SETTINGS);
-    expect(base).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/openai|gemini-2.5-flash|AIza-test-key||',
-    );
+    expect(buildAiConfigFingerprint(BASE_SETTINGS)).toBe(base);
+    expect(base.length).toBeGreaterThanOrEqual(32);
+    expect(base).not.toContain('AIza-test-key');
+    expect(base).not.toContain(BASE_SETTINGS.baseUrl);
+    expect(buildAiConfigFingerprint(withSecret)).not.toContain('cf-super-secret');
+    expect(buildAiConfigFingerprint(withSecret)).not.toContain('AIza-test-key');
+
     expect(buildAiConfigFingerprint({ ...BASE_SETTINGS, apiKey: 'AIza-new-key' })).not.toBe(base);
     expect(buildAiConfigFingerprint({ ...BASE_SETTINGS, liveModel: 'gemini-2.5-pro' })).not.toBe(
       base,
     );
+    expect(
+      buildAiConfigFingerprint({ ...BASE_SETTINGS, consolidatorModel: 'gemini-2.5-flash-lite' }),
+    ).not.toBe(base);
     expect(
       buildAiConfigFingerprint({ ...BASE_SETTINGS, baseUrl: 'http://127.0.0.1:8045/v1' }),
     ).not.toBe(base);
@@ -373,6 +386,14 @@ describe('1. pipelineRetry pure helpers — classification, backoff, fingerprint
     expect(
       buildAiConfigFingerprint({ ...BASE_SETTINGS, cfAccessClientSecret: 'cf-secret' }),
     ).not.toBe(base);
+
+    // Zero '|' delimiter ambiguity
+    expect(
+      buildAiConfigFingerprint({ ...BASE_SETTINGS, baseUrl: 'a|b', liveModel: 'c' }),
+    ).not.toBe(buildAiConfigFingerprint({ ...BASE_SETTINGS, baseUrl: 'a', liveModel: 'b|c' }));
+    expect(
+      buildAiConfigFingerprint({ ...BASE_SETTINGS, baseUrl: 'a|b', apiKey: 'c' }),
+    ).not.toBe(buildAiConfigFingerprint({ ...BASE_SETTINGS, baseUrl: 'a', apiKey: 'b|c' }));
   });
 
   it('cancels and wakes pending timers cleanly with zero leaked timers or rejections', async () => {
@@ -1831,7 +1852,7 @@ describe('6. polishLecture honest error reply', () => {
     });
     expect(polishReply.ok).toBe(false);
     if (!polishReply.ok) {
-      expect(polishReply.error.code).toBe('NETWORK_ERROR');
+      expect(polishReply.error.code).toBe('PERMISSION_DENIED');
       expect(polishReply.error.userMessage).toBe('Invalid access key.');
     }
     expect(runtime.read().document.refinement.phase).toBe('idle');
@@ -1887,6 +1908,1457 @@ describe('6. polishLecture honest error reply', () => {
       'Usage limit reached for this note mode. Switch modes or try again later.',
     );
     expect(adapter.getRefinementStatus().phase).toBe('idle');
+    adapter.dispose();
+  });
+});
+
+describe('7. Differential review hardening — rollback merge, concurrency locks, breaker rules & error hygiene', () => {
+  const makeFiveChunkSpeechPcm = (): Float32Array => {
+    const sampleRate = 16_000;
+    const totalSamples = sampleRate * 50;
+    const pcm = new Float32Array(totalSamples);
+    const fillTone = (startSec: number, endSec: number) => {
+      const from = Math.floor(startSec * sampleRate);
+      const to = Math.floor(endSec * sampleRate);
+      for (let i = from; i < to; i += 1) {
+        pcm[i] = Math.sin((2 * Math.PI * 260 * i) / sampleRate) * 0.09;
+      }
+    };
+    for (let k = 0; k < 5; k += 1) {
+      fillTone(k * 10 + 0.2, k * 10 + 8.5);
+    }
+    return pcm;
+  };
+
+  const seedAudioForLecture = async (lectureId: string): Promise<void> => {
+    const fakeBlob = {
+      size: 4096,
+      arrayBuffer: async () => new ArrayBuffer(16),
+    } as unknown as Blob;
+    audioBlobIdsToClean.push(lectureId);
+    await savePcAudioBlob(lectureId, fakeBlob);
+  };
+
+  const makeBlock = (
+    lectureId: string,
+    id: string,
+    sortKey: string,
+    status: NoteBlock['status'],
+    contentMd: string,
+    revision = 1,
+  ): NoteBlock => ({
+    id,
+    lectureId,
+    sortKey,
+    type: 'bullet',
+    contentMd,
+    codeLang: null,
+    calloutKind: null,
+    audioStartMs: 0,
+    audioEndMs: 4_000,
+    status,
+    supersededBy: null,
+    revision,
+    updatedAt: 1_000,
+  });
+
+  it('DA-1/RT-4: importLectureFile rejects while rebuild (consolidating) or queue drain is active', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'Guard', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Completed');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', audioPath: 'c.wav' });
+    await seedAudioForLecture(lecture.id);
+
+    const chunkStarted = makeDeferred<void>();
+    const releaseChunk = makeDeferred<void>();
+    let emitChunk!: (wav: Uint8Array, s: number, e: number) => void;
+    const link = new BrowserLiveHostLink({
+      store,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          chunkStarted.resolve();
+          await releaseChunk.promise;
+          return makeDraftResponse('Rebuilt text', ['Rebuilt bullet']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const rebuildPending = runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: lecture.id,
+    });
+    await chunkStarted.promise;
+
+    await expect(
+      link.importLectureFile(
+        lecture.id,
+        new File(['pdf'], 'notes.pdf', { type: 'application/pdf' }),
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow('Wait until note review finishes before summarizing files.');
+
+    releaseChunk.resolve();
+    await rebuildPending;
+
+    // Also reject during trailing drainingQueue after capture.stop
+    const drainStarted = makeDeferred<void>();
+    const releaseDrain = makeDeferred<void>();
+    const link2 = new BrowserLiveHostLink({
+      store: makeHostStore(),
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          drainStarted.resolve();
+          await releaseDrain.promise;
+          return makeDraftResponse('Tail chunk', ['Tail note']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const runtime2 = createHostRuntime(link2);
+    runtime2.start();
+    await runtime2.submit('notebook.saveCourse', { title: 'C', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime2.submit('capture.start', {
+      courseId: runtime2.read().document.courses[0]!.id,
+      title: 'Live',
+    });
+    const liveLecId = runtime2.read().document.activeLectureId!;
+    emitChunk(makeValidWav(500), 0, 4_000);
+    await drainStarted.promise;
+    await runtime2.submit('capture.stop', { lectureId: liveLecId });
+    expect(runtime2.read().capture.captureState).toBe('IDLE');
+
+    await expect(
+      link2.importLectureFile(
+        liveLecId,
+        new File(['pdf'], 'tail.pdf', { type: 'application/pdf' }),
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow('Wait until note review finishes before summarizing files.');
+
+    releaseDrain.resolve();
+    runtime.dispose();
+    runtime2.dispose();
+  });
+
+  it('DA-1/RT-4: zero-ops chunk 0 (no_lecture_content) + chunk 1 fatal error still triggers merge-rollback preserving concurrent edits, additions, and locked deletions (HostLink & Adapter)', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+
+    // HostLink
+    const hostStore = makeHostStore();
+    const hc = hostStore.saveCourse({ title: 'Rollback', colorHex: '#2563EB', glossaryHint: '' });
+    const hl = hostStore.createLecture(hc.id, 'ZeroOps');
+    hostStore.updateLecture(hl.id, { status: 'COMPLETED', audioPath: 'z.wav' });
+    hostStore.setBlocks(hl.id, [
+      makeBlock(hl.id, 'b_unlocked', 'a0', 'stable', 'Pre-rebuild unlocked note', 1),
+      makeBlock(hl.id, 'b_locked_edit', 'a1', 'user_locked', 'Old locked text', 2),
+      makeBlock(hl.id, 'b_locked_del', 'a2', 'user_locked', 'User will delete me', 3),
+    ]);
+    await seedAudioForLecture(hl.id);
+
+    const chunk1Started = makeDeferred<void>();
+    const releaseChunk1 = makeDeferred<void>();
+    let hCalls = 0;
+    const link = new BrowserLiveHostLink({
+      store: hostStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          hCalls += 1;
+          if (hCalls === 1) {
+            return {
+              rawContent: JSON.stringify({ verbatim_heard: '', no_lecture_content: true, ops: [] }),
+              latencyMs: 10,
+            };
+          }
+          chunk1Started.resolve();
+          await releaseChunk1.promise;
+          throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const rebuildPromise = runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: hl.id,
+    });
+    await chunk1Started.promise;
+
+    // Concurrent user mutations during rebuild
+    await runtime.submit('notebook.editBlock', {
+      lectureId: hl.id,
+      blockId: 'b_locked_edit',
+      contentMd: 'Updated locked text mid-rebuild',
+    });
+    await runtime.submit('notebook.deleteBlock', {
+      lectureId: hl.id,
+      blockId: 'b_locked_del',
+    });
+    await runtime.submit('notebook.createBlock', {
+      lectureId: hl.id,
+      afterBlockId: 'b_locked_edit',
+      type: 'paragraph',
+      contentMd: 'Brand new user block mid-rebuild',
+    });
+
+    releaseChunk1.resolve();
+    const res = await rebuildPromise;
+    expect(res.ok).toBe(false);
+
+    const finalHostBlocks = hostStore.getBlocks(hl.id);
+    expect(finalHostBlocks.some((b) => b.id === 'b_unlocked')).toBe(true);
+    expect(finalHostBlocks.find((b) => b.id === 'b_locked_edit')?.contentMd).toBe(
+      'Updated locked text mid-rebuild',
+    );
+    expect(finalHostBlocks.some((b) => b.id === 'b_locked_del')).toBe(false);
+    expect(
+      finalHostBlocks.some((b) => b.contentMd === 'Brand new user block mid-rebuild'),
+    ).toBe(true);
+    runtime.dispose();
+
+    // Adapter parity
+    const adapterStore = makeAdapterStore();
+    const ac = adapterStore.saveCourse({ title: 'RollbackA', colorHex: '#2563EB', glossaryHint: '' });
+    const al = adapterStore.createLecture(ac.id, 'ZeroOpsA');
+    adapterStore.updateLecture(al.id, { status: 'COMPLETED', audioPath: 'za.wav' });
+    adapterStore.setBlocks(al.id, [
+      makeBlock(al.id, 'a_unlocked', 'a0', 'stable', 'Adapter pre-rebuild note', 1),
+      makeBlock(al.id, 'a_locked_edit', 'a1', 'user_locked', 'Old adapter locked', 2),
+      makeBlock(al.id, 'a_locked_del', 'a2', 'user_locked', 'Delete adapter locked', 3),
+    ]);
+    await seedAudioForLecture(al.id);
+
+    const aChunk1Started = makeDeferred<void>();
+    const aReleaseChunk1 = makeDeferred<void>();
+    let aCalls = 0;
+    const adapter = new BrowserLiveAdapter({
+      store: adapterStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          aCalls += 1;
+          if (aCalls === 1) {
+            return {
+              rawContent: JSON.stringify({ verbatim_heard: '', no_lecture_content: true, ops: [] }),
+              latencyMs: 10,
+            };
+          }
+          aChunk1Started.resolve();
+          await aReleaseChunk1.promise;
+          throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const aRebuild = adapter.rebuildLectureFromAudio(al.id);
+    await aChunk1Started.promise;
+
+    adapter.send({
+      type: 'UserEditBlock',
+      payload: { lectureId: al.id, blockId: 'a_locked_edit', contentMd: 'Updated adapter locked' },
+    });
+    adapter.send({
+      type: 'UserDeleteBlock',
+      payload: { lectureId: al.id, blockId: 'a_locked_del' },
+    });
+    adapter.send({
+      type: 'UserCreateBlock',
+      payload: {
+        lectureId: al.id,
+        afterBlockId: 'a_locked_edit',
+        type: 'paragraph',
+        contentMd: 'New adapter block mid-rebuild',
+      },
+    });
+
+    aReleaseChunk1.resolve();
+    expect(await aRebuild).toBe(false);
+    const finalAdapterBlocks = adapterStore.getBlocks(al.id);
+    expect(finalAdapterBlocks.some((b) => b.id === 'a_unlocked')).toBe(true);
+    expect(finalAdapterBlocks.find((b) => b.id === 'a_locked_edit')?.contentMd).toBe(
+      'Updated adapter locked',
+    );
+    expect(finalAdapterBlocks.some((b) => b.id === 'a_locked_del')).toBe(false);
+    expect(
+      finalAdapterBlocks.some((b) => b.contentMd === 'New adapter block mid-rebuild'),
+    ).toBe(true);
+    adapter.dispose();
+  });
+
+  it('DA-5: deleting a lecture mid-rebuild cancels remaining chunks and leaves zero orphaned blocks (HostLink & Adapter)', async () => {
+    stubAudioContextForDecode(makeThreeChunkSpeechPcm());
+
+    // HostLink
+    const hostStore = makeHostStore();
+    const hc = hostStore.saveCourse({ title: 'Del', colorHex: '#2563EB', glossaryHint: '' });
+    const hl = hostStore.createLecture(hc.id, 'DoDelete');
+    hostStore.updateLecture(hl.id, { status: 'COMPLETED', audioPath: 'd.wav' });
+    await seedAudioForLecture(hl.id);
+
+    const hStarted = makeDeferred<void>();
+    const hRelease = makeDeferred<void>();
+    const hComplete = vi.fn(async () => {
+      hStarted.resolve();
+      await hRelease.promise;
+      return makeDraftResponse('Should not resurrect', ['Orphan bullet']);
+    });
+    const link = new BrowserLiveHostLink({
+      store: hostStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: hComplete,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const pending = runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: hl.id,
+    });
+    await hStarted.promise;
+    await runtime.submit('notebook.deleteLecture', { lectureId: hl.id });
+    hRelease.resolve();
+    const reply = await pending;
+    expect(reply.ok).toBe(false);
+    expect(hComplete).toHaveBeenCalledTimes(1);
+    expect(hostStore.getBlocks(hl.id)).toEqual([]);
+    runtime.dispose();
+
+    // Adapter parity
+    const aStore = makeAdapterStore();
+    const ac = aStore.saveCourse({ title: 'DelA', colorHex: '#2563EB', glossaryHint: '' });
+    const al = aStore.createLecture(ac.id, 'DoDeleteA');
+    aStore.updateLecture(al.id, { status: 'COMPLETED', audioPath: 'da.wav' });
+    await seedAudioForLecture(al.id);
+
+    const aStarted = makeDeferred<void>();
+    const aRelease = makeDeferred<void>();
+    const aComplete = vi.fn(async () => {
+      aStarted.resolve();
+      await aRelease.promise;
+      return makeDraftResponse('Should not resurrect adapter', ['Adapter orphan']);
+    });
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: aComplete,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const aPending = adapter.rebuildLectureFromAudio(al.id);
+    await aStarted.promise;
+    adapter.send({ type: 'DeleteLecture', payload: { lectureId: al.id } });
+    aRelease.resolve();
+    expect(await aPending).toBe(false);
+    expect(aComplete).toHaveBeenCalledTimes(1);
+    expect(aStore.getBlocks(al.id)).toEqual([]);
+    adapter.dispose();
+  });
+
+  it('DA-4: single HTTP 400 (bad_request) bookmarks/drops only that chunk without opening circuit breaker (HostLink & Adapter)', async () => {
+    // HostLink
+    let hCalls = 0;
+    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
+    const link = new BrowserLiveHostLink({
+      store: makeHostStore(),
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          hCalls += 1;
+          if (hCalls === 1) {
+            throw new PcAiError('bad_request', 'Server returned an unexpected response.', {
+              status: 400,
+              retryable: false,
+            });
+          }
+          return makeDraftResponse('Healthy chunk 2', ['Chunk 2 survived 400']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((f) => frames.push(f));
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: '400', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime.submit('capture.start', {
+      courseId: runtime.read().document.courses[0]!.id,
+      title: 'BadReq',
+    });
+
+    emitHost(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() =>
+      expect(runtime.read().document.blocks.filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+    expect(hCalls).toBe(1);
+    expect(
+      frames.filter((f) => f.frame === 'intent_res' && !f.ok && f.intentId.startsWith('capture_notice_')),
+    ).toHaveLength(1);
+
+    // Chunk 2 MUST NOT be blocked by circuit breaker!
+    emitHost(makeValidWav(500), 4_000, 8_000);
+    await vi.waitFor(() =>
+      expect(
+        runtime.read().document.blocks.some((b) => b.contentMd.includes('Chunk 2 survived 400')),
+      ).toBe(true),
+    );
+    expect(hCalls).toBe(2);
+    runtime.dispose();
+
+    // Adapter parity
+    let aCalls = 0;
+    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
+    const aStore = makeAdapterStore();
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          aCalls += 1;
+          if (aCalls === 1) {
+            throw new PcAiError('bad_request', 'Server returned an unexpected response.', {
+              status: 400,
+              retryable: false,
+            });
+          }
+          return makeDraftResponse('Adapter healthy chunk 2', ['Adapter chunk 2 survived 400']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const events: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => events.push(m));
+    const ac = aStore.saveCourse({ title: '400A', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'BadReqA' } });
+    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
+    const aLecId = aStore.getActiveLectureId()!;
+
+    emitAdapter(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() =>
+      expect(aStore.getBlocks(aLecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+    expect(
+      events.filter((e) => e.type === 'ExportResult' && !e.payload.ok),
+    ).toHaveLength(1);
+
+    emitAdapter(makeValidWav(500), 4_000, 8_000);
+    await vi.waitFor(() =>
+      expect(
+        aStore.getBlocks(aLecId).some((b) => b.contentMd.includes('Adapter chunk 2 survived 400')),
+      ).toBe(true),
+    );
+    expect(aCalls).toBe(2);
+    adapter.dispose();
+  });
+
+  it('RT-12: quota_exhausted opens permanent (Infinity) circuit breaker past 60s until settings change (HostLink & Adapter)', async () => {
+    // HostLink
+    let hNow = 1_700_000_000_000;
+    let hFail = true;
+    const hComplete = vi.fn(async () => {
+      if (hFail) {
+        throw new PcAiError(
+          'quota_exhausted',
+          'Usage limit reached for this note mode. Switch modes or try again later.',
+          { status: 429, retryable: false },
+        );
+      }
+      return makeDraftResponse('Resumed after settings', ['Quota resumed']);
+    });
+    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
+    const link = new BrowserLiveHostLink({
+      store: makeHostStore(() => hNow),
+      clock: () => hNow,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: hComplete,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'Q', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime.submit('capture.start', {
+      courseId: runtime.read().document.courses[0]!.id,
+      title: 'QuotaInf',
+    });
+
+    emitHost(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() =>
+      expect(runtime.read().document.blocks.filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+
+    // Advance 10 minutes (> old 60s expiry) -> STILL open!
+    hNow += 600_000;
+    emitHost(makeValidWav(500), 4_000, 8_000);
+    await vi.waitFor(() =>
+      expect(runtime.read().document.blocks.filter((b) => b.type === 'audio_bookmark')).toHaveLength(2),
+    );
+    expect(hComplete).toHaveBeenCalledTimes(1);
+
+    hFail = false;
+    await runtime.submit('vault.updateEndpoint', {
+      config: {
+        baseUrl: BASE_SETTINGS.baseUrl,
+        liveModel: 'gemini-2.5-pro',
+        consolidatorModel: BASE_SETTINGS.consolidatorModel,
+        cfAccessClientId: '',
+      },
+      writeOnlySecrets: { apiKey: BASE_SETTINGS.apiKey },
+    });
+    emitHost(makeValidWav(500), 8_000, 12_000);
+    await vi.waitFor(() =>
+      expect(runtime.read().document.blocks.some((b) => b.contentMd.includes('Quota resumed'))).toBe(
+        true,
+      ),
+    );
+    expect(hComplete).toHaveBeenCalledTimes(2);
+    runtime.dispose();
+
+    // Adapter parity
+    let aNow = 1_700_000_000_000;
+    const aComplete = vi.fn().mockRejectedValue(
+      new PcAiError(
+        'quota_exhausted',
+        'Usage limit reached for this note mode. Switch modes or try again later.',
+        { status: 429, retryable: false },
+      ),
+    );
+    const aStore = makeAdapterStore();
+    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      clock: () => aNow,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: aComplete,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const ac = aStore.saveCourse({ title: 'QA', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'QuotaInfA' } });
+    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
+    const aLecId = aStore.getActiveLectureId()!;
+
+    emitAdapter(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() =>
+      expect(aStore.getBlocks(aLecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+    aNow += 600_000;
+    emitAdapter(makeValidWav(500), 4_000, 8_000);
+    await vi.waitFor(() =>
+      expect(aStore.getBlocks(aLecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(2),
+    );
+    expect(aComplete).toHaveBeenCalledTimes(1);
+    adapter.dispose();
+  });
+
+  it('DA-8/RT-7a: double polishLecture during in-flight Pass-2 runs Master Review once and reports blocked call as CONFLICT (never falsely clean)', async () => {
+    const pass2Started = makeDeferred<void>();
+    const releasePass2 = makeDeferred<void>();
+    const masterStarted = makeDeferred<void>();
+    const releaseMaster = makeDeferred<void>();
+    let masterCalls = 0;
+    let activeMaster = 0;
+    let maxConcurrentMaster = 0;
+
+    let emitChunk!: (wav: Uint8Array, s: number, e: number) => void;
+    const link = new BrowserLiveHostLink({
+      store: makeHostStore(),
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () =>
+          makeDraftResponse('Draft batch', ['D1', 'D2', 'D3', 'D4', 'D5', 'D6']),
+        ),
+        consolidateDrafts: vi.fn(async (_s, sysPrompt: string) => {
+          if (sysPrompt.includes('FULL-SESSION MASTER REVIEW DIRECTIVE')) {
+            masterCalls += 1;
+            activeMaster += 1;
+            maxConcurrentMaster = Math.max(maxConcurrentMaster, activeMaster);
+            masterStarted.resolve();
+            await releaseMaster.promise;
+            activeMaster -= 1;
+            return { rawContent: '{"ops":[]}', latencyMs: 10 };
+          }
+          pass2Started.resolve();
+          await releasePass2.promise;
+          return { rawContent: '{"ops":[]}', latencyMs: 10 };
+        }),
+      },
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'Race', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime.submit('vault.updatePreferences', { finalReviewDepth: 'off' });
+    await runtime.submit('capture.start', {
+      courseId: runtime.read().document.courses[0]!.id,
+      title: 'DoublePolish',
+    });
+    const lecId = runtime.read().document.activeLectureId!;
+
+    emitChunk(makeValidWav(500), 0, 5_000);
+    await pass2Started.promise;
+
+    // Stop capture without kicking Master Review (finalReviewDepth stays 'off') while Pass-2 is still running
+    await runtime.submit('capture.stop', { lectureId: lecId });
+
+    // Launch TWO concurrent polish calls while Pass-2 is active
+    const p1 = runtime.submit('notebook.runAssistant', { action: 'polish', lectureId: lecId });
+    const p2 = runtime.submit('notebook.runAssistant', { action: 'polish', lectureId: lecId });
+
+    releasePass2.resolve();
+    await masterStarted.promise;
+    const secondRes = await p2;
+    expect(secondRes.ok).toBe(false);
+    if (!secondRes.ok) {
+      expect(secondRes.error.code).toBe('CONFLICT');
+      expect(secondRes.error.userMessage).not.toBe('Notes are already clean.');
+    }
+
+    releaseMaster.resolve();
+    const firstRes = await p1;
+    expect(firstRes.ok).toBe(true);
+    expect(masterCalls).toBe(1);
+    expect(maxConcurrentMaster).toBe(1);
+    runtime.dispose();
+  });
+
+  it('DA-8/RT-7b: active rebuild assigns activeConsolidation, blocks polish with CONFLICT, and blocks capture.start without waking rebuild retry sleeper', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+    const store = makeHostStore();
+    const c = store.saveCourse({ title: 'Lock', colorHex: '#2563EB', glossaryHint: '' });
+    const l = store.createLecture(c.id, 'Rebuilding');
+    store.updateLecture(l.id, { status: 'COMPLETED', audioPath: 'r.wav' });
+    await seedAudioForLecture(l.id);
+
+    const sleepStarted = makeDeferred<void>();
+    const releaseSleep = makeDeferred<void>();
+    let calls = 0;
+    const link = new BrowserLiveHostLink({
+      store,
+      sleep: async () => {
+        sleepStarted.resolve();
+        await releaseSleep.promise;
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+              status: 503,
+              retryable: true,
+            });
+          }
+          return makeDraftResponse('Rebuilt after sleep', ['Clean rebuilt']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const rebuildPromise = runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: l.id,
+    });
+    await sleepStarted.promise;
+
+    // capture.start must reject cleanly with CONFLICT and MUST NOT wake rebuild's sleep!
+    const startRes = await runtime.submit('capture.start', { courseId: c.id, title: 'Blocked' });
+    expect(startRes.ok).toBe(false);
+    if (!startRes.ok) {
+      expect(startRes.error.code).toBe('CONFLICT');
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls).toBe(1);
+
+    // polish during active rebuild must reject with CONFLICT (NOT ok:true 'Notes are already clean.')
+    const polishRes = await runtime.submit('notebook.runAssistant', {
+      action: 'polish',
+      lectureId: l.id,
+    });
+    expect(polishRes.ok).toBe(false);
+    if (!polishRes.ok) {
+      expect(polishRes.error.code).toBe('CONFLICT');
+    }
+
+    releaseSleep.resolve();
+    const rebuildRes = await rebuildPromise;
+    expect(rebuildRes.ok).toBe(true);
+    runtime.dispose();
+
+    // Adapter parity: active rebuild blocks StartLecture without waking retry sleep and blocks polishLecture without false clean toast
+    const aStore = makeAdapterStore();
+    const ac = aStore.saveCourse({ title: 'LockA', colorHex: '#2563EB', glossaryHint: '' });
+    const al = aStore.createLecture(ac.id, 'RebuildingA');
+    aStore.updateLecture(al.id, { status: 'COMPLETED', audioPath: 'ra.wav' });
+    await seedAudioForLecture(al.id);
+    const aSleepStarted = makeDeferred<void>();
+    const aReleaseSleep = makeDeferred<void>();
+    let aCalls = 0;
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      sleep: async () => {
+        aSleepStarted.resolve();
+        await aReleaseSleep.promise;
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          aCalls += 1;
+          if (aCalls === 1) {
+            throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+              status: 503,
+              retryable: true,
+            });
+          }
+          return makeDraftResponse('Adapter rebuilt', ['Adapter clean rebuilt']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const aEvents: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => aEvents.push(m));
+    const aRebuild = adapter.rebuildLectureFromAudio(al.id);
+    await aSleepStarted.promise;
+    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'BlockedA' } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(aCalls).toBe(1);
+    expect(await adapter.polishLecture(al.id)).toBe(false);
+    expect(
+      aEvents.some(
+        (e) => e.type === 'ExportResult' && e.payload.message === 'Notes are already clean.',
+      ),
+    ).toBe(false);
+    aReleaseSleep.resolve();
+    expect(await aRebuild).toBe(true);
+    adapter.dispose();
+  });
+
+  it('DA-8/RT-7c & RT-7d: synchronous re-entrant settings update during bookmarkAndDropChunk does not spawn duplicate drain loop, and stale onIdleSilence is ignored', async () => {
+    let activeCalls = 0;
+    let maxActiveCalls = 0;
+    let callIdx = 0;
+    const secondStarted = makeDeferred<void>();
+    const releaseSecond = makeDeferred<void>();
+    const consolidateDrafts = vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 }));
+    let emitChunk!: (wav: Uint8Array, s: number, e: number) => void;
+    let emitIdle!: (ms: number) => void;
+
+    const store = makeHostStore();
+    const link = new BrowserLiveHostLink({
+      store,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          callIdx += 1;
+          activeCalls += 1;
+          maxActiveCalls = Math.max(maxActiveCalls, activeCalls);
+          try {
+            if (callIdx === 1) {
+              throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+            }
+            if (callIdx === 2) {
+              secondStarted.resolve();
+              await releaseSecond.promise;
+            }
+            return makeDraftResponse('Recovered bullet', [`Bullet ${callIdx}`]);
+          } finally {
+            activeCalls -= 1;
+          }
+        }),
+        consolidateDrafts,
+      },
+      audioSessionFactory: (cb) => {
+        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        emitIdle = (ms) => cb.onIdleSilence(ms);
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+
+    let triggeredReentrantUpdate = false;
+    link.subscribe((frame) => {
+      if (
+        !triggeredReentrantUpdate &&
+        frame.frame === 'state_patch' &&
+        frame.kind === 'delta' &&
+        frame.domain === 'notebook' &&
+        Array.isArray(frame.patch.mutations) &&
+        frame.patch.mutations.length === 1 &&
+        callIdx === 1 &&
+        store.getBlocks(store.getActiveLectureId()!).filter((b) => b.type === 'audio_bookmark')
+          .length === 2
+      ) {
+        triggeredReentrantUpdate = true;
+        // Synchronous re-entrant vault.updateEndpoint during bookmarkAndDropChunk before activeDrain would be assigned
+        link.send({
+          frame: 'intent_req',
+          intentId: 'reentrant_update',
+          domain: 'vault',
+          op: 'vault.updateEndpoint',
+          payload: {
+            config: {
+              baseUrl: BASE_SETTINGS.baseUrl,
+              liveModel: 'gemini-2.5-pro',
+              consolidatorModel: BASE_SETTINGS.consolidatorModel,
+              cfAccessClientId: '',
+            },
+            writeOnlySecrets: { apiKey: 'AIza-new-reentrant' },
+          },
+        });
+      }
+    });
+
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'Reent', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime.submit('capture.start', {
+      courseId: runtime.read().document.courses[0]!.id,
+      title: 'DrainLock',
+    });
+    const lecId = runtime.read().document.activeLectureId!;
+
+    // Trip auth breaker with chunk 1
+    emitChunk(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() =>
+      expect(store.getBlocks(lecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+
+    // Queue chunk 2 (hits open breaker -> bookmark #2 -> triggers synchronous vault.updateEndpoint) + chunk 3
+    emitChunk(makeValidWav(500), 4_000, 8_000);
+    emitChunk(makeValidWav(500), 8_000, 12_000);
+    await secondStarted.promise;
+    releaseSecond.resolve();
+    await vi.waitFor(() => expect(runtime.read().capture.pendingChunks).toBe(0));
+    expect(triggeredReentrantUpdate).toBe(true);
+    expect(maxActiveCalls).toBe(1);
+
+    // RT-7d: stop capture, seed 4 drafts, and fire stale onIdleSilence from old session -> MUST be ignored!
+    await runtime.submit('vault.updatePreferences', { finalReviewDepth: 'off' });
+    await runtime.submit('capture.stop', { lectureId: lecId });
+    await Promise.resolve();
+    consolidateDrafts.mockClear();
+    store.setBlocks(lecId, [
+      makeBlock(lecId, 's1', 'a0', 'draft', 'Draft 1'),
+      makeBlock(lecId, 's2', 'a1', 'draft', 'Draft 2'),
+      makeBlock(lecId, 's3', 'a2', 'draft', 'Draft 3'),
+      makeBlock(lecId, 's4', 'a3', 'draft', 'Draft 4'),
+    ]);
+    emitIdle(6_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(consolidateDrafts).not.toHaveBeenCalled();
+    runtime.dispose();
+  });
+
+  it('RT-8: stale in-flight 401 after vault.updateEndpoint/SaveSettings resets retries and retries under new key with zero bookmarks or bogus toasts (HostLink & Adapter)', async () => {
+    // HostLink
+    const firstStarted = makeDeferred<void>();
+    const releaseFirst = makeDeferred<void>();
+    const seenKeys: string[] = [];
+    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
+    const link = new BrowserLiveHostLink({
+      store: makeHostStore(),
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async (settings: AppSettings) => {
+          seenKeys.push(settings.apiKey);
+          if (settings.apiKey === 'AIza-test-key') {
+            firstStarted.resolve();
+            await releaseFirst.promise;
+            throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+          }
+          return makeDraftResponse('New key succeeded', ['Saved with new key']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((f) => frames.push(f));
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'RT8', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime.submit('capture.start', {
+      courseId: runtime.read().document.courses[0]!.id,
+      title: 'Stale401',
+    });
+
+    emitHost(makeValidWav(500), 0, 4_000);
+    await firstStarted.promise;
+
+    await runtime.submit('vault.updateEndpoint', {
+      config: {
+        baseUrl: BASE_SETTINGS.baseUrl,
+        liveModel: BASE_SETTINGS.liveModel,
+        consolidatorModel: BASE_SETTINGS.consolidatorModel,
+        cfAccessClientId: '',
+      },
+      writeOnlySecrets: { apiKey: 'AIza-fresh-key' },
+    });
+
+    releaseFirst.resolve();
+    await vi.waitFor(() =>
+      expect(
+        runtime.read().document.blocks.some((b) => b.contentMd.includes('Saved with new key')),
+      ).toBe(true),
+    );
+    expect(seenKeys).toEqual(['AIza-test-key', 'AIza-fresh-key']);
+    expect(runtime.read().document.blocks.filter((b) => b.type === 'audio_bookmark')).toHaveLength(0);
+    expect(
+      frames.filter((f) => f.frame === 'intent_res' && !f.ok && f.intentId.startsWith('capture_notice_')),
+    ).toHaveLength(0);
+    runtime.dispose();
+
+    // Adapter parity
+    const aFirstStarted = makeDeferred<void>();
+    const aReleaseFirst = makeDeferred<void>();
+    const aSeenKeys: string[] = [];
+    const aStore = makeAdapterStore();
+    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async (settings: AppSettings) => {
+          aSeenKeys.push(settings.apiKey);
+          if (settings.apiKey === 'AIza-test-key') {
+            aFirstStarted.resolve();
+            await aReleaseFirst.promise;
+            throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+          }
+          return makeDraftResponse('Adapter new key', ['Adapter saved with new key']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      audioSessionFactory: (cb) => {
+        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const events: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => events.push(m));
+    const ac = aStore.saveCourse({ title: 'RT8A', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'Stale401A' } });
+    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
+    const aLecId = aStore.getActiveLectureId()!;
+
+    emitAdapter(makeValidWav(500), 0, 4_000);
+    await aFirstStarted.promise;
+    adapter.send({
+      type: 'SaveSettings',
+      payload: { settings: { ...BASE_SETTINGS, apiKey: 'AIza-adapter-fresh' } },
+    });
+    aReleaseFirst.resolve();
+    await vi.waitFor(() =>
+      expect(
+        aStore.getBlocks(aLecId).some((b) => b.contentMd.includes('Adapter saved with new key')),
+      ).toBe(true),
+    );
+    expect(aSeenKeys).toEqual(['AIza-test-key', 'AIza-adapter-fresh']);
+    expect(aStore.getBlocks(aLecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'ExportResult' && !e.payload.ok)).toHaveLength(0);
+    adapter.dispose();
+  });
+
+  it('RT-8: rebuildFromSpeechChunks reads updated settings across retry sleep via optional getSettings', async () => {
+    let activeSettings: AppSettings = { ...BASE_SETTINGS, apiKey: 'AIza-old' };
+    const seenKeys: string[] = [];
+    const engine = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async (settings: AppSettings) => {
+          seenKeys.push(settings.apiKey);
+          if (settings.apiKey === 'AIza-old') {
+            throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+              status: 503,
+              retryable: true,
+            });
+          }
+          return makeDraftResponse('Updated settings rebuild', ['Rebuilt with new key']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const summary = await engine.rebuildFromSpeechChunks({
+      lectureId: 'lec_gs',
+      lectureTitle: 'Settings',
+      glossaryHint: '',
+      settings: activeSettings,
+      getSettings: () => activeSettings,
+      speechChunks: [{ wavBytes: makeValidWav(500), startMs: 0, endMs: 5_000 }],
+      getCurrentBlocks: () => [],
+      commitOps: vi.fn(),
+      sleep: async () => {
+        activeSettings = { ...BASE_SETTINGS, apiKey: 'AIza-updated' };
+      },
+    });
+    expect(seenKeys).toEqual(['AIza-old', 'AIza-updated']);
+    expect(summary.processedChunks).toBe(1);
+    expect(summary.failedChunks).toBe(0);
+  });
+
+  it('DA-6/RT-16: rebuildFromSpeechChunks skips empty_clip with 0 retries, classifies plain 400/limit:0 via classifyPipelineError, and never leaks raw unknown err.message', async () => {
+    // 1. empty_clip skipped without retrying or sleeping
+    const sleepCalls: number[] = [];
+    const onError = vi.fn();
+    let idx = 0;
+    const engine = new LiveNoteSynthesisEngine({
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          idx += 1;
+          if (idx === 1) throw new Error('Recorded audio clip was empty.');
+          return makeDraftResponse('Second chunk', ['Non-empty bullet']);
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const res = await engine.rebuildFromSpeechChunks({
+      lectureId: 'lec_empty',
+      lectureTitle: 'Empty',
+      glossaryHint: '',
+      settings: BASE_SETTINGS,
+      speechChunks: [
+        { wavBytes: makeValidWav(200), startMs: 0, endMs: 1_000 },
+        { wavBytes: makeValidWav(500), startMs: 1_000, endMs: 5_000 },
+      ],
+      getCurrentBlocks: () => [],
+      commitOps: vi.fn(),
+      onError,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+    });
+    expect(sleepCalls).toEqual([]);
+    expect(onError).not.toHaveBeenCalled();
+    expect(res).toEqual({
+      processedChunks: 1,
+      failedChunks: 0,
+      abortedEarly: false,
+      fatalError: null,
+      lastError: null,
+    });
+
+    // 2. Raw unknown Error message and rogue config message are NEVER embedded into PcAiError.message
+    for (const rawErr of [
+      new Error('ECONNRESET internal-proxy.corp?api_key=AIza-SECRET-LEAK'),
+      new Error('Enter a valid server address: secret=AIza-SECRET-LEAK'),
+      new PcAiError('network', 'Raw stacktrace with AIza-SECRET-LEAK', { retryable: false }),
+    ]) {
+      const leakOnError = vi.fn();
+      const leakEngine = new LiveNoteSynthesisEngine({
+        aiClient: {
+          testConnection: vi.fn(),
+          completeAudioChunk: vi.fn().mockRejectedValue(rawErr),
+          consolidateDrafts: vi.fn(),
+        },
+      });
+      const leakSummary = await leakEngine.rebuildFromSpeechChunks({
+        lectureId: 'lec_leak',
+        lectureTitle: 'Leak',
+        glossaryHint: '',
+        settings: BASE_SETTINGS,
+        speechChunks: [{ wavBytes: makeValidWav(500), startMs: 0, endMs: 5_000 }],
+        getCurrentBlocks: () => [],
+        commitOps: vi.fn(),
+        onError: leakOnError,
+        sleep: async () => {},
+      });
+      expect(leakSummary.lastError?.message).not.toContain('AIza-SECRET-LEAK');
+      expect(leakSummary.lastError?.message).not.toContain('internal-proxy.corp');
+      expect(leakOnError).toHaveBeenCalledTimes(1);
+    }
+
+    // 3. Plain 400 / limit: 0 classified as non-retryable fatal (0 retries, 0 sleep)
+    for (const [msg, expectedKind] of [
+      ['HTTP 400 Bad Request: bad wav', 'bad_request'],
+      ['Resource exhausted: limit: 0', 'quota_exhausted'],
+    ] as const) {
+      const complete = vi.fn().mockRejectedValue(new Error(msg));
+      const sleepSpy = vi.fn(async () => {});
+      const eng = new LiveNoteSynthesisEngine({
+        aiClient: { testConnection: vi.fn(), completeAudioChunk: complete, consolidateDrafts: vi.fn() },
+      });
+      const out = await eng.rebuildFromSpeechChunks({
+        lectureId: 'lec_plain_fatal',
+        lectureTitle: 'Plain',
+        glossaryHint: '',
+        settings: BASE_SETTINGS,
+        speechChunks: [
+          { wavBytes: makeValidWav(500), startMs: 0, endMs: 5_000 },
+          { wavBytes: makeValidWav(500), startMs: 5_000, endMs: 10_000 },
+        ],
+        getCurrentBlocks: () => [],
+        commitOps: vi.fn(),
+        sleep: sleepSpy,
+      });
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(sleepSpy).not.toHaveBeenCalled();
+      expect(out.abortedEarly).toBe(true);
+      expect(out.fatalError?.kind).toBe(expectedKind);
+    }
+  });
+
+  it('RT-5: rebuildFromSpeechChunks aborts early after 3 consecutive transient failures and rebuildLectureFromAudio returns ok=false on partial failure while preserving rebuilt blocks', async () => {
+    // 1. Engine aborts after 3 consecutive transient failures out of 5 chunks
+    const complete = vi.fn().mockRejectedValue(
+      new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+        status: 503,
+        retryable: true,
+      }),
+    );
+    const consolidate = vi.fn();
+    const engine = new LiveNoteSynthesisEngine({
+      aiClient: { testConnection: vi.fn(), completeAudioChunk: complete, consolidateDrafts: consolidate },
+    });
+    const summary = await engine.rebuildFromSpeechChunks({
+      lectureId: 'lec_3fail',
+      lectureTitle: 'ThreeFail',
+      glossaryHint: '',
+      settings: BASE_SETTINGS,
+      speechChunks: Array.from({ length: 5 }, (_, i) => ({
+        wavBytes: makeValidWav(500),
+        startMs: i * 5_000,
+        endMs: (i + 1) * 5_000,
+      })),
+      getCurrentBlocks: () => [],
+      commitOps: vi.fn(),
+      sleep: async () => {},
+    });
+    expect(complete).toHaveBeenCalledTimes(9); // 3 chunks x 3 attempts (chunks 4 & 5 skipped!)
+    expect(consolidate).not.toHaveBeenCalled();
+    expect(summary.processedChunks).toBe(0);
+    expect(summary.failedChunks).toBe(3);
+    expect(summary.abortedEarly).toBe(true);
+    expect(summary.fatalError).toBeNull();
+    expect(Object.keys(summary).sort()).toEqual([
+      'abortedEarly',
+      'failedChunks',
+      'fatalError',
+      'lastError',
+      'processedChunks',
+    ]);
+
+    // 2. HostLink & Adapter return ok=false when chunk 0 succeeds and remaining chunks fail transiently, keeping chunk 0 notes
+    stubAudioContextForDecode(makeFiveChunkSpeechPcm());
+    const hStore = makeHostStore();
+    const hc = hStore.saveCourse({ title: 'Partial', colorHex: '#2563EB', glossaryHint: '' });
+    const hl = hStore.createLecture(hc.id, 'PartialRebuild');
+    hStore.updateLecture(hl.id, { status: 'COMPLETED', audioPath: 'p.wav' });
+    hStore.setBlocks(hl.id, [
+      makeBlock(hl.id, 'old_draft', 'a0', 'stable', 'Old note'),
+      makeBlock(hl.id, 'locked_keep', 'a1', 'user_locked', 'Locked note'),
+    ]);
+    await seedAudioForLecture(hl.id);
+
+    let hCall = 0;
+    const hAi = vi.fn(async () => {
+      hCall += 1;
+      if (hCall === 1) return makeDraftResponse('First chunk ok', ['Kept chunk 1 note']);
+      throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+        status: 503,
+        retryable: true,
+      });
+    });
+    const link = new BrowserLiveHostLink({
+      store: hStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: hAi,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const reply = await runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: hl.id,
+    });
+    expect(reply.ok).toBe(false);
+    if (!reply.ok) {
+      expect(reply.error.userMessage).toBe('Server had a temporary problem. Please try again.');
+    }
+    expect(hStore.getBlocks(hl.id).some((b) => b.contentMd.includes('Kept chunk 1 note'))).toBe(true);
+    expect(hStore.getBlocks(hl.id).some((b) => b.id === 'locked_keep')).toBe(true);
+    expect(hStore.getBlocks(hl.id).some((b) => b.id === 'old_draft')).toBe(false);
+    // 1 success + 3 consecutive failing chunks * 3 attempts = 10 calls (aborted before 5th chunk)
+    expect(hAi).toHaveBeenCalledTimes(10);
+    runtime.dispose();
+
+    // Adapter parity
+    const aStore = makeAdapterStore();
+    const ac = aStore.saveCourse({ title: 'PartialA', colorHex: '#2563EB', glossaryHint: '' });
+    const al = aStore.createLecture(ac.id, 'PartialRebuildA');
+    aStore.updateLecture(al.id, { status: 'COMPLETED', audioPath: 'pa.wav' });
+    aStore.setBlocks(al.id, [
+      makeBlock(al.id, 'a_old', 'a0', 'stable', 'Old adapter note'),
+      makeBlock(al.id, 'a_lock', 'a1', 'user_locked', 'Locked adapter note'),
+    ]);
+    await seedAudioForLecture(al.id);
+    let aCall = 0;
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          aCall += 1;
+          if (aCall === 1) return makeDraftResponse('Adapter first ok', ['Adapter kept chunk 1']);
+          throw new PcAiError('timeout', 'Server took too long to respond.', { retryable: true });
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const events: KotlinToWebMessage[] = [];
+    adapter.subscribe((m) => events.push(m));
+    expect(await adapter.rebuildLectureFromAudio(al.id)).toBe(false);
+    expect(aStore.getBlocks(al.id).some((b) => b.contentMd.includes('Adapter kept chunk 1'))).toBe(
+      true,
+    );
+    expect(
+      events
+        .filter((e): e is Extract<KotlinToWebMessage, { type: 'ExportResult' }> => e.type === 'ExportResult')
+        .at(-1)?.payload.ok,
+    ).toBe(false);
+    adapter.dispose();
+  });
+
+  it('DA-10 & DA-12a: stopRecordingSession skips auto Master Review when circuit breaker is open or only audio_bookmarks exist, while manual polish stays allowed with classified.hostErrorCode', async () => {
+    const consolidateHost = vi.fn().mockRejectedValue(
+      new PcAiError('not_found', 'Selected note mode was not found on the server.', {
+        status: 404,
+        retryable: false,
+      }),
+    );
+    let hCalls = 0;
+    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
+    const hStore = makeHostStore();
+    const link = new BrowserLiveHostLink({
+      store: hStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          hCalls += 1;
+          if (hCalls === 1) return makeDraftResponse('Valid first chunk', ['Valid draft note']);
+          throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+        }),
+        consolidateDrafts: consolidateHost,
+      },
+      audioSessionFactory: (cb) => {
+        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'DA10', colorHex: '#2563EB', glossaryHint: '' });
+    await runtime.submit('capture.start', {
+      courseId: runtime.read().document.courses[0]!.id,
+      title: 'BreakerStop',
+    });
+    const lecId = runtime.read().document.activeLectureId!;
+
+    emitHost(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() => expect(hStore.getBlocks(lecId)).toHaveLength(1));
+    // Chunk 2 trips auth circuit breaker
+    emitHost(makeValidWav(500), 4_000, 8_000);
+    await vi.waitFor(() =>
+      expect(hStore.getBlocks(lecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+
+    // Stopping recording with open breaker MUST NOT fire auto runMasterReviewPass!
+    await runtime.submit('capture.stop', { lectureId: lecId });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(consolidateHost).not.toHaveBeenCalled();
+    expect(runtime.read().document.refinement.phase).toBe('idle');
+
+    // Manual polishLecture IS still allowed and maps 404 -> NOT_FOUND (DA-12a)
+    const manualPolish = await runtime.submit('notebook.runAssistant', {
+      action: 'polish',
+      lectureId: lecId,
+    });
+    expect(consolidateHost).toHaveBeenCalledTimes(1);
+    expect(manualPolish.ok).toBe(false);
+    if (!manualPolish.ok) {
+      expect(manualPolish.error.code).toBe('NOT_FOUND');
+    }
+
+    // Bookmark-only lecture with closed breaker ALSO skips Master Review
+    consolidateHost.mockClear();
+    const bmLec = hStore.createLecture(runtime.read().document.courses[0]!.id, 'BookmarksOnly');
+    hStore.updateLecture(bmLec.id, { status: 'COMPLETED' });
+    hStore.insertAudioBookmark(bmLec.id, 0, 5_000);
+    const bmPolish = await runtime.submit('notebook.runAssistant', {
+      action: 'polish',
+      lectureId: bmLec.id,
+    });
+    expect(bmPolish.ok).toBe(true);
+    expect(consolidateHost).not.toHaveBeenCalled();
+    runtime.dispose();
+
+    // Adapter parity: stopRecordingSession skips Master Review when breaker is open
+    const consolidateAdapter = vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 }));
+    let aCalls = 0;
+    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
+    const aStore = makeAdapterStore();
+    const adapter = new BrowserLiveAdapter({
+      store: aStore,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          aCalls += 1;
+          if (aCalls === 1) return makeDraftResponse('Adapter valid', ['Adapter draft']);
+          throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
+        }),
+        consolidateDrafts: consolidateAdapter,
+      },
+      audioSessionFactory: (cb) => {
+        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+    });
+    const ac = aStore.saveCourse({ title: 'DA10A', colorHex: '#2563EB', glossaryHint: '' });
+    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'BreakerStopA' } });
+    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
+    const aLecId = aStore.getActiveLectureId()!;
+    emitAdapter(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() => expect(aStore.getBlocks(aLecId)).toHaveLength(1));
+    emitAdapter(makeValidWav(500), 4_000, 8_000);
+    await vi.waitFor(() =>
+      expect(aStore.getBlocks(aLecId).filter((b) => b.type === 'audio_bookmark')).toHaveLength(1),
+    );
+    adapter.send({ type: 'StopLecture', payload: { lectureId: aLecId } });
+    await vi.waitFor(() => expect(aStore.getLectures().find((l) => l.id === aLecId)?.status).toBe('COMPLETED'));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(consolidateAdapter).not.toHaveBeenCalled();
     adapter.dispose();
   });
 });

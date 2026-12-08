@@ -23,6 +23,11 @@ import {
   type PcAiErrorKind,
 } from './pcAiClient';
 import { betweenSortKey, nextFractionalSortKey } from './pcStorage';
+import {
+  buildAiConfigFingerprint,
+  classifyPipelineError,
+  sanitizePipelineUserMessage,
+} from './pipelineRetry';
 
 export {
   DEFAULT_NOTE_PREFERENCES,
@@ -1741,6 +1746,7 @@ export interface RebuildFromChunksInput {
   lectureTitle: string;
   glossaryHint: string;
   settings: AppSettings;
+  getSettings?: () => AppSettings;
   preferences?: Partial<NoteCapturePreferences>;
   speechChunks: ReadonlyArray<{ wavBytes: Uint8Array; startMs: number; endMs: number }>;
   getCurrentBlocks: () => NoteBlock[];
@@ -1759,69 +1765,83 @@ export interface RebuildFromChunksResult {
   lastError: PcAiError | null;
 }
 
+export function mergeRebuildRollbackBlocks(
+  previousBlocks: readonly NoteBlock[],
+  liveBlocks: readonly NoteBlock[],
+): NoteBlock[] {
+  const liveById = new Map<string, NoteBlock>();
+  for (const block of liveBlocks) {
+    liveById.set(block.id, block);
+  }
+  const emitted = new Set<string>();
+  const merged: NoteBlock[] = [];
+  for (const prev of previousBlocks) {
+    const live = liveById.get(prev.id);
+    if (live) {
+      merged.push({ ...live });
+      emitted.add(prev.id);
+    } else if (prev.status !== 'user_locked') {
+      merged.push({ ...prev });
+      emitted.add(prev.id);
+    }
+  }
+  let hasAdded = false;
+  for (const live of liveBlocks) {
+    if (!emitted.has(live.id)) {
+      merged.push({ ...live });
+      hasAdded = true;
+    }
+  }
+  if (hasAdded) {
+    merged.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+  }
+  return merged;
+}
+
 const MAX_REBUILD_CHUNK_RETRIES = 2;
 const MAX_REBUILD_RETRY_SLEEP_MS = 20_000;
+const MAX_CONSECUTIVE_TRANSIENT_REBUILD_FAILURES = 3;
+const MAX_REBUILD_CONFIG_RESETS_PER_CHUNK = 3;
 
-function coerceRebuildError(err: unknown): PcAiError {
-  if (isPcAiError(err)) return err;
-  const msg = err instanceof Error ? err.message : '';
-  if (/invalid access key|unauthorized|\b401\b/i.test(msg)) {
-    return new PcAiError('auth', 'Invalid access key.', {
-      status: 401,
-      retryable: false,
+function statusHintForPipelineError(kind: PcAiErrorKind, message: string): number | undefined {
+  switch (kind) {
+    case 'auth':
+      return message.startsWith('Access denied.') ? 403 : 401;
+    case 'not_found':
+      return 404;
+    case 'bad_request':
+      return 400;
+    case 'quota_exhausted':
+    case 'rate_limited':
+      return 429;
+    default:
+      return undefined;
+  }
+}
+
+function coerceRebuildError(err: unknown): PcAiError | null {
+  const classified = classifyPipelineError(err);
+  if (classified.kind === 'empty_clip') {
+    return null;
+  }
+  if (isPcAiError(err)) {
+    const safeMessage = sanitizePipelineUserMessage(err.kind, err.message);
+    if (safeMessage === err.message) {
+      return err;
+    }
+    return new PcAiError(err.kind, safeMessage, {
+      status: err.status ?? undefined,
+      retryable: err.retryable,
+      retryAfterMs: err.retryAfterMs ?? undefined,
       cause: err,
     });
   }
-  if (/access denied|forbidden|\b403\b/i.test(msg)) {
-    return new PcAiError('auth', 'Access denied. Check your access key.', {
-      status: 403,
-      retryable: false,
-      cause: err,
-    });
-  }
-  if (/not found|\b404\b/i.test(msg)) {
-    return new PcAiError('not_found', 'Selected note mode was not found on the server.', {
-      status: 404,
-      retryable: false,
-      cause: err,
-    });
-  }
-  if (/usage limit|quota/i.test(msg)) {
-    return new PcAiError(
-      'quota_exhausted',
-      'Usage limit reached for this note mode. Switch modes or try again later.',
-      { status: 429, retryable: false, cause: err },
-    );
-  }
-  if (/enter a valid server address|enter a fast note mode|enter a deep summary mode/i.test(msg)) {
-    return new PcAiError('config', msg, { retryable: false, cause: err });
-  }
-  if (/too long|timeout|timed out|\b504\b/i.test(msg)) {
-    return new PcAiError('timeout', 'Server took too long to respond.', {
-      retryable: true,
-      cause: err,
-    });
-  }
-  if (/busy|rate limit|\b429\b/i.test(msg)) {
-    return new PcAiError('rate_limited', 'Server is busy right now. Please try again shortly.', {
-      status: 429,
-      retryable: true,
-      cause: err,
-    });
-  }
-  if (/temporary problem|\b503\b|\b502\b|\b500\b/i.test(msg)) {
-    return new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
-      retryable: true,
-      cause: err,
-    });
-  }
-  return new PcAiError(
-    'network',
-    msg && !/failed to fetch|load failed/i.test(msg)
-      ? msg
-      : 'Could not reach server. Check the server address or Wi-Fi.',
-    { retryable: true, cause: err },
-  );
+  return new PcAiError(classified.kind, classified.userMessage, {
+    status: statusHintForPipelineError(classified.kind, classified.userMessage),
+    retryable: classified.retryable,
+    retryAfterMs: classified.retryAfterMs ?? undefined,
+    cause: err,
+  });
 }
 
 function buildReadOnlySectionContext(
@@ -2149,12 +2169,14 @@ export class LiveNoteSynthesisEngine {
       ...input.preferences,
     };
     const isCancelled = input.isCancelled ?? (() => false);
+    const resolveSettings = (): AppSettings => input.getSettings?.() ?? input.settings;
     const sleep =
       input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.clearLecture(input.lectureId);
 
     let processedChunks = 0;
     let failedChunks = 0;
+    let consecutiveTransientFailures = 0;
     let abortedEarly = false;
     let fatalError: PcAiError | null = null;
     let lastError: PcAiError | null = null;
@@ -2169,18 +2191,24 @@ export class LiveNoteSynthesisEngine {
         const chunk = input.speechChunks[i]!;
 
         let succeeded = false;
+        let skippedEmpty = false;
         let chunkError: PcAiError | null = null;
+        let configResets = 0;
 
         for (let attempt = 0; attempt <= MAX_REBUILD_CHUNK_RETRIES; attempt += 1) {
           if (isCancelled()) {
             abortedEarly = true;
             break;
           }
+          const attemptSettings = resolveSettings();
+          const attemptFingerprint = input.getSettings
+            ? buildAiConfigFingerprint(attemptSettings)
+            : null;
           try {
             const result = await this.processAudioChunk({
               lectureId: input.lectureId,
               glossaryHint: input.glossaryHint,
-              settings: input.settings,
+              settings: attemptSettings,
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
               wavBytes: chunk.wavBytes,
@@ -2195,10 +2223,29 @@ export class LiveNoteSynthesisEngine {
             if (result.committed) {
               processedChunks += 1;
             }
+            consecutiveTransientFailures = 0;
             succeeded = true;
             break;
           } catch (err) {
+            if (isCancelled()) {
+              abortedEarly = true;
+              break;
+            }
+            if (
+              attemptFingerprint !== null &&
+              configResets < MAX_REBUILD_CONFIG_RESETS_PER_CHUNK &&
+              buildAiConfigFingerprint(resolveSettings()) !== attemptFingerprint
+            ) {
+              configResets += 1;
+              attempt = -1;
+              continue;
+            }
+
             const aiErr = coerceRebuildError(err);
+            if (aiErr === null) {
+              skippedEmpty = true;
+              break;
+            }
             chunkError = aiErr;
 
             if (!aiErr.retryable) {
@@ -2232,6 +2279,14 @@ export class LiveNoteSynthesisEngine {
                 abortedEarly = true;
                 break;
               }
+              if (
+                attemptFingerprint !== null &&
+                configResets < MAX_REBUILD_CONFIG_RESETS_PER_CHUNK &&
+                buildAiConfigFingerprint(resolveSettings()) !== attemptFingerprint
+              ) {
+                configResets += 1;
+                attempt = -1;
+              }
             }
           }
         }
@@ -2243,22 +2298,32 @@ export class LiveNoteSynthesisEngine {
           break;
         }
 
+        if (skippedEmpty) {
+          continue;
+        }
+
         if (!succeeded && chunkError) {
           failedChunks += 1;
+          consecutiveTransientFailures += 1;
           lastError = chunkError;
           input.onError?.(chunkError);
+          if (consecutiveTransientFailures >= MAX_CONSECUTIVE_TRANSIENT_REBUILD_FAILURES) {
+            abortedEarly = true;
+            break;
+          }
         }
       }
 
       if (!abortedEarly && !isCancelled() && processedChunks > 0) {
         input.onPendingChunksChange?.(1);
+        const latestSettings = resolveSettings();
         try {
           if (prefs.finalReviewDepth !== 'off') {
             await this.runMasterReview({
               lectureId: input.lectureId,
               lectureTitle: input.lectureTitle,
               glossaryHint: input.glossaryHint,
-              settings: input.settings,
+              settings: latestSettings,
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
               commitOps: input.commitOps,
@@ -2268,7 +2333,7 @@ export class LiveNoteSynthesisEngine {
             await this.consolidateWindow({
               lectureId: input.lectureId,
               glossaryHint: input.glossaryHint,
-              settings: input.settings,
+              settings: latestSettings,
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
               commitOps: input.commitOps,
