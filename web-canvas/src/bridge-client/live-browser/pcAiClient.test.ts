@@ -1607,6 +1607,63 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       const finishRes = await finishClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
       expect(finishRes.rawContent).toBe('{"verbatim_heard":"cut');
     });
+
+    it('evaluates unclosed fenced SSE JSON with 50k internal spaces in linear time and strips valid closing fences', async () => {
+      const padding = ' '.repeat(50_000);
+      const balancedUnclosed = `\`\`\`json\n{"ops":[{"md":"${padding}"}]}`;
+      const balancedSse = `data: ${JSON.stringify({
+        choices: [{ delta: { content: balancedUnclosed } }],
+      })}\n\n`;
+      const balancedClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => makeSseResponse([balancedSse])) as unknown as typeof fetch,
+      });
+      const t0 = performance.now();
+      const balancedRes = await balancedClient.completeAudioChunk(
+        GOOGLE_SETTINGS,
+        'sys',
+        'ctx',
+        SAMPLE_WAV,
+      );
+      expect(performance.now() - t0).toBeLessThan(150);
+      expect(balancedRes.rawContent).toBe(balancedUnclosed);
+
+      const truncatedUnclosed = `\`\`\`json\n{"ops":[{"md":"${padding}"`;
+      const truncatedSse = `data: ${JSON.stringify({
+        choices: [{ delta: { content: truncatedUnclosed } }],
+      })}\n\n`;
+      const truncatedClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => makeSseResponse([truncatedSse])) as unknown as typeof fetch,
+      });
+      const t1 = performance.now();
+      await expect(
+        truncatedClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'network', retryable: true });
+      expect(performance.now() - t1).toBeLessThan(150);
+
+      for (const validFenced of [
+        '```json\n{"verbatim_heard":"ok","ops":[]}\n```   \n',
+        '```json\r\n{"verbatim_heard":"ok","ops":[]}\r\n\t``` \t\r\n',
+        '```json\n{"verbatim_heard":"ok","ops":[]}  `  ',
+      ]) {
+        const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: validFenced } }] })}\n\n`;
+        const client = new PcAiClient({
+          fetchImpl: vi.fn(async () => makeSseResponse([sse])) as unknown as typeof fetch,
+        });
+        const res = await client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV);
+        expect(res.rawContent).toBe(validFenced);
+      }
+
+      // Four trailing backticks leaves one stray tick after stripping at most 3 -> rejected
+      const fourTickSse = `data: ${JSON.stringify({
+        choices: [{ delta: { content: '```json\n{"ops":[]}\n````' } }],
+      })}\n\n`;
+      const fourTickClient = new PcAiClient({
+        fetchImpl: vi.fn(async () => makeSseResponse([fourTickSse])) as unknown as typeof fetch,
+      });
+      await expect(
+        fourTickClient.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV),
+      ).rejects.toMatchObject({ kind: 'network', retryable: true });
+    });
   });
 
   describe('RT-2 — linear SSE sniffer and inline <think> scanner (no polynomial ReDoS)', () => {
@@ -2062,6 +2119,18 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       reqEmitter.emit('data', Buffer.from(JSON.stringify({ targetUrl: TARGET_URL, body: '{}' })));
       reqEmitter.emit('end');
       await vi.waitFor(() => expect(noOnceState.ended).toBe(true));
+
+      // Mock res with .once() whose write() returns undefined (void) must NOT block awaiting drain
+      const voidPair = makeMockProxyPair();
+      voidPair.res.write = (() => undefined) as unknown as ServerResponse['write'];
+      handleAiProxyRequest(
+        voidPair.req,
+        voidPair.res,
+        vi.fn(),
+        vi.fn(async () => makeSseResponse(['data: [DONE]\n\n'])) as unknown as typeof fetch,
+      );
+      emitProxyPayload(voidPair, { targetUrl: TARGET_URL, body: '{}' });
+      await vi.waitFor(() => expect(voidPair.state.resEnded).toBe(true), { timeout: 250 });
     });
 
     it('caps PcAiClient lineBuf, accumulated SSE content, and non-SSE response text at 4 MiB', async () => {
@@ -2444,6 +2513,22 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       expect(normalizeCompletionsUrl('https://api.example.com./v1')).toBe(
         'https://api.example.com/v1/chat/completions',
       );
+      expect(normalizeCompletionsUrl('https://api.example.com.../v1')).toBe(
+        'https://api.example.com/v1/chat/completions',
+      );
+      expect(normalizeCompletionsUrl('https://generativelanguage.googleapis.com.../v1beta')).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      );
+
+      const dottedHost = `a${'.'.repeat(50_000)}b`;
+      const t0 = performance.now();
+      expect(normalizeCompletionsUrl(`https://${dottedHost}/v1`)).toBe(
+        `https://${dottedHost}/v1/chat/completions`,
+      );
+      expect(normalizeCompletionsUrl(`https://${dottedHost}.../v1`)).toBe(
+        `https://${dottedHost}/v1/chat/completions`,
+      );
+      expect(performance.now() - t0).toBeLessThan(150);
     });
   });
 

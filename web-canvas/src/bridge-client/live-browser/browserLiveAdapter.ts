@@ -493,11 +493,18 @@ export class BrowserLiveAdapter implements TransportPort {
     title: string | null,
     requestId: string | null,
   ): Promise<void> {
-    if (this.consolidationKind === 'rebuild') {
+    const isRebuilding = (): boolean => this.consolidationKind === 'rebuild';
+    if (isRebuilding()) {
       this.emitToast(false, 'Cannot start recording while rebuilding notes.');
       return;
     }
-    if (this.recordingLectureId) await this.stopRecordingSession(this.recordingLectureId, false);
+    if (this.recordingLectureId) {
+      await this.stopRecordingSession(this.recordingLectureId, false);
+      if (isRebuilding()) {
+        this.emitToast(false, 'Cannot start recording while rebuilding notes.');
+        return;
+      }
+    }
     this.player.reset();
     this.sseCaptionLockUntilMs = 0;
     this.lastConsolidationAtMs = 0;

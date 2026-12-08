@@ -362,7 +362,7 @@ async function writeSseChunkWithBackpressure(
 ): Promise<void> {
   if (res.writableEnded || isClientClosed()) return;
   const canContinue = res.write(chunk);
-  if (canContinue || typeof res.once !== 'function') return;
+  if (canContinue !== false || typeof res.once !== 'function') return;
   if (res.writableEnded || isClientClosed() || signal.aborted) return;
 
   let onDrain!: () => void;

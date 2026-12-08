@@ -878,7 +878,8 @@ export class BrowserLiveHostLink implements HostLink {
       this.activeSourceId = frame.payload.sourceId;
     }
 
-    if (this.consolidationKind === 'rebuild') {
+    const isRebuilding = (): boolean => this.consolidationKind === 'rebuild';
+    if (isRebuilding()) {
       this.replyError(
         frame.intentId,
         'CONFLICT',
@@ -889,6 +890,14 @@ export class BrowserLiveHostLink implements HostLink {
 
     if (this.recordingLectureId) {
       await this.stopRecordingSession(this.recordingLectureId, false);
+      if (isRebuilding()) {
+        this.replyError(
+          frame.intentId,
+          'CONFLICT',
+          'Cannot start recording while rebuilding notes.',
+        );
+        return;
+      }
     }
     this.player.reset();
     this.sseCaptionLockUntilMs = 0;

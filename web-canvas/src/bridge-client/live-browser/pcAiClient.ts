@@ -131,6 +131,14 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 0x2e) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   const trimmed = rawBaseUrl.trim();
   if (!trimmed) return null;
@@ -144,7 +152,7 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   if (parsed.username || parsed.password) return null;
 
   const lowerHost = parsed.hostname.toLowerCase();
-  const normalizedHost = lowerHost.replace(/\.+$/, '');
+  const normalizedHost = stripTrailingDots(lowerHost);
   if (!normalizedHost) return null;
   if (normalizedHost !== lowerHost) {
     parsed.hostname = normalizedHost;
@@ -172,7 +180,7 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
 function isGoogleOpenAiUrl(targetUrl: string): boolean {
   try {
     return (
-      new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, '') ===
+      stripTrailingDots(new URL(targetUrl).hostname.toLowerCase()) ===
       'generativelanguage.googleapis.com'
     );
   } catch {
@@ -671,7 +679,15 @@ function hasBalancedJsonStructure(raw: string): boolean {
     const firstNewline = text.indexOf('\n');
     if (firstNewline === -1) return false;
     text = text.slice(firstNewline + 1).trim();
-    text = text.replace(/(?:\r?\n)?[ \t]*`{1,3}[ \t]*$/, '').trim();
+    let end = text.length;
+    let ticks = 0;
+    while (end > 0 && ticks < 3 && text.charCodeAt(end - 1) === 0x60) {
+      end -= 1;
+      ticks += 1;
+    }
+    if (ticks > 0) {
+      text = text.slice(0, end).trimEnd();
+    }
   }
 
   if (text.length === 0) return false;
