@@ -1,5 +1,6 @@
 package com.keyleaf.app.bridge
 
+import com.keyleaf.audiocapture.audio.AudioInputDeviceSelector
 import com.keyleaf.core.model.AbnormalTerminationInfo
 import com.keyleaf.core.model.CaptureDeltaPatch
 import com.keyleaf.core.model.CaptureProjection
@@ -51,11 +52,15 @@ internal class CaptureHostHandler(
     fun buildProjection(): CaptureProjection {
         val status = captureController.audioStatusFlow.value
         val sources = availableCaptureSources()
-        val resolvedActiveSourceId = if (sources.any { it.id == activeSourceId }) {
+        val activeSourcePermitted = !isBluetoothSourceId(activeSourceId) ||
+            platformActions.isBluetoothConnectGranted()
+        val resolvedActiveSourceId = if (activeSourcePermitted && sources.any { it.id == activeSourceId }) {
             activeSourceId
         } else {
-            activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
-            onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
+            if (activeSourceId != CaptureProjection.DEFAULT_MIC_SOURCE_ID) {
+                activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+                onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
+            }
             CaptureProjection.DEFAULT_MIC_SOURCE_ID
         }
         return CaptureProjection(
@@ -134,6 +139,11 @@ internal class CaptureHostHandler(
         }
         val availableSources = availableCaptureSources()
         val requestedSource = payload.sourceId?.takeIf { it.isNotBlank() }
+        val targetSource = requestedSource ?: activeSourceId
+        if (isBluetoothSourceId(targetSource) && !platformActions.isBluetoothConnectGranted()) {
+            requestBluetoothConnectAndFallBack(request)
+            return
+        }
         if (requestedSource != null && availableSources.none { it.id == requestedSource }) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
@@ -219,6 +229,10 @@ internal class CaptureHostHandler(
 
     private fun handleSelectSource(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<CaptureSelectSourcePayload>(request.payload)
+        if (isBluetoothSourceId(payload.sourceId) && !platformActions.isBluetoothConnectGranted()) {
+            requestBluetoothConnectAndFallBack(request)
+            return
+        }
         val availableSources = availableCaptureSources()
         if (availableSources.none { it.id == payload.sourceId }) {
             emitter.emitReply(
@@ -255,5 +269,36 @@ internal class CaptureHostHandler(
         platformActions.requestPermissions(kind)
         emitCaptureReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private fun requestBluetoothConnectAndFallBack(request: IntentRequestFrame) {
+        activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+        onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
+        platformActions.requestPermissions(PermissionKind.BLUETOOTH_CONNECT)
+        emitCaptureReset()
+        emitter.emitReply(
+            IntentReplyFrame.failure(
+                request.intentId,
+                HostErrorCode.PERMISSION_DENIED,
+                BLUETOOTH_PERMISSION_REQUIRED_MESSAGE,
+            ),
+        )
+    }
+
+    companion object {
+        internal const val BLUETOOTH_PERMISSION_REQUIRED_MESSAGE: String =
+            "Allow Bluetooth access to use a wireless headset. Using the built-in microphone for now."
+
+        internal fun isBluetoothSourceId(sourceId: String): Boolean {
+            val suffix = when {
+                sourceId.startsWith(AudioInputDeviceSelector.BLE_PREFIX) ->
+                    sourceId.removePrefix(AudioInputDeviceSelector.BLE_PREFIX)
+                sourceId.startsWith(AudioInputDeviceSelector.SCO_PREFIX) ->
+                    sourceId.removePrefix(AudioInputDeviceSelector.SCO_PREFIX)
+                else -> return false
+            }
+            val deviceId = suffix.toIntOrNull() ?: return false
+            return deviceId > 0 && suffix == deviceId.toString()
+        }
     }
 }
