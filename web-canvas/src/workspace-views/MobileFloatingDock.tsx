@@ -17,6 +17,7 @@ export type MobileFloatingDockProps = Readonly<{
   supportsLectureQa: boolean;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
+  onOpenStudy?: () => void;
   onStartLecture: (courseId: string) => void;
   onPauseLecture: (lectureId: string) => void;
   onResumeLecture: (lectureId: string) => void;
@@ -33,6 +34,7 @@ export function MobileFloatingDock({
   supportsLectureQa,
   onOpenOutline,
   onOpenAsk,
+  onOpenStudy,
   onStartLecture,
   onPauseLecture,
   onResumeLecture,
@@ -87,6 +89,19 @@ export function MobileFloatingDock({
           >
             <Icon name="sparkles" size={15} />
             <span>Ask</span>
+          </button>
+        ) : null}
+
+        {onOpenStudy && activeLecture ? (
+          <button
+            type="button"
+            onClick={onOpenStudy}
+            aria-label="Study this session"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Icon name="book" size={16} />
+            <span>Study</span>
           </button>
         ) : null}
 

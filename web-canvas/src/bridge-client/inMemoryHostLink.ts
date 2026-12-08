@@ -5,6 +5,8 @@ import {
   type CaptureProjection,
   type CaptureSourceOption,
   type CaptureTelemetryPayload,
+  type CourseQaAnswer,
+  type CourseQaRequest,
   type HostCapabilities,
   type HostCaptureState,
   type HostDomain,
@@ -15,10 +17,23 @@ import {
   type IntentRequest,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
+  type PracticeHintRequest,
   type StatePatch,
   type TelemetryFrame,
 } from './hostLink';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
+import {
+  buildCourseContext,
+  MAX_COURSE_SOURCES,
+  selectCourseLectures,
+} from './live-browser/pcCourseChat';
+import {
+  buildPracticeQuestions,
+  buildStudyCards,
+  foldForMatch,
+  formatCourseCitationLabel,
+  type StudyCard,
+} from '../shared/study/studyModel';
 import {
   InMemoryNotebookPersistence,
   NotebookStore,
@@ -749,6 +764,94 @@ export class InMemoryHostLink implements HostLink {
         return;
       }
     }
+  }
+
+  /**
+   * Offline stand-in for course-wide Q&A: it searches the saved notes of every
+   * session in the course and answers with real citations, so the demo path
+   * behaves like the live one without any network access.
+   */
+  async askCourseQuestion(request: CourseQaRequest): Promise<CourseQaAnswer> {
+    const course = this.store.getCourses().find((c) => c.id === request.courseId);
+    if (!course) throw new Error('Pick a course before asking about it.');
+    const question = request.question.trim();
+    if (!question) throw new Error('Type a question first.');
+
+    const lectures = this.store
+      .getLectures()
+      .filter((lecture) => lecture.courseId === course.id);
+    if (lectures.length === 0) throw new Error('This course has no sessions to search yet.');
+
+    const selected = selectCourseLectures(lectures, this.store.getActiveLectureId());
+    const slices = selected.map((lecture) => ({
+      lecture,
+      blocks: this.store.getBlocks(lecture.id),
+    }));
+    const { sources } = buildCourseContext(slices);
+
+    const queryWords = new Set(
+      foldForMatch(question)
+        .split(' ')
+        .filter((word) => word.length >= 3),
+    );
+    const ranked = sources
+      .map((source) => {
+        const words = foldForMatch(`${source.snippet}`).split(' ');
+        let score = 0;
+        for (const word of words) if (queryWords.has(word)) score += 1;
+        return { source, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_COURSE_SOURCES)
+      .map((entry) => entry.source);
+
+    const answerMd =
+      ranked.length > 0
+        ? [
+            `Here is what this course says about "${question}":`,
+            '',
+            ...ranked.map(
+              (source) =>
+                `- ${source.snippet} ${formatCourseCitationLabel(
+                  source.lectureTitle,
+                  source.audioStartMs,
+                )}`,
+            ),
+          ].join('\n')
+        : [
+            `The saved sessions do not cover "${question}" yet.`,
+            '',
+            `This course currently has ${selected.length} ${
+              selected.length === 1 ? 'session' : 'sessions'
+            } with notes.`,
+          ].join('\n');
+
+    return {
+      answerMd,
+      sources: ranked,
+      lectureIds: selected.map((lecture) => lecture.id),
+    };
+  }
+
+  /**
+   * Offline stand-in for card generation: the deterministic deck built from
+   * the saved notes, so the review screen works with no network.
+   */
+  async suggestStudyCards(lectureId: string): Promise<StudyCard[]> {
+    const blocks = this.store.getBlocks(lectureId);
+    return buildStudyCards(lectureId, blocks);
+  }
+
+  /**
+   * Offline stand-in for the hint ladder: points at the timestamp and the
+   * section, then narrows the idea before the answer is revealed.
+   */
+  async suggestPracticeHints(request: PracticeHintRequest): Promise<string[]> {
+    const blocks = this.store.getBlocks(request.lectureId);
+    const questions = buildPracticeQuestions(buildStudyCards(request.lectureId, blocks), blocks);
+    const match = questions.find((question) => question.prompt === request.question);
+    return match ? [...match.hints] : [];
   }
 
   private buildCaptureProjection(): CaptureProjection {

@@ -8,6 +8,8 @@ import {
   type CaptureProjection,
   type CaptureSourceOption,
   type CaptureTelemetryPayload,
+  type CourseQaAnswer,
+  type CourseQaRequest,
   type EndpointHealthResult,
   type HostCapabilities,
   type HostCaptureState,
@@ -17,6 +19,7 @@ import {
   type HostToWebFrame,
   type IntentReply,
   type IntentRequest,
+  type PracticeHintRequest,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
   type StatePatch,
@@ -48,7 +51,14 @@ import {
   savePcAudioBlob,
   type PcNotebookStore,
 } from './live-browser/pcStorage';
-import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
+import { runCourseQaTurn } from './live-browser/pcCourseChat';
+import { requestPracticeHints, requestStudyCards } from './live-browser/pcStudyAssist';
+import type { StudyCard } from '../shared/study/studyModel';
+import {
+  publishQaStreamState,
+  runLiveLectureQaTurn,
+  undoLiveLectureQaEdit,
+} from './live-browser/pcTutorChat';
 import { NotebookStore } from './notebookStore';
 import type { RefinementStatus } from './transport';
 import {
@@ -1547,6 +1557,44 @@ export class BrowserLiveHostLink implements HostLink {
     ensureCanSummarize();
     onProgress?.({ stage: 'saving' });
     this.commitSanitizedOps(lectureId, notes, { renameSession: false });
+  }
+
+  async askCourseQuestion(request: CourseQaRequest): Promise<CourseQaAnswer> {
+    return runCourseQaTurn({
+      store: this.store as unknown as PcNotebookStore,
+      aiClient: this.aiClient,
+      request,
+      onStreamEvent: (ev) => {
+        if (ev.phase === 'thinking') {
+          publishQaStreamState({ lectureId: request.courseId, phase: 'thinking', text: '' });
+        } else if (ev.phase === 'content' && ev.text) {
+          publishQaStreamState({
+            lectureId: request.courseId,
+            phase: 'content',
+            text: ev.text,
+          });
+        }
+      },
+    }).finally(() => {
+      publishQaStreamState(null);
+    });
+  }
+
+  async suggestStudyCards(lectureId: string): Promise<StudyCard[]> {
+    return requestStudyCards({
+      store: this.store as unknown as PcNotebookStore,
+      aiClient: this.aiClient,
+      lectureId,
+    });
+  }
+
+  async suggestPracticeHints(request: PracticeHintRequest): Promise<string[]> {
+    return requestPracticeHints({
+      store: this.store as unknown as PcNotebookStore,
+      aiClient: this.aiClient,
+      request,
+      fallbackHints: [],
+    });
   }
 
   private commitSanitizedOps(

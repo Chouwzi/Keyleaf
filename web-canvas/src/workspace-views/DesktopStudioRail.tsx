@@ -11,9 +11,11 @@ import {
   type NoteBlock,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
+  type PracticeHintRequest,
   type QaCitation,
   type QaTurn,
   type RefinementStatus,
+  type StudyCard,
 } from '../bridge-client';
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
@@ -30,6 +32,7 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { StudyPanel } from './study/StudyPanel';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -69,7 +72,7 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   return items;
 }
 
-export type StudioInspectorView = 'outline' | 'ask';
+export type StudioInspectorView = 'outline' | 'ask' | 'study';
 
 export type DesktopStudioRailProps = Readonly<{
   theme: AppTheme;
@@ -110,6 +113,9 @@ export type DesktopStudioRailProps = Readonly<{
   onUndoQaEdit?: (lectureId: string, actionId: string) => boolean;
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  onSeekAudio?: (lectureId: string, positionMs: number) => void;
+  onRequestStudyCards?: (lectureId: string) => Promise<StudyCard[]>;
+  onRequestPracticeHints?: (request: PracticeHintRequest) => Promise<string[]>;
 }>;
 
 function StudioVoiceMonitor({
@@ -360,6 +366,9 @@ export function DesktopStudioRail({
   onUndoQaEdit,
   onClearQa,
   onSelectCitation,
+  onSeekAudio,
+  onRequestStudyCards,
+  onRequestPracticeHints,
 }: DesktopStudioRailProps) {
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
@@ -546,6 +555,11 @@ export function DesktopStudioRail({
               label: 'Ask AI',
               ariaLabel: 'Ask',
             },
+            {
+              value: 'study',
+              label: 'Study',
+              ariaLabel: 'Study',
+            },
           ]}
         />
 
@@ -621,7 +635,7 @@ export function DesktopStudioRail({
               </nav>
             )}
           </div>
-        ) : (
+        ) : studioTab === 'ask' ? (
           <div
             id="inspector-panel-ask"
             role="tabpanel"
@@ -660,6 +674,46 @@ export function DesktopStudioRail({
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   Record a lecture or add notes first to ask questions and generate summaries.
+                </p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            id="inspector-panel-study"
+            role="tabpanel"
+            aria-labelledby="inspector-tab-study"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            {activeLecture ? (
+              <StudyPanel
+                lectureId={activeLecture.id}
+                lectureTitle={activeLecture.title}
+                blocks={blocks}
+                onSeekAudio={onSeekAudio}
+                onRequestCards={onRequestStudyCards}
+                onRequestHints={onRequestPracticeHints}
+              />
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-3 py-6 text-center">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex size-9 items-center justify-center rounded-full"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Icon name="book" size={16} />
+                </span>
+                <p className="m-0 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                  Study tools are waiting
+                </p>
+                <p
+                  className="m-0 max-w-[230px] text-[12px] leading-[1.5]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Open a session with saved notes to review it from memory.
                 </p>
               </div>
             )}

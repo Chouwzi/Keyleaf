@@ -58,3 +58,15 @@ export { EmptyWorkspaceState, type EmptyWorkspaceStateProps } from './EmptyWorks
 export { SetupAndAlertBanners, type SetupAndAlertBannersProps } from './SetupAndAlertBanners';
 export { ConfirmDialogs, type ConfirmDialogKind, type ConfirmDialogsProps } from './ConfirmDialogs';
 export { sanitizePlainError } from './plainErrors';
+export {
+  AskCoursePanel,
+  StudyPanel,
+  readStudyProgress,
+  useStudyProgress,
+  type AskCoursePanelProps,
+  type CardReviewState,
+  type CourseAnswerEntry,
+  type StudyHintRequest,
+  type StudyPanelProps,
+  type StudyProgress,
+} from './study';

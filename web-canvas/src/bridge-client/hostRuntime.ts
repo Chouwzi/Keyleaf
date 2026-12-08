@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { LectureFileImporter } from '../shared/fileSummary';
+import type { StudyCard } from '../shared/study/studyModel';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -21,6 +22,8 @@ import {
   type CaptionTelemetryPayload,
   type CaptureProjection,
   type CaptureTelemetryPayload,
+  type CourseQaAnswer,
+  type CourseQaRequest,
   type DocumentProjection,
   type EndpointConfigPatch,
   type EndpointHealthResult,
@@ -34,6 +37,7 @@ import {
   type PermissionKind,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
+  type PracticeHintRequest,
   type RunAssistantPayload,
   type StudioPreferencesPatch,
   type TelemetryKind,
@@ -79,6 +83,9 @@ export interface HostRuntime {
   createBlankLecture(courseId: string, title?: string): string | null;
   importAudioFile(courseId: string, file: File): Promise<string | null>;
   getAudioBlob(lectureId: string): Promise<Blob | null>;
+  askCourseQuestion(request: CourseQaRequest): Promise<CourseQaAnswer>;
+  suggestStudyCards(lectureId: string): Promise<StudyCard[]>;
+  suggestPracticeHints(request: PracticeHintRequest): Promise<string[]>;
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice;
   dismissNotice(id: string): void;
   start(anchorBlockId?: string | null): void;
@@ -211,6 +218,21 @@ export class DefaultHostRuntime implements HostRuntime {
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {
     return this.link.getAudioBlob?.(lectureId) ?? Promise.resolve(null);
+  }
+
+  askCourseQuestion(request: CourseQaRequest): Promise<CourseQaAnswer> {
+    if (!this.link.askCourseQuestion) {
+      return Promise.reject(new Error('Course questions are not available on this device yet.'));
+    }
+    return this.link.askCourseQuestion(request);
+  }
+
+  suggestStudyCards(lectureId: string): Promise<StudyCard[]> {
+    return this.link.suggestStudyCards?.(lectureId) ?? Promise.resolve([]);
+  }
+
+  suggestPracticeHints(request: PracticeHintRequest): Promise<string[]> {
+    return this.link.suggestPracticeHints?.(request) ?? Promise.resolve([]);
   }
 
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice {
