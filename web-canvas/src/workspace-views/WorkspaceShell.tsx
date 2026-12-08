@@ -53,6 +53,7 @@ import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail, type StudioInspectorView } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
+import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
@@ -274,6 +275,7 @@ function WorkspaceShellInner() {
     undefined,
   );
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
   const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
@@ -1873,7 +1875,19 @@ function WorkspaceShellInner() {
         onClose={() => setExportModalOpen(false)}
         onExportBridge={handleExportMarkdown}
         onDownloadAudio={handleDownloadAudio}
+        onOpenFileSummary={!isCapturing && runtime.importLectureFile ? (lecture) => {
+          setExportModalOpen(false);
+          setFileSummaryLecture(lecture);
+        } : undefined}
       />
+
+      {fileSummaryLecture && runtime.importLectureFile ? (
+        <FileSummaryDialog
+          importLectureFile={runtime.importLectureFile}
+          lecture={fileSummaryLecture}
+          onClose={() => setFileSummaryLecture(null)}
+        />
+      ) : null}
 
       <CourseDialog
         open={courseDialogOpen}

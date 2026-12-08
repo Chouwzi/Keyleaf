@@ -1,3 +1,4 @@
+import type { FileSummaryProgress } from '../shared/fileSummary';
 import {
   exportPcLectureMarkdown,
   type NoteCapturePreferences,
@@ -38,6 +39,7 @@ import {
   decodeSavedAudioToSpeechChunks,
   PcAudioPlayerController,
 } from './live-browser/pcAudioEngine';
+import { summarizeFileAsNotes } from './live-browser/pcFileSummary';
 import {
   createDefaultPcSettings,
   deletePcAudioBlob,
@@ -1526,11 +1528,36 @@ export class BrowserLiveHostLink implements HostLink {
     }
   }
 
-  private commitSanitizedOps(lectureId: string, ops: SanitizedPcOp[]): void {
+  async importLectureFile(
+    lectureId: string,
+    file: File,
+    signal: AbortSignal,
+    onProgress?: (progress: FileSummaryProgress) => void,
+  ): Promise<void> {
+    const ensureCanSummarize = () => {
+      signal.throwIfAborted();
+      const lecture = this.store.getLectures().find((item) => item.id === lectureId);
+      if (this.disposed || !lecture) throw new Error('This session is no longer available.');
+      if (this.captureState !== 'IDLE' || lecture.status !== 'COMPLETED') {
+        throw new Error('Finish recording before summarizing files.');
+      }
+    };
+    ensureCanSummarize();
+    const notes = await summarizeFileAsNotes(file, signal, onProgress);
+    ensureCanSummarize();
+    onProgress?.({ stage: 'saving' });
+    this.commitSanitizedOps(lectureId, notes, { renameSession: false });
+  }
+
+  private commitSanitizedOps(
+    lectureId: string,
+    ops: SanitizedPcOp[],
+    { renameSession = true } = {},
+  ): void {
     if (ops.length === 0) return;
     const existing = this.store.getBlocks(lectureId);
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (lecture && /^Session \d+$/i.test(lecture.title.trim())) {
+    if (renameSession && lecture && /^Session \d+$/i.test(lecture.title.trim())) {
       const headingMd = inferHeadingTitleCandidate(existing, ops);
       const cleanTitle =
         headingMd

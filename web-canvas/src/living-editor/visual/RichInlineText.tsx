@@ -1,5 +1,6 @@
 import type { JSONContent } from '@tiptap/core';
 import { Fragment, useMemo, type ReactNode } from 'react';
+import { toSafeHttpHref } from '../../shared/markdownText';
 import { normalizeHighlightColor } from '../extensions/HighlightMark';
 import { renderKatexSafe } from '../math/katexGate';
 import { parseInlineMarkdown } from '../sync/blockMapper';
@@ -7,21 +8,6 @@ import { parseInlineMarkdown } from '../sync/blockMapper';
 export interface RichInlineTextProps {
   text: string;
   className?: string;
-}
-
-function toSafeHttpHref(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return trimmed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 function renderInlineNode(node: JSONContent, key: number): ReactNode {

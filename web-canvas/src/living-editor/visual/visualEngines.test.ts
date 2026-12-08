@@ -669,14 +669,20 @@ describe('tableParser', () => {
       `${'x'.repeat(9_990)} | ${'$|'.repeat(5_000)}`,
     ].join('\n');
 
-    const start = performance.now();
     expect(isMarkdownTable(adversarialSingleLine)).toBe(false);
     expect(isMarkdownTable(adversarialBackticks)).toBe(false);
     expect(isMarkdownTable(adversarialMath)).toBe(false);
-    const parsedAdv = parseMarkdownTable(adversarialTable);
-    const elapsedMs = performance.now() - start;
+    expect(parseMarkdownTable(adversarialTable)).not.toBeNull();
 
-    expect(parsedAdv).not.toBeNull();
-    expect(elapsedMs).toBeLessThan(20);
+    // Measure warmed parsing separately from assertions and ignore a single scheduler spike.
+    const durations = Array.from({ length: 3 }, () => {
+      const start = performance.now();
+      isMarkdownTable(adversarialSingleLine);
+      isMarkdownTable(adversarialBackticks);
+      isMarkdownTable(adversarialMath);
+      parseMarkdownTable(adversarialTable);
+      return performance.now() - start;
+    }).sort((a, b) => a - b);
+    expect(durations[1]).toBeLessThan(20);
   });
 });

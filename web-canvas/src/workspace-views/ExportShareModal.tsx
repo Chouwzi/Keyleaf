@@ -41,6 +41,7 @@ export type ExportShareModalProps = Readonly<{
   onClose: () => void;
   onExportBridge: (lectureId: string, mode: ExportMode) => void;
   onDownloadAudio?: (lectureId: string) => Promise<boolean>;
+  onOpenFileSummary?: (lecture: Lecture) => void;
 }>;
 
 interface FormatOption {
@@ -152,6 +153,7 @@ export function ExportShareModal({
   onClose,
   onExportBridge,
   onDownloadAudio,
+  onOpenFileSummary,
 }: ExportShareModalProps) {
   const titleId = useId();
   const exportTabId = useId();
@@ -542,6 +544,19 @@ export function ExportShareModal({
     : course && lecture
       ? `${lecture.title} · ${course.title}`
       : lecture?.title ?? course?.title ?? 'Lecture notes';
+
+  const fileSummaryAction = lecture?.status === 'COMPLETED' && onOpenFileSummary ? (
+    <CustomButton
+      variant={isCompact ? 'secondary' : 'outline'}
+      visualSize="md"
+      className={isCompact ? 'w-full' : undefined}
+      pillClassName={isCompact ? 'h-[42px] w-full rounded-[12px] text-[13.5px] font-medium' : undefined}
+      onClick={() => onOpenFileSummary(lecture)}
+    >
+      <Icon name="file-text" size={15} />
+      <span>Up File and Video</span>
+    </CustomButton>
+  ) : null;
 
   const exportPrimaryAction = () => {
     const mobileClass = isCompact ? 'w-full' : undefined;
@@ -1158,6 +1173,7 @@ export function ExportShareModal({
                 {exportPrimaryAction()}
                 <CustomButton
                   variant="secondary"
+                  visualSize="md"
                   className="w-full"
                   pillClassName="h-[42px] w-full rounded-[12px] text-[13.5px] font-medium"
                   disabled={!lecture}
@@ -1166,6 +1182,7 @@ export function ExportShareModal({
                   <Icon name="copy" size={15} />
                   <span>Copy Notes</span>
                 </CustomButton>
+                {fileSummaryAction}
               </>
             ) : (
               <CustomButton
@@ -1197,6 +1214,7 @@ export function ExportShareModal({
                     <span>Copy Notes</span>
                   </CustomButton>
                   {exportPrimaryAction()}
+                  {fileSummaryAction}
                 </>
               ) : (
                 <CustomButton
