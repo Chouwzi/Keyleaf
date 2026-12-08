@@ -965,10 +965,12 @@ describe('6. consolidateDrafts primary -> fallback policy', () => {
 
 function makeMockProxyPair() {
   const reqEmitter = new EventEmitter();
+  const socket = { remoteAddress: '127.0.0.1', destroyed: false };
   const req = Object.assign(reqEmitter, {
     url: '/__ai_proxy',
     method: 'POST',
-    headers: {},
+    headers: { host: '127.0.0.1:5173' },
+    socket,
   }) as unknown as IncomingMessage;
   const headers = new Map<string, string>();
   const writtenChunks: string[] = [];
