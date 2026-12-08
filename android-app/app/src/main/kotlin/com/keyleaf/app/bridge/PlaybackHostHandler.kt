@@ -1,11 +1,13 @@
 package com.keyleaf.app.bridge
 
+import com.keyleaf.audioplayback.MetadataAwareLecturePlayer
 import com.keyleaf.core.model.HostDomain
 import com.keyleaf.core.model.HostErrorCode
 import com.keyleaf.core.model.HostIntentOp
 import com.keyleaf.core.model.HostLinkCodec
 import com.keyleaf.core.model.IntentReplyFrame
 import com.keyleaf.core.model.IntentRequestFrame
+import com.keyleaf.core.model.Lecture
 import com.keyleaf.core.model.PlaybackProjection
 import com.keyleaf.core.model.PlaybackSeekPayload
 import com.keyleaf.core.model.PlaybackSetSpeedPayload
@@ -99,10 +101,8 @@ internal class PlaybackHostHandler(
 
     private suspend fun handleSeek(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<PlaybackSeekPayload>(request.payload)
-        val lecture = withContext(ioDispatcher) {
-            runCatching { repository.getLectureSnapshot(payload.lectureId).lecture }.getOrNull()
-        }
-        if (lecture == null) {
+        val lectureWithCourse = loadLectureWithCourseTitle(payload.lectureId)
+        if (lectureWithCourse == null) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
                     request.intentId,
@@ -112,7 +112,8 @@ internal class PlaybackHostHandler(
             )
             return
         }
-        player.playAt(lecture.id, lecture.audioPath, payload.positionMs.coerceAtLeast(0L))
+        val (lecture, courseTitle) = lectureWithCourse
+        playLectureAt(lecture, courseTitle, payload.positionMs.coerceAtLeast(0L))
         emitPlaybackReset()
         emitCurrentTelemetry()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
@@ -130,10 +131,8 @@ internal class PlaybackHostHandler(
         }
         val currentLectureId = player.progressFlow.value.lectureId
         if (currentLectureId != lectureId) {
-            val lecture = withContext(ioDispatcher) {
-                runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
-            }
-            if (lecture == null) {
+            val lectureWithCourse = loadLectureWithCourseTitle(lectureId)
+            if (lectureWithCourse == null) {
                 emitter.emitReply(
                     IntentReplyFrame.failure(
                         request.intentId,
@@ -143,13 +142,38 @@ internal class PlaybackHostHandler(
                 )
                 return
             }
-            player.playAt(lecture.id, lecture.audioPath, 0L)
+            val (lecture, courseTitle) = lectureWithCourse
+            playLectureAt(lecture, courseTitle, 0L)
         } else {
             player.togglePlayPause()
         }
         emitPlaybackReset()
         emitCurrentTelemetry()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private suspend fun loadLectureWithCourseTitle(lectureId: String): Pair<Lecture, String?>? =
+        withContext(ioDispatcher) {
+            val lecture = runCatching { repository.getLectureSnapshot(lectureId).lecture }.getOrNull()
+                ?: return@withContext null
+            val courseTitle = runCatching {
+                repository.listCourses().firstOrNull { it.id == lecture.courseId }?.title
+            }.getOrNull()
+            lecture to courseTitle
+        }
+
+    private fun playLectureAt(lecture: Lecture, courseTitle: String?, startMs: Long) {
+        if (player is MetadataAwareLecturePlayer) {
+            player.playAt(
+                lectureId = lecture.id,
+                audioPath = lecture.audioPath,
+                startMs = startMs,
+                lectureTitle = lecture.title,
+                courseTitle = courseTitle,
+            )
+        } else {
+            player.playAt(lecture.id, lecture.audioPath, startMs)
+        }
     }
 
     private suspend fun handleSetSpeed(request: IntentRequestFrame) {

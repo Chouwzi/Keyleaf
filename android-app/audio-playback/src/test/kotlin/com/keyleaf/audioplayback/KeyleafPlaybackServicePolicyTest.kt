@@ -1,5 +1,7 @@
 package com.keyleaf.audioplayback
 
+import android.app.PendingIntent
+import android.content.Intent
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import org.junit.Rule
@@ -225,6 +227,66 @@ class KeyleafPlaybackServicePolicyTest {
         assertTrue(
             hasMediaSessionAction,
             "KeyleafPlaybackService must declare androidx.media3.session.MediaSessionService intent-filter",
+        )
+    }
+
+    @Test
+    fun sessionActivityPendingIntentUsesImmutableFlagsAndValidatesExplicitComponent() {
+        val flags = PlaybackSessionPolicy.sessionActivityPendingIntentFlags()
+        assertTrue(
+            (flags and PendingIntent.FLAG_IMMUTABLE) != 0,
+            "Session activity PendingIntent must set FLAG_IMMUTABLE",
+        )
+        assertTrue(
+            (flags and PendingIntent.FLAG_UPDATE_CURRENT) != 0,
+            "Session activity PendingIntent must set FLAG_UPDATE_CURRENT",
+        )
+        assertEquals(
+            0,
+            flags and PendingIntent.FLAG_MUTABLE,
+            "Session activity PendingIntent must NEVER set FLAG_MUTABLE",
+        )
+        assertEquals(
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            PlaybackSessionPolicy.SESSION_ACTIVITY_INTENT_FLAGS,
+        )
+
+        // Valid explicit component inside our own package
+        assertTrue(
+            PlaybackSessionPolicy.isValidExplicitLaunchComponent(
+                componentPackage = "com.keyleaf.app",
+                componentClass = "com.keyleaf.app.MainActivity",
+                expectedPackage = "com.keyleaf.app",
+            ),
+        )
+        // Reject implicit (null/blank component), cross-package hijacking, or blank expected package
+        assertFalse(
+            PlaybackSessionPolicy.isValidExplicitLaunchComponent(
+                componentPackage = null,
+                componentClass = null,
+                expectedPackage = "com.keyleaf.app",
+            ),
+        )
+        assertFalse(
+            PlaybackSessionPolicy.isValidExplicitLaunchComponent(
+                componentPackage = "com.keyleaf.app",
+                componentClass = "   ",
+                expectedPackage = "com.keyleaf.app",
+            ),
+        )
+        assertFalse(
+            PlaybackSessionPolicy.isValidExplicitLaunchComponent(
+                componentPackage = "com.evil.other",
+                componentClass = "com.evil.other.FakeActivity",
+                expectedPackage = "com.keyleaf.app",
+            ),
+        )
+        assertFalse(
+            PlaybackSessionPolicy.isValidExplicitLaunchComponent(
+                componentPackage = "com.keyleaf.app",
+                componentClass = "com.keyleaf.app.MainActivity",
+                expectedPackage = "",
+            ),
         )
     }
 

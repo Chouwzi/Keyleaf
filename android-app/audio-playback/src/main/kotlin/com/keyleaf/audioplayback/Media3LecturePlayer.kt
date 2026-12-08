@@ -23,12 +23,28 @@ data class PlaybackError(
     val message: String,
 )
 
+/**
+ * Optional extension of [LecturePlayer] exposed inside `:audio-playback` so host handlers can
+ * forward lecture/course display metadata without modifying frozen `:core-model` ports.
+ */
+interface MetadataAwareLecturePlayer : LecturePlayer {
+    fun playAt(
+        lectureId: String,
+        audioPath: String,
+        startMs: Long,
+        lectureTitle: String?,
+        courseTitle: String?,
+    )
+
+    fun setMediaMetadata(lectureTitle: String?, courseTitle: String?)
+}
+
 class Media3LecturePlayer internal constructor(
     private val engine: PlayerEngine,
     private val scope: CoroutineScope,
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
     private val ownsScope: Boolean = false,
-) : LecturePlayer {
+) : MetadataAwareLecturePlayer {
 
     constructor(
         context: Context,
@@ -50,6 +66,8 @@ class Media3LecturePlayer internal constructor(
 
     private var currentAudioPath: String? = null
     private var currentLectureId: String? = null
+    private var currentMetadata: PlaybackMediaMetadata = PlaybackMediaMetadata.DEFAULT
+    private var pendingMetadata: PlaybackMediaMetadata? = null
     private var currentSpeed: Float = 1.0f
     private var pendingSeekMs: Long? = null
     private var desiredPlaying: Boolean = false
@@ -148,7 +166,43 @@ class Media3LecturePlayer internal constructor(
         engine.setListener(engineListener)
     }
 
+    override fun setMediaMetadata(lectureTitle: String?, courseTitle: String?) {
+        synchronized(stateLock) {
+            if (released) return
+            val sanitized = PlaybackMediaMetadata.create(lectureTitle, courseTitle)
+            pendingMetadata = sanitized
+            if (currentAudioPath != null && !hasError && sanitized != currentMetadata) {
+                currentMetadata = sanitized
+                engine.updateMetadata(sanitized)
+            }
+        }
+    }
+
     override fun playAt(lectureId: String, audioPath: String, startMs: Long) {
+        playAtInternal(lectureId, audioPath, startMs, explicitMetadata = null)
+    }
+
+    override fun playAt(
+        lectureId: String,
+        audioPath: String,
+        startMs: Long,
+        lectureTitle: String?,
+        courseTitle: String?,
+    ) {
+        playAtInternal(
+            lectureId = lectureId,
+            audioPath = audioPath,
+            startMs = startMs,
+            explicitMetadata = PlaybackMediaMetadata.create(lectureTitle, courseTitle),
+        )
+    }
+
+    private fun playAtInternal(
+        lectureId: String,
+        audioPath: String,
+        startMs: Long,
+        explicitMetadata: PlaybackMediaMetadata?,
+    ) {
         synchronized(stateLock) {
             if (released) return
             val file = resolvePlayableFile(audioPath)
@@ -166,6 +220,13 @@ class Media3LecturePlayer internal constructor(
 
             if (isSameActiveFile) {
                 currentLectureId = lectureId
+                if (explicitMetadata != null) {
+                    pendingMetadata = null
+                    if (explicitMetadata != currentMetadata) {
+                        currentMetadata = explicitMetadata
+                        engine.updateMetadata(explicitMetadata)
+                    }
+                }
                 desiredPlaying = true
                 val duration = engine.durationMs().coerceAtLeast(0L)
                 if (engineState == EnginePlaybackState.READY || (engineState == EnginePlaybackState.ENDED && duration > 0L)) {
@@ -186,12 +247,15 @@ class Media3LecturePlayer internal constructor(
                 }
             } else {
                 stopPollingLocked()
+                val resolvedMetadata = explicitMetadata ?: pendingMetadata ?: PlaybackMediaMetadata.DEFAULT
+                pendingMetadata = null
+                currentMetadata = resolvedMetadata
                 currentAudioPath = file.absolutePath
                 currentLectureId = lectureId
                 pendingSeekMs = preRolledMs
                 desiredPlaying = true
                 awaitingLoad = true
-                engine.loadAndPlay(file.absolutePath, preRolledMs, currentSpeed)
+                engine.loadAndPlay(file.absolutePath, preRolledMs, currentSpeed, resolvedMetadata)
                 val duration = engine.durationMs().coerceAtLeast(0L)
                 val position = clampPosition(engine.currentPositionMs(), duration)
                 emitProgress(position, duration, isPlaying = desiredPlaying)
@@ -285,6 +349,8 @@ class Media3LecturePlayer internal constructor(
             awaitingLoad = false
             currentAudioPath = null
             currentLectureId = null
+            currentMetadata = PlaybackMediaMetadata.DEFAULT
+            pendingMetadata = null
             hasError = false
             _errorFlow.value = null
             engine.stop()
@@ -308,6 +374,8 @@ class Media3LecturePlayer internal constructor(
             awaitingLoad = false
             currentAudioPath = null
             currentLectureId = null
+            currentMetadata = PlaybackMediaMetadata.DEFAULT
+            pendingMetadata = null
             engine.setListener(null)
             engine.release()
             if (ownsScope) {
@@ -323,6 +391,8 @@ class Media3LecturePlayer internal constructor(
         awaitingLoad = false
         currentAudioPath = null
         currentLectureId = targetLectureId
+        currentMetadata = PlaybackMediaMetadata.DEFAULT
+        pendingMetadata = null
         hasError = true
         engine.stop()
         _errorFlow.value = PlaybackError(audioPath = audioPath, message = ERROR_UNAVAILABLE)

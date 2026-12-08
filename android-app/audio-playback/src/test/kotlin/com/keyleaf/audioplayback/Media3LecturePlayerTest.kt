@@ -535,4 +535,68 @@ class Media3LecturePlayerTest {
         assertEquals(9_920L, player.progressFlow.value.positionMs)
         assertEquals(90_000L, player.progressFlow.value.durationMs)
     }
+
+    @Test
+    fun forwardsSanitizedMetadataFallsBackToDefaultsAndUpdatesWithoutReloading() = runTest {
+        val fileA = createAudioFile("meta_a.ogg")
+        val fileB = createAudioFile("meta_b.ogg")
+        val (player, engine) = createPlayer(this)
+
+        // 5-arg overload sanitizes emojis/newlines and forwards clean title + artist
+        player.playAt(
+            lectureId = "lec_a",
+            audioPath = fileA.absolutePath,
+            startMs = 2_000L,
+            lectureTitle = "  Week 4:\nBalanced Trees \uD83C\uDF3F ",
+            courseTitle = "Data Structures \uD83D\uDD25",
+        )
+        assertEquals(1, engine.loadCount)
+        assertEquals(
+            PlaybackMediaMetadata(title = "Week 4: Balanced Trees", artist = "Data Structures"),
+            engine.lastMetadata,
+        )
+
+        // Plain 3-arg LecturePlayer seek on the same file preserves existing metadata
+        val port: LecturePlayer = player
+        port.playAt("lec_a", fileA.absolutePath, 10_000L)
+        assertEquals(1, engine.loadCount)
+        assertEquals(0, engine.metadataUpdateCount)
+        assertEquals("Week 4: Balanced Trees", engine.lastMetadata?.title)
+
+        // 5-arg call on same file with updated title updates metadata without reloading
+        player.playAt(
+            lectureId = "lec_a",
+            audioPath = fileA.absolutePath,
+            startMs = 15_000L,
+            lectureTitle = "AVL Rotations",
+            courseTitle = null,
+        )
+        assertEquals(1, engine.loadCount)
+        assertEquals(1, engine.metadataUpdateCount)
+        assertEquals(
+            PlaybackMediaMetadata(title = "AVL Rotations", artist = "Keyleaf"),
+            engine.lastMetadata,
+        )
+
+        // stop() resets metadata; next 3-arg playAt uses clean defaults ("Lecture" / "Keyleaf")
+        player.stop()
+        port.playAt("lec_b", fileB.absolutePath, 500L)
+        assertEquals(2, engine.loadCount)
+        assertEquals(PlaybackMediaMetadata.DEFAULT, engine.lastMetadata)
+
+        // setMediaMetadata applies to next load when stopped and live-updates when active
+        player.setMediaMetadata("Graphs & Shortest Paths", "Algorithms")
+        assertEquals(2, engine.metadataUpdateCount)
+        assertEquals(
+            PlaybackMediaMetadata(title = "Graphs & Shortest Paths", artist = "Algorithms"),
+            engine.lastMetadata,
+        )
+        player.stop()
+        player.setMediaMetadata("   ", "\uD83C\uDFA7")
+        port.playAt("lec_a", fileA.absolutePath, 100L)
+        assertEquals(
+            PlaybackMediaMetadata(title = "Lecture", artist = "Keyleaf"),
+            engine.lastMetadata,
+        )
+    }
 }

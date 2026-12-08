@@ -1,13 +1,19 @@
 package com.keyleaf.app.bridge
 
 import android.app.ApplicationExitInfo
+import android.media.AudioDeviceInfo
 import android.webkit.JavascriptInterface
 import com.keyleaf.aipipeline.LecturePatchPipeline
 import com.keyleaf.aipipeline.PipelineEvent
+import com.keyleaf.app.MainActivity
 import com.keyleaf.app.capture.AbnormalExitProvider
 import com.keyleaf.app.capture.AbnormalProcessExit
 import com.keyleaf.app.capture.InterruptedLectureReconciler
+import com.keyleaf.app.ui.PermissionHelper
 import com.keyleaf.app.worker.OutboxDrainScheduler
+import com.keyleaf.audioplayback.Media3LecturePlayer
+import com.keyleaf.audioplayback.MetadataAwareLecturePlayer
+import com.keyleaf.audioplayback.PlaybackMediaMetadata
 import com.keyleaf.core.model.AbnormalTerminationInfo
 import com.keyleaf.core.model.AiRawResponse
 import com.keyleaf.core.model.AppSettings
@@ -21,6 +27,7 @@ import com.keyleaf.core.model.CaptureProjection
 import com.keyleaf.core.model.CaptureSourceKind
 import com.keyleaf.core.model.CaptureSourceOption
 import com.keyleaf.core.model.CaptureState
+import com.keyleaf.core.model.Course
 import com.keyleaf.core.model.DocumentProjection
 import com.keyleaf.core.model.EndpointHealth
 import com.keyleaf.core.model.FinalReviewDepth
@@ -36,6 +43,7 @@ import com.keyleaf.core.model.Lecture
 import com.keyleaf.core.model.LectureStatus
 import com.keyleaf.core.model.NoteSummaryStyle
 import com.keyleaf.core.model.PermissionStatus
+import com.keyleaf.core.model.PlaybackProgress
 import com.keyleaf.core.model.SanitizedBlockMutation
 import com.keyleaf.core.model.StatePatchFrame
 import com.keyleaf.core.model.StatePatchKind
@@ -62,6 +70,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -71,6 +80,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.File
+import java.util.regex.Pattern
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -1057,6 +1068,327 @@ class WebBridgeTest {
         bridge.stopObserving()
     }
 
+    @Test
+    fun playbackHostHandlerForwardsLectureAndCourseMetadataAndFallsBackGracefully() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val baseRepo = InMemoryNotebookRepository()
+        val course = baseRepo.createCourse("Organic Chemistry", "#059669", "")
+        val lec1 = baseRepo.createLecture(course.id, "Alkenes & Addition", "/files/lectures/alkenes.ogg")
+        val lec2 = baseRepo.createLecture(course.id, "Stereochemistry", "/files/lectures/stereo.ogg")
+
+        var failCourseLookup = false
+        val repo = object : NotebookRepository by baseRepo {
+            override suspend fun listCourses(): List<Course> {
+                if (failCourseLookup) throw IllegalStateException("transient store error")
+                return baseRepo.listCourses()
+            }
+        }
+        val metadataPlayer = RecordingMetadataLecturePlayer()
+        val outbound = mutableListOf<HostLinkFrame>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = metadataPlayer,
+            captureController = FakeCaptureController(baseRepo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        // 1. playback.seek forwards lecture title + course title
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_meta_seek",
+                HostDomain.PLAYBACK,
+                HostIntentOp.PLAYBACK_SEEK,
+                buildJsonObject { put("lectureId", lec1.id); put("positionMs", 3_500L) },
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_meta_seek" }.ok)
+        assertEquals(
+            RecordedMetadataPlay(lec1.id, lec1.audioPath, 3_500L, "Alkenes & Addition", "Organic Chemistry"),
+            metadataPlayer.calls.last(),
+        )
+
+        // 2. playback.togglePlayPause on a different lecture forwards metadata even if listCourses() throws
+        failCourseLookup = true
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_meta_toggle_new",
+                HostDomain.PLAYBACK,
+                HostIntentOp.PLAYBACK_TOGGLE_PLAY_PAUSE,
+                buildJsonObject { put("lectureId", lec2.id) },
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_meta_toggle_new" }.ok)
+        assertEquals(
+            RecordedMetadataPlay(lec2.id, lec2.audioPath, 0L, "Stereochemistry", null),
+            metadataPlayer.calls.last(),
+        )
+
+        // 3. Toggle on active lecture delegates to togglePlayPause without reloading
+        bridge.onRawMessage(
+            encodeIntent(
+                "op_meta_toggle_same",
+                HostDomain.PLAYBACK,
+                HostIntentOp.PLAYBACK_TOGGLE_PLAY_PAUSE,
+                buildJsonObject { put("lectureId", lec2.id) },
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(2, metadataPlayer.calls.size)
+        assertEquals(1, metadataPlayer.toggleCalls)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun refreshCaptureSourcesEmitsHotplugResetAndGatesBluetoothConnectOptInWithoutNagging() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val course = repo.createCourse("Physics", "#2563EB", "")
+        var availableSources = listOf(
+            CaptureSourceOption("mic_default", "Built-in microphone", CaptureSourceKind.MIC),
+            CaptureSourceOption("usb_9", "USB headset", CaptureSourceKind.MIC),
+        )
+        val selectedLog = mutableListOf<String>()
+        val platform = FakePlatformActions().apply {
+            bluetoothConnectGranted = false
+        }
+        val capture = FakeCaptureController(repo)
+        val outbound = mutableListOf<HostLinkFrame>()
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = FakeLecturePlayer(),
+            captureController = capture,
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = workScope,
+            ioDispatcher = dispatcher,
+            captureSourcesProvider = { availableSources },
+            onSourceSelected = { selectedLog.add(it) },
+        )
+        bridge.startObserving()
+
+        // Selecting built-in mic and USB headset NEVER prompts for BLUETOOTH_CONNECT
+        bridge.onRawMessage(
+            encodeIntent("sel_mic", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "mic_default") }),
+        )
+        bridge.onRawMessage(
+            encodeIntent("sel_usb", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "usb_9") }),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "sel_mic" }.ok)
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "sel_usb" }.ok)
+        assertTrue(platform.requestedPermissions.isEmpty())
+
+        // Explicitly selecting Bluetooth source (ble_42 / sco_7) without BLUETOOTH_CONNECT requests opt-in permission & falls back to mic_default
+        bridge.onRawMessage(
+            encodeIntent("sel_ble_denied", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "ble_42") }),
+        )
+        advanceUntilIdle()
+        val bleDeniedReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "sel_ble_denied" }
+        assertFalse(bleDeniedReply.ok)
+        assertEquals(HostErrorCode.PERMISSION_DENIED, bleDeniedReply.error?.code)
+        assertEquals(CaptureHostHandler.BLUETOOTH_PERMISSION_REQUIRED_MESSAGE, bleDeniedReply.error?.userMessage)
+        assertEquals(listOf(PermissionKind.BLUETOOTH_CONNECT), platform.requestedPermissions)
+        assertEquals("mic_default", selectedLog.last())
+
+        val resetAfterDeny = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.CAPTURE && it.kind == StatePatchKind.RESET }
+        val projAfterDeny = strictJson.decodeFromJsonElement<CaptureProjection>(resetAfterDeny.patch)
+        assertEquals("mic_default", projAfterDeny.activeSourceId)
+
+        // Starting capture explicitly with sco_7 while permission still denied prompts & stays on mic_default without starting
+        bridge.onRawMessage(
+            encodeIntent(
+                "start_sco_denied",
+                HostDomain.CAPTURE,
+                HostIntentOp.CAPTURE_START,
+                buildJsonObject { put("courseId", course.id); put("sourceId", "sco_7") },
+            ),
+        )
+        advanceUntilIdle()
+        val scoDeniedReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "start_sco_denied" }
+        assertFalse(scoDeniedReply.ok)
+        assertEquals(HostErrorCode.PERMISSION_DENIED, scoDeniedReply.error?.code)
+        assertEquals(2, platform.requestedPermissions.count { it == PermissionKind.BLUETOOTH_CONNECT })
+        assertTrue(capture.startedCourses.isEmpty())
+
+        // User denies Bluetooth and starts with default mic -> starts cleanly with NO extra Bluetooth prompt
+        platform.requestedPermissions.clear()
+        bridge.onRawMessage(
+            encodeIntent("start_default_ok", HostDomain.CAPTURE, HostIntentOp.CAPTURE_START, buildJsonObject { put("courseId", course.id) }),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "start_default_ok" }.ok)
+        assertTrue(platform.requestedPermissions.isEmpty())
+        assertEquals(1, capture.startedCourses.size)
+
+        // User grants BLUETOOTH_CONNECT & headset hotplug fires refreshCaptureSources()
+        platform.bluetoothConnectGranted = true
+        availableSources = listOf(
+            CaptureSourceOption("mic_default", "Built-in microphone", CaptureSourceKind.MIC),
+            CaptureSourceOption("usb_9", "USB headset", CaptureSourceKind.MIC),
+            CaptureSourceOption("ble_42", "Pixel Buds Pro", CaptureSourceKind.MIC),
+        )
+        outbound.clear()
+        bridge.refreshCaptureSources()
+        advanceUntilIdle()
+        val hotplugReset = outbound.filterIsInstance<StatePatchFrame>().single { it.domain == HostDomain.CAPTURE && it.kind == StatePatchKind.RESET }
+        val hotplugProj = strictJson.decodeFromJsonElement<CaptureProjection>(hotplugReset.patch)
+        assertEquals(listOf("mic_default", "usb_9", "ble_42"), hotplugProj.captureSources.map { it.id })
+
+        // Selecting ble_42 now succeeds with zero permission prompt
+        bridge.onRawMessage(
+            encodeIntent("sel_ble_ok", HostDomain.CAPTURE, HostIntentOp.CAPTURE_SELECT_SOURCE, buildJsonObject { put("sourceId", "ble_42") }),
+        )
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "sel_ble_ok" }.ok)
+        assertTrue(platform.requestedPermissions.isEmpty())
+        assertEquals("ble_42", selectedLog.last())
+
+        // Bare prefixes are not treated as Bluetooth source IDs
+        assertFalse(CaptureHostHandler.isBluetoothSourceId("ble_"))
+        assertFalse(CaptureHostHandler.isBluetoothSourceId("sco_"))
+        assertFalse(CaptureHostHandler.isBluetoothSourceId("usb_9"))
+        assertFalse(CaptureHostHandler.isBluetoothSourceId("mic_default"))
+        assertTrue(CaptureHostHandler.isBluetoothSourceId("ble_42"))
+        assertTrue(CaptureHostHandler.isBluetoothSourceId("sco_7"))
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun mainActivityLifecycleHotplugHelpersAndBluetoothApiGatingEnforcePolicy() {
+        // Background playback preservation matrix
+        assertFalse(MainActivity.shouldStopOnActivityDestroy(isFinishing = true, isPlaying = true))
+        assertTrue(MainActivity.shouldStopOnActivityDestroy(isFinishing = true, isPlaying = false))
+        assertFalse(MainActivity.shouldStopOnActivityDestroy(isFinishing = false, isPlaying = true))
+        assertFalse(MainActivity.shouldStopOnActivityDestroy(isFinishing = false, isPlaying = false))
+
+        // Headset device type filter
+        assertTrue(MainActivity.isRelevantHeadsetDeviceType(AudioDeviceInfo.TYPE_USB_HEADSET, sdkInt = 29))
+        assertTrue(MainActivity.isRelevantHeadsetDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, sdkInt = 29))
+        assertFalse(MainActivity.isRelevantHeadsetDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET, sdkInt = 30))
+        assertTrue(MainActivity.isRelevantHeadsetDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET, sdkInt = 31))
+        assertFalse(MainActivity.isRelevantHeadsetDeviceType(AudioDeviceInfo.TYPE_BUILTIN_MIC, sdkInt = 35))
+        assertFalse(MainActivity.isRelevantHeadsetDeviceType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, sdkInt = 35))
+
+        // Runtime BLUETOOTH_CONNECT is strictly Android 12+ (API 31+)
+        assertFalse(PermissionHelper.requiresBluetoothConnectPermission(sdkInt = 29))
+        assertFalse(PermissionHelper.requiresBluetoothConnectPermission(sdkInt = 30))
+        assertTrue(PermissionHelper.requiresBluetoothConnectPermission(sdkInt = 31))
+        assertTrue(PermissionHelper.requiresBluetoothConnectPermission(sdkInt = 36))
+    }
+
+    @Test
+    fun allPhase3AndroidUserFacingStringsComplyWithCanonicalUxLexicon() {
+        val uxFile = locateCanonicalUxRulesFile()
+        assertTrue(uxFile.exists(), "Expected canonical ux-rules.json at ${uxFile.absolutePath}")
+        val uxRoot = Json.parseToJsonElement(uxFile.readText(Charsets.UTF_8)).jsonObject
+        val jargonEntries = uxRoot["bannedJargon"]!!.jsonArray
+        assertTrue(jargonEntries.size >= 90, "Expected >= 90 canonical bannedJargon rules")
+        val jargonPatterns = jargonEntries.map { entry ->
+            val obj = entry.jsonObject
+            val term = obj["term"]!!.jsonPrimitive.content
+            val source = obj["source"]!!.jsonPrimitive.content
+            val flags = if (obj["flags"]!!.jsonPrimitive.content.contains('i')) Pattern.CASE_INSENSITIVE else 0
+            term to Pattern.compile(source, flags)
+        }
+        val emojiSource = uxRoot["bannedEmoji"]!!.jsonObject["source"]!!.jsonPrimitive.content
+            .replace(Regex("""\\u\{([0-9A-Fa-f]+)\}""")) { "\\x{${it.groupValues[1]}}" }
+        val emojiPattern = Pattern.compile(emojiSource)
+
+        val userFacingStrings = listOf(
+            CaptureHostHandler.BLUETOOTH_PERMISSION_REQUIRED_MESSAGE,
+            PermissionHelper.BLUETOOTH_RATIONALE_TITLE,
+            PermissionHelper.BLUETOOTH_RATIONALE_MESSAGE,
+            PermissionHelper.BLUETOOTH_RATIONALE_ALLOW,
+            PermissionHelper.BLUETOOTH_RATIONALE_DECLINE,
+            PlaybackMediaMetadata.DEFAULT_TITLE,
+            PlaybackMediaMetadata.DEFAULT_ARTIST,
+            Media3LecturePlayer.ERROR_UNAVAILABLE,
+        )
+        for (copy in userFacingStrings) {
+            assertTrue(copy.isNotBlank(), "User-facing copy must not be blank")
+            for ((term, pattern) in jargonPatterns) {
+                assertFalse(pattern.matcher(copy).find(), "Banned jargon '$term' found in: $copy")
+            }
+            assertFalse(emojiPattern.matcher(copy).find(), "Banned emoji found in: $copy")
+        }
+    }
+
+    private fun locateCanonicalUxRulesFile(): File {
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val candidates = listOf(
+            File(cwd, "../../contracts/lexicon/ux-rules.json"),
+            File(cwd, "../contracts/lexicon/ux-rules.json"),
+            File(cwd, "contracts/lexicon/ux-rules.json"),
+        )
+        return candidates.firstOrNull { it.exists() } ?: candidates.first()
+    }
+
+    private data class RecordedMetadataPlay(
+        val lectureId: String,
+        val audioPath: String,
+        val startMs: Long,
+        val lectureTitle: String?,
+        val courseTitle: String?,
+    )
+
+    private class RecordingMetadataLecturePlayer : MetadataAwareLecturePlayer {
+        private val flow = MutableStateFlow(PlaybackProgress())
+        override val progressFlow: StateFlow<PlaybackProgress> = flow
+        val calls = mutableListOf<RecordedMetadataPlay>()
+        var toggleCalls: Int = 0
+            private set
+
+        override fun playAt(lectureId: String, audioPath: String, startMs: Long) {
+            playAt(lectureId, audioPath, startMs, null, null)
+        }
+
+        override fun playAt(
+            lectureId: String,
+            audioPath: String,
+            startMs: Long,
+            lectureTitle: String?,
+            courseTitle: String?,
+        ) {
+            calls.add(RecordedMetadataPlay(lectureId, audioPath, startMs, lectureTitle, courseTitle))
+            flow.value = flow.value.copy(lectureId = lectureId, positionMs = startMs, isPlaying = true)
+        }
+
+        override fun setMediaMetadata(lectureTitle: String?, courseTitle: String?) = Unit
+
+        override fun togglePlayPause() {
+            toggleCalls += 1
+            flow.value = flow.value.copy(isPlaying = !flow.value.isPlaying)
+        }
+
+        override fun seekTo(ms: Long) {
+            flow.value = flow.value.copy(positionMs = ms)
+        }
+
+        override fun setPlaybackSpeed(speed: Float) {
+            flow.value = flow.value.copy(speed = speed)
+        }
+
+        override fun stop() {
+            flow.value = PlaybackProgress(speed = flow.value.speed)
+        }
+    }
+
     private class InMemoryStorage : KeyValueStorage {
         private val map = linkedMapOf<String, String>()
         override fun getString(key: String): String? = map[key]
@@ -1105,12 +1437,14 @@ class WebBridgeTest {
 
     private class FakePlatformActions : PlatformActions {
         var permissions = PermissionStatus(microphoneGranted = true, notificationsGranted = true, batteryUnrestricted = true)
+        var bluetoothConnectGranted: Boolean = true
         val requestedPermissions = mutableListOf<PermissionKind>()
         val restoredAnchors = mutableListOf<String>()
         val exportedFiles = mutableListOf<Pair<String, String>>()
         var lastTheme: AppTheme? = null
 
         override fun currentPermissions(): PermissionStatus = permissions
+        override fun isBluetoothConnectGranted(): Boolean = bluetoothConnectGranted
         override fun requestPermissions(kind: PermissionKind) {
             requestedPermissions.add(kind)
         }
