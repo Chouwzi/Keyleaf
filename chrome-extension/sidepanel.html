@@ -107,14 +107,16 @@
           class="vn-sp-frame"
           title="Keyleaf workspace"
           referrerpolicy="no-referrer"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"
           hidden
         ></iframe>
 
         <section id="vn-workspace-approval" class="vn-sp-offline" aria-label="Confirm workspace address" hidden>
           <div class="vn-sp-offline-card">
             <h1 class="vn-sp-offline-title">Confirm this workspace</h1>
+            <p id="vn-approval-address" class="vn-sp-approval-address"></p>
             <p class="vn-sp-offline-body">Only continue if you recognize this address. This workspace will receive live captions and can ask for recording access.</p>
-            <button type="button" id="vn-approve-workspace" class="vn-sp-primary-btn">Trust This Address</button>
+            <button type="button" id="vn-approve-workspace" class="vn-sp-primary-btn" aria-describedby="vn-approval-address">Trust This Address</button>
           </div>
         </section>
 

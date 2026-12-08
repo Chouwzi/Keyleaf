@@ -3,7 +3,8 @@
 
   const WORKSPACE_PREFERENCES_KEY = 'keyleaf_meeting_workspace_v1';
   const DEFAULT_WORKSPACE_ADDRESS = 'http://127.0.0.1:5173';
-  const WORKSPACE_TRUST_KEY = 'keyleaf_trusted_workspace_origin_v1';
+  const WORKSPACE_TRUST_KEY = 'keyleaf_trusted_workspace_address_v2';
+  const LEGACY_WORKSPACE_TRUST_KEY = 'keyleaf_trusted_workspace_origin_v1';
   const THEME_STORAGE_KEY = 'keyleaf_sidepanel_theme_v1';
   const LEGACY_THEME_STORAGE_KEY = 'voicenote_sidepanel_theme_v1';
   const POLL_INTERVAL_MS = 4000;
@@ -43,17 +44,18 @@
       const local = ['127.0.0.1', 'localhost'].includes(url.hostname);
       if (url.username || url.password || (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.pathname.endsWith('.git')) return null;
       url.hash = '';
+      const address = url.href;
       url.searchParams.set('live', '1');
       url.searchParams.set('meet', '1');
       const probeLocally = local && url.protocol === 'http:' && url.port === '5173';
-      return { url: url.href, origin: url.origin, probeLocally };
+      return { address, url: url.href, origin: url.origin, probeLocally };
     } catch {
       return null;
     }
   }
 
-  function isTrustedWorkspace(target, approvedOrigin) {
-    return Boolean(target && (target.origin === DEFAULT_WORKSPACE_ADDRESS || target.origin === approvedOrigin));
+  function isTrustedWorkspace(target, approvedAddress) {
+    return Boolean(target && (target.address === DEFAULT_WORKSPACE_ADDRESS + '/' || target.address === approvedAddress));
   }
 
   function workspaceCallStatus(status) {
@@ -118,6 +120,7 @@
     const originNotice = document.getElementById('vn-workspace-origin');
     const approvalCard = document.getElementById('vn-workspace-approval');
     const approvalBtn = document.getElementById('vn-approve-workspace');
+    const approvalAddress = document.getElementById('vn-approval-address');
 
     let currentTheme =
       window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -125,8 +128,9 @@
         : 'light';
     let workspaceConnected = false;
     let frameReady = false;
-    let approvedOrigin = null;
+    let approvedAddress = null;
     let approvingWorkspace = false;
+    let approvalDelay;
     let checkingConnection = false;
     let connectionVersion = 0;
     let target = null;
@@ -202,7 +206,7 @@
     }
 
     function postToWorkspace(type, payload) {
-      if (captionsOnly || !isTrustedWorkspace(target, approvedOrigin) || !frameReady || !workspaceConnected || !frameEl?.contentWindow) return;
+      if (captionsOnly || !isTrustedWorkspace(target, approvedAddress) || !frameReady || !workspaceConnected || !frameEl?.contentWindow) return;
       try {
         frameEl.contentWindow.postMessage(
           { source: 'keyleaf-meet-extension', type, ...payload },
@@ -218,7 +222,7 @@
     }
 
     function sendWorkspaceCaption(line) {
-      if (captionsOnly || !isTrustedWorkspace(target, approvedOrigin)) return;
+      if (captionsOnly || !isTrustedWorkspace(target, approvedAddress)) return;
       if (frameReady) {
         postToWorkspace('MEET_CAPTION_LINE', { line });
         return;
@@ -313,7 +317,7 @@
     }
 
     async function checkAndConnectWorkspace(manualTrigger = false) {
-      if (checkingConnection || captionsOnly || !isTrustedWorkspace(target, approvedOrigin)) return;
+      if (checkingConnection || captionsOnly || !isTrustedWorkspace(target, approvedAddress)) return;
       checkingConnection = true;
       const version = connectionVersion;
       if (manualTrigger && retryBtn) {
@@ -349,7 +353,7 @@
     }
 
     function openFullWorkspaceTab() {
-      if (!isTrustedWorkspace(target, approvedOrigin) || captionsOnly) return;
+      if (!isTrustedWorkspace(target, approvedAddress) || captionsOnly) return;
       if (chromeApi && chromeApi.tabs && typeof chromeApi.tabs.create === 'function') {
         chromeApi.tabs.create({ url: target.url });
       } else {
@@ -369,21 +373,33 @@
 
     function refreshWorkspaceConnection() {
       resetConnection();
-      const needsApproval = !captionsOnly && !isTrustedWorkspace(target, approvedOrigin);
+      const needsApproval = !captionsOnly && !isTrustedWorkspace(target, approvedAddress);
       if (workspaceStage) workspaceStage.hidden = captionsOnly;
       if (approvalCard) approvalCard.hidden = !needsApproval;
       if (originNotice) {
-        originNotice.hidden = !target || target.origin === DEFAULT_WORKSPACE_ADDRESS;
-        originNotice.textContent = target ? `Workspace: ${target.origin}` : '';
+        originNotice.hidden = !target || target.address === DEFAULT_WORKSPACE_ADDRESS + '/';
+        originNotice.textContent = target ? `Workspace: ${target.address}` : '';
       }
       const canConnect = !captionsOnly && !needsApproval && Boolean(target);
       if (canConnect) frameEl?.setAttribute('allow', 'microphone; display-capture; clipboard-write');
       else frameEl?.removeAttribute('allow');
       for (const button of [openTabBtn, offlineOpenTabBtn, reloadBtn, retryBtn]) if (button) button.disabled = !canConnect;
       if (offlineSection) offlineSection.hidden = !canConnect;
-      if (offlineDescEl) offlineDescEl.textContent = 'Connecting to Keyleaf?';
+      if (offlineDescEl) offlineDescEl.textContent = 'Connecting to Keyleaf...';
       if (captionsOnly) setDrawerOpen(true);
       void checkAndConnectWorkspace();
+    }
+
+    function renderApprovalAddress(address) {
+      if (approvalAddress) approvalAddress.textContent = address;
+      if (!approvalBtn || approvalBtn.dataset.address === address) return;
+      clearTimeout(approvalDelay);
+      approvalBtn.dataset.address = address;
+      approvalBtn.disabled = true;
+      approvalDelay = setTimeout(() => {
+        approvalDelay = undefined;
+        approvalBtn.disabled = approvingWorkspace;
+      }, 250);
     }
 
     function applyWorkspacePreferences(value) {
@@ -392,43 +408,54 @@
       if (workspaceAddress === address && captionsOnly === nextCaptionsOnly) return;
       workspaceAddress = address;
       target = readWorkspaceTarget(address);
+      if (approvedAddress && approvedAddress !== target.address) {
+        approvedAddress = null;
+        void chromeApi.storage.local.remove(WORKSPACE_TRUST_KEY).catch(() => {});
+      }
       captionsOnly = nextCaptionsOnly;
       if (workspaceInput) workspaceInput.value = workspaceAddress;
       if (workspaceSettings) workspaceSettings.hidden = false;
       captionsOnlyBtn?.setAttribute('aria-pressed', String(captionsOnly));
       if (workspaceFeedback) workspaceFeedback.textContent = '';
+      renderApprovalAddress(target.address);
       refreshWorkspaceConnection();
     }
 
-    function applyApprovedOrigin(origin) {
-      const nextOrigin = typeof origin === 'string' ? origin : null;
-      if (nextOrigin === approvedOrigin) return;
-      approvedOrigin = nextOrigin;
+    function applyApprovedAddress(address) {
+      const nextAddress = typeof address === 'string' && (!target || target.address === address) ? address : null;
+      if (nextAddress === approvedAddress) return;
+      approvedAddress = nextAddress;
       if (target) refreshWorkspaceConnection();
     }
 
-    async function approveWorkspace() {
-      if (!target || captionsOnly || approvingWorkspace) return;
-      const { origin } = target;
+    async function approveWorkspace(event) {
+      const address = approvalBtn.dataset.address;
+      if (!event.isTrusted || address !== target?.address || captionsOnly || approvingWorkspace || savingPreferences) return;
       approvingWorkspace = true;
       approvalBtn.disabled = true;
       try {
-        await chromeApi.storage.local.set({ [WORKSPACE_TRUST_KEY]: origin });
-        applyApprovedOrigin(origin);
+        await chromeApi.storage.local.set({ [WORKSPACE_TRUST_KEY]: address });
+        if (target.address === address) applyApprovedAddress(address);
+        else await chromeApi.storage.local.remove(WORKSPACE_TRUST_KEY);
       } catch {
         if (workspaceFeedback) workspaceFeedback.textContent = 'Could not confirm this address. Try again.';
         workspaceSettings?.closest('details')?.setAttribute('open', '');
       } finally {
         approvingWorkspace = false;
-        approvalBtn.disabled = false;
+        approvalBtn.disabled = Boolean(approvalDelay);
       }
     }
-    approvalBtn?.addEventListener('click', () => void approveWorkspace());
+    approvalBtn?.addEventListener('click', (event) => void approveWorkspace(event));
 
     async function saveWorkspacePreferences(value) {
-      if (savingPreferences) return;
+      if (savingPreferences || approvingWorkspace) return;
       savingPreferences = true;
       try {
+        const next = readWorkspaceTarget(value.url);
+        if (next.address !== target?.address && next.address !== approvedAddress) {
+          applyApprovedAddress(null);
+          await chromeApi.storage.local.remove([WORKSPACE_TRUST_KEY, LEGACY_WORKSPACE_TRUST_KEY]);
+        }
         await chromeApi.storage.sync.set({ [WORKSPACE_PREFERENCES_KEY]: value });
         applyWorkspacePreferences(value);
         if (workspaceFeedback) workspaceFeedback.textContent = 'Settings saved.';
@@ -458,7 +485,7 @@
         applyWorkspacePreferences(changes[WORKSPACE_PREFERENCES_KEY].newValue);
       } else if (area === 'local' && changes[WORKSPACE_TRUST_KEY]) {
         trustChanged = true;
-        applyApprovedOrigin(changes[WORKSPACE_TRUST_KEY].newValue);
+        applyApprovedAddress(changes[WORKSPACE_TRUST_KEY].newValue);
       }
     });
     frameEl?.addEventListener('load', () => {
@@ -525,68 +552,64 @@
       });
     }
 
-    function belongsToPanel(status, windowId) {
-      return !status || status.windowId == null || windowId === status.windowId;
+    function updateStatus(status) {
+      callStatus = status;
+      updateCallBadge(status);
+      sendWorkspaceStatus();
+    }
+
+    function applyLiveMessage(message) {
+      switch (message.type) {
+        case 'MEET_CAPTION_LINE':
+          if (!message.line) return;
+          if (message.callStatus.inCall && !callStatus?.inCall) updateStatus(message.callStatus);
+          callStatus = message.callStatus;
+          updateCallBadge(callStatus);
+          renderOrUpdateCaptionLine(message.line, true);
+          sendWorkspaceCaption(message.line);
+          break;
+        case 'MEET_STATUS_SYNC':
+          updateStatus(message.callStatus);
+          break;
+        case 'MEET_CAPTIONS_CLEARED':
+          clearRenderedCaptions();
+          break;
+      }
     }
 
     void panelWindow.then((windowId) => {
-      if (!chromeApi?.runtime) return;
-      let liveUpdateSeen = false;
-      if (typeof chromeApi.runtime.sendMessage === 'function') {
-        try {
-          chromeApi.runtime.sendMessage({ type: 'GET_MEET_STATE' }, (res) => {
-            if (chromeApi.runtime.lastError || !res?.ok || liveUpdateSeen) return;
-            if (!belongsToPanel(res.callStatus, windowId)) return;
-            if (res.callStatus) {
-              callStatus = res.callStatus;
-              updateCallBadge(res.callStatus);
-              sendWorkspaceStatus();
-            }
-            if (Array.isArray(res.captions)) {
-              for (const line of res.captions) {
-                renderOrUpdateCaptionLine(line, false);
-              }
-              if (captionsListEl) {
-                captionsListEl.scrollTop = captionsListEl.scrollHeight;
-              }
-            }
-          });
-        } catch {
-          // Ignore startup state error.
+      if (!chromeApi?.runtime || !Number.isInteger(windowId) || windowId < 0) return;
+      const backgroundUrl = chromeApi.runtime.getURL('background.js');
+      const waiting = [];
+      let loadingSnapshot = true;
+      chromeApi.runtime.onMessage.addListener((message, sender) => {
+        if (sender?.tab || sender?.url !== backgroundUrl || message?.callStatus?.windowId !== windowId) return;
+        if (loadingSnapshot) {
+          waiting.push(message);
+          if (waiting.length > 160) waiting.shift();
+        } else {
+          applyLiveMessage(message);
         }
-      }
-
-      if (chromeApi.runtime.onMessage && typeof chromeApi.runtime.onMessage.addListener === 'function') {
-        chromeApi.runtime.onMessage.addListener((message) => {
-          if (!message || typeof message.type !== 'string' || !belongsToPanel(message.callStatus, windowId)) return;
-          if (['MEET_CAPTION_LINE', 'MEET_STATUS_SYNC', 'MEET_CAPTIONS_CLEARED'].includes(message.type)) liveUpdateSeen = true;
-          if (message.type === 'MEET_CAPTION_LINE' && message.line) {
-            if (message.callStatus) {
-              if (message.callStatus.inCall && !callStatus?.inCall) {
-                callStatus = message.callStatus;
-                sendWorkspaceStatus();
-              }
-              callStatus = message.callStatus;
-              updateCallBadge(callStatus);
-            }
-            renderOrUpdateCaptionLine(message.line, true);
-            sendWorkspaceCaption(message.line);
-          } else if (message.type === 'MEET_STATUS_SYNC' && message.callStatus) {
-            callStatus = message.callStatus;
-            updateCallBadge(message.callStatus);
-            sendWorkspaceStatus();
-          } else if (message.type === 'MEET_CAPTIONS_CLEARED') {
-            clearRenderedCaptions();
+      });
+      chromeApi.runtime.sendMessage({ type: 'GET_MEET_STATE', windowId }, (res) => {
+        loadingSnapshot = false;
+        if (!chromeApi.runtime.lastError && res?.ok && res.callStatus?.windowId === windowId) {
+          const cleared = waiting.some((message) => message.type === 'MEET_CAPTIONS_CLEARED');
+          if (!cleared && Array.isArray(res.captions)) {
+            for (const line of res.captions) renderOrUpdateCaptionLine(line, false);
+            if (captionsListEl) captionsListEl.scrollTop = captionsListEl.scrollHeight;
           }
-        });
-      }
+          if (!waiting.some((message) => message.type === 'MEET_STATUS_SYNC')) updateStatus(res.callStatus);
+        }
+        for (const message of waiting) applyLiveMessage(message);
+      });
     });
 
     void Promise.allSettled([
       chromeApi?.storage?.local?.get(WORKSPACE_TRUST_KEY),
       chromeApi?.storage?.sync?.get(WORKSPACE_PREFERENCES_KEY),
     ]).then(([local, sync]) => {
-      if (!trustChanged && local.status === 'fulfilled') applyApprovedOrigin(local.value?.[WORKSPACE_TRUST_KEY]);
+      if (!trustChanged && local.status === 'fulfilled') applyApprovedAddress(local.value?.[WORKSPACE_TRUST_KEY]);
       if (!syncChanged) applyWorkspacePreferences(sync.status === 'fulfilled' ? sync.value?.[WORKSPACE_PREFERENCES_KEY] : null);
     });
     setInterval(() => {

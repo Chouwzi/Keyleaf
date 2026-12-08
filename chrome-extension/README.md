@@ -25,7 +25,7 @@ bun run --cwd web-canvas dev
 2. Open Keyleaf from Chrome's toolbar. In Google Meet, **Take Notes** in the meeting also opens it.
 3. Turn on live captions in your meeting. In Zoom Web, **View Full Transcript** provides speaker names when available. The side panel uses a generic speaker label when the meeting does not expose a name.
 4. To read and copy captions without opening the workspace or using a microphone, choose **Workspace settings → Captions Only**.
-5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed origin with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. If the hosted site blocks embedding, use **Open in Tab** to open it separately.
+5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed address with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. If the hosted site blocks embedding, use **Open in Tab** to open it separately.
 
 ---
 
@@ -50,7 +50,7 @@ bun run --cwd web-canvas dev
 2. Nhấn biểu tượng Keyleaf trên Chrome. Trong Google Meet, có thể dùng nút **Take Notes** trong cuộc họp.
 3. Bật phụ đề trực tiếp trên nền tảng họp. Với Zoom Web, **View Full Transcript** thường cung cấp tên người nói đầy đủ hơn.
 4. Chọn **Workspace settings → Captions Only** để xem và sao chép phụ đề mà không mở trang ghi chú hay dùng micro.
-5. Keyleaf dùng `http://127.0.0.1:5173` theo mặc định. Có thể lưu cổng cục bộ khác hoặc địa chỉ HTTPS tin cậy trong **Workspace settings**. Xóa ô địa chỉ rồi lưu để quay lại mặc định.
+5. Keyleaf dùng `http://127.0.0.1:5173` theo mặc định. Khi đổi địa chỉ trong **Workspace settings**, kiểm tra địa chỉ hiển thị và chọn **Trust This Address** trên từng thiết bị trước khi gửi phụ đề. Xóa ô địa chỉ rồi lưu để quay lại mặc định.
 
 ---
 

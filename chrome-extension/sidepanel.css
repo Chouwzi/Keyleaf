@@ -504,6 +504,13 @@ body {
   border-bottom: 1px solid var(--border-hairline);
 }
 
+.vn-sp-approval-address {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 .vn-sp-shell button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
