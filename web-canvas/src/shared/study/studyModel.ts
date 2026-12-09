@@ -16,6 +16,23 @@ export const MAX_CARD_BACK_CHARS = 700;
 const MIN_SECTION_CHARS = 24;
 const MAX_SECTION_SUMMARY_LINES = 5;
 
+/**
+ * The closed vocabulary a deck may carry. Model output is folded onto this
+ * list, so a stray tag from an assistant can never reach the Anki export.
+ */
+export const STUDY_CARD_TAGS = [
+  'concept',
+  'definition',
+  'formula',
+  'exam',
+  'example',
+  'recall',
+] as const;
+
+export type StudyCardTag = (typeof STUDY_CARD_TAGS)[number];
+
+const STUDY_CARD_TAG_SET: ReadonlySet<string> = new Set(STUDY_CARD_TAGS);
+
 export type StudyReviewGrade = 'again' | 'hard' | 'good' | 'easy';
 
 export interface RecallPrompt {
@@ -71,18 +88,48 @@ export function foldForMatch(input: string): string {
     .trim();
 }
 
-/** Turns note markup into one readable line without losing Vietnamese text. */
+/**
+ * Turns note markup into one readable line without losing Vietnamese text.
+ *
+ * Every repetition is bounded and `<[^<>]+>` cannot cross a second angle
+ * bracket, so a long unterminated fragment stays linear to scan and a
+ * comparison like `x < 5 and y > 3` is left alone: a real tag starts with a
+ * letter, `/`, `!` or `?` right after the bracket.
+ */
 export function toPlainLine(markdown: string): string {
   return markdown
+    // Keep word boundaries: a newline or tab inside a note becomes a space
+    // before the control-character pass would delete it outright.
+    .replace(/[\t\r\n\u2028\u2029]+/g, ' ')
     .replace(CONTROL_AND_BIDI_RE, '')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/\[([^[\]\n]+)\]\(([^)\n]+)\)/g, '$1')
-    .replace(/<[^>]+>/g, ' ')
+    .replace(/```[\s\S]{0,4000}?```/g, ' ')
+    .replace(/!\[[^[\]\n]{0,200}\]\([^)\n]{0,500}\)/g, ' ')
+    .replace(/\[([^[\]\n]{1,200})\]\([^)\n]{1,500}\)/g, '$1')
+    .replace(/<!--[\s\S]{0,400}?-->/g, ' ')
+    .replace(/<\/?[a-zA-Z][^<>]{0,400}>/g, ' ')
     .replace(/\$+/g, '')
     .replace(/[#>*_~`|]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * A deterministic 32-bit FNV-1a hash. Card ids derive from the card content,
+ * so refreshing the deck or inserting a note above it cannot make a new card
+ * inherit the review schedule of an unrelated older one.
+ */
+function contentHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+function stableCardId(lectureId: string, front: string): string {
+  const folded = foldForMatch(front);
+  return `card_${lectureId}_${contentHash(folded)}${folded.length.toString(16)}`;
 }
 
 function clip(value: string, maxChars: number): string {
@@ -220,14 +267,14 @@ export function buildStudyCards(
   const cards: StudyCard[] = [];
   const usedSources = new Set<string>();
 
-  const push = (block: NoteBlock, front: string, back: string, tag: string) => {
+  const push = (block: NoteBlock, front: string, back: string, tag: StudyCardTag) => {
     if (cards.length >= MAX_STUDY_CARDS) return;
     const cleanFront = clip(toPlainLine(front), MAX_CARD_FRONT_CHARS);
     const cleanBack = clip(back, MAX_CARD_BACK_CHARS);
     if (!cleanFront || !cleanBack) return;
     if (cards.some((card) => foldForMatch(card.front) === foldForMatch(cleanFront))) return;
     cards.push({
-      id: `card_${lectureId}_${cards.length + 1}`,
+      id: stableCardId(lectureId, cleanFront),
       lectureId,
       front: cleanFront,
       back: cleanBack,
@@ -269,9 +316,15 @@ export function buildStudyCards(
     }
     if (block.type === 'math') {
       usedSources.add(block.id);
+      // Naming the formula keeps two formulas from the same session distinct;
+      // a section-only front would collide and the duplicate filter would
+      // silently drop every formula after the first.
+      const formula = clip(toPlainLine(block.contentMd), 80);
       push(
         block,
-        'Reproduce the key formula from this session and say what each part means.',
+        formula
+          ? `Reproduce the formula "${formula}" and say what each part means.`
+          : 'Reproduce the key formula from this session and say what each part means.',
         toPlainLine(block.contentMd),
         'formula',
       );
@@ -279,7 +332,13 @@ export function buildStudyCards(
     }
     if (block.type === 'callout' && block.calloutKind === 'exam_tip') {
       usedSources.add(block.id);
-      push(block, 'What is the exam tip for this session?', toPlainLine(block.contentMd), 'exam');
+      const tip = clip(toPlainLine(block.contentMd), 80);
+      push(
+        block,
+        tip ? `What is the exam tip about "${tip}"?` : 'What is the exam tip for this session?',
+        toPlainLine(block.contentMd),
+        'exam',
+      );
     }
   }
 
@@ -386,12 +445,12 @@ export function buildStudyCardsFromSeeds(
     if (!front || !back) continue;
     if (cards.some((card) => foldForMatch(card.front) === foldForMatch(front))) continue;
     cards.push({
-      id: `card_${lectureId}_${cards.length + 1}`,
+      id: stableCardId(lectureId, front),
       lectureId,
       front,
       back,
       startMs: Number.isFinite(seed.startMs) ? Math.max(0, Math.floor(seed.startMs)) : 0,
-      tags: [seed.tag || 'concept'],
+      tags: [normalizeCardTag(seed.tag)],
     });
   }
   return cards;
@@ -454,14 +513,43 @@ export function isReviewDue(nextReviewAt: number | null, now: number): boolean {
   return nextReviewAt <= now;
 }
 
-/** Escapes one Anki tab-separated field. */
-function escapeAnkiField(value: string): string {
-  return value.replace(/\t/g, ' ').replace(/\r?\n/g, '<br>').trim();
+/** Folds one raw tag onto the closed deck vocabulary. */
+export function normalizeCardTag(raw: unknown): StudyCardTag {
+  const folded = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return STUDY_CARD_TAG_SET.has(folded) ? (folded as StudyCardTag) : 'concept';
+}
+
+/** Tags reach the deck already folded onto the allowed vocabulary. */
+function normalizeCardTags(tags: readonly string[] | undefined): StudyCardTag[] {
+  if (!tags || tags.length === 0) return ['concept'];
+  const unique: StudyCardTag[] = [];
+  for (const tag of tags) {
+    const clean = normalizeCardTag(tag);
+    if (!unique.includes(clean)) unique.push(clean);
+  }
+  return unique.length > 0 ? unique : ['concept'];
 }
 
 /**
- * Produces Anki's plain-text import format: tab separated, HTML disabled, and
- * a tags column that carries the timestamps so cards stay tied to the audio.
+ * Escapes one Anki tab-separated field. Tabs and every line separator become a
+ * space, and control or bidi characters are dropped, so no card can invent an
+ * extra column or row in the exported file.
+ */
+function escapeAnkiField(value: string): string {
+  return value
+    // Turn every line separator into a space first: the control-character
+    // pass below would otherwise delete it and glue two words together.
+    .replace(/[\t\r\n\u2028\u2029]+/g, ' ')
+    .replace(CONTROL_AND_BIDI_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * Produces Anki's plain-text import format: tab separated and HTML disabled,
+ * so the text appears exactly as written. The timestamp closes the back field
+ * as plain text rather than an HTML break, which `#html:false` would print
+ * verbatim.
  */
 export function toAnkiText(
   cards: readonly StudyCard[],
@@ -474,11 +562,9 @@ export function toAnkiText(
   const lines = ['#separator:tab', '#html:false', '#tags column:3'];
   for (const card of cards) {
     const timestamp = formatStudyTimestamp(card.startMs);
-    // The timestamp joins the back field with the same <br> used for line
-    // breaks; a raw newline would split one card across two import rows.
-    const back = `${escapeAnkiField(card.back)}<br>[${timestamp}]`;
+    const tags = normalizeCardTags(card.tags).join(' ');
     lines.push(
-      `${escapeAnkiField(card.front)}\t${back}\t${courseTag} ${card.tags.join(' ')}`.trimEnd(),
+      `${escapeAnkiField(card.front)}\t${escapeAnkiField(card.back)} [${timestamp}]\t${courseTag} ${tags}`,
     );
   }
   return `${lines.join('\n')}\n`;
@@ -491,4 +577,13 @@ export function formatCourseCitationLabel(
 ): string {
   const title = toPlainLine(lectureTitle) || 'Untitled session';
   return `[${title} \u2022 ${formatStudyTimestamp(ms)}]`;
+}
+
+/**
+ * Scope id for a course-wide answer stream. Course answers share the lecture
+ * Q&A channel, so they need a prefix that cannot collide with a lecture id.
+ * Kept here because both the host and the study surface must agree on it.
+ */
+export function courseStreamId(courseId: string): string {
+  return `course:${courseId}`;
 }

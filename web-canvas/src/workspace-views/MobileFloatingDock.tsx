@@ -92,12 +92,14 @@ export function MobileFloatingDock({
           </button>
         ) : null}
 
-        {onOpenStudy && activeLecture ? (
+        {/* Hidden while capturing: Pause and End take priority and the row has
+            no space for a fourth labelled action at 360px. */}
+        {onOpenStudy && activeLecture && !isCapturing ? (
           <button
             type="button"
             onClick={onOpenStudy}
             aria-label="Study this session"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
             <Icon name="book" size={16} />

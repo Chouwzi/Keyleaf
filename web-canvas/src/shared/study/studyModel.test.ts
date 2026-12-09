@@ -83,6 +83,26 @@ describe('toPlainLine', () => {
     expect(toPlainLine(`ab\u202ecd`)).toBe('abcd');
     expect(toPlainLine(`ab\u0007cd`)).toBe('abcd');
   });
+
+  it('leaves comparison expressions intact instead of eating them as tags', () => {
+    // The old `<[^>]+>` swallowed everything between two inequality signs.
+    expect(toPlainLine('valid when x < 5 and y > 3 holds')).toBe('valid when x < 5 and y 3 holds');
+    expect(toPlainLine('if a < b and c > d then stop')).toContain('and c');
+  });
+
+  it('still strips real markup tags', () => {
+    expect(toPlainLine('Speed <strong>matters</strong> here')).toBe('Speed matters here');
+    expect(toPlainLine('keep<br/>this')).toBe('keep this');
+  });
+
+  it('stays linear on a long unterminated fragment', () => {
+    const start = Date.now();
+    const hoard = `[unclosed ${'x'.repeat(20_000)}`;
+    const nested = `<a ${'-'.repeat(20_000)}`;
+    expect(toPlainLine(hoard).length).toBeGreaterThan(0);
+    expect(toPlainLine(nested).length).toBeGreaterThan(0);
+    expect(Date.now() - start).toBeLessThan(1_500);
+  });
 });
 
 describe('foldForMatch', () => {
@@ -163,6 +183,34 @@ describe('buildStudyCards', () => {
     const cards = buildStudyCards('lec_1', LECTURE_BLOCKS);
     const fronts = cards.map((card) => foldForMatch(card.front));
     expect(new Set(fronts).size).toBe(fronts.length);
+  });
+
+  it('keeps several distinct formulas instead of dropping all but one', () => {
+    const blocks: NoteBlock[] = [
+      block('h1', 'Mechanics', 0),
+      block('paragraph', 'Forces change the motion of a body in a measurable way.', 1_000),
+      block('h2', 'Momentum', 2_000),
+      block('math', 'p = m * v', 3_000),
+      block('math', 'F = m * a', 4_000),
+    ];
+    const formulas = buildStudyCards('lec_m', blocks).filter((card) => card.tags.includes('formula'));
+    expect(formulas).toHaveLength(2);
+    expect(new Set(formulas.map((card) => card.front)).size).toBe(2);
+  });
+
+  it('gives the same card the same id across deck refreshes', () => {
+    const first = buildStudyCards('lec_1', LECTURE_BLOCKS);
+    const second = buildStudyCards('lec_1', LECTURE_BLOCKS);
+    expect(second.map((card) => card.id)).toEqual(first.map((card) => card.id));
+    // A new card inserted above must not shift the ids of the others.
+    const withExtra = buildStudyCards('lec_1', [
+      block('h1', 'Inserted', 0),
+      block('paragraph', 'A brand new opening idea long enough to become a card.', 500),
+      ...LECTURE_BLOCKS,
+    ]);
+    for (const card of first) {
+      expect(withExtra.some((candidate) => candidate.id === card.id && candidate.front === card.front)).toBe(true);
+    }
   });
 
   it('is empty for a lecture with no notes', () => {
@@ -251,7 +299,6 @@ describe('review scheduling', () => {
     expect(isReviewDue(2_000, 1_000)).toBe(false);
   });
 });
-
 describe('toAnkiText', () => {
   it('emits the tab separated header, one line per card, and keeps timestamps', () => {
     const cards = buildStudyCards('lec_1', LECTURE_BLOCKS);
@@ -265,19 +312,42 @@ describe('toAnkiText', () => {
     for (const row of rows) {
       const fields = row.split('\t');
       expect(fields).toHaveLength(3);
-      expect(fields[1]).toMatch(/\[\d{2}:\d{2}\]/);
+      expect(fields[1]).toMatch(/\[\d{2}:\d{2}\]$/);
       expect(fields[2]).toContain('balanced-search-trees');
     }
   });
 
-  it('escapes tabs and newlines inside a card', () => {
+  it('never emits HTML even though the timestamp stays in the back field', () => {
+    // `#html:false` makes Anki print markup verbatim, so the deck must not
+    // contain a single tag.
+    const cards = buildStudyCards('lec_1', LECTURE_BLOCKS);
+    expect(toAnkiText(cards, 'Balanced Search Trees')).not.toMatch(/<[a-z/][^>]*>/i);
+  });
+
+  it('escapes tabs, newlines and control characters inside a card', () => {
     const cards = buildStudyCardsFromSeeds('lec_3', [
       { front: 'Line one\nLine two', back: 'Back\twith tab', startMs: 1_000, tag: 'concept' },
     ]);
     const rows = toAnkiText(cards, 'Notes').trimEnd().split('\n').slice(3);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toContain('<br>');
-    expect(rows[0]).not.toContain('\twith');
+    expect(rows[0]!.split('\t')).toHaveLength(3);
+    expect(rows[0]).toContain('Line one Line two');
+    expect(rows[0]).toContain('Back with tab');
+  });
+
+  it('folds unknown tags and strips tags that would inject columns', () => {
+    const cards = buildStudyCardsFromSeeds('lec_4', [
+      {
+        front: 'Safe front',
+        back: 'Safe back',
+        startMs: 2_000,
+        tag: 'evil\tcolumn\r\ninjection',
+      },
+    ]);
+    const row = toAnkiText(cards, 'Notes').trimEnd().split('\n').slice(3)[0]!;
+    expect(row.split('\t')).toHaveLength(3);
+    expect(cards[0]!.tags).toEqual(['concept']);
+    expect(row).not.toContain('\r');
   });
 });
 

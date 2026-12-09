@@ -208,6 +208,41 @@ describe('StudyPanel recall mode', () => {
     expect(el.textContent).toContain('Add a few notes and the recall prompts appear here.');
     expect(el.textContent).toContain('no saved notes to study yet');
   });
+
+  it('exposes proper tab semantics and arrow-key navigation', () => {
+    const el = mount(
+      <StudyPanel lectureId="lec_1" lectureTitle="Balanced Search Trees" blocks={STUDY_BLOCKS} />,
+    );
+
+    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs).toHaveLength(3);
+    // Roving tabIndex: only the selected tab is in the tab order.
+    expect(tabs.map((node) => node.tabIndex)).toEqual([0, -1, -1]);
+    for (const node of tabs) {
+      expect(node.getAttribute('aria-controls')).toBeTruthy();
+    }
+
+    const list = el.querySelector('[role="tablist"]') as HTMLElement;
+    act(() => {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(tab(el, 'Cards').getAttribute('aria-selected')).toBe('true');
+    expect(tab(el, 'Cards').tabIndex).toBe(0);
+    expect(tab(el, 'Recall').tabIndex).toBe(-1);
+
+    const panel = el.querySelector('[role="tabpanel"]') as HTMLElement;
+    expect(panel.getAttribute('aria-labelledby')).toBe(tab(el, 'Cards').id);
+
+    act(() => {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(tab(el, 'Recall').getAttribute('aria-selected')).toBe('true');
+
+    act(() => {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(tab(el, 'Practice').getAttribute('aria-selected')).toBe('true');
+  });
 });
 
 describe('StudyPanel cards', () => {
@@ -362,6 +397,136 @@ describe('StudyPanel practice', () => {
       tab(el, 'Practice').click();
     });
     expect(el.textContent).toContain('Practice questions need at least one saved note.');
+  });
+});
+
+describe('StudyPanel session switching', () => {
+  const OTHER_BLOCKS: NoteBlock[] = [
+    block('h1', 'Graph Traversal', 0),
+    block(
+      'paragraph',
+      'Breadth first search visits every neighbour before going a level deeper.',
+      10_000,
+    ),
+  ];
+
+  function rerender(node: React.ReactElement) {
+    act(() => {
+      root!.render(node);
+    });
+  }
+
+  it('drops a revealed answer when the session changes', () => {
+    const el = mount(
+      <StudyPanel lectureId="lec_1" lectureTitle="Balanced Search Trees" blocks={STUDY_BLOCKS} />,
+    );
+
+    act(() => {
+      buttonByText(el, 'Reveal answer')!.click();
+    });
+    expect(el.textContent).toContain('An AVL tree keeps the two child');
+
+    rerender(
+      <StudyPanel lectureId="lec_2" lectureTitle="Graph Traversal" blocks={OTHER_BLOCKS} />,
+    );
+
+    // The previous session's revealed answer must not survive the switch.
+    expect(el.textContent).not.toContain('An AVL tree keeps the two child');
+    expect(buttonByText(el, 'Reveal answer')).toBeDefined();
+    expect(el.textContent).toContain('Graph Traversal');
+  });
+
+  it('resets the practice answers and hints when the session changes', () => {
+    const onHints = vi.fn().mockResolvedValue(['Look at the traversal order again.']);
+    const el = mount(
+      <StudyPanel
+        lectureId="lec_1"
+        lectureTitle="Balanced Search Trees"
+        blocks={STUDY_BLOCKS}
+        onRequestHints={onHints}
+      />,
+    );
+    act(() => {
+      tab(el, 'Practice').click();
+    });
+    const input = el.querySelector('textarea') as HTMLTextAreaElement;
+    act(() => {
+      typeInto(input, 'not sure at all');
+    });
+    act(() => {
+      buttonByText(el, 'Check answer')!.click();
+    });
+    expect(el.textContent).toContain('Hint 1:');
+
+    rerender(
+      <StudyPanel
+        lectureId="lec_2"
+        lectureTitle="Graph Traversal"
+        blocks={OTHER_BLOCKS}
+        onRequestHints={onHints}
+      />,
+    );
+
+    // A new session starts from a blank practice row.
+    expect(el.textContent).not.toContain('Hint 1:');
+    expect((el.querySelector('textarea') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('ignores a deck that arrives after the session changed', async () => {
+    let resolveDeck: ((cards: never[]) => void) | null = null;
+    const onRequestCards = vi.fn(
+      () =>
+        new Promise<never[]>((resolve) => {
+          resolveDeck = resolve;
+        }),
+    );
+    const el = mount(
+      <StudyPanel
+        lectureId="lec_1"
+        lectureTitle="Balanced Search Trees"
+        blocks={STUDY_BLOCKS}
+        onRequestCards={onRequestCards as never}
+      />,
+    );
+    act(() => {
+      tab(el, 'Cards').click();
+    });
+    await act(async () => {
+      buttonByText(el, 'New deck')!.click();
+      await Promise.resolve();
+    });
+    expect(onRequestCards).toHaveBeenCalledWith('lec_1');
+
+    // Switch session while the old deck request is still in flight.
+    rerender(
+      <StudyPanel
+        lectureId="lec_2"
+        lectureTitle="Graph Traversal"
+        blocks={OTHER_BLOCKS}
+        onRequestCards={onRequestCards as never}
+      />,
+    );
+
+    await act(async () => {
+      resolveDeck!([
+        {
+          id: 'stale_card',
+          lectureId: 'lec_1',
+          front: 'Stale question from the previous session',
+          back: 'Stale answer',
+          startMs: 0,
+          tags: ['concept'],
+        },
+      ] as never);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // The stale deck must not overwrite the session now on screen.
+    expect(el.textContent).not.toContain('Stale question from the previous session');
+    expect(el.textContent).toContain('Graph Traversal');
+    // The loading state was released by the reset, not left spinning.
+    expect(buttonByText(el, 'New deck')).toBeDefined();
   });
 });
 
@@ -541,5 +706,70 @@ describe('AskCoursePanel', () => {
       (node) => node.textContent?.trim() === 'Compare the sessions',
     );
     expect(starter!.disabled).toBe(true);
+  });
+
+  it('renders bullets and formulas instead of raw markup', async () => {
+    const answer: CourseQaAnswer = {
+      answerMd:
+        'Paging and scheduling meet in three places:\n\n- Paging faults block the task.\n- The scheduler then picks another.\n\nThe wait time is $W = W_0 + \\frac{q}{\\mu}$.',
+      sources: [],
+      lectureIds: ['lec_page'],
+    };
+    const el = mount(
+      <AskCoursePanel
+        course={COURSE}
+        lectures={COURSE_LECTURES}
+        onAskCourse={vi.fn().mockResolvedValue(answer)}
+      />,
+    );
+    const starter = buttonByText(el, 'Compare the sessions');
+    await act(async () => {
+      starter!.click();
+      await Promise.resolve();
+    });
+
+    expect(el.querySelectorAll('li')).toHaveLength(2);
+    expect(el.textContent).toContain('Paging faults block the task.');
+    // The formula markers are gone and the rendered math is in the DOM.
+    expect(el.textContent).not.toContain('$W = W_0');
+    expect(el.querySelector('.katex')).not.toBeNull();
+    // Bullet markers from the raw markdown must not leak through.
+    expect(el.textContent).not.toContain('- Paging faults');
+  });
+
+  it('discards an answer that lands after the course changed', async () => {
+    let resolveAnswer: ((value: CourseQaAnswer) => void) | null = null;
+    const onAskCourse = vi.fn(
+      () =>
+        new Promise<CourseQaAnswer>((resolve) => {
+          resolveAnswer = resolve;
+        }),
+    );
+    const el = mount(
+      <AskCoursePanel course={COURSE} lectures={COURSE_LECTURES} onAskCourse={onAskCourse} />,
+    );
+    const starter = buttonByText(el, 'Compare the sessions');
+    await act(async () => {
+      starter!.click();
+      await Promise.resolve();
+    });
+
+    // Switch course while the first answer is still in flight.
+    const other: Course = { ...COURSE, id: 'course_net', title: 'Networking' };
+    act(() => {
+      root!.render(
+        <AskCoursePanel course={other} lectures={COURSE_LECTURES} onAskCourse={onAskCourse} />,
+      );
+    });
+
+    await act(async () => {
+      resolveAnswer!(courseAnswer());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // The old course's answer must not appear under the new course.
+    expect(el.textContent).toContain('Networking');
+    expect(el.textContent).not.toContain('Paging maps addresses to frames');
   });
 });

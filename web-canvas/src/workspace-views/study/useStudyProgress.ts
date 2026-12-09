@@ -23,18 +23,24 @@ export type StudyProgress = Record<string, CardReviewState>;
 const CONTROL_AND_BIDI_RE =
   /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
+/** Keys that would rewrite the prototype chain instead of storing a card. */
+const UNSAFE_PROGRESS_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isValidGrade(value: unknown): value is StudyReviewGrade {
   return value === 'again' || value === 'hard' || value === 'good' || value === 'easy';
 }
 
 export function normalizeStudyProgress(raw: unknown): StudyProgress {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: StudyProgress = {};
+  // A prototype-free object keeps a stored `__proto__` key from rewriting the
+  // prototype of the returned map when the value comes from edited storage.
+  const out: StudyProgress = Object.create(null) as StudyProgress;
   let count = 0;
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (count >= MAX_TRACKED_CARDS) break;
     const cardId = String(key).replace(CONTROL_AND_BIDI_RE, '').trim();
     if (!cardId || cardId.length > 128) continue;
+    if (UNSAFE_PROGRESS_KEYS.has(cardId)) continue;
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
     const entry = value as Partial<CardReviewState>;
     if (!isValidGrade(entry.lastGrade)) continue;
@@ -97,9 +103,11 @@ export function useStudyProgress() {
   const grade = useCallback((cardId: string, value: StudyReviewGrade, now = Date.now()) => {
     setProgress((previous) => {
       const current = previous[cardId];
+      // The interval is derived from the repetitions *before* this review, so
+      // the first "good" waits 2 days rather than 4.
+      const days = nextReviewIntervalDays(value, current?.repetitions ?? 0);
       const repetitions =
         value === 'again' ? 0 : Math.min(50, (current?.repetitions ?? 0) + 1);
-      const days = nextReviewIntervalDays(value, repetitions);
       const next: StudyProgress = {
         ...previous,
         [cardId]: {

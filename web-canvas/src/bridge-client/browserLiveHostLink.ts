@@ -53,11 +53,13 @@ import {
 } from './live-browser/pcStorage';
 import { runCourseQaTurn } from './live-browser/pcCourseChat';
 import { requestPracticeHints, requestStudyCards } from './live-browser/pcStudyAssist';
-import type { StudyCard } from '../shared/study/studyModel';
+import { courseStreamId, type StudyCard } from '../shared/study/studyModel';
 import {
+  getQaStreamState,
   publishQaStreamState,
   runLiveLectureQaTurn,
   undoLiveLectureQaEdit,
+  type QaStreamState,
 } from './live-browser/pcTutorChat';
 import { NotebookStore } from './notebookStore';
 import type { RefinementStatus } from './transport';
@@ -1560,23 +1562,28 @@ export class BrowserLiveHostLink implements HostLink {
   }
 
   async askCourseQuestion(request: CourseQaRequest): Promise<CourseQaAnswer> {
+    // Course answers share the lecture Q&A stream channel, so they are scoped
+    // by the course id and only cleared while they still own the channel. A
+    // finished course request must not wipe a lecture answer that replaced it.
+    const streamId = courseStreamId(request.courseId);
+    const ownsStream = (): boolean => getQaStreamState()?.lectureId === streamId;
+    const publish = (next: QaStreamState | null) => {
+      if (next && !ownsStream() && getQaStreamState() !== null) return;
+      publishQaStreamState(next);
+    };
     return runCourseQaTurn({
       store: this.store as unknown as PcNotebookStore,
       aiClient: this.aiClient,
       request,
       onStreamEvent: (ev) => {
         if (ev.phase === 'thinking') {
-          publishQaStreamState({ lectureId: request.courseId, phase: 'thinking', text: '' });
+          publish({ lectureId: streamId, phase: 'thinking', text: '' });
         } else if (ev.phase === 'content' && ev.text) {
-          publishQaStreamState({
-            lectureId: request.courseId,
-            phase: 'content',
-            text: ev.text,
-          });
+          publish({ lectureId: streamId, phase: 'content', text: ev.text });
         }
       },
     }).finally(() => {
-      publishQaStreamState(null);
+      if (ownsStream()) publishQaStreamState(null);
     });
   }
 

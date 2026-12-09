@@ -301,4 +301,38 @@ describe('Study on compact screens', () => {
     expect(dialog.querySelector('select')).toBeNull();
     expect(dialog.querySelector('input[type="range"]')).toBeNull();
   });
+
+  it('gives every dock action a 44px touch target at 360px', () => {
+    const { el } = mountShell({ widthPx: 360 });
+    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
+    expect(dock).not.toBeNull();
+
+    // The dock is a single row with no horizontal scroll; the Study action is
+    // hidden while capturing so Pause and End keep their space.
+    const actions = Array.from(dock.querySelectorAll<HTMLButtonElement>('button'));
+    expect(actions.length).toBeGreaterThan(0);
+    for (const action of actions) {
+      expect(action.className).toMatch(/min-h-\[44px\]/);
+      expect(action.className).toMatch(/min-w-\[44px\]/);
+    }
+  });
+
+  it('drops the Study action while a lecture is being captured', () => {
+    const { el, runtime } = mountShell({ widthPx: 390 });
+    const dock = () => el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
+    expect(dock().querySelector('button[aria-label="Study this session"]')).not.toBeNull();
+
+    // The dock hides Study from its own capture signal, so drive the same
+    // path the Recorder uses: press Record in the dock.
+    const record = dock().querySelector('button[aria-label="Start Lecture"]') as HTMLButtonElement;
+    expect(record).not.toBeNull();
+    act(() => {
+      record.click();
+    });
+
+    // While capturing, Pause and End need the row: Study steps aside.
+    expect(dock().querySelector('button[aria-label="Study this session"]')).toBeNull();
+    expect(dock().querySelector('button[aria-label="Lecture outline"]')).not.toBeNull();
+    expect(runtime.read().capture.captureState).not.toBe('IDLE');
+  });
 });

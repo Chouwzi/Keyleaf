@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { NoteBlock } from '../../bridge-client/types';
 import {
   buildPracticeQuestions,
@@ -14,7 +14,7 @@ import {
   type StudyReviewGrade,
 } from '../../shared/study/studyModel';
 import { toSafeExportFilename } from '../../shared/noteFormatting';
-import { CustomButton, Icon } from '../../ui-primitives';
+import { cn, CustomButton, Icon } from '../../ui-primitives';
 import { useStudyProgress, type CardReviewState } from './useStudyProgress';
 
 export interface StudyHintRequest {
@@ -106,7 +106,7 @@ function SeekStamp({
       type="button"
       onClick={() => onSeekAudio(lectureId, startMs)}
       aria-label={`Play from ${formatStudyTimestamp(startMs)}`}
-      className="inline-flex min-h-[44px] shrink-0 items-center rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded px-1.5 font-mono text-[11px] tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)]"
       style={{ color: 'var(--accent-text)' }}
     >
       {formatStudyTimestamp(startMs)}
@@ -415,16 +415,20 @@ function PracticeList({
   };
 
   const submit = (question: PracticeQuestion) => {
-    const current = rowFor(question);
-    const check = checkPracticeAnswer(question, current.attempt);
-    setRows((previous) => ({
-      ...previous,
-      [question.id]: {
-        ...current,
-        check,
-        answerShown: check.correct,
-      },
-    }));
+    const check = checkPracticeAnswer(question, rowFor(question).attempt);
+    setRows((previous) => {
+      const base = previous[question.id] ?? emptyRow(question);
+      // Retrying must never fold away hints that were already opened.
+      const revealed = Math.max(base.check?.revealedHints ?? 0, check.revealedHints);
+      return {
+        ...previous,
+        [question.id]: {
+          ...base,
+          check: { ...check, revealedHints: revealed },
+          answerShown: check.correct ? true : base.answerShown,
+        },
+      };
+    });
   };
 
   const askForHint = async (question: PracticeQuestion) => {
@@ -438,18 +442,23 @@ function PracticeList({
         answer: question.answer,
         attempt: current.attempt,
       });
-      const fresh = extra.filter((hint) => !current.hints.includes(hint));
-      setRows((previous) => ({
-        ...previous,
-        [question.id]: {
-          ...current,
-          hints: [...current.hints, ...fresh],
-          loadingHint: false,
-          // One request per question: a host with nothing to add would
-          // otherwise leave a button that never changes the screen.
-          extraHintRequested: true,
-        },
-      }));
+      setRows((previous) => {
+        // Read the row again: the learner may have typed or revealed the
+        // solution while the hint request was in flight.
+        const base = previous[question.id] ?? emptyRow(question);
+        const fresh = extra.filter((hint) => !base.hints.includes(hint));
+        return {
+          ...previous,
+          [question.id]: {
+            ...base,
+            hints: [...base.hints, ...fresh],
+            loadingHint: false,
+            // One request per question: a host with nothing to add would
+            // otherwise leave a button that never changes the screen.
+            extraHintRequested: true,
+          },
+        };
+      });
     } catch {
       patch(question, { loadingHint: false });
     }
@@ -585,6 +594,11 @@ export function StudyPanel({
   const [tab, setTab] = useState<StudyTab>('recall');
   const [deck, setDeck] = useState<StudyCard[] | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const baseId = useId();
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // Identifies the in-flight deck request so a late answer for the previous
+  // session cannot land on the one now on screen.
+  const deckRequestRef = useRef(0);
 
   const prompts = useMemo(() => buildRecallPrompts(blocks), [blocks]);
   const savedDeck = useMemo(() => buildStudyCards(lectureId, blocks), [lectureId, blocks]);
@@ -592,19 +606,49 @@ export function StudyPanel({
   const questions = useMemo(() => buildPracticeQuestions(cards, blocks), [cards, blocks]);
   const totalDue = savedDeck.length;
 
+  // A new session starts from its own saved deck, not the previous session's
+  // assistant deck or a refresh still finishing in the background.
+  useEffect(() => {
+    deckRequestRef.current += 1;
+    setDeck(null);
+    setRefreshing(false);
+  }, [lectureId]);
+
   const refreshCards = async (id: string) => {
     if (!onRequestCards || refreshing) return;
+    deckRequestRef.current += 1;
+    const token = deckRequestRef.current;
     setRefreshing(true);
     try {
       const next = await onRequestCards(id);
+      if (token !== deckRequestRef.current) return;
       if (next.length > 0) setDeck(next);
+    } catch {
+      // Keep the deterministic deck on screen when the host cannot build one.
     } finally {
-      setRefreshing(false);
+      if (token === deckRequestRef.current) setRefreshing(false);
     }
   };
 
+  /** Roving tabIndex: Left/Right/Home/End move focus between the tabs. */
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const currentIndex = TABS.findIndex((option) => option.value === tab);
+    if (currentIndex === -1) return;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + TABS.length) % TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    const option = TABS[nextIndex];
+    if (!option) return;
+    event.preventDefault();
+    setTab(option.value);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
   return (
-    <div className={className ?? 'flex min-h-0 flex-1 flex-col'}>
+    <div className={cn('flex min-h-0 flex-1 flex-col', className)}>
       <div className="shrink-0">
         <p
           className="m-0 truncate text-[11px] font-medium uppercase tracking-wide"
@@ -617,15 +661,22 @@ export function StudyPanel({
           aria-label="Study view"
           className="mt-1.5 flex gap-1 rounded-[9px] p-0.5"
           style={{ backgroundColor: 'var(--bg-subtle)' }}
+          onKeyDown={handleTabKeyDown}
         >
-          {TABS.map((option) => {
+          {TABS.map((option, index) => {
             const selected = tab === option.value;
             return (
               <button
                 key={option.value}
+                id={`${baseId}-tab-${option.value}`}
                 role="tab"
                 type="button"
                 aria-selected={selected}
+                aria-controls={`${baseId}-panel`}
+                tabIndex={selected ? 0 : -1}
+                ref={(node) => {
+                  tabRefs.current[index] = node;
+                }}
                 onClick={() => setTab(option.value)}
                 className="min-h-[44px] flex-1 rounded-[7px] px-2 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                 style={{
@@ -641,11 +692,22 @@ export function StudyPanel({
         </div>
       </div>
 
-      <div role="tabpanel" className="mt-3 min-h-0 flex-1 overflow-y-auto pr-0.5">
+      <div
+        role="tabpanel"
+        id={`${baseId}-panel`}
+        aria-labelledby={`${baseId}-tab-${tab}`}
+        className="mt-3 min-h-0 flex-1 overflow-y-auto pr-0.5"
+      >
         {tab === 'recall' ? (
-          <RecallList prompts={prompts} lectureId={lectureId} onSeekAudio={onSeekAudio} />
+          <RecallList
+            key={`recall-${lectureId}`}
+            prompts={prompts}
+            lectureId={lectureId}
+            onSeekAudio={onSeekAudio}
+          />
         ) : tab === 'cards' ? (
           <CardList
+            key={`cards-${lectureId}`}
             cards={cards}
             lectureTitle={lectureTitle}
             lectureId={lectureId}
@@ -655,6 +717,7 @@ export function StudyPanel({
           />
         ) : (
           <PracticeList
+            key={lectureId}
             questions={questions}
             lectureId={lectureId}
             onSeekAudio={onSeekAudio}

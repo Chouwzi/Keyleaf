@@ -7,8 +7,10 @@ import {
   type QaStreamState,
 } from '../../bridge-client';
 import type { Course, Lecture } from '../../bridge-client/types';
-import { formatStudyTimestamp } from '../../shared/study/studyModel';
-import { CustomButton, CustomInput, Icon } from '../../ui-primitives';
+import { RichInlineText, renderKatexSafe } from '../../living-editor';
+import { courseStreamId, formatStudyTimestamp } from '../../shared/study/studyModel';
+import { parseFormattedAnswerSegments } from '../../shared/noteFormatting';
+import { cn, CustomButton, CustomInput, Icon } from '../../ui-primitives';
 import { sanitizePlainError } from '../plainErrors';
 
 export interface CourseAnswerEntry {
@@ -48,16 +50,158 @@ function lectureShortTitle(title: string): string {
   return `${clean.slice(0, 47).trimEnd()}\u2026`;
 }
 
+/** The assistant writes `\(...\)` for inline math; unify it with `$...$`. */
+function normalizeInlineLatex(raw: string): string {
+  if (!raw.includes('\\(')) return raw;
+  // Both alternatives are bounded so a stray `\(` on a long line cannot make
+  // the search quadratic.
+  return raw.replace(
+    /(`[^`\n]{1,300}`)|\\\(([^\n]{1,300}?)\\\)/g,
+    (full, codeSpan?: string, latex?: string) => {
+      if (codeSpan) return codeSpan;
+      if (latex !== undefined) return `$${latex.trim()}$`;
+      return full;
+    },
+  );
+}
+
+/**
+ * Renders one course answer. The course prompt asks for bullets and `$...$`
+ * formulas, so the same inline formatting the lecture assistant uses is
+ * applied here instead of showing the raw markers.
+ */
+function CourseAnswerBody({ markdown }: { markdown: string }) {
+  const segments = useMemo(() => parseFormattedAnswerSegments(markdown), [markdown]);
+
+  return (
+    <div
+      data-lecture-content="true"
+      className="flex flex-col gap-2 text-[13px] leading-[1.55] [&_code]:rounded [&_code]:bg-[var(--bg-subtle)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] [&_pre_code]:bg-transparent [&_pre_code]:p-0"
+    >
+      {segments.map((seg, idx) => {
+        switch (seg.kind) {
+          case 'heading':
+            return seg.level === 2 ? (
+              <h3
+                key={idx}
+                className="m-0 pt-1 text-[13.5px] font-semibold leading-[1.35]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <RichInlineText text={normalizeInlineLatex(seg.rawText ?? '')} />
+              </h3>
+            ) : (
+              <h4
+                key={idx}
+                className="m-0 pt-0.5 text-[13px] font-semibold leading-[1.35]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <RichInlineText text={normalizeInlineLatex(seg.rawText ?? '')} />
+              </h4>
+            );
+          case 'paragraph':
+            return (
+              <p key={idx} className="m-0" style={{ color: 'var(--text-primary)' }}>
+                <RichInlineText text={normalizeInlineLatex(seg.rawText ?? '')} />
+              </p>
+            );
+          case 'bullets':
+            return (
+              <ul
+                key={idx}
+                className="m-0 flex list-disc flex-col gap-1 pl-4"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {(seg.rawItems ?? []).map((item, itemIdx) => (
+                  <li key={itemIdx}>
+                    <RichInlineText text={normalizeInlineLatex(item)} />
+                  </li>
+                ))}
+              </ul>
+            );
+          case 'numbered':
+            return (
+              <ol
+                key={idx}
+                className="m-0 flex list-decimal flex-col gap-1 pl-4"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {(seg.rawItems ?? []).map((item, itemIdx) => (
+                  <li key={itemIdx}>
+                    <RichInlineText text={normalizeInlineLatex(item)} />
+                  </li>
+                ))}
+              </ol>
+            );
+          case 'table':
+            return (
+              <div key={idx} className="overflow-x-auto">
+                <table className="w-full border-collapse text-[12px]">
+                  <thead>
+                    <tr>
+                      {seg.table.headers.map((cell, cellIdx) => (
+                        <th
+                          key={cellIdx}
+                          className="border-b px-1.5 py-1 text-left font-semibold"
+                          style={{ borderColor: 'var(--border-hairline)' }}
+                        >
+                          <RichInlineText text={normalizeInlineLatex(cell)} />
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {seg.table.rows.map((row, rowIdx) => (
+                      <tr key={rowIdx}>
+                        {row.map((cell, cellIdx) => (
+                          <td
+                            key={cellIdx}
+                            className="border-b px-1.5 py-1 align-top"
+                            style={{ borderColor: 'var(--border-hairline)' }}
+                          >
+                            <RichInlineText text={normalizeInlineLatex(cell)} />
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          case 'code':
+            return (
+              <pre
+                key={idx}
+                className="m-0 overflow-x-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.45]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                <code>{seg.code}</code>
+              </pre>
+            );
+          case 'math':
+            return (
+              <div
+                key={idx}
+                className="overflow-x-auto rounded-lg px-2.5 py-2"
+                style={{ backgroundColor: 'var(--bg-subtle)' }}
+                dangerouslySetInnerHTML={{ __html: renderKatexSafe(seg.tex, true).html }}
+              />
+            );
+          case 'visual':
+            return null;
+        }
+      })}
+    </div>
+  );
+}
+
 function AnswerBody({ answer }: { answer: CourseQaAnswer }) {
   return (
     <div className="flex flex-col gap-2">
-      <p
-        data-lecture-content="true"
-        className="m-0 whitespace-pre-line text-[13px] leading-[1.55]"
-        style={{ color: 'var(--text-primary)' }}
-      >
-        {answer.answerMd}
-      </p>
+      <CourseAnswerBody markdown={answer.answerMd} />
       {answer.sources.length > 0 ? (
         <p className="m-0 text-[11.5px] leading-[1.45]" style={{ color: 'var(--text-muted)' }}>
           {answer.sources.length === 1
@@ -85,13 +229,16 @@ export function AskCoursePanel({
   const inputId = useId();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const seqRef = useRef<number>(0);
+  // Mirrors the current course for async guards without re-creating submit.
+  const courseRef = useRef(course.id);
+  courseRef.current = course.id;
   const [entries, setEntries] = useState<CourseAnswerEntry[]>([]);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<QaStreamState | null>(() => {
     const current = getQaStreamState();
-    return current && current.lectureId === course.id ? current : null;
+    return current && current.lectureId === courseStreamId(course.id) ? current : null;
   });
 
   const sessionCount = useMemo(
@@ -101,9 +248,9 @@ export function AskCoursePanel({
 
   useEffect(() => {
     const current = getQaStreamState();
-    setStreamState(current && current.lectureId === course.id ? current : null);
+    setStreamState(current && current.lectureId === courseStreamId(course.id) ? current : null);
     return subscribeQaStream((next) => {
-      setStreamState(next && next.lectureId === course.id ? next : null);
+      setStreamState(next && next.lectureId === courseStreamId(course.id) ? next : null);
     });
   }, [course.id]);
 
@@ -122,23 +269,30 @@ export function AskCoursePanel({
   const submit = async (rawQuestion: string) => {
     const trimmed = rawQuestion.trim();
     if (!trimmed || pendingQuestion !== null) return;
+    const requestCourseId = course.id;
     setErrorText(null);
     setQuestionInput('');
     setPendingQuestion(trimmed);
     try {
-      const answer = await onAskCourse(course.id, trimmed);
+      const answer = await onAskCourse(requestCourseId, trimmed);
+      // The learner may have switched course while the answer was in flight;
+      // the reply then belongs to the previous course and is discarded.
+      if (requestCourseId !== courseRef.current) return;
       seqRef.current += 1;
       setEntries((previous) => [
         ...previous,
         { id: seqRef.current, question: trimmed, answer },
       ]);
     } catch (err) {
+      if (requestCourseId !== courseRef.current) return;
       const fallback = 'Could not answer right now. Please try again.';
       const raw = err instanceof Error ? err.message : fallback;
       setErrorText(sanitizePlainError(raw, fallback));
       setQuestionInput(trimmed);
     } finally {
-      setPendingQuestion(null);
+      // Clear only this request's question: a course switch already reset the
+      // composer, and a newer question must not be unlocked by an older reply.
+      setPendingQuestion((current) => (current === trimmed ? null : current));
     }
   };
 
@@ -150,7 +304,7 @@ export function AskCoursePanel({
   const hasMessages = entries.length > 0 || pendingQuestion !== null;
 
   return (
-    <div className={className ?? 'flex min-h-0 flex-1 flex-col'}>
+    <div className={cn('flex min-h-0 flex-1 flex-col', className)}>
       {entries.length > 0 ? (
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="text-[12px] font-medium tabular-nums" style={{ color: 'var(--text-secondary)' }}>
