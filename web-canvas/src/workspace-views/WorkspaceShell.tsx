@@ -34,7 +34,7 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import { LivingEditor, type EditorMode } from '../living-editor';
+import { LivingEditor, formatTimestampMs, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import {
@@ -58,6 +58,7 @@ import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
+import type { QuickMarkKind } from './QuickMarkBar';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { sanitizePlainError } from './plainErrors';
@@ -245,6 +246,7 @@ function ListeningEmptySlot({
 
 function WorkspaceShellInner() {
   const runtime = useHostRuntime();
+  const captureTelemetry = useCaptureTelemetry();
   const doc = useDocumentFacet();
   const capture = useCaptureFacet();
   const playback = usePlaybackFacet();
@@ -1274,6 +1276,18 @@ function WorkspaceShellInner() {
       onOpenAsk={() => setAskDialogOpen(true)}
       onExport={handleExportMarkdown}
       onClearExportResult={() => setExportResult(null)}
+      onQuickMark={(kind: QuickMarkKind) => {
+        const lectureId = capture.state.lectureId;
+        if (!lectureId) return;
+        const labels = { 'key-point': 'Key Point', 'need-review': 'Need Review', 'exam-hint': 'Exam Hint', 'follow-up': 'Follow-Up' };
+        void doc.createBlock({
+          lectureId,
+          afterBlockId: doc.state.blocks.at(-1)?.id ?? null,
+          type: 'callout',
+          calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
+          contentMd: `${labels[kind]} · ${formatTimestampMs(captureTelemetry?.elapsedMs ?? 0)}`,
+        });
+      }}
     />
   );
 
