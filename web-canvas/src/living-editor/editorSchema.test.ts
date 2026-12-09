@@ -688,56 +688,19 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
 
-    const blocks: NoteBlock[] = [
-      makeBlock({
-        id: 'n1',
-        sortKey: 'a0',
-        type: 'numbered',
-        contentMd: '1. First\n  - Sub detail A\n  - Sub detail B\n2. Second',
-      }),
-      makeBlock({
-        id: 'n2',
-        sortKey: 'a1',
-        type: 'numbered',
-        contentMd: '1. Third\n2. Fourth',
-      }),
-      makeBlock({
-        id: 'n3',
-        sortKey: 'a2',
-        type: 'numbered',
-        contentMd: '5. Fifth explicit',
-      }),
-      makeBlock({
-        id: 'h_sep',
-        sortKey: 'a3',
-        type: 'h2',
-        contentMd: 'Phase 2',
-      }),
-      makeBlock({
-        id: 'n4',
-        sortKey: 'a4',
-        type: 'numbered',
-        contentMd: '1. Restarted step',
-      }),
-      makeBlock({
-        id: 'h_sep2',
-        sortKey: 'a5',
-        type: 'h3',
-        contentMd: 'Phase 3',
-      }),
-      makeBlock({
-        id: 'n5',
-        sortKey: 'a6',
-        type: 'numbered',
-        contentMd: '7. Jump to seven\n8. Eight',
-      }),
-      makeBlock({
-        id: 'n6',
-        sortKey: 'a7',
-        type: 'numbered',
-        contentMd: '1. Continues at nine',
-      }),
+    const specs: Array<[string, string, NoteBlock['type'], string]> = [
+      ['n1', 'a0', 'numbered', '1. First\n  - Sub detail A\n  - Sub detail B\n2. Second'],
+      ['n2', 'a1', 'numbered', '1. Third\n2. Fourth'],
+      ['n3', 'a2', 'numbered', '5. Fifth explicit'],
+      ['h_sep', 'a3', 'h2', 'Phase 2'],
+      ['n4', 'a4', 'numbered', '1. Restarted step'],
+      ['h_sep2', 'a5', 'h3', 'Phase 3'],
+      ['n5', 'a6', 'numbered', '7. Jump to seven\n8. Eight'],
+      ['n6', 'a7', 'numbered', '1. Continues at nine'],
     ];
+    const blocks: NoteBlock[] = specs.map(([id, sortKey, type, contentMd]) =>
+      makeBlock({ id, sortKey, type, contentMd }),
+    );
 
     const editor = createLivingEditor({
       element: host,
