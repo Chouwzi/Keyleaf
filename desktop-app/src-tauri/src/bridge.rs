@@ -864,4 +864,56 @@ mod tests {
             other => panic!("expected IntentRes, got {other:?}"),
         }
     }
+
+    #[test]
+    fn wav_lifecycle_tracker_reopens_same_lecture_after_stop_and_finalize() {
+        let mut tracker = WavLifecycleTracker::default();
+
+        // Session 1: start recording lecture l_1
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::CreateForLecture("l_1")
+        );
+        tracker.mark_recorder_attached(true);
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+
+        // End lecture l_1 -> Finalize and reset tracker
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Finalize
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Noop
+        );
+
+        // Session 2: resume SAME lecture l_1 -> emits CreateForLecture("l_1") again so
+        // main.rs reopens l_1.wav via WavFileRecorder::open_or_create for crash-safe append
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::CreateForLecture("l_1")
+        );
+        tracker.mark_recorder_attached(true);
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+
+        // Pause -> flush once, resume -> noop, stop -> finalize again
+        assert_eq!(
+            tracker.plan(CaptureState::Paused, Some("l_1")),
+            WavLifecycleAction::FlushForPause
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Finalize
+        );
+    }
 }

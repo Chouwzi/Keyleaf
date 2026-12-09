@@ -271,14 +271,12 @@ impl RuntimeContainer {
                 }
                 if let Some(filename) = bridge::safe_wav_filename_for_lecture(lid) {
                     let audio_dir = self.live.paths().audio_dir.clone();
-                    match WavFileRecorder::create(&audio_dir, &filename) {
+                    match WavFileRecorder::open_or_create(&audio_dir, &filename) {
                         Ok(recorder) => {
-                            let _ = self
-                                .live
-                                .runtime_mut()
-                                .router_mut()
-                                .pcm_input_mut()
-                                .set_wav_recorder(Some(recorder));
+                            let recovered_ms = recorder.duration_ms();
+                            let router = self.live.runtime_mut().router_mut();
+                            router.sync_capture_elapsed_floor(lid, recovered_ms);
+                            let _ = router.pcm_input_mut().set_wav_recorder(Some(recorder));
                             self.wav_lifecycle.mark_recorder_attached(true);
                         }
                         Err(_) => {
@@ -307,7 +305,7 @@ impl RuntimeContainer {
     #[cfg(not(target_os = "windows"))]
     fn sync_wav_recorder(&mut self) {
         let (state, lecture_id) = self.capture_state_and_lecture();
-        let _ = (&self.live.paths.audio_dir, WavFileRecorder::create);
+        let _ = (&self.live.paths.audio_dir, WavFileRecorder::open_or_create);
         if let bridge::WavLifecycleAction::CreateForLecture(_) =
             self.wav_lifecycle.plan(state, lecture_id.as_deref())
         {

@@ -1826,6 +1826,10 @@ export class LiveNoteSynthesisEngine {
     return (this.meetingCaptionHints.get(lectureId) ?? []).map((entry) => entry.formatted);
   }
 
+  resetStreamingBoundary(lectureId: string): void {
+    this.lastChunkFinalTranscript.delete(lectureId);
+  }
+
   clearLecture(lectureId: string): void {
     this.recentTranscripts.delete(lectureId);
     this.lastChunkFinalTranscript.delete(lectureId);
