@@ -1,4 +1,5 @@
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
+import { decodeMarkdownText } from './markdownText';
 
 // ---------------------------------------------------------------------------
 // 1. Semantic Highlight Vocabulary
@@ -121,6 +122,7 @@ function isEscapedAt(text: string, index: number): boolean {
  */
 function findProtectedSpans(line: string): TextSpan[] {
   const n = line.length;
+  if (!line.includes('`') && !line.includes('$')) return [];
 
   interface BacktickRun {
     start: number;
@@ -130,24 +132,21 @@ function findProtectedSpans(line: string): TextSpan[] {
   const backtickRuns: BacktickRun[] = [];
   const runIndicesByLen = new Map<number, number[]>();
 
-  let i = 0;
-  while (i < n) {
-    if (line[i] === '`') {
-      const start = i;
-      const canOpen = !isEscapedAt(line, start);
-      while (i < n && line[i] === '`') i += 1;
-      const len = i - start;
-      const runIdx = backtickRuns.length;
-      backtickRuns.push({ start, len, canOpen });
-      let bucket = runIndicesByLen.get(len);
-      if (!bucket) {
-        bucket = [];
-        runIndicesByLen.set(len, bucket);
-      }
-      bucket.push(runIdx);
-    } else {
-      i += 1;
+  let i = line.indexOf('`');
+  while (i !== -1) {
+    const start = i;
+    const canOpen = !isEscapedAt(line, start);
+    while (i < n && line[i] === '`') i += 1;
+    const len = i - start;
+    const runIdx = backtickRuns.length;
+    backtickRuns.push({ start, len, canOpen });
+    let bucket = runIndicesByLen.get(len);
+    if (!bucket) {
+      bucket = [];
+      runIndicesByLen.set(len, bucket);
     }
+    bucket.push(runIdx);
+    i = line.indexOf('`', i);
   }
 
   const codeSpans: TextSpan[] = [];
@@ -179,6 +178,8 @@ function findProtectedSpans(line: string): TextSpan[] {
       cursorByLen.set(run.len, cursor + 1);
     }
   }
+
+  if (!line.includes('$')) return codeSpans;
 
   interface DollarToken {
     pos: number;
@@ -349,6 +350,7 @@ function splitTableRowDetailed(line: string): SplitRowResult {
   }
 
   const protectedSpans = findProtectedSpans(trimmed);
+  const hasEscapedPipes = trimmed.includes('\\|');
   const pipeIndices: number[] = [];
   let spanIdx = 0;
 
@@ -366,6 +368,7 @@ function splitTableRowDetailed(line: string): SplitRowResult {
   }
 
   if (pipeIndices.length === 0) {
+    if (!hasEscapedPipes) return { cells: [trimmed], pipeCount: 0 };
     const single = unescapeCellSegment(trimmed, 0, trimmed.length, protectedSpans, 0);
     return { cells: [single.text], pipeCount: 0 };
   }
@@ -390,20 +393,20 @@ function splitTableRowDetailed(line: string): SplitRowResult {
 
   for (let p = firstIdx; p < lastIdx; p += 1) {
     const pipePos = pipeIndices[p]!;
-    const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
-    cells.push(seg.text);
-    unescapeSpanIdx = seg.nextSpanIdx;
+    if (hasEscapedPipes) {
+      const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
+      cells.push(seg.text);
+      unescapeSpanIdx = seg.nextSpanIdx;
+    } else {
+      cells.push(trimmed.slice(segStart, pipePos).trim());
+    }
     segStart = pipePos + 1;
   }
 
-  const finalSeg = unescapeCellSegment(
-    trimmed,
-    segStart,
-    endOffset,
-    protectedSpans,
-    unescapeSpanIdx,
-  );
-  cells.push(finalSeg.text);
+  const finalCell = hasEscapedPipes
+    ? unescapeCellSegment(trimmed, segStart, endOffset, protectedSpans, unescapeSpanIdx).text
+    : trimmed.slice(segStart, endOffset).trim();
+  cells.push(finalCell);
 
   return { cells, pipeCount: pipeIndices.length };
 }
@@ -989,8 +992,8 @@ export interface ParsedListTree {
 export const MAX_LIST_NESTING_DEPTH = 6;
 
 const MAX_ORDERED_LIST_START = 1_000_000;
-const LIST_ORDERED_MARKER_RE = /^(\d+)[.)]\s+(.*)$/;
-const LIST_BULLET_MARKER_RE = /^[-*•]\s+(.*)$/;
+const LIST_ORDERED_MARKER_RE = /^(\d+)[.)][ \t]/;
+const LIST_BULLET_MARKER_RE = /^[-*•][ \t]/;
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 const MARKDOWN_LINK_SAFE_RE =
   /\[([^[\]\n]+)\]\(([^()\s\n]+(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g;
@@ -1015,22 +1018,30 @@ function parseListLineMarker(trimmed: string): {
   num: number | null;
   text: string;
 } {
-  const orderedMatch = trimmed.match(LIST_ORDERED_MARKER_RE);
+  const orderedMatch = LIST_ORDERED_MARKER_RE.exec(trimmed);
   if (orderedMatch) {
     const num = Number(orderedMatch[1]);
     if (Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START) {
-      return { kind: 'numbered', num, text: orderedMatch[2]! };
+      return {
+        kind: 'numbered',
+        num,
+        text: trimmed.slice(orderedMatch[0].length).trimStart(),
+      };
     }
   }
-  const bulletMatch = trimmed.match(LIST_BULLET_MARKER_RE);
+  const bulletMatch = LIST_BULLET_MARKER_RE.exec(trimmed);
   if (bulletMatch) {
-    return { kind: 'bullet', num: null, text: bulletMatch[1]! };
+    return {
+      kind: 'bullet',
+      num: null,
+      text: trimmed.slice(bulletMatch[0].length).trimStart(),
+    };
   }
   return { kind: null, num: null, text: trimmed };
 }
 
 function isOrderedListMarker(trimmed: string): boolean {
-  const match = trimmed.match(LIST_ORDERED_MARKER_RE);
+  const match = LIST_ORDERED_MARKER_RE.exec(trimmed);
   if (!match) return false;
   const num = Number(match[1]);
   return Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START;
@@ -1162,7 +1173,7 @@ function stripLeadingHeadingHashes(text: string): string {
 
 export function stripHeadingMarkdown(raw: string): string {
   if (typeof raw !== 'string' || raw.length === 0) return '';
-  return normalizeHighlightsForExport(stripLeadingHeadingHashes(raw))
+  const cleaned = normalizeHighlightsForExport(stripLeadingHeadingHashes(raw))
     .replace(/==([^=\n](?:[^=\n]|=(?!=))*)==/g, '$1')
     .replace(/<\/?mark>/gi, '')
     .replace(/<\/?u>/gi, '')
@@ -1172,9 +1183,9 @@ export function stripHeadingMarkdown(raw: string): string {
     .replace(INLINE_SINGLE_MATH_RE, '$1')
     .replace(/\\vec\{([^{}\n]+)\}/g, '$1')
     .replace(/\\[a-zA-Z]+/g, ' ')
-    .replace(/[*_`~#]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ');
+  return decodeMarkdownText(cleaned).trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,8 +1269,17 @@ export function parseFormattedInlines(input: string): FormattedInline[] {
   return out.length > 0 ? out : [{ kind: 'text', value: input }];
 }
 
-const QA_HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const QA_HEADING_PREFIX_RE = /^(#{1,6})[ \t]/;
 const QA_DIVIDER_RE = /^(?:-{3,}|\*{3,}|_{3,})$/;
+
+function matchQaHeading(trimmed: string): { level: 2 | 3; rawText: string } | null {
+  const match = QA_HEADING_PREFIX_RE.exec(trimmed);
+  if (!match) return null;
+  const rawText = trimmed.slice(match[0].length).trim();
+  if (!rawText) return null;
+  const level: 2 | 3 = match[1]!.length <= 2 ? 2 : 3;
+  return { level, rawText };
+}
 
 function hasMarkdownTableStartAt(lines: readonly string[], startIdx: number): boolean {
   const headerLine = (lines[startIdx] ?? '').trim();
@@ -1293,7 +1313,7 @@ function tryConsumeMarkdownTable(
       candidate.startsWith('```') ||
       candidate.startsWith('$$') ||
       candidate.startsWith('\\[') ||
-      QA_HEADING_RE.test(candidate) ||
+      matchQaHeading(candidate) !== null ||
       QA_DIVIDER_RE.test(candidate) ||
       isBulletListMarker(candidate) ||
       isOrderedListMarker(candidate)
@@ -1368,11 +1388,14 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
       continue;
     }
 
-    const headingMatch = trimmed.match(QA_HEADING_RE);
+    const headingMatch = matchQaHeading(trimmed);
     if (headingMatch) {
-      const level: 2 | 3 = headingMatch[1]!.length <= 2 ? 2 : 3;
-      const rawText = headingMatch[2]!;
-      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(rawText), rawText });
+      segments.push({
+        kind: 'heading',
+        level: headingMatch.level,
+        inlines: parseFormattedInlines(headingMatch.rawText),
+        rawText: headingMatch.rawText,
+      });
       i += 1;
       continue;
     }
@@ -1466,7 +1489,7 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
         next.startsWith('```') ||
         next.startsWith('$$') ||
         next.startsWith('\\[') ||
-        QA_HEADING_RE.test(next) ||
+        matchQaHeading(next) !== null ||
         QA_DIVIDER_RE.test(next) ||
         isBulletListMarker(next) ||
         isOrderedListMarker(next) ||
@@ -1671,7 +1694,7 @@ function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
 }
 
 function stripInlineFormatting(text: string): string {
-  return normalizeHighlightsForExport(text)
+  const plain = normalizeHighlightsForExport(text)
     .replace(MARKDOWN_LINK_SAFE_RE, '$1 ($2)')
     .replace(/\*\*\*(?!\*|\s)((?:[^*\n]|\*(?!\*\*))+)(?<!\s)\*\*\*/g, '$1')
     .replace(/\*\*(?!\*|\s)((?:[^*\n]|\*(?!\*))+)(?<!\s)\*\*/g, '$1')
@@ -1682,6 +1705,7 @@ function stripInlineFormatting(text: string): string {
     .replace(/<\/?mark>/gi, '')
     .replace(/`([^`\n]+)`/g, '$1')
     .replace(INLINE_PAREN_LATEX_RE, '$1');
+  return decodeMarkdownText(plain);
 }
 
 function escapeHtml(text: string | null | undefined): string {

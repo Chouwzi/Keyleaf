@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   handleAiProxyRequest,
-  isAllowedProxyRequestOrigin,
   pcAiProxyPlugin,
   validateAiProxyTargetUrl,
 } from '../../../vite.config';
@@ -58,9 +57,14 @@ function makeMemoryStorage(): Storage {
   };
 }
 
-function makeMockProxyPair() {
+function makeMockProxyPair(requestHeaders: IncomingMessage['headers'] = {}) {
   const reqEmitter = new EventEmitter();
-  const req = Object.assign(reqEmitter, { url: '/__ai_proxy', method: 'POST' }) as unknown as IncomingMessage;
+  const socket = { remoteAddress: '127.0.0.1', destroyed: false };
+  const req = Object.assign(reqEmitter, {
+    url: '/__ai_proxy', method: 'POST',
+    headers: { host: '127.0.0.1:5173', ...requestHeaders },
+    socket,
+  }) as unknown as IncomingMessage;
   const headers = new Map<string, string>();
   const writtenChunks: string[] = [];
   const state = { headersFlushed: false, resEnded: false };
@@ -78,7 +82,7 @@ function makeMockProxyPair() {
       (res as { writableEnded: boolean }).writableEnded = true;
     },
   } as unknown as ServerResponse;
-  return { reqEmitter, req, res, headers, writtenChunks, state };
+  return { reqEmitter, req, res, headers, writtenChunks, state, socket };
 }
 
 afterEach(() => {
@@ -105,7 +109,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
       });
     }) as unknown as typeof fetch;
 
-    const { reqEmitter, req, res, headers, writtenChunks, state } = makeMockProxyPair();
+    const { reqEmitter, req, res, headers, writtenChunks, state, socket } = makeMockProxyPair();
     handleAiProxyRequest(req, res, vi.fn(), fakeFetch);
     reqEmitter.emit('data', Buffer.from(JSON.stringify({
       targetUrl: 'http://127.0.0.1:8045/v1/chat/completions',
@@ -122,6 +126,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     expect(writtenChunks[0]).toContain('"Hi"');
     expect(state.resEnded).toBe(false);
 
+    socket.destroyed = true;
     reqEmitter.emit('close');
     expect(capturedSignal?.aborted).toBe(true);
     closeUpstream();
@@ -134,13 +139,21 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     )) as unknown as typeof fetch;
 
-    const { reqEmitter, req, res, headers, writtenChunks } = makeMockProxyPair();
+    const { reqEmitter, req, res, headers, writtenChunks } = makeMockProxyPair({
+      origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin',
+    });
     handleAiProxyRequest(req, res, vi.fn(), fakeFetch);
-    reqEmitter.emit('data', Buffer.from(JSON.stringify({ targetUrl: 'http://127.0.0.1:8045/v1/chat/completions' })));
+    reqEmitter.emit('data', Buffer.from(JSON.stringify({
+      targetUrl: 'http://127.0.0.1:8045/v1/chat/completions',
+      headers: { 'X-Keyleaf-Proxy-Hop': 'invalid', Authorization: 'Bearer mock-provider' },
+    })));
     reqEmitter.emit('end');
 
     await vi.waitFor(() => expect(writtenChunks.join('')).toContain('"OK"'));
     expect(headers.get('x-keyleaf-proxy')).toBe('1');
+    const [, init] = vi.mocked(fakeFetch).mock.calls[0]!;
+    expect(new Headers(init?.headers).get('x-keyleaf-proxy-hop')).toBe('1');
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer mock-provider');
   });
 
   it('rejects non-http(s) schemes, embedded credentials, and cloud metadata/link-local hosts without calling fetch', async () => {
@@ -203,24 +216,22 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     expect(validateAiProxyTargetUrl('http://[::1]:8045/v1/chat/completions').ok).toBe(true);
     expect(validateAiProxyTargetUrl('https://api.openai.com/v1/chat/completions').ok).toBe(true);
 
-    // Cross-site CSRF->SSRF guard via Origin / Sec-Fetch-Site headers
-    expect(isAllowedProxyRequestOrigin(undefined)).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin' })).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ origin: 'http://localhost:4173', 'sec-fetch-site': 'same-origin' })).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ origin: 'http://[::1]:5173' })).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ 'sec-fetch-site': 'cross-site' })).toBe(false);
-    expect(isAllowedProxyRequestOrigin({ origin: 'https://evil.example' })).toBe(false);
-    expect(isAllowedProxyRequestOrigin({ origin: 'null' })).toBe(false);
+    expect(validateAiProxyTargetUrl('https://example.test/__file_summary').ok).toBe(false);
+    expect(validateAiProxyTargetUrl('https://example.test/__ai_proxy').ok).toBe(false);
+  });
 
+  it('accepts only local requests from this origin or native clients', () => {
     const crossSiteCases: Array<Record<string, string>> = [
       { 'sec-fetch-site': 'cross-site', origin: 'http://127.0.0.1:5173' },
-      { origin: 'https://attacker.example' },
+      { 'sec-fetch-site': 'same-site' },
+      { origin: 'http://127.0.0.1:4173' },
+      { origin: 'https://other.example' },
       { origin: 'null' },
+      { 'x-keyleaf-proxy-hop': '1' },
     ];
     for (const reqHeaders of crossSiteCases) {
       const fakeFetch = vi.fn();
-      const { req, res, state } = makeMockProxyPair();
-      (req as unknown as { headers: Record<string, string> }).headers = reqHeaders;
+      const { req, res, state } = makeMockProxyPair(reqHeaders);
       handleAiProxyRequest(req, res, vi.fn(), fakeFetch as unknown as typeof fetch);
       expect(state.resEnded).toBe(true);
       expect(res.statusCode).toBe(403);

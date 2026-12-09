@@ -1460,4 +1460,89 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
     ]);
     expect(consolidateDrafts).not.toHaveBeenCalled();
   });
+
+  it('DR2-03/04/05 & SQ-01: betweenSortKey never exceeds beforeKey at 128-char limit, same-batch retract invalidates anchor/update, collided insert_before keeps delta aligned, and PC heading regex is O(n) & strips degenerate hashes', () => {
+    // 1. DR2-03: adjacent 128-char keys & equal keys must never invert > beforeKey or exceed 128 chars
+    const keyA = `${'0'.repeat(127)}1`;
+    const keyB = `${'0'.repeat(127)}2`;
+    const mid = betweenSortKey(keyA, keyB);
+    expect(mid.length).toBeLessThanOrEqual(128);
+    expect(mid < keyB).toBe(true);
+    expect(mid >= keyA).toBe(true);
+
+    const equalFallback = betweenSortKey('V', 'V');
+    expect(equalFallback <= 'V').toBe(true);
+
+    // 2. DR2-04a: same-batch retract_block marks target retracted in byId so later strict insert_before & update_block are dropped
+    const existing = [
+      makeBlock({ id: 'b1', sortKey: 'V', type: 'paragraph', contentMd: 'Draft 1', status: 'draft' }),
+      makeBlock({ id: 'b2', sortKey: 'W', type: 'paragraph', contentMd: 'Draft 2', status: 'draft' }),
+    ];
+    const retractedThenUsed = sanitizeAiOps(
+      [
+        { op: 'retract_block', targetId: 'b1', reason: 'removed' },
+        { op: 'insert_before', beforeId: 'b1', type: 'h2', contentMd: 'Orphan heading' },
+        { op: 'update_block', targetId: 'b1', type: 'paragraph', contentMd: 'Zombie update' },
+      ],
+      existing,
+      null,
+      0,
+      2000,
+      { strictAnchors: true, useAnchorTimestamps: true, coalesceNumbered: false },
+    );
+    expect(retractedThenUsed).toHaveLength(1);
+    expect(retractedThenUsed[0]?.kind).toBe('retract');
+
+    // 3. DR2-04b: insert_before when two active blocks share a collided sortKey keeps BlockDelta.afterBlockId aligned with blocks[]
+    const collidedActive = [
+      makeBlock({ id: 'a1', sortKey: 'V', type: 'paragraph', contentMd: 'First', status: 'stable' }),
+      makeBlock({ id: 'b_dup1', sortKey: 'W', type: 'paragraph', contentMd: 'Dup 1', status: 'stable' }),
+      makeBlock({ id: 'b_dup2', sortKey: 'W', type: 'paragraph', contentMd: 'Dup 2', status: 'stable' }),
+    ];
+    const appliedCollided = applySanitizedOpsToBlocks('lec_col', collidedActive, 2, [
+      {
+        kind: 'insert_before',
+        beforeBlockId: 'b_dup2',
+        type: 'h2',
+        contentMd: 'Inserted Heading',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 1000,
+        status: 'stable',
+      },
+    ]);
+    const insertedIdx = appliedCollided.blocks.findIndex((b) => b.contentMd === 'Inserted Heading');
+    expect(insertedIdx).toBe(1);
+    const delta = appliedCollided.mutations[0];
+    expect(delta?.type === 'insert' && delta.afterBlockId).toBe('a1');
+
+    // 4. DR2-05 & SQ-01: degenerate "##   " heading dropped, multiline heading flattened, and 25k-space non-heading runs in < 30ms
+    const degenerateAndMl = sanitizeAiOps(
+      [
+        { op: 'append_block', type: 'h2', contentMd: '##   ' },
+        { op: 'append_block', type: 'h2', contentMd: '## Line One\nLine Two' },
+      ],
+      [],
+      null,
+      0,
+      2000,
+    );
+    expect(degenerateAndMl).toHaveLength(1);
+    expect(degenerateAndMl[0]?.kind === 'append' && degenerateAndMl[0].contentMd).toBe(
+      'Line One Line Two',
+    );
+
+    const t0 = performance.now();
+    const res = sanitizeAiOps(
+      [{ op: 'append_block', type: 'paragraph', contentMd: `# ${' '.repeat(25000)}x` }],
+      [],
+      null,
+      0,
+      1000,
+    );
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(30);
+    expect(res[0]?.kind === 'append' && res[0].type).toBe('h1');
+  });
 });

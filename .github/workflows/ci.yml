@@ -631,6 +631,130 @@ jobs:
         if: steps.presence.outputs.has_macos_tap == 'true'
         run: swift test --package-path desktop-app/macos-audio-tap
 
+  desktop-windows:
+    name: Desktop Windows (Tauri Binary & WASAPI)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Desktop Windows & Tauri presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_CARGO="false"
+          HAS_TAURI="false"
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping Windows Desktop checks."
+          else
+            if [ ! -f desktop-app/Cargo.toml ]; then
+              echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+              exit 1
+            fi
+            HAS_CARGO="true"
+            if [ -d desktop-app/src-tauri ]; then
+              if [ ! -f desktop-app/src-tauri/Cargo.toml ]; then
+                echo "::error::desktop-app/src-tauri/ exists but desktop-app/src-tauri/Cargo.toml is missing."
+                exit 1
+              fi
+              if [ ! -f desktop-app/src-tauri/tauri.conf.json ]; then
+                echo "::error::desktop-app/src-tauri/ exists but desktop-app/src-tauri/tauri.conf.json is missing."
+                exit 1
+              fi
+              HAS_TAURI="true"
+            fi
+          fi
+          echo "has_cargo=$HAS_CARGO" >> "$GITHUB_OUTPUT"
+          echo "has_tauri=$HAS_TAURI" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Bun
+        if: steps.presence.outputs.has_tauri == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        if: steps.presence.outputs.has_tauri == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
+
+      - name: Build web-canvas bundle for Tauri
+        if: steps.presence.outputs.has_tauri == 'true'
+        working-directory: web-canvas
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile --ignore-scripts
+          bun run build
+
+      - name: Set up Rust stable toolchain via preinstalled rustup
+        if: steps.presence.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target directories
+        if: steps.presence.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop-app/target
+            desktop-app/src-tauri/target
+          key: cargo-windows-${{ runner.os }}-${{ hashFiles('desktop-app/Cargo.lock', 'desktop-app/Cargo.toml', 'desktop-app/crates/**/Cargo.toml', 'desktop-app/src-tauri/Cargo.lock', 'desktop-app/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            cargo-windows-${{ runner.os }}-
+
+      - name: Run Desktop Rust workspace tests (Windows)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace --locked
+
+      - name: Run Desktop Rust clippy (Windows)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run Tauri desktop crate tests and clippy
+        if: steps.presence.outputs.has_tauri == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Verify Tauri desktop crate --no-default-features (Store build)
+        if: steps.presence.outputs.has_tauri == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --locked
+          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Build release keyleaf.exe and verify artifact
+        if: steps.presence.outputs.has_tauri == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release --locked
+          BIN="desktop-app/src-tauri/target/release/keyleaf.exe"
+          if [ ! -s "$BIN" ]; then
+            echo "::error::Expected non-empty Windows binary at $BIN"
+            exit 1
+          fi
+          ls -lh "$BIN"
+
   apple-ios:
     name: Apple iOS Swift 6 Core & Shell
     needs: changes
@@ -777,6 +901,7 @@ jobs:
       - android
       - desktop-rust-ubuntu
       - desktop-macos
+      - desktop-windows
       - apple-ios
       - cloud-backbone
     if: always()
@@ -795,6 +920,7 @@ jobs:
           RES_ANDROID: ${{ needs.android.result }}
           RES_DESKTOP_UBUNTU: ${{ needs.desktop-rust-ubuntu.result }}
           RES_DESKTOP_MACOS: ${{ needs.desktop-macos.result }}
+          RES_DESKTOP_WINDOWS: ${{ needs.desktop-windows.result }}
           RES_APPLE_IOS: ${{ needs.apple-ios.result }}
           RES_CLOUD: ${{ needs.cloud-backbone.result }}
         run: |
@@ -813,6 +939,7 @@ jobs:
             echo "| Android (Unit + APK) | \`$RES_ANDROID\` |"
             echo "| Desktop Rust Core (Ubuntu) | \`$RES_DESKTOP_UBUNTU\` |"
             echo "| Desktop macOS & Swift Audio Tap | \`$RES_DESKTOP_MACOS\` |"
+            echo "| Desktop Windows (Tauri Binary & WASAPI) | \`$RES_DESKTOP_WINDOWS\` |"
             echo "| Apple iOS Swift 6 Core & Shell | \`$RES_APPLE_IOS\` |"
             echo "| Cloud Backbone (Supabase SQL & CF Workers) | \`$RES_CLOUD\` |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -834,6 +961,7 @@ jobs:
             "android:$RES_ANDROID" \
             "desktop-rust-ubuntu:$RES_DESKTOP_UBUNTU" \
             "desktop-macos:$RES_DESKTOP_MACOS" \
+            "desktop-windows:$RES_DESKTOP_WINDOWS" \
             "apple-ios:$RES_APPLE_IOS" \
             "cloud-backbone:$RES_CLOUD"; do
             name="${pair%%:*}"

@@ -987,13 +987,13 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     expect(parsedMany.length).toBeGreaterThan(1000);
 
     const parsedSchemes = parseInlineMarkdown(
-      '[BadJS](javascript:alert(1)) [BadData](data:text/html,hi) [BadFtp](ftp://a.b) [GoodHttps](https://example.com) [GoodMail](mailto:hi@example.com)',
+      '[BadJS](javascript:alert(1)) [BadData](data:text/html,hi) [BadFtp](ftp://a.b) [BadMail](mailto:hi@example.com) [GoodHttp](http://example.net) [GoodHttps](https://example.com)',
     );
     const linkMarks = parsedSchemes
       .flatMap((n) => n.marks ?? [])
       .filter((m) => m.type === 'link')
       .map((m) => String(m.attrs?.href ?? ''));
-    expect(linkMarks).toEqual(['https://example.com', 'mailto:hi@example.com']);
+    expect(linkMarks).toEqual(['http://example.net', 'https://example.com']);
     const fullText = parsedSchemes.map((n) => n.text ?? '').join('');
     expect(fullText).toContain('BadJS');
     expect(fullText).toContain('BadData');

@@ -11,6 +11,7 @@ import {
   type Lecture,
   type NoteBlock,
 } from '../bridge-client';
+import { escapeMarkdownText } from '../shared/markdownText';
 import {
   exportPcLectureMarkdown,
   formatLecturePlainText,
@@ -145,6 +146,29 @@ describe('MED-02: Linear ReDoS safety, input bounds, and zero password persisten
     const plain = formatLecturePlainText(lecture, blocks);
     expect(performance.now() - started).toBeLessThan(200);
     expect(plain).toContain('ReDoS Guard');
+  });
+
+  it('exports imported prose verbatim and keeps printable markup escaped', () => {
+    const literal = '[source](https://example.com) **bold** <u>underline</u> &#91;';
+    const blocks: NoteBlock[] = [{
+      id: 'summary',
+      lectureId: 'lecture',
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: escapeMarkdownText(literal),
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 0,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    }];
+    expect(formatLecturePlainText(undefined, blocks)).toContain(literal);
+    const html = formatLecturePrintableHtml(undefined, blocks);
+    expect(html).toContain('[source](https://example.com) **bold** &lt;u&gt;underline&lt;/u&gt; &amp;#91;');
+    expect(html).not.toContain('<u>underline</u>');
   });
 
   it('enforces maxLength, clears password state on submit, and never stores passwords in localStorage or sessionStorage', () => {

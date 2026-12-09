@@ -4,6 +4,7 @@ import {
   FRACTIONAL_INDEX_SOFT_MAX_LENGTH,
   FractionalIndex,
 } from '../shared/fractionalIndex';
+import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -85,6 +86,11 @@ export interface NotebookStoreOptions {
   clock?: () => number;
 }
 
+function buildSearchSnippet(markdown: string): string {
+  // Preserve whole entities so readers can remove formatting before decoding literal text.
+  return markdown.length <= 140 ? markdown : markdown.slice(0, 140).replace(/&#\d{0,3}$/, '');
+}
+
 export function foldVietnameseText(input: string): string {
   return input
     .toLowerCase()
@@ -121,10 +127,7 @@ export function betweenSortKey(afterKey: string | null, beforeKey: string | null
   }
   return (
     FractionalIndex.between(afterKey, beforeKey, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
-    FractionalIndex.between(afterKey, null, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
-    (afterKey.length < FRACTIONAL_INDEX_SOFT_MAX_LENGTH
-      ? `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
-      : afterKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH))
+    afterKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH)
   );
 }
 
@@ -1023,7 +1026,7 @@ export class NotebookStore {
 
       let matchedBlockInLecture = false;
       for (const block of blocks) {
-        if (foldVietnameseText(block.contentMd).includes(q)) {
+        if (foldVietnameseText(decodeMarkdownText(block.contentMd)).includes(q)) {
           matchedBlockInLecture = true;
           hits.push({
             blockId: block.id,
@@ -1032,7 +1035,7 @@ export class NotebookStore {
             courseId: lec.courseId,
             courseTitle: course?.title ?? 'Course',
             blockType: block.type,
-            snippet: block.contentMd.slice(0, 140),
+            snippet: buildSearchSnippet(block.contentMd),
             audioStartMs: block.audioStartMs,
             rank: hits.length + 1,
           });
@@ -1047,7 +1050,7 @@ export class NotebookStore {
           courseId: lec.courseId,
           courseTitle: course?.title ?? 'Course',
           blockType: blocks[0]?.type ?? 'h1',
-          snippet: blocks[0]?.contentMd.slice(0, 140) ?? lec.title,
+          snippet: buildSearchSnippet(blocks[0]?.contentMd ?? escapeMarkdownText(lec.title)),
           audioStartMs: blocks[0]?.audioStartMs ?? 0,
           rank: hits.length + 1,
         });
