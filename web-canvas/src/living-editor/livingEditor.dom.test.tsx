@@ -410,6 +410,63 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
   });
 
+  it('waits for IME composition to finish before applying deferred HydrateState', async () => {
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const block = makeBlock({ id: 'capture-ime', contentMd: 'Xin chao' });
+
+    const renderEditor = (isCapturing: boolean, hydrateGeneration: number, blocks: NoteBlock[]) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={hydrateGeneration}
+            hydrateGeneration={hydrateGeneration}
+            blocks={blocks}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            isCapturing={isCapturing}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+          />,
+        );
+      });
+    };
+
+    renderEditor(true, 1, [block]);
+    const editor = setEditableSpy.mock.instances[0] as Editor;
+    const dom = editor.view.dom;
+    Object.defineProperty(editor.view, 'composing', { configurable: true, value: true });
+    dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.insertText(' Viet', 9));
+      await Promise.resolve();
+    });
+
+    renderEditor(true, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })]);
+    renderEditor(false, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })]);
+    expect(editor.state.doc.textContent).toContain('Xin chao Viet');
+
+    Object.defineProperty(editor.view, 'composing', { configurable: true, value: false });
+    await act(async () => {
+      dom.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      vi.advanceTimersByTime(60);
+      await Promise.resolve();
+    });
+
+    expect(onEditBlock).toHaveBeenCalled();
+    expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-ime');
+    expect(editor.state.doc.textContent).toContain('Xin chao Viet');
+    expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
+  });
+
   it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
     container = document.createElement('div');
     document.body.appendChild(container);

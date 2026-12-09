@@ -295,6 +295,11 @@ export class BlockEditSyncController {
   flushAll(ed: Editor): void {
     this.flushPendingCompositionEdit(ed);
     this.flushDebouncedEdits(ed);
+    if (!ed.view.composing) {
+      for (const blockId of Array.from(this.pendingLockedIds)) {
+        this.lockBlockNode(ed, blockId);
+      }
+    }
   }
 
   handleUpdate(ed: Editor, transaction: Transaction): void {

@@ -368,6 +368,40 @@ export function LivingEditor({
   });
   editorRef.current = editor;
 
+  const applyPendingHydrateSyncRef = useRef<((targetEditor: Editor) => void) | null>(null);
+  applyPendingHydrateSyncRef.current = (targetEditor) => {
+    if (
+      !pendingHydrateSyncRef.current ||
+      isCapturingRef.current ||
+      isComposingRef.current ||
+      targetEditor.view.composing
+    ) {
+      return;
+    }
+    editSync.flushAll(targetEditor);
+    pendingHydrateSyncRef.current = false;
+    diffEngineRef.current?.dispose();
+    editSync.clearRetracting();
+    pendingReplacementsRef.current.clear();
+    retractedSlotRef.current.clear();
+    pendingDeferredInsertsRef.current.clear();
+    replacedDeferredRef.current.clear();
+    clearDeferredCompositionPatches();
+    appliedPatchRevisionsRef.current.clear();
+    const merged = mergeBlocksPreservingLocked(targetEditor.state.doc, blocksRef.current);
+    blocksSignatureRef.current = computeBlocksSignature(lectureIdRef.current, blocksRef.current);
+    targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+    syncVisualBlocks(targetEditor);
+    const hasHighlightTarget = Boolean(
+      highlightedBlockIdRef.current && merged.some((block) => block.id === highlightedBlockIdRef.current),
+    );
+    if (restoreAnchorBlockIdRef.current || hasHighlightTarget) {
+      scrollAnchorRef.current?.refreshObservedBlocks();
+    } else {
+      scrollAnchorRef.current?.notifyContentMutated(true);
+    }
+  };
+
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
 
@@ -394,7 +428,10 @@ export function LivingEditor({
       pendingCompositionEndedBlockRef.current = undefined;
       editorAttachmentRef.current?.notifyCompositionEnd(endedBlockId);
       const queued = deferredCompositionPatchesRef.current;
-      if (queued.length === 0) return;
+      if (queued.length === 0) {
+        applyPendingHydrateSyncRef.current?.(editor);
+        return;
+      }
       deferredCompositionPatchesRef.current = [];
       deferredCompositionIdsRef.current.clear();
       const activeLecture = lectureIdRef.current;
@@ -405,6 +442,7 @@ export function LivingEditor({
       if (matching.length > 0) {
         applyMutationsRef.current?.(editor, activeLecture, matching);
       }
+      applyPendingHydrateSyncRef.current?.(editor);
     };
 
     const scheduleFlushDeferredPatches = (retriesLeft: number, deferFirstTick = false) => {
@@ -470,34 +508,11 @@ export function LivingEditor({
     if (!isEditing) {
       editSync.flushAll(editor);
       if (mode === 'live' && pendingHydrateSyncRef.current) {
-        pendingHydrateSyncRef.current = false;
-        diffEngineRef.current?.dispose();
-        editSync.clearRetracting();
-        pendingReplacementsRef.current.clear();
-        retractedSlotRef.current.clear();
-        pendingDeferredInsertsRef.current.clear();
-        replacedDeferredRef.current.clear();
-        isComposingRef.current = false;
-        composingBlockIdRef.current = null;
-        clearDeferredCompositionPatches();
-        appliedPatchRevisionsRef.current.clear();
-        const merged = mergeBlocksPreservingLocked(editor.state.doc, blocksRef.current);
-        blocksSignatureRef.current = computeBlocksSignature(
-          lectureIdRef.current,
-          blocksRef.current,
-        );
-        editor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
-        syncVisualBlocks(editor);
-        const hasHighlightTarget = Boolean(
-          highlightedBlockIdRef.current &&
-            merged.some((b) => b.id === highlightedBlockIdRef.current),
-        );
-        if (restoreAnchorBlockIdRef.current || hasHighlightTarget) {
-          scrollAnchorRef.current?.refreshObservedBlocks();
-        } else {
-          scrollAnchorRef.current?.notifyContentMutated(true);
-        }
-      } else if (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current) {
+        applyPendingHydrateSyncRef.current?.(editor);
+      } else if (
+        !pendingHydrateSyncRef.current &&
+        (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current)
+      ) {
         isComposingRef.current = false;
         composingBlockIdRef.current = null;
         if (deferredCompositionPatchesRef.current.length > 0) {
