@@ -66,6 +66,7 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
@@ -301,6 +302,7 @@ function WorkspaceShellInner() {
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
+  const startingCaptureRef = useRef(false);
 
   const {
     restoreAnchorBlockId,
@@ -759,25 +761,48 @@ function WorkspaceShellInner() {
   );
 
   const handleStartLecture = useCallback(
-    (courseId: string) => {
+    (courseId: string, sourceId = capture.state.activeSourceId) => {
+      if (startingCaptureRef.current || runtime.read().capture.captureState !== 'IDLE') return;
+      startingCaptureRef.current = true;
       if (isCompact) {
         setSidebarOpen(false);
       }
       setEditorMode('live');
       setActiveView('lecture');
-      void capture.start({ courseId, sourceId: capture.state.activeSourceId });
-      const targetCourse = runtime.read().document.courses.find((c) => c.id === courseId);
-      pushToast({
-        id: 'recording-status',
-        kind: 'info',
-        icon: 'recording',
-        title: 'Recording started',
-        description: targetCourse?.title,
-        livePulse: true,
+      const id = 'recording-status';
+      void capture.start({ courseId, sourceId }).then((reply) => {
+        if (!reply.ok) {
+          pushToast({
+            id,
+            kind: 'error',
+            title: 'Recording could not start',
+            description: reply.error.userMessage,
+          });
+          return;
+        }
+        const targetCourse = runtime.read().document.courses.find((course) => course.id === courseId);
+        pushToast({
+          id,
+          kind: 'info',
+          icon: 'recording',
+          title: 'Recording started',
+          description: targetCourse?.title,
+          livePulse: true,
+        });
+      }).finally(() => {
+        startingCaptureRef.current = false;
       });
     },
     [capture, isCompact, pushToast, runtime],
   );
+
+  useMeetingRecordingPrompt({
+    enabled: preferences.autoRecordMeetings,
+    ready: capture.state.captureState === 'IDLE',
+    courseId: activeCourse?.id ?? doc.state.courses[0]?.id ?? null,
+    sourceId: capture.state.captureSources.find((source) => source.kind === 'meeting')?.id,
+    onRecord: handleStartLecture,
+  });
 
   const handleStopLectureWithFeedback = useCallback(
     (lectureId: string) => {
@@ -788,7 +813,7 @@ function WorkspaceShellInner() {
         id: 'recording-status',
         kind: 'success',
         icon: 'check',
-        title: 'Recording saved',
+        title: 'Recording ended',
         description: target?.title,
       });
     },
