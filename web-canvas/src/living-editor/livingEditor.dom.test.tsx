@@ -347,6 +347,20 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(onEditBlock).toHaveBeenCalledTimes(1);
   });
 
+  it('allows editing during active capture', async () => {
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const block = makeBlock({ id: 'capture-editable', contentMd: 'Handwritten note' });
+    await act(async () => {
+      root!.render(<LivingEditor lectureId="lec_1" revision={1} blocks={[block]} mode="live" theme="light" activePlaybackMs={null} highlightedBlockId={null} isCapturing onSeekAudio={vi.fn()} onEditBlock={vi.fn()} />);
+      await Promise.resolve();
+    });
+    expect((setEditableSpy.mock.instances[0] as Editor).isEditable).toBe(true);
+    expect((setEditableSpy.mock.instances[0] as Editor).view.dom.getAttribute('contenteditable')).toBe('true');
+  });
+
   it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
