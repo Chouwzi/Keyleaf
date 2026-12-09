@@ -66,6 +66,7 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { TaskOverview } from './TaskOverview';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
@@ -1685,6 +1686,17 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      <TaskOverview
+                        blocks={doc.state.blocks}
+                        onToggle={(block, line) => {
+                          const nextLine = line.replace(/\[ \]/, '[x]');
+                          void doc.editBlock({
+                            lectureId: block.lectureId,
+                            blockId: block.id,
+                            contentMd: block.contentMd.replace(line, nextLine),
+                          });
+                        }}
+                      />
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
                         revision={doc.state.revision}

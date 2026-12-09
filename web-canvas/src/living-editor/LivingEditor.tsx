@@ -238,6 +238,7 @@ export function LivingEditor({
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);
 
   const [isPinned, setIsPinned] = useState(true);
+  const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const lectureIdRef = useRef(lectureId);
   lectureIdRef.current = lectureId;
 
@@ -337,6 +338,19 @@ export function LivingEditor({
 
   const editor = useEditor({
     editable: mode === 'edit',
+    editorProps: {
+      handleKeyDown: (view, event) => {
+        if (event.key === '/' && view.state.selection.empty && view.state.selection.$from.parent.textContent.length === 0) {
+          setSlashMenuOpen(true);
+          event.preventDefault();
+          return true;
+        } else if (slashMenuOpen && event.key === 'Escape') {
+          setSlashMenuOpen(false);
+          return true;
+        }
+        return false;
+      },
+    },
     content: noteBlocksToDoc(blocks),
     extensions: buildLivingEditorExtensions({
       onSeekAudio: (ms) => {
@@ -1164,6 +1178,21 @@ export function LivingEditor({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {slashMenuOpen && editor?.isEditable ? (
+        <div role="menu" aria-label="Insert block" className="absolute left-4 top-16 z-50 grid gap-1 rounded-xl border p-2 shadow-lg" style={{ background: 'var(--bg-rail)', borderColor: 'var(--border-hairline)' }}>
+          {[
+            ['Heading', '# '], ['Highlight box', '> '], ['Table', '| Column | Column |\\n| --- | --- |'],
+            ['Formula', '$$\\n\\n$$'], ['Code', '```\\n\\n```'], ['Chart', '{"visual": "chart"}'],
+          ].map(([label, content]) => <button key={label} type="button" role="menuitem" className="min-h-10 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
+            editor.chain().focus().insertContent(content ?? '').run();
+            setSlashMenuOpen(false);
+          }}>{label}</button>)}
+          <button type="button" role="menuitem" className="min-h-10 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
+            editor.chain().focus().insertContent('- [ ] Task — Owner: — Due: —').run();
+            setSlashMenuOpen(false);
+          }}>Task</button>
+        </div>
+      ) : null}
       {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
