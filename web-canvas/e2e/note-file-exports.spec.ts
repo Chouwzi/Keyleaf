@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
-test('downloads structured Word notes and waits for a saved transcript before exporting captions', async ({ page }) => {
+async function seedLesson(page: Page) {
   await page.addInitScript(() => {
     const key = 'keyleaf:pc:notebook:v1';
     const base = { lectureId: 'lecture', status: 'stable', codeLang: null, calloutKind: null, audioStartMs: 0, audioEndMs: 0,
@@ -18,6 +18,10 @@ test('downloads structured Word notes and waits for a saved transcript before ex
       ] },
     }));
   });
+}
+
+test('downloads structured Word notes and waits for a saved transcript before exporting captions', async ({ page }) => {
+  await seedLesson(page);
 
   await page.goto('/?live=1');
   await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
@@ -65,6 +69,27 @@ test('downloads structured Word notes and waits for a saved transcript before ex
   expect(withoutOutline).not.toContain('Bài ôn tập');
   expect(withoutOutline).toContain('<w:numPr>');
   expect(withoutOutline).toContain('<w:tbl>');
+});
+
+test('downloads printable notes inside a sandboxed workspace', async ({ page }) => {
+  await seedLesson(page);
+  await page.route('**/embedded-export-fixture', (route) => route.fulfill({
+    contentType: 'text/html',
+    body: '<iframe sandbox="allow-scripts allow-same-origin allow-downloads allow-popups" src="/?live=1" title="Workspace" style="width:100%;height:95vh"></iframe>',
+  }));
+  await page.goto('/embedded-export-fixture');
+  const workspace = page.frameLocator('iframe');
+  await workspace.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+  const dialog = workspace.getByRole('dialog', { name: /^Export & Share/ });
+  await dialog.getByRole('radio', { name: /Printable Notes/ }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    dialog.getByRole('button', { name: 'Download Printable Notes' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('study-session.html');
+  const text = await readFile((await download.path())!, 'utf8');
+  expect(text).toContain('<h1 class="doc-title">Study Session</h1>');
+  expect(text).toContain('<li>Giữ gạch đầu dòng</li>');
 });
 
 test('waits for audio permission before reporting a successful recording', async ({ page }) => {

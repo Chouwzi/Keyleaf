@@ -86,13 +86,20 @@ export function buildWordDocument(sections: readonly WordSection[]): Uint8Array<
       case 'list': {
         const num = numberInstances.length + 1;
         numberInstances.push(`<w:num w:numId="${num}"><w:abstractNumId w:val="${section.ordered ? 1 : 0}"/></w:num>`);
-        return section.items.map(({ text, level }) => paragraph(text, `<w:numPr><w:ilvl w:val="${level}"/><w:numId w:val="${num}"/></w:numPr>`)).join('');
+        return section.items.map(({ text, level }) => {
+          const depth = Number.isFinite(level) ? Math.max(0, Math.min(8, Math.trunc(level))) : 0;
+          return paragraph(text, `<w:numPr><w:ilvl w:val="${depth}"/><w:numId w:val="${num}"/></w:numPr>`);
+        }).join('');
       }
       case 'table': {
         const columns = section.rows[0]?.length ?? 0;
         if (columns === 0) return '';
         const grid = '<w:gridCol/>'.repeat(columns);
-        const rows = section.rows.map((row, index) => `<w:tr>${index === 0 ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${row.map((cell) => `<w:tc>${paragraph(cell, '', index === 0)}</w:tc>`).join('')}</w:tr>`).join('');
+        const rows = section.rows.map((row, index) => {
+          const header = index === 0;
+          const cells = Array.from({ length: columns }, (_, column) => `<w:tc>${paragraph(row[column] ?? '', '', header)}</w:tc>`);
+          return `<w:tr>${header ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${cells.join('')}</w:tr>`;
+        }).join('');
         const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((edge) => `<w:${edge} w:val="single" w:sz="4" w:color="CCD4DE"/>`).join('');
         return `<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${rows}</w:tbl>`;
       }

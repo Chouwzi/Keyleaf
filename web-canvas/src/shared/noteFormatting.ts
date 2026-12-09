@@ -1249,7 +1249,7 @@ export function formatLectureMarkdown(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      const inner = stripDisplayMath(b.contentMd);
       lines.push('$$', inner, '$$', '');
       continue;
     }
@@ -1374,6 +1374,13 @@ function escapeHtml(text: string | null | undefined): string {
     .replaceAll("'", '&#39;');
 }
 
+function stripDisplayMath(source: string): string {
+  const text = source.trim();
+  const start = text.startsWith('$$') ? 2 : 0;
+  const end = text.endsWith('$$') ? text.length - 2 : text.length;
+  return text.slice(start, end).trim();
+}
+
 export function formatLectureExport(
   lecture: Lecture | undefined,
   blocks: readonly NoteBlock[],
@@ -1403,7 +1410,7 @@ export function formatLectureExport(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      const inner = stripDisplayMath(b.contentMd);
       if (tsChip) lines.push(tsChip);
       lines.push('$$', inner, '$$', '');
       continue;
@@ -1491,7 +1498,7 @@ export function formatLecturePlainText(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+      const inner = stripDisplayMath(b.contentMd);
       lines.push(`${tsPrefix}${inner}`, '');
       continue;
     }
@@ -1570,7 +1577,7 @@ export function formatLecturePrintableHtml(
         `<div class="block">${tsHtml}<div class="code-box">${langLabel}<pre><code>${escapeHtml(b.contentMd)}</code></pre></div></div>`,
       );
     } else if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+      const inner = stripDisplayMath(b.contentMd);
       bodyParts.push(
         `<div class="block">${tsHtml}<div class="math-box"><code>${escapeHtml(inner)}</code></div></div>`,
       );
@@ -1680,8 +1687,21 @@ export function formatLectureDocx(
         break;
       }
       case 'math': {
-        const expression = raw.trim().replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+        const expression = stripDisplayMath(raw);
         if (expression) sections.push({ kind: 'paragraph', text: [timestamp, expression].filter(Boolean).join('  ') });
+        break;
+      }
+      case 'code': {
+        if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+        const visual = getVisualBlockKind(block);
+        if (visual) {
+          const title = extractVisualTitle(visual, raw) ?? (visual === 'svg' ? 'Diagram' : 'Chart');
+          sections.push({ kind: 'paragraph', text: title });
+        } else {
+          const language = block.codeLang?.trim();
+          if (language) sections.push({ kind: 'paragraph', text: language });
+          sections.push({ kind: 'paragraph', text: raw });
+        }
         break;
       }
       case 'callout':
@@ -1747,9 +1767,9 @@ export function formatTranscriptSubtitles(cues: readonly TranscriptCue[], format
     const text = speaker ? `${speaker}: ${normalized.text}` : normalized.text;
     const payload = format === 'vtt'
       ? text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      // A word joiner keeps literal angle-bracket text from being interpreted as SubRip styling.
-      // Replace the arrow only when the cue text could be mistaken for its timing line.
-      : text.replace(/<(?=[^<>]*>)/g, '<\u2060').replace(/^(\d+:\d{2}:\d{2}[,.]\d+\s*)-->/, '$1→');
+      // ASS-based renderers consume ASCII braces even with a word joiner inside.
+      : text.replace(/<(?=[^<>]*>)/g, '<\u2060').replaceAll('{', '｛').replaceAll('}', '｝')
+        .replace(/^(\d+:\d{2}:\d{2}(?:[,.]\d+)?\s*)-->/, '$1→');
     return [{ ...normalized, text: payload }];
   }).sort((a, b) => a.start - b.start || a.end - b.end);
   if (!entries.length) return null;

@@ -249,6 +249,7 @@ export function ExportShareModal({
     ? formatTranscriptSubtitles(subtitleCues, subtitleFormat) : null, [subtitleFormat, subtitleCues]);
 
   const hasSubtitles = useMemo(() => hasExportableTranscriptCues(subtitleCues ?? []), [subtitleCues]);
+  const embedded = typeof window !== 'undefined' && window.parent !== window;
 
   const formatOptions = useMemo<ReadonlyArray<FormatOption>>(
     () => [
@@ -266,9 +267,9 @@ export function ExportShareModal({
       },
       {
         id: 'pdf',
-        badge: 'PDF',
-        name: 'Printable PDF',
-        description: 'Formatted + Equations',
+        badge: embedded ? 'HTML' : 'PDF',
+        name: embedded ? 'Printable Notes' : 'Printable PDF',
+        description: embedded ? 'Download and open in a browser to print' : 'Formatted + Equations',
       },
       {
         id: 'audio',
@@ -290,7 +291,7 @@ export function ExportShareModal({
         description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
       },
     ],
-    [hasSavedAudio, lecture?.durationMs, hasSubtitles],
+    [embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles],
   );
 
   const shareUrl = useMemo(() => buildLocalShareUrl(course, lecture), [course, lecture]);
@@ -406,39 +407,40 @@ export function ExportShareModal({
     const printableHtml = formatLecturePrintableHtml(lecture, effectiveBlocks, options);
     let printed = false;
     try {
-      const printWin =
-        typeof window !== 'undefined' && typeof window.open === 'function'
-          ? window.open('', '_blank')
-          : null;
-      if (printWin && printWin.document) {
-        printWin.opener = null;
-        printWin.document.open();
-        printWin.document.write(printableHtml);
-        printWin.document.close();
-        printWin.focus?.();
-        printWin.print?.();
-        printed = true;
-      } else if (typeof window !== 'undefined' && typeof window.print === 'function') {
-        window.print();
-        printed = true;
+      // Popups share an embedded workspace's sandbox. Download printable notes from that view.
+      if (!embedded && typeof window !== 'undefined') {
+        const printWin =
+          typeof window.open === 'function'
+            ? window.open('', '_blank')
+            : null;
+        if (printWin && printWin.document) {
+          printWin.opener = null;
+          printWin.document.open();
+          printWin.document.write(printableHtml);
+          printWin.document.close();
+          printWin.focus?.();
+          printWin.print?.();
+          printed = true;
+        } else if (typeof window.print === 'function') {
+          window.print();
+          printed = true;
+        }
       }
     } catch {
       printed = false;
     }
 
-    if (!printed) {
-      const filename = toSafeExportFilename(lecture.title, '.html');
-      triggerBrowserFileDownload(printableHtml, filename, 'text/html;charset=utf-8');
-    }
-
+    const saved = printed || triggerBrowserFileDownload(
+      printableHtml, toSafeExportFilename(lecture.title, '.html'), 'text/html;charset=utf-8',
+    );
     pushToast({
-      kind: 'success',
+      kind: saved ? 'success' : 'error',
       icon: 'export',
-      title: 'Printable notes ready',
+      title: saved ? 'Printable notes ready' : 'Could not export this file',
       description: lecture.title,
     });
-    onClose();
-  }, [effectiveBlocks, lecture, onClose, options, pushToast]);
+    if (saved) onClose();
+  }, [effectiveBlocks, embedded, lecture, onClose, options, pushToast]);
 
   const handleDownloadDocument = useCallback(() => {
     if (!lecture) return;
@@ -616,7 +618,7 @@ export function ExportShareModal({
           onClick={handlePrintPdf}
         >
           <Icon name="file-text" size={15} />
-          <span>Export PDF</span>
+          <span>{embedded ? 'Download Printable Notes' : 'Export PDF'}</span>
         </CustomButton>
       );
     }

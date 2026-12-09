@@ -7,6 +7,7 @@ import {
   resolveAllowedMeetExtensionOrigins,
 } from './browserLiveHostLink';
 import { createHostRuntime } from './hostRuntime';
+import { subscribeToMeetingWorkspace } from './meetWorkspace';
 import type { HostToWebFrame, TelemetryFrame } from './hostLink';
 import type { PcAiClientLike } from './live-browser/pcAiPipeline';
 import type {
@@ -44,6 +45,55 @@ function createMockMessageWindow() {
   };
   return mockWin;
 }
+
+it('confirms only the configured document for a trusted extension parent and replaces stale connections', () => {
+  const parent = {} as Window;
+  const href = 'https://example.test/notes?live=1&meet=1';
+  const listeners = new Set<(event: MessageEvent) => void>();
+  const win = {
+    parent, location: { href },
+    addEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.add(listener),
+    removeEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.delete(listener),
+  } as unknown as Window;
+  const origins = new Set([PINNED_MEET_EXTENSION_ORIGIN]);
+  const observe = vi.fn();
+  const receive = vi.fn();
+  const detachObserver = subscribeToMeetingWorkspace(win, origins, observe);
+  function send(url: string, origin = PINNED_MEET_EXTENSION_ORIGIN, source = parent) {
+    const port = { onmessage: null as null | ((event: { data: unknown }) => void), postMessage: vi.fn(), close: vi.fn() };
+    const event = { source, origin, data: { type: 'KEYLEAF_WORKSPACE_CONNECT', url }, ports: [port] };
+    for (const listener of listeners) listener(event as unknown as MessageEvent);
+    return port;
+  }
+
+  expect(send(href).postMessage).not.toHaveBeenCalled();
+  const detachReceiver = subscribeToMeetingWorkspace(win, origins, receive, true);
+  expect(send(href, 'https://not-the-extension.test').postMessage).not.toHaveBeenCalled();
+  expect(send(href, PINNED_MEET_EXTENSION_ORIGIN, {} as Window).postMessage).not.toHaveBeenCalled();
+  const wrongPath = send(href.replace('/notes?', '/other?'));
+  expect(wrongPath.postMessage).not.toHaveBeenCalled();
+  expect(wrongPath.close).toHaveBeenCalledOnce();
+  const first = send(href);
+  expect(first.postMessage).toHaveBeenCalledWith({ type: 'WORKSPACE_READY', url: href });
+  const status = { source: 'keyleaf-meet-extension', type: 'MEET_CALL_STATUS', callStatus: { inCall: true } };
+  first.onmessage?.({ data: status });
+  expect(receive).toHaveBeenCalledWith({ data: status, source: parent, origin: PINNED_MEET_EXTENSION_ORIGIN });
+  expect(observe).toHaveBeenCalledOnce();
+  const late = vi.fn();
+  const detachLate = subscribeToMeetingWorkspace(win, origins, late);
+  expect(late).toHaveBeenCalledOnce();
+  const second = send(href);
+  expect(first.close).toHaveBeenCalledOnce();
+  first.onmessage?.({ data: status });
+  expect(receive).toHaveBeenCalledOnce();
+  detachReceiver();
+  second.onmessage?.({ data: status });
+  expect(observe).toHaveBeenCalledOnce();
+  detachObserver();
+  detachLate();
+  expect(second.close).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+});
 
 function createFakeAudioSessionFactory() {
   let latestCallbacks: BrowserAudioSessionCallbacks | null = null;

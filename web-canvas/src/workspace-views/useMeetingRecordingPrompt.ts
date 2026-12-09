@@ -1,5 +1,8 @@
 import { useEffect, useEffectEvent, useRef } from 'react';
-import { parseMeetCaptionMessage, resolveAllowedMeetExtensionOrigins } from '../bridge-client';
+import {
+  parseMeetCaptionMessage, resolveAllowedMeetExtensionOrigins, subscribeToMeetingWorkspace,
+  type MeetingWorkspaceMessage,
+} from '../bridge-client';
 import { useToast } from '../ui-primitives';
 
 const TOAST_ID = 'meeting-recording-offer';
@@ -67,7 +70,7 @@ export function useMeetingRecordingPrompt({ enabled, ready, courseId, sourceId, 
 
   useEffect(() => {
     const allowed = resolveAllowedMeetExtensionOrigins();
-    const receive = (event: MessageEvent) => {
+    const receive = (event: MeetingWorkspaceMessage) => {
       if (window.parent === window || event.source !== window.parent || !allowed.has(event.origin)) return;
       const notice = readMeetingNotice(event, allowed);
       if (!notice) return;
@@ -84,7 +87,9 @@ export function useMeetingRecordingPrompt({ enabled, ready, courseId, sourceId, 
       updatePrompt();
     };
     window.addEventListener('message', receive);
+    const unsubscribe = subscribeToMeetingWorkspace(window, allowed, receive);
     return () => {
+      unsubscribe();
       window.removeEventListener('message', receive);
       dismissToast(TOAST_ID);
     };
