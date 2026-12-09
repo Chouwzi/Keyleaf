@@ -54,8 +54,10 @@ export function AudioPlayerBar({
   );
   const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
   const [isReviewingMarks, setIsReviewingMarks] = useState(false);
+  const isPlayingRef = useRef(playback.isPlaying);
   const reviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reviewGenerationRef = useRef(0);
+  isPlayingRef.current = playback.isPlaying;
 
   useEffect(() => {
     if (!runtime) return;
@@ -96,11 +98,11 @@ export function AudioPlayerBar({
       if (index >= reviewSegments.length) {
         setIsReviewingMarks(false);
         reviewTimerRef.current = null;
-        onTogglePlayPause(lectureId);
+        if (isPlayingRef.current) onTogglePlayPause(lectureId);
         return;
       }
       onSeek(lectureId, reviewSegments[index]!);
-      if (!playback.isPlaying) onTogglePlayPause(lectureId);
+      if (!isPlayingRef.current) onTogglePlayPause(lectureId);
       reviewTimerRef.current = setTimeout(() => playAt(index + 1), 20_000);
     };
     playAt(0);
