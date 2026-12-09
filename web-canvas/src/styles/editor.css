@@ -83,6 +83,11 @@
   min-width: 0;
 }
 
+.vn-block[data-block-status='user_locked'] .vn-block-content {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 8px;
+}
+
 /* Always-visible margin timestamp (>= 44x44px hit target, zero hover-only dependency) */
 .vn-ts-chip {
   flex: 0 0 auto;

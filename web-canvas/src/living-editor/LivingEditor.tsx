@@ -221,6 +221,7 @@ export function LivingEditor({
   mode,
   theme,
   activePlaybackMs,
+  isCapturing = false,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
@@ -261,6 +262,8 @@ export function LivingEditor({
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const isCapturingRef = useRef(isCapturing);
+  isCapturingRef.current = isCapturing;
   const prevModeRef = useRef(mode);
 
   const editorRef = useRef<Editor | null>(null);
@@ -315,7 +318,7 @@ export function LivingEditor({
   const editSync = useBlockEditSync({
     getLectureId: () => lectureIdRef.current,
     getHydratedLectureId: () => hydratedLectureRef.current,
-    getMode: () => modeRef.current,
+    getMode: () => (isCapturingRef.current ? 'edit' : modeRef.current),
     getOnEditBlock: () => onEditRef.current,
     getOnLockBlock: () => onLockRef.current,
   });
@@ -336,7 +339,7 @@ export function LivingEditor({
   };
 
   const editor = useEditor({
-    editable: mode === 'edit',
+    editable: mode === 'edit' || isCapturing,
     content: noteBlocksToDoc(blocks),
     extensions: buildLivingEditorExtensions({
       onSeekAudio: (ms) => {
@@ -507,10 +510,10 @@ export function LivingEditor({
         }
       }
     }
-    editor.setEditable(mode === 'edit', false);
+    editor.setEditable(mode === 'edit' || isCapturing, false);
     const tr = editor.state.tr.setMeta('editableChange', mode).setMeta('addToHistory', false);
     editor.view.dispatch(tr);
-  }, [editor, editSync, mode]);
+  }, [editor, editSync, mode, isCapturing]);
 
   // Force nodeViews re-render when theme changes (Shiki Light <-> Dark)
   useEffect(() => {

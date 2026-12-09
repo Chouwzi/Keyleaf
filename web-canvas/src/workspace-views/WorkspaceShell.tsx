@@ -1696,6 +1696,7 @@ function WorkspaceShellInner() {
                         mode={editorMode}
                         theme={vault.state.theme}
                         activePlaybackMs={null}
+                        isCapturing={isCapturing}
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
