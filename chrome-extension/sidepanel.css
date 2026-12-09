@@ -506,6 +506,13 @@ body {
   border-bottom: 1px solid var(--border-hairline);
 }
 
+.vn-sp-approval-origin {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
 .vn-sp-approval-address {
   max-height: min(24dvh, 112px);
   overflow-y: auto;

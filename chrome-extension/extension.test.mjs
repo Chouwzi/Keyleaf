@@ -224,6 +224,10 @@ async function main() {
 
   const manifestPath = path.join(__dirname, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const backgroundSandbox = { URL };
+  for (const file of ['workspace-config.js', 'background.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, file), 'utf8'), backgroundSandbox);
+  }
 
   await runTest('Manifest V3 schema, permissions, host permissions, and referenced assets', () => {
     assert.equal(manifest.manifest_version, 3);
@@ -244,7 +248,8 @@ async function main() {
       'Missing Google Meet host permission',
     );
     assert.deepEqual(manifest.host_permissions, [
-      'https://meet.google.com/*', 'http://127.0.0.1:5173/*', 'http://localhost:5173/*',
+      'https://meet.google.com/*', 'https://*.zoom.us/*', 'https://teams.microsoft.com/*', 'https://teams.live.com/*',
+      'https://teams.cloud.microsoft/*', 'http://127.0.0.1:5173/*', 'http://localhost:5173/*',
     ]);
 
     assert.equal(manifest.background?.service_worker, 'background.js');
@@ -253,18 +258,19 @@ async function main() {
     assert.equal(manifest.side_panel?.default_path, 'sidepanel.html');
     assert.ok(fs.existsSync(path.join(__dirname, manifest.side_panel.default_path)));
 
-    assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 1);
-    const meetCs = manifest.content_scripts[0];
+    assert.equal(manifest.content_scripts, undefined, 'Meeting content scripts must wait for protected storage');
+    const scripts = JSON.parse(JSON.stringify(backgroundSandbox.__KeyleafMeetingScripts));
+    const [meetCs, otherMeetings] = scripts;
     assert.ok(meetCs.matches.includes('https://meet.google.com/*'));
     assert.ok(meetCs.js.includes('meet-content.js'));
     assert.ok(meetCs.css.includes('meet-content.css'));
-    const otherMeetings = manifest.content_scripts.find((entry) => entry.js.includes('meeting-captions.js'));
+    assert.deepEqual(otherMeetings.js, ['meeting-captions.js']);
     assert.deepEqual(otherMeetings?.matches, [
       'https://*.zoom.us/wc/*', 'https://teams.microsoft.com/*', 'https://teams.live.com/*', 'https://teams.cloud.microsoft/*',
     ]);
-    assert.ok(![...manifest.host_permissions, ...manifest.content_scripts.flatMap(({ matches }) => matches)]
+    assert.ok(![...manifest.host_permissions, ...scripts.flatMap(({ matches }) => matches)]
       .some((pattern) => pattern === '<all_urls>' || /^https?:\/\/\*\//.test(pattern)));
-    for (const content of manifest.content_scripts) {
+    for (const content of scripts) {
       for (const rel of [...content.js, ...(content.css ?? [])]) {
         assert.ok(fs.existsSync(path.join(__dirname, rel)), `Missing content script file: ${rel}`);
       }
@@ -282,6 +288,53 @@ async function main() {
       assert.equal(info.bitDepth, 8);
       assert.equal(info.colorType, 6);
     }
+  });
+
+  await runTest('Meeting scripts wait for both storage restrictions and resume open meeting tabs', async () => {
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    const activity = [];
+    const registrations = [];
+    let finishLocal;
+    let finishSync;
+    let onStartup;
+    const local = { setAccessLevel: () => new Promise((resolve) => { finishLocal = resolve; }) };
+    const sync = { setAccessLevel: () => new Promise((resolve) => { finishSync = resolve; }) };
+    const chrome = {
+      storage: { local, sync },
+      runtime: { onStartup: { addListener: (listener) => { onStartup = listener; } } },
+      scripting: {
+        getRegisteredContentScripts: async () => registrations.slice(),
+        registerContentScripts: async (scripts) => {
+          activity.push('register');
+          registrations.push(...scripts);
+        },
+        insertCSS: async ({ files }) => activity.push(...files),
+        executeScript: async ({ files }) => activity.push(...files),
+      },
+      tabs: { query: async () => [{ id: 17 }] },
+    };
+    backgroundSandbox.__KeyleafCreateBackgroundController(chrome).install();
+    assert.equal(typeof finishLocal, 'function');
+    assert.equal(typeof finishSync, 'function');
+    finishLocal();
+    await flush();
+    assert.deepEqual(activity, []);
+    finishSync();
+    await flush();
+    assert.deepEqual(activity, ['register', 'meet-content.css', 'meet-content.js', 'meeting-captions.js']);
+    assert.equal(registrations.length, 2);
+    assert.ok(registrations.every((script) => script.persistAcrossSessions === false && script.runAt === 'document_idle'));
+    onStartup();
+    await flush();
+    assert.equal(activity.length, 4);
+
+    registrations.length = 0;
+    activity.length = 0;
+    sync.setAccessLevel = async () => { throw new Error('Unavailable'); };
+    backgroundSandbox.__KeyleafCreateBackgroundController(chrome).install();
+    finishLocal();
+    await flush();
+    assert.deepEqual(activity, []);
   });
 
   await runTest('JavaScript syntax passes `node --check` across all scripts', () => {
@@ -400,6 +453,7 @@ async function main() {
     const broadcasts = [];
     const opened = [];
     const requests = [];
+    const refreshes = [];
     const tabListeners = {};
     let closeWindow;
     let connect;
@@ -440,13 +494,17 @@ async function main() {
       tabs: {
         onRemoved: events((listener) => { tabListeners.removed = listener; }),
         onDetached: events((listener) => { tabListeners.detached = listener; }),
+        onAttached: events((listener) => { tabListeners.attached = listener; }),
+        onActivated: events((listener) => { tabListeners.activated = listener; }),
         onUpdated: events((listener) => { tabListeners.updated = listener; }),
+        sendMessage: async (...args) => refreshes.push(args),
       },
       windows: { onRemoved: events((listener) => { closeWindow = listener; }) },
     };
 
     const controller = createController(fakeChrome);
     controller.install();
+    assert.deepEqual(requests, ['TRUSTED_CONTEXTS', 'TRUSTED_CONTEXTS'], 'Both restrictions start before install returns');
     const call = (message, sender, instance = controller) => new Promise((resolve) => {
       if (!instance.handleRuntimeMessage(message, sender, resolve)) resolve(null);
     });
@@ -517,6 +575,8 @@ async function main() {
     assert.equal(memory[sessionKey].windows.length, 2);
     await call({ type: 'CLEAR_MEET_CAPTIONS', windowId: 6 }, panel);
     assert.equal((await snapshot(6)).captions.length, 0);
+    assert.equal((await snapshot(6)).captionGeneration, (await snapshot(6, resumed)).captionGeneration + 1);
+    assert.equal((await snapshot(6, createController(fakeChrome))).captionGeneration, (await snapshot(6)).captionGeneration);
     assert.equal((await snapshot(5)).captions.length, 2);
     tabListeners.updated(77, { status: 'complete' }, first.tab);
     assert.equal((await snapshot(5)).callStatus.inCall, true);
@@ -525,6 +585,16 @@ async function main() {
     assert.equal((await snapshot(6)).callStatus.inCall, true);
     tabListeners.detached(88, { oldWindowId: 6 });
     assert.equal((await snapshot(6)).callStatus.inCall, false);
+    tabListeners.attached(88, { newWindowId: 5 });
+    tabListeners.activated({ tabId: 88, windowId: 5 });
+    assert.deepEqual(clone(refreshes), Array.from({ length: 2 }, () => [
+      88, { type: 'REFRESH_MEET_CALL_STATUS' }, { frameId: 0 },
+    ]));
+    const moved = meeting(88, 5, second.url);
+    await call(status, moved);
+    assert.equal((await call(caption('after-move', 'Caption after tab move'), moved)).stored, true);
+    assert.equal((await snapshot(5)).captions[0].text, 'Caption after tab move');
+    assert.equal((await snapshot(6)).captions.length, 0);
     await call(status, second);
     tabListeners.removed(88, { windowId: 6 });
     assert.equal((await snapshot(6)).callStatus.inCall, false);
@@ -641,7 +711,7 @@ async function main() {
     zoomDoc.documentElement = zoomDoc;
     const messages = [];
     let rescan;
-    const stop = readers.observeMeeting(zoomDoc, zoom, (message) => messages.push(message), class {
+    const { stop, refresh } = readers.observeMeeting(zoomDoc, zoom, (message) => messages.push(message), class {
       constructor(callback) { rescan = callback; }
       observe() {}
       disconnect() {}
@@ -655,6 +725,10 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, 200));
       assert.equal(messages[2].line.lineId, messages[1].line.lineId);
       assert.equal(messages[2].line.text, 'Zoom caption revised');
+      refresh();
+      assert.equal(messages[3].type, 'MEET_CALL_STATUS');
+      assert.equal(messages[3].inCall, true);
+      assert.equal(messages.length, 4, 'A tab refresh does not repeat the displayed caption');
     } finally { stop(); }
 
     const teamRow = el('div', {}, [el('span', { 'data-tid': 'author' }, [], 'An'),
@@ -691,7 +765,7 @@ async function main() {
     zoomOverlay.documentElement = zoomOverlay;
     const overlayLines = [];
     let scanOverlay;
-    const stopOverlay = readers.observeMeeting(zoomOverlay, zoom, (event) => {
+    const { stop: stopOverlay } = readers.observeMeeting(zoomOverlay, zoom, (event) => {
       if (event.line) overlayLines.push(event.line);
     }, class {
       constructor(callback) { scanOverlay = callback; }
@@ -798,10 +872,12 @@ async function main() {
     const elements = new Map();
     const memory = { local: {}, sync: {} };
     let receive;
+    let disconnect;
     let windowMessage;
     const challenges = [];
     let changed;
     const timers = [];
+    const retryTimers = new Map();
     const status = { windowId, provider: 'meet', inCall: true };
     const line = (id, text) => ({ type: 'MEET_CAPTION_LINE', callStatus: status, line: { lineId: id, speaker: 'An', text } });
 
@@ -857,22 +933,25 @@ async function main() {
       URL, AbortController, Date, MessageChannel: Channel, fetch: async () => ({ ok: true }),
       setTimeout: (callback, delay) => {
         if (delay === 250) timers.push(callback);
-        return timers.length;
+        const id = Symbol();
+        retryTimers.set(id, { callback, delay });
+        return id;
       },
-      clearTimeout() {}, setInterval() {},
+      clearTimeout: (id) => retryTimers.delete(id), setInterval() {},
       document: { documentElement: element(), getElementById: node, createElement: element },
       window: { matchMedia: () => ({ matches: false }) },
       chrome: {
         windows: { getCurrent: async () => ({ id: windowId }) },
         storage: { local: chromeArea('local'), sync: chromeArea('sync'), onChanged: { addListener: (listener) => { changed = listener; } } },
         runtime: {
+          id: 'keyleaf',
           getURL: (file) => extensionUrl + file,
           onMessage: { addListener: (listener) => { windowMessage = listener; } },
           connect: ({ name }) => {
             assert.equal(name, 'keyleaf-meeting-panel');
             return {
               onMessage: { addListener: (listener) => { receive = listener; } },
-              onDisconnect: { addListener() {} },
+              onDisconnect: { addListener: (listener) => { disconnect = listener; } },
               postMessage: (message) => assert.equal(message.windowId, windowId),
             };
           },
@@ -887,21 +966,41 @@ async function main() {
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'workspace-config.js'), 'utf8'), sandbox);
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'sidepanel.js'), 'utf8'), sandbox);
     const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const tick = (delay) => {
+      const next = Array.from(retryTimers).find(([, timer]) => timer.delay === delay);
+      assert.ok(next, 'Expected a timer with delay ' + delay);
+      retryTimers.delete(next[0]);
+      next[1].callback();
+    };
     await settle();
     assert.equal(frame.getAttribute('src'), 'http://127.0.0.1:5173/?live=1&meet=1');
     assert.equal(windowMessage, undefined, 'Content-script broadcasts must have no listener');
     receive({ ...line('wrong', 'Wrong window'), callStatus: { windowId: 6 } });
     receive({ type: 'MEET_CAPTION_LINE', line: { lineId: 'missing', text: 'No window' } });
-    receive({ type: 'MEET_STATE', callStatus: status, captions: [line('old', 'History').line] });
+    const history = line('old', 'History').line;
+    receive({ type: 'MEET_STATE', callStatus: status, captionGeneration: 1, captions: [history] });
     receive(line('live', 'New live line'));
     assert.equal(node('vn-captions-list').children.length, 2);
     frame.trigger('load');
     assert.equal(posts.length, 0);
     const first = challenges[0];
     assert.equal(first.origin, 'http://127.0.0.1:5173');
-    first.port.reply({ type: 'WORKSPACE_READY', url: first.message.url + '&different=true' });
+    assert.deepEqual(Object.keys(first.message), ['type']);
+    assert.equal(first.message.type, 'KEYLEAF_WORKSPACE_CONNECT');
+    const local = frame.getAttribute('src');
+    first.port.reply({ type: 'WORKSPACE_READY', url: local + '&different=true' });
     assert.equal(posts.length, 0);
-    first.port.reply({ type: 'WORKSPACE_READY', url: first.message.url });
+    disconnect();
+    tick(1000);
+    receive({ type: 'MEET_STATE', callStatus: status, captionGeneration: 1, captions: [history] });
+    for (let i = 0; i < 8; i += 1) tick(1500);
+    assert.equal(node('vn-workspace-connection').hidden, false);
+    assert.equal(challenges.length, 9);
+    tick(10000);
+    first.port.reply({ type: 'WORKSPACE_READY', url: local });
+    assert.equal(posts.length, 0, 'A response from an expired connection cannot release the queue');
+    challenges.at(-1).port.reply({ type: 'WORKSPACE_READY', url: local });
+    assert.equal(node('vn-workspace-connection').hidden, true);
     assert.deepEqual(posts.map((entry) => entry.type), ['MEET_CALL_STATUS', 'MEET_CAPTION_LINE']);
     assert.equal(posts[1].line.text, 'New live line');
 
@@ -917,6 +1016,7 @@ async function main() {
     assert.equal(timers.length, previousTimers + 1);
     assert.equal(approval.disabled, true);
     assert.equal(node('vn-approval-address').textContent, remote);
+    assert.equal(node('vn-approval-origin').textContent, new URL(remote).origin);
     assert.equal(frame.getAttribute('src'), undefined);
     assert.equal(frame.getAttribute('allow'), undefined);
     approval.trigger('click', { isTrusted: true });
@@ -932,10 +1032,16 @@ async function main() {
     assert.equal(frame.getAttribute('src'), remote + '&live=1&meet=1');
     frame.trigger('load');
     const second = challenges.at(-1);
-    second.port.reply({ type: 'WORKSPACE_READY', url: second.message.url });
+    receive(line('before-clear', 'Discard when a newer clear is found'));
+    disconnect();
+    tick(1000);
+    receive({ type: 'MEET_STATE', callStatus: status, captionGeneration: 2, captions: [] });
+    second.port.reply({ type: 'WORKSPACE_READY', url: frame.getAttribute('src') });
     assert.equal(posts.some((entry) => entry.line?.lineId === 'private'), false);
+    assert.equal(posts.some((entry) => entry.line?.lineId === 'before-clear'), false);
+    receive(line('after-clear', 'Only current generation is visible'));
     receive({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId: 6 } });
-    assert.equal(node('vn-captions-list').children.length, 3);
+    assert.equal(node('vn-captions-list').children.length, 1);
     receive({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId } });
     assert.equal(node('vn-captions-list').children.length, 0);
   });

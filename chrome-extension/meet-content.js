@@ -266,7 +266,9 @@
 
   function startMeetCompanion() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (document.getElementById(ROOT_ID)) return;
+    if (globalThis.__KeyleafMeetMounted) return;
+    globalThis.__KeyleafMeetMounted = true;
+    document.getElementById(ROOT_ID)?.remove();
 
     const chromeApi = globalThis.chrome;
     const turnIdMap = new WeakMap();
@@ -639,6 +641,11 @@
 
     window.addEventListener('popstate', syncSessionVisibility);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSessionVisibility(); });
+    chromeApi?.runtime?.onMessage?.addListener((message, sender) => {
+      if (message?.type === 'REFRESH_MEET_CALL_STATUS' && sender.id === chromeApi.runtime.id && !sender.tab) {
+        syncSessionVisibility();
+      }
+    });
     applyPosition(posTop, posRight);
     syncSessionVisibility();
     scanCaptionsNow();

@@ -25,7 +25,7 @@ bun run --cwd web-canvas dev
 2. Open Keyleaf from Chrome's toolbar. In Google Meet, **Take Notes** in the meeting also opens it.
 3. Turn on live captions in your meeting. In Zoom Web, **View Full Transcript** provides speaker names when available. The side panel uses a generic speaker label when the meeting does not expose a name.
 4. To read and copy captions without opening the workspace or using a microphone, choose **Workspace settings → Captions Only**.
-5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed address with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. The web workspace must confirm the connection before it receives meeting events. Use **Open in Tab** for PDF printing or if the site blocks embedding.
+5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed address with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. Use a Keyleaf web build that supports workspace confirmation. Until the page confirms its address, captions stay in the extension panel. Use **Open in Tab** for PDF printing or if the site blocks embedding.
 
 ---
 
@@ -50,7 +50,7 @@ bun run --cwd web-canvas dev
 2. Nhấn biểu tượng Keyleaf trên Chrome. Trong Google Meet, có thể dùng nút **Take Notes** trong cuộc họp.
 3. Bật phụ đề trực tiếp trên nền tảng họp. Với Zoom Web, **View Full Transcript** thường cung cấp tên người nói đầy đủ hơn.
 4. Chọn **Workspace settings → Captions Only** để xem và sao chép phụ đề mà không mở trang ghi chú hay dùng micro.
-5. Keyleaf dùng `http://127.0.0.1:5173` theo mặc định. Khi đổi địa chỉ trong **Workspace settings**, kiểm tra địa chỉ hiển thị và chọn **Trust This Address** trên từng thiết bị trước khi gửi phụ đề. Xóa ô địa chỉ rồi lưu để quay lại mặc định. Trang web cần xác nhận kết nối trước khi nhận phụ đề. Chọn **Open in Tab** để in PDF hoặc khi trang web chặn mở trong tiện ích.
+5. Keyleaf dùng `http://127.0.0.1:5173` theo mặc định. Khi đổi địa chỉ trong **Workspace settings**, kiểm tra địa chỉ hiển thị và chọn **Trust This Address** trên từng thiết bị trước khi gửi phụ đề. Xóa ô địa chỉ rồi lưu để quay lại mặc định. Dùng phiên bản web Keyleaf hỗ trợ xác nhận địa chỉ. Phụ đề vẫn hiển thị trong tiện ích trong lúc trang web xác nhận. Chọn **Open in Tab** để in PDF hoặc khi trang web chặn mở trong tiện ích.
 
 ---
 

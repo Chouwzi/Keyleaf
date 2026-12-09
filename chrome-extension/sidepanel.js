@@ -101,6 +101,7 @@
     const approvalCard = document.getElementById('vn-workspace-approval');
     const approvalBtn = document.getElementById('vn-approve-workspace');
     const approvalAddress = document.getElementById('vn-approval-address');
+    const approvalOrigin = document.getElementById('vn-approval-origin');
     const connectionNotice = document.getElementById('vn-workspace-connection');
 
     let currentTheme =
@@ -123,6 +124,7 @@
     let workspaceAddress = null;
     let savingPreferences = false;
     let callStatus = null;
+    let captionGeneration;
     const panelWindow = Promise.resolve(chromeApi?.windows?.getCurrent()).then((current) => current?.id ?? null).catch(() => null);
     let drawerOpen = false;
     let autoOpenedOnFirstCaption = false;
@@ -286,7 +288,6 @@
 
     function clearRenderedCaptions() {
       captionsById.clear();
-      pendingWorkspaceCaptions.clear();
       for (const node of captionDomNodes.values()) {
         node.remove();
       }
@@ -380,6 +381,7 @@
 
     function renderApprovalAddress(address) {
       if (approvalAddress) approvalAddress.textContent = address;
+      if (approvalOrigin) approvalOrigin.textContent = address ? target.origin : '';
       if (!approvalBtn || (approvalBtn.dataset.address ?? '') === address) return;
       clearTimeout(approvalDelay);
       approvalDelay = undefined;
@@ -487,10 +489,8 @@
     function connectWorkspaceFrame(version, attempts = 0) {
       if (version !== connectionVersion || !workspaceConnected) return;
       clearWorkspaceHandshake();
-      if (attempts >= 8) {
-        if (connectionNotice) connectionNotice.hidden = false;
-        return;
-      }
+      const slowRetry = attempts >= 8;
+      if (slowRetry && connectionNotice) connectionNotice.hidden = false;
       const channel = new MessageChannel();
       workspaceChannel = channel.port1;
       const expectedUrl = target.url;
@@ -505,11 +505,11 @@
         pendingWorkspaceCaptions.clear();
       };
       try {
-        frameEl.contentWindow.postMessage({ type: 'KEYLEAF_WORKSPACE_CONNECT', url: expectedUrl }, target.origin, [channel.port2]);
+        frameEl.contentWindow.postMessage({ type: 'KEYLEAF_WORKSPACE_CONNECT' }, target.origin, [channel.port2]);
       } catch {
         channel.port2.close();
       }
-      handshakeTimer = setTimeout(() => connectWorkspaceFrame(version, attempts + 1), 1500);
+      handshakeTimer = setTimeout(() => connectWorkspaceFrame(version, attempts + 1), slowRetry ? 10_000 : 1500);
     }
 
     frameEl?.addEventListener('load', () => {
@@ -566,6 +566,7 @@
 
     if (clearCaptionsBtn) {
       clearCaptionsBtn.addEventListener('click', () => {
+        pendingWorkspaceCaptions.clear();
         clearRenderedCaptions();
         if (chromeApi && chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
           void panelWindow.then((windowId) => chromeApi.runtime.sendMessage({ type: 'CLEAR_MEET_CAPTIONS', windowId })).catch(() => {});
@@ -593,6 +594,8 @@
           updateStatus(message.callStatus);
           break;
         case 'MEET_CAPTIONS_CLEARED':
+          captionGeneration = message.captionGeneration;
+          pendingWorkspaceCaptions.clear();
           clearRenderedCaptions();
           break;
       }
@@ -603,8 +606,19 @@
       port.onMessage.addListener((message) => {
         if (message?.callStatus?.windowId !== windowId) return;
         if (message.type === 'MEET_STATE') {
+          // A reconnect refreshes the drawer, but only a new meeting or clear discards queued lines.
+          if (captionGeneration !== undefined && captionGeneration !== message.captionGeneration) {
+            pendingWorkspaceCaptions.clear();
+          }
+          captionGeneration = message.captionGeneration;
           clearRenderedCaptions();
-          for (const line of message.captions) renderOrUpdateCaptionLine(line, false);
+          for (const line of message.captions) {
+            const pending = pendingWorkspaceCaptions.get(line.lineId);
+            if (pending && (line.updatedAtMs ?? line.timestampMs) >= (pending.updatedAtMs ?? pending.timestampMs)) {
+              pendingWorkspaceCaptions.set(line.lineId, line);
+            }
+            renderOrUpdateCaptionLine(line, false);
+          }
           if (captionsListEl) captionsListEl.scrollTop = captionsListEl.scrollHeight;
           updateStatus(message.callStatus);
           return;

@@ -20,6 +20,14 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
 
   const POSITION_KEY = 'keyleaf_meet_pill_pos_v1';
   const LEGACY_POSITION_KEY = 'voicenote_meet_pill_pos_v1';
+  const MEETING_SCRIPTS = [
+    { id: 'keyleaf-google-meet', matches: ['https://meet.google.com/*'], js: ['meet-content.js'], css: ['meet-content.css'] },
+    {
+      id: 'keyleaf-zoom-teams',
+      matches: ['https://*.zoom.us/wc/*', 'https://teams.microsoft.com/*', 'https://teams.live.com/*', 'https://teams.cloud.microsoft/*'],
+      js: ['meeting-captions.js'],
+    },
+  ];
 
   function providerFromSender(sender, endingCall) {
     if (sender?.frameId !== 0 || !Number.isInteger(sender.tab?.id) ||
@@ -46,7 +54,7 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
         inCall: false, captionsEnabled: false, panelOpened: false, callCode: '', callTitle: '',
         provider: 'meet', tabId: null, windowId, updatedAt: 0,
       },
-      captions: [],
+      captions: [], captionGeneration: 0,
     };
   }
 
@@ -58,15 +66,21 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
     const syncStorage = chromeApi?.storage?.sync;
     let hydration;
     let protectedStorage;
+    let meetingScriptSetup;
     let workspaceTasks = Promise.resolve();
 
+    async function restrictStorage(area) {
+      await area.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    }
+
     function protectWorkspaceStorage() {
-      protectedStorage ??= Promise.resolve().then(() => Promise.all([
-        localStorage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
-        syncStorage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
-      ])).catch((error) => {
+      protectedStorage ??= Promise.allSettled([
+        restrictStorage(localStorage),
+        restrictStorage(syncStorage),
+      ]).then((results) => {
+        if (results.every(({ status }) => status === 'fulfilled')) return;
         protectedStorage = undefined;
-        throw error;
+        throw new Error('Could not restrict workspace storage');
       });
       return protectedStorage;
     }
@@ -80,6 +94,30 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
       return pending;
     }
 
+    async function enableMeetingScripts() {
+      await protectWorkspaceStorage();
+      const ids = MEETING_SCRIPTS.map(({ id }) => id);
+      const existing = await chromeApi.scripting.getRegisteredContentScripts({ ids });
+      const missing = MEETING_SCRIPTS.filter(({ id }) => !existing.some((script) => script.id === id));
+      if (!missing.length) return;
+      await chromeApi.scripting.registerContentScripts(missing.map((script) => ({
+        ...script, persistAcrossSessions: false, runAt: 'document_idle',
+      })));
+      for (const { matches, css, js } of missing) {
+        // Restored tabs can finish loading before registration completes.
+        const tabs = await chromeApi.tabs.query({ url: matches });
+        await Promise.allSettled(tabs.map(async ({ id: tabId }) => {
+          const target = { tabId };
+          if (css) await chromeApi.scripting.insertCSS({ target, files: css });
+          await chromeApi.scripting.executeScript({ target, files: js });
+        }));
+      }
+    }
+
+    function startMeetingScripts() {
+      meetingScriptSetup ??= enableMeetingScripts().catch(() => { meetingScriptSetup = undefined; });
+    }
+
     async function revokeMismatchedApproval(address) {
       const saved = await localStorage.get(WORKSPACE_TRUST_KEY);
       const approvedAddress = saved[WORKSPACE_TRUST_KEY] ?? null;
@@ -89,6 +127,7 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
     }
 
     async function readWorkspaceSettings() {
+      startMeetingScripts();
       const saved = await syncStorage.get(WORKSPACE_PREFERENCES_KEY);
       const preferences = readWorkspacePreferences(saved[WORKSPACE_PREFERENCES_KEY]);
       const approvedAddress = await revokeMismatchedApproval(preferences.url);
@@ -129,6 +168,7 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
           const state = emptyWindowState(windowId);
           state.callStatus = { ...state.callStatus, ...entry.callStatus };
           state.captions = Array.isArray(entry.captions) ? entry.captions.slice(-MAX_CAPTION_HISTORY) : [];
+          if (Number.isSafeInteger(entry.captionGeneration)) state.captionGeneration = entry.captionGeneration;
           states.set(windowId, state);
         }
         if (!Array.isArray(saved.windows)) persistSnapshot();
@@ -138,9 +178,10 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
     }
 
     function persistSnapshot() {
-      const windows = Array.from(states.values(), ({ callStatus, captions }) => ({
+      const windows = Array.from(states.values(), ({ callStatus, captions, captionGeneration }) => ({
         callStatus: { ...callStatus },
         captions: captions.slice(-MAX_CAPTION_HISTORY),
+        captionGeneration,
       }));
       void sessionStorage?.set({ [SESSION_STORAGE_KEY]: { windows } }).catch(() => {});
     }
@@ -160,7 +201,7 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
 
     function snapshot(windowId) {
       const state = states.get(windowId) ?? emptyWindowState(windowId);
-      return { callStatus: { ...state.callStatus }, captions: state.captions.slice() };
+      return { callStatus: { ...state.callStatus }, captions: state.captions.slice(), captionGeneration: state.captionGeneration };
     }
 
     function connectPanel(port) {
@@ -186,7 +227,12 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
 
     function clearCaptions(state) {
       state.captions = [];
-      broadcast({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId: state.callStatus.windowId } });
+      state.captionGeneration += 1;
+      broadcast({
+        type: 'MEET_CAPTIONS_CLEARED',
+        callStatus: { windowId: state.callStatus.windowId },
+        captionGeneration: state.captionGeneration,
+      });
     }
 
     function updateMeeting(state, message, sender, provider, openPanel) {
@@ -367,9 +413,15 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
     }
 
     function configureExtension() {
+      // Schedule both restrictions before starting any asynchronous settings work.
+      void protectWorkspaceStorage().catch(() => {});
+      startMeetingScripts();
       void chromeApi?.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
       void enqueueWorkspaceTask(readWorkspaceSettings).catch(() => {});
+    }
 
+    function refreshMeetingTab(tabId) {
+      void chromeApi?.tabs?.sendMessage?.(tabId, { type: 'REFRESH_MEET_CALL_STATUS' }, { frameId: 0 }).catch(() => {});
     }
 
     function install() {
@@ -396,6 +448,8 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
       };
       chromeApi?.tabs?.onRemoved?.addListener(endMeeting);
       chromeApi?.tabs?.onDetached?.addListener(endMeeting);
+      chromeApi?.tabs?.onAttached?.addListener(refreshMeetingTab);
+      chromeApi?.tabs?.onActivated?.addListener(({ tabId }) => refreshMeetingTab(tabId));
       chromeApi?.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
         if (changeInfo.status === 'loading') endMeeting(tabId, tab);
       });
@@ -411,6 +465,7 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
 
   if (typeof globalThis !== 'undefined') {
     globalThis.__KeyleafCreateBackgroundController = createBackgroundController;
+    globalThis.__KeyleafMeetingScripts = MEETING_SCRIPTS;
     if (globalThis.chrome?.runtime) createBackgroundController(globalThis.chrome).install();
   }
 })();

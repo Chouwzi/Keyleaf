@@ -20,9 +20,13 @@
     },
   };
 
+  function isZoomHost(hostname) {
+    return hostname === 'zoom.us' || hostname.endsWith('.zoom.us');
+  }
+
   function identifyPlatform(location) {
     const { hostname, pathname } = location;
-    if ((hostname === 'zoom.us' || hostname.endsWith('.zoom.us')) && /^\/wc\/(?:join\/)?\d+(?:\/|$)/.test(pathname)) return 'zoom';
+    if (isZoomHost(hostname) && /^\/wc\/(?:join\/)?\d+(?:\/|$)/.test(pathname)) return 'zoom';
     if (['teams.microsoft.com', 'teams.live.com', 'teams.cloud.microsoft'].includes(hostname)) return 'teams';
     return null;
   }
@@ -146,26 +150,38 @@
       lastHref = location.href;
       scan();
     }, 1000);
-    const onVisibility = () => {
-      if (doc.hidden) return;
+    const refresh = () => {
       previousStatus = '';
       scan();
     };
+    const onVisibility = () => { if (!doc.hidden) refresh(); };
     doc.addEventListener?.('visibilitychange', onVisibility);
     scan();
-    return () => {
+    const stop = () => {
       observer.disconnect();
       clearTimeout(timer);
       clearInterval(routeTimer);
       doc.removeEventListener?.('visibilitychange', onVisibility);
     };
+    return { stop, refresh };
   }
 
   globalThis.__KeyleafMeetingReaders = { identifyPlatform, readMeeting, observeMeeting };
-  if (typeof document !== 'undefined' && globalThis.chrome?.runtime?.sendMessage) {
-    const stop = observeMeeting(document, location, (data) => {
+  if (typeof document !== 'undefined' && globalThis.chrome?.runtime?.sendMessage &&
+      !globalThis.__KeyleafMeetingMounted && (identifyPlatform(location) ||
+        (isZoomHost(location.hostname) && location.pathname.startsWith('/wc/')))) {
+    globalThis.__KeyleafMeetingMounted = true;
+    const { stop, refresh } = observeMeeting(document, location, (data) => {
       try { chrome.runtime.sendMessage(data).catch(() => {}); } catch { /* Extension reloaded. */ }
     }, MutationObserver);
-    window.addEventListener('pagehide', (event) => { if (!event.persisted) stop(); });
+    const onMeetingRefresh = (message, sender) => {
+      if (message?.type === 'REFRESH_MEET_CALL_STATUS' && sender.id === chrome.runtime.id && !sender.tab) refresh();
+    };
+    chrome.runtime.onMessage.addListener(onMeetingRefresh);
+    window.addEventListener('pagehide', (event) => {
+      if (event.persisted) return;
+      chrome.runtime.onMessage.removeListener(onMeetingRefresh);
+      stop();
+    });
   }
 })();

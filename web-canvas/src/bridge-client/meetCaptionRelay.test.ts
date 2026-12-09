@@ -59,21 +59,22 @@ it('confirms only the configured document for a trusted extension parent and rep
   const observe = vi.fn();
   const receive = vi.fn();
   const detachObserver = subscribeToMeetingWorkspace(win, origins, observe);
-  function send(url: string, origin = PINNED_MEET_EXTENSION_ORIGIN, source = parent) {
+  function send(url?: string, origin = PINNED_MEET_EXTENSION_ORIGIN, source = parent) {
     const port = { onmessage: null as null | ((event: { data: unknown }) => void), postMessage: vi.fn(), close: vi.fn() };
-    const event = { source, origin, data: { type: 'KEYLEAF_WORKSPACE_CONNECT', url }, ports: [port] };
+    const data = url === undefined ? { type: 'KEYLEAF_WORKSPACE_CONNECT' } : { type: 'KEYLEAF_WORKSPACE_CONNECT', url };
+    const event = { source, origin, data, ports: [port] };
     for (const listener of listeners) listener(event as unknown as MessageEvent);
     return port;
   }
 
-  expect(send(href).postMessage).not.toHaveBeenCalled();
+  expect(send().postMessage).not.toHaveBeenCalled();
   const detachReceiver = subscribeToMeetingWorkspace(win, origins, receive, true);
   expect(send(href, 'https://not-the-extension.test').postMessage).not.toHaveBeenCalled();
   expect(send(href, PINNED_MEET_EXTENSION_ORIGIN, {} as Window).postMessage).not.toHaveBeenCalled();
   const wrongPath = send(href.replace('/notes?', '/other?'));
   expect(wrongPath.postMessage).not.toHaveBeenCalled();
   expect(wrongPath.close).toHaveBeenCalledOnce();
-  const first = send(href);
+  const first = send();
   expect(first.postMessage).toHaveBeenCalledWith({ type: 'WORKSPACE_READY', url: href });
   const status = { source: 'keyleaf-meet-extension', type: 'MEET_CALL_STATUS', callStatus: { inCall: true } };
   first.onmessage?.({ data: status });
@@ -83,6 +84,7 @@ it('confirms only the configured document for a trusted extension parent and rep
   const detachLate = subscribeToMeetingWorkspace(win, origins, late);
   expect(late).toHaveBeenCalledOnce();
   const second = send(href);
+  expect(second.postMessage).toHaveBeenCalledWith({ type: 'WORKSPACE_READY', url: href });
   expect(first.close).toHaveBeenCalledOnce();
   first.onmessage?.({ data: status });
   expect(receive).toHaveBeenCalledOnce();
