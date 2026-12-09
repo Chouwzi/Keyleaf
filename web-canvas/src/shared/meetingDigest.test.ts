@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { Lecture, NoteBlock } from '../bridge-client/types';
+import type { NoteBlock } from '../bridge-client/types';
+import { makeLectureFixture, makeNoteBlock } from './noteTestFixtures';
 import {
   buildMeetingDigest,
   formatMeetingChatRecap,
@@ -9,41 +10,10 @@ import {
   MEETING_DIGEST_HEADINGS,
 } from './noteFormatting';
 
-const lecture: Lecture = {
-  id: 'lecture',
-  courseId: 'course',
-  title: 'Họp kế hoạch quý 3',
-  startedAt: 1,
-  endedAt: 2,
-  durationMs: 1000,
-  audioPath: '',
-  status: 'COMPLETED',
-};
+const lecture = makeLectureFixture('Họp kế hoạch quý 3');
 
-let seq = 0;
-
-function block(
-  type: NoteBlock['type'],
-  contentMd: string,
-  options: { startMs?: number; status?: NoteBlock['status'] } = {},
-): NoteBlock {
-  seq += 1;
-  return {
-    id: `b${seq}`,
-    sortKey: `a${seq}`,
-    lectureId: lecture.id,
-    type,
-    contentMd,
-    status: options.status ?? 'stable',
-    codeLang: null,
-    calloutKind: null,
-    audioStartMs: options.startMs ?? 0,
-    audioEndMs: (options.startMs ?? 0) + 1000,
-    supersededBy: null,
-    revision: 1,
-    updatedAt: 1,
-  };
-}
+const block = (type: NoteBlock['type'], contentMd: string, options?: Parameters<typeof makeNoteBlock>[2]) =>
+  makeNoteBlock(type, contentMd, options);
 
 const meetingNotes = (): NoteBlock[] => [
   block('h2', '## Đã chốt'),

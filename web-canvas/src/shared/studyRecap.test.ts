@@ -1,46 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { Lecture, NoteBlock } from '../bridge-client/types';
+import type { NoteBlock } from '../bridge-client/types';
+import { makeNoteBlock } from './noteTestFixtures';
 import {
   hasStudyRecapContent,
   parseStudyRecapFromBlocks,
   STUDY_RECAP_SECTION_TITLES,
 } from './noteFormatting';
 
-const lecture: Lecture = {
-  id: 'lecture',
-  courseId: 'course',
-  title: 'Toán rời rạc',
-  startedAt: 1,
-  endedAt: 2,
-  durationMs: 1000,
-  audioPath: '',
-  status: 'COMPLETED',
-};
-
-let seq = 0;
-
-function block(
-  type: NoteBlock['type'],
-  contentMd: string,
-  options: { startMs?: number; status?: NoteBlock['status'] } = {},
-): NoteBlock {
-  seq += 1;
-  return {
-    id: `b${seq}`,
-    sortKey: `a${seq}`,
-    lectureId: lecture.id,
-    type,
-    contentMd,
-    status: options.status ?? 'stable',
-    codeLang: null,
-    calloutKind: null,
-    audioStartMs: options.startMs ?? 0,
-    audioEndMs: (options.startMs ?? 0) + 1000,
-    supersededBy: null,
-    revision: 1,
-    updatedAt: 1,
-  };
-}
+const block = (type: NoteBlock['type'], contentMd: string, options?: Parameters<typeof makeNoteBlock>[2]) =>
+  makeNoteBlock(type, contentMd, options);
 
 const recapNotes = (): NoteBlock[] => [
   block('h2', '## Ôn tập sau giờ giảng'),
@@ -104,24 +72,22 @@ describe('study recap — parsing the three parts out of the note', () => {
     expect(recap.missed).toHaveLength(0);
   });
 
-  it('requires section titles to come after the recap root heading', () => {
-    const recap = parseStudyRecapFromBlocks([
+  it('only trusts section titles that come after the recap root heading', () => {
+    // A lone sub-heading before the anchor must not open a section.
+    const orphan = parseStudyRecapFromBlocks([
       block('h3', '### Chưa hiểu — cần giải thích'),
       block('bullet', '- [01:00] Đứng trước tiêu đề recap'),
     ]);
+    expect(orphan.found).toBe(false);
+    expect(orphan.missed).toHaveLength(0);
 
-    expect(recap.found).toBe(false);
-    expect(recap.missed).toHaveLength(0);
-  });
-
-  it('parses heading variants with or without the trailing sub-title', () => {
-    const recap = parseStudyRecapFromBlocks([
+    // Once the anchor is present, the same sub-heading is read normally.
+    const anchored = parseStudyRecapFromBlocks([
       block('h2', '## Ôn tập sau giờ giảng'),
       block('h3', '### Ý dễ ra thi'),
       block('bullet', '- [01:00] Điểm nhấn'),
     ]);
-
-    expect(recap.exam).toHaveLength(1);
+    expect(anchored.exam).toHaveLength(1);
     expect(STUDY_RECAP_SECTION_TITLES.root).toBe('Ôn tập sau giờ giảng');
   });
 });
