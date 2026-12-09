@@ -794,7 +794,7 @@ function WorkspaceShellInner() {
             pushToast({
               id: 'recording-status',
               kind: 'error',
-              title: 'Could not start recording',
+              title: 'Recording could not start',
               description: sanitizePlainError(
                 reply.error?.userMessage,
                 'Could not start recording right now.',
@@ -815,7 +815,7 @@ function WorkspaceShellInner() {
           pushToast({
             id: 'recording-status',
             kind: 'error',
-            title: 'Could not start recording',
+            title: 'Recording could not start',
             description: sanitizePlainError(
               err instanceof Error ? err.message : undefined,
               'Could not start recording right now.',

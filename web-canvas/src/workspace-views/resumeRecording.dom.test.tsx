@@ -1519,7 +1519,7 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       );
     });
 
-    it('surfaces Could not start recording error toast when capture.start fails', async () => {
+    it('surfaces Recording could not start error toast when capture.start fails', async () => {
       const { el, sent } = mountWorkspaceShell({
         lecture: COMPLETED_LECTURE,
         onStart: (frame, emit) => {
@@ -1544,7 +1544,7 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(sent.filter((f) => f.op === 'capture.start')).toHaveLength(1);
       const errorToast = el.querySelector('[data-toast-kind="error"]') as HTMLElement | null;
       expect(errorToast).not.toBeNull();
-      expect(errorToast!.textContent).toContain('Could not start recording');
+      expect(errorToast!.textContent).toContain('Recording could not start');
       expect(el.textContent).not.toContain('Recording started');
     });
   });

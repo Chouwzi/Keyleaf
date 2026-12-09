@@ -619,16 +619,17 @@ function resolvePlaybackAudioContextCtor(): typeof AudioContext | undefined {
   return typeof AudioContext !== 'undefined' ? AudioContext : undefined;
 }
 
+async function closeAudioContextAsync(ctx: AudioContext): Promise<void> {
+  try {
+    await ctx.close();
+  } catch {
+    // Ignore audio context close errors during teardown
+  }
+}
+
 function closeAudioContextQuietly(ctx: AudioContext | null): void {
   if (!ctx) return;
-  try {
-    const res = ctx.close();
-    if (res && typeof (res as Promise<unknown>).catch === 'function') {
-      void res.catch(() => undefined);
-    }
-  } catch {
-    // Ignore close errors
-  }
+  void closeAudioContextAsync(ctx);
 }
 
 export class PcAudioPlayerController {
