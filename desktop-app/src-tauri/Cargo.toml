@@ -1,0 +1,25 @@
+[package]
+name = "keyleaf-desktop"
+version = "1.5.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[[bin]]
+name = "keyleaf"
+path = "src/main.rs"
+
+[features]
+default = ["direct-updater"]
+direct-updater = ["desktop-shell/direct-updater"]
+
+[dependencies]
+desktop-core = { path = "../crates/desktop-core" }
+desktop-shell = { path = "../crates/desktop-shell", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+

@@ -17,7 +17,8 @@
         "height": 820,
         "minWidth": 780,
         "minHeight": 600,
-        "resizable": true
+        "resizable": true,
+        "create": false
       }
     ],
     "security": {
@@ -28,6 +29,12 @@
   "bundle": {
     "active": true,
     "targets": ["dmg", "nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
     "macOS": {
       "minimumSystemVersion": "14.2",
       "entitlements": "Entitlements.plist",
