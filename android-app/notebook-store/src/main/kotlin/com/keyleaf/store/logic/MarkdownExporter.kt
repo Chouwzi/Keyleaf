@@ -9,9 +9,10 @@ import java.util.Locale
 internal object MarkdownExporter {
     private const val MAX_LIST_NESTING_DEPTH = 6
     private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
+    private val LINE_SPLIT_REGEX = Regex("\\r?\\n")
     private val NEWLINE_RUN_REGEX = Regex("\\r?\\n+")
-    private val ORDERED_MARKER_REGEX = Regex("^(\\d+)[.)]\\s+(.*)$")
-    private val BULLET_MARKER_REGEX = Regex("^[-*•]\\s+(.*)$")
+    private val ORDERED_MARKER_PREFIX_REGEX = Regex("^(\\d+)[.)][ \\t]")
+    private val BULLET_MARKER_PREFIX_REGEX = Regex("^[-*•][ \\t]")
 
     private enum class ListKind {
         BULLET,
@@ -155,7 +156,7 @@ internal object MarkdownExporter {
     private fun parseMarkdownListTree(contentMd: String, defaultKind: ListKind): ParsedListTree {
         val root = ParsedListTree(kind = defaultKind)
         val nonBlank = contentMd
-            .split(Regex("\\r?\\n"))
+            .split(LINE_SPLIT_REGEX)
             .mapNotNull { line ->
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) null else measureIndent(line) to trimmed
@@ -168,8 +169,8 @@ internal object MarkdownExporter {
 
         for ((rawIndent, trimmed) in nonBlank) {
             val indent = (rawIndent - baseIndent).coerceAtLeast(0)
-            val orderedMatch = ORDERED_MARKER_REGEX.matchEntire(trimmed)
-            val bulletMatch = if (orderedMatch == null) BULLET_MARKER_REGEX.matchEntire(trimmed) else null
+            val orderedMatch = ORDERED_MARKER_PREFIX_REGEX.find(trimmed)
+            val bulletMatch = if (orderedMatch == null) BULLET_MARKER_PREFIX_REGEX.find(trimmed) else null
 
             val parsedKind: ListKind?
             val parsedNum: Int?
@@ -180,7 +181,7 @@ internal object MarkdownExporter {
                     if (candidateNum != null && candidateNum in 1..1_000_000) {
                         parsedKind = ListKind.NUMBERED
                         parsedNum = candidateNum
-                        text = orderedMatch.groupValues[2]
+                        text = trimmed.substring(orderedMatch.value.length).trimStart()
                     } else {
                         parsedKind = null
                         parsedNum = null
@@ -190,7 +191,7 @@ internal object MarkdownExporter {
                 bulletMatch != null -> {
                     parsedKind = ListKind.BULLET
                     parsedNum = null
-                    text = bulletMatch.groupValues[1]
+                    text = trimmed.substring(bulletMatch.value.length).trimStart()
                 }
                 else -> {
                     parsedKind = null

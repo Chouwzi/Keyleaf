@@ -310,14 +310,17 @@ class AntiFlickerGatekeeper {
     ): Pair<BlockType, String> {
         val trimmed = contentMd.trim()
         if (type == BlockType.PARAGRAPH && !contentMd.contains('\n')) {
-            val match = SINGLE_LINE_HEADING_REGEX.matchEntire(trimmed)
+            val match = SINGLE_LINE_HEADING_PREFIX_REGEX.find(trimmed)
             if (match != null) {
-                val promoted = when (match.groupValues[1].length) {
-                    1 -> BlockType.H1
-                    2 -> BlockType.H2
-                    else -> BlockType.H3
+                val title = trimmed.substring(match.value.length).trim()
+                if (title.isNotEmpty()) {
+                    val promoted = when (match.groupValues[1].length) {
+                        1 -> BlockType.H1
+                        2 -> BlockType.H2
+                        else -> BlockType.H3
+                    }
+                    return promoted to title
                 }
-                return promoted to match.groupValues[2].trim()
             }
         }
         if (isHeadingType(type)) {
@@ -402,7 +405,7 @@ class AntiFlickerGatekeeper {
     }
 
     private fun countTopLevelListItems(contentMd: String): Int {
-        val nonBlank = contentMd.split(Regex("\\r?\\n")).filter { it.isNotBlank() }
+        val nonBlank = contentMd.split(LINE_SPLIT_REGEX).filter { it.isNotBlank() }
         if (nonBlank.isEmpty()) return 0
         val minIndent = nonBlank.minOf { line ->
             var n = 0
@@ -429,8 +432,8 @@ class AntiFlickerGatekeeper {
     }
 
     private fun parseFirstOrderedNumber(contentMd: String): Int? {
-        val firstLine = contentMd.split(Regex("\\r?\\n")).firstOrNull { it.isNotBlank() }?.trim() ?: return null
-        val match = ORDERED_PREFIX_REGEX.matchEntire(firstLine) ?: return null
+        val firstLine = contentMd.split(LINE_SPLIT_REGEX).firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        val match = ORDERED_PREFIX_REGEX.find(firstLine) ?: return null
         return match.groupValues[1].toIntOrNull()?.takeIf { it in 1..1_000_000 }
     }
 
@@ -1015,9 +1018,10 @@ class AntiFlickerGatekeeper {
         const val NUMBERED_MERGE_GAP_MS = 20_000L
 
         private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
+        private val LINE_SPLIT_REGEX = Regex("\\r?\\n")
         private val NEWLINE_RUN_REGEX = Regex("\\r?\\n+")
-        private val SINGLE_LINE_HEADING_REGEX = Regex("^(#{1,3})\\s+(.+)$")
-        private val ORDERED_PREFIX_REGEX = Regex("^(\\d+)[.)]\\s+.*$")
+        private val SINGLE_LINE_HEADING_PREFIX_REGEX = Regex("^(#{1,3})[ \\t]")
+        private val ORDERED_PREFIX_REGEX = Regex("^(\\d+)[.)][ \\t]")
 
         private val MULTI_CHAR_OPERATORS = setOf(
             "<=", ">=", "==", "!=", "->", "=>", "::", "&&", "||", "<<", ">>", "++", "--", "+=", "-=", "*=", "/="

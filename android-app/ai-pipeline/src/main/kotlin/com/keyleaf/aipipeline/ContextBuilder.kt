@@ -289,7 +289,7 @@ $hintSection""".trimIndent()
         const val MAX_OUTLINE_CHARS = 900
         const val MAX_SINGLE_TRANSCRIPT_CHARS = 300
         const val BLOCKS_SINCE_HEADING_THRESHOLD = 5
-        private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}\\s+")
+        private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
 
         internal fun isOpenConstruct(block: NoteBlock): Boolean {
             val text = block.contentMd

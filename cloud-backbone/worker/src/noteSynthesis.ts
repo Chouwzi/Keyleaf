@@ -197,8 +197,8 @@ function hasRiffWaveHeader(bytes: Uint8Array): boolean {
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
 const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
-const SINGLE_LINE_HEADING_RE = /^(#{1,3})\s+(.+)$/;
-const ORDERED_LINE_RE = /^(\d+)[.)]\s+.*$/;
+const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
+const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)][ \t]/;
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
@@ -251,7 +251,7 @@ function parseFirstOrderedNumber(contentMd: string): number | null {
     .find((line) => line.trim().length > 0)
     ?.trim();
   if (!firstLine) return null;
-  const match = ORDERED_LINE_RE.exec(firstLine);
+  const match = ORDERED_LINE_PREFIX_RE.exec(firstLine);
   if (!match?.[1]) return null;
   const parsed = Number.parseInt(match[1], 10);
   return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1_000_000 ? parsed : null;
@@ -370,10 +370,14 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
 
   let contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
   if (type === 'paragraph' && !contentMd.includes('\n')) {
-    const headingMatch = SINGLE_LINE_HEADING_RE.exec(contentMd.trim());
-    if (headingMatch?.[1] && headingMatch[2]) {
-      type = headingMatch[1].length === 1 ? 'h1' : headingMatch[1].length === 2 ? 'h2' : 'h3';
-      contentMd = headingMatch[2].trim();
+    const trimmed = contentMd.trim();
+    const headingMatch = SINGLE_LINE_HEADING_PREFIX_RE.exec(trimmed);
+    if (headingMatch?.[1]) {
+      const title = trimmed.slice(headingMatch[0].length).trim();
+      if (title.length > 0) {
+        type = headingMatch[1].length === 1 ? 'h1' : headingMatch[1].length === 2 ? 'h2' : 'h3';
+        contentMd = title;
+      }
     }
   } else if (isHeadingBlockType(type)) {
     contentMd = stripHeadingPrefix(contentMd);
@@ -436,7 +440,7 @@ export function sanitizeAiMutations(
 } {
   const mutations: SanitizedBlockMutation[] = [];
   const skippedLocked = new Set<string>();
-  const absorbedBlockIdMap: Record<string, string> = {};
+  const absorbedBlockIdMap: Record<string, string> = Object.create(null) as Record<string, string>;
 
   if (!Array.isArray(rawMutations)) {
     return { mutations, skippedLockedBlockIds: [], absorbedBlockIdMap };
@@ -603,7 +607,10 @@ function sanitizeCitations(
     const label = typeof obj['label'] === 'string' ? obj['label'].trim().slice(0, 120) : '';
     if (!label) continue;
     const rawBlockId = isValidEntityId(obj['blockId']) ? obj['blockId'] : null;
-    const blockId = rawBlockId ? (absorbedBlockIdMap?.[rawBlockId] ?? rawBlockId) : null;
+    const blockId =
+      rawBlockId && absorbedBlockIdMap && Object.hasOwn(absorbedBlockIdMap, rawBlockId)
+        ? absorbedBlockIdMap[rawBlockId]!
+        : rawBlockId;
     const audioStartMs =
       typeof obj['audioStartMs'] === 'number' &&
       Number.isFinite(obj['audioStartMs']) &&

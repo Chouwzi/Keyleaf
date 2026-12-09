@@ -832,6 +832,68 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
       false,
     );
   });
+
+  test('DR2-01 & SQ-05/06: citation remapping ignores Object.prototype keys and heading/ordered regexes stay strictly O(n)', async () => {
+    // 1. DR2-01: citations with blockId "toString" or "constructor" must remain literal strings, never Object.prototype functions
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: '',
+                        answerMd: 'See prototype-named IDs.',
+                        citations: [
+                          { label: 'Proto1', blockId: 'toString', audioStartMs: 100 },
+                          { label: 'Proto2', blockId: 'constructor', audioStartMs: 200 },
+                        ],
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+
+    const res = await module.synthesize({
+      action: 'ask',
+      lectureId: 'lec-1',
+      question: 'Check proto IDs',
+      existingBlocks: [],
+    });
+    expect(res.citations).toEqual([
+      { label: 'Proto1', blockId: 'toString', audioStartMs: 100 },
+      { label: 'Proto2', blockId: 'constructor', audioStartMs: 200 },
+    ]);
+    expect(typeof res.citations[0]?.blockId).toBe('string');
+    expect(typeof res.citations[1]?.blockId).toBe('string');
+
+    // 2. SQ-05/06: huge whitespace lines in single-line heading & ordered marker run in < 30ms
+    const spaces = ' '.repeat(25_000);
+    const t0 = performance.now();
+    const out = sanitizeAiMutations(
+      [
+        { type: 'insert', afterBlockId: null, block: { id: 'p-sp', type: 'paragraph', contentMd: `# ${spaces}Heading`, status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'n-sp-1', type: 'numbered', contentMd: `1. ${spaces}Step 1`, status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'n-sp-2', type: 'numbered', contentMd: `2. ${spaces}Step 2`, status: 'draft' } },
+      ],
+      new Set(),
+    );
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(30);
+    expect(out.mutations).toHaveLength(2);
+    expect(out.mutations[0]?.type === 'insert' && out.mutations[0].block.type).toBe('h1');
+    expect(out.mutations[0]?.type === 'insert' && out.mutations[0].block.contentMd).toBe('Heading');
+  });
 });
 
 describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
