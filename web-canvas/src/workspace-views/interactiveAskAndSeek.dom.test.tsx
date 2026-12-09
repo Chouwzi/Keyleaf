@@ -208,12 +208,12 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    const renderBar = (isPlaying: boolean) => {
+    const renderBar = (isPlaying: boolean, speed = 2, segments = [10_000, 30_000]) => {
       act(() => {
         root!.render(
           <AudioPlayerBar
-            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying, speed: 2 }}
-            reviewSegments={[10_000, 30_000]}
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying, speed }}
+            reviewSegments={segments}
             onTogglePlayPause={onTogglePlayPause}
             onSeek={onSeek}
             onChangeSpeed={vi.fn()}
@@ -230,16 +230,18 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onSeek).toHaveBeenCalledWith('lec_review', 10_000);
     expect(onTogglePlayPause).not.toHaveBeenCalled();
 
-    act(() => vi.advanceTimersByTime(9_999));
+    act(() => vi.advanceTimersByTime(5_000));
+    renderBar(false, 0.5, [10_000, 40_000]);
+    act(() => vi.advanceTimersByTime(19_999));
     expect(onSeek).toHaveBeenCalledTimes(1);
     act(() => vi.advanceTimersByTime(1));
-    expect(onSeek).toHaveBeenCalledWith('lec_review', 30_000);
+    expect(onSeek).toHaveBeenCalledWith('lec_review', 40_000);
 
-    renderBar(true);
+    renderBar(false, 2);
     act(() => {
       (container!.querySelector('[aria-label="Stop marked review clips"]') as HTMLButtonElement).click();
     });
-    expect(onTogglePlayPause).toHaveBeenCalledWith('lec_review');
+    expect(onTogglePlayPause).not.toHaveBeenCalled();
   });
 
   it('cancels pending marked-review timers when the playback lecture changes', () => {
