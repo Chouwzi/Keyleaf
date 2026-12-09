@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BrowserLiveHostLink,
   parseMeetCaptionMessage,
@@ -170,6 +170,12 @@ function createStubAiClient() {
 }
 
 describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    Object.defineProperty(navigator, 'webdriver', { value: undefined, configurable: true });
+  });
+
   it.each([false, true])('finalizes new browser recordings with local audio backup %s', async (saveLocalAudioBackup) => {
     const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
     const course = store.saveCourse({ title: 'Backup Test', colorHex: '#15803D' });
@@ -612,6 +618,115 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
 
     expect(await loadPcAudioBlob(lectureId)).toBeNull();
     expect(ai.completeAudioChunk).toHaveBeenCalledTimes(0);
+
+    runtime.dispose();
+  });
+
+  it('structures browser speech into notes through the production host link', async () => {
+    const win = createMockMessageWindow();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Giải tích', colorHex: '#2563EB' });
+    store.updateEndpoint({ liveModel: 'deepseek-chat' }, { apiKey: 'sk-test' });
+    vi.stubGlobal('SpeechRecognition', class {});
+    Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
+
+    const seenTranscripts: string[] = [];
+    const completeTextChunk = vi.fn(
+      async (_s: unknown, _sys: string, _ctx: string, transcript: string) => {
+        seenTranscripts.push(transcript);
+        return {
+          rawContent: JSON.stringify({
+            verbatim_heard: transcript,
+            no_lecture_content: false,
+            ops: [{ op: 'append_block', type: 'bullet', content_md: 'Ghi chú từ lời giảng.' }],
+          }),
+          latencyMs: 20,
+        };
+      },
+    );
+    const session: { current: BrowserAudioSessionCallbacks | null } = { current: null };
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: (cb) => {
+        session.current = cb;
+        return {
+          async start() {},
+          pause() {},
+          async resume() {},
+          async stop() {
+            return null;
+          },
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
+        completeAudioChunk: vi.fn(),
+        completeTextChunk,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 5 })),
+      } as unknown as PcAiClientLike,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const reply = await runtime.submit('capture.start', { courseId: course.id });
+    expect(reply.ok).toBe(true);
+    await vi.waitFor(() => expect(session.current?.onSpeechResult).toBeTruthy());
+
+    const speech = Array.from({ length: 40 }, (_, i) => `mệnh đề ${i}`).join(' ');
+    session.current!.onSpeechResult!(speech, true);
+
+    await vi.waitFor(() => expect(completeTextChunk).toHaveBeenCalledTimes(1));
+    expect(seenTranscripts[0]).toContain('mệnh đề 0');
+    await vi.waitFor(() => expect(runtime.read().document.blocks.length).toBeGreaterThan(0));
+
+    runtime.dispose();
+  });
+
+  it('surfaces a speech failure that happens after capture started as an error notice', async () => {
+    const win = createMockMessageWindow();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Hoá học', colorHex: '#0F766E' });
+    store.updateEndpoint({ liveModel: 'deepseek-chat' }, { apiKey: 'sk-test' });
+
+    const session: { current: BrowserAudioSessionCallbacks | null } = { current: null };
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: (cb) => {
+        session.current = cb;
+        return {
+          async start() {},
+          pause() {},
+          async resume() {},
+          async stop() {
+            return null;
+          },
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
+        completeAudioChunk: vi.fn(),
+        completeTextChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+      } as unknown as PcAiClientLike,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const reply = await runtime.submit('capture.start', { courseId: course.id });
+    expect(reply.ok).toBe(true);
+    const noticesBefore = runtime.read().notices.length;
+
+    // The start intent is already answered; the shell must still learn that
+    // transcription cannot run, so the lecture does not silently stop making notes.
+    session.current!.onMicError('Microphone access was lost.');
+
+    await vi.waitFor(() => expect(runtime.read().notices.length).toBeGreaterThan(noticesBefore));
+    const notices = runtime.read().notices;
+    expect(notices[notices.length - 1]!.message).toContain('Microphone');
 
     runtime.dispose();
   });

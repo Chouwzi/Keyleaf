@@ -25,8 +25,8 @@ import {
 import type { ConsolidateStreamEvent } from './live-browser/pcAiClient';
 import { readStoredTranscriptLanguage } from '../shared/transcriptLanguage';
 import {
-  coalesceTextChunk,
   createTranscriptFeed,
+  enqueueTranscriptChunk,
   pickTranscriptSource,
   type TranscriptFeed,
 } from './live-browser/pcTranscriptMode';
@@ -876,6 +876,21 @@ export class BrowserLiveHostLink implements HostLink {
       replied = true;
       this.replyError(frame.intentId, code, message);
     };
+    // Speech can fail long after capture started. The start intent is already
+    // answered by then, so a second reply would be dropped; surface the failure
+    // as an error tied to that intent instead, which the shell shows as a notice.
+    const surfaceCaptureError = (message: string, code: HostErrorCode = 'NETWORK_ERROR') => {
+      if (!replied) {
+        replyStartError(code, message);
+        return;
+      }
+      this.emit({
+        frame: 'intent_res',
+        intentId: frame.intentId,
+        ok: false,
+        error: { code, userMessage: message },
+      });
+    };
 
     let rolledBack = false;
     let sessionRef: BrowserAudioSession | null = null;
@@ -925,21 +940,12 @@ export class BrowserLiveHostLink implements HostLink {
             if (this.disposed) return;
             if (!this.store.getLectures().some((l) => l.id === lecture.id)) return;
             const inFlight = this.drainingQueue ? 1 : 0;
-            if (!coalesceTextChunk(this.chunkQueue, lecture.id, text, endMs, inFlight)) {
-              this.chunkQueue.push({
-                lectureId: lecture.id,
-                wavBytes: new Uint8Array(0),
-                startMs,
-                endMs,
-                retries: 0,
-                text,
-              });
-            }
+            enqueueTranscriptChunk(this.chunkQueue, lecture.id, { text, startMs, endMs }, inFlight);
             this.emitCapturePendingDelta();
             this.emitCaptureTelemetry();
             void this.drainChunkQueue();
           },
-          onError: (message) => replyStartError('NETWORK_ERROR', message),
+          onError: (message) => surfaceCaptureError(message),
         })
       : null;
     this.transcriptFeed = transcriptFeed;
@@ -1017,7 +1023,9 @@ export class BrowserLiveHostLink implements HostLink {
       },
       onMicError: (msg) => {
         rollbackFailedStart(true);
-        replyStartError('PERMISSION_DENIED', msg);
+        // Capture is torn down either way; the shell must hear about it whether
+        // the start intent is still waiting or was answered long ago.
+        surfaceCaptureError(msg, 'PERMISSION_DENIED');
       },
     });
     sessionRef = session;
@@ -1079,10 +1087,11 @@ export class BrowserLiveHostLink implements HostLink {
     const wasOwningLecture = this.recordingLectureId === lectureId;
     if (!wasOwningLecture && !discardAudio) return;
     const keepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
+    const feed = wasOwningLecture ? this.transcriptFeed : null;
+    // Leave capture at once, so the shell sees the lecture stop without waiting
+    // for the recorder to close. The feed is drained below, after the recorder
+    // and every clip it produced are in.
     if (wasOwningLecture) {
-      // Hand over any speech still waiting in the transcript batcher while the
-      // session is still active, so the last words become notes too.
-      this.transcriptFeed?.flush(elapsed);
       this.transcriptFeed = null;
       this.activeSession = null;
       this.recordingLectureId = null;
@@ -1105,6 +1114,16 @@ export class BrowserLiveHostLink implements HostLink {
       await deletePcAudioBlob(lectureId);
     } else if (blob && blob.size > 0) {
       await savePcAudioBlob(lectureId, blob);
+    }
+
+    if (feed) {
+      // Every clip is recorded by now. Let the ones still being read finish and
+      // hand their text to the queue, so the last words still become notes.
+      try {
+        await feed.drain(Math.max(elapsed, this.elapsedMs));
+      } finally {
+        feed.dispose();
+      }
     }
 
     if (!discardAudio && lectureStillExists) {

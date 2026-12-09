@@ -35,6 +35,15 @@ export function normalizeTranscriptLanguage(raw: unknown): string {
   return LANGUAGE_TAG_RE.test(trimmed) ? trimmed : DEFAULT_TRANSCRIPT_LANGUAGE;
 }
 
+/**
+ * The two-letter code a speech model expects. Whisper and most transcription
+ * routes take ISO-639-1 (`vi`, `en`), not the full BCP-47 tag the browser
+ * recogniser needs (`vi-VN`, `en-US`), so the region is dropped here.
+ */
+export function toSpeechModelLanguage(language: string): string {
+  return normalizeTranscriptLanguage(language).split('-')[0]!.toLowerCase();
+}
+
 function resolveDefaultStorage(storage?: Storage | null): Storage | null {
   if (storage !== undefined) return storage;
   try {

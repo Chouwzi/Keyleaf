@@ -1,7 +1,9 @@
 import type { AppSettings } from '../types';
+import { readBoundedBodyText } from '../../shared/boundedBodyText';
 import {
   DEFAULT_TRANSCRIPT_LANGUAGE,
   normalizeTranscriptLanguage,
+  toSpeechModelLanguage,
   TRANSCRIPT_LANGUAGES,
 } from '../../shared/transcriptLanguage';
 
@@ -77,8 +79,18 @@ export function pickTranscriptSource(
 }
 
 /** Server answers are capped so a hostile or broken endpoint cannot exhaust memory. */
-const MAX_STT_RESPONSE_CHARS = 64_000;
+const MAX_STT_RESPONSE_BYTES = 256 * 1024;
 const MAX_STT_UPLOAD_BYTES = 12 * 1024 * 1024;
+
+/** Hosts that name this machine; only they serve the local dev proxy. */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function isLocalPage(): boolean {
+  if (typeof window === 'undefined') return false;
+  const protocol = window.location?.protocol ?? '';
+  if (!protocol.startsWith('http')) return false;
+  return LOOPBACK_HOSTS.has(window.location.hostname);
+}
 
 function toBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -89,9 +101,26 @@ function toBase64(buf: ArrayBuffer): string {
   return btoa(bin);
 }
 
-function buildAudioUrl(baseUrl: string): string {
+/**
+ * Builds the speech endpoint from the saved server address. The address is
+ * required to be an absolute http(s) URL, so a blank or relative value can
+ * never quietly resolve to this page's own origin and receive the access
+ * credentials and the recorded audio.
+ */
+function resolveAudioUrl(baseUrl: string): string {
   const base = baseUrl.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
-  return `${base.endsWith('/v1') ? base : `${base}/v1`}/audio/transcriptions`;
+  if (!base) throw new Error('Enter a valid server address.');
+  let parsed: URL;
+  try {
+    parsed = new URL(`${base.endsWith('/v1') ? base : `${base}/v1`}/audio/transcriptions`);
+  } catch {
+    throw new Error('Enter a valid server address.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Enter a valid server address.');
+  }
+  if (parsed.username || parsed.password) throw new Error('Enter a valid server address.');
+  return parsed.toString();
 }
 
 function buildSttHeaders(settings: AppSettings, contentType: string): Record<string, string> {
@@ -123,18 +152,22 @@ export async function transcribeWav(
   if (wav.byteLength > MAX_STT_UPLOAD_BYTES) {
     throw new Error('This recording is too long to transcribe in one part.');
   }
-  const url = buildAudioUrl(settings.baseUrl);
+  const url = resolveAudioUrl(settings.baseUrl);
 
   const fd = new FormData();
   fd.append('file', new Blob([wav as BlobPart], { type: 'audio/wav' }), 'chunk.wav');
   fd.append('model', STT_MODEL);
-  fd.append('language', language);
+  // Whisper and most speech routes read ISO-639-1 (`vi`, `en`), not the full
+  // browser tag (`vi-VN`, `en-US`); send the short code they expect.
+  fd.append('language', toSpeechModelLanguage(language));
   const encoded = new Response(fd);
   const body = await encoded.arrayBuffer();
   const headers = buildSttHeaders(settings, encoded.headers.get('content-type') ?? 'multipart/form-data');
 
   let res: Response | null = null;
-  if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+  // The dev proxy exists only on this machine. Never send the credentials and
+  // the clip to a public origin that happens to serve this page.
+  if (isLocalPage()) {
     try {
       res = await fetch('/__ai_proxy', {
         method: 'POST',
@@ -148,7 +181,8 @@ export async function transcribeWav(
   }
   res ??= await fetch(url, { method: 'POST', headers, body });
 
-  const raw = (await res.text()).slice(0, MAX_STT_RESPONSE_CHARS);
+  const raw = await readBoundedBodyText(res, MAX_STT_RESPONSE_BYTES);
+  if (raw === null) throw new Error('stt response too large');
   if (!res.ok) throw new Error(`stt ${res.status}`);
 
   let parsed: unknown;
@@ -193,11 +227,11 @@ export class TranscriptBatcher {
     this.maxWaitMs = Math.max(0, options.maxWaitMs ?? 6000);
   }
 
-  push(text: string, nowMs: number): void {
+  push(text: string, nowMs: number, startMs?: number): void {
     const trimmed = text.trim();
     if (!trimmed) return;
     if (this.parts.length === 0) {
-      this.startMs = Math.max(0, nowMs - 1500);
+      this.startMs = Math.max(0, startMs ?? nowMs - 1500);
       this.timer = setTimeout(() => this.flush(this.lastMs), this.maxWaitMs);
     }
     this.lastMs = Math.max(this.lastMs, nowMs);
@@ -206,15 +240,24 @@ export class TranscriptBatcher {
     if (this.length >= this.maxChars) this.flush(nowMs);
   }
 
-  flush(nowMs: number): void {
+  /**
+   * Hands over everything waiting. `_nowMs` is kept in the signature for
+   * callers that flush at a known moment, but the end time is the last word
+   * actually added, so a stretch of speech keeps the time it was spoken even
+   * when the flush happens later.
+   */
+  flush(_nowMs: number): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.parts.length === 0) return;
     const text = this.parts.join(' ');
     const startMs = this.startMs;
+    // End at the last word actually added, so a stretch of speech keeps the
+    // moment it was spoken even when the flush happens later.
+    const endMs = Math.max(startMs, this.lastMs, 0);
     this.parts = [];
     this.length = 0;
-    this.onFlush({ text, startMs, endMs: Math.max(startMs, nowMs) });
+    this.onFlush({ text, startMs, endMs: Math.max(endMs, 0) });
   }
 
   dispose(): void {
@@ -247,6 +290,31 @@ export function coalesceTextChunk<T extends { lectureId: string; text?: string; 
   return true;
 }
 
+/** The queue item shape both hosts use for a stretch of speech turned into text. */
+export interface QueuedTranscriptChunk {
+  lectureId: string;
+  wavBytes: Uint8Array;
+  startMs: number;
+  endMs: number;
+  retries: number;
+  text?: string;
+}
+
+/**
+ * Adds a stretch of speech to the note queue, merging it into the waiting tail
+ * when that is possible so a slow server is not handed one request per phrase.
+ */
+export function enqueueTranscriptChunk<T extends QueuedTranscriptChunk>(
+  queue: T[],
+  lectureId: string,
+  segment: TranscriptSegment,
+  inFlight: number,
+): void {
+  const { text, startMs, endMs } = segment;
+  if (coalesceTextChunk(queue, lectureId, text, endMs, inFlight)) return;
+  queue.push({ lectureId, wavBytes: new Uint8Array(0), startMs, endMs, retries: 0, text } as T);
+}
+
 /** Minimum characters of new speech before a stride is handed to the model. */
 export const TRANSCRIPT_STRIDE_CHARS = 160;
 
@@ -263,6 +331,11 @@ export interface TranscriptFeed {
   /** Receives a recorded clip that must be transcribed by the server. */
   onChunk: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
   flush: (nowMs: number) => void;
+  /**
+   * Stops capture: waits for clips already being read, then hands over the text
+   * they produced, so the last words of a lecture are not dropped.
+   */
+  drain: (nowMs: number) => Promise<void>;
   dispose: () => void;
 }
 
@@ -286,20 +359,40 @@ export function createTranscriptFeed(
   const batcher = new TranscriptBatcher(deps.onText, { maxChars: TRANSCRIPT_STRIDE_CHARS });
   let consumed = 0;
   let latest = '';
+  /** True once the recogniser has marked its current run as finished. */
+  let lastWasFinal = false;
+  /** When the previous stride was handed over, or -1 before the first one. */
+  let lastPushMs = -1;
   // Browser recognition can be advertised yet never deliver text, or die in the
   // middle of a lecture: its network breaks or the platform blocks it. After a
   // run of clips with no browser text, one clip is read through the server as a
-  // probe. If that probe hears words and the browser stayed silent, the server
-  // takes over, so a quiet opening or a working recogniser is never given up.
+  // probe. If that probe hears words and the browser stayed silent throughout,
+  // the server takes over, so a quiet opening or a working recogniser is never
+  // given up.
   let activeSource = source;
   let unreadClips = 0;
   let probing = false;
   let warned = false;
+  /** Clips recorded while a probe runs, kept in case the server takes over. */
+  const heldDuringProbe: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> = [];
+  /** Bumped whenever the browser delivers text, so a stale probe cannot switch. */
+  let speechEpoch = 0;
+  let disposed = false;
+  // Clips are transcribed one at a time and their text is forwarded in the
+  // order the speech happened, so a slow answer cannot overtake a newer one and
+  // scramble the lecture.
+  let chain: Promise<void> = Promise.resolve();
 
   const pushSlice = (cut: number) => {
     const piece = latest.slice(consumed, cut).trim();
     consumed = Math.max(consumed, cut);
-    if (piece) batcher.push(piece, deps.getElapsedMs());
+    if (!piece) return;
+    const nowMs = deps.getElapsedMs();
+    // Speech began either right after the previous stride or, for the first
+    // one, a moment ago; never at the start of the lecture.
+    const beganMs = lastPushMs >= 0 ? lastPushMs : Math.max(0, nowMs - 1500);
+    batcher.push(piece, nowMs, beganMs);
+    lastPushMs = nowMs;
   };
 
   /** Length of the shared beginning of two strings. */
@@ -312,41 +405,63 @@ export function createTranscriptFeed(
 
   const transcribe = (
     chunk: { wavBytes: Uint8Array; startMs: number; endMs: number },
-    onHeard?: (heard: boolean) => void,
+    probe?: (heard: boolean, text: string) => void,
   ) => {
-    void transcribeWav(settings, chunk.wavBytes, deps.language)
-      .then((text) => {
-        if (text) batcher.push(text, chunk.endMs);
-        onHeard?.(Boolean(text));
-      })
-      .catch(() => {
-        onHeard?.(false);
-        // A probe is not the source of notes: it only checks whether the
-        // server can hear at all, so its failure is not worth a message.
-        if (onHeard || warned) return;
+    chain = chain.then(async () => {
+      try {
+        const text = await transcribeWav(settings, chunk.wavBytes, deps.language);
+        if (probe) {
+          // A probe is a question, not a note: its answer is only published if
+          // the caller decides the server should take over.
+          probe(Boolean(text), text);
+          return;
+        }
+        if (text && !disposed) batcher.push(text, chunk.endMs, chunk.startMs);
+      } catch {
+        if (probe) {
+          // A failed check is not worth a message: the browser may be fine.
+          probe(false, '');
+          return;
+        }
+        if (warned) return;
         warned = true;
         deps.onError(
           'Could not turn this audio into text. Check the server address, access key and that it supports speech-to-text.',
         );
-      });
+      }
+    });
   };
 
   return {
     onSpeechText:
       source === 'webspeech'
         ? (text, isFinal) => {
-            if (activeSource !== 'webspeech' || !deps.isActive()) return;
+            if (activeSource !== 'webspeech' || disposed || !deps.isActive()) return;
             // Recognition reports the whole current session and may revise the
-            // tail of an interim result, so keep aiming at the part that is
-            // actually new. When the session restarts, the text no longer shares
-            // its beginning with what was already sent: hand over the unsent
-            // tail of the old run and start the new one from its first word.
+            // words it has not finalised yet. Only text beyond what was already
+            // handed over is forwarded, so a revision never repeats the lecture
+            // from its first word.
             const shared = commonPrefixLen(latest, text);
             if (shared < consumed) {
-              pushSlice(latest.length);
-              consumed = 0;
+              if (lastWasFinal) {
+                // The recogniser finished a session and started a new one, so
+                // the new text does not follow the old. Hand over the tail of
+                // the old run, then begin again from the first new word.
+                pushSlice(latest.length);
+                consumed = 0;
+              } else {
+                // The recogniser rewrote text it had not finalised yet, and
+                // some of it was already handed over. Sent words cannot be
+                // taken back, so step back to the word boundary before the
+                // rewrite: at most that one word is said twice, instead of a
+                // corrected word being lost or the lecture repeating.
+                const boundary = latest.lastIndexOf(' ', shared);
+                consumed = boundary >= 0 ? boundary + 1 : 0;
+              }
             }
             latest = text;
+            lastWasFinal = isFinal;
+            speechEpoch += 1;
             unreadClips = 0;
             if (isFinal) {
               pushSlice(text.length);
@@ -359,20 +474,32 @@ export function createTranscriptFeed(
           }
         : undefined,
     onChunk: (chunk) => {
-      if (!deps.isActive()) return;
+      if (disposed || !deps.isActive()) return;
       if (activeSource === 'webspeech') {
         // Silence between clips is normal, so only a run of clips with no
         // browser text at all triggers a check. The check reads one clip
         // through the server: if it hears words while the browser is still
         // silent, recognition has stopped working and the server takes over.
-        if (probing) return;
+        if (probing) {
+          // Keep the clips that arrive during the check, so nothing said while
+          // it runs is lost if the server ends up taking over.
+          heldDuringProbe.push(chunk);
+          return;
+        }
         unreadClips += 1;
         if (unreadClips < SILENT_CLIPS_BEFORE_FALLBACK) return;
         probing = true;
-        transcribe(chunk, (heard) => {
+        const epochAtProbe = speechEpoch;
+        transcribe(chunk, (heard, text) => {
           probing = false;
           unreadClips = 0;
-          if (heard && activeSource === 'webspeech') activeSource = 'api';
+          const held = heldDuringProbe.splice(0);
+          // If the browser spoke while the probe was running, it is working, so
+          // the probe's words are dropped rather than said twice.
+          if (!heard || activeSource !== 'webspeech' || speechEpoch !== epochAtProbe) return;
+          activeSource = 'api';
+          if (text) batcher.push(text, chunk.endMs, chunk.startMs);
+          for (const later of held) transcribe(later);
         });
         return;
       }
@@ -384,6 +511,17 @@ export function createTranscriptFeed(
       pushSlice(latest.length);
       batcher.flush(nowMs);
     },
-    dispose: () => batcher.dispose(),
+    drain: async (nowMs) => {
+      // Stop: let every clip still being read finish, then hand over the text it
+      // produced. Without this the last words of a lecture would be dropped.
+      await chain;
+      pushSlice(latest.length);
+      batcher.flush(nowMs);
+    },
+    dispose: () => {
+      disposed = true;
+      heldDuringProbe.length = 0;
+      batcher.dispose();
+    },
   };
 }

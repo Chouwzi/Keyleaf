@@ -39,8 +39,8 @@ import {
 } from './pcStorage';
 import { readStoredTranscriptLanguage } from '../../shared/transcriptLanguage';
 import {
-  coalesceTextChunk,
   createTranscriptFeed,
+  enqueueTranscriptChunk,
   pickTranscriptSource,
   type TranscriptFeed,
 } from './pcTranscriptMode';
@@ -92,6 +92,8 @@ export class BrowserLiveAdapter implements TransportPort {
   private captureMode: AudioCaptureMode;
   private chunkQueue: QueuedAudioChunk[] = [];
   private transcriptFeed: TranscriptFeed | null = null;
+  /** While a stopped lecture is still flushing, its late text still belongs to it. */
+  private drainingTranscriptLectureId: string | null = null;
   private drainingQueue = false;
   private activeDrain: Promise<void> | null = null;
   private consolidating = false;
@@ -515,18 +517,14 @@ export class BrowserLiveAdapter implements TransportPort {
             this.audioStatus.captureState === 'RECORDING',
           getElapsedMs: () => this.audioStatus.elapsedMs,
           onText: ({ text, startMs, endMs }) => {
-            if (this.recordingLectureId !== lecture.id) return;
+            // Accept live speech, and also the last words of a lecture that has
+            // just stopped and is still flushing its clips.
+            const owned =
+              this.recordingLectureId === lecture.id ||
+              this.drainingTranscriptLectureId === lecture.id;
+            if (!owned) return;
             const inFlight = this.drainingQueue ? 1 : 0;
-            if (!coalesceTextChunk(this.chunkQueue, lecture.id, text, endMs, inFlight)) {
-              this.chunkQueue.push({
-                lectureId: lecture.id,
-                wavBytes: new Uint8Array(0),
-                startMs,
-                endMs,
-                retries: 0,
-                text,
-              });
-            }
+            enqueueTranscriptChunk(this.chunkQueue, lecture.id, { text, startMs, endMs }, inFlight);
             this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
             this.emitAudioStatus();
             void this.drainChunkQueue();
@@ -639,12 +637,14 @@ export class BrowserLiveAdapter implements TransportPort {
     const elapsed = this.audioStatus.elapsedMs;
     const session = this.activeSession;
     const ownsLecture = this.recordingLectureId === lectureId;
+    const feed = ownsLecture ? this.transcriptFeed : null;
+    // Leave capture at once so the shell and any follow-up action see the
+    // lecture stopped without waiting for the recorder to close. The feed is
+    // drained below and its late text is still accepted for this lecture.
     this.activeSession = null;
     if (ownsLecture) {
-      // Hand over any speech still waiting in the transcript batcher while the
-      // session is still active, so the last words become notes too.
-      this.transcriptFeed?.flush(elapsed);
       this.transcriptFeed = null;
+      this.drainingTranscriptLectureId = lectureId;
     }
     if (this.recordingLectureId === lectureId) this.recordingLectureId = null;
     if (this.pendingIdleConsolidationLectureId === lectureId) {
@@ -653,6 +653,17 @@ export class BrowserLiveAdapter implements TransportPort {
 
     const blob = session ? await session.stop() : null;
     if (blob && blob.size > 0) await savePcAudioBlob(lectureId, blob);
+
+    if (ownsLecture && feed) {
+      // The recorded clips are all in by now. Let the ones still being read
+      // finish and hand their text to the queue, so the last words become notes.
+      try {
+        await feed.drain(Math.max(elapsed, this.audioStatus.elapsedMs));
+      } finally {
+        feed.dispose();
+        this.drainingTranscriptLectureId = null;
+      }
+    }
 
     this.store.updateLecture(lectureId, {
       status: 'COMPLETED',

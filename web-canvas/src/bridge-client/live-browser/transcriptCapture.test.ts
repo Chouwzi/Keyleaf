@@ -166,6 +166,32 @@ describe('LiveNoteSynthesisEngine.processTranscriptChunk', () => {
     expect(seenContexts[1]).not.toContain('nội dung cũ');
   });
 
+  it('carries the meeting speaker names into the text path like the audio path', async () => {
+    const seenContexts: string[] = [];
+    const completeTextChunk = vi.fn(async (_s: AppSettings, _sys: string, ctx: string) => {
+      seenContexts.push(ctx);
+      return { rawContent: patchReply([]), latencyMs: 5 };
+    });
+    const synthesis = makeEngine(completeTextChunk);
+
+    synthesis.addMeetingCaptionHint('lec_hints', {
+      speaker: 'Cô Lan',
+      text: 'Hôm nay chúng ta học về vectơ.',
+    });
+    await synthesis.processTranscriptChunk({
+      lectureId: 'lec_hints',
+      glossaryHint: '',
+      settings: SETTINGS,
+      getCurrentBlocks: () => [],
+      transcript: 'hôm nay học về vectơ',
+      startMs: 0,
+      endMs: 1000,
+    });
+
+    expect(seenContexts[0]).toContain('MEETING_CAPTIONS:');
+    expect(seenContexts[0]).toContain('Cô Lan');
+  });
+
   it('drops the result when the queue moved on and refuses a client that cannot structure text', async () => {
     const completeTextChunk = vi.fn(async () => ({
       rawContent: patchReply([{ op: 'append_block', type: 'bullet', content_md: 'bỏ' }]),

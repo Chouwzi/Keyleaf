@@ -7,6 +7,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import { createFileSummaryMiddleware } from './server/fileSummary.ts';
 import { AI_PROXY_PATH, isLocalAiRequest, PROXY_HOP_HEADER } from './server/localAiRequest.ts';
+import { readBoundedBodyText } from './src/shared/boundedBodyText.ts';
 import { FILE_SUMMARY_PATH } from './src/shared/fileSummary.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -353,11 +354,15 @@ export function handleAiProxyRequest(
           }
           return;
         }
-        const text = await upstream.text();
+        const bounded = await readBoundedBodyText(upstream, MAX_AI_PROXY_UPSTREAM_BYTES);
+        if (bounded === null) {
+          endProxyJson(res, 413, { error: 'The server sent a response that is too large.' });
+          return;
+        }
         res.statusCode = upstream.status;
         res.setHeader('Content-Type', contentType);
         res.setHeader('x-keyleaf-proxy', '1');
-        res.end(text);
+        res.end(bounded);
       } catch (err) {
         endProxyJson(res, 502, {
           error: err instanceof Error ? err.message : 'Upstream unreachable',

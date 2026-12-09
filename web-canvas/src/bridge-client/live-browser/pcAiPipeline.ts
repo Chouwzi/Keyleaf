@@ -1915,12 +1915,14 @@ export class LiveNoteSynthesisEngine {
       ...input.preferences,
     };
     const transcripts = this.recentTranscripts.get(input.lectureId) ?? [];
+    const captionHints = this.getMeetingCaptionHints(input.lectureId);
     const systemPrompt = buildLiveSystemPrompt(input.glossaryHint, prefs);
     const ctx = buildLiveUserContext(
       input.getCurrentBlocks(),
       transcripts,
       input.startMs,
       input.endMs,
+      captionHints,
     );
 
     const completeText = this.aiClient.completeTextChunk;

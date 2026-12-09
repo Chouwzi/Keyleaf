@@ -213,7 +213,9 @@ describe('pcTranscriptMode — turning a clip into text', () => {
 
     const multipart = await readProxiedMultipart(String(init.body));
     expect(multipart).toContain('name="language"');
-    expect(multipart).toContain('en-US');
+    // Speech models take ISO-639-1, not the browser's region-tagged form.
+    expect(multipart).toContain('\r\n\r\nen\r\n');
+    expect(multipart).not.toContain('en-US');
     expect(multipart).toContain('name="model"');
     expect(multipart).toContain(STT_MODEL);
     expect(multipart).toContain('audio/wav');
@@ -278,6 +280,43 @@ describe('pcTranscriptMode — turning a clip into text', () => {
 
     await expect(transcribeWav(SETTINGS, new Uint8Array([1]))).resolves.toBe('trực tiếp');
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a blank or relative server address instead of posting to this page', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(transcribeWav({ ...SETTINGS, baseUrl: '   ' }, new Uint8Array([1]))).rejects.toThrow(
+      'valid server address',
+    );
+    await expect(transcribeWav({ ...SETTINGS, baseUrl: '/v1' }, new Uint8Array([1]))).rejects.toThrow(
+      'valid server address',
+    );
+    await expect(
+      transcribeWav({ ...SETTINGS, baseUrl: 'ftp://api.example.com/v1' }, new Uint8Array([1])),
+    ).rejects.toThrow('valid server address');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('never uses the local proxy from a public page', async () => {
+    const fetchMock = vi.fn(async (_url: string) =>
+      new Response(JSON.stringify({ text: 'x' }), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    // A production build served from a real origin has no dev proxy; sending the
+    // credentials and the clip to that origin first would leak both.
+    const original = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: new URL('https://notes.example.com/app'),
+    });
+    try {
+      await transcribeWav(SETTINGS, new Uint8Array([1]));
+      expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+        'https://api.example.com/v1/audio/transcriptions',
+      ]);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: original });
+    }
   });
 
   it('refuses a clip larger than the upload limit before sending it', async () => {
@@ -360,12 +399,13 @@ describe('pcTranscriptMode — feeding speech forward', () => {
     const sent = (onText.mock.calls[0]![0] as { text: string }).text;
     expect(sent.length).toBeGreaterThanOrEqual(TRANSCRIPT_STRIDE_CHARS);
 
-    // The recogniser rewrites the last word it sent.
-    feed.onSpeechText!(`${sent.slice(0, -2)} khác`, false);
+    // The recogniser rewrites the word it was still working on, which happens
+    // to be the last one already handed over.
+    feed.onSpeechText!(`${sent.slice(0, -3)} khác`, false);
     feed.flush(2000);
     const texts = onText.mock.calls.map((c) => (c[0] as { text: string }).text);
     expect(texts.join(' ')).toContain('khác');
-    // The corrected run is not repeated from the beginning.
+    // Only the corrected word is said twice, not the whole run again.
     expect(texts[texts.length - 1]!.length).toBeLessThan(TRANSCRIPT_STRIDE_CHARS);
     feed.dispose();
   });
@@ -381,18 +421,40 @@ describe('pcTranscriptMode — feeding speech forward', () => {
       onError: vi.fn(),
     });
 
-    feed.onSpeechText!('định lý quy nạp', true);
+    feed.onSpeechText!('định lý quy nạp', false);
     feed.flush(1000);
     const afterFirst = onText.mock.calls.length;
     expect(afterFirst).toBe(1);
 
-    // A much shorter string means recognition restarted from scratch.
+    // A new session starts from scratch without sharing a single word.
     feed.onSpeechText!('bài mới', true);
     feed.flush(2000);
     expect(onText.mock.calls.length).toBeGreaterThan(afterFirst);
     const texts = onText.mock.calls.map((c) => (c[0] as { text: string }).text);
     expect(texts.join(' ')).toContain('định lý quy nạp');
     expect(texts.join(' ')).toContain('bài mới');
+    feed.dispose();
+  });
+
+  it('does not repeat the session when the first words are revised before any final result', () => {
+    installSpeechRecognition(function FakeRecognition() {});
+    const onText = vi.fn();
+    const feed = createTranscriptFeed('webspeech', SETTINGS, {
+      language: 'vi-VN',
+      isActive: () => true,
+      getElapsedMs: () => 1000,
+      onText,
+      onError: vi.fn(),
+    });
+
+    feed.onSpeechText!('định lý', false);
+    // Only one word in common, and it is still being revised: the lecture must
+    // not start over from the first word.
+    feed.onSpeechText!('định lí quy nạp', false);
+    feed.flush(1500);
+    const texts = onText.mock.calls.map((c) => (c[0] as { text: string }).text);
+    expect(texts.join(' ')).not.toMatch(/^định lý định lí/);
+    expect(texts.join(' ')).toContain('quy nạp');
     feed.dispose();
   });
 
@@ -503,6 +565,115 @@ describe('pcTranscriptMode — feeding speech forward', () => {
       'bây giờ mới nói',
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    feed.dispose();
+  });
+
+  it('keeps clips in the order they were spoken even when answers arrive out of order', async () => {
+    const answers = ['câu một', 'câu hai'];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const fetchMock = vi.fn(async () => {
+      const text = answers.shift() ?? '';
+      if (text === 'câu một') await firstGate;
+      return new Response(JSON.stringify({ text }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onText = vi.fn();
+    const feed = createTranscriptFeed('api', SETTINGS, {
+      language: 'vi-VN',
+      isActive: () => true,
+      getElapsedMs: () => 2000,
+      onText,
+      onError: vi.fn(),
+    });
+
+    feed.onChunk({ wavBytes: new Uint8Array([1]), startMs: 0, endMs: 1000 });
+    feed.onChunk({ wavBytes: new Uint8Array([2]), startMs: 1000, endMs: 2000 });
+    // The second answer would be ready first if clips were read in parallel.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onText).not.toHaveBeenCalled();
+    releaseFirst();
+    await feed.drain(2000);
+
+    const texts = onText.mock.calls.map((c) => (c[0] as { text: string }).text);
+    expect(texts.join(' ')).toBe('câu một câu hai');
+    feed.dispose();
+  });
+
+  it('keeps each transcribed clip at the time it was actually spoken and drains on stop', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ text: 'lời cuối' }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      ),
+    );
+    const onText = vi.fn();
+    let elapsed = 30_000;
+    const feed = createTranscriptFeed('api', SETTINGS, {
+      language: 'vi-VN',
+      isActive: () => true,
+      getElapsedMs: () => elapsed,
+      onText,
+      onError: vi.fn(),
+    });
+
+    feed.onChunk({ wavBytes: new Uint8Array([1]), startMs: 20_000, endMs: 26_000 });
+    // Capture stops before the answer comes back.
+    elapsed = 34_000;
+    await feed.drain(34_000);
+
+    expect(onText).toHaveBeenCalledTimes(1);
+    const segment = onText.mock.calls[0]![0] as { text: string; startMs: number; endMs: number };
+    expect(segment.text).toBe('lời cuối');
+    // The words keep their real place in the lecture, not the stop time.
+    expect(segment.startMs).toBe(20_000);
+    expect(segment.endMs).toBe(26_000);
+    feed.dispose();
+  });
+
+  it('stays with the browser when it speaks during a probe, and moves on when it does not', async () => {
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const fetchMock = vi.fn(async () => {
+      await probeGate;
+      return new Response(JSON.stringify({ text: 'nghe bằng máy chủ' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onText = vi.fn();
+    const feed = createTranscriptFeed('webspeech', SETTINGS, {
+      language: 'vi-VN',
+      isActive: () => true,
+      getElapsedMs: () => 9000,
+      onText,
+      onError: vi.fn(),
+    });
+
+    for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK; i += 1) {
+      feed.onChunk({ wavBytes: new Uint8Array([i + 1]), startMs: 0, endMs: 1000 });
+    }
+    // While the probe is in flight the browser recogniser recovers.
+    feed.onSpeechText!('bài giảng tiếp tục', true);
+    releaseProbe();
+    await feed.flush(9500);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // The late probe heard words, but the browser spoke again, so it keeps the job.
+    expect(onText.mock.calls.map((c) => (c[0] as { text: string }).text).join(' ')).toContain(
+      'bài giảng tiếp tục',
+    );
+    expect(onText.mock.calls.map((c) => (c[0] as { text: string }).text).join(' ')).not.toContain(
+      'nghe bằng máy chủ',
+    );
     feed.dispose();
   });
 
