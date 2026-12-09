@@ -51,6 +51,36 @@ afterEach(async () => {
 });
 
 describe('file summary middleware', () => {
+  it('reuses the upload route for PDF vocabulary, page-specific formulas and image code', async () => {
+    const code = { overview: 'if ready:\n    print("ready")\n', points: ['python'] };
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => completedSummary(code));
+    const url = await listen(upstream);
+    const send = (headers: Record<string, string>) => fetch(url, { method: 'POST', headers, body: 'source' });
+
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'formula' })).status).toBe(400);
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png' })).status).toBe(415);
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png', 'X-Keyleaf-Visual-Task': 'vocabulary' })).status).toBe(415);
+    expect(upstream).not.toHaveBeenCalled();
+
+    const image = await send({ ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png', 'X-Keyleaf-Visual-Task': 'code' });
+    expect(image.status).toBe(200);
+    expect(await image.json()).toEqual({ ...code, overview: code.overview.trimEnd() });
+    const imageInput = JSON.parse(String(upstream.mock.calls[0]?.[1]?.body)).input;
+    expect(imageInput[0].text).toContain('preserving line breaks and indentation');
+    expect(imageInput[1]).toMatchObject({ type: 'image', mime_type: 'image/png' });
+
+    const slide = await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'formula', 'X-Keyleaf-Slide-Page': '2' });
+    expect(slide.status).toBe(200);
+    const slideInput = JSON.parse(String(upstream.mock.calls[1]?.[1]?.body)).input;
+    expect(slideInput[0].text).toContain('Use only PDF page 2');
+    expect(slideInput[1]).toMatchObject({ type: 'document', mime_type: 'application/pdf' });
+
+    const vocabulary = await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'vocabulary' });
+    expect(vocabulary.status).toBe(200);
+    const vocabularyInput = JSON.parse(String(upstream.mock.calls[2]?.[1]?.body)).input;
+    expect(vocabularyInput[0].text).toContain('Preserve Vietnamese accents and English spellings');
+  });
+
   it('rejects a third active summary and accepts files again when work finishes', async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });

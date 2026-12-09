@@ -2,8 +2,10 @@ import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './mee
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import {
   exportPcLectureMarkdown,
+  getVisualBlockKind,
   type NoteCapturePreferences,
 } from '../shared/noteFormatting';
+import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import { validateImportedAudioFile } from './audioImportValidation';
 import {
   type CaptureProjection,
@@ -1558,6 +1560,26 @@ export class BrowserLiveHostLink implements HostLink {
     onProgress?.({ stage: 'saving' });
     this.commitSanitizedOps(lectureId, notes, { renameSession: false });
   }
+
+  addLectureVisualNote: VisualNoteWriter = (lectureId, type, source, atMs, language) => {
+    if (this.disposed || !this.store.getLectures().some((lecture) => lecture.id === lectureId)) {
+      throw new Error('This session is no longer available.');
+    }
+    const rawLanguage = language?.trim() ?? '';
+    const languageIsText = /^[a-z0-9#+.-]{1,24}$/i.test(rawLanguage) && !getVisualBlockKind({ type: 'code', codeLang: rawLanguage });
+    const codeLang = type === 'code' ? (languageIsText ? rawLanguage : 'text') : null;
+    const contentMd = type === 'math'
+      ? source.trim().replace(/^\$\$|\$\$$/g, '').trim()
+      : source.replace(/^\s*```[^\n]*\n|\n```\s*$/g, '').trimEnd();
+    if (!contentMd.trim()) throw new Error('No readable formula or code was found.');
+    const time = Number.isFinite(atMs) ? Math.max(0, Math.floor(atMs)) : 0;
+    const anchor = this.store.getActiveBlocks(lectureId).findLast((block) => block.audioStartMs <= time);
+    this.commitSanitizedOps(lectureId, [{
+      ...(anchor ? { kind: 'insert_after', afterBlockId: anchor.id } : { kind: 'append' }),
+      type, contentMd, codeLang, calloutKind: null, audioStartMs: time, audioEndMs: time,
+      status: 'user_locked',
+    }], { renameSession: false });
+  };
 
   private commitSanitizedOps(
     lectureId: string,

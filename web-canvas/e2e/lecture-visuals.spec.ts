@@ -1,0 +1,141 @@
+import { expect, test } from '@playwright/test';
+
+function twoPagePdf(): Buffer {
+  const drawing = '0 0 100 100 re f\n';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 5 0 R >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 5 0 R >>',
+    '<< /Length ' + drawing.length + ' >>\nstream\n' + drawing + 'endstream',
+  ];
+  let text = '%PDF-1.4\n';
+  const offsets = objects.map((value, index) => {
+    const offset = text.length;
+    text += (index + 1) + ' 0 obj\n' + value + '\nendobj\n';
+    return offset;
+  });
+  const start = text.length;
+  text += 'xref\n0 6\n0000000000 65535 f \n';
+  for (const offset of offsets) text += String(offset).padStart(10, '0') + ' 00000 n \n';
+  return Buffer.from(text + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + start + '\n%%EOF\n');
+}
+
+test('stages PDF slides, saves vocabulary, and expands the saved deck after reload', async ({ page }) => {
+  await page.addInitScript(() => {
+    const key = 'keyleaf:pc:notebook:v1';
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, JSON.stringify({
+      revision: 1, courses: [{ id: 'course', title: 'Algorithms', glossaryHint: 'Shortest path', colorHex: '#2563eb', createdAt: 1, updatedAt: 1 }],
+      lectures: [{ id: 'lecture', courseId: 'course', title: 'Previous session', startedAt: 1, endedAt: 2, durationMs: 0, audioPath: '', status: 'COMPLETED' }],
+      activeCourseId: 'course', activeLectureId: 'lecture', blocksByLecture: {},
+    }));
+  });
+  await page.route('**/__file_summary', async (route) => {
+    expect(route.request().headers()['x-keyleaf-visual-task']).toBe('vocabulary');
+    await route.fulfill({ json: { overview: 'Graph theory', points: ['Dijkstra', 'Đồ thị', 'shortest path'] } });
+  });
+  await page.goto('/?live=1');
+  await page.getByText('Slides & Images', { exact: true }).click();
+  await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
+  await expect(page.getByText('Slide vocabulary added to this course.')).toBeVisible();
+  const glossary = await page.evaluate(() => JSON.parse(localStorage.getItem('keyleaf:pc:notebook:v1')!).courses[0].glossaryHint);
+  expect(glossary).toBe('Shortest path\nDijkstra, Đồ thị');
+  await page.reload();
+  await page.getByText(/^Slides & Images/).click();
+  await expect(page.getByText('Next recording', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'deck.pdf' });
+  await expect(dialog.locator('iframe')).toHaveAttribute('src', /#page=1&zoom=page-fit$/);
+  await dialog.getByRole('button', { name: 'Next slide' }).click();
+  await dialog.getByRole('button', { name: 'Zoom in' }).click();
+  await expect(dialog.locator('iframe')).toHaveAttribute('src', /#page=2&zoom=150$/);
+  await expect(dialog.getByRole('link', { name: 'Open PDF in a tab' })).toHaveAttribute('href', /^blob:/);
+});
+
+test('pins slide changes and captures a screen image while recording, then creates a code note', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'Screen sharing is exercised on Chromium; WebKit runs the deck preview and persistence scenario.');
+  await page.route('**/__file_summary', async (route) => {
+    const task = route.request().headers()['x-keyleaf-visual-task'];
+    await route.fulfill({ json: task === 'vocabulary' ? { overview: 'Graph theory', points: ['Dijkstra'] }
+      : task === 'formula' ? { overview: 'E = mc^2', points: [] }
+      : { overview: 'function f() {\n  return 42;\n}', points: ['javascript'] } });
+  });
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const audio = new AudioContext();
+      await audio.resume();
+      return audio.createMediaStreamDestination().stream;
+    };
+    navigator.mediaDevices.getDisplayMedia = async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 300;
+      canvas.height = 200;
+      const context = canvas.getContext('2d')!;
+      context.fillRect(16, 16, 200, 150);
+      const stream = canvas.captureStream(30);
+      const refresh = window.setInterval(() => context.fillRect(16, 16, 200, 150), 40);
+      const track = stream.getVideoTracks()[0]!;
+      const stop = track.stop.bind(track);
+      track.stop = () => {
+        clearInterval(refresh);
+        sessionStorage.setItem('screen-stopped', 'yes');
+        stop();
+      };
+      return stream;
+    };
+  });
+  await page.goto('/?live=1');
+  await page.getByRole('main').getByRole('button', { name: 'New Course', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Course Name' }).fill('Visual recordings');
+  await page.getByRole('button', { name: 'Create Course', exact: true }).click();
+  await page.getByText('Slides & Images', { exact: true }).click();
+  await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
+  await expect(page.getByText('Slide vocabulary added to this course.')).toBeVisible();
+  await page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first().click();
+  await expect(page.getByText('Recording started', { exact: true })).toBeVisible();
+  await expect(page.getByText('Next recording', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+  const deck = page.getByRole('dialog', { name: 'deck.pdf' });
+  await expect(deck.locator('iframe')).toHaveAttribute('src', /#page=1&zoom=page-fit$/);
+  // The real capture clock needs a tick before this transition can be distinguished from the initial marker.
+  await page.waitForTimeout(1_300);
+  await deck.getByRole('button', { name: 'Next slide' }).click();
+  await expect(deck.getByRole('status')).toContainText('Slide 2 marked at');
+  await deck.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page.getByRole('button', { name: /deck\.pdf.*Slide 2/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Capture Screen' }).click();
+  await expect(page.getByRole('button', { name: 'Screen capture.png', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem('screen-stopped'))).toBe('yes');
+  await page.getByRole('button', { name: 'Screen capture.png', exact: true }).click();
+  const image = page.getByRole('dialog', { name: 'Screen capture.png' });
+  await expect(image.getByRole('img')).toBeVisible();
+  await image.getByRole('button', { name: 'Zoom in' }).click();
+  await expect(image.getByRole('button', { name: 'Fit to view' })).toBeVisible();
+  await image.getByRole('button', { name: 'Extract Code' }).click();
+  await expect(image.getByRole('status')).toHaveText('Code added to the notes.');
+  await image.getByRole('button', { name: 'Extract Formula' }).click();
+  await expect(image.getByRole('status')).toHaveText('Formula added to the notes.');
+  const markers = await page.evaluate(() => new Promise<{ slide: number; image: number }>((resolve, reject) => {
+    const open = indexedDB.open('keyleaf_lecture_visuals_v1');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const database = open.result;
+      const read = database.transaction('visuals', 'readonly').objectStore('visuals').getAll();
+      read.onerror = () => { database.close(); reject(read.error); };
+      read.onsuccess = () => {
+        const deck = read.result.find((visual) => visual.kind === 'pdf');
+        const screenshot = read.result.find((visual) => visual.kind === 'image');
+        database.close();
+        resolve({ slide: deck?.markers.find((marker: { page: number }) => marker.page === 2)?.atMs, image: screenshot?.markers[0]?.atMs });
+      };
+    };
+  }));
+  expect(markers.slide).toBeGreaterThanOrEqual(750);
+  expect(markers.image).toBeGreaterThanOrEqual(markers.slide);
+  const notes = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('keyleaf:pc:notebook:v1')!).blocksByLecture).flat());
+  expect(notes).toContainEqual(expect.objectContaining({
+    type: 'code', contentMd: 'function f() {\n  return 42;\n}', codeLang: 'javascript', audioStartMs: markers.image,
+  }));
+  expect(notes).toContainEqual(expect.objectContaining({ type: 'math', contentMd: 'E = mc^2', audioStartMs: markers.image }));
+});

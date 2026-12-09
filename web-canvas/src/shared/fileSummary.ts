@@ -42,7 +42,7 @@ export function readFileSummaryProgress(value: unknown): FileSummaryProgress | n
   }
 }
 
-export type FileFormat = { type: 'document' | 'audio' | 'video'; mimeType: string; word?: true };
+export type FileFormat = { type: 'document' | 'audio' | 'video' | 'image'; mimeType: string; word?: true };
 
 const fileFormats = new Map<string, FileFormat>([
   ['pdf', { type: 'document', mimeType: 'application/pdf' }],

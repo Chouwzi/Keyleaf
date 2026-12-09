@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { LectureFileImporter } from '../shared/fileSummary';
+import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -59,6 +60,7 @@ export interface SubmitOptions {
 
 export interface HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly addLectureVisualNote?: VisualNoteWriter;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -91,6 +93,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 
 export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly addLectureVisualNote?: VisualNoteWriter;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -103,6 +106,7 @@ export class DefaultHostRuntime implements HostRuntime {
     this.link = link;
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
+      this.addLectureVisualNote = link.addLectureVisualNote.bind(link);
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

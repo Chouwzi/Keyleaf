@@ -34,9 +34,10 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import { LivingEditor, type EditorMode } from '../living-editor';
+import { LectureVisuals, LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
+import { mergeSlideVocabulary } from '../shared/lectureVisuals';
 import {
   CustomDialog,
   Icon,
@@ -1630,6 +1631,26 @@ function WorkspaceShellInner() {
               />
 
               <main className="flex min-h-0 flex-1 flex-col">
+                {activeCourse && runtime.addLectureVisualNote && (
+                  <LectureVisuals key={activeCourse.id} courseId={activeCourse.id} lectureId={activeLecture?.id ?? null}
+                    recordingId={capture.state.captureState === 'RECORDING' ? capture.state.lectureId : null}
+                    readRecordingMs={(id) => {
+                      const latest = capture.getLatestTelemetry();
+                      return latest?.lectureId === id ? latest.elapsedMs : 0;
+                    }}
+                    onSeek={(id, ms) => void playback.seek(id, ms)}
+                    onVocabulary={async (terms) => {
+                      const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
+                      if (!course) throw new Error('This course is no longer available.');
+                      const glossaryHint = mergeSlideVocabulary(course.glossaryHint, terms);
+                      if (glossaryHint === course.glossaryHint) return false;
+                      const reply = await doc.saveCourse({ ...course, glossaryHint });
+                      if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not save course vocabulary.');
+                      return true;
+                    }}
+                    onInsertNote={runtime.addLectureVisualNote}
+                  />
+                )}
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
