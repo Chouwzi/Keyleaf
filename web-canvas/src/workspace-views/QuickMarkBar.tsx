@@ -24,7 +24,7 @@ export function QuickMarkBar({ onMark }: { onMark: (kind: QuickMarkKind) => void
 
   return <div role="group" aria-label="Quick marks" className="flex flex-wrap gap-1">
     {MARKS.map((mark) => <button key={mark.kind} type="button" onClick={() => onMark(mark.kind)}
-      className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border px-2 text-xs"
+      className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border px-2 text-xs"
       style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-secondary)' }}>
       <Icon name={mark.icon} size={14} /><span>{mark.label}</span><kbd>Alt+{mark.shortcut}</kbd>
     </button>)}

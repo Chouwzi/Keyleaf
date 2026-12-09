@@ -419,7 +419,6 @@ export function LectureHeader({
           </span>
         ) : null}
 
-        {isCapturing && onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}
       </div>
 
       {isCapturing && onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}

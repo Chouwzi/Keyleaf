@@ -1776,6 +1776,18 @@ function WorkspaceShellInner() {
                   }}
                   onExport={handleExportMarkdown}
                   onOpenExportModal={() => setExportModalOpen(true)}
+                  onQuickMark={(kind) => {
+                    const lectureId = capture.state.lectureId;
+                    if (!lectureId) return;
+                    const labels = { 'key-point': 'Key Point', 'need-review': 'Need Review', 'exam-hint': 'Exam Hint', 'follow-up': 'Follow-Up' };
+                    void doc.createBlock({
+                      lectureId,
+                      afterBlockId: doc.state.blocks.at(-1)?.id ?? null,
+                      type: 'callout',
+                      calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
+                      contentMd: `${labels[kind]} · ${formatTimestampMs(captureTelemetry?.elapsedMs ?? 0)}`,
+                    });
+                  }}
                 />
               ) : null}
             </div>

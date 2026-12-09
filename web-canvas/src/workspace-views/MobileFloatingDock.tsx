@@ -8,6 +8,7 @@ import type {
 } from '../bridge-client/types';
 import { CustomButton, Icon, Popover } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
 
 export type MobileFloatingDockProps = Readonly<{
   activeCourse: Course | null;
@@ -23,6 +24,7 @@ export type MobileFloatingDockProps = Readonly<{
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onOpenExportModal?: () => void;
+  onQuickMark?: (kind: QuickMarkKind) => void;
 }>;
 
 export function MobileFloatingDock({
@@ -39,6 +41,7 @@ export function MobileFloatingDock({
   onRequestStopLecture,
   onExport,
   onOpenExportModal,
+  onQuickMark,
 }: MobileFloatingDockProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -92,6 +95,7 @@ export function MobileFloatingDock({
 
         {isRecording && audioStatus.lectureId ? (
           <div className="flex items-center gap-3">
+            {onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}
             <button
               type="button"
               onClick={() => onPauseLecture(audioStatus.lectureId!)}
