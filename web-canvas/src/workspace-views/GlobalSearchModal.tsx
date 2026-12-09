@@ -16,6 +16,7 @@ import type {
   NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
+import { decodeMarkdownText } from '../shared/markdownText';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   Icon,
@@ -76,13 +77,14 @@ function foldForMatch(text: string): string {
 }
 
 function cleanSnippetText(raw: string): string {
-  return raw
+  const snippet = raw
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
     .replace(/==(?:\[(?:amber|blue|green|rose|purple)\])?([^=]+)==/g, '$1')
-    .replace(/[*_`~#]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/^[ \t]{0,3}#{1,6}(?=[ \t]|$)/gm, '')
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ');
+  return decodeMarkdownText(snippet).trim();
 }
 
 function deriveCourseCode(title: string): string {

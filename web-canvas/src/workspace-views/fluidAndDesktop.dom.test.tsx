@@ -11,6 +11,7 @@ import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAda
 import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
 import type { KotlinToWebMessage, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe } from '../living-editor';
+import { escapeMarkdownText } from '../shared/markdownText';
 import { stripHeadingMarkdown } from '../shared/noteFormatting';
 import { DesktopStudioRail, extractCleanOutlineItems } from './DesktopStudioRail';
 import { computeOrganicDropletRadii, FluidSoundVisualizer } from './FluidSoundVisualizer';
@@ -225,6 +226,11 @@ describe('FluidSoundVisualizer, AcousticFeed, DesktopStudioRail & Summary Qualit
     expect(outline).toHaveLength(2);
     expect(outline[0]!.title).toContain('Dạng 3: Tích vô hướng');
     expect(outline[0]!.title).not.toContain('**');
+    const fileTitle = 'Summary: lecture_01.pdf #topic &#95;';
+    const fileOutline = extractCleanOutlineItems([{ ...blocks[0]!, contentMd: escapeMarkdownText(fileTitle) }]);
+    expect(fileOutline[0]?.title).toBe(fileTitle);
+    const formattedOutline = extractCleanOutlineItems([{ ...blocks[0]!, contentMd: '## _Formatted heading_' }]);
+    expect(formattedOutline[0]?.title).toBe('Formatted heading');
 
     // stripHeadingMarkdown preserves colored highlights like ==[blue](n log n)== (NOT turned into "blue"),
     // unwraps links like ==[blue](https://...)== and [Big O](https://...), strips <u>/<mark>/#/LaTeX, and keeps currency

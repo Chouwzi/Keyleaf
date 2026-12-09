@@ -5,6 +5,7 @@ import { act, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
+import { escapeMarkdownText } from '../shared/markdownText';
 import { LivingEditor } from './LivingEditor';
 import {
   createLivingEditor,
@@ -68,6 +69,56 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
       { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
     ] as unknown as DOMRectList);
+  });
+
+  it('hydrates only HTTP and HTTPS link marks in saved Markdown', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const markdown = '[HTTPS](https://example.com) [HTTP](http://example.net) ' +
+      '[script](javascript:void(0)) [data](data:text/plain,blocked) [mail](mailto:notes@example.com)';
+    const editor = createLivingEditor({
+      element: container,
+      blocks: [makeBlock({ contentMd: markdown })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    try {
+      expect(Array.from(container.querySelectorAll('a'), (a) => a.getAttribute('href')))
+        .toEqual(['https://example.com', 'http://example.net']);
+      expect(container.textContent).toContain('script data mail');
+      expect(container.innerHTML).not.toContain('javascript:');
+      expect(container.innerHTML).not.toContain('data:text/plain');
+      const stored = extractBlockContentMd(editor.state.doc.child(0)).contentMd;
+      expect(parseInlineMarkdown(stored).filter((node) => node.marks?.some((mark) => mark.type === 'link')))
+        .toHaveLength(2);
+      expect(editor.commands.setLink({ href: 'data:text/plain,blocked' })).toBe(false);
+    } finally {
+      editor.destroy();
+    }
+  });
+
+  it('round-trips a literal imported note through editor serialization without adding marks', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const literal = '[source](https://example.com) **bold** <u>underline</u> &#91;';
+    const editor = createLivingEditor({
+      element: container,
+      blocks: [makeBlock({ contentMd: escapeMarkdownText(literal), audioStartMs: 0, audioEndMs: 0 })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    try {
+      expect(editor.state.doc.firstChild?.textContent).toBe(literal);
+      expect(container.querySelector('a, strong, u')).toBeNull();
+      const stored = extractBlockContentMd(editor.state.doc.child(0)).contentMd;
+      editor.commands.setContent({ type: 'doc', content: [{
+        type: 'paragraph', content: parseInlineMarkdown(stored),
+      }] });
+      expect(editor.state.doc.firstChild?.textContent).toBe(literal);
+      expect(container.querySelector('a, strong, u')).toBeNull();
+    } finally {
+      editor.destroy();
+    }
   });
 
   it('keeps retracted block with .vn-strike-layer in DOM across onPatchConsumed until 1000ms completes', () => {

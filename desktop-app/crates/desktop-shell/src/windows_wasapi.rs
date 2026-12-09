@@ -14,6 +14,8 @@ use std::io;
 use desktop_core::{AudioError, CaptureSourceKind, CaptureSourceOption, PcmFrame, PcmInputPort};
 use thiserror::Error;
 
+use crate::local_audio_io::WavFileRecorder;
+
 pub const SOURCE_ID_MIC_DEFAULT: &str = "mic_default";
 pub const SOURCE_ID_SYSTEM_LOOPBACK: &str = "system_loopback";
 pub const APP_LOOPBACK_PREFIX: &str = "app_loopback:";
@@ -39,6 +41,323 @@ pub const MSG_WINDOWS_DEVICE_REMOVED: &str =
     "The selected audio device was disconnected. Choose another audio source and try again.";
 pub const MSG_WINDOWS_AUDIO_UNAVAILABLE: &str =
     "Audio capture is currently unavailable on this device. Choose another source or try again.";
+pub const MSG_WINDOWS_UNSUPPORTED_APP_CAPTURE: &str =
+    "Per-process application capture requires a newer version of Windows.";
+
+/// Supported sample layouts decoded from Windows WASAPI capture buffers into `f32` frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasapiSampleFormat {
+    Float32,
+    Pcm16,
+    Pcm24Packed,
+    /// 32-bit signed PCM (including WASAPI MSB-justified 24-in-32 container formats).
+    Pcm32,
+}
+
+impl WasapiSampleFormat {
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Pcm16 => 2,
+            Self::Pcm24Packed => 3,
+            Self::Float32 | Self::Pcm32 => 4,
+        }
+    }
+}
+
+/// Decodes little-endian interleaved WASAPI capture bytes into finite, clamped `[-1.0, 1.0]` `f32` samples.
+pub fn decode_pcm_bytes_to_f32(
+    raw_bytes: &[u8],
+    format: WasapiSampleFormat,
+    channels: u16,
+) -> Result<Vec<f32>, AudioError> {
+    if channels == 0 || channels > MAX_INPUT_CHANNELS {
+        return Err(AudioError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid channel count",
+        )));
+    }
+    let bps = format.bytes_per_sample();
+    let frame_bytes = bps
+        .checked_mul(usize::from(channels))
+        .ok_or_else(|| AudioError::Io(io::Error::new(io::ErrorKind::InvalidInput, "overflow")))?;
+    if raw_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !raw_bytes.len().is_multiple_of(frame_bytes) {
+        return Err(AudioError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio byte slice is not aligned to channel frame size",
+        )));
+    }
+    let frame_count = raw_bytes.len() / frame_bytes;
+    if frame_count > MAX_FRAME_SAMPLES {
+        return Err(AudioError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio frame exceeds maximum allowed size",
+        )));
+    }
+    let total_samples = frame_count * usize::from(channels);
+    let mut out = Vec::with_capacity(total_samples);
+    match format {
+        WasapiSampleFormat::Float32 => {
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                out.push(if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        }
+        WasapiSampleFormat::Pcm16 => {
+            for &chunk in raw_bytes.as_chunks::<2>().0 {
+                let v = i16::from_le_bytes(chunk);
+                out.push((f32::from(v) / 32_768.0).clamp(-1.0, 1.0));
+            }
+        }
+        WasapiSampleFormat::Pcm24Packed => {
+            for &chunk in raw_bytes.as_chunks::<3>().0 {
+                let raw =
+                    i32::from(chunk[0]) | (i32::from(chunk[1]) << 8) | (i32::from(chunk[2]) << 16);
+                // Sign-extend 24-bit two's complement into 32-bit signed integer.
+                let signed = (raw << 8) >> 8;
+                out.push(((f64::from(signed)) / 8_388_608.0).clamp(-1.0, 1.0) as f32);
+            }
+        }
+        WasapiSampleFormat::Pcm32 => {
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(chunk);
+                out.push((f64::from(v) / 2_147_483_648.0).clamp(-1.0, 1.0) as f32);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Sanitizes and filters Windows audio endpoint / application labels against control chars,
+/// emojis, internal virtual-driver markers, and banned UX lexicon terms.
+pub fn sanitize_device_label(raw: &str) -> Option<String> {
+    const MAX_LABEL_CHARS: usize = 80;
+    const VIRTUAL_DROP_SUBSTRINGS: &[&str] = &[
+        "vb-audio",
+        "voicemeeter",
+        "stereo mix",
+        "wave out mix",
+        "virtual cable",
+        "loopback",
+        "wasapi",
+        "wdm-ks",
+        "ksproxy",
+    ];
+    const BANNED_TOKENS_CI: &[&str] = &[
+        "vad",
+        "silero",
+        "opus",
+        "ogg",
+        "pcm",
+        "codec",
+        "codecs",
+        "bitrate",
+        "khz",
+        "dbfs",
+        "rms",
+        "hpf",
+        "agc",
+        "isclientsilenced",
+        "audiorecordingcallback",
+        "wakelock",
+        "foregroundservice",
+        "freecess",
+        "buffer",
+        "buffers",
+        "fsync",
+        "muxer",
+        "fts5",
+        "sqlite",
+        "room",
+        "database",
+        "chunk",
+        "chunks",
+        "segment",
+        "segments",
+        "batch",
+        "batches",
+        "outbox",
+        "queue",
+        "queues",
+        "fifo",
+        "drainer",
+        "conflict",
+        "conflicts",
+        "race",
+        "superseded",
+        "dead-letter",
+        "consolidator",
+        "token",
+        "tokens",
+        "ttft",
+        "endpoint",
+        "endpoints",
+        "bearer",
+        "latency",
+        "cf-access",
+        "cf-access-client-id",
+        "cf-access-client-secret",
+        "webmessageport",
+        "webmessage",
+        "bridge",
+        "hydrate",
+        "renderprocessgone",
+        "draft",
+        "drafts",
+        "stable",
+        "retracted",
+        "markdown",
+        "md",
+        "prosemirror",
+        "tiptap",
+        "nodeview",
+        "atom",
+        "katex",
+        "latex",
+        "shiki",
+        "json",
+        "schema",
+        "payload",
+        "payloads",
+        "http500",
+        "stacktrace",
+        "exception",
+        "exceptions",
+        "timeout",
+        "timeouts",
+        "tls",
+        "ssl",
+        "certificate",
+        "certificates",
+    ];
+    const BANNED_PHRASES_CI: &[&str] = &[
+        "speech threshold",
+        "wake lock",
+        "foreground service",
+        "ring buffer",
+        "audio bookmark",
+        "expected revision",
+        "idle consolidator",
+        "single live writer",
+        "live model",
+        "consolidator model",
+        "max tokens",
+        "reasoning tokens",
+        "prompt hint",
+        "glossary hint",
+        "system prompt",
+        "context window",
+        "base url",
+        "api key",
+        "bearer token",
+        "cloudflare access",
+        "cf access",
+        "dead letter",
+        "user locked",
+        "syntax ast",
+        "raw tex",
+        "http 500",
+        "stack trace",
+    ];
+
+    let mut stripped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let cp = u32::from(ch);
+        let is_emoji_or_format = matches!(
+            cp,
+            0x1F300..=0x1FAFF
+                | 0x2600..=0x27BF
+                | 0x2300..=0x23FF
+                | 0x2B00..=0x2BFF
+                | 0x1F1E6..=0x1F1FF
+                | 0x2139
+                | 0x25B6
+                | 0x2193
+                | 0x2570
+                | 0xFE0E
+                | 0xFE0F
+                | 0x061C
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xE0000..=0xE007F
+        );
+        if ch.is_control() || is_emoji_or_format {
+            stripped.push(' ');
+        } else {
+            stripped.push(ch);
+        }
+    }
+
+    let lower = stripped.to_lowercase();
+    if VIRTUAL_DROP_SUBSTRINGS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return None;
+    }
+
+    let is_banned_token = |tok: &str| -> bool {
+        if tok.is_empty() {
+            return false;
+        }
+        let is_case_sensitive_banned = matches!(tok, "WAL" | "CAS" | "AST" | "401");
+        if is_case_sensitive_banned {
+            return true;
+        }
+        let tok_lower = tok.to_lowercase();
+        BANNED_TOKENS_CI.contains(&tok_lower.as_str())
+    };
+
+    let mut kept_words: Vec<&str> = Vec::new();
+    for word in stripped.split_whitespace() {
+        let core = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if core.is_empty() {
+            continue;
+        }
+        if is_banned_token(core) {
+            continue;
+        }
+        // Check internal word-bounded alphanumeric/underscore sub-tokens (e.g. `(PCM/48)`, `USB-VAD-Mic`, `401-Room`).
+        if core
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(is_banned_token)
+        {
+            continue;
+        }
+        kept_words.push(word);
+    }
+
+    let joined = kept_words.join(" ");
+    let joined_lower = joined.to_lowercase();
+    let normalized_words = kept_words
+        .iter()
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if BANNED_PHRASES_CI
+        .iter()
+        .any(|phrase| joined_lower.contains(phrase) || normalized_words.contains(phrase))
+    {
+        return None;
+    }
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_LABEL_CHARS).collect();
+    let final_label = truncated.trim().to_string();
+    (!final_label.is_empty()).then_some(final_label)
+}
 
 /// Running desktop application eligible for Windows per-process WASAPI loopback capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +418,8 @@ pub enum WasapiError {
     ProcessNotFound(u32),
     #[error("Windows audio service is not running")]
     AudioServiceStopped,
+    #[error("Windows audio device exclusive mode is not allowed")]
+    ExclusiveModeNotAllowed,
     #[error("per-process application audio requires Windows 10 21H2 or Windows 11")]
     UnsupportedWindowsBuild,
     #[error("WASAPI operation failed (HRESULT 0x{0:08X})")]
@@ -106,11 +427,24 @@ pub enum WasapiError {
 }
 
 impl WasapiError {
+    /// Returns `true` when this error terminates the underlying capture stream/worker thread.
+    pub const fn is_fatal_stream_error(&self) -> bool {
+        matches!(
+            self,
+            Self::AccessDenied
+                | Self::DeviceInvalidated
+                | Self::AudioServiceStopped
+                | Self::ExclusiveModeNotAllowed
+                | Self::Hresult(_)
+        )
+    }
+
     pub fn from_hresult(hr: u32) -> Self {
         match hr {
             E_ACCESSDENIED => Self::AccessDenied,
             AUDCLNT_E_DEVICE_INVALIDATED => Self::DeviceInvalidated,
             AUDCLNT_E_SERVICE_NOT_RUNNING => Self::AudioServiceStopped,
+            AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED => Self::ExclusiveModeNotAllowed,
             other => Self::Hresult(other),
         }
     }
@@ -130,9 +464,13 @@ impl WasapiError {
                 io::ErrorKind::NotConnected,
                 MSG_WINDOWS_AUDIO_UNAVAILABLE,
             )),
+            Self::ExclusiveModeNotAllowed => AudioError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                MSG_WINDOWS_AUDIO_UNAVAILABLE,
+            )),
             Self::UnsupportedWindowsBuild => AudioError::Io(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Per-process application capture requires a newer version of Windows.",
+                MSG_WINDOWS_UNSUPPORTED_APP_CAPTURE,
             )),
             Self::Hresult(_) => AudioError::Io(io::Error::other(MSG_WINDOWS_AUDIO_UNAVAILABLE)),
         }
@@ -375,6 +713,7 @@ pub struct WindowsWasapiPort<B: WasapiBackend> {
     backend: B,
     ring: BoundedPcmRingBuffer,
     active_source: Option<String>,
+    wav_recorder: Option<WavFileRecorder>,
 }
 
 impl<B: WasapiBackend> WindowsWasapiPort<B> {
@@ -387,6 +726,37 @@ impl<B: WasapiBackend> WindowsWasapiPort<B> {
             backend,
             ring: BoundedPcmRingBuffer::new(ring_capacity_frames),
             active_source: None,
+            wav_recorder: None,
+        }
+    }
+
+    /// Attaches or clears an incremental [`WavFileRecorder`] that receives every normalized
+    /// 16 kHz mono frame yielded by [`PcmInputPort::poll_frame`], returning any prior recorder.
+    pub fn set_wav_recorder(
+        &mut self,
+        recorder: Option<WavFileRecorder>,
+    ) -> Option<WavFileRecorder> {
+        std::mem::replace(&mut self.wav_recorder, recorder)
+    }
+
+    /// Detaches and returns the active [`WavFileRecorder`], if any, for explicit finalization.
+    pub fn take_wav_recorder(&mut self) -> Option<WavFileRecorder> {
+        self.wav_recorder.take()
+    }
+
+    /// Flushes and syncs any attached [`WavFileRecorder`] (e.g. when pausing capture).
+    pub fn flush_wav_recorder(&mut self) {
+        if let Some(rec) = self.wav_recorder.as_mut() {
+            let _ = rec.flush_and_sync();
+        }
+    }
+
+    fn record_samples(&mut self, samples: &[f32]) {
+        if let Some(rec) = self.wav_recorder.as_mut()
+            && rec.append_f32_samples(samples).is_err()
+            && let Some(failed) = self.wav_recorder.take()
+        {
+            let _ = failed.finalize();
         }
     }
 
@@ -429,14 +799,10 @@ impl<B: WasapiBackend> WindowsWasapiPort<B> {
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    if matches!(
-                        err,
-                        WasapiError::AccessDenied
-                            | WasapiError::DeviceInvalidated
-                            | WasapiError::AudioServiceStopped
-                    ) {
+                    if err.is_fatal_stream_error() {
                         self.active_source = None;
                         self.ring.clear();
+                        self.flush_wav_recorder();
                         let _ = self.backend.close();
                     }
                     return Err(err.into_audio_error());
@@ -494,12 +860,14 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
             return Err(AudioError::NotCapturing);
         }
         if let Some(buffered) = self.ring.pop() {
+            self.record_samples(&buffered.samples);
             return Ok(Some(buffered));
         }
         match self.backend.read_raw_frame() {
             Ok(Some(raw)) => {
                 let normalized =
                     normalize_to_16khz_mono(&raw.samples, raw.sample_rate_hz, raw.channels)?;
+                self.record_samples(&normalized);
                 Ok(Some(PcmFrame {
                     samples: normalized,
                     sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
@@ -509,14 +877,10 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
             }
             Ok(None) => Ok(None),
             Err(err) => {
-                if matches!(
-                    err,
-                    WasapiError::AccessDenied
-                        | WasapiError::DeviceInvalidated
-                        | WasapiError::AudioServiceStopped
-                ) {
+                if err.is_fatal_stream_error() {
                     self.active_source = None;
                     self.ring.clear();
+                    self.flush_wav_recorder();
                     let _ = self.backend.close();
                 }
                 Err(err.into_audio_error())
@@ -527,6 +891,7 @@ impl<B: WasapiBackend> PcmInputPort for WindowsWasapiPort<B> {
     fn stop(&mut self) -> Result<(), AudioError> {
         self.active_source = None;
         self.ring.clear();
+        self.flush_wav_recorder();
         let _ = self.backend.close();
         Ok(())
     }
@@ -646,10 +1011,170 @@ mod tests {
         assert!(port.active_source().is_none());
         assert!(port.stop().is_ok());
 
-        // Unknown HRESULT maps cleanly without exposing raw hex codes in user-reachable AudioError
-        let raw_hr_err = WasapiError::from_hresult(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)
-            .into_audio_error()
-            .to_string();
-        assert!(!raw_hr_err.contains("0x8889"));
+        // Unknown/exclusive HRESULT maps cleanly without exposing raw hex codes in user-reachable AudioError
+        let raw_hr_err = WasapiError::from_hresult(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED);
+        assert_eq!(raw_hr_err, WasapiError::ExclusiveModeNotAllowed);
+        assert!(!raw_hr_err.into_audio_error().to_string().contains("0x8889"));
+
+        // ExclusiveModeNotAllowed and unmapped Hresult tear down active_source & close backend
+        // in both poll_frame and pump_available_frames so callers never stall on Ok(None) forever.
+        port.backend_mut().set_close_error(None);
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("start for excl");
+        port.backend_mut()
+            .set_poll_error(Some(WasapiError::ExclusiveModeNotAllowed));
+        assert!(port.poll_frame().is_err());
+        assert!(port.active_source().is_none());
+        assert!(port.backend().active_target().is_none());
+        assert!(matches!(port.poll_frame(), Err(AudioError::NotCapturing)));
+
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("start for hres");
+        port.backend_mut()
+            .set_poll_error(Some(WasapiError::Hresult(0x8889_0099)));
+        assert!(port.pump_available_frames().is_err());
+        assert!(port.active_source().is_none());
+        assert!(port.backend().active_target().is_none());
+    }
+
+    #[test]
+    fn decodes_float32_pcm16_pcm24_and_pcm32_formats_and_sanitizes_labels() {
+        // IEEE Float32 with NaN/Inf/out-of-range
+        let mut f32_bytes = Vec::new();
+        for v in [0.5_f32, -0.5, f32::NAN, f32::INFINITY, 2.5, -2.5] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let decoded_f32 =
+            decode_pcm_bytes_to_f32(&f32_bytes, WasapiSampleFormat::Float32, 2).expect("f32");
+        assert_eq!(decoded_f32, vec![0.5, -0.5, 0.0, 0.0, 1.0, -1.0]);
+
+        // PCM16
+        let mut p16_bytes = Vec::new();
+        for v in [0_i16, i16::MAX, i16::MIN, 16_384] {
+            p16_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let decoded_p16 =
+            decode_pcm_bytes_to_f32(&p16_bytes, WasapiSampleFormat::Pcm16, 2).expect("pcm16");
+        assert!((decoded_p16[0] - 0.0).abs() < 1e-6);
+        assert!((decoded_p16[1] - (32767.0 / 32768.0)).abs() < 1e-5);
+        assert!((decoded_p16[2] - (-1.0)).abs() < 1e-6);
+        assert!((decoded_p16[3] - 0.5).abs() < 1e-5);
+
+        // Packed 24-bit little-endian signed PCM
+        let mut p24_bytes = Vec::new();
+        p24_bytes.extend_from_slice(&[0x00, 0x00, 0x40]); // +0.5 (0x400000 / 0x800000)
+        p24_bytes.extend_from_slice(&[0x00, 0x00, 0x80]); // -1.0 (-0x800000 / 0x800000)
+        let decoded_p24 =
+            decode_pcm_bytes_to_f32(&p24_bytes, WasapiSampleFormat::Pcm24Packed, 1).expect("pcm24");
+        assert!((decoded_p24[0] - 0.5).abs() < 1e-6);
+        assert!((decoded_p24[1] - (-1.0)).abs() < 1e-6);
+
+        // PCM32 (and 24-in-32 MSB-justified)
+        let mut p32_bytes = Vec::new();
+        p32_bytes.extend_from_slice(&(1_073_741_824_i32).to_le_bytes()); // +0.5
+        p32_bytes.extend_from_slice(&i32::MIN.to_le_bytes()); // -1.0
+        let decoded_p32 =
+            decode_pcm_bytes_to_f32(&p32_bytes, WasapiSampleFormat::Pcm32, 2).expect("pcm32");
+        assert!((decoded_p32[0] - 0.5).abs() < 1e-6);
+        assert!((decoded_p32[1] - (-1.0)).abs() < 1e-6);
+
+        // Unaligned byte buffer and zero channel rejected
+        assert!(decode_pcm_bytes_to_f32(&[0, 1, 2], WasapiSampleFormat::Pcm16, 1).is_err());
+        assert!(decode_pcm_bytes_to_f32(&[0, 1], WasapiSampleFormat::Pcm16, 0).is_err());
+
+        // Device label sanitization
+        assert_eq!(
+            sanitize_device_label("  Microphone (Realtek Audio)  "),
+            Some("Microphone (Realtek Audio)".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("USB Mic 🎙️ PCM 48 kHz"),
+            Some("USB Mic 48".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("USB Mic (PCM/Opus)"),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("USB Mic (PCM/48)"),
+            Some("USB Mic".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("Headset (Opus-Codec)"),
+            Some("Headset".to_string())
+        );
+        assert_eq!(sanitize_device_label("USB-VAD-Mic"), None);
+        assert_eq!(sanitize_device_label("401-Room"), None);
+        assert_eq!(
+            sanitize_device_label("Microphone ForegroundService Device"),
+            Some("Microphone Device".to_string())
+        );
+        assert_eq!(sanitize_device_label("Mic (API/Key)"), None);
+        assert_eq!(
+            sanitize_device_label("\u{202E}spoofed\u{200B}\u{2066}\u{FEFF}\u{E0001}\u{061C}"),
+            Some("spoofed".to_string())
+        );
+        assert_eq!(
+            sanitize_device_label("CABLE Output (VB-Audio Virtual Cable)"),
+            None
+        );
+        assert_eq!(sanitize_device_label("Stereo Mix (Realtek)"), None);
+        assert_eq!(sanitize_device_label("   \t\r\n  "), None);
+    }
+
+    #[test]
+    fn attached_wav_recorder_persists_normalized_polled_frames_and_flushes_on_stop() {
+        let dir =
+            std::env::temp_dir().join(format!("keyleaf_wasapi_wav_hook_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp audio dir");
+
+        let mut backend = MockWasapiBackend::new(Vec::new());
+        // Two 48 kHz stereo frames (960 stereo frames = 320 mono 16 kHz samples each)
+        backend.push_raw_frame(PcmFrame {
+            samples: vec![0.25; 960 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 20,
+        });
+        backend.push_raw_frame(PcmFrame {
+            samples: vec![-0.25; 960 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 40,
+        });
+
+        let mut port = WindowsWasapiPort::new(backend);
+        let recorder = WavFileRecorder::create(&dir, "lecture_live.wav").expect("create wav");
+        assert!(port.set_wav_recorder(Some(recorder)).is_none());
+        port.start(SOURCE_ID_MIC_DEFAULT).expect("start mic");
+
+        // Pump first two frames into ring buffer, then push a third frame directly on the backend
+        // so both the buffered ring path and direct backend poll path are verified.
+        assert_eq!(port.pump_available_frames().expect("pump"), 2);
+        port.backend_mut().push_raw_frame(PcmFrame {
+            samples: vec![0.125; 960 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 60,
+        });
+        assert!(port.poll_frame().expect("poll 1 (ring)").is_some());
+        port.flush_wav_recorder();
+        assert!(port.poll_frame().expect("poll 2 (ring)").is_some());
+        assert!(port.poll_frame().expect("poll 3 (direct)").is_some());
+        port.stop().expect("stop");
+
+        let summary = port
+            .take_wav_recorder()
+            .expect("recorder still attached until explicitly taken")
+            .finalize()
+            .expect("finalize wav");
+        assert_eq!(summary.sample_count, 960);
+        assert_eq!(summary.data_bytes, 1_920);
+        assert_eq!(summary.total_bytes, 1_964);
+
+        let bytes = std::fs::read(&summary.path).expect("read wav");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

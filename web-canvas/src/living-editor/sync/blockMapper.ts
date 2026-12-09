@@ -1,6 +1,7 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
+import { escapeMarkdownText, toSafeHttpHref } from '../../shared/markdownText';
 import {
   parseMarkdownListTree,
   resolveOrderedListStart,
@@ -10,9 +11,9 @@ import { normalizeHighlightColor, type HighlightColor } from '../extensions/High
 import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
-const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}\s+/;
+const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 
 const HIGHLIGHT_COLOR_PREFIX_RE =
   /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
@@ -272,7 +273,9 @@ function pushTextWithBreaks(nodes: JSONContent[], text: string): void {
 }
 
 function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): void {
-  if (token.startsWith('***') && token.endsWith('***') && token.length > 6) {
+  if (token.startsWith('&#')) {
+    nodes.push({ type: 'text', text: String.fromCharCode(Number(token.slice(2, -1))) });
+  } else if (token.startsWith('***') && token.endsWith('***') && token.length > 6) {
     const inner = token.slice(3, -3);
     if (depth < MAX_INLINE_NESTING_DEPTH) {
       const parsed = attachMarkToNodes(
@@ -373,16 +376,11 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
   }
 }
 
-const SAFE_INLINE_LINK_URI_RE = /^(?:https?:\/\/|mailto:)/i;
-
-function isSafeInlineLinkHref(href: string): boolean {
-  const trimmed = href.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
-  return SAFE_INLINE_LINK_URI_RE.test(trimmed);
-}
-
 export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   if (!raw) return [];
+  // Brackets past the last possible link separator can only be plain text or other markup.
+  const lastLinkEnd = raw.lastIndexOf(')');
+  const lastLinkSeparator = lastLinkEnd > 0 ? raw.lastIndexOf('](', lastLinkEnd - 1) : -1;
   const nodes: JSONContent[] = [];
   let textStart = 0;
   let scanPos = 0;
@@ -403,9 +401,15 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
 
     const match = cachedSimpleMatch;
     const linkSearchStart = scanPos > skipBracketsBefore ? scanPos : skipBracketsBefore;
-    const linkBracketIdx = linkSearchStart < raw.length ? raw.indexOf('[', linkSearchStart) : -1;
+    const linkBracketIdx = linkSearchStart < lastLinkSeparator
+      ? raw.indexOf('[', linkSearchStart)
+      : -1;
 
-    if (linkBracketIdx !== -1 && (match === null || linkBracketIdx < match.index)) {
+    if (
+      linkBracketIdx !== -1 &&
+      linkBracketIdx < lastLinkSeparator &&
+      (match === null || linkBracketIdx < match.index)
+    ) {
       const attempt = tryParseMarkdownLink(
         raw,
         linkBracketIdx,
@@ -415,28 +419,19 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
       lineBracketCache = attempt.lineBracketCache;
       lineParenCache = attempt.lineParenCache;
       if (attempt.ok) {
+        const href = toSafeHttpHref(attempt.href);
         if (linkBracketIdx > textStart) {
           pushTextWithBreaks(nodes, raw.slice(textStart, linkBracketIdx));
         }
         const labelText = attempt.label || attempt.href;
-        const safeHref = isSafeInlineLinkHref(attempt.href) ? attempt.href.trim() : null;
-        if (safeHref) {
-          if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<\\]/.test(attempt.label)) {
-            nodes.push(
-              ...attachMarkToNodes(parseInlineMarkdown(attempt.label, depth + 1), {
-                type: 'link',
-                attrs: { href: safeHref },
-              }),
-            );
-          } else {
-            nodes.push({
-              type: 'text',
-              text: labelText,
-              marks: [{ type: 'link', attrs: { href: safeHref } }],
-            });
-          }
+        if (href) {
+          const label: JSONContent[] =
+            attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<&\\]/.test(attempt.label)
+              ? parseInlineMarkdown(attempt.label, depth + 1)
+              : [{ type: 'text', text: labelText }];
+          nodes.push(...attachMarkToNodes(label, { type: 'link', attrs: { href } }));
         } else if (attempt.label) {
-          if (depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<\\]/.test(attempt.label)) {
+          if (depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<&\\]/.test(attempt.label)) {
             nodes.push(...parseInlineMarkdown(attempt.label, depth + 1));
           } else {
             pushTextWithBreaks(nodes, attempt.label);
@@ -736,7 +731,14 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
       const hasCode = child.marks.some((m) => m.type.name === 'code');
       const highlightMark = child.marks.find((m) => m.type.name === 'highlight');
       const linkMark = child.marks.find((m) => m.type.name === 'link');
-      if (hasCode) text = `\`${text}\``;
+      if (hasCode) {
+        text = `\`${text}\``;
+      } else if (/[*`\[$=~<&]/.test(text)) {
+        const parsed = parseInlineMarkdown(text);
+        if (parsed.length !== 1 || parsed[0]?.text !== text || parsed[0].marks?.length) {
+          text = escapeMarkdownText(text);
+        }
+      }
       if (hasBold) text = `**${text}**`;
       if (hasItalic) text = `*${text}*`;
       if (hasStrike) text = `~~${text}~~`;
@@ -865,6 +867,7 @@ export function insertBlockIntoEditor(
   ) {
     const tr = editor.state.tr
       .replaceWith(0, doc.content.size, pmNode)
+      .setMeta('preventAutolink', true)
       .setMeta('addToHistory', false);
     editor.view.dispatch(tr);
     return true;
@@ -879,7 +882,9 @@ export function insertBlockIntoEditor(
     }
   }
 
-  const tr = editor.state.tr.insert(insertPos, pmNode).setMeta('addToHistory', false);
+  const tr = editor.state.tr.insert(insertPos, pmNode)
+    .setMeta('preventAutolink', true)
+    .setMeta('addToHistory', false);
   editor.view.dispatch(tr);
   return true;
 }
@@ -915,6 +920,7 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
   const pmNode = editor.state.schema.nodeFromJSON(blockToTipTapNode(block));
   const tr = editor.state.tr
     .replaceWith(existing.pos, existing.end, pmNode)
+    .setMeta('preventAutolink', true)
     .setMeta('addToHistory', false);
   editor.view.dispatch(tr);
   return true;
