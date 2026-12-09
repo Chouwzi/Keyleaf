@@ -1209,6 +1209,14 @@ function WorkspaceShellInner() {
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const showListeningEmpty =
     isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
+  const reviewSegments = doc.state.blocks
+    .filter((block) => block.status !== 'retracted' && /^(?:Need Review|Exam Hint)\s*[·:]\s*\d{1,2}:\d{2}$/.test(block.contentMd.trim()))
+    .map((block) => {
+      const timestamp = /(?:Need Review|Exam Hint)\s*[·:]\s*(\d{1,2}):(\d{2})$/.exec(block.contentMd.trim());
+      return timestamp ? (Number(timestamp[1]) * 60 + Number(timestamp[2])) * 1000 : null;
+    })
+    .filter((position): position is number => position !== null)
+    .sort((a, b) => a - b);
   const showPlayer = playback.state.lectureId !== null;
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
@@ -1725,6 +1733,7 @@ function WorkspaceShellInner() {
                   playback={playback.state}
                   theme={vault.state.theme}
                   isCompact={isCompact}
+                  reviewSegments={reviewSegments}
                   onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
                   onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
                   onChangeSpeed={(speed) => void playback.setSpeed(speed)}

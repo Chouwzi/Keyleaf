@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   useOptionalHostRuntime,
   type AppTheme,
@@ -14,6 +14,7 @@ export type AudioPlayerBarProps = Readonly<{
   theme?: AppTheme;
   isCompact?: boolean;
   label?: string;
+  reviewSegments?: readonly number[];
   onTogglePlayPause: (lectureId: string) => void;
   onSeek: (lectureId: string, positionMs: number) => void;
   onChangeSpeed: (speed: number) => void;
@@ -41,6 +42,7 @@ export function AudioPlayerBar({
   theme: _theme = 'light',
   isCompact = false,
   label,
+  reviewSegments = [],
   onTogglePlayPause,
   onSeek,
   onChangeSpeed,
@@ -51,6 +53,9 @@ export function AudioPlayerBar({
     runtime?.getLatestTelemetry('playback') ?? null,
   );
   const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
+  const [isReviewingMarks, setIsReviewingMarks] = useState(false);
+  const reviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reviewGenerationRef = useRef(0);
 
   useEffect(() => {
     if (!runtime) return;
@@ -64,6 +69,11 @@ export function AudioPlayerBar({
     setScrubPositionMs(null);
   }, [playback.lectureId]);
 
+  useEffect(() => () => {
+    reviewGenerationRef.current += 1;
+    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+  }, []);
+
   if (!playback.lectureId) return null;
 
   const lectureId = playback.lectureId;
@@ -76,6 +86,31 @@ export function AudioPlayerBar({
   const position =
     scrubPositionMs !== null ? Math.min(duration, Math.max(0, scrubPositionMs)) : livePosition;
   const valueText = `${spokenTime(position)} of ${spokenTime(duration)}`;
+  const playReviewSegments = () => {
+    if (reviewSegments.length === 0) return;
+    setIsReviewingMarks(true);
+    const generation = ++reviewGenerationRef.current;
+    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    const playAt = (index: number) => {
+      if (generation !== reviewGenerationRef.current) return;
+      if (index >= reviewSegments.length) {
+        setIsReviewingMarks(false);
+        reviewTimerRef.current = null;
+        onTogglePlayPause(lectureId);
+        return;
+      }
+      onSeek(lectureId, reviewSegments[index]!);
+      if (!playback.isPlaying) onTogglePlayPause(lectureId);
+      reviewTimerRef.current = setTimeout(() => playAt(index + 1), 20_000);
+    };
+    playAt(0);
+  };
+  const stopReviewSequence = () => {
+    reviewGenerationRef.current += 1;
+    setIsReviewingMarks(false);
+    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    reviewTimerRef.current = null;
+  };
 
   const statusText =
     label ??
@@ -100,7 +135,10 @@ export function AudioPlayerBar({
       <button
         type="button"
         aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}
-        onClick={() => onTogglePlayPause(lectureId)}
+        onClick={() => {
+          stopReviewSequence();
+          onTogglePlayPause(lectureId);
+        }}
         className="group -ml-2 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
       >
         <span
@@ -114,7 +152,7 @@ export function AudioPlayerBar({
         </span>
       </button>
 
-      <CustomButton variant="icon" visualSize="sm" aria-label="Rewind 5 seconds" onClick={() => onSeek(lectureId, Math.max(0, position - 5_000))}>
+      <CustomButton variant="icon" visualSize="sm" aria-label="Rewind 5 seconds" onClick={() => { stopReviewSequence(); onSeek(lectureId, Math.max(0, position - 5_000)); }}>
         <span className="text-[11px] font-semibold">−5</span>
       </CustomButton>
 
@@ -136,6 +174,7 @@ export function AudioPlayerBar({
           ariaValueText={valueText}
           onChange={(nextMs) => setScrubPositionMs(nextMs)}
           onCommit={(nextMs) => {
+            stopReviewSequence();
             setScrubPositionMs(null);
             onSeek(lectureId, nextMs);
           }}
@@ -163,10 +202,19 @@ export function AudioPlayerBar({
         variant="icon"
         visualSize="sm"
         aria-label="Close audio player"
-        onClick={onClose}
+        onClick={() => {
+          stopReviewSequence();
+          onClose();
+        }}
       >
         <Icon name="x" size={16} />
       </CustomButton>
+
+      {reviewSegments.length > 0 ? (
+        <CustomButton variant="secondary" size="sm" aria-label={isReviewingMarks ? 'Stop marked review clips' : 'Play marked review clips'} aria-pressed={isReviewingMarks} onClick={isReviewingMarks ? stopReviewSequence : playReviewSegments}>
+          {isReviewingMarks ? 'Stop review' : 'Review marks'}
+        </CustomButton>
+      ) : null}
     </div>
   );
 }
