@@ -14,6 +14,8 @@ export interface InstantSpeechPreviewOptions {
   captureMode: 'mic' | 'meeting';
   sharedTrack: MediaStreamTrack | null;
   onInterimSpeech?: (text: string) => void;
+  /** Receives each utterance separately, so a transcript can follow changes. */
+  onSpeechResult?: (text: string, isFinal: boolean) => void;
   lang?: string;
 }
 
@@ -149,7 +151,7 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
     __enableSpeechPreviewInWebdriver?: boolean;
   };
   const g = globalThis as unknown as SpeechGlobal;
-  if (!options.onInterimSpeech) return NOOP_PREVIEW;
+  if (!options.onInterimSpeech && !options.onSpeechResult) return NOOP_PREVIEW;
   if (typeof navigator !== 'undefined' && navigator.webdriver === true && !g.__enableSpeechPreviewInWebdriver) return NOOP_PREVIEW;
   const Ctor = g.SpeechRecognition ?? g.webkitSpeechRecognition ?? g.window?.SpeechRecognition ?? g.window?.webkitSpeechRecognition;
   if (typeof Ctor !== 'function') return NOOP_PREVIEW;
@@ -181,10 +183,20 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
   recognition.onresult = (ev) => {
     if (paused || stopped || permanentlyDisabled) return;
     emptyRestarts = 0;
-    let text = '';
-    for (let i = ev.resultIndex ?? 0; i < ev.results.length; i += 1) text += `${ev.results[i]?.[0]?.transcript ?? ''} `;
-    const cleaned = text.replace(/\s+/g, ' ').trim().slice(-140).trim();
-    if (cleaned && cleaned !== lastEmitted) { lastEmitted = cleaned; options.onInterimSpeech?.(cleaned); }
+    // The results array accumulates for the whole recognition session, so the
+    // concatenation is the full text heard so far. A restart (onend) resets
+    // it, which the feed detects as a shorter string.
+    let full = '';
+    let lastIsFinal = false;
+    const count = ev.results.length;
+    for (let i = 0; i < count; i += 1) {
+      full += `${ev.results[i]?.[0]?.transcript ?? ''} `;
+      lastIsFinal = Boolean(ev.results[i]?.isFinal);
+    }
+    const cleanedFull = full.replace(/\s+/g, ' ').trim();
+    if (cleanedFull) options.onSpeechResult?.(cleanedFull, lastIsFinal);
+    const tail = cleanedFull.slice(-140).trim();
+    if (tail && tail !== lastEmitted) { lastEmitted = tail; options.onInterimSpeech?.(tail); }
   };
   recognition.onerror = (ev) => { if (FATAL_SPEECH_ERRORS.has(String(ev?.error ?? ''))) permanentlyDisabled = true; };
   recognition.onend = () => {

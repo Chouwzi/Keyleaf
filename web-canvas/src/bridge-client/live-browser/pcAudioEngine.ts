@@ -235,6 +235,10 @@ export interface BrowserAudioSessionCallbacks {
   onIdleSilence: (silenceDurationMs: number) => void;
   onMicError: (message: string) => void;
   onInterimSpeech?: (text: string) => void;
+  /** Same recognition stream, but each update is offered for a transcript. */
+  onSpeechResult?: (text: string, isFinal: boolean) => void;
+  /** BCP-47 tag used by the browser recogniser. */
+  speechLanguage?: string;
 }
 
 export interface BrowserAudioSession {
@@ -459,7 +463,10 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         }
       });
 
-      if (callbacks.useBrowserSpeechPreview !== false && callbacks.onInterimSpeech) {
+      if (
+        callbacks.useBrowserSpeechPreview !== false &&
+        (callbacks.onInterimSpeech || callbacks.onSpeechResult)
+      ) {
         const sharedTrack =
           (mode === 'mic' ? micStream?.getAudioTracks()[0] : null) ??
           voiceGraph.processedStream?.getAudioTracks()[0] ??
@@ -470,6 +477,8 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           captureMode: mode,
           sharedTrack,
           onInterimSpeech: callbacks.onInterimSpeech,
+          onSpeechResult: callbacks.onSpeechResult,
+          lang: callbacks.speechLanguage,
         });
       }
 

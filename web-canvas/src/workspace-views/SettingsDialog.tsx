@@ -19,6 +19,12 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
+import {
+  DEFAULT_TRANSCRIPT_LANGUAGE,
+  readStoredTranscriptLanguage,
+  TRANSCRIPT_LANGUAGES,
+  writeStoredTranscriptLanguage,
+} from '../shared/transcriptLanguage';
 import { sanitizePlainError } from './plainErrors';
 import {
   type CapturePace,
@@ -73,6 +79,7 @@ export function SettingsDialog({
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
   const [vaultResetPending, setVaultResetPending] = useState(false);
+  const [spokenLanguage, setSpokenLanguage] = useState<string>(DEFAULT_TRANSCRIPT_LANGUAGE);
 
   useEffect(() => {
     if (!open) return;
@@ -87,6 +94,7 @@ export function SettingsDialog({
     setClearApiKey(false);
     setClearCfAccessSecret(false);
     setVaultResetPending(false);
+    setSpokenLanguage(readStoredTranscriptLanguage());
   }, [open, settings, studioPreferences, theme]);
 
   useEffect(() => {
@@ -154,6 +162,7 @@ export function SettingsDialog({
   };
 
   const handleSave = () => {
+    writeStoredTranscriptLanguage(spokenLanguage);
     onSaveStudioPreferences?.(prefsForm);
     onSave(buildOutboundSettings());
     pushToast({
@@ -282,6 +291,17 @@ export function SettingsDialog({
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, noiseSuppression: checked }))
             }
+          />
+
+          <CustomSelect
+            id="settings-spoken-language"
+            label="Spoken language"
+            value={spokenLanguage}
+            options={TRANSCRIPT_LANGUAGES.map((lang) => ({
+              value: lang.value,
+              label: lang.label,
+            }))}
+            onChange={(val) => setSpokenLanguage(val)}
           />
         </section>
 

@@ -1683,6 +1683,24 @@ export interface LiveChunkSynthesisResult {
   ops: SanitizedPcOp[];
 }
 
+/**
+ * One transcribed slice of speech, ready to be structured into notes. The text
+ * was produced by browser recognition or the server's speech endpoint, so no
+ * audio is attached here.
+ */
+export interface TranscriptSynthesisInput {
+  lectureId: string;
+  glossaryHint: string;
+  settings: AppSettings;
+  preferences?: Partial<NoteCapturePreferences>;
+  getCurrentBlocks: () => NoteBlock[];
+  transcript: string;
+  startMs: number;
+  endMs: number;
+  allowEmptyOpsRescue?: boolean;
+  shouldCommit?: () => boolean;
+}
+
 export interface WindowConsolidationInput {
   lectureId: string;
   glossaryHint: string;
@@ -1873,22 +1891,107 @@ export class LiveNoteSynthesisEngine {
     }
 
     const parsed = parseAiPatchJson(raw.rawContent);
+    return this.applyParsedPatch({
+      lectureId: input.lectureId,
+      parsed,
+      getCurrentBlocks: input.getCurrentBlocks,
+      aliasToBlockId: ctx.aliasToBlockId,
+      openConstructTargetId: ctx.openConstructTargetId,
+      startMs: input.startMs,
+      endMs: input.endMs,
+      allowEmptyOpsRescue: input.allowEmptyOpsRescue,
+    });
+  }
+
+  /**
+   * Structures a slice of already-transcribed speech. The model only writes
+   * notes from the text, so a model with no audio support works unchanged; all
+   * of the transcript state stays on this engine instance and is dropped by
+   * `clearLecture`.
+   */
+  async processTranscriptChunk(input: TranscriptSynthesisInput): Promise<LiveChunkSynthesisResult> {
+    const prefs: NoteCapturePreferences = {
+      ...DEFAULT_NOTE_PREFERENCES,
+      ...input.preferences,
+    };
+    const transcripts = this.recentTranscripts.get(input.lectureId) ?? [];
+    const systemPrompt = buildLiveSystemPrompt(input.glossaryHint, prefs);
+    const ctx = buildLiveUserContext(
+      input.getCurrentBlocks(),
+      transcripts,
+      input.startMs,
+      input.endMs,
+    );
+
+    const completeText = this.aiClient.completeTextChunk;
+    if (!completeText) {
+      throw new Error('This server cannot structure a text transcript.');
+    }
+    const raw = await completeText.call(
+      this.aiClient,
+      input.settings,
+      systemPrompt,
+      ctx.userContext,
+      input.transcript,
+    );
+
+    if (input.shouldCommit && !input.shouldCommit()) {
+      return { committed: false, displayTranscript: null, ops: [] };
+    }
+
+    const parsed = parseAiPatchJson(raw.rawContent);
+    return this.applyParsedPatch({
+      lectureId: input.lectureId,
+      parsed,
+      getCurrentBlocks: input.getCurrentBlocks,
+      aliasToBlockId: ctx.aliasToBlockId,
+      openConstructTargetId: ctx.openConstructTargetId,
+      startMs: input.startMs,
+      endMs: input.endMs,
+      allowEmptyOpsRescue: input.allowEmptyOpsRescue,
+      // Speech was already transcribed, so the transcript is exactly what the
+      // caller supplied when the model returns none of its own.
+      fallbackHeard: input.transcript,
+    });
+  }
+
+  /**
+   * Shared tail of both capture paths: records the heard text, tracks coverage,
+   * and turns the model's patch into sanitized operations.
+   */
+  private applyParsedPatch(params: {
+    lectureId: string;
+    parsed: ParsedAiPatchResponse;
+    getCurrentBlocks: () => NoteBlock[];
+    aliasToBlockId: Map<string, string>;
+    openConstructTargetId: string | null;
+    startMs: number;
+    endMs: number;
+    allowEmptyOpsRescue?: boolean;
+    fallbackHeard?: string;
+  }): LiveChunkSynthesisResult {
+    const { lectureId, parsed } = params;
+    const transcripts = this.recentTranscripts.get(lectureId) ?? [];
     let displayTranscript: string | null = null;
 
-    if (isMeaningfulTranscript(parsed.verbatimHeard)) {
-      const heard = parsed.verbatimHeard.trim();
-      const prevFinal = this.lastChunkFinalTranscript.get(input.lectureId) ?? '';
+    const heard = isMeaningfulTranscript(parsed.verbatimHeard)
+      ? parsed.verbatimHeard
+      : params.fallbackHeard ?? '';
+
+    if (isMeaningfulTranscript(heard)) {
+      const cleanHeard = heard.trim();
+      const prevFinal = this.lastChunkFinalTranscript.get(lectureId) ?? '';
       const displayHeard =
-        (prevFinal ? stitchOverlappingTranscript(prevFinal, heard) : heard) || heard;
-      this.lastChunkFinalTranscript.set(input.lectureId, heard);
+        (prevFinal ? stitchOverlappingTranscript(prevFinal, cleanHeard) : cleanHeard) || cleanHeard;
+      this.lastChunkFinalTranscript.set(lectureId, cleanHeard);
       if (!parsed.noLectureContent && isMeaningfulTranscript(displayHeard)) {
-        this.recentTranscripts.set(input.lectureId, [...transcripts, displayHeard].slice(-6));
+        this.recentTranscripts.set(lectureId, [...transcripts, displayHeard].slice(-6));
       }
       if (!parsed.noLectureContent) {
-        this.coverageLedger.recordSegment(input.lectureId, {
-          startMs: input.startMs,
-          endMs: input.endMs,
-          verbatimHeard: heard,
+        this.coverageLedger.recordSegment(lectureId, {
+          startMs: params.startMs,
+          endMs: params.endMs,
+          verbatimHeard: cleanHeard,
         });
       }
       displayTranscript = displayHeard;
@@ -1896,16 +1999,16 @@ export class LiveNoteSynthesisEngine {
 
     let ops: SanitizedPcOp[] = [];
     if (!parsed.noLectureContent && parsed.ops.length > 0) {
-      const resolvedOps = resolveAliasedOps(parsed.ops, ctx.aliasToBlockId);
+      const resolvedOps = resolveAliasedOps(parsed.ops, params.aliasToBlockId);
       ops = sanitizeAiOps(
         resolvedOps,
-        input.getCurrentBlocks(),
-        ctx.openConstructTargetId,
-        input.startMs,
-        input.endMs,
+        params.getCurrentBlocks(),
+        params.openConstructTargetId,
+        params.startMs,
+        params.endMs,
       );
-    } else if (!parsed.noLectureContent && input.allowEmptyOpsRescue !== false) {
-      const cleanedSpeech = parsed.verbatimHeard.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').trim();
+    } else if (!parsed.noLectureContent && params.allowEmptyOpsRescue !== false) {
+      const cleanedSpeech = heard.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').trim();
       if (cleanedSpeech.split(/[\s.,;:!?"'…—–-]+/).filter((w) => w.length > 0).length >= 5) {
         ops = [
           {
@@ -1914,8 +2017,8 @@ export class LiveNoteSynthesisEngine {
             contentMd: cleanedSpeech,
             codeLang: null,
             calloutKind: null,
-            audioStartMs: input.startMs,
-            audioEndMs: input.endMs,
+            audioStartMs: params.startMs,
+            audioEndMs: params.endMs,
             status: 'draft',
           },
         ];

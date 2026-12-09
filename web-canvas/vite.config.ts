@@ -195,6 +195,31 @@ export type ProxyUrlValidationResult =
   | { ok: true; url: string }
   | { ok: false; status: 400 | 403; error: string };
 
+/**
+ * Largest envelope this dev proxy will read. Twelve megabytes of recorded audio
+ * arrive as roughly sixteen megabytes of base64, so the envelope needs headroom
+ * above the decoded limit.
+ */
+const MAX_AI_PROXY_REQUEST_BYTES = 17 * 1024 * 1024;
+
+/** Largest upstream body, after decoding, that this proxy will forward. */
+const MAX_AI_PROXY_UPSTREAM_BYTES = 12 * 1024 * 1024;
+
+function endProxyJson(
+  res: ServerResponse,
+  status: number,
+  payload: Record<string, unknown>,
+): void {
+  if (res.headersSent || res.writableEnded) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('x-keyleaf-proxy', '1');
+  res.end(JSON.stringify(payload));
+}
+
 export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationResult {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ok: false, status: 400, error: 'Invalid target URL' };
@@ -251,31 +276,59 @@ export function handleAiProxyRequest(
   });
 
   const chunks: Buffer[] = [];
-  req.on('data', (chunk: Buffer) => chunks.push(chunk));
+  let receivedBytes = 0;
+  let envelopeTooLarge = false;
+  req.on('data', (chunk: Buffer) => {
+    if (envelopeTooLarge) return;
+    receivedBytes += chunk.length;
+    if (receivedBytes > MAX_AI_PROXY_REQUEST_BYTES) {
+      // Stop buffering a body that can never be forwarded, and answer once.
+      envelopeTooLarge = true;
+      chunks.length = 0;
+      abortController.abort();
+      endProxyJson(res, 413, { error: 'This recording is too large for the local proxy.' });
+      return;
+    }
+    chunks.push(chunk);
+  });
   req.on('end', () => {
     requestEnded = true;
+    if (envelopeTooLarge) return;
     void (async () => {
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
+        chunks.length = 0;
         const parsed = JSON.parse(raw) as {
           targetUrl?: string;
           headers?: Record<string, string>;
           body?: string;
+          bodyBase64?: string;
         };
         const validation = validateAiProxyTargetUrl(parsed.targetUrl);
         if (!validation.ok) {
-          res.statusCode = validation.status;
-          res.setHeader('Content-Type', 'application/json');
-          res.setHeader('x-keyleaf-proxy', '1');
-          res.end(JSON.stringify({ error: validation.error }));
+          endProxyJson(res, validation.status, { error: validation.error });
           return;
         }
+
+        let upstreamBody: string | Uint8Array = parsed.body ?? '{}';
+        if (typeof parsed.bodyBase64 === 'string' && parsed.bodyBase64.length > 0) {
+          const decoded = Buffer.from(parsed.bodyBase64, 'base64');
+          if (decoded.byteLength > MAX_AI_PROXY_UPSTREAM_BYTES) {
+            endProxyJson(res, 413, { error: 'This recording is too large for the local proxy.' });
+            return;
+          }
+          upstreamBody = decoded;
+        } else if (typeof parsed.body === 'string' && parsed.body.length > MAX_AI_PROXY_UPSTREAM_BYTES) {
+          endProxyJson(res, 413, { error: 'This request is too large for the local proxy.' });
+          return;
+        }
+
         const upstreamHeaders = new Headers(parsed.headers ?? { 'Content-Type': 'application/json' });
         upstreamHeaders.set(PROXY_HOP_HEADER, '1');
         const upstream = await fetchImpl(validation.url, {
           method: 'POST',
           headers: upstreamHeaders,
-          body: parsed.body ?? '{}',
+          body: upstreamBody as BodyInit,
           redirect: 'manual',
           signal: abortController.signal,
         });
@@ -306,18 +359,9 @@ export function handleAiProxyRequest(
         res.setHeader('x-keyleaf-proxy', '1');
         res.end(text);
       } catch (err) {
-        if (res.headersSent || res.writableEnded) {
-          if (!res.writableEnded) res.end();
-          return;
-        }
-        res.statusCode = 502;
-        res.setHeader('Content-Type', 'application/json');
-        res.setHeader('x-keyleaf-proxy', '1');
-        res.end(
-          JSON.stringify({
-            error: err instanceof Error ? err.message : 'Upstream unreachable',
-          }),
-        );
+        endProxyJson(res, 502, {
+          error: err instanceof Error ? err.message : 'Upstream unreachable',
+        });
       }
     })();
   });

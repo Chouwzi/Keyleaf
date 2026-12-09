@@ -23,6 +23,13 @@ import {
   type StatePatch,
 } from './hostLink';
 import type { ConsolidateStreamEvent } from './live-browser/pcAiClient';
+import { readStoredTranscriptLanguage } from '../shared/transcriptLanguage';
+import {
+  coalesceTextChunk,
+  createTranscriptFeed,
+  pickTranscriptSource,
+  type TranscriptFeed,
+} from './live-browser/pcTranscriptMode';
 import {
   applySanitizedOpsToBlocks,
   inferHeadingTitleCandidate,
@@ -186,6 +193,8 @@ interface QueuedAudioChunk {
   startMs: number;
   endMs: number;
   retries: number;
+  /** Set for transcript mode: the speech text already turned into notes. */
+  text?: string;
 }
 
 export interface BrowserLiveHostLinkOptions {
@@ -241,6 +250,7 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private chunkQueue: QueuedAudioChunk[] = [];
+  private transcriptFeed: TranscriptFeed | null = null;
   private drainingQueue = false;
   private activeDrain: Promise<void> | null = null;
   private consolidating = false;
@@ -316,6 +326,18 @@ export class BrowserLiveHostLink implements HostLink {
             this.handleConsolidationStreamEvent(ev);
           },
         ),
+      ...(this.aiClient.completeTextChunk
+        ? {
+            completeTextChunk: (settings, systemPrompt, userContext, transcript, onPartialVerbatim) =>
+              this.aiClient.completeTextChunk!(
+                settings,
+                systemPrompt,
+                userContext,
+                transcript,
+                onPartialVerbatim,
+              ),
+          }
+        : {}),
       ...(this.aiClient.askLectureQuestion
         ? {
             askLectureQuestion: (settings, messages, onStreamEvent) =>
@@ -382,6 +404,8 @@ export class BrowserLiveHostLink implements HostLink {
       clearTimeout(this.refinementResetTimer);
       this.refinementResetTimer = null;
     }
+    this.transcriptFeed?.dispose();
+    this.transcriptFeed = null;
     void this.activeSession?.stop().catch(() => {});
     this.activeSession = null;
     this.player.cleanup();
@@ -858,6 +882,8 @@ export class BrowserLiveHostLink implements HostLink {
     const rollbackFailedStart = (markPermissionDenied: boolean) => {
       if (rolledBack) return;
       rolledBack = true;
+      this.transcriptFeed?.dispose();
+      this.transcriptFeed = null;
       if (markPermissionDenied) {
         this.permissions = { ...this.permissions, microphoneGranted: false };
       }
@@ -883,6 +909,41 @@ export class BrowserLiveHostLink implements HostLink {
     };
 
     const initialPrefs = this.store.getPreferences();
+    const settings = this.store.getInternalSettings();
+    // A client that cannot structure text keeps the plain audio path, so the
+    // lecture still gets notes from a model that hears speech itself.
+    const transcriptSource = this.aiClient.completeTextChunk
+      ? pickTranscriptSource(settings, this.resolveCaptureMode())
+      : null;
+    const transcriptFeed = transcriptSource
+      ? createTranscriptFeed(transcriptSource, settings, {
+          language: readStoredTranscriptLanguage(),
+          isActive: () =>
+            this.recordingLectureId === lecture.id && this.captureState === 'RECORDING',
+          getElapsedMs: () => this.elapsedMs,
+          onText: ({ text, startMs, endMs }) => {
+            if (this.disposed) return;
+            if (!this.store.getLectures().some((l) => l.id === lecture.id)) return;
+            const inFlight = this.drainingQueue ? 1 : 0;
+            if (!coalesceTextChunk(this.chunkQueue, lecture.id, text, endMs, inFlight)) {
+              this.chunkQueue.push({
+                lectureId: lecture.id,
+                wavBytes: new Uint8Array(0),
+                startMs,
+                endMs,
+                retries: 0,
+                text,
+              });
+            }
+            this.emitCapturePendingDelta();
+            this.emitCaptureTelemetry();
+            void this.drainChunkQueue();
+          },
+          onError: (message) => replyStartError('NETWORK_ERROR', message),
+        })
+      : null;
+    this.transcriptFeed = transcriptFeed;
+
     const session = this.audioSessionFactory({
       captureMode: this.resolveCaptureMode(),
       capturePace: initialPrefs.capturePace,
@@ -890,7 +951,11 @@ export class BrowserLiveHostLink implements HostLink {
       enableDenoise: initialPrefs.noiseSuppression,
       getMicSensitivity: () => this.store.getPreferences().micSensitivity,
       isDenoiseEnabled: () => this.store.getPreferences().noiseSuppression,
-      useBrowserSpeechPreview: this.enableWebSpeechPreview,
+      useBrowserSpeechPreview: this.enableWebSpeechPreview || Boolean(transcriptFeed?.onSpeechText),
+      onSpeechResult: transcriptFeed?.onSpeechText
+        ? (text, isFinal) => transcriptFeed.onSpeechText?.(text, isFinal)
+        : undefined,
+      speechLanguage: readStoredTranscriptLanguage(),
       onLevel: (rmsDb, elapsedMs) => {
         if (this.recordingLectureId !== lecture.id) return;
         this.rmsDb = rmsDb;
@@ -899,6 +964,12 @@ export class BrowserLiveHostLink implements HostLink {
       },
       onSpeechChunk: ({ wavBytes, startMs, endMs }) => {
         if (this.disposed || !this.store.getLectures().some((l) => l.id === lecture.id)) {
+          return;
+        }
+        // When the server transcribes the audio, the clip becomes text before
+        // it reaches the note model; otherwise the clip itself is the request.
+        if (transcriptFeed) {
+          transcriptFeed.onChunk({ wavBytes, startMs, endMs });
           return;
         }
         this.chunkQueue.push({ lectureId: lecture.id, wavBytes, startMs, endMs, retries: 0 });
@@ -960,6 +1031,10 @@ export class BrowserLiveHostLink implements HostLink {
         this.recordingLectureId !== lecture.id
       ) {
         void session.stop().catch(() => {});
+        if (this.transcriptFeed === transcriptFeed) {
+          this.transcriptFeed?.dispose();
+          this.transcriptFeed = null;
+        }
         replyStartError('CONFLICT', 'Recording session was cancelled before capture started.');
         return;
       }
@@ -973,6 +1048,7 @@ export class BrowserLiveHostLink implements HostLink {
 
   private handlePauseCapture(lectureId: string): void {
     if (this.recordingLectureId !== lectureId) return;
+    this.transcriptFeed?.flush(this.elapsedMs);
     this.activeSession?.pause();
     this.store.updateLecture(lectureId, { status: 'PAUSED', durationMs: this.elapsedMs });
     this.captureState = 'PAUSED';
@@ -1004,6 +1080,10 @@ export class BrowserLiveHostLink implements HostLink {
     if (!wasOwningLecture && !discardAudio) return;
     const keepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
     if (wasOwningLecture) {
+      // Hand over any speech still waiting in the transcript batcher while the
+      // session is still active, so the last words become notes too.
+      this.transcriptFeed?.flush(elapsed);
+      this.transcriptFeed = null;
       this.activeSession = null;
       this.recordingLectureId = null;
       this.captureState = 'IDLE';
@@ -1319,30 +1399,43 @@ export class BrowserLiveHostLink implements HostLink {
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
 
       try {
-        const result = await this.synthesis.processAudioChunk({
-          lectureId: chunk.lectureId,
-          glossaryHint: course?.glossaryHint ?? '',
-          settings,
-          preferences: this.store.getPreferences(),
-          getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
-          wavBytes: chunk.wavBytes,
-          startMs: chunk.startMs,
-          endMs: chunk.endMs,
-          shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
-          onPartialTranscript: (display) => {
-            this.sseCaptionLockUntilMs = this.clock() + 1800;
-            this.emit({
-              frame: 'telemetry',
-              kind: 'caption',
-              payload: {
+        const result =
+          chunk.text !== undefined
+            ? await this.synthesis.processTranscriptChunk({
                 lectureId: chunk.lectureId,
-                text: display,
-                timestampMs: chunk.endMs,
-                source: 'live_audio',
-              },
-            });
-          },
-        });
+                glossaryHint: course?.glossaryHint ?? '',
+                settings,
+                preferences: this.store.getPreferences(),
+                getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
+                transcript: chunk.text,
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+              })
+            : await this.synthesis.processAudioChunk({
+                lectureId: chunk.lectureId,
+                glossaryHint: course?.glossaryHint ?? '',
+                settings,
+                preferences: this.store.getPreferences(),
+                getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
+                wavBytes: chunk.wavBytes,
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+                onPartialTranscript: (display) => {
+                  this.sseCaptionLockUntilMs = this.clock() + 1800;
+                  this.emit({
+                    frame: 'telemetry',
+                    kind: 'caption',
+                    payload: {
+                      lectureId: chunk.lectureId,
+                      text: display,
+                      timestampMs: chunk.endMs,
+                      source: 'live_audio',
+                    },
+                  });
+                },
+              });
 
         if (!result.committed) {
           this.emitCapturePendingDelta();

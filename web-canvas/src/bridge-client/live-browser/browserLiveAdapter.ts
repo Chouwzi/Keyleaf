@@ -37,6 +37,13 @@ import {
   savePcAudioBlob,
   type StudioCapturePreferences,
 } from './pcStorage';
+import { readStoredTranscriptLanguage } from '../../shared/transcriptLanguage';
+import {
+  coalesceTextChunk,
+  createTranscriptFeed,
+  pickTranscriptSource,
+  type TranscriptFeed,
+} from './pcTranscriptMode';
 import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './pcTutorChat';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
@@ -56,6 +63,8 @@ interface QueuedAudioChunk {
   startMs: number;
   endMs: number;
   retries: number;
+  /** Set for transcript mode: the speech text already turned into notes. */
+  text?: string;
 }
 
 export interface BrowserLiveAdapterOptions {
@@ -82,6 +91,7 @@ export class BrowserLiveAdapter implements TransportPort {
   private recordingLectureId: string | null = null;
   private captureMode: AudioCaptureMode;
   private chunkQueue: QueuedAudioChunk[] = [];
+  private transcriptFeed: TranscriptFeed | null = null;
   private drainingQueue = false;
   private activeDrain: Promise<void> | null = null;
   private consolidating = false;
@@ -140,6 +150,18 @@ export class BrowserLiveAdapter implements TransportPort {
             this.handleConsolidationStreamEvent(ev);
           },
         ),
+      ...(this.aiClient.completeTextChunk
+        ? {
+            completeTextChunk: (settings, systemPrompt, userContext, transcript, onPartialVerbatim) =>
+              this.aiClient.completeTextChunk!(
+                settings,
+                systemPrompt,
+                userContext,
+                transcript,
+                onPartialVerbatim,
+              ),
+          }
+        : {}),
       ...(this.aiClient.askLectureQuestion
         ? {
             askLectureQuestion: (settings, messages, onStreamEvent) =>
@@ -306,6 +328,8 @@ export class BrowserLiveAdapter implements TransportPort {
     this.disposed = true;
     if (this.refinementResetTimer) clearTimeout(this.refinementResetTimer);
     this.refinementResetTimer = null;
+    this.transcriptFeed?.dispose();
+    this.transcriptFeed = null;
     void this.activeSession?.stop();
     this.activeSession = null;
     this.player.cleanup();
@@ -477,13 +501,52 @@ export class BrowserLiveAdapter implements TransportPort {
     this.emitHydrate(requestId);
     this.emitAudioStatus();
 
+    const settings = this.store.getSettings();
+    // A client that cannot structure text keeps the plain audio path, so the
+    // lecture still gets notes from a model that hears speech itself.
+    const transcriptSource = this.aiClient.completeTextChunk
+      ? pickTranscriptSource(settings, this.captureMode)
+      : null;
+    const transcriptFeed = transcriptSource
+      ? createTranscriptFeed(transcriptSource, settings, {
+          language: readStoredTranscriptLanguage(),
+          isActive: () =>
+            this.recordingLectureId === lecture.id &&
+            this.audioStatus.captureState === 'RECORDING',
+          getElapsedMs: () => this.audioStatus.elapsedMs,
+          onText: ({ text, startMs, endMs }) => {
+            if (this.recordingLectureId !== lecture.id) return;
+            const inFlight = this.drainingQueue ? 1 : 0;
+            if (!coalesceTextChunk(this.chunkQueue, lecture.id, text, endMs, inFlight)) {
+              this.chunkQueue.push({
+                lectureId: lecture.id,
+                wavBytes: new Uint8Array(0),
+                startMs,
+                endMs,
+                retries: 0,
+                text,
+              });
+            }
+            this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+            this.emitAudioStatus();
+            void this.drainChunkQueue();
+          },
+          onError: (message) => this.emitToast(false, message),
+        })
+      : null;
+    this.transcriptFeed = transcriptFeed;
+
     const initialPrefs = this.readStudioPreferences();
     const session = this.audioSessionFactory({
       captureMode: this.captureMode,
       capturePace: initialPrefs.capturePace,
       getMicSensitivity: () => this.readStudioPreferences().micSensitivity,
       isDenoiseEnabled: () => this.readStudioPreferences().noiseSuppression,
-      useBrowserSpeechPreview: this.enableWebSpeechPreview,
+      useBrowserSpeechPreview: this.enableWebSpeechPreview || Boolean(transcriptFeed?.onSpeechText),
+      onSpeechResult: transcriptFeed?.onSpeechText
+        ? (text, isFinal) => transcriptFeed.onSpeechText?.(text, isFinal)
+        : undefined,
+      speechLanguage: readStoredTranscriptLanguage(),
       onLevel: (rmsDb, elapsedMs) => {
         if (this.recordingLectureId !== lecture.id) return;
         this.audioStatus = {
@@ -495,6 +558,12 @@ export class BrowserLiveAdapter implements TransportPort {
         this.emitAudioStatus();
       },
       onSpeechChunk: ({ wavBytes, startMs, endMs }) => {
+        // When the server transcribes the audio, the clip becomes text before
+        // it reaches the note model; otherwise the clip itself is the request.
+        if (transcriptFeed) {
+          transcriptFeed.onChunk({ wavBytes, startMs, endMs });
+          return;
+        }
         this.chunkQueue.push({ lectureId: lecture.id, wavBytes, startMs, endMs, retries: 0 });
         this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
         this.emitAudioStatus();
@@ -526,6 +595,8 @@ export class BrowserLiveAdapter implements TransportPort {
       },
       onMicError: (msg) => {
         this.permissions = { ...this.permissions, microphoneGranted: false };
+        this.transcriptFeed?.dispose();
+        this.transcriptFeed = null;
         this.audioStatus = { ...this.audioStatus, captureState: 'IDLE', lectureId: null };
         this.store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: Date.now() });
         this.recordingLectureId = null;
@@ -540,11 +611,14 @@ export class BrowserLiveAdapter implements TransportPort {
       this.permissions = { ...this.permissions, microphoneGranted: true };
     } catch {
       this.activeSession = null;
+      this.transcriptFeed?.dispose();
+      this.transcriptFeed = null;
     }
   }
 
   private handlePauseLecture(lectureId: string): void {
     if (this.recordingLectureId !== lectureId) return;
+    this.transcriptFeed?.flush(this.audioStatus.elapsedMs);
     this.activeSession?.pause();
     this.store.updateLecture(lectureId, { status: 'PAUSED', durationMs: this.audioStatus.elapsedMs });
     this.audioStatus = { ...this.audioStatus, captureState: 'PAUSED', rmsDb: -60 };
@@ -564,7 +638,14 @@ export class BrowserLiveAdapter implements TransportPort {
   private async stopRecordingSession(lectureId: string, consolidateAtEnd: boolean): Promise<void> {
     const elapsed = this.audioStatus.elapsedMs;
     const session = this.activeSession;
+    const ownsLecture = this.recordingLectureId === lectureId;
     this.activeSession = null;
+    if (ownsLecture) {
+      // Hand over any speech still waiting in the transcript batcher while the
+      // session is still active, so the last words become notes too.
+      this.transcriptFeed?.flush(elapsed);
+      this.transcriptFeed = null;
+    }
     if (this.recordingLectureId === lectureId) this.recordingLectureId = null;
     if (this.pendingIdleConsolidationLectureId === lectureId) {
       this.pendingIdleConsolidationLectureId = null;
@@ -788,25 +869,38 @@ export class BrowserLiveAdapter implements TransportPort {
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
 
       try {
-        const result = await this.synthesis.processAudioChunk({
-          lectureId: chunk.lectureId,
-          glossaryHint: course?.glossaryHint ?? '',
-          settings,
-          preferences: this.readStudioPreferences(),
-          getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
-          wavBytes: chunk.wavBytes,
-          startMs: chunk.startMs,
-          endMs: chunk.endMs,
-          shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
-          onPartialTranscript: (display) => {
-            this.sseCaptionLockUntilMs = Date.now() + 1800;
-            this.emit({
-              type: 'LiveTranscript',
-              requestId: null,
-              payload: { lectureId: chunk.lectureId, text: display, timestampMs: chunk.endMs },
-            });
-          },
-        });
+        const result =
+          chunk.text !== undefined
+            ? await this.synthesis.processTranscriptChunk({
+                lectureId: chunk.lectureId,
+                glossaryHint: course?.glossaryHint ?? '',
+                settings,
+                preferences: this.readStudioPreferences(),
+                getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
+                transcript: chunk.text,
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+              })
+            : await this.synthesis.processAudioChunk({
+                lectureId: chunk.lectureId,
+                glossaryHint: course?.glossaryHint ?? '',
+                settings,
+                preferences: this.readStudioPreferences(),
+                getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
+                wavBytes: chunk.wavBytes,
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+                onPartialTranscript: (display) => {
+                  this.sseCaptionLockUntilMs = Date.now() + 1800;
+                  this.emit({
+                    type: 'LiveTranscript',
+                    requestId: null,
+                    payload: { lectureId: chunk.lectureId, text: display, timestampMs: chunk.endMs },
+                  });
+                },
+              });
 
         if (!result.committed) {
           this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
