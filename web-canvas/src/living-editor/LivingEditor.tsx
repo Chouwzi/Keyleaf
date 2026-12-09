@@ -1179,16 +1179,27 @@ export function LivingEditor({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {slashMenuOpen && editor?.isEditable ? (
-        <div role="menu" aria-label="Insert block" className="absolute left-4 top-16 z-50 grid gap-1 rounded-xl border p-2 shadow-lg" style={{ background: 'var(--bg-rail)', borderColor: 'var(--border-hairline)' }}>
+        <div role="menu" aria-label="Insert block" onKeyDown={(event) => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+          event.preventDefault();
+          const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+          const current = items.indexOf(document.activeElement as HTMLButtonElement);
+          const next = event.key === 'ArrowDown' ? (current + 1) % items.length : (current - 1 + items.length) % items.length;
+          items[next]?.focus();
+        }} className="absolute left-4 top-16 z-50 grid gap-1 rounded-xl border p-2 shadow-lg" style={{ background: 'var(--bg-rail)', borderColor: 'var(--border-hairline)' }}>
           {[
-            ['Heading', '# '], ['Highlight box', '> '], ['Table', '| Column | Column |\\n| --- | --- |'],
-            ['Formula', '$$\\n\\n$$'], ['Code', '```\\n\\n```'], ['Chart', '{"visual": "chart"}'],
-          ].map(([label, content]) => <button key={label} type="button" role="menuitem" className="min-h-10 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
-            editor.chain().focus().insertContent(content ?? '').run();
+            { label: 'Heading', node: { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Heading' }] } },
+            { label: 'Highlight box', node: { type: 'callout', attrs: { calloutKind: 'note' }, content: [{ type: 'text', text: 'Note' }] } },
+            { label: 'Table', node: { type: 'tableBlock', attrs: { markdown: '| Column | Column |\\n| --- | --- |\\n|  |  |' } } },
+            { label: 'Formula', node: { type: 'mathBlock', attrs: { latex: '' } } },
+            { label: 'Code', node: { type: 'codeBlock' } },
+            { label: 'Chart', node: { type: 'visualBlock', attrs: { kind: 'chart', source: '{"chartType":"bar","series":[]}' } } },
+          ].map(({ label, node }, index) => <button key={label} autoFocus={index === 0} type="button" role="menuitem" className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
+            editor.chain().focus().insertContent(node).run();
             setSlashMenuOpen(false);
           }}>{label}</button>)}
-          <button type="button" role="menuitem" className="min-h-10 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
-            editor.chain().focus().insertContent('- [ ] Task — Owner: — Due: —').run();
+          <button type="button" role="menuitem" className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
+            editor.chain().focus().insertContent({ type: 'paragraph', content: [{ type: 'text', text: '- [ ] Task — Owner: — Due: —' }] }).run();
             setSlashMenuOpen(false);
           }}>Task</button>
         </div>
