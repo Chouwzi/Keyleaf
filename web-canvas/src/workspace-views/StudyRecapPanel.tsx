@@ -137,7 +137,7 @@ export function StudyRecapPanel({
           <StudyRecapSection
             title={STUDY_RECAP_SECTION_TITLES.missed}
             lines={recap.missed}
-            emptyText="No segment was marked as unclear in this session."
+            emptyText="No part of this session was marked as unclear."
             onListen={onSelectCitation}
           />
           <StudyRecapSection
