@@ -1,0 +1,62 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SearchHit } from '../bridge-client/types';
+import { TaskOverview } from './TaskOverview';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+afterEach(() => {
+  if (root) act(() => root!.unmount());
+  container?.remove();
+  root = null;
+  container = null;
+});
+
+describe('TaskOverview', () => {
+  it('shows open tasks from other lectures and routes completion to their source note', () => {
+    const hit: SearchHit = {
+      blockId: 'block-old',
+      lectureId: 'lecture-old',
+      courseId: 'course-1',
+      lectureTitle: 'Previous lecture',
+      courseTitle: 'Course 1',
+      blockType: 'paragraph',
+      snippet: '- [ ] Prepare exam notes — Owner: Linh — Due: Friday',
+      audioStartMs: 0,
+      rank: 1,
+    };
+    const onToggleRemote = vi.fn();
+    const onLoadAllNotes = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => root!.render(
+      <TaskOverview
+        blocks={[]}
+        remoteTaskHits={[hit]}
+        activeLectureId="lecture-current"
+        hasOtherLectures
+        onLoadAllNotes={onLoadAllNotes}
+        onToggle={vi.fn()}
+        onToggleRemote={onToggleRemote}
+      />,
+    ));
+
+    act(() => container!.querySelector('button[aria-pressed="false"]')?.dispatchEvent(
+      new MouseEvent('click', { bubbles: true }),
+    ));
+    expect(onLoadAllNotes).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain('Prepare exam notes');
+    expect(container.textContent).toContain('Previous lecture');
+    act(() => container!.querySelector('[aria-label="Complete task"]')?.dispatchEvent(
+      new MouseEvent('click', { bubbles: true }),
+    ));
+    expect(onToggleRemote).toHaveBeenCalledWith(hit, hit.snippet);
+  });
+});
