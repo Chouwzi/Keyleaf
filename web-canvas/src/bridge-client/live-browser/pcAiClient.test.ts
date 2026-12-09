@@ -2588,5 +2588,20 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       await client.testConnection({ ...GOOGLE_SETTINGS, liveModel: 'gemini-model-0' });
       expect(sentReasoning[0]).toEqual({ model: 'gemini-model-0', hasReasoning: true });
     });
+
+    it('strips trailing path slashes in linear time without regex backtracking (S8786)', () => {
+      expect(normalizeCompletionsUrl('https://example.com/v1///')).toBe(
+        'https://example.com/v1/chat/completions',
+      );
+      expect(
+        normalizeCompletionsUrl('https://generativelanguage.googleapis.com/v1beta///'),
+      ).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+      const adversarial = `https://example.com/${'/'.repeat(50_000)}chat`;
+      const start = performance.now();
+      const normalized = normalizeCompletionsUrl(adversarial);
+      const elapsedMs = performance.now() - start;
+      expect(normalized).toBe(`${adversarial}/v1/chat/completions`);
+      expect(elapsedMs).toBeLessThan(150);
+    });
   });
 });

@@ -276,14 +276,31 @@ function sanitizeRetryAfterHeader(raw: string | null): string | null {
   return PRINTABLE_ASCII_HEADER_RE.test(trimmed) ? trimmed : null;
 }
 
+function invokeSilently(action: () => unknown): void {
+  let result: unknown;
+  try {
+    result = action();
+  } catch {
+    return;
+  }
+  if (
+    (typeof result === 'object' || typeof result === 'function') &&
+    result !== null &&
+    typeof (result as PromiseLike<unknown>).then === 'function'
+  ) {
+    void Promise.resolve(result).catch(() => {});
+  }
+}
+
+function closeAsyncIterator(iterator: AsyncIterator<unknown>): void {
+  if (typeof iterator.return !== 'function') return;
+  invokeSilently(() => iterator.return!());
+}
+
 function cancelResponseBody(response: Response | null | undefined): void {
   const body = response?.body;
   if (!body || body.locked || typeof body.cancel !== 'function') return;
-  try {
-    void body.cancel().catch(() => {});
-  } catch {
-    // Ignore sync cancel errors on mock streams
-  }
+  invokeSilently(() => body.cancel());
 }
 
 function sendProxyJsonError(res: ServerResponse, status: number, error: string): void {
@@ -462,12 +479,8 @@ async function readResponseTextWithCap(
       }
       return text;
     } finally {
-      if (!doneReading && typeof iterator.return === 'function') {
-        try {
-          void Promise.resolve(iterator.return()).catch(() => {});
-        } catch {
-          // Ignore sync iterator.return errors
-        }
+      if (!doneReading) {
+        closeAsyncIterator(iterator);
       }
     }
   }
@@ -781,12 +794,8 @@ export function handleAiProxyRequest(
               emitSseErrorFrame(res, isTimeout ? 504 : 502);
             }
           } finally {
-            if (!streamDone && typeof iterator.return === 'function') {
-              try {
-                void Promise.resolve(iterator.return()).catch(() => {});
-              } catch {
-                // Ignore sync iterator.return errors
-              }
+            if (!streamDone) {
+              closeAsyncIterator(iterator);
             }
             if (!res.writableEnded) res.end();
           }

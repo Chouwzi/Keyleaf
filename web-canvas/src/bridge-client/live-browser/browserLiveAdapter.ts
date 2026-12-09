@@ -43,19 +43,21 @@ import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './pcTutorChat';
 import {
   buildAiConfigFingerprint,
   classifyPipelineError,
-  computeRetryBackoffMs,
   createCancelableSleeper,
-  isPermanentBreakerKind,
+  createSingleFlightDrain,
+  handleQueuedChunkFailure,
+  hasMutableLectureBlocks,
+  isPass2ReadyForIdleSilence,
+  PipelineRecoveryTracker,
+  resolveMidDrainPass2MinDrafts,
+  runIdleConsolidationTask,
+  selectPostDrainPass2,
+  type AiCircuitBreakerState,
   type CancelableSleeper,
   type ClassifiedPipelineError,
-  type PipelineErrorKind,
 } from './pipelineRetry';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
-const PASS2_COOLDOWN_MS = 25_000;
-const PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS = 6;
-const PASS2_STEADY_MID_DRAIN_MIN_DRAFTS = 8;
-const PASS2_BURST_BYPASS_DRAFTS = 10;
 
 function isMeaningfulTranscriptLine(raw: string): boolean {
   const trimmed = raw.trim();
@@ -68,13 +70,6 @@ interface QueuedAudioChunk {
   startMs: number;
   endMs: number;
   retries: number;
-}
-
-interface AiCircuitBreakerState {
-  configFingerprint: string;
-  kind: PipelineErrorKind;
-  openUntilMs: number;
-  userMessage: string;
 }
 
 export interface BrowserLiveAdapterOptions {
@@ -105,8 +100,7 @@ export class BrowserLiveAdapter implements TransportPort {
   private recordingLectureId: string | null = null;
   private captureMode: AudioCaptureMode;
   private chunkQueue: QueuedAudioChunk[] = [];
-  private drainingQueue = false;
-  private activeDrain: Promise<void> | null = null;
+  private readonly drainRunner = createSingleFlightDrain();
   private consolidating = false;
   private consolidationKind: 'idle' | 'pass2' | 'master_review' | 'rebuild' = 'idle';
   private activeRebuildLectureId: string | null = null;
@@ -116,8 +110,11 @@ export class BrowserLiveAdapter implements TransportPort {
   private sseCaptionLockUntilMs = 0;
   private disposed = false;
   private refinementResetTimer: ReturnType<typeof setTimeout> | null = null;
-  private aiCircuitBreaker: AiCircuitBreakerState | null = null;
-  private lastPipelineNoticeKey: string | null = null;
+  private readonly recovery = new PipelineRecoveryTracker(() => this.clock());
+
+  private get drainingQueue(): boolean {
+    return this.drainRunner.active;
+  }
   private refinementStatus: RefinementStatus = {
     lectureId: null,
     phase: 'idle',
@@ -334,8 +331,7 @@ export class BrowserLiveAdapter implements TransportPort {
   dispose(): void {
     this.disposed = true;
     this.sleeper.cancel();
-    this.aiCircuitBreaker = null;
-    this.lastPipelineNoticeKey = null;
+    this.recovery.reset();
     if (this.refinementResetTimer) clearTimeout(this.refinementResetTimer);
     this.refinementResetTimer = null;
     void this.activeSession?.stop();
@@ -368,6 +364,7 @@ export class BrowserLiveAdapter implements TransportPort {
           if (this.refinementStatus.lectureId === lecId) {
             this.setRefinementStatus({ lectureId: null, phase: 'idle', label: '', progress: 0 });
           }
+          this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lecId);
           this.synthesis.clearLecture(lecId);
           void deletePcAudioBlob(lecId);
         }
@@ -551,14 +548,8 @@ export class BrowserLiveAdapter implements TransportPort {
         if (
           this.disposed ||
           this.recordingLectureId !== lecture.id ||
-          silenceMs < 5000 ||
+          !isPass2ReadyForIdleSilence(silenceMs, this.lastConsolidationAtMs, this.clock()) ||
           !this.store.getLectures().some((l) => l.id === lecture.id)
-        ) {
-          return;
-        }
-        if (
-          this.lastConsolidationAtMs > 0 &&
-          this.clock() - this.lastConsolidationAtMs < PASS2_COOLDOWN_MS
         ) {
           return;
         }
@@ -723,15 +714,7 @@ export class BrowserLiveAdapter implements TransportPort {
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
     if (!lecture) return false;
     const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
-    const hasMutable = this.store
-      .getBlocks(lectureId)
-      .some(
-        (b) =>
-          b.status !== 'retracted' &&
-          b.status !== 'user_locked' &&
-          b.type !== 'audio_bookmark',
-      );
-    if (!hasMutable) {
+    if (!hasMutableLectureBlocks(this.store.getBlocks(lectureId))) {
       if (emitToastResult) this.emitToast(true, 'Notes are already clean.');
       this.setRefinementStatus({ lectureId: null, phase: 'idle', label: '', progress: 0 });
       return false;
@@ -906,8 +889,7 @@ export class BrowserLiveAdapter implements TransportPort {
   }
 
   private resetPipelineRecoveryState(kickDrain: boolean): void {
-    this.aiCircuitBreaker = null;
-    this.lastPipelineNoticeKey = null;
+    this.recovery.reset();
     this.sleeper.wake();
     if (kickDrain && !this.disposed && this.chunkQueue.length > 0) {
       void this.drainChunkQueue();
@@ -915,32 +897,20 @@ export class BrowserLiveAdapter implements TransportPort {
   }
 
   private getOpenCircuitBreaker(settings: AppSettings): AiCircuitBreakerState | null {
-    if (!this.aiCircuitBreaker) return null;
-    const fp = buildAiConfigFingerprint(settings);
-    if (this.aiCircuitBreaker.configFingerprint !== fp) {
-      this.aiCircuitBreaker = null;
-      this.lastPipelineNoticeKey = null;
-      return null;
-    }
-    if (
-      this.aiCircuitBreaker.openUntilMs !== Number.POSITIVE_INFINITY &&
-      this.clock() >= this.aiCircuitBreaker.openUntilMs
-    ) {
-      this.aiCircuitBreaker = null;
-      return null;
-    }
-    return this.aiCircuitBreaker;
+    return this.recovery.getOpenBreaker(settings);
   }
 
   private emitPipelineNoticeOnce(
     classified: ClassifiedPipelineError,
     configFingerprint: string,
   ): void {
-    if (this.disposed || !classified.userMessage) return;
-    const key = `${configFingerprint}|${classified.kind}|${classified.userMessage}`;
-    if (this.lastPipelineNoticeKey === key) return;
-    this.lastPipelineNoticeKey = key;
+    if (this.disposed || !this.recovery.claimNotice(classified, configFingerprint)) return;
     this.emitToast(false, classified.userMessage);
+  }
+
+  private syncPendingAudioStatus(): void {
+    this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
+    this.emitAudioStatus();
   }
 
   private bookmarkAndDropChunk(chunk: QueuedAudioChunk, consumedCount: number): void {
@@ -949,31 +919,14 @@ export class BrowserLiveAdapter implements TransportPort {
       this.store.insertAudioBookmark(chunk.lectureId, chunk.startMs, chunk.endMs),
     );
     this.chunkQueue.splice(0, consumedCount);
-    this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
-    this.emitAudioStatus();
+    this.syncPendingAudioStatus();
   }
 
   private drainChunkQueue(): Promise<void> {
-    if (this.drainingQueue) return this.activeDrain ?? Promise.resolve();
-    if (this.chunkQueue.length === 0 || this.disposed) return Promise.resolve();
-    this.drainingQueue = true;
-    let resolveDrain!: () => void;
-    const run = new Promise<void>((resolve) => {
-      resolveDrain = resolve;
-    });
-    this.activeDrain = run;
-    void (async () => {
-      try {
-        while (this.chunkQueue.length > 0 && !this.disposed) {
-          await this.runDrainLoop();
-        }
-      } finally {
-        this.activeDrain = null;
-        this.drainingQueue = false;
-        resolveDrain();
-      }
-    })().catch(() => {});
-    return run;
+    return this.drainRunner.run(
+      () => this.chunkQueue.length > 0 && !this.disposed,
+      () => this.runDrainLoop(),
+    );
   }
 
   private async runDrainLoop(): Promise<void> {
@@ -1026,8 +979,7 @@ export class BrowserLiveAdapter implements TransportPort {
           continue;
         }
 
-        this.aiCircuitBreaker = null;
-        this.lastPipelineNoticeKey = null;
+        this.recovery.reset();
 
         if (result.displayTranscript && isMeaningfulTranscriptLine(result.displayTranscript)) {
           this.sseCaptionLockUntilMs = this.clock() + 3500;
@@ -1050,109 +1002,55 @@ export class BrowserLiveAdapter implements TransportPort {
         this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
         this.emitAudioStatus();
 
-        const draftCount = this.store
-          .getBlocks(chunk.lectureId)
-          .filter((b) => b.status === 'draft').length;
-        const isFirstConsolidation = this.lastConsolidationAtMs === 0;
-        const cooledDown =
-          isFirstConsolidation || this.clock() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS;
-        const midDrainMinDrafts = isFirstConsolidation
-          ? PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS
-          : PASS2_STEADY_MID_DRAIN_MIN_DRAFTS;
-        if (
-          this.recordingLectureId === chunk.lectureId &&
-          draftCount - 1 >= midDrainMinDrafts &&
-          !this.consolidating &&
-          (cooledDown || draftCount - 1 >= PASS2_BURST_BYPASS_DRAFTS)
-        ) {
+        const midDrainMinDrafts =
+          this.recordingLectureId === chunk.lectureId && !this.consolidating
+            ? resolveMidDrainPass2MinDrafts(
+                this.store.getBlocks(chunk.lectureId),
+                this.lastConsolidationAtMs,
+                this.clock(),
+              )
+            : null;
+        if (midDrainMinDrafts !== null) {
           void this.tryIdleConsolidation(chunk.lectureId, midDrainMinDrafts, 1);
         }
       } catch (err) {
-        if (this.disposed) break;
-        const head = this.chunkQueue[0];
-        if (!head || head !== headRef) {
-          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
-          this.emitAudioStatus();
-          continue;
-        }
-        if (buildAiConfigFingerprint(this.store.getSettings()) !== configFingerprint) {
-          head.retries = 0;
-          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
-          this.emitAudioStatus();
-          continue;
-        }
-        const classified = classifyPipelineError(err);
-        if (classified.kind === 'empty_clip') {
-          this.chunkQueue.splice(0, consumedCount);
-          this.audioStatus = { ...this.audioStatus, pendingChunks: this.chunkQueue.length };
-          this.emitAudioStatus();
-          continue;
-        }
-        if (!classified.retryable) {
-          this.bookmarkAndDropChunk(chunk, consumedCount);
-          if (isPermanentBreakerKind(classified.kind)) {
-            this.aiCircuitBreaker = {
-              configFingerprint,
-              kind: classified.kind,
-              openUntilMs: Number.POSITIVE_INFINITY,
-              userMessage: classified.userMessage,
-            };
-          }
-          this.emitPipelineNoticeOnce(classified, configFingerprint);
-          continue;
-        }
-
-        const nextAttempt = head.retries + 1;
-        const backoff = computeRetryBackoffMs(classified, nextAttempt);
-        if (backoff.deferToCooldownMs !== undefined) {
-          this.bookmarkAndDropChunk(chunk, consumedCount);
-          this.aiCircuitBreaker = {
-            configFingerprint,
-            kind: classified.kind,
-            openUntilMs: this.clock() + backoff.deferToCooldownMs,
-            userMessage: classified.userMessage,
-          };
-          this.emitPipelineNoticeOnce(classified, configFingerprint);
-          continue;
-        }
-
-        head.retries = nextAttempt;
-        if (head.retries >= 3) {
-          this.bookmarkAndDropChunk(chunk, consumedCount);
-          this.emitPipelineNoticeOnce(classified, configFingerprint);
-        } else {
-          if (consumedCount > 1) {
-            this.chunkQueue.splice(0, consumedCount, { ...chunk, retries: head.retries });
-          }
-          await this.sleeper.sleep(backoff.delayMs);
-          const currentHead = this.chunkQueue[0];
-          if (
-            currentHead &&
-            buildAiConfigFingerprint(this.store.getSettings()) !== configFingerprint
-          ) {
-            currentHead.retries = 0;
-          }
-        }
+        const outcome = await handleQueuedChunkFailure({
+          err,
+          isDisposed: () => this.disposed,
+          chunkQueue: this.chunkQueue,
+          headRef,
+          chunk,
+          consumedCount,
+          configFingerprint,
+          getSettings: () => this.store.getSettings(),
+          recovery: this.recovery,
+          clock: this.clock,
+          sleeper: this.sleeper,
+          onPendingChanged: () => this.syncPendingAudioStatus(),
+          onEmptyDropped: () => this.syncPendingAudioStatus(),
+          onBookmarkAndDrop: (item, count) => this.bookmarkAndDropChunk(item, count),
+          onEmitNotice: (classified, fp) => this.emitPipelineNoticeOnce(classified, fp),
+        });
+        if (outcome === 'break') break;
       }
     }
 
     if (this.disposed) return;
-    const deferredId = this.pendingIdleConsolidationLectureId;
-    if (deferredId && this.recordingLectureId === deferredId) {
-      this.pendingIdleConsolidationLectureId = null;
-      void this.tryIdleConsolidation(deferredId, 3, 0);
-    } else if (lastProcessedLectureId && this.recordingLectureId === lastProcessedLectureId) {
-      const drafts = this.store
-        .getBlocks(lastProcessedLectureId)
-        .filter((b) => b.status === 'draft').length;
-      if (
-        this.lastConsolidationAtMs === 0 ||
-        this.clock() - this.lastConsolidationAtMs >= PASS2_COOLDOWN_MS ||
-        drafts >= PASS2_BURST_BYPASS_DRAFTS
-      ) {
-        void this.tryIdleConsolidation(lastProcessedLectureId, 4, 2);
-      }
-    }
+    const followUp = selectPostDrainPass2(
+      this.pendingIdleConsolidationLectureId,
+      lastProcessedLectureId,
+      this.recordingLectureId,
+      (id) => this.store.getBlocks(id),
+      this.lastConsolidationAtMs,
+      this.clock(),
+    );
+    if (!followUp) return;
+    if (followUp.clearDeferred) this.pendingIdleConsolidationLectureId = null;
+    void this.tryIdleConsolidation(
+      followUp.lectureId,
+      followUp.minDrafts,
+      followUp.excludeTrailingCount,
+    );
   }
 
   private async tryIdleConsolidation(
@@ -1165,61 +1063,52 @@ export class BrowserLiveAdapter implements TransportPort {
       this.pendingIdleConsolidationLectureId = lectureId;
       return;
     }
-    if (this.getOpenCircuitBreaker(this.store.getSettings())) {
-      return;
-    }
-    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (!lecture) return;
-    const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
+    const activeSettings = this.store.getSettings();
+    if (this.getOpenCircuitBreaker(activeSettings)) return;
+    const targetLecture = this.store.getLectures().find((item) => item.id === lectureId);
+    if (!targetLecture) return;
+    const parentCourse = this.store.getCourses().find((item) => item.id === targetLecture.courseId);
 
     this.consolidating = true;
     this.consolidationKind = 'pass2';
-    let resolveConsolidation!: () => void;
-    this.activeConsolidation = new Promise<void>((resolve) => {
-      resolveConsolidation = resolve;
-    });
-    const eligible =
-      this.store.getBlocks(lectureId).filter((b) => b.status === 'draft').length -
-        excludeTrailingCount >=
-      minDrafts;
-    if (eligible) {
-      this.lastConsolidationAtMs = this.clock();
-      if (this.refinementStatus.phase === 'idle') {
-        this.setRefinementStatus({
-          lectureId,
-          phase: 'refining_window',
-          label: 'Organizing recent notes...',
-          progress: 45,
-        });
-      }
-    }
-    try {
-      await this.synthesis.consolidateWindow({
-        lectureId,
-        glossaryHint: course?.glossaryHint ?? '',
-        settings: this.store.getSettings(),
-        preferences: this.readStudioPreferences(),
-        getCurrentBlocks: () => this.store.getBlocks(lectureId),
-        commitOps: (ops) => {
-          this.commitSanitizedOps(lectureId, ops);
-        },
-        onlyDrafts: true,
-        minCandidates: minDrafts,
-        excludeTrailingCount,
-        isCancelled: () =>
-          this.disposed || !this.store.getLectures().some((l) => l.id === lectureId),
-      });
-    } catch {
-      /* Opportunistic background pass */
-    } finally {
-      this.consolidating = false;
-      this.consolidationKind = 'idle';
-      this.activeConsolidation = null;
-      resolveConsolidation();
+    const clearRefiningIfActive = () => {
       if (this.refinementStatus.phase === 'refining_window') {
         this.setRefinementStatus({ lectureId: null, phase: 'idle', label: '', progress: 0 });
       }
-    }
+    };
+    await runIdleConsolidationTask({
+      lectureId,
+      minDrafts,
+      excludeTrailingCount,
+      settings: activeSettings,
+      preferences: this.readStudioPreferences(),
+      glossaryHint: parentCourse?.glossaryHint ?? '',
+      getBlocks: () => this.store.getBlocks(lectureId),
+      commitOps: (ops: SanitizedPcOp[]) => this.commitSanitizedOps(lectureId, ops),
+      isCancelled: () =>
+        this.disposed || !this.store.getLectures().some((item) => item.id === lectureId),
+      consolidateWindow: (args) => this.synthesis.consolidateWindow(args),
+      setActive: (active) => {
+        this.activeConsolidation = active;
+      },
+      onMarkStarted: () => {
+        this.lastConsolidationAtMs = this.clock();
+        if (this.refinementStatus.phase === 'idle') {
+          this.setRefinementStatus({
+            lectureId,
+            phase: 'refining_window',
+            label: 'Organizing recent notes...',
+            progress: 45,
+          });
+        }
+      },
+      onCleanup: () => {
+        this.consolidating = false;
+        this.consolidationKind = 'idle';
+        this.activeConsolidation = null;
+        clearRefiningIfActive();
+      },
+    });
   }
 
   private handleConsolidationStreamEvent(ev: ConsolidateStreamEvent): void {

@@ -746,14 +746,19 @@ function WorkspaceShellInner() {
     [doc],
   );
 
-  const handlePolishLecture = useCallback(
-    async (lectureId: string): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action: 'polish', lectureId });
+  const runBooleanAssistantAction = useCallback(
+    async (
+      action: 'polish' | 'rebuild',
+      lectureId: string,
+      errorTitle: string,
+      errorFallback: string,
+    ): Promise<boolean> => {
+      const reply = await doc.runAssistant({ action, lectureId });
       if (!reply.ok) {
         pushToast({
           kind: 'error',
-          title: 'Could not polish notes',
-          description: sanitizePlainError(reply.error?.userMessage, 'Could not polish notes right now.'),
+          title: errorTitle,
+          description: sanitizePlainError(reply.error?.userMessage, errorFallback),
         });
         return false;
       }
@@ -763,21 +768,26 @@ function WorkspaceShellInner() {
     [doc, pushToast],
   );
 
+  const handlePolishLecture = useCallback(
+    (lectureId: string): Promise<boolean> =>
+      runBooleanAssistantAction(
+        'polish',
+        lectureId,
+        'Could not polish notes',
+        'Could not polish notes right now.',
+      ),
+    [runBooleanAssistantAction],
+  );
+
   const handleRebuildFromAudio = useCallback(
-    async (lectureId: string): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action: 'rebuild', lectureId });
-      if (!reply.ok) {
-        pushToast({
-          kind: 'error',
-          title: 'Could not rebuild notes',
-          description: sanitizePlainError(reply.error?.userMessage, 'Could not rebuild notes right now.'),
-        });
-        return false;
-      }
-      const data = reply.data as { updated?: boolean } | undefined;
-      return data?.updated ?? true;
-    },
-    [doc, pushToast],
+    (lectureId: string): Promise<boolean> =>
+      runBooleanAssistantAction(
+        'rebuild',
+        lectureId,
+        'Could not rebuild notes',
+        'Could not rebuild notes right now.',
+      ),
+    [runBooleanAssistantAction],
   );
 
   const handleStartLecture = useCallback(

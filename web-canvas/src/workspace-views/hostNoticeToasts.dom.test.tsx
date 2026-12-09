@@ -179,36 +179,75 @@ function mountControlledShell(): {
   return { el: container, runtime, link };
 }
 
-beforeEach(() => {
-  Object.defineProperty(window, 'matchMedia', {
-    writable: true,
-    value: vi.fn().mockImplementation((query: string) => ({
-      matches: query.includes('min-width: 960px'),
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    })),
+function installMatchMediaStub(minWidth = 960): void {
+  const noop = () => vi.fn();
+  const stub = (query: string) => ({
+    matches: query.includes(`min-width: ${minWidth}px`),
+    media: query,
+    onchange: null,
+    addListener: noop(),
+    removeListener: noop(),
+    addEventListener: noop(),
+    removeEventListener: noop(),
+    dispatchEvent: noop(),
   });
+  Object.defineProperty(window, 'matchMedia', { writable: true, value: vi.fn(stub) });
+}
+
+function emitIntentError(
+  link: ReturnType<typeof mountControlledShell>['link'],
+  intentId: string,
+  code: 'NETWORK_ERROR' | 'INTERNAL_ERROR',
+  userMessage: string,
+): void {
+  link.emit({ frame: 'intent_res', intentId, ok: false, error: { code, userMessage } });
+}
+
+async function runLectureMenuAction(el: HTMLElement, actionLabel: string): Promise<void> {
+  const menuTrigger = el.querySelector<HTMLButtonElement>(
+    'button[aria-label="Lecture options for Shortest Paths"]',
+  );
+  expect(menuTrigger).not.toBeNull();
+  act(() => {
+    menuTrigger!.click();
+  });
+  const actionBtn = Array.from(document.body.querySelectorAll('button')).find(
+    (btn) => btn.textContent?.trim() === actionLabel,
+  );
+  expect(actionBtn).toBeDefined();
+  await act(async () => {
+    actionBtn!.click();
+    await Promise.resolve();
+  });
+}
+
+function mockAssistantActionError(
+  link: ReturnType<typeof mountControlledShell>['link'],
+  action: 'polish' | 'rebuild',
+  code: 'NETWORK_ERROR' | 'INTERNAL_ERROR',
+  userMessage: string,
+): void {
+  link.setReplyHandler((req) =>
+    req.op === 'notebook.runAssistant' && req.payload.action === action
+      ? { frame: 'intent_res', intentId: req.intentId, ok: false, error: { code, userMessage } }
+      : null,
+  );
+}
+
+beforeEach(() => {
+  installMatchMediaStub();
 });
 
 afterEach(() => {
   if (root) {
-    act(() => {
-      root!.unmount();
-    });
+    act(() => root!.unmount());
     root = null;
   }
   runtime?.dispose();
   runtime = null;
-  if (container) {
-    container.remove();
-    container = null;
-  }
-  document.body.innerHTML = '';
+  container?.remove();
+  container = null;
+  document.body.replaceChildren();
   sessionStorage.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -405,24 +444,18 @@ describe('WorkspaceShell host notice toasts', () => {
     const { el, runtime: rt, link } = mountControlledShell();
 
     act(() => {
-      link.emit({
-        frame: 'intent_res',
-        intentId: 'op_ask_99',
-        ok: false,
-        error: {
-          code: 'NETWORK_ERROR',
-          userMessage: 'Server is busy right now. Please try again shortly.',
-        },
-      });
-      link.emit({
-        frame: 'intent_res',
-        intentId: 'op_export_100',
-        ok: false,
-        error: {
-          code: 'INTERNAL_ERROR',
-          userMessage: 'Could not save note file. Please try again.',
-        },
-      });
+      emitIntentError(
+        link,
+        'op_ask_99',
+        'NETWORK_ERROR',
+        'Server is busy right now. Please try again shortly.',
+      );
+      emitIntentError(
+        link,
+        'op_export_100',
+        'INTERNAL_ERROR',
+        'Could not save note file. Please try again.',
+      );
     });
 
     expect(el.querySelector('[data-toast-id="live-ai-notice"]')).toBeNull();
@@ -502,39 +535,14 @@ describe('WorkspaceShell host notice toasts', () => {
 
   it('shows an error toast when polish returns ok: false without duplicating a live-ai-notice toast', async () => {
     const { el, link } = mountControlledShell();
-    link.setReplyHandler((req) => {
-      if (req.op === 'notebook.runAssistant' && req.payload.action === 'polish') {
-        return {
-          frame: 'intent_res',
-          intentId: req.intentId,
-          ok: false,
-          error: {
-            code: 'NETWORK_ERROR',
-            userMessage: 'Usage limit reached for this note mode. Switch modes or try again later.',
-          },
-        };
-      }
-      return null;
-    });
-
-    const optionsBtn = el.querySelector(
-      'button[aria-label="Lecture options for Shortest Paths"]',
-    ) as HTMLButtonElement | null;
-    expect(optionsBtn).not.toBeNull();
-
-    act(() => {
-      optionsBtn!.click();
-    });
-
-    const polishBtn = Array.from(document.body.querySelectorAll('button')).find(
-      (btn) => btn.textContent?.trim() === 'Polish Notes',
+    mockAssistantActionError(
+      link,
+      'polish',
+      'NETWORK_ERROR',
+      'Usage limit reached for this note mode. Switch modes or try again later.',
     );
-    expect(polishBtn).toBeDefined();
 
-    await act(async () => {
-      polishBtn!.click();
-      await Promise.resolve();
-    });
+    await runLectureMenuAction(el, 'Polish Notes');
 
     const toasts = el.querySelectorAll('[data-toast-kind="error"]');
     expect(toasts).toHaveLength(1);
@@ -547,35 +555,9 @@ describe('WorkspaceShell host notice toasts', () => {
 
   it('falls back to Could not polish notes right now. on raw technical polish errors', async () => {
     const { el, link } = mountControlledShell();
-    link.setReplyHandler((req) => {
-      if (req.op === 'notebook.runAssistant' && req.payload.action === 'polish') {
-        return {
-          frame: 'intent_res',
-          intentId: req.intentId,
-          ok: false,
-          error: {
-            code: 'INTERNAL_ERROR',
-            userMessage: 'HTTP 500 Internal Server Error',
-          },
-        };
-      }
-      return null;
-    });
+    mockAssistantActionError(link, 'polish', 'INTERNAL_ERROR', 'HTTP 500 Internal Server Error');
 
-    const optionsBtn = el.querySelector(
-      'button[aria-label="Lecture options for Shortest Paths"]',
-    ) as HTMLButtonElement | null;
-    act(() => {
-      optionsBtn!.click();
-    });
-
-    const polishBtn = Array.from(document.body.querySelectorAll('button')).find(
-      (btn) => btn.textContent?.trim() === 'Polish Notes',
-    );
-    await act(async () => {
-      polishBtn!.click();
-      await Promise.resolve();
-    });
+    await runLectureMenuAction(el, 'Polish Notes');
 
     const toasts = el.querySelectorAll('[data-toast-kind="error"]');
     expect(toasts).toHaveLength(1);
@@ -643,24 +625,13 @@ describe('WorkspaceShell host notice toasts', () => {
     const { el, runtime: rt, link } = mountControlledShell();
 
     act(() => {
-      link.emit({
-        frame: 'intent_res',
-        intentId: 'capture_notice_paused_first',
-        ok: false,
-        error: {
-          code: 'NETWORK_ERROR',
-          userMessage: 'Invalid access key.',
-        },
-      });
-      link.emit({
-        frame: 'intent_res',
-        intentId: 'capture_notice_transient_second',
-        ok: false,
-        error: {
-          code: 'NETWORK_ERROR',
-          userMessage: 'Server is busy right now. Please try again shortly.',
-        },
-      });
+      emitIntentError(link, 'capture_notice_paused_first', 'NETWORK_ERROR', 'Invalid access key.');
+      emitIntentError(
+        link,
+        'capture_notice_transient_second',
+        'NETWORK_ERROR',
+        'Server is busy right now. Please try again shortly.',
+      );
     });
 
     const toasts = el.querySelectorAll('[data-toast-id="live-ai-notice"]');

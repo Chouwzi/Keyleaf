@@ -1,5 +1,5 @@
 import type { HostErrorCode } from '../hostLink';
-import type { AppSettings } from '../types';
+import type { AppSettings, NoteBlock } from '../types';
 import { isPcAiError, type PcAiErrorKind } from './pcAiClient';
 
 export type PipelineErrorKind = PcAiErrorKind | 'empty_clip';
@@ -538,4 +538,330 @@ export function createCancelableSleeper(
     cancel: releaseAll,
     wake: releaseAll,
   };
+}
+
+export const PASS2_COOLDOWN_MS = 25_000;
+export const PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS = 6;
+export const PASS2_STEADY_MID_DRAIN_MIN_DRAFTS = 8;
+export const PASS2_BURST_BYPASS_DRAFTS = 10;
+
+export interface AiCircuitBreakerState {
+  readonly configFingerprint: string;
+  readonly kind: PipelineErrorKind;
+  readonly openUntilMs: number;
+  readonly userMessage: string;
+  readonly hostErrorCode: HostErrorCode;
+}
+
+export class PipelineRecoveryTracker {
+  private breaker: AiCircuitBreakerState | null = null;
+  private lastNoticeKey: string | null = null;
+
+  constructor(private readonly clock: () => number) {}
+
+  reset(): void {
+    this.breaker = null;
+    this.lastNoticeKey = null;
+  }
+
+  getOpenBreaker(settings: AppSettings): AiCircuitBreakerState | null {
+    if (!this.breaker) return null;
+    const fp = buildAiConfigFingerprint(settings);
+    if (this.breaker.configFingerprint !== fp) {
+      this.breaker = null;
+      this.lastNoticeKey = null;
+      return null;
+    }
+    if (
+      this.breaker.openUntilMs !== Number.POSITIVE_INFINITY &&
+      this.clock() >= this.breaker.openUntilMs
+    ) {
+      this.breaker = null;
+      return null;
+    }
+    return this.breaker;
+  }
+
+  open(
+    classified: ClassifiedPipelineError,
+    configFingerprint: string,
+    openUntilMs: number,
+  ): void {
+    this.breaker = {
+      configFingerprint,
+      kind: classified.kind,
+      openUntilMs,
+      userMessage: classified.userMessage,
+      hostErrorCode: classified.hostErrorCode,
+    };
+  }
+
+  claimNotice(classified: ClassifiedPipelineError, configFingerprint: string): boolean {
+    if (!classified.userMessage) return false;
+    const key = `${configFingerprint}|${classified.kind}|${classified.userMessage}`;
+    if (this.lastNoticeKey === key) return false;
+    this.lastNoticeKey = key;
+    return true;
+  }
+}
+
+export interface SingleFlightDrain {
+  readonly active: boolean;
+  run: (shouldContinue: () => boolean, step: () => Promise<void>) => Promise<void>;
+}
+
+export function createSingleFlightDrain(): SingleFlightDrain {
+  let draining = false;
+  let activeRun: Promise<void> | null = null;
+  return {
+    get active(): boolean {
+      return draining;
+    },
+    run(shouldContinue: () => boolean, step: () => Promise<void>): Promise<void> {
+      if (draining) return activeRun ?? Promise.resolve();
+      if (!shouldContinue()) return Promise.resolve();
+      draining = true;
+      let resolveRun!: () => void;
+      const run = new Promise<void>((resolve) => {
+        resolveRun = resolve;
+      });
+      activeRun = run;
+      void (async () => {
+        try {
+          while (shouldContinue()) {
+            await step();
+          }
+        } finally {
+          activeRun = null;
+          draining = false;
+          resolveRun();
+        }
+      })().catch(() => {});
+      return run;
+    },
+  };
+}
+
+export function createDeferredVoid(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+export function hasMutableLectureBlocks(blocks: readonly NoteBlock[]): boolean {
+  return blocks.some(
+    (b) =>
+      b.status !== 'retracted' &&
+      b.status !== 'user_locked' &&
+      b.type !== 'audio_bookmark',
+  );
+}
+
+export function isPass2ReadyForIdleSilence(
+  silenceMs: number,
+  lastConsolidationAtMs: number,
+  nowMs: number,
+): boolean {
+  if (silenceMs < 5000) return false;
+  return lastConsolidationAtMs === 0 || nowMs - lastConsolidationAtMs >= PASS2_COOLDOWN_MS;
+}
+
+export function resolveMidDrainPass2MinDrafts(
+  blocks: readonly NoteBlock[],
+  lastConsolidationAtMs: number,
+  nowMs: number,
+): number | null {
+  const draftCount = blocks.filter((b) => b.status === 'draft').length;
+  const isFirst = lastConsolidationAtMs === 0;
+  const cooledDown = isFirst || nowMs - lastConsolidationAtMs >= PASS2_COOLDOWN_MS;
+  const minDrafts = isFirst
+    ? PASS2_INITIAL_MID_DRAIN_MIN_DRAFTS
+    : PASS2_STEADY_MID_DRAIN_MIN_DRAFTS;
+  if (draftCount - 1 >= minDrafts && (cooledDown || draftCount - 1 >= PASS2_BURST_BYPASS_DRAFTS)) {
+    return minDrafts;
+  }
+  return null;
+}
+
+export function shouldTriggerPostDrainPass2(
+  blocks: readonly NoteBlock[],
+  lastConsolidationAtMs: number,
+  nowMs: number,
+): boolean {
+  const drafts = blocks.filter((b) => b.status === 'draft').length;
+  return (
+    lastConsolidationAtMs === 0 ||
+    nowMs - lastConsolidationAtMs >= PASS2_COOLDOWN_MS ||
+    drafts >= PASS2_BURST_BYPASS_DRAFTS
+  );
+}
+
+export interface RetryableQueuedChunk {
+  lectureId: string;
+  wavBytes: Uint8Array;
+  startMs: number;
+  endMs: number;
+  retries: number;
+}
+
+export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChunk>(options: {
+  err: unknown;
+  isDisposed: () => boolean;
+  chunkQueue: TChunk[];
+  headRef: TChunk;
+  chunk: TChunk;
+  consumedCount: number;
+  configFingerprint: string;
+  getSettings: () => AppSettings;
+  recovery: PipelineRecoveryTracker;
+  clock: () => number;
+  sleeper: CancelableSleeper;
+  onPendingChanged: () => void;
+  onEmptyDropped: () => void;
+  onBookmarkAndDrop: (chunk: TChunk, consumedCount: number) => void;
+  onEmitNotice: (classified: ClassifiedPipelineError, configFingerprint: string) => void;
+}): Promise<'break' | 'continue'> {
+  if (options.isDisposed()) return 'break';
+  const head = options.chunkQueue[0];
+  if (!head || head !== options.headRef) {
+    options.onPendingChanged();
+    return 'continue';
+  }
+  if (buildAiConfigFingerprint(options.getSettings()) !== options.configFingerprint) {
+    head.retries = 0;
+    options.onPendingChanged();
+    return 'continue';
+  }
+  const classified = classifyPipelineError(options.err);
+  if (classified.kind === 'empty_clip') {
+    options.chunkQueue.splice(0, options.consumedCount);
+    options.onEmptyDropped();
+    return 'continue';
+  }
+  if (!classified.retryable) {
+    options.onBookmarkAndDrop(options.chunk, options.consumedCount);
+    if (isPermanentBreakerKind(classified.kind)) {
+      options.recovery.open(classified, options.configFingerprint, Number.POSITIVE_INFINITY);
+    }
+    options.onEmitNotice(classified, options.configFingerprint);
+    return 'continue';
+  }
+
+  const nextAttempt = head.retries + 1;
+  const backoff = computeRetryBackoffMs(classified, nextAttempt);
+  if (backoff.deferToCooldownMs !== undefined) {
+    options.onBookmarkAndDrop(options.chunk, options.consumedCount);
+    options.recovery.open(
+      classified,
+      options.configFingerprint,
+      options.clock() + backoff.deferToCooldownMs,
+    );
+    options.onEmitNotice(classified, options.configFingerprint);
+    return 'continue';
+  }
+
+  head.retries = nextAttempt;
+  if (head.retries >= 3) {
+    options.onBookmarkAndDrop(options.chunk, options.consumedCount);
+    options.onEmitNotice(classified, options.configFingerprint);
+  } else {
+    if (options.consumedCount > 1) {
+      options.chunkQueue.splice(0, options.consumedCount, {
+        ...options.chunk,
+        retries: head.retries,
+      });
+    }
+    await options.sleeper.sleep(backoff.delayMs);
+    const currentHead = options.chunkQueue[0];
+    if (
+      currentHead &&
+      buildAiConfigFingerprint(options.getSettings()) !== options.configFingerprint
+    ) {
+      currentHead.retries = 0;
+    }
+  }
+  return 'continue';
+}
+
+export function selectPostDrainPass2(
+  deferredLectureId: string | null,
+  lastProcessedLectureId: string | null,
+  recordingLectureId: string | null,
+  getBlocks: (lectureId: string) => readonly NoteBlock[],
+  lastConsolidationAtMs: number,
+  nowMs: number,
+): { lectureId: string; minDrafts: number; excludeTrailingCount: number; clearDeferred: boolean } | null {
+  if (deferredLectureId && recordingLectureId === deferredLectureId) {
+    return { lectureId: deferredLectureId, minDrafts: 3, excludeTrailingCount: 0, clearDeferred: true };
+  }
+  if (
+    lastProcessedLectureId &&
+    recordingLectureId === lastProcessedLectureId &&
+    shouldTriggerPostDrainPass2(getBlocks(lastProcessedLectureId), lastConsolidationAtMs, nowMs)
+  ) {
+    return {
+      lectureId: lastProcessedLectureId,
+      minDrafts: 4,
+      excludeTrailingCount: 2,
+      clearDeferred: false,
+    };
+  }
+  return null;
+}
+
+export async function runIdleConsolidationTask<TPrefs, TOp>(options: {
+  lectureId: string;
+  minDrafts: number;
+  excludeTrailingCount: number;
+  settings: AppSettings;
+  preferences: TPrefs;
+  glossaryHint: string;
+  getBlocks: () => NoteBlock[];
+  commitOps: (ops: TOp[]) => void;
+  isCancelled: () => boolean;
+  consolidateWindow: (args: {
+    lectureId: string;
+    glossaryHint: string;
+    settings: AppSettings;
+    preferences: TPrefs;
+    getCurrentBlocks: () => NoteBlock[];
+    commitOps: (ops: TOp[]) => void;
+    onlyDrafts: boolean;
+    minCandidates: number;
+    excludeTrailingCount: number;
+    isCancelled: () => boolean;
+  }) => Promise<unknown>;
+  onMarkStarted: () => void;
+  setActive: (promise: Promise<void>) => void;
+  onCleanup: () => void;
+}): Promise<void> {
+  const deferred = createDeferredVoid();
+  options.setActive(deferred.promise);
+  const eligible =
+    options.getBlocks().filter((b) => b.status === 'draft').length - options.excludeTrailingCount >=
+    options.minDrafts;
+  if (eligible) {
+    options.onMarkStarted();
+  }
+  try {
+    await options.consolidateWindow({
+      lectureId: options.lectureId,
+      glossaryHint: options.glossaryHint,
+      settings: options.settings,
+      preferences: options.preferences,
+      getCurrentBlocks: options.getBlocks,
+      commitOps: options.commitOps,
+      onlyDrafts: true,
+      minCandidates: options.minDrafts,
+      excludeTrailingCount: options.excludeTrailingCount,
+      isCancelled: options.isCancelled,
+    });
+  } catch {
+    /* Opportunistic background pass */
+  } finally {
+    options.onCleanup();
+    deferred.resolve();
+  }
 }

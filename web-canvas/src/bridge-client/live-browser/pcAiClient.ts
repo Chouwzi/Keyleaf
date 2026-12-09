@@ -131,9 +131,9 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function stripTrailingDots(value: string): string {
+function stripTrailingChar(value: string, charCode: number): string {
   let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 0x2e) {
+  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
     end -= 1;
   }
   return end === value.length ? value : value.slice(0, end);
@@ -152,7 +152,7 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   if (parsed.username || parsed.password) return null;
 
   const lowerHost = parsed.hostname.toLowerCase();
-  const normalizedHost = stripTrailingDots(lowerHost);
+  const normalizedHost = stripTrailingChar(lowerHost, 0x2e);
   if (!normalizedHost) return null;
   if (normalizedHost !== lowerHost) {
     parsed.hostname = normalizedHost;
@@ -161,7 +161,7 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
     return null;
   }
 
-  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const cleanPath = stripTrailingChar(parsed.pathname, 0x2f);
   if (cleanPath.endsWith('/chat/completions')) {
     parsed.pathname = cleanPath;
   } else if (
@@ -180,7 +180,7 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
 function isGoogleOpenAiUrl(targetUrl: string): boolean {
   try {
     return (
-      stripTrailingDots(new URL(targetUrl).hostname.toLowerCase()) ===
+      stripTrailingChar(new URL(targetUrl).hostname.toLowerCase(), 0x2e) ===
       'generativelanguage.googleapis.com'
     );
   } catch {
@@ -575,11 +575,44 @@ function createResponseTooLargeError(): PcAiError {
 function cancelResponseBody(response: Response | null | undefined): void {
   const body = response?.body;
   if (!body || body.locked || typeof body.cancel !== 'function') return;
+  const invoke = body.cancel as (this: ReadableStream<Uint8Array>) => unknown;
+  let pending: unknown;
   try {
-    void body.cancel().catch(() => {});
+    pending = invoke.call(body);
   } catch {
-    // Ignore sync cancel errors on mock streams
+    return;
   }
+  if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
+    void Promise.resolve(pending).catch(() => {});
+  }
+}
+
+function createRequestBudget(totalMs: number): {
+  t0: number;
+  deadlineAt: number;
+  controller: AbortController;
+  clear: () => void;
+} {
+  const t0 = performance.now();
+  const deadlineAt = Date.now() + totalMs;
+  const controller = new AbortController();
+  const totalTimer =
+    Number.isFinite(totalMs) && totalMs > 0
+      ? setTimeout(() => {
+          controller.abort(createTimeoutError());
+        }, totalMs)
+      : null;
+  if (totalTimer === null) {
+    controller.abort(createTimeoutError());
+  }
+  return {
+    t0,
+    deadlineAt,
+    controller,
+    clear: () => {
+      if (totalTimer !== null) clearTimeout(totalTimer);
+    },
+  };
 }
 
 function raceWithTimer<T>(
@@ -1145,18 +1178,8 @@ export class PcAiClient implements PcAiClientLike {
     buildPayload: (withJsonFormat: boolean, withReasoning: boolean) => Record<string, unknown>,
     options: { useResponseFormat?: boolean; timeouts: { headerMs: number; totalMs: number } },
   ): Promise<{ rawContent: string; latencyMs: number }> {
-    const t0 = performance.now();
-    const deadlineAt = Date.now() + options.timeouts.totalMs;
-    const controller = new AbortController();
-    const totalTimer =
-      Number.isFinite(options.timeouts.totalMs) && options.timeouts.totalMs > 0
-        ? setTimeout(() => {
-            controller.abort(createTimeoutError());
-          }, options.timeouts.totalMs)
-        : null;
-    if (totalTimer === null) {
-      controller.abort(createTimeoutError());
-    }
+    const budget = createRequestBudget(options.timeouts.totalMs);
+    const { t0, deadlineAt, controller } = budget;
 
     try {
       let withFormat = options.useResponseFormat ?? false;
@@ -1202,7 +1225,7 @@ export class PcAiClient implements PcAiClientLike {
         latencyMs,
       };
     } finally {
-      if (totalTimer !== null) clearTimeout(totalTimer);
+      budget.clear();
     }
   }
 
@@ -1216,18 +1239,8 @@ export class PcAiClient implements PcAiClientLike {
     ) => Record<string, unknown>,
     options: StreamingRequestOptions,
   ): Promise<{ rawContent: string; latencyMs: number }> {
-    const t0 = performance.now();
-    const deadlineAt = Date.now() + options.timeouts.totalMs;
-    const controller = new AbortController();
-    const totalTimer =
-      Number.isFinite(options.timeouts.totalMs) && options.timeouts.totalMs > 0
-        ? setTimeout(() => {
-            controller.abort(createTimeoutError());
-          }, options.timeouts.totalMs)
-        : null;
-    if (totalTimer === null) {
-      controller.abort(createTimeoutError());
-    }
+    const budget = createRequestBudget(options.timeouts.totalMs);
+    const { t0, deadlineAt, controller } = budget;
 
     const useResponseFormat = options.useResponseFormat ?? true;
 
@@ -1433,7 +1446,7 @@ export class PcAiClient implements PcAiClientLike {
       }
       return { rawContent, latencyMs };
     } finally {
-      if (totalTimer !== null) clearTimeout(totalTimer);
+      budget.clear();
     }
   }
 

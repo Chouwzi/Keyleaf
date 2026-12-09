@@ -16,32 +16,29 @@ import {
   createCancelableSleeper,
 } from './pipelineRetry';
 
-const BASE_SETTINGS: AppSettings = {
-  baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+const BASE_SETTINGS: AppSettings = Object.freeze({
+  theme: 'light',
   apiKey: 'AIza-test-key',
   liveModel: 'gemini-2.5-flash',
   consolidatorModel: 'gemini-2.5-pro',
+  baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
   cfAccessClientId: '',
   cfAccessClientSecret: '',
-  theme: 'light',
-};
+});
 
 function makeMemoryStorage(): Storage {
-  const backing = new Map<string, string>();
-  return {
+  const entries = new Map<string, string>();
+  const storage: Storage = {
     get length() {
-      return backing.size;
+      return entries.size;
     },
-    clear: () => backing.clear(),
-    getItem: (k: string) => backing.get(k) ?? null,
-    key: (i: number) => Array.from(backing.keys())[i] ?? null,
-    removeItem: (k: string) => {
-      backing.delete(k);
-    },
-    setItem: (k: string, v: string) => {
-      backing.set(k, v);
-    },
+    key: (index: number) => [...entries.keys()][index] ?? null,
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => void entries.set(key, value),
+    removeItem: (key: string) => void entries.delete(key),
+    clear: () => void entries.clear(),
   };
+  return storage;
 }
 
 function makeValidWav(durationMs = 1000, amplitude = 0.08): Uint8Array {
@@ -53,39 +50,219 @@ function makeValidWav(durationMs = 1000, amplitude = 0.08): Uint8Array {
   return encodePcm16Wav(pcm, 16_000);
 }
 
-function makeMultiChunkSpeechPcm(): Float32Array {
-  // 2 distinct speech bursts (~6s speech + 1s silence + 6s speech + 1s silence) at 16kHz -> >=2 speech chunks
+function makeSpeechBurstsPcm(
+  totalSec: number,
+  bursts: readonly (readonly [number, number])[],
+): Float32Array {
   const sampleRate = 16_000;
-  const totalSamples = sampleRate * 14;
-  const pcm = new Float32Array(totalSamples);
-  const fillTone = (startSec: number, endSec: number) => {
+  const pcm = new Float32Array(sampleRate * totalSec);
+  for (const [startSec, endSec] of bursts) {
     const from = Math.floor(startSec * sampleRate);
     const to = Math.floor(endSec * sampleRate);
     for (let i = from; i < to; i += 1) {
       pcm[i] = Math.sin((2 * Math.PI * 260 * i) / sampleRate) * 0.09;
     }
-  };
-  fillTone(0.3, 6.2);
-  fillTone(7.2, 13.0);
+  }
   return pcm;
 }
 
-function makeThreeChunkSpeechPcm(): Float32Array {
-  // 3 distinct speech bursts (~6s each separated by 1s silence) at 16kHz -> >=3 speech chunks
-  const sampleRate = 16_000;
-  const totalSamples = sampleRate * 21;
-  const pcm = new Float32Array(totalSamples);
-  const fillTone = (startSec: number, endSec: number) => {
-    const from = Math.floor(startSec * sampleRate);
-    const to = Math.floor(endSec * sampleRate);
-    for (let i = from; i < to; i += 1) {
-      pcm[i] = Math.sin((2 * Math.PI * 260 * i) / sampleRate) * 0.09;
-    }
+const makeMultiChunkSpeechPcm = (): Float32Array =>
+  makeSpeechBurstsPcm(14, [
+    [0.3, 6.2],
+    [7.2, 13.0],
+  ]);
+
+const makeThreeChunkSpeechPcm = (): Float32Array =>
+  makeSpeechBurstsPcm(21, [
+    [0.3, 6.2],
+    [7.2, 13.0],
+    [14.0, 19.8],
+  ]);
+
+function createStubAudioHarness() {
+  let speechHandler: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
+  let idleHandler: ((ms: number) => void) | null = null;
+  const audioSessionFactory = (cb: {
+    onSpeechChunk: (ev: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
+    onIdleSilence: (ms: number) => void;
+  }) => {
+    speechHandler = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
+    idleHandler = (ms) => cb.onIdleSilence(ms);
+    return {
+      start: vi.fn().mockResolvedValue(undefined),
+      pause: vi.fn(),
+      resume: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(null),
+    };
   };
-  fillTone(0.3, 6.2);
-  fillTone(7.2, 13.0);
-  fillTone(14.0, 19.8);
-  return pcm;
+  return {
+    audioSessionFactory,
+    isAttached: () => speechHandler !== null,
+    emitChunk: (wav: Uint8Array, startMs: number, endMs: number) => {
+      if (!speechHandler) throw new Error('Audio session not attached');
+      speechHandler(wav, startMs, endMs);
+    },
+    emitIdle: (ms: number) => {
+      if (!idleHandler) throw new Error('Audio session not attached');
+      idleHandler(ms);
+    },
+  };
+}
+
+function makeStubAiClient(
+  completeAudioChunk: PcAiClientLike['completeAudioChunk'],
+  consolidateDrafts: PcAiClientLike['consolidateDrafts'] = vi.fn(async () => ({
+    rawContent: '{"ops":[]}',
+    latencyMs: 10,
+  })),
+): PcAiClientLike {
+  return { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts };
+}
+
+function createPass2BlockHarness() {
+  const pass2Started = makeDeferred<void>();
+  const releasePass2 = makeDeferred<void>();
+  const masterStarted = makeDeferred<void>();
+  const releaseMaster = makeDeferred<void>();
+  const consolidatePrompts: string[] = [];
+  let chunkCalls = 0;
+  const aiClient = makeStubAiClient(
+    vi.fn(async () => {
+      chunkCalls += 1;
+      if (chunkCalls === 1) {
+        return makeDraftResponse('Segment one concepts', ['Point 1A', 'Point 1B', 'Point 1C']);
+      }
+      if (chunkCalls === 2) {
+        return makeDraftResponse('Segment two concepts', ['Point 2A', 'Point 2B', 'Point 2C']);
+      }
+      return makeDraftResponse('Segment three live arrival', ['Point 3A during Pass 2']);
+    }),
+    vi.fn(async (_s, sysPrompt: string) => {
+      consolidatePrompts.push(sysPrompt);
+      if (sysPrompt.includes('FULL-SESSION MASTER REVIEW DIRECTIVE')) {
+        masterStarted.resolve();
+        await releaseMaster.promise;
+        return { rawContent: '{"ops":[]}', latencyMs: 20 };
+      }
+      pass2Started.resolve();
+      await releasePass2.promise;
+      return { rawContent: '{"ops":[]}', latencyMs: 20 };
+    }),
+  );
+  return {
+    aiClient,
+    pass2Started,
+    releasePass2,
+    masterStarted,
+    releaseMaster,
+    consolidatePrompts,
+    getChunkCalls: () => chunkCalls,
+  };
+}
+
+async function startHostCaptureHarness(options: {
+  aiClient: PcAiClientLike;
+  courseTitle: string;
+  lectureTitle: string;
+  store?: NotebookStore;
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  disableFinalReview?: boolean;
+}) {
+  const audio = createStubAudioHarness();
+  const store = options.store ?? makeHostStore(options.clock);
+  const link = new BrowserLiveHostLink({
+    store,
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.sleep ? { sleep: options.sleep } : {}),
+    aiClient: options.aiClient,
+    audioSessionFactory: audio.audioSessionFactory,
+  });
+  const frames: HostToWebFrame[] = [];
+  link.subscribe((f) => frames.push(f));
+  const runtime = createHostRuntime(link);
+  runtime.start();
+  await runtime.submit('notebook.saveCourse', {
+    title: options.courseTitle,
+    colorHex: '#2563EB',
+    glossaryHint: '',
+  });
+  if (options.disableFinalReview) {
+    await runtime.submit('vault.updatePreferences', { finalReviewDepth: 'off' });
+  }
+  const courseId = runtime.read().document.courses[0]!.id;
+  await runtime.submit('capture.start', { courseId, title: options.lectureTitle });
+  const lectureId = runtime.read().document.activeLectureId!;
+  const captureNotices = () =>
+    frames.filter(
+      (f): f is Extract<HostToWebFrame, { frame: 'intent_res'; ok: false }> =>
+        f.frame === 'intent_res' && !f.ok && f.intentId.startsWith('capture_notice_'),
+    );
+  return {
+    store,
+    link,
+    runtime,
+    frames,
+    courseId,
+    lectureId,
+    emitChunk: audio.emitChunk,
+    emitIdle: audio.emitIdle,
+    captureNotices,
+  };
+}
+
+async function startAdapterCaptureHarness(options: {
+  aiClient: PcAiClientLike;
+  courseTitle: string;
+  lectureTitle: string;
+  store?: PcNotebookStore;
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  sendReady?: boolean;
+  useMicrotaskFlush?: boolean;
+}) {
+  const audio = createStubAudioHarness();
+  const store = options.store ?? makeAdapterStore();
+  const adapter = new BrowserLiveAdapter({
+    store,
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.sleep ? { sleep: options.sleep } : {}),
+    aiClient: options.aiClient,
+    audioSessionFactory: audio.audioSessionFactory,
+  });
+  const events: KotlinToWebMessage[] = [];
+  adapter.subscribe((m) => events.push(m));
+  if (options.sendReady !== false) {
+    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
+  }
+  const course = store.saveCourse({
+    title: options.courseTitle,
+    colorHex: '#2563EB',
+    glossaryHint: '',
+  });
+  adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: options.lectureTitle } });
+  if (options.useMicrotaskFlush) {
+    await Promise.resolve();
+    await Promise.resolve();
+  } else {
+    await vi.waitFor(() => expect(audio.isAttached()).toBe(true));
+  }
+  const lectureId = store.getActiveLectureId()!;
+  const errorToasts = () =>
+    events.filter(
+      (e): e is Extract<KotlinToWebMessage, { type: 'ExportResult' }> =>
+        e.type === 'ExportResult' && !e.payload.ok,
+    );
+  return {
+    store,
+    adapter,
+    events,
+    course,
+    lectureId,
+    emitChunk: audio.emitChunk,
+    emitIdle: audio.emitIdle,
+    errorToasts,
+  };
 }
 
 function stubAudioContextForDecode(pcm: Float32Array, sampleRate = 16_000): void {
@@ -425,72 +602,25 @@ describe('1. pipelineRetry pure helpers — classification, backoff, fingerprint
 
 describe('2. Pass-2 non-blocking drain, zero stranded chunks & prompt capture.stop reply', () => {
   it('BrowserLiveHostLink: drains segment 3 immediately while end-of-drain Pass-2 is in flight, awaits Pass-2 before Master Review, and replies capture.stop promptly', async () => {
-    const pass2Started = makeDeferred<void>();
-    const releasePass2 = makeDeferred<void>();
-    const masterStarted = makeDeferred<void>();
-    const releaseMaster = makeDeferred<void>();
-    const consolidatePrompts: string[] = [];
-
-    let chunkCalls = 0;
-    const aiClient: PcAiClientLike = {
-      testConnection: vi.fn(),
-      completeAudioChunk: vi.fn(async () => {
-        chunkCalls += 1;
-        if (chunkCalls === 1) {
-          return makeDraftResponse('Segment one concepts', ['Point 1A', 'Point 1B', 'Point 1C']);
-        }
-        if (chunkCalls === 2) {
-          return makeDraftResponse('Segment two concepts', ['Point 2A', 'Point 2B', 'Point 2C']);
-        }
-        return makeDraftResponse('Segment three live arrival', ['Point 3A during Pass 2']);
-      }),
-      consolidateDrafts: vi.fn(async (_s, sysPrompt: string) => {
-        consolidatePrompts.push(sysPrompt);
-        if (sysPrompt.includes('FULL-SESSION MASTER REVIEW DIRECTIVE')) {
-          masterStarted.resolve();
-          await releaseMaster.promise;
-          return { rawContent: '{"ops":[]}', latencyMs: 20 };
-        }
-        pass2Started.resolve();
-        await releasePass2.promise;
-        return { rawContent: '{"ops":[]}', latencyMs: 20 };
-      }),
-    };
-
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
-      aiClient,
+    const p2 = createPass2BlockHarness();
+    const { runtime, lectureId, emitChunk } = await startHostCaptureHarness({
+      aiClient: p2.aiClient,
       sleep: vi.fn(async () => {}),
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      courseTitle: 'Distributed Systems',
+      lectureTitle: 'Consensus',
     });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-
-    await runtime.submit('notebook.saveCourse', { title: 'Distributed Systems', colorHex: '#2563EB', glossaryHint: '' });
-    const courseId = runtime.read().document.courses[0]!.id;
-    await runtime.submit('capture.start', { courseId, title: 'Consensus' });
-    const lectureId = runtime.read().document.activeLectureId!;
 
     // Emit 2 segments producing 6 drafts -> triggers end-of-drain Pass-2 (4 >= minDrafts with excludeTrailingCount=2)
     emitChunk(makeValidWav(500), 0, 5_000);
-    await vi.waitFor(() => expect(chunkCalls).toBe(1));
+    await vi.waitFor(() => expect(p2.getChunkCalls()).toBe(1));
     emitChunk(makeValidWav(500), 5_000, 10_000);
-    await pass2Started.promise;
-    expect(consolidatePrompts).toHaveLength(1);
+    await p2.pass2Started.promise;
+    expect(p2.consolidatePrompts).toHaveLength(1);
 
     // Emit segment 3 WHILE Pass-2 is still blocked -> MUST drain immediately without waiting for Pass-2!
     emitChunk(makeValidWav(500), 10_000, 15_000);
     await vi.waitFor(() => {
-      expect(chunkCalls).toBe(3);
+      expect(p2.getChunkCalls()).toBe(3);
       expect(runtime.read().capture.pendingChunks).toBe(0);
     });
     expect(
@@ -506,85 +636,37 @@ describe('2. Pass-2 non-blocking drain, zero stranded chunks & prompt capture.st
     // 2. Pass-3 Master Review MUST NOT start until in-flight Pass-2 completes!
     await Promise.resolve();
     await Promise.resolve();
-    expect(consolidatePrompts).toHaveLength(1);
+    expect(p2.consolidatePrompts).toHaveLength(1);
 
     // 3. Releasing Pass-2 allows Master Review to run and complete
-    releasePass2.resolve();
-    await masterStarted.promise;
-    expect(consolidatePrompts).toHaveLength(2);
-    expect(consolidatePrompts[1]).toContain('FULL-SESSION MASTER REVIEW DIRECTIVE');
+    p2.releasePass2.resolve();
+    await p2.masterStarted.promise;
+    expect(p2.consolidatePrompts).toHaveLength(2);
+    expect(p2.consolidatePrompts[1]).toContain('FULL-SESSION MASTER REVIEW DIRECTIVE');
 
-    releaseMaster.resolve();
+    p2.releaseMaster.resolve();
     await vi.waitFor(() => expect(runtime.read().document.refinement.phase).toBe('completed'));
     runtime.dispose();
   });
 
   it('BrowserLiveAdapter: drains segment 3 immediately while end-of-drain Pass-2 is in flight and awaits Pass-2 on StopLecture before Master Review', async () => {
-    const pass2Started = makeDeferred<void>();
-    const releasePass2 = makeDeferred<void>();
-    const masterStarted = makeDeferred<void>();
-    const releaseMaster = makeDeferred<void>();
-    const consolidatePrompts: string[] = [];
-
-    let chunkCalls = 0;
-    const aiClient: PcAiClientLike = {
-      testConnection: vi.fn(),
-      completeAudioChunk: vi.fn(async () => {
-        chunkCalls += 1;
-        if (chunkCalls === 1) {
-          return makeDraftResponse('Segment one concepts', ['Point 1A', 'Point 1B', 'Point 1C']);
-        }
-        if (chunkCalls === 2) {
-          return makeDraftResponse('Segment two concepts', ['Point 2A', 'Point 2B', 'Point 2C']);
-        }
-        return makeDraftResponse('Segment three live arrival', ['Point 3A during Pass 2']);
-      }),
-      consolidateDrafts: vi.fn(async (_s, sysPrompt: string) => {
-        consolidatePrompts.push(sysPrompt);
-        if (sysPrompt.includes('FULL-SESSION MASTER REVIEW DIRECTIVE')) {
-          masterStarted.resolve();
-          await releaseMaster.promise;
-          return { rawContent: '{"ops":[]}', latencyMs: 20 };
-        }
-        pass2Started.resolve();
-        await releasePass2.promise;
-        return { rawContent: '{"ops":[]}', latencyMs: 20 };
-      }),
-    };
-
-    const store = makeAdapterStore();
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const adapter = new BrowserLiveAdapter({
-      store,
-      aiClient,
+    const p2 = createPass2BlockHarness();
+    const { store, adapter, events, lectureId, emitChunk } = await startAdapterCaptureHarness({
+      aiClient: p2.aiClient,
       sleep: vi.fn(async () => {}),
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      courseTitle: 'Networks',
+      lectureTitle: 'TCP',
     });
-    const events: KotlinToWebMessage[] = [];
-    adapter.subscribe((m) => events.push(m));
-    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
-    const course = store.saveCourse({ title: 'Networks', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'TCP' } });
-    await vi.waitFor(() => expect(emitChunk).toBeDefined());
-    const lectureId = store.getActiveLectureId()!;
 
     emitChunk(makeValidWav(500), 0, 5_000);
-    await vi.waitFor(() => expect(chunkCalls).toBe(1));
+    await vi.waitFor(() => expect(p2.getChunkCalls()).toBe(1));
     emitChunk(makeValidWav(500), 5_000, 10_000);
-    await pass2Started.promise;
+    await p2.pass2Started.promise;
 
     // Emit segment 3 WHILE Pass-2 is in flight -> drains immediately and pendingChunks returns to 0
     emitChunk(makeValidWav(500), 10_000, 15_000);
     await vi.waitFor(() => {
-      expect(chunkCalls).toBe(3);
+      expect(p2.getChunkCalls()).toBe(3);
       const lastAudioStatus = events
         .filter((e): e is Extract<KotlinToWebMessage, { type: 'AudioStatus' }> => e.type === 'AudioStatus')
         .at(-1);
@@ -602,14 +684,14 @@ describe('2. Pass-2 non-blocking drain, zero stranded chunks & prompt capture.st
         .at(-1);
       expect(lastStatus?.payload.captureState).toBe('IDLE');
     });
-    expect(consolidatePrompts).toHaveLength(1);
+    expect(p2.consolidatePrompts).toHaveLength(1);
 
-    releasePass2.resolve();
-    await masterStarted.promise;
-    expect(consolidatePrompts).toHaveLength(2);
-    expect(consolidatePrompts[1]).toContain('FULL-SESSION MASTER REVIEW DIRECTIVE');
+    p2.releasePass2.resolve();
+    await p2.masterStarted.promise;
+    expect(p2.consolidatePrompts).toHaveLength(2);
+    expect(p2.consolidatePrompts[1]).toContain('FULL-SESSION MASTER REVIEW DIRECTIVE');
 
-    releaseMaster.resolve();
+    p2.releaseMaster.resolve();
     await vi.waitFor(() => expect(adapter.getRefinementStatus().phase).toBe('completed'));
     adapter.dispose();
   });
@@ -653,32 +735,13 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       });
       const consolidateDrafts = vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 }));
 
-      let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-      let emitIdle!: (ms: number) => void;
-      const link = new BrowserLiveHostLink({
-        store: makeHostStore(() => nowMs),
+      const { runtime, emitChunk, emitIdle, captureNotices } = await startHostCaptureHarness({
         clock: () => nowMs,
         sleep: sleepSpy,
-        aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts },
-        audioSessionFactory: (cb) => {
-          emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-          emitIdle = (ms) => cb.onIdleSilence(ms);
-          return {
-            start: vi.fn().mockResolvedValue(undefined),
-            pause: vi.fn(),
-            resume: vi.fn().mockResolvedValue(undefined),
-            stop: vi.fn().mockResolvedValue(null),
-          };
-        },
+        aiClient: makeStubAiClient(completeAudioChunk, consolidateDrafts),
+        courseTitle: 'OS',
+        lectureTitle: 'Memory',
       });
-      const frames: HostToWebFrame[] = [];
-      link.subscribe((f) => frames.push(f));
-      const runtime = createHostRuntime(link);
-      runtime.start();
-
-      await runtime.submit('notebook.saveCourse', { title: 'OS', colorHex: '#2563EB', glossaryHint: '' });
-      const courseId = runtime.read().document.courses[0]!.id;
-      await runtime.submit('capture.start', { courseId, title: 'Memory' });
 
       // Chunk 1 hits fatal error -> called ONCE (0 retries), bookmarked, 1 capture_notice_* emitted
       emitChunk(makeValidWav(500), 0, 5_000);
@@ -689,11 +752,6 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       expect(completeAudioChunk).toHaveBeenCalledTimes(1);
       expect(sleepSpy).not.toHaveBeenCalled();
 
-      const captureNotices = () =>
-        frames.filter(
-          (f): f is Extract<HostToWebFrame, { frame: 'intent_res'; ok: false }> =>
-            f.frame === 'intent_res' && !f.ok && f.intentId.startsWith('capture_notice_'),
-        );
       expect(captureNotices()).toHaveLength(1);
       expect(captureNotices()[0]!.error.userMessage).toBe(expectedMessage);
 
@@ -749,34 +807,13 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       return makeDraftResponse('Recovered adapter notes', ['Adapter recovered bullet']);
     });
 
-    const store = makeAdapterStore();
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const adapter = new BrowserLiveAdapter({
-      store,
+    const { store, adapter, lectureId, emitChunk, errorToasts } = await startAdapterCaptureHarness({
       clock: () => nowMs,
       sleep: sleepSpy,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      aiClient: makeStubAiClient(completeAudioChunk),
+      courseTitle: 'DB',
+      lectureTitle: 'B-Trees',
     });
-    const events: KotlinToWebMessage[] = [];
-    adapter.subscribe((m) => events.push(m));
-    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
-    const course = store.saveCourse({ title: 'DB', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'B-Trees' } });
-    await vi.waitFor(() => expect(emitChunk).toBeDefined());
-    const lectureId = store.getActiveLectureId()!;
 
     emitChunk(makeValidWav(500), 0, 5_000);
     await vi.waitFor(() =>
@@ -785,11 +822,6 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
     expect(completeAudioChunk).toHaveBeenCalledTimes(1);
     expect(sleepSpy).not.toHaveBeenCalled();
 
-    const errorToasts = () =>
-      events.filter(
-        (e): e is Extract<KotlinToWebMessage, { type: 'ExportResult' }> =>
-          e.type === 'ExportResult' && !e.payload.ok,
-      );
     expect(errorToasts()).toHaveLength(1);
     expect(errorToasts()[0]!.payload.message).toBe(
       'Usage limit reached for this note mode. Switch modes or try again later.',
@@ -847,34 +879,11 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       });
     });
 
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const { runtime, frames, emitChunk } = await startHostCaptureHarness({
       sleep: sleepSpy,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const frames: HostToWebFrame[] = [];
-    link.subscribe((f) => frames.push(f));
-    const runtime = createHostRuntime(link);
-    runtime.start();
-
-    await runtime.submit('notebook.saveCourse', { title: 'Compilers', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Parsing',
+      aiClient: makeStubAiClient(completeAudioChunk),
+      courseTitle: 'Compilers',
+      lectureTitle: 'Parsing',
     });
 
     // Chunk 1 recovers on attempt 2 with 4000ms retryAfterMs -> zero bookmarks, zero notices
@@ -925,35 +934,12 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       return makeDraftResponse('After cooldown', ['Cooldown lifted note']);
     });
 
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(() => nowMs),
+    const { runtime, frames, emitChunk } = await startHostCaptureHarness({
       clock: () => nowMs,
       sleep: sleepSpy,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const frames: HostToWebFrame[] = [];
-    link.subscribe((f) => frames.push(f));
-    const runtime = createHostRuntime(link);
-    runtime.start();
-
-    await runtime.submit('notebook.saveCourse', { title: 'AI', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Search',
+      aiClient: makeStubAiClient(completeAudioChunk),
+      courseTitle: 'AI',
+      lectureTitle: 'Search',
     });
 
     emitChunk(makeValidWav(500), 0, 5_000);
@@ -1000,32 +986,18 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       }
       return makeDraftResponse('Adapter after cooldown', ['Adapter cooldown lifted']);
     });
-    const adapterStore = makeAdapterStore();
-    let emitAdapterChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const adapter = new BrowserLiveAdapter({
+    const {
       store: adapterStore,
+      adapter,
+      lectureId: lecId,
+      emitChunk: emitAdapterChunk,
+    } = await startAdapterCaptureHarness({
       clock: () => adapterNow,
       sleep: adapterSleep,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: adapterAi,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapterChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      aiClient: makeStubAiClient(adapterAi),
+      courseTitle: 'ML',
+      lectureTitle: 'SGD',
     });
-    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
-    const c = adapterStore.saveCourse({ title: 'ML', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: c.id, title: 'SGD' } });
-    await vi.waitFor(() => expect(emitAdapterChunk).toBeDefined());
-    const lecId = adapterStore.getActiveLectureId()!;
 
     emitAdapterChunk(makeValidWav(500), 0, 5_000);
     await vi.waitFor(() =>
@@ -1051,63 +1023,51 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
     adapter.dispose();
   });
 
-  it('BrowserLiveHostLink: preserves merged audio range when a coalesced (consumedCount > 1) chunk fails attempt 1 and recovers on retry 2 without queue corruption', async () => {
-    const releaseFirst = makeDeferred<void>();
-    const sleepSpy = vi.fn(async () => {});
-    const seenContexts: string[] = [];
-    let callNum = 0;
+function createCoalescedRetryAi(options: {
+  firstBullet: string;
+  retryError: () => PcAiError;
+  recoveredBullet: string;
+  onFourthCall: () => { rawContent: string; latencyMs: number };
+}) {
+  const releaseFirst = makeDeferred<void>();
+  const seenContexts: string[] = [];
+  let callNum = 0;
+  const completeAudioChunk = vi.fn(async (_s: AppSettings, _sys: string, userContext: string) => {
+    callNum += 1;
+    seenContexts.push(userContext);
+    if (callNum === 1) {
+      await releaseFirst.promise;
+      return makeDraftResponse('First chunk', [options.firstBullet]);
+    }
+    if (callNum === 2) throw options.retryError();
+    if (callNum === 3) return makeDraftResponse('Coalesced B and C', [options.recoveredBullet]);
+    return options.onFourthCall();
+  });
+  return { releaseFirst, seenContexts, completeAudioChunk, getCallNum: () => callNum };
+}
 
-    const completeAudioChunk = vi.fn(async (_s, _sys, userContext: string) => {
-      callNum += 1;
-      seenContexts.push(userContext);
-      if (callNum === 1) {
-        await releaseFirst.promise;
-        return makeDraftResponse('First chunk', ['Chunk A']);
-      }
-      if (callNum === 2) {
-        // Coalesced B+C attempt 1 fails with 503
-        throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+  it('BrowserLiveHostLink: preserves merged audio range when a coalesced (consumedCount > 1) chunk fails attempt 1 and recovers on retry 2 without queue corruption', async () => {
+    const sleepSpy = vi.fn(async () => {});
+    const { releaseFirst, seenContexts, completeAudioChunk, getCallNum } = createCoalescedRetryAi({
+      firstBullet: 'Chunk A',
+      retryError: () =>
+        new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
           status: 503,
           retryable: true,
-        });
-      }
-      if (callNum === 3) {
-        // Coalesced B+C attempt 2 succeeds
-        return makeDraftResponse('Coalesced B and C', ['Merged BC recovered']);
-      }
-      return makeDraftResponse('Chunk D', ['Chunk D clean']);
+        }),
+      recoveredBullet: 'Merged BC recovered',
+      onFourthCall: () => makeDraftResponse('Chunk D', ['Chunk D clean']),
     });
 
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const { runtime, emitChunk } = await startHostCaptureHarness({
       sleep: sleepSpy,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-
-    await runtime.submit('notebook.saveCourse', { title: 'Physics', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Optics',
+      aiClient: makeStubAiClient(completeAudioChunk),
+      courseTitle: 'Physics',
+      lectureTitle: 'Optics',
     });
 
     emitChunk(makeValidWav(500), 0, 4_000);
-    await vi.waitFor(() => expect(callNum).toBe(1));
+    await vi.waitFor(() => expect(getCallNum()).toBe(1));
 
     // Queue B [4000, 8000] and C [8000, 12000] while A is in flight so they coalesce into [4000, 12000]
     emitChunk(makeValidWav(500), 4_000, 8_000);
@@ -1115,7 +1075,7 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
     releaseFirst.resolve();
 
     await vi.waitFor(() => {
-      expect(callNum).toBe(3);
+      expect(getCallNum()).toBe(3);
       expect(runtime.read().capture.pendingChunks).toBe(0);
     });
 
@@ -1133,7 +1093,7 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
     // Subsequent chunk D still drains cleanly
     emitChunk(makeValidWav(500), 12_000, 16_000);
     await vi.waitFor(() => {
-      expect(callNum).toBe(4);
+      expect(getCallNum()).toBe(4);
       expect(runtime.read().capture.pendingChunks).toBe(0);
     });
     expect(runtime.read().document.blocks.some((b) => b.contentMd.includes('Chunk D clean'))).toBe(true);
@@ -1156,30 +1116,10 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
       return makeDraftResponse('Woken by settings', ['Woken retry succeeded']);
     });
 
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'Wake', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Wake Test',
+    const { runtime, emitChunk } = await startHostCaptureHarness({
+      aiClient: makeStubAiClient(completeAudioChunk),
+      courseTitle: 'Wake',
+      lectureTitle: 'Wake Test',
     });
 
     emitChunk(makeValidWav(500), 0, 4_000);
@@ -1214,65 +1154,34 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
 
   it('BrowserLiveAdapter: retries transient rate_limited(4000) and 503 with smart backoff and preserves coalesced range on retry', async () => {
     const sleepCalls: number[] = [];
-    const releaseFirst = makeDeferred<void>();
-    const seenContexts: string[] = [];
-    let callNum = 0;
-
-    const completeAudioChunk = vi.fn(async (_s, _sys, userContext: string) => {
-      callNum += 1;
-      seenContexts.push(userContext);
-      if (callNum === 1) {
-        await releaseFirst.promise;
-        return makeDraftResponse('Adapter first chunk', ['Adapter A']);
-      }
-      if (callNum === 2) {
-        throw new PcAiError('rate_limited', 'Server is busy right now. Please try again shortly.', {
+    const { releaseFirst, seenContexts, completeAudioChunk, getCallNum } = createCoalescedRetryAi({
+      firstBullet: 'Adapter A',
+      retryError: () =>
+        new PcAiError('rate_limited', 'Server is busy right now. Please try again shortly.', {
           status: 429,
           retryable: true,
           retryAfterMs: 4_000,
+        }),
+      recoveredBullet: 'Adapter merged BC recovered',
+      onFourthCall: () => {
+        throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+          status: 503,
+          retryable: true,
         });
-      }
-      if (callNum === 3) {
-        return makeDraftResponse('Adapter coalesced BC', ['Adapter merged BC recovered']);
-      }
-      throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
-        status: 503,
-        retryable: true,
-      });
+      },
     });
 
-    const store = makeAdapterStore();
-    let emitChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const adapter = new BrowserLiveAdapter({
-      store,
+    const { store, adapter, events, lectureId: lecId, emitChunk } = await startAdapterCaptureHarness({
       sleep: vi.fn(async (ms: number) => {
         sleepCalls.push(ms);
       }),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      aiClient: makeStubAiClient(completeAudioChunk),
+      courseTitle: 'AdapterRetry',
+      lectureTitle: 'Retry',
     });
-    const events: KotlinToWebMessage[] = [];
-    adapter.subscribe((m) => events.push(m));
-    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
-    const c = store.saveCourse({ title: 'AdapterRetry', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: c.id, title: 'Retry' } });
-    await vi.waitFor(() => expect(emitChunk).toBeDefined());
-    const lecId = store.getActiveLectureId()!;
 
     emitChunk(makeValidWav(500), 0, 4_000);
-    await vi.waitFor(() => expect(callNum).toBe(1));
+    await vi.waitFor(() => expect(getCallNum()).toBe(1));
     emitChunk(makeValidWav(500), 4_000, 8_000);
     emitChunk(makeValidWav(500), 8_000, 12_000);
     releaseFirst.resolve();
@@ -1308,30 +1217,10 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
     const hostAi = vi.fn().mockRejectedValue(
       new PcAiError('timeout', 'Server took too long to respond.', { retryable: true }),
     );
-    let emitHostChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: hostAi,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitHostChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'Cancel', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Sleep',
+    const { runtime, emitChunk: emitHostChunk } = await startHostCaptureHarness({
+      aiClient: makeStubAiClient(hostAi),
+      courseTitle: 'Cancel',
+      lectureTitle: 'Sleep',
     });
 
     emitHostChunk(makeValidWav(500), 0, 4_000);
@@ -1351,30 +1240,12 @@ describe('3. Smart retry, backoff, circuit breaker, Settings recovery & cancella
     const adapterAi = vi.fn().mockRejectedValue(
       new PcAiError('timeout', 'Server took too long to respond.', { retryable: true }),
     );
-    let emitAdapterChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const adapterStore = makeAdapterStore();
-    const adapter = new BrowserLiveAdapter({
-      store: adapterStore,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: adapterAi,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapterChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+    const { adapter, emitChunk: emitAdapterChunk } = await startAdapterCaptureHarness({
+      aiClient: makeStubAiClient(adapterAi),
+      courseTitle: 'Cancel2',
+      lectureTitle: 'Sleep2',
+      useMicrotaskFlush: true,
     });
-    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
-    const c = adapterStore.saveCourse({ title: 'Cancel2', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: c.id, title: 'Sleep2' } });
-    await Promise.resolve();
-    await Promise.resolve();
 
     emitAdapterChunk(makeValidWav(500), 0, 4_000);
     await Promise.resolve();
@@ -1395,37 +1266,19 @@ describe('4. Empty {} SSE defense-in-depth recovery', () => {
     // HostLink
     const hostSleeps: number[] = [];
     let hostCalls = 0;
-    let emitHostChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const { runtime, emitChunk: emitHostChunk } = await startHostCaptureHarness({
       sleep: vi.fn(async (ms: number) => {
         hostSleeps.push(ms);
       }),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           hostCalls += 1;
           if (hostCalls === 1) return { rawContent: '{}', latencyMs: 12 };
           return makeDraftResponse('Recovered from empty braces', ['Recovered empty response note']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitHostChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'SSE', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Empty Braces',
+      ),
+      courseTitle: 'SSE',
+      lectureTitle: 'Empty Braces',
     });
 
     emitHostChunk(makeValidWav(500), 0, 5_000);
@@ -1443,37 +1296,25 @@ describe('4. Empty {} SSE defense-in-depth recovery', () => {
     // Adapter
     const adapterSleeps: number[] = [];
     let adapterCalls = 0;
-    let emitAdapterChunk!: (wav: Uint8Array, startMs: number, endMs: number) => void;
-    const adapterStore = makeAdapterStore();
-    const adapter = new BrowserLiveAdapter({
+    const {
       store: adapterStore,
+      adapter,
+      lectureId: lecId,
+      emitChunk: emitAdapterChunk,
+    } = await startAdapterCaptureHarness({
       sleep: vi.fn(async (ms: number) => {
         adapterSleeps.push(ms);
       }),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           adapterCalls += 1;
           if (adapterCalls === 1) return { rawContent: '{}', latencyMs: 12 };
           return makeDraftResponse('Adapter recovered from empty braces', ['Adapter recovered empty']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapterChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      ),
+      courseTitle: 'SSE2',
+      lectureTitle: 'Empty2',
     });
-    adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
-    const c = adapterStore.saveCourse({ title: 'SSE2', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: c.id, title: 'Empty2' } });
-    await vi.waitFor(() => expect(emitAdapterChunk).toBeDefined());
-    const lecId = adapterStore.getActiveLectureId()!;
 
     emitAdapterChunk(makeValidWav(500), 0, 5_000);
     await vi.waitFor(() =>
@@ -1486,6 +1327,28 @@ describe('4. Empty {} SSE defense-in-depth recovery', () => {
     adapter.dispose();
   });
 });
+
+function createModeSwitchRebuildAi(fatalError: () => PcAiError, bulletPrefix: string) {
+  let mode: 'fatal' | 'transient' = 'fatal';
+  let transientAttempt = 0;
+  const completeAudioChunk = vi.fn(async () => {
+    if (mode === 'fatal') throw fatalError();
+    transientAttempt += 1;
+    if (transientAttempt === 1) {
+      throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+        status: 503,
+        retryable: true,
+      });
+    }
+    return makeDraftResponse('Rebuilt chunk', [`${bulletPrefix} ${transientAttempt}`]);
+  });
+  return {
+    completeAudioChunk,
+    setMode: (next: 'fatal' | 'transient') => {
+      mode = next;
+    },
+  };
+}
 
 describe('5. rebuildLectureFromAudio snapshot safety, error propagation & importAudioFile notices', () => {
   const seedLectureWithBlocksAndAudio = async (
@@ -1544,25 +1407,15 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     await seedLectureWithBlocksAndAudio(store, lecture.id);
 
     const sleepSpy = vi.fn(async () => {});
-    let mode: 'fatal' | 'transient' = 'fatal';
-    let transientAttempt = 0;
-    const completeAudioChunk = vi.fn(async () => {
-      if (mode === 'fatal') {
-        throw new PcAiError(
+    const { completeAudioChunk, setMode } = createModeSwitchRebuildAi(
+      () =>
+        new PcAiError(
           'quota_exhausted',
           'Usage limit reached for this note mode. Switch modes or try again later.',
           { status: 429, retryable: false },
-        );
-      }
-      transientAttempt += 1;
-      if (transientAttempt === 1) {
-        throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
-          status: 503,
-          retryable: true,
-        });
-      }
-      return makeDraftResponse('Rebuilt speech chunk', [`Rebuilt point ${transientAttempt}`]);
-    });
+        ),
+      'Rebuilt point',
+    );
 
     const link = new BrowserLiveHostLink({
       store,
@@ -1593,7 +1446,7 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     expect(store.getBlocks(lecture.id)[0]!.contentMd).toContain('must NOT be lost');
 
     // 2. Transient 503 on chunk 1 retries via injected sleep and completes rebuild cleanly
-    mode = 'transient';
+    setMode('transient');
     completeAudioChunk.mockClear();
     const okReply = await runtime.submit('notebook.runAssistant', {
       action: 'rebuild',
@@ -1617,21 +1470,10 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     await seedLectureWithBlocksAndAudio(store, lecture.id);
 
     const sleepSpy = vi.fn(async () => {});
-    let mode: 'fatal' | 'transient' = 'fatal';
-    let transientAttempt = 0;
-    const completeAudioChunk = vi.fn(async () => {
-      if (mode === 'fatal') {
-        throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
-      }
-      transientAttempt += 1;
-      if (transientAttempt === 1) {
-        throw new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
-          status: 503,
-          retryable: true,
-        });
-      }
-      return makeDraftResponse('Adapter rebuilt chunk', [`Adapter rebuilt ${transientAttempt}`]);
-    });
+    const { completeAudioChunk, setMode: setAdapterMode } = createModeSwitchRebuildAi(
+      () => new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false }),
+      'Adapter rebuilt',
+    );
 
     const adapter = new BrowserLiveAdapter({
       store,
@@ -1655,7 +1497,7 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     expect(failToast?.payload.ok).toBe(false);
     expect(failToast?.payload.message).toBe('Invalid access key.');
 
-    mode = 'transient';
+    setAdapterMode('transient');
     completeAudioChunk.mockClear();
     const okTransient = await adapter.rebuildLectureFromAudio(lecture.id);
     expect(okTransient).toBe(true);
@@ -1972,28 +1814,18 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
 
     const chunkStarted = makeDeferred<void>();
     const releaseChunk = makeDeferred<void>();
-    let emitChunk!: (wav: Uint8Array, s: number, e: number) => void;
+    const rebuildAudio = createStubAudioHarness();
     const link = new BrowserLiveHostLink({
       store,
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           chunkStarted.resolve();
           await releaseChunk.promise;
           return makeDraftResponse('Rebuilt text', ['Rebuilt bullet']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      ),
+      audioSessionFactory: rebuildAudio.audioSessionFactory,
     });
     const runtime = createHostRuntime(link);
     runtime.start();
@@ -2018,36 +1850,23 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     // Also reject during trailing drainingQueue after capture.stop
     const drainStarted = makeDeferred<void>();
     const releaseDrain = makeDeferred<void>();
-    const link2 = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const {
+      link: link2,
+      runtime: runtime2,
+      lectureId: liveLecId,
+      emitChunk,
+    } = await startHostCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           drainStarted.resolve();
           await releaseDrain.promise;
           return makeDraftResponse('Tail chunk', ['Tail note']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      ),
+      courseTitle: 'C',
+      lectureTitle: 'Live',
     });
-    const runtime2 = createHostRuntime(link2);
-    runtime2.start();
-    await runtime2.submit('notebook.saveCourse', { title: 'C', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime2.submit('capture.start', {
-      courseId: runtime2.read().document.courses[0]!.id,
-      title: 'Live',
-    });
-    const liveLecId = runtime2.read().document.activeLectureId!;
     emitChunk(makeValidWav(500), 0, 4_000);
     await drainStarted.promise;
     await runtime2.submit('capture.stop', { lectureId: liveLecId });
@@ -2293,13 +2112,10 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
   it('DA-4: single HTTP 400 (bad_request) bookmarks/drops only that chunk without opening circuit breaker (HostLink & Adapter)', async () => {
     // HostLink
     let hCalls = 0;
-    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const { runtime, frames, emitChunk: emitHost } = await startHostCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           hCalls += 1;
           if (hCalls === 1) {
             throw new PcAiError('bad_request', 'Server returned an unexpected response.', {
@@ -2309,26 +2125,9 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
           }
           return makeDraftResponse('Healthy chunk 2', ['Chunk 2 survived 400']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const frames: HostToWebFrame[] = [];
-    link.subscribe((f) => frames.push(f));
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: '400', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'BadReq',
+      ),
+      courseTitle: '400',
+      lectureTitle: 'BadReq',
     });
 
     emitHost(makeValidWav(500), 0, 4_000);
@@ -2352,14 +2151,16 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
 
     // Adapter parity
     let aCalls = 0;
-    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
-    const aStore = makeAdapterStore();
-    const adapter = new BrowserLiveAdapter({
+    const {
       store: aStore,
+      adapter,
+      events,
+      lectureId: aLecId,
+      emitChunk: emitAdapter,
+    } = await startAdapterCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           aCalls += 1;
           if (aCalls === 1) {
             throw new PcAiError('bad_request', 'Server returned an unexpected response.', {
@@ -2369,24 +2170,11 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
           }
           return makeDraftResponse('Adapter healthy chunk 2', ['Adapter chunk 2 survived 400']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      ),
+      courseTitle: '400A',
+      lectureTitle: 'BadReqA',
+      sendReady: false,
     });
-    const events: KotlinToWebMessage[] = [];
-    adapter.subscribe((m) => events.push(m));
-    const ac = aStore.saveCourse({ title: '400A', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'BadReqA' } });
-    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
-    const aLecId = aStore.getActiveLectureId()!;
 
     emitAdapter(makeValidWav(500), 0, 4_000);
     await vi.waitFor(() =>
@@ -2420,32 +2208,12 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
       }
       return makeDraftResponse('Resumed after settings', ['Quota resumed']);
     });
-    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(() => hNow),
+    const { runtime, emitChunk: emitHost } = await startHostCaptureHarness({
       clock: () => hNow,
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: hComplete,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'Q', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'QuotaInf',
+      aiClient: makeStubAiClient(hComplete),
+      courseTitle: 'Q',
+      lectureTitle: 'QuotaInf',
     });
 
     emitHost(makeValidWav(500), 0, 4_000);
@@ -2489,31 +2257,19 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
         { status: 429, retryable: false },
       ),
     );
-    const aStore = makeAdapterStore();
-    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
-    const adapter = new BrowserLiveAdapter({
+    const {
       store: aStore,
+      adapter,
+      lectureId: aLecId,
+      emitChunk: emitAdapter,
+    } = await startAdapterCaptureHarness({
       clock: () => aNow,
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: aComplete,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      aiClient: makeStubAiClient(aComplete),
+      courseTitle: 'QA',
+      lectureTitle: 'QuotaInfA',
+      sendReady: false,
     });
-    const ac = aStore.saveCourse({ title: 'QA', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'QuotaInfA' } });
-    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
-    const aLecId = aStore.getActiveLectureId()!;
 
     emitAdapter(makeValidWav(500), 0, 4_000);
     await vi.waitFor(() =>
@@ -2537,16 +2293,11 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     let activeMaster = 0;
     let maxConcurrentMaster = 0;
 
-    let emitChunk!: (wav: Uint8Array, s: number, e: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const { runtime, lectureId: lecId, emitChunk } = await startHostCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () =>
-          makeDraftResponse('Draft batch', ['D1', 'D2', 'D3', 'D4', 'D5', 'D6']),
-        ),
-        consolidateDrafts: vi.fn(async (_s, sysPrompt: string) => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => makeDraftResponse('Draft batch', ['D1', 'D2', 'D3', 'D4', 'D5', 'D6'])),
+        vi.fn(async (_s, sysPrompt: string) => {
           if (sysPrompt.includes('FULL-SESSION MASTER REVIEW DIRECTIVE')) {
             masterCalls += 1;
             activeMaster += 1;
@@ -2560,26 +2311,11 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
           await releasePass2.promise;
           return { rawContent: '{"ops":[]}', latencyMs: 10 };
         }),
-      },
-      audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      ),
+      courseTitle: 'Race',
+      lectureTitle: 'DoublePolish',
+      disableFinalReview: true,
     });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'Race', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('vault.updatePreferences', { finalReviewDepth: 'off' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'DoublePolish',
-    });
-    const lecId = runtime.read().document.activeLectureId!;
 
     emitChunk(makeValidWav(500), 0, 5_000);
     await pass2Started.promise;
@@ -2759,14 +2495,11 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
         consolidateDrafts,
       },
       audioSessionFactory: (cb) => {
-        emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        emitIdle = (ms) => cb.onIdleSilence(ms);
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
+        const harness = createStubAudioHarness();
+        const session = harness.audioSessionFactory(cb);
+        emitChunk = harness.emitChunk;
+        emitIdle = harness.emitIdle;
+        return session;
       },
     });
 
@@ -2850,13 +2583,10 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     const firstStarted = makeDeferred<void>();
     const releaseFirst = makeDeferred<void>();
     const seenKeys: string[] = [];
-    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
-    const link = new BrowserLiveHostLink({
-      store: makeHostStore(),
+    const { runtime, frames, emitChunk: emitHost } = await startHostCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async (settings: AppSettings) => {
+      aiClient: makeStubAiClient(
+        vi.fn(async (settings: AppSettings) => {
           seenKeys.push(settings.apiKey);
           if (settings.apiKey === 'AIza-test-key') {
             firstStarted.resolve();
@@ -2865,26 +2595,9 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
           }
           return makeDraftResponse('New key succeeded', ['Saved with new key']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-    });
-    const frames: HostToWebFrame[] = [];
-    link.subscribe((f) => frames.push(f));
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'RT8', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'Stale401',
+      ),
+      courseTitle: 'RT8',
+      lectureTitle: 'Stale401',
     });
 
     emitHost(makeValidWav(500), 0, 4_000);
@@ -2917,14 +2630,16 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     const aFirstStarted = makeDeferred<void>();
     const aReleaseFirst = makeDeferred<void>();
     const aSeenKeys: string[] = [];
-    const aStore = makeAdapterStore();
-    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
-    const adapter = new BrowserLiveAdapter({
+    const {
       store: aStore,
+      adapter,
+      events,
+      lectureId: aLecId,
+      emitChunk: emitAdapter,
+    } = await startAdapterCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async (settings: AppSettings) => {
+      aiClient: makeStubAiClient(
+        vi.fn(async (settings: AppSettings) => {
           aSeenKeys.push(settings.apiKey);
           if (settings.apiKey === 'AIza-test-key') {
             aFirstStarted.resolve();
@@ -2933,24 +2648,11 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
           }
           return makeDraftResponse('Adapter new key', ['Adapter saved with new key']);
         }),
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+      ),
+      courseTitle: 'RT8A',
+      lectureTitle: 'Stale401A',
+      sendReady: false,
     });
-    const events: KotlinToWebMessage[] = [];
-    adapter.subscribe((m) => events.push(m));
-    const ac = aStore.saveCourse({ title: 'RT8A', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'Stale401A' } });
-    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
-    const aLecId = aStore.getActiveLectureId()!;
 
     emitAdapter(makeValidWav(500), 0, 4_000);
     await aFirstStarted.promise;
@@ -3243,38 +2945,24 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
       }),
     );
     let hCalls = 0;
-    let emitHost!: (wav: Uint8Array, s: number, e: number) => void;
-    const hStore = makeHostStore();
-    const link = new BrowserLiveHostLink({
+    const {
       store: hStore,
+      runtime,
+      lectureId: lecId,
+      emitChunk: emitHost,
+    } = await startHostCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           hCalls += 1;
           if (hCalls === 1) return makeDraftResponse('Valid first chunk', ['Valid draft note']);
           throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
         }),
-        consolidateDrafts: consolidateHost,
-      },
-      audioSessionFactory: (cb) => {
-        emitHost = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+        consolidateHost,
+      ),
+      courseTitle: 'DA10',
+      lectureTitle: 'BreakerStop',
     });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-    await runtime.submit('notebook.saveCourse', { title: 'DA10', colorHex: '#2563EB', glossaryHint: '' });
-    await runtime.submit('capture.start', {
-      courseId: runtime.read().document.courses[0]!.id,
-      title: 'BreakerStop',
-    });
-    const lecId = runtime.read().document.activeLectureId!;
 
     emitHost(makeValidWav(500), 0, 4_000);
     await vi.waitFor(() => expect(hStore.getBlocks(lecId)).toHaveLength(1));
@@ -3319,34 +3007,25 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     // Adapter parity: stopRecordingSession skips Master Review when breaker is open
     const consolidateAdapter = vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 }));
     let aCalls = 0;
-    let emitAdapter!: (wav: Uint8Array, s: number, e: number) => void;
-    const aStore = makeAdapterStore();
-    const adapter = new BrowserLiveAdapter({
+    const {
       store: aStore,
+      adapter,
+      lectureId: aLecId,
+      emitChunk: emitAdapter,
+    } = await startAdapterCaptureHarness({
       sleep: vi.fn(async () => {}),
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(async () => {
+      aiClient: makeStubAiClient(
+        vi.fn(async () => {
           aCalls += 1;
           if (aCalls === 1) return makeDraftResponse('Adapter valid', ['Adapter draft']);
           throw new PcAiError('auth', 'Invalid access key.', { status: 401, retryable: false });
         }),
-        consolidateDrafts: consolidateAdapter,
-      },
-      audioSessionFactory: (cb) => {
-        emitAdapter = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
+        consolidateAdapter,
+      ),
+      courseTitle: 'DA10A',
+      lectureTitle: 'BreakerStopA',
+      sendReady: false,
     });
-    const ac = aStore.saveCourse({ title: 'DA10A', colorHex: '#2563EB', glossaryHint: '' });
-    adapter.send({ type: 'StartLecture', payload: { courseId: ac.id, title: 'BreakerStopA' } });
-    await vi.waitFor(() => expect(emitAdapter).toBeDefined());
-    const aLecId = aStore.getActiveLectureId()!;
     emitAdapter(makeValidWav(500), 0, 4_000);
     await vi.waitFor(() => expect(aStore.getBlocks(aLecId)).toHaveLength(1));
     emitAdapter(makeValidWav(500), 4_000, 8_000);
@@ -3359,6 +3038,87 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     await Promise.resolve();
     await Promise.resolve();
     expect(consolidateAdapter).not.toHaveBeenCalled();
+    adapter.dispose();
+  });
+
+  it('PR review hygiene: suppresses NOT_FOUND capture_notice after deleting an imported audio lecture mid-rebuild and drops queued chunks on Adapter DeleteCourse', async () => {
+    const decodeGate = makeDeferred<void>();
+    const rebuildDecodeStarted = makeDeferred<void>();
+    const pcm = makeMultiChunkSpeechPcm();
+    let decodeCalls = 0;
+    class SlowDecodeAudioContext {
+      decodeAudioData = vi.fn(async () => {
+        decodeCalls += 1;
+        if (decodeCalls >= 2) {
+          rebuildDecodeStarted.resolve();
+          await decodeGate.promise;
+        }
+        return {
+          sampleRate: 16_000,
+          numberOfChannels: 1,
+          duration: pcm.length / 16_000,
+          getChannelData: () => pcm,
+        };
+      });
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+    vi.stubGlobal('window', {
+      AudioContext: SlowDecodeAudioContext,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      location: { search: '' },
+    });
+
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'AudioDel', colorHex: '#2563EB', glossaryHint: '' });
+    const link = new BrowserLiveHostLink({
+      store,
+      sleep: vi.fn(async () => {}),
+      aiClient: makeStubAiClient(vi.fn(async () => makeDraftResponse('ok', ['ok']))),
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((f) => frames.push(f));
+    const wavBytes = makeValidWav(500);
+    const importedId = await link.importAudioFile(
+      course.id,
+      new File([new Uint8Array(wavBytes)], 'clip.wav', { type: 'audio/wav' }),
+    );
+    expect(importedId).toBeTruthy();
+    audioBlobIdsToClean.push(importedId!);
+
+    await rebuildDecodeStarted.promise;
+    store.deleteLecture(importedId!);
+    decodeGate.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    const strayNotices = frames.filter(
+      (f) => f.frame === 'intent_res' && !f.ok && f.intentId.startsWith('capture_notice_'),
+    );
+    expect(strayNotices).toHaveLength(0);
+    link.dispose();
+
+    // Adapter DeleteCourse drops pending queued chunks immediately
+    const chunkGate = makeDeferred<void>();
+    const completeFn = vi.fn(async () => {
+      await chunkGate.promise;
+      return makeDraftResponse('late', ['late']);
+    });
+    const {
+      adapter,
+      course: adapterCourse,
+      emitChunk,
+    } = await startAdapterCaptureHarness({
+      sleep: vi.fn(async () => {}),
+      aiClient: makeStubAiClient(completeFn),
+      courseTitle: 'CourseDrop',
+      lectureTitle: 'LecDrop',
+    });
+    emitChunk(makeValidWav(500), 0, 4_000);
+    await vi.waitFor(() => expect(completeFn).toHaveBeenCalledTimes(1));
+    emitChunk(makeValidWav(500), 4_000, 8_000);
+    adapter.send({ type: 'DeleteCourse', payload: { courseId: adapterCourse.id } });
+    chunkGate.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(completeFn).toHaveBeenCalledTimes(1);
     adapter.dispose();
   });
 });

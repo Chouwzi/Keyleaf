@@ -2195,7 +2195,8 @@ export class LiveNoteSynthesisEngine {
         let chunkError: PcAiError | null = null;
         let configResets = 0;
 
-        for (let attempt = 0; attempt <= MAX_REBUILD_CHUNK_RETRIES; attempt += 1) {
+        let attempt = 0;
+        while (attempt <= MAX_REBUILD_CHUNK_RETRIES) {
           if (isCancelled()) {
             abortedEarly = true;
             break;
@@ -2237,7 +2238,7 @@ export class LiveNoteSynthesisEngine {
               buildAiConfigFingerprint(resolveSettings()) !== attemptFingerprint
             ) {
               configResets += 1;
-              attempt = -1;
+              attempt = 0;
               continue;
             }
 
@@ -2285,9 +2286,11 @@ export class LiveNoteSynthesisEngine {
                 buildAiConfigFingerprint(resolveSettings()) !== attemptFingerprint
               ) {
                 configResets += 1;
-                attempt = -1;
+                attempt = 0;
+                continue;
               }
             }
+            attempt += 1;
           }
         }
 
