@@ -1,0 +1,16 @@
+.vn-private-notes [data-private-note] {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.vn-private-notes [data-private-note] button[aria-label^="Copy " i] {
+  display: none;
+}
+
+@media print {
+  .vn-private-notes [data-private-note],
+  .vn-private-notes details {
+    display: none !important;
+  }
+}

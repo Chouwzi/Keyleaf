@@ -4,6 +4,7 @@ import {
 } from '../shared/fractionalIndex';
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
+import { filterPrivateNotesForExport } from '../shared/notePrivacy';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   type AppTheme,
@@ -1033,7 +1034,7 @@ export class NotebookStore {
   exportMarkdown(lectureId: string): string | null {
     const lecture = this.state.lectures.find((l) => l.id === lectureId);
     if (!lecture) return null;
-    return formatLectureMarkdown(lecture, this.getActiveBlocks(lectureId));
+    return formatLectureMarkdown(lecture, filterPrivateNotesForExport(lectureId, this.getActiveBlocks(lectureId)));
   }
 
   setQaTurns(lectureId: string, turns: QaTurn[]): void {

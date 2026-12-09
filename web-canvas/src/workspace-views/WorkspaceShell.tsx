@@ -36,6 +36,7 @@ import {
 } from '../bridge-client';
 import { LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
+import { parsePrivateNoteIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import {
   CustomDialog,
@@ -53,6 +54,7 @@ import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail, type StudioInspectorView } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
+import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
@@ -1129,6 +1131,15 @@ function WorkspaceShellInner() {
 
   const handleExportMarkdown = useCallback(
     (lectureId: string, mode: ExportMode) => {
+      try {
+        if (parsePrivateNoteIds(readPrivateNoteSnapshot(lectureId)).size) {
+          setExportModalOpen(true);
+          return;
+        }
+      } catch {
+        setExportModalOpen(true);
+        return;
+      }
       void doc.exportMarkdown(lectureId, mode).then((reply) => {
         if (reply.ok && isExportResultData(reply.data)) {
           setExportResult(reply.data);
@@ -1685,6 +1696,7 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
                         revision={doc.state.revision}
@@ -1708,11 +1720,17 @@ function WorkspaceShellInner() {
                         onSaveAnchor={handleSaveAnchor}
                         onVisualBlocksChange={handleVisualBlocksChange}
                       />
+                      </NotePrivacyControls>
                     </div>
                   </>
                 )}
               </main>
 
+              {(isCapturing || capture.state.captureSources.some(
+                (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
+              )) && (
+                <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
+              )}
               <TranscriptStrip
                 visible={isCapturing && !showPlayer}
                 lectureId={doc.state.activeLectureId}

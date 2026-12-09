@@ -23,6 +23,9 @@ import {
   type TranscriptCue,
 } from '../shared/noteFormatting';
 import { WORD_DOCUMENT_MIME } from '../shared/wordDocument';
+import { redactNoteText, reviewNotePrivacy } from '../shared/notePrivacy';
+import { ExportPrivacyCheck } from './ExportPrivacyCheck';
+import { usePrivateNotes } from './NotePrivacyControls';
 import {
   CustomButton,
   CustomSwitch,
@@ -152,10 +155,10 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 export function ExportShareModal({
   open,
   isCompact,
-  course,
-  lecture,
+  course: sourceCourse,
+  lecture: sourceLecture,
   blocks,
-  hasSavedAudio,
+  hasSavedAudio: sourceHasAudio,
   subtitleCues,
   onClose,
   onExportBridge,
@@ -180,6 +183,18 @@ export function ExportShareModal({
   const [shareAllowCopy, setShareAllowCopy] = useState<boolean>(true);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
   const [downloadingAudio, setDownloadingAudio] = useState<boolean>(false);
+  const [maskedLecture, setMaskedLecture] = useState<string | null>(null);
+  const { ids, unavailable } = usePrivateNotes(open ? sourceLecture?.id : null, blocks);
+  const masked = Boolean(sourceLecture && maskedLecture === sourceLecture.id);
+  const privacy = useMemo(() => reviewNotePrivacy(blocks, ids, masked), [blocks, ids, masked]);
+  const lectureTitleReview = redactNoteText(sourceLecture?.title ?? '');
+  const courseTitleReview = redactNoteText(sourceCourse?.title ?? '');
+  const protectedExport = ids.size > 0 || masked || unavailable;
+  const hasSavedAudio = sourceHasAudio && !protectedExport;
+  const lecture = useMemo(() => masked && sourceLecture
+    ? { ...sourceLecture, title: redactNoteText(sourceLecture.title).text } : sourceLecture, [masked, sourceLecture]);
+  const course = useMemo(() => masked && sourceCourse
+    ? { ...sourceCourse, title: redactNoteText(sourceCourse.title).text } : sourceCourse, [masked, sourceCourse]);
 
   useFocusRestore(open);
 
@@ -193,6 +208,7 @@ export function ExportShareModal({
     setShareAllowCopy(true);
     setLinkCopied(false);
     setDownloadingAudio(false);
+    setMaskedLecture(null);
     queueMicrotask(() => {
       panelRef.current?.focus();
     });
@@ -238,17 +254,17 @@ export function ExportShareModal({
   }, [open, onClose]);
 
   const effectiveBlocks = useMemo(() => {
-    if (options.includeCallouts) return blocks;
-    return blocks.filter(
+    if (options.includeCallouts) return privacy.blocks;
+    return privacy.blocks.filter(
       (block) => block.type !== 'h1' && block.type !== 'h2' && block.type !== 'h3',
     );
-  }, [blocks, options.includeCallouts]);
+  }, [privacy.blocks, options.includeCallouts]);
 
   const subtitleFormat = selectedFormat === 'vtt' || selectedFormat === 'srt' ? selectedFormat : null;
-  const subtitleContent = useMemo(() => subtitleFormat && subtitleCues
-    ? formatTranscriptSubtitles(subtitleCues, subtitleFormat) : null, [subtitleFormat, subtitleCues]);
+  const subtitleContent = useMemo(() => subtitleFormat && subtitleCues && !protectedExport
+    ? formatTranscriptSubtitles(subtitleCues, subtitleFormat) : null, [subtitleFormat, subtitleCues, protectedExport]);
 
-  const hasSubtitles = useMemo(() => hasExportableTranscriptCues(subtitleCues ?? []), [subtitleCues]);
+  const hasSubtitles = useMemo(() => !protectedExport && hasExportableTranscriptCues(subtitleCues ?? []), [subtitleCues, protectedExport]);
   const embedded = typeof window !== 'undefined' && window.parent !== window;
 
   const formatOptions = useMemo<ReadonlyArray<FormatOption>>(
@@ -294,7 +310,7 @@ export function ExportShareModal({
     [embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles],
   );
 
-  const shareUrl = useMemo(() => buildLocalShareUrl(course, lecture), [course, lecture]);
+  const shareUrl = useMemo(() => protectedExport ? '' : buildLocalShareUrl(course, lecture), [course, lecture, protectedExport]);
 
   const shareSummaryText = useMemo(() => {
     const shareOpts: LectureExportOptions = {
@@ -304,14 +320,14 @@ export function ExportShareModal({
     };
     const body =
       shareMode === 'portable'
-        ? formatLectureExport(lecture ?? undefined, blocks, shareOpts)
-        : formatLecturePlainText(lecture ?? undefined, blocks, shareOpts);
-    if (shareMode === 'view_only') {
+        ? formatLectureExport(lecture ?? undefined, privacy.blocks, shareOpts)
+        : formatLecturePlainText(lecture ?? undefined, privacy.blocks, shareOpts);
+    if (shareMode === 'view_only' && shareUrl) {
       const header = course ? `${course.title} — ${lecture?.title ?? 'Lecture'}` : lecture?.title ?? 'Lecture';
       return `${header}\n${shareUrl}\n\n${body}`.trim();
     }
     return body.trim();
-  }, [blocks, course, lecture, shareIncludeTimestamps, shareMode, shareUrl]);
+  }, [privacy.blocks, course, lecture, shareIncludeTimestamps, shareMode, shareUrl]);
 
   const sharePreviewLines = useMemo(() => {
     const lines = shareSummaryText.split('\n').filter((line) => line.trim().length > 0);
@@ -321,7 +337,7 @@ export function ExportShareModal({
   const handleCopyNotes = useCallback(async () => {
     if (!lecture) return;
     const defaultUnmodified = isDefaultExportOptions(options);
-    if (selectedFormat === 'note_file' && defaultUnmodified) {
+    if (!protectedExport && selectedFormat === 'note_file' && defaultUnmodified) {
       onExportBridge(lecture.id, 'clipboard');
       pushToast({
         kind: 'success',
@@ -349,7 +365,10 @@ export function ExportShareModal({
       return;
     }
 
-    // Fallback to host clipboard export if browser clipboard API is unavailable
+    if (protectedExport) {
+      pushToast({ kind: 'error', title: 'Could not copy the filtered notes' });
+      return;
+    }
     onExportBridge(lecture.id, 'clipboard');
     pushToast({
       kind: 'success',
@@ -358,12 +377,12 @@ export function ExportShareModal({
       description: lecture.title,
     });
     onClose();
-  }, [effectiveBlocks, lecture, onClose, onExportBridge, options, pushToast, selectedFormat]);
+  }, [effectiveBlocks, lecture, onClose, onExportBridge, options, protectedExport, pushToast, selectedFormat]);
 
   const handleSaveNoteFile = useCallback(() => {
     if (!lecture) return;
     const defaultUnmodified = isDefaultExportOptions(options);
-    if (selectedFormat === 'note_file' && defaultUnmodified) {
+    if (!protectedExport && selectedFormat === 'note_file' && defaultUnmodified) {
       onExportBridge(lecture.id, 'file');
       pushToast({
         kind: 'info',
@@ -392,6 +411,10 @@ export function ExportShareModal({
       return;
     }
 
+    if (protectedExport) {
+      pushToast({ kind: 'error', title: 'Could not download the filtered notes' });
+      return;
+    }
     onExportBridge(lecture.id, 'file');
     pushToast({
       kind: 'info',
@@ -400,7 +423,7 @@ export function ExportShareModal({
       description: filename,
     });
     onClose();
-  }, [effectiveBlocks, lecture, onClose, onExportBridge, options, pushToast, selectedFormat]);
+  }, [effectiveBlocks, lecture, onClose, onExportBridge, options, protectedExport, pushToast, selectedFormat]);
 
   const handlePrintPdf = useCallback(() => {
     if (!lecture) return;
@@ -421,7 +444,7 @@ export function ExportShareModal({
           printWin.focus?.();
           printWin.print?.();
           printed = true;
-        } else if (typeof window.print === 'function') {
+        } else if (!protectedExport && typeof window.print === 'function') {
           window.print();
           printed = true;
         }
@@ -440,7 +463,7 @@ export function ExportShareModal({
       description: lecture.title,
     });
     if (saved) onClose();
-  }, [effectiveBlocks, embedded, lecture, onClose, options, pushToast]);
+  }, [effectiveBlocks, embedded, lecture, onClose, options, protectedExport, pushToast]);
 
   const handleDownloadDocument = useCallback(() => {
     if (!lecture) return;
@@ -500,6 +523,7 @@ export function ExportShareModal({
   }, [hasSavedAudio, lecture, onClose, onDownloadAudio, pushToast]);
 
   const handleCopyShareLink = useCallback(async () => {
+    if (!shareUrl) return;
     const copied = await copyTextToClipboard(shareUrl);
     if (copied) {
       setLinkCopied(true);
@@ -521,13 +545,14 @@ export function ExportShareModal({
   }, [lecture?.title, pushToast, shareUrl]);
 
   const handleCopyShareableSummary = useCallback(async () => {
-    const payloadText = shareAllowCopy ? shareSummaryText : shareUrl;
+    const includeNotes = shareAllowCopy || !shareUrl;
+    const payloadText = includeNotes ? shareSummaryText : shareUrl;
     const copied = await copyTextToClipboard(payloadText);
     if (copied) {
       pushToast({
         kind: 'success',
         icon: 'copy',
-        title: shareAllowCopy ? 'Study summary copied' : 'Study link copied',
+        title: includeNotes ? 'Study summary copied' : 'Study link copied',
         description: lecture?.title,
       });
       onClose();
@@ -837,6 +862,17 @@ export function ExportShareModal({
               : 'flex-1 overflow-y-auto px-[22px] py-[18px]'
           }
         >
+          <div className="mb-4">
+            <ExportPrivacyCheck
+              privateCount={privacy.privateCount}
+              phones={privacy.phones + lectureTitleReview.phones + courseTitleReview.phones}
+              emails={privacy.emails + lectureTitleReview.emails + courseTitleReview.emails}
+              asides={privacy.asides}
+              masked={masked}
+              unavailable={unavailable}
+              onMask={() => setMaskedLecture(sourceLecture?.id ?? null)}
+            />
+          </div>
           {activeTab === 'export' ? (
             <div
               id={exportPanelId}
@@ -1029,7 +1065,7 @@ export function ExportShareModal({
                   }}
                 >
                   <Icon name="info" size={16} className="shrink-0" />
-                  <span>No audio track has been saved for this lecture yet.</span>
+                  <span>{protectedExport ? 'Audio cannot be filtered by Privacy Check.' : 'No audio track has been saved for this lecture yet.'}</span>
                 </div>
               ) : null}
             </div>
@@ -1102,7 +1138,7 @@ export function ExportShareModal({
                 </div>
               </div>
 
-              <div className="flex flex-col gap-1.5">
+              {shareUrl ? <div className="flex flex-col gap-1.5">
                 <span
                   className="text-[11px] font-semibold uppercase tracking-[0.06em]"
                   style={{ color: 'var(--text-secondary)' }}
@@ -1131,7 +1167,7 @@ export function ExportShareModal({
                     <span>{linkCopied ? 'Copied' : 'Copy Link'}</span>
                   </CustomButton>
                 </div>
-              </div>
+              </div> : <p className="text-sm text-[var(--text-secondary)]">Copy the filtered summary to share this lecture.</p>}
 
               <div className="flex flex-col gap-1.5">
                 <span
@@ -1180,6 +1216,7 @@ export function ExportShareModal({
                       label="Allow copying notes"
                       description="Include full note text with the study link"
                       checked={shareAllowCopy}
+                      disabled={!shareUrl}
                       onCheckedChange={setShareAllowCopy}
                     />
                   </div>
@@ -1199,6 +1236,7 @@ export function ExportShareModal({
                     size="sm"
                     label="Allow copying notes"
                     checked={shareAllowCopy}
+                    disabled={!shareUrl}
                     onCheckedChange={setShareAllowCopy}
                     className="py-1.5"
                   />
