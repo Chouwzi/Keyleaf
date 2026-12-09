@@ -106,9 +106,13 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   if (!empty) {
     editor.state.doc.nodesBetween($from.pos, $to.pos, (node, pos) => {
       if (node.type.name === 'listItem') {
+        // Skip strictly enclosing ancestor listItems that wrap the entire selection (only evaluate selected/crossed items).
+        if (pos < $from.pos && pos + node.nodeSize > $to.pos) {
+          return true;
+        }
         const itemDepth = countListItemAncestorsAt(editor.state.doc.resolve(pos + 1));
         if (itemDepth > 0) {
-          if (minListDepth === 0 || itemDepth < minListDepth) {
+          if (minListDepth > 0 && itemDepth < minListDepth) {
             minListDepth = itemDepth;
           }
           const subtreeMax = itemDepth + maxNestedListDepthInSubtree(node);

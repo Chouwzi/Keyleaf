@@ -992,8 +992,8 @@ export interface ParsedListTree {
 export const MAX_LIST_NESTING_DEPTH = 6;
 
 const MAX_ORDERED_LIST_START = 1_000_000;
-const LIST_ORDERED_MARKER_RE = /^(\d+)[.)]\s+(.*)$/;
-const LIST_BULLET_MARKER_RE = /^[-*•]\s+(.*)$/;
+const LIST_ORDERED_MARKER_RE = /^(\d+)[.)][ \t]/;
+const LIST_BULLET_MARKER_RE = /^[-*•][ \t]/;
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 const MARKDOWN_LINK_SAFE_RE =
   /\[([^[\]\n]+)\]\(([^()\s\n]+(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g;
@@ -1018,22 +1018,30 @@ function parseListLineMarker(trimmed: string): {
   num: number | null;
   text: string;
 } {
-  const orderedMatch = trimmed.match(LIST_ORDERED_MARKER_RE);
+  const orderedMatch = LIST_ORDERED_MARKER_RE.exec(trimmed);
   if (orderedMatch) {
     const num = Number(orderedMatch[1]);
     if (Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START) {
-      return { kind: 'numbered', num, text: orderedMatch[2]! };
+      return {
+        kind: 'numbered',
+        num,
+        text: trimmed.slice(orderedMatch[0].length).trimStart(),
+      };
     }
   }
-  const bulletMatch = trimmed.match(LIST_BULLET_MARKER_RE);
+  const bulletMatch = LIST_BULLET_MARKER_RE.exec(trimmed);
   if (bulletMatch) {
-    return { kind: 'bullet', num: null, text: bulletMatch[1]! };
+    return {
+      kind: 'bullet',
+      num: null,
+      text: trimmed.slice(bulletMatch[0].length).trimStart(),
+    };
   }
   return { kind: null, num: null, text: trimmed };
 }
 
 function isOrderedListMarker(trimmed: string): boolean {
-  const match = trimmed.match(LIST_ORDERED_MARKER_RE);
+  const match = LIST_ORDERED_MARKER_RE.exec(trimmed);
   if (!match) return false;
   const num = Number(match[1]);
   return Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START;
@@ -1261,8 +1269,17 @@ export function parseFormattedInlines(input: string): FormattedInline[] {
   return out.length > 0 ? out : [{ kind: 'text', value: input }];
 }
 
-const QA_HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const QA_HEADING_PREFIX_RE = /^(#{1,6})[ \t]/;
 const QA_DIVIDER_RE = /^(?:-{3,}|\*{3,}|_{3,})$/;
+
+function matchQaHeading(trimmed: string): { level: 2 | 3; rawText: string } | null {
+  const match = QA_HEADING_PREFIX_RE.exec(trimmed);
+  if (!match) return null;
+  const rawText = trimmed.slice(match[0].length).trim();
+  if (!rawText) return null;
+  const level: 2 | 3 = match[1]!.length <= 2 ? 2 : 3;
+  return { level, rawText };
+}
 
 function hasMarkdownTableStartAt(lines: readonly string[], startIdx: number): boolean {
   const headerLine = (lines[startIdx] ?? '').trim();
@@ -1296,7 +1313,7 @@ function tryConsumeMarkdownTable(
       candidate.startsWith('```') ||
       candidate.startsWith('$$') ||
       candidate.startsWith('\\[') ||
-      QA_HEADING_RE.test(candidate) ||
+      matchQaHeading(candidate) !== null ||
       QA_DIVIDER_RE.test(candidate) ||
       isBulletListMarker(candidate) ||
       isOrderedListMarker(candidate)
@@ -1371,11 +1388,14 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
       continue;
     }
 
-    const headingMatch = trimmed.match(QA_HEADING_RE);
+    const headingMatch = matchQaHeading(trimmed);
     if (headingMatch) {
-      const level: 2 | 3 = headingMatch[1]!.length <= 2 ? 2 : 3;
-      const rawText = headingMatch[2]!;
-      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(rawText), rawText });
+      segments.push({
+        kind: 'heading',
+        level: headingMatch.level,
+        inlines: parseFormattedInlines(headingMatch.rawText),
+        rawText: headingMatch.rawText,
+      });
       i += 1;
       continue;
     }
@@ -1469,7 +1489,7 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
         next.startsWith('```') ||
         next.startsWith('$$') ||
         next.startsWith('\\[') ||
-        QA_HEADING_RE.test(next) ||
+        matchQaHeading(next) !== null ||
         QA_DIVIDER_RE.test(next) ||
         isBulletListMarker(next) ||
         isOrderedListMarker(next) ||

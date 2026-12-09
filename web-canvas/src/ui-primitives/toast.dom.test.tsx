@@ -19,6 +19,7 @@ import {
   formatLectureMarkdown,
   formatLecturePlainText,
   formatLecturePrintableHtml,
+  parseFormattedAnswerSegments,
   parseMarkdownListTree,
   resolveOrderedListStart,
   stripHeadingMarkdown,
@@ -878,5 +879,19 @@ describe('Additive HostLink/HostRuntime methods (createBlankLecture, importAudio
     expect(exported).toContain('## Line one Line two');
     expect(exported).not.toContain('## Line one\nLine two');
     expect(exported).not.toContain('## ##');
+  });
+
+  it('SQ-02/03/04: list marker and QA heading parsing stay strictly O(n) on huge whitespace lines', () => {
+    const spaces = ' '.repeat(25000);
+    const start = performance.now();
+    const ordTree = parseMarkdownListTree(`1. ${spaces}Item A\n2. ${spaces}Item B`, 'numbered');
+    const bulTree = parseMarkdownListTree(`- ${spaces}Bullet A\n  - ${spaces}Child`, 'bullet');
+    const qaSegs = parseFormattedAnswerSegments(`## ${spaces}Heading\n\n### ${spaces}\n\nBody`);
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(30);
+    expect(ordTree.items.map((item) => item.text)).toEqual(['Item A', 'Item B']);
+    expect(bulTree.items[0]?.text).toBe('Bullet A');
+    expect(bulTree.items[0]?.children[0]?.items[0]?.text).toBe('Child');
+    expect(qaSegs.some((s) => s.kind === 'heading' && s.rawText === 'Heading')).toBe(true);
   });
 });

@@ -127,10 +127,7 @@ export function betweenSortKey(afterKey: string | null, beforeKey: string | null
   }
   return (
     FractionalIndex.between(afterKey, beforeKey, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
-    FractionalIndex.between(afterKey, null, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
-    (afterKey.length < FRACTIONAL_INDEX_SOFT_MAX_LENGTH
-      ? `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
-      : afterKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH))
+    afterKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH)
   );
 }
 

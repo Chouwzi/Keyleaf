@@ -1048,8 +1048,8 @@ function mergeDanglingEllipsisContinuation(oldMd: string, newMd: string): string
   return lines.join('\n');
 }
 
-const LEADING_HEADING_PREFIX_RE = /^#{1,6}\s+/;
-const SINGLE_LINE_HEADING_RE = /^(#{1,3})\s+(.+)$/;
+const LEADING_HEADING_PREFIX_RE = /^#{1,6}(?:\s+|$)/;
+const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
 
 function isHeadingBlockType(type: BlockType): type is 'h1' | 'h2' | 'h3' {
   return type === 'h1' || type === 'h2' || type === 'h3';
@@ -1066,19 +1066,22 @@ function normalizeBlockTypeAndContent(
 ): { type: BlockType; contentMd: string } {
   const trimmed = rawContentMd.trim();
   if (type === 'paragraph' && !trimmed.includes('\n')) {
-    const match = trimmed.match(SINGLE_LINE_HEADING_RE);
+    const match = SINGLE_LINE_HEADING_PREFIX_RE.exec(trimmed);
     if (match) {
-      const level = match[1]!.length;
-      return {
-        type: level === 1 ? 'h1' : level === 2 ? 'h2' : 'h3',
-        contentMd: match[2]!.trim(),
-      };
+      const title = trimmed.slice(match[0].length).trim();
+      if (title.length > 0) {
+        const level = match[1]!.length;
+        return {
+          type: level === 1 ? 'h1' : level === 2 ? 'h2' : 'h3',
+          contentMd: title,
+        };
+      }
     }
   }
   if (isHeadingBlockType(type)) {
     return {
       type,
-      contentMd: trimmed.replace(LEADING_HEADING_PREFIX_RE, '').trim(),
+      contentMd: trimmed.replace(LEADING_HEADING_PREFIX_RE, '').replace(/\r?\n+/g, ' ').trim(),
     };
   }
   return {
@@ -1230,6 +1233,12 @@ export function sanitizeAiOps(
         simEntry.type = normalized.type;
         simEntry.contentMd = normalized.contentMd;
       }
+      byId.set(target.id, {
+        ...target,
+        type: normalized.type,
+        contentMd: normalized.contentMd,
+        status: op.targetStatus ?? target.status,
+      });
       continue;
     }
 
@@ -1283,6 +1292,12 @@ export function sanitizeAiOps(
           simEntry.type = normRep.type;
           simEntry.contentMd = normRep.contentMd;
         }
+        byId.set(target.id, {
+          ...target,
+          type: normRep.type,
+          contentMd: normRep.contentMd,
+          status: op.replacement.targetStatus ?? 'stable',
+        });
       } else if (op.replacement && normRep && (normRep.contentMd.trim() || normRep.type === 'divider')) {
         const repAudioStart = useAnchorTimestamps ? target.audioStartMs : chunkStartMs;
         const repAudioEnd = useAnchorTimestamps ? target.audioEndMs : chunkEndMs;
@@ -1302,6 +1317,7 @@ export function sanitizeAiOps(
             status: op.replacement.targetStatus ?? 'stable',
           },
         });
+        byId.set(target.id, { ...target, status: 'retracted' });
         const simIdx = simulatedActive.findIndex((b) => b.id === target.id);
         const simId = repTempId ?? `__sim_${++simSeq}`;
         if (simIdx >= 0) {
@@ -1316,6 +1332,7 @@ export function sanitizeAiOps(
         }
       } else {
         out.push({ kind: 'retract', targetBlockId: target.id, reason: op.reason ?? null });
+        byId.set(target.id, { ...target, status: 'retracted' });
         const simIdx = simulatedActive.findIndex((b) => b.id === target.id);
         if (simIdx >= 0) simulatedActive.splice(simIdx, 1);
       }
@@ -1657,11 +1674,10 @@ export function applySanitizedOpsToBlocks(
           break;
         }
       }
-      const sortKey = prevActive
-        ? strictLeftIdx >= 0
+      const sortKey =
+        prevActive && strictLeftIdx >= 0
           ? betweenSortKey(blocks[strictLeftIdx]!.sortKey, targetSortKey)
-          : betweenSortKey(null, blocks[0]!.sortKey)
-        : betweenSortKey(null, blocks[0]!.sortKey);
+          : betweenSortKey(null, blocks[0]!.sortKey);
       const created: NoteBlock = {
         id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
         lectureId,
@@ -1678,22 +1694,20 @@ export function applySanitizedOpsToBlocks(
         updatedAt: now,
       };
       bindTempId(op.tempId, created.id);
-      if (prevActive) {
-        const splicePos = strictLeftIdx >= 0 ? strictLeftIdx + 1 : 0;
-        blocks.splice(splicePos, 0, created);
-        mutations.push({
-          type: 'insert',
-          block: created,
-          afterBlockId: prevActive.id,
-        });
-      } else {
-        blocks.splice(0, 0, created);
-        mutations.push({
-          type: 'insert',
-          block: created,
-          afterBlockId: null,
-        });
+      const splicePos = prevActive && strictLeftIdx >= 0 ? strictLeftIdx + 1 : 0;
+      let deltaAfterActive: NoteBlock | null = null;
+      for (let i = splicePos - 1; i >= 0; i -= 1) {
+        if (blocks[i]!.status !== 'retracted') {
+          deltaAfterActive = blocks[i]!;
+          break;
+        }
       }
+      blocks.splice(splicePos, 0, created);
+      mutations.push({
+        type: 'insert',
+        block: created,
+        afterBlockId: deltaAfterActive?.id ?? null,
+      });
     } else if (op.kind === 'append_lines') {
       const idx = blocks.findIndex((b) => b.id === resolveRefId(op.targetBlockId));
       if (idx < 0) continue;
@@ -2572,7 +2586,7 @@ export class LiveNoteSynthesisEngine {
       }
     }
 
-    if (totalChunks > 0 && failedChunks >= totalChunks) {
+    if (isCancelled() || (totalChunks > 0 && failedChunks >= totalChunks)) {
       input.onPendingChunksChange?.(0);
       return;
     }
