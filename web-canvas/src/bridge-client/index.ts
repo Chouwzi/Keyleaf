@@ -313,3 +313,5 @@ export type {
   QaTurn,
   RefinementStatus,
 } from './transport';
+
+export { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';

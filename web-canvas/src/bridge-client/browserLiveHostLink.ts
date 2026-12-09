@@ -1,3 +1,4 @@
+import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import {
   exportPcLectureMarkdown,
@@ -249,6 +250,7 @@ export class BrowserLiveHostLink implements HostLink {
   private sseCaptionLockUntilMs = 0;
   private refinementResetTimer: ReturnType<typeof setTimeout> | null = null;
   private attachedMessageWindow: Window | null = null;
+  private unsubscribeMeetingWorkspace?: () => void;
   private disposed = false;
 
   constructor(options: BrowserLiveHostLinkOptions = {}) {
@@ -357,15 +359,21 @@ export class BrowserLiveHostLink implements HostLink {
     this.disposed = false;
     if (this.win && this.attachedMessageWindow !== this.win) {
       if (this.attachedMessageWindow) {
+        this.unsubscribeMeetingWorkspace?.();
         this.attachedMessageWindow.removeEventListener('message', this.handleWindowMessage);
       }
       this.attachedMessageWindow = this.win;
       this.win.addEventListener('message', this.handleWindowMessage);
+      this.unsubscribeMeetingWorkspace = subscribeToMeetingWorkspace(
+        this.win, this.allowedMeetOrigins, this.handleWindowMessage, true,
+      );
     }
   }
 
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeMeetingWorkspace?.();
+    this.unsubscribeMeetingWorkspace = undefined;
     if (this.attachedMessageWindow) {
       this.attachedMessageWindow.removeEventListener('message', this.handleWindowMessage);
       this.attachedMessageWindow = null;
@@ -685,7 +693,7 @@ export class BrowserLiveHostLink implements HostLink {
 
   // ─── Exact-Origin Google Meet Caption Relay (ADR-002) ──────────────────────
 
-  private readonly handleWindowMessage = (event: MessageEvent): void => {
+  private readonly handleWindowMessage = (event: MeetingWorkspaceMessage): void => {
     if (this.disposed) return;
     const parsed = parseMeetCaptionMessage(event, this.allowedMeetOrigins, this.clock);
     if (!parsed) return;
@@ -993,6 +1001,8 @@ export class BrowserLiveHostLink implements HostLink {
     const elapsed = this.elapsedMs;
     const session = this.activeSession;
     const wasOwningLecture = this.recordingLectureId === lectureId;
+    if (!wasOwningLecture && !discardAudio) return;
+    const keepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
     if (wasOwningLecture) {
       this.activeSession = null;
       this.recordingLectureId = null;
@@ -1011,7 +1021,7 @@ export class BrowserLiveHostLink implements HostLink {
 
     const blob = session && wasOwningLecture ? await session.stop().catch(() => null) : null;
     const lectureStillExists = this.store.getLectures().some((l) => l.id === lectureId);
-    if (discardAudio || this.disposed || !lectureStillExists) {
+    if (discardAudio || !keepLocalAudio || this.disposed || !lectureStillExists) {
       await deletePcAudioBlob(lectureId);
     } else if (blob && blob.size > 0) {
       await savePcAudioBlob(lectureId, blob);
