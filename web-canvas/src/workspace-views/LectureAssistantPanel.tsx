@@ -1,12 +1,15 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
-import type { AppTheme } from '../bridge-client/types';
+import type { AppTheme, Lecture, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe, RichInlineText } from '../living-editor';
 import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
 import {
   extractVisualTitle,
+  formatMeetingChatRecap,
+  formatMeetingClientEmail,
+  formatMeetingTaskList,
   parseFormattedAnswerSegments,
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
@@ -54,6 +57,10 @@ export interface LectureAssistantPanelProps {
   streamState?: QaStreamState | null;
   queuedQuestion?: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
+  /** The open session, so the panel can offer copies built from its notes. */
+  lecture?: Lecture | null;
+  /** Notes of the open session, used by the meeting copies. */
+  blocks?: readonly NoteBlock[];
   className?: string;
 }
 
@@ -383,6 +390,80 @@ function FormattedAnswerBody({
   );
 }
 
+/**
+ * One-tap copies of a finished session. Each button builds its text from the
+ * notes at the moment it is pressed, so it always reflects the latest edits.
+ */
+function MeetingQuickCopies({
+  lecture,
+  blocks,
+}: {
+  lecture: Lecture | null;
+  blocks: readonly NoteBlock[];
+}) {
+  const [copiedKind, setCopiedKind] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const copies = useMemo(
+    () => [
+      { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, blocks) },
+      { kind: 'email', label: 'Copy client email', build: () => formatMeetingClientEmail(lecture ?? undefined, blocks) },
+      { kind: 'tasks', label: 'Copy task list', build: () => formatMeetingTaskList(lecture ?? undefined, blocks) },
+    ],
+    [lecture, blocks],
+  );
+
+  const hasNotes = blocks.some((block) => block.status !== 'retracted');
+
+  const handleCopy = (kind: string, build: () => string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    const text = build();
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKind(kind);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          setCopiedKind(null);
+          timerRef.current = null;
+        }, 1600);
+      })
+      .catch(() => {
+        // Clipboard access can be refused; nothing to report here.
+      });
+  };
+
+  if (!hasNotes) return null;
+
+  return (
+    <div className="flex flex-col gap-1" data-testid="meeting-quick-copies">
+      <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+        Copy the session
+      </span>
+      {copies.map((copy) => (
+        <CustomButton
+          key={copy.kind}
+          variant="ghost"
+          size="sm"
+          aria-label={copy.label}
+          onClick={() => handleCopy(copy.kind, copy.build)}
+          pillClassName="justify-start"
+        >
+          <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
+          <span>{copiedKind === copy.kind ? 'Copied' : copy.label}</span>
+        </CustomButton>
+      ))}
+    </div>
+  );
+}
+
 export function LectureAssistantPanel({
   lectureId,
   isCapturing,
@@ -394,6 +475,8 @@ export function LectureAssistantPanel({
   streamState,
   queuedQuestion = null,
   onQueuedQuestionConsumed,
+  lecture = null,
+  blocks = [],
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
@@ -530,6 +613,8 @@ export function LectureAssistantPanel({
                 </CustomButton>
               ))}
             </div>
+
+            <MeetingQuickCopies lecture={lecture} blocks={blocks} />
           </div>
         ) : (
           <>

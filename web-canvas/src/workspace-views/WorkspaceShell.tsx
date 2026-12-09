@@ -1864,6 +1864,8 @@ function WorkspaceShellInner() {
             onSelectCitation={handleSelectCitation}
             queuedQuestion={queuedQuestion}
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
+            lecture={activeLecture}
+            blocks={doc.state.blocks}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}

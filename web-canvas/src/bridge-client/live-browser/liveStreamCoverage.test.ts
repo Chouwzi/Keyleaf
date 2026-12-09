@@ -302,6 +302,22 @@ describe('2. pcAiPipeline — LaTeX-safe streaming verbatim extraction & prompt/
     expect(consolPrompt.toLowerCase()).toContain('action item');
     expect(consolPrompt).toContain('transcript_window');
 
+    // A meeting style asks the model to separate settled work from open
+    // questions, and to compare options instead of hiding rejected ones.
+    const meetingLive = buildLiveSystemPrompt('', { summaryStyle: 'meeting' });
+    expect(meetingLive).toContain('Đã chốt');
+    expect(meetingLive).toContain('Việc cần làm');
+    expect(meetingLive).toContain('Cần làm rõ thêm');
+    expect(meetingLive).toContain('Phương án bị loại');
+    expect(meetingLive).toContain('Còn ý kiến trái chiều');
+    const meetingConsol = buildConsolidationSystemPrompt('', { summaryStyle: 'meeting' });
+    expect(meetingConsol).toContain('Đã chốt');
+    expect(meetingConsol).toContain('Phương án bị loại');
+    // Non-meeting styles stay unchanged and get none of the meeting sections.
+    const studyLive = buildLiveSystemPrompt('', { summaryStyle: 'study' });
+    expect(studyLive).not.toContain('Phương án bị loại');
+    expect(studyLive).not.toContain('Cần làm rõ thêm');
+
     const parsed = parseAiPatchJson(
       JSON.stringify({
         ops: [

@@ -72,6 +72,7 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
     case 'meeting':
       lines.push(
         'STYLE (MEETING): h2/h3 agenda headings; prioritize decisions (note/warning callouts), risks, and action items (owner, target, deadline).',
+        MEETING_OUTCOME_SECTIONS,
       );
       break;
     case 'concise':
@@ -98,16 +99,45 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
   return lines.join('\n');
 }
 
+/**
+ * How a meeting note is split, so a reader can tell what the room settled from
+ * what is still vague. Every line keeps the moment it was said, because a
+ * decision without a timestamp cannot be checked against the recording.
+ */
+export const MEETING_OUTCOME_SECTIONS = [
+  'MEETING SECTIONS (in this order, each with a timestamp like [12:30] when known):',
+  '  1. "Đã chốt" (decided): only what the room actually agreed on. Quote the decision plainly.',
+  '  2. "Việc cần làm" (to do): each item needs an owner and a due date. If either was not said, do not invent it; put the item under "Cần làm rõ thêm" instead.',
+  '  3. "Cần làm rõ thêm" (needs clarification): hedges such as "để sau xem lại", "chắc là", "ai đó làm", or anything nobody has accepted yet.',
+].join('\n');
+
+/**
+ * The group-discussion template: options weighed side by side, the rejected
+ * ones with their reason, and the points the room still disagrees on.
+ */
+export const MEETING_DISCUSSION_TEMPLATE = [
+  'DISCUSSION (when the group weighs several options):',
+  '  - A comparison table with one row per option and columns for ưu điểm, nhược điểm, and kết luận.',
+  '  - Mark every rejected option with why it was dropped ("Phương án bị loại: X vì Y").',
+  '  - End with "Còn ý kiến trái chiều": the points where the room still disagrees, attributed to whoever raised them when the speaker is known.',
+].join('\n');
+
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
   const hint = glossaryHint.trim() ? `\nVOCAB (exact): ${glossaryHint.trim()}\n` : '';
+  const isMeeting = prefs?.summaryStyle === 'meeting';
   const styleBlock = buildStyleDirective(prefs);
+  const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
+  // Only a meeting note separates settled work from open questions; other
+  // styles keep the shared rules unchanged.
+  const meetingRule = isMeeting
+    ? '\n6. Meeting: Put a decision only under "Đã chốt" when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.'
+    : '';
 
   return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).
-${styleBlock}
-
+${styleBlock}${discussionBlock}
 TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,python,java,typescript,sql,bash)|math($...$/$$...$$)|divider.
 Inline: **bold**, *italic*, ==highlight== (key terms only), ~~strike~~, <u>underline</u>, \`code\`, $math$, [label](https://url).
 
@@ -116,7 +146,7 @@ RULES:
 2. Fidelity: Preserve exact numbers, coordinates, inequalities (<= vs <), formulas, Big-O bounds, exam traps, decisions, and action items (owners/deadlines). Fuse Q&A -> Answer -> Reasoning.
 3. Self-Heal RECENT_BLOCKS: Reference short IDs (b1,b2...) in "target_id"/"after_id". Fix misheard terms, proper nouns, or unfinished thoughts via "update_block"; drop duplicates via "retract_block". Never edit locked blocks.
 4. Overlap (640ms): Use LAST_BOUNDARY_TAIL/RECENT_BLOCKS to skip repeated boundary words and avoid mid-word cut hallucinations. Complete open blocks or open_construct_target_id via "update_block"/"append_lines" without "...".
-5. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese.
+5. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese.${meetingRule}
 
 JSON ONLY:
 {"verbatim_heard":"transcript","no_lecture_content":false,"ops":[{"op":"append_block|insert_after|append_lines|update_block|retract_block","target_id":"b1","after_id":"b1","type":"...","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt","replacement":{"type":"...","content_md":"...","code_lang":"opt"}}]}${hint}`;
@@ -128,9 +158,11 @@ export function buildConsolidationSystemPrompt(
 ): string {
   const hint = glossaryHint.trim() ? `\nVOCAB:\n${glossaryHint.trim()}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
+  const discussionBlock =
+    prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
 
   return `Consolidate live notes into publication-grade Notion notes with Zero-Omission fidelity and retroactive error correction.
-${styleBlock}
+${styleBlock}${discussionBlock}
 SCOPE: Modify/extend/retract ONLY blocks in draft_blocks (or insert_after an anchor from draft_blocks). Treat section_context as read-only structure; never duplicate headings/locked anchors. Never modify blocks whose content is "<visual preserved ...>".
 FIDELITY: Keep 100% of spoken facts, hypotheses, numbers/coordinates, inequalities (<= vs <), formulas, time/space Big-O bounds, code, Q&A conclusions, meeting decisions, and action items (owners/deadlines). Never invent facts absent from transcript_window and draft_blocks.
 

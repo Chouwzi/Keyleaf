@@ -1825,3 +1825,209 @@ export async function exportPcLectureMarkdown(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Meeting digest: three fixed sections and one-tap copies
+// ---------------------------------------------------------------------------
+
+/** The three headings a meeting note is split into, in display order. */
+export const MEETING_DIGEST_HEADINGS = ['Đã chốt', 'Việc cần làm', 'Cần làm rõ thêm'] as const;
+export type MeetingDigestHeading = (typeof MEETING_DIGEST_HEADINGS)[number];
+
+export interface MeetingDigestBlock {
+  blockId: string;
+  heading: MeetingDigestHeading;
+  text: string;
+  startMs: number;
+}
+
+export interface MeetingDigest {
+  /** Blocks under each of the three headings, in note order. */
+  sections: Record<MeetingDigestHeading, MeetingDigestBlock[]>;
+  /** Rows of the group-discussion comparison table, if the note has one. */
+  discussionRows: readonly string[][];
+  /** Whether the note is a meeting note at all (has any of the three sections). */
+  isMeeting: boolean;
+}
+
+const DIGEST_HEADING_RE = new RegExp(
+  `^#{1,3}\\s*(?:\\[[^\\]]+\\]\\s*)?(${MEETING_DIGEST_HEADINGS.join('|')})\\s*(?:\\[[^\\]]+\\])?\\s*$`,
+);
+
+const TIMESTAMP_PREFIX_RE = /^\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*/;
+
+function digestTimestampMs(raw: string): number {
+  const parts = raw.split(':').map((v) => Number.parseInt(v, 10));
+  if (parts.some((v) => !Number.isFinite(v) || v < 0)) return 0;
+  if (parts.length === 3) return (parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000;
+  if (parts.length === 2) return (parts[0]! * 60 + parts[1]!) * 1000;
+  return 0;
+}
+
+function bodyLines(block: NoteBlock): string[] {
+  return stripInlineFormatting(block.contentMd)
+    .split('\n')
+    .map((line) => line.replace(/^\s*[-*\d.]+\s*/, '').trim())
+    .filter((line) => line.length > 0);
+}
+
+/**
+ * Splits a meeting note into its three fixed sections, keeping the moment each
+ * line was said. Lines before the first heading fall under "Cần làm rõ thêm",
+ * because an untagged statement cannot be counted as settled.
+ */
+export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
+  const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
+    'Đã chốt': [],
+    'Việc cần làm': [],
+    'Cần làm rõ thêm': [],
+  };
+  const discussionRows: string[][] = [];
+  let current: MeetingDigestHeading | null = null;
+
+  for (const block of blocks) {
+    if (block.status === 'retracted') continue;
+
+    if (isMarkdownTable(block.contentMd)) {
+      const table = parseMarkdownTable(block.contentMd);
+      if (table) {
+        for (const row of table.rows) discussionRows.push(row.map((cell) => cell.trim()));
+      }
+      continue;
+    }
+
+    const headingText = block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
+      ? stripInlineFormatting(block.contentMd).trim()
+      : '';
+    const matched = headingText ? DIGEST_HEADING_RE.exec(headingText) : null;
+    if (matched) {
+      current = (MEETING_DIGEST_HEADINGS as readonly string[]).includes(matched[1]!)
+        ? (matched[1] as MeetingDigestHeading)
+        : null;
+      continue;
+    }
+
+    const heading = current ?? 'Cần làm rõ thêm';
+    for (const line of bodyLines(block)) {
+      const ts = TIMESTAMP_PREFIX_RE.exec(line);
+      sections[heading].push({
+        blockId: block.id,
+        heading,
+        text: line.replace(TIMESTAMP_PREFIX_RE, '').trim(),
+        startMs: ts ? digestTimestampMs(ts[1]!) : block.audioStartMs,
+      });
+    }
+  }
+
+  const isMeeting = MEETING_DIGEST_HEADINGS.some((heading) => sections[heading].length > 0);
+  return { sections, discussionRows, isMeeting };
+}
+
+/**
+ * The three digest buckets for a note, destructured in one place so every copy
+ * builder reads the same shape.
+ */
+function meetingDigestSections(blocks: readonly NoteBlock[]) {
+  const digest = buildMeetingDigest(blocks);
+  return {
+    digest,
+    decided: digest.sections['Đã chốt'],
+    actions: digest.sections['Việc cần làm'],
+    open: digest.sections['Cần làm rõ thêm'],
+  };
+}
+
+/**
+ * A 4-5 line recap for pasting into the team chat: what still needs an answer,
+ * the next action, and what was settled.
+ */
+export function formatMeetingChatRecap(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { decided, actions, open } = meetingDigestSections(blocks);
+
+  // The recap has a five-line budget, so one line each for the settled point,
+  // the next action, and whatever still needs an answer. The open question is
+  // reserved first: it is the line a reader must not lose.
+  const lines: string[] = [`**Tóm tắt: ${lecture?.title ?? 'cuộc họp'}**`];
+  if (open.length > 0) lines.push(`Cần làm rõ: ${open[0]!.text}`);
+  if (actions.length > 0) lines.push(`Việc tiếp theo: ${actions[0]!.text} [${formatExportTimestampMs(actions[0]!.startMs)}]`);
+  if (decided.length > 0) lines.push(`Đã chốt: ${decided[0]!.text} [${formatExportTimestampMs(decided[0]!.startMs)}]`);
+  if (lines.length <= 1) {
+    lines.push('Chưa có nội dung nào được ghi lại cho buổi này.');
+  }
+  return `${lines.slice(0, 4).join('\n')}\n`;
+}
+
+/** A polite email a client can read without seeing the room's internal hedges. */
+export function formatMeetingClientEmail(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { digest, decided, actions } = meetingDigestSections(blocks);
+  const title = lecture?.title ?? 'cuộc họp';
+
+  const lines: string[] = [
+    'Kính gửi Anh/Chị,',
+    '',
+    `Cảm ơn Anh/Chị đã dành thời gian tham cuộc họp "${title}".`,
+    '',
+  ];
+  if (decided.length > 0) {
+    lines.push('Các nội dung hai bên đã thống nhất:');
+    lines.push(...decided.map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  if (actions.length > 0) {
+    lines.push('Các bước tiếp theo:');
+    lines.push(...actions.map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  if (digest.sections['Cần làm rõ thêm'].length > 0) {
+    lines.push('Một số nội dung chúng tôi sẽ xác nhận lại với Anh/Chị trong thời gian sớm nhất:');
+    lines.push(...digest.sections['Cần làm rõ thêm'].map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  lines.push('Rất mong nhận được phản hồi của Anh/Chị.', '', 'Trân trọng.');
+  return `${lines.join('\n')}\n`;
+}
+
+/** A checklist ready to paste into a task list, one item per line. */
+export function formatMeetingTaskList(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { actions } = meetingDigestSections(blocks);
+  const lines: string[] = [`Việc cần làm — ${lecture?.title ?? 'cuộc họp'}`];
+  if (actions.length === 0) {
+    lines.push('(Chưa có việc nào được phân công trong buổi này.)');
+  } else {
+    lines.push('');
+    for (const item of actions) {
+      lines.push(`- [ ] ${item.text} [${formatExportTimestampMs(item.startMs)}]`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** The group-discussion comparison table, as markdown. */
+export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): string | null {
+  const digest = buildMeetingDigest(blocks);
+  if (digest.discussionRows.length === 0) return null;
+
+  const header = ['Phương án', 'Ưu điểm', 'Nhược điểm', 'Kết luận'];
+  const rows = digest.discussionRows
+    .filter((row) => row.some((cell) => cell.length > 0))
+    .map((row) => {
+      const padded = [...row];
+      while (padded.length < header.length) padded.push('');
+      return padded.slice(0, header.length);
+    });
+  if (rows.length === 0) return null;
+
+  const table = parseMarkdownTable(
+    [`| ${header.join(' | ')} |`, `| ${header.map(() => '---').join(' | ')} |`, ...rows.map((row) => `| ${row.join(' | ')} |`)].join('\n'),
+  );
+  return table ? tableToMarkdown(table) : null;
+}

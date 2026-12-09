@@ -639,6 +639,8 @@ export function DesktopStudioRail({
                 onSelectCitation={onSelectCitation}
                 queuedQuestion={queuedQuestion}
                 onQueuedQuestionConsumed={onQueuedQuestionConsumed}
+                lecture={activeLecture}
+                blocks={blocks}
               />
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-2 px-3 py-6 text-center">
