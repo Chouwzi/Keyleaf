@@ -84,7 +84,7 @@
 }
 
 .vn-block[data-block-status='user_locked'] .vn-block-content {
-  border-inline-start: 2px solid var(--accent);
+  border-inline-start: 2px solid transparent;
   padding-inline-start: 8px;
 }
 

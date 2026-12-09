@@ -361,6 +361,55 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect((setEditableSpy.mock.instances[0] as Editor).view.dom.getAttribute('contenteditable')).toBe('true');
   });
 
+  it('keeps capture edits through HydrateState and locks the edited block before syncing', async () => {
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const block = makeBlock({ id: 'capture-hydrate', contentMd: 'Typed during capture' });
+
+    const renderEditor = (isCapturing: boolean, hydrateGeneration: number, blocks: NoteBlock[]) => {
+      act(() => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={hydrateGeneration}
+            hydrateGeneration={hydrateGeneration}
+            blocks={blocks}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            isCapturing={isCapturing}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+          />,
+        );
+      });
+    };
+
+    renderEditor(true, 1, [block]);
+    const editor = setEditableSpy.mock.instances[0] as Editor;
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.insertText('Edited ', 1));
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(onEditBlock).toHaveBeenCalled();
+    expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-hydrate');
+    expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
+
+    renderEditor(true, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })]);
+    expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
+
+    renderEditor(false, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })]);
+    expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
+    expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
+  });
+
   it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
     container = document.createElement('div');
     document.body.appendChild(container);

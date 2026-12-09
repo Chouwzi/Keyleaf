@@ -466,7 +466,8 @@ export function LivingEditor({
   // Sync editable state and notify NodeViews immediately
   useEffect(() => {
     if (!editor) return;
-    if (mode !== 'edit') {
+    const isEditing = mode === 'edit' || isCapturing;
+    if (!isEditing) {
       editSync.flushAll(editor);
       if (mode === 'live' && pendingHydrateSyncRef.current) {
         pendingHydrateSyncRef.current = false;
@@ -510,8 +511,10 @@ export function LivingEditor({
         }
       }
     }
-    editor.setEditable(mode === 'edit' || isCapturing, false);
-    const tr = editor.state.tr.setMeta('editableChange', mode).setMeta('addToHistory', false);
+    editor.setEditable(isEditing, false);
+    const tr = editor.state.tr
+      .setMeta('editableChange', isEditing ? 'edit' : mode)
+      .setMeta('addToHistory', false);
     editor.view.dispatch(tr);
   }, [editor, editSync, mode, isCapturing]);
 
@@ -649,7 +652,7 @@ export function LivingEditor({
         return;
       }
       blocksSignatureRef.current = sig;
-      if (modeRef.current === 'live') {
+      if (modeRef.current === 'live' && !isCapturingRef.current) {
         pendingHydrateSyncRef.current = false;
         diffEngineRef.current?.dispose();
         editSync.clearRetracting();
@@ -680,7 +683,7 @@ export function LivingEditor({
     if (pendingPatch || sig === blocksSignatureRef.current) return;
     blocksSignatureRef.current = sig;
     appliedPatchRevisionsRef.current.clear();
-    if (modeRef.current === 'live') {
+    if (modeRef.current === 'live' && !isCapturingRef.current) {
       pendingHydrateSyncRef.current = false;
       diffEngineRef.current?.dispose();
       editSync.clearRetracting();

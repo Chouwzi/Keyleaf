@@ -1696,7 +1696,9 @@ function WorkspaceShellInner() {
                         mode={editorMode}
                         theme={vault.state.theme}
                         activePlaybackMs={null}
-                        isCapturing={isCapturing}
+                        isCapturing={
+                          isCapturing && capture.state.lectureId === doc.state.activeLectureId
+                        }
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
