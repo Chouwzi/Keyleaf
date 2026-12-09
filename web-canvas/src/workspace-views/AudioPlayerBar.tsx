@@ -29,6 +29,7 @@ const SPEED_OPTIONS = [
   { value: '1.5', label: '1.5x' },
   { value: '2', label: '2.0x' },
 ] as const;
+const REVIEW_SEGMENT_DURATION_MS = 20_000;
 
 function spokenTime(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -69,6 +70,10 @@ export function AudioPlayerBar({
 
   useEffect(() => {
     setScrubPositionMs(null);
+    reviewGenerationRef.current += 1;
+    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    reviewTimerRef.current = null;
+    setIsReviewingMarks(false);
   }, [playback.lectureId]);
 
   useEffect(() => () => {
@@ -102,16 +107,21 @@ export function AudioPlayerBar({
         return;
       }
       onSeek(lectureId, reviewSegments[index]!);
-      if (!isPlayingRef.current) onTogglePlayPause(lectureId);
-      reviewTimerRef.current = setTimeout(() => playAt(index + 1), 20_000);
+      reviewTimerRef.current = setTimeout(
+        () => playAt(index + 1),
+        REVIEW_SEGMENT_DURATION_MS / Math.max(0.5, playback.speed),
+      );
     };
     playAt(0);
   };
-  const stopReviewSequence = () => {
+  const stopReviewSequence = (pausePlayback = false) => {
     reviewGenerationRef.current += 1;
     setIsReviewingMarks(false);
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     reviewTimerRef.current = null;
+    if (pausePlayback && (isPlayingRef.current || isReviewingMarks)) {
+      onTogglePlayPause(lectureId);
+    }
   };
 
   const statusText =
@@ -212,9 +222,20 @@ export function AudioPlayerBar({
         <Icon name="x" size={16} />
       </CustomButton>
 
-      {reviewSegments.length > 0 ? (
-        <CustomButton variant="secondary" size="sm" aria-label={isReviewingMarks ? 'Stop marked review clips' : 'Play marked review clips'} aria-pressed={isReviewingMarks} onClick={isReviewingMarks ? stopReviewSequence : playReviewSegments}>
-          {isReviewingMarks ? 'Stop review' : 'Review marks'}
+      {reviewSegments.length > 0 || isReviewingMarks ? (
+        <CustomButton
+          variant={isCompact ? 'icon' : 'secondary'}
+          visualSize={isCompact ? 'sm' : undefined}
+          size={isCompact ? undefined : 'sm'}
+          aria-label={isReviewingMarks ? 'Stop marked review clips' : 'Play marked review clips'}
+          aria-pressed={isReviewingMarks}
+          onClick={isReviewingMarks ? () => stopReviewSequence(true) : playReviewSegments}
+        >
+          {isCompact ? (
+            <Icon name={isReviewingMarks ? 'x' : 'play'} size={14} />
+          ) : (
+            isReviewingMarks ? 'Stop review' : 'Review marks'
+          )}
         </CustomButton>
       ) : null}
     </div>

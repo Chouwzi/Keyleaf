@@ -1209,14 +1209,25 @@ function WorkspaceShellInner() {
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const showListeningEmpty =
     isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
-  const reviewSegments = doc.state.blocks
-    .filter((block) => block.status !== 'retracted' && /^(?:Need Review|Exam Hint)\s*[·:]\s*\d{1,2}:\d{2}$/.test(block.contentMd.trim()))
-    .map((block) => {
-      const timestamp = /(?:Need Review|Exam Hint)\s*[·:]\s*(\d{1,2}):(\d{2})$/.exec(block.contentMd.trim());
-      return timestamp ? (Number(timestamp[1]) * 60 + Number(timestamp[2])) * 1000 : null;
-    })
-    .filter((position): position is number => position !== null)
-    .sort((a, b) => a - b);
+  const reviewSegments = useMemo(() => {
+    if (doc.state.activeLectureId !== playback.state.lectureId) return [];
+    return doc.state.blocks
+      .filter(
+        (block) =>
+          block.status !== 'retracted' &&
+          (block.type === 'audio_bookmark' ||
+            block.calloutKind === 'exam_tip' ||
+            block.calloutKind === 'warning'),
+      )
+      .map((block) => block.audioStartMs)
+      .filter(
+        (position) =>
+          Number.isFinite(position) &&
+          position >= 0 &&
+          position <= playback.state.durationMs,
+      )
+      .sort((a, b) => a - b);
+  }, [doc.state.activeLectureId, doc.state.blocks, playback.state.lectureId, playback.state.durationMs]);
   const showPlayer = playback.state.lectureId !== null;
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
