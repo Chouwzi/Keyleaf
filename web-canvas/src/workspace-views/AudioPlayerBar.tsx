@@ -56,9 +56,13 @@ export function AudioPlayerBar({
   const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
   const [isReviewingMarks, setIsReviewingMarks] = useState(false);
   const isPlayingRef = useRef(playback.isPlaying);
+  const reviewInputsRef = useRef({ speed: playback.speed, segments: reviewSegments });
+  const reviewClipRef = useRef<{ index: number; startedAt: number; speed: number; generation: number } | null>(null);
+  const reviewStepRef = useRef<((index: number, generation: number) => void) | null>(null);
   const reviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reviewGenerationRef = useRef(0);
   isPlayingRef.current = playback.isPlaying;
+  reviewInputsRef.current = { speed: playback.speed, segments: reviewSegments };
 
   useEffect(() => {
     if (!runtime) return;
@@ -73,12 +77,28 @@ export function AudioPlayerBar({
     reviewGenerationRef.current += 1;
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     reviewTimerRef.current = null;
+    reviewClipRef.current = null;
     setIsReviewingMarks(false);
   }, [playback.lectureId]);
+
+  useEffect(() => {
+    const current = reviewClipRef.current;
+    if (!current || current.speed === playback.speed) return;
+    const playedMs = (Date.now() - current.startedAt) * current.speed;
+    const remainingMs = Math.max(0, REVIEW_SEGMENT_DURATION_MS - playedMs) / Math.max(0.5, playback.speed);
+    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    current.startedAt = Date.now();
+    current.speed = playback.speed;
+    reviewTimerRef.current = setTimeout(() => {
+      reviewClipRef.current = null;
+      reviewStepRef.current?.(current.index + 1, current.generation);
+    }, remainingMs);
+  }, [playback.speed]);
 
   useEffect(() => () => {
     reviewGenerationRef.current += 1;
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    reviewClipRef.current = null;
   }, []);
 
   if (!playback.lectureId) return null;
@@ -94,24 +114,31 @@ export function AudioPlayerBar({
     scrubPositionMs !== null ? Math.min(duration, Math.max(0, scrubPositionMs)) : livePosition;
   const valueText = `${spokenTime(position)} of ${spokenTime(duration)}`;
   const playReviewSegments = () => {
-    if (reviewSegments.length === 0) return;
+    if (reviewInputsRef.current.segments.length === 0) return;
     setIsReviewingMarks(true);
     const generation = ++reviewGenerationRef.current;
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
-    const playAt = (index: number) => {
-      if (generation !== reviewGenerationRef.current) return;
-      if (index >= reviewSegments.length) {
+    const playAt = (index: number, activeGeneration = generation) => {
+      if (activeGeneration !== reviewGenerationRef.current) return;
+      const { segments, speed } = reviewInputsRef.current;
+      if (index >= segments.length) {
         setIsReviewingMarks(false);
         reviewTimerRef.current = null;
+        reviewClipRef.current = null;
         if (isPlayingRef.current) onTogglePlayPause(lectureId);
         return;
       }
-      onSeek(lectureId, reviewSegments[index]!);
+      onSeek(lectureId, segments[index]!);
+      reviewClipRef.current = { index, startedAt: Date.now(), speed, generation: activeGeneration };
       reviewTimerRef.current = setTimeout(
-        () => playAt(index + 1),
-        REVIEW_SEGMENT_DURATION_MS / Math.max(0.5, playback.speed),
+        () => {
+          reviewClipRef.current = null;
+          playAt(index + 1, activeGeneration);
+        },
+        REVIEW_SEGMENT_DURATION_MS / Math.max(0.5, speed),
       );
     };
+    reviewStepRef.current = playAt;
     playAt(0);
   };
   const stopReviewSequence = (pausePlayback = false) => {
@@ -119,7 +146,8 @@ export function AudioPlayerBar({
     setIsReviewingMarks(false);
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     reviewTimerRef.current = null;
-    if (pausePlayback && (isPlayingRef.current || isReviewingMarks)) {
+    reviewClipRef.current = null;
+    if (pausePlayback && isPlayingRef.current) {
       onTogglePlayPause(lectureId);
     }
   };
