@@ -49,6 +49,14 @@ function setWebdriver(value: boolean | undefined): void {
   Object.defineProperty(navigator, 'webdriver', { value, configurable: true });
 }
 
+/** A speech server answer carrying one transcript. */
+function sttResponse(text: string, status = 200): Response {
+  return new Response(JSON.stringify({ text }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 /** Decodes the base64 multipart body the proxy envelope carries. */
 async function readProxiedMultipart(envelope: string): Promise<string> {
   const parsed = JSON.parse(envelope) as { bodyBase64: string };
@@ -188,10 +196,7 @@ describe('pcTranscriptMode — turning a clip into text', () => {
   it('posts the clip through the local proxy with the auth and access headers and the chosen language', async () => {
     const fetchMock = vi.fn(
       async () =>
-        new Response(JSON.stringify({ text: '  nội dung bài giảng  ' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
+        sttResponse('  nội dung bài giảng  '),
     );
     vi.stubGlobal('fetch', fetchMock);
 
@@ -224,10 +229,7 @@ describe('pcTranscriptMode — turning a clip into text', () => {
   it('normalizes the address and omits auth when no key is set', async () => {
     const fetchMock = vi.fn(
       async () =>
-        new Response(JSON.stringify({ text: 'ok' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
+        sttResponse('ok'),
     );
     vi.stubGlobal('fetch', fetchMock);
 
@@ -271,10 +273,7 @@ describe('pcTranscriptMode — turning a clip into text', () => {
   it('falls back to a direct call when the dev proxy is not mounted', async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url === '/__ai_proxy') return new Response('not found', { status: 404 });
-      return new Response(JSON.stringify({ text: 'trực tiếp' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return sttResponse('trực tiếp');
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -330,16 +329,37 @@ describe('pcTranscriptMode — turning a clip into text', () => {
 });
 
 describe('pcTranscriptMode — feeding speech forward', () => {
+  /**
+   * Builds a feed with the defaults most cases want: capture is running, a fixed
+   * moment in the lecture, and one recorder per test. Only what a case actually
+   * cares about has to be spelled out.
+   */
+  function makeFeed(
+    source: 'webspeech' | 'api',
+    overrides: {
+      elapsedMs?: number | (() => number);
+      isActive?: () => boolean;
+      onText?: (segment: { text: string; startMs: number; endMs: number }) => void;
+      onError?: (message: string) => void;
+      language?: string;
+    } = {},
+  ) {
+    const onText = overrides.onText ?? vi.fn();
+    const onError = overrides.onError ?? vi.fn();
+    const elapsed = overrides.elapsedMs ?? 1000;
+    const feed = createTranscriptFeed(source, SETTINGS, {
+      language: overrides.language ?? 'vi-VN',
+      isActive: overrides.isActive ?? (() => true),
+      getElapsedMs: typeof elapsed === 'function' ? elapsed : () => elapsed,
+      onText,
+      onError,
+    });
+    return { feed, onText: onText as ReturnType<typeof vi.fn>, onError: onError as ReturnType<typeof vi.fn> };
+  }
+
   it('sends growing browser text in strides, then hands over the remainder', () => {
     installSpeechRecognition(function FakeRecognition() {});
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 5000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech', { elapsedMs: 5000 });
 
     const growing = `${'từ '.repeat(TRANSCRIPT_STRIDE_CHARS)}cuối`;
     feed.onSpeechText!(growing, false);
@@ -360,14 +380,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
 
   it('sends only the new words after a flush instead of the whole session again', () => {
     installSpeechRecognition(function FakeRecognition() {});
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     feed.onSpeechText!('mở đầu bài giảng', true);
     feed.flush(1000);
@@ -385,14 +398,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
 
   it('follows a revised interim result instead of re-sending corrected words', () => {
     installSpeechRecognition(function FakeRecognition() {});
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     const long = `${'từ '.repeat(TRANSCRIPT_STRIDE_CHARS)}`;
     feed.onSpeechText!(long, false);
@@ -412,14 +418,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
 
   it('detects a recognition restart and hands over the tail of the previous run', () => {
     installSpeechRecognition(function FakeRecognition() {});
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     feed.onSpeechText!('định lý quy nạp', false);
     feed.flush(1000);
@@ -438,14 +437,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
 
   it('does not repeat the session when the first words are revised before any final result', () => {
     installSpeechRecognition(function FakeRecognition() {});
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     feed.onSpeechText!('định lý', false);
     // Only one word in common, and it is still being revised: the lecture must
@@ -460,14 +452,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
 
   it('drops speech when capture is no longer active', () => {
     installSpeechRecognition(function FakeRecognition() {});
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => false,
-      getElapsedMs: () => 0,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech', { isActive: () => false, elapsedMs: 0 });
     feed.onSpeechText!('bỏ qua', true);
     feed.flush(10);
     expect(onText).not.toHaveBeenCalled();
@@ -475,17 +460,9 @@ describe('pcTranscriptMode — feeding speech forward', () => {
   });
 
   it('reports a server speech failure once and still forwards later speech', async () => {
-    const onText = vi.fn();
-    const onError = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async () => new Response('nope', { status: 500 })));
-
-    const feed = createTranscriptFeed('api', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 0,
-      onText,
-      onError,
-    });
+    const onError = vi.fn();
+    const { feed } = makeFeed('api', { elapsedMs: 0, onError });
     feed.onChunk({ wavBytes: new Uint8Array([1]), startMs: 0, endMs: 100 });
     feed.onChunk({ wavBytes: new Uint8Array([2]), startMs: 100, endMs: 200 });
 
@@ -494,23 +471,30 @@ describe('pcTranscriptMode — feeding speech forward', () => {
     feed.dispose();
   });
 
+  /**
+   * Fires the silent-clip run that triggers the server probe. `startMs` is the
+   * clip start the case needs (mid-lecture recovery uses a non-zero offset).
+   * `onFetch` is called as soon as the probe lands; the returned promise
+   * settles once the probe's answer has been processed.
+   */
+  async function triggerProbe(
+    feed: ReturnType<typeof makeFeed>['feed'],
+    fetchMock: ReturnType<typeof vi.fn>,
+    startMs = 0,
+    onFetch?: () => void,
+  ): Promise<void> {
+    for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK; i += 1) {
+      feed.onChunk({ wavBytes: new Uint8Array([i + 1]), startMs, endMs: startMs + 1000 });
+    }
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    onFetch?.();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
   it('hands clips to the server when recognition never produced any text', async () => {
-    const fetchMock = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ text: 'nghe bằng máy chủ' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-    );
+    const fetchMock = vi.fn(async () => sttResponse('nghe bằng máy chủ'));
     vi.stubGlobal('fetch', fetchMock);
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 3000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     // The first clips are assumed to be covered by the browser recogniser.
     for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK - 1; i += 1) {
@@ -535,29 +519,12 @@ describe('pcTranscriptMode — feeding speech forward', () => {
   });
 
   it('keeps the browser recogniser when the silent clips really held no speech', async () => {
-    const fetchMock = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ text: '' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-    );
+    const fetchMock = vi.fn(async () => sttResponse(''));
     vi.stubGlobal('fetch', fetchMock);
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
-    for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK; i += 1) {
-      feed.onChunk({ wavBytes: new Uint8Array([i + 1]), startMs: 0, endMs: 1000 });
-    }
     // The probe was silent, so the browser is trusted again.
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 10));
+    await triggerProbe(feed, fetchMock);
 
     feed.onSpeechText!('bây giờ mới nói', true);
     feed.flush(2000);
@@ -583,14 +550,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
       });
     });
     vi.stubGlobal('fetch', fetchMock);
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('api', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 2000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('api');
 
     feed.onChunk({ wavBytes: new Uint8Array([1]), startMs: 0, endMs: 1000 });
     feed.onChunk({ wavBytes: new Uint8Array([2]), startMs: 1000, endMs: 2000 });
@@ -609,18 +569,12 @@ describe('pcTranscriptMode — feeding speech forward', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () =>
-        new Response(JSON.stringify({ text: 'lời cuối' }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        sttResponse('lời cuối'),
       ),
     );
     const onText = vi.fn();
     let elapsed = 30_000;
-    const feed = createTranscriptFeed('api', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => elapsed,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed } = makeFeed('api', { elapsedMs: () => elapsed, onText });
 
     feed.onChunk({ wavBytes: new Uint8Array([1]), startMs: 20_000, endMs: 26_000 });
     // Capture stops before the answer comes back.
@@ -643,20 +597,10 @@ describe('pcTranscriptMode — feeding speech forward', () => {
     });
     const fetchMock = vi.fn(async () => {
       await probeGate;
-      return new Response(JSON.stringify({ text: 'nghe bằng máy chủ' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return sttResponse('nghe bằng máy chủ');
     });
     vi.stubGlobal('fetch', fetchMock);
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 9000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK; i += 1) {
       feed.onChunk({ wavBytes: new Uint8Array([i + 1]), startMs: 0, endMs: 1000 });
@@ -681,19 +625,9 @@ describe('pcTranscriptMode — feeding speech forward', () => {
     const fetchMock = vi.fn(async () => new Response('down', { status: 503 }));
     vi.stubGlobal('fetch', fetchMock);
     const onError = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText: vi.fn(),
-      onError,
-    });
+    const { feed } = makeFeed('webspeech', { onError });
 
-    for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK; i += 1) {
-      feed.onChunk({ wavBytes: new Uint8Array([i + 1]), startMs: 0, endMs: 1000 });
-    }
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 10));
+    await triggerProbe(feed, fetchMock);
 
     // The browser recogniser is still the source, so a failed check is quiet.
     expect(onError).not.toHaveBeenCalled();
@@ -703,13 +637,7 @@ describe('pcTranscriptMode — feeding speech forward', () => {
   it('keeps the browser while its text keeps arriving between clips', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 1000,
-      onText: vi.fn(),
-      onError: vi.fn(),
-    });
+    const { feed } = makeFeed('webspeech');
 
     // Speech arrives often enough that no run of silent clips forms, so the
     // server is never asked to check.
@@ -724,33 +652,19 @@ describe('pcTranscriptMode — feeding speech forward', () => {
   it('recovers through the server when recognition dies mid-lecture', async () => {
     const fetchMock = vi.fn(
       async () =>
-        new Response(JSON.stringify({ text: 'phần sau bài giảng' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
+        sttResponse('phần sau bài giảng'),
     );
     vi.stubGlobal('fetch', fetchMock);
-    const onText = vi.fn();
-    const feed = createTranscriptFeed('webspeech', SETTINGS, {
-      language: 'vi-VN',
-      isActive: () => true,
-      getElapsedMs: () => 10_000,
-      onText,
-      onError: vi.fn(),
-    });
+    const { feed, onText } = makeFeed('webspeech');
 
     // Recognition worked at first, then produced nothing while clips kept
     // arriving.
     feed.onSpeechText!('mở đầu bài giảng', true);
     feed.flush(1000);
-    for (let i = 0; i < SILENT_CLIPS_BEFORE_FALLBACK; i += 1) {
-      feed.onChunk({ wavBytes: new Uint8Array([i + 1]), startMs: 1000, endMs: 5000 });
-    }
+    await triggerProbe(feed, fetchMock, 1000);
 
     // The probe heard words the browser did not, so the server takes over and
     // the rest of the lecture still becomes notes.
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 10));
     feed.onChunk({ wavBytes: new Uint8Array([9]), startMs: 5000, endMs: 9000 });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 

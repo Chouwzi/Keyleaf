@@ -622,11 +622,51 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
     runtime.dispose();
   });
 
-  it('structures browser speech into notes through the production host link', async () => {
-    const win = createMockMessageWindow();
+  /**
+   * Starts a production host link on a fresh notebook with a fake audio session,
+   * so a case only has to say what the model should answer. Capture is started
+   * and the start reply is asserted, after which `session.current` is live.
+   */
+  async function startHostLink(
+    title: string,
+    colorHex: string,
+    aiClient: PcAiClientLike,
+  ): Promise<{
+    runtime: ReturnType<typeof createHostRuntime>;
+    session: { current: BrowserAudioSessionCallbacks | null };
+  }> {
     const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
-    const course = store.saveCourse({ title: 'Giải tích', colorHex: '#2563EB' });
+    store.saveCourse({ title, colorHex });
     store.updateEndpoint({ liveModel: 'deepseek-chat' }, { apiKey: 'sk-test' });
+    const session: { current: BrowserAudioSessionCallbacks | null } = { current: null };
+    const audioSessionFactory: BrowserAudioSessionFactory = (cb) => {
+      session.current = cb;
+      return {
+        async start() {},
+        pause() {},
+        async resume() {},
+        async stop() {
+          return null;
+        },
+      };
+    };
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory,
+      aiClient,
+      targetWindow: createMockMessageWindow() as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const courseId = runtime.read().document.courses[0]!.id;
+    const reply = await runtime.submit('capture.start', { courseId });
+    expect(reply.ok).toBe(true);
+    return { runtime, session };
+  }
+
+  it('structures browser speech into notes through the production host link', async () => {
     vi.stubGlobal('SpeechRecognition', class {});
     Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
 
@@ -644,34 +684,12 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
         };
       },
     );
-    const session: { current: BrowserAudioSessionCallbacks | null } = { current: null };
-    const link = new BrowserLiveHostLink({
-      store,
-      audioSessionFactory: (cb) => {
-        session.current = cb;
-        return {
-          async start() {},
-          pause() {},
-          async resume() {},
-          async stop() {
-            return null;
-          },
-        };
-      },
-      aiClient: {
-        testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
-        completeAudioChunk: vi.fn(),
-        completeTextChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 5 })),
-      } as unknown as PcAiClientLike,
-      targetWindow: win as unknown as Window,
-      enableWebSpeechPreview: false,
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-
-    const reply = await runtime.submit('capture.start', { courseId: course.id });
-    expect(reply.ok).toBe(true);
+    const { runtime, session } = await startHostLink('Giải tích', '#2563EB', {
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
+      completeAudioChunk: vi.fn(),
+      completeTextChunk,
+      consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 5 })),
+    } as unknown as PcAiClientLike);
     await vi.waitFor(() => expect(session.current?.onSpeechResult).toBeTruthy());
 
     const speech = Array.from({ length: 40 }, (_, i) => `mệnh đề ${i}`).join(' ');
@@ -685,39 +703,12 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
   });
 
   it('surfaces a speech failure that happens after capture started as an error notice', async () => {
-    const win = createMockMessageWindow();
-    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
-    const course = store.saveCourse({ title: 'Hoá học', colorHex: '#0F766E' });
-    store.updateEndpoint({ liveModel: 'deepseek-chat' }, { apiKey: 'sk-test' });
-
-    const session: { current: BrowserAudioSessionCallbacks | null } = { current: null };
-    const link = new BrowserLiveHostLink({
-      store,
-      audioSessionFactory: (cb) => {
-        session.current = cb;
-        return {
-          async start() {},
-          pause() {},
-          async resume() {},
-          async stop() {
-            return null;
-          },
-        };
-      },
-      aiClient: {
-        testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
-        completeAudioChunk: vi.fn(),
-        completeTextChunk: vi.fn(),
-        consolidateDrafts: vi.fn(),
-      } as unknown as PcAiClientLike,
-      targetWindow: win as unknown as Window,
-      enableWebSpeechPreview: false,
-    });
-    const runtime = createHostRuntime(link);
-    runtime.start();
-
-    const reply = await runtime.submit('capture.start', { courseId: course.id });
-    expect(reply.ok).toBe(true);
+    const { runtime, session } = await startHostLink('Hoá học', '#0F766E', {
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
+      completeAudioChunk: vi.fn(),
+      completeTextChunk: vi.fn(),
+      consolidateDrafts: vi.fn(),
+    } as unknown as PcAiClientLike);
     const noticesBefore = runtime.read().notices.length;
 
     // The start intent is already answered; the shell must still learn that

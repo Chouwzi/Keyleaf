@@ -40,6 +40,7 @@ import {
 import { readStoredTranscriptLanguage } from '../../shared/transcriptLanguage';
 import {
   createTranscriptFeed,
+  drainTranscriptFeed,
   enqueueTranscriptChunk,
   pickTranscriptSource,
   type TranscriptFeed,
@@ -657,12 +658,9 @@ export class BrowserLiveAdapter implements TransportPort {
     if (ownsLecture && feed) {
       // The recorded clips are all in by now. Let the ones still being read
       // finish and hand their text to the queue, so the last words become notes.
-      try {
-        await feed.drain(Math.max(elapsed, this.audioStatus.elapsedMs));
-      } finally {
-        feed.dispose();
+      await drainTranscriptFeed(feed, elapsed, this.audioStatus.elapsedMs, () => {
         this.drainingTranscriptLectureId = null;
-      }
+      });
     }
 
     this.store.updateLecture(lectureId, {

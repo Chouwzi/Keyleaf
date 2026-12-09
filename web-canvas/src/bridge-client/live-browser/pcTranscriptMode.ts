@@ -340,6 +340,26 @@ export interface TranscriptFeed {
 }
 
 /**
+ * Stops a feed after the recorder has closed: waits for clips still being read,
+ * hands their text to the queue, then releases the feed. Both hosts call this
+ * from their stop path so the last words of a lecture are never dropped, and so
+ * the two hosts cannot drift apart.
+ */
+export async function drainTranscriptFeed(
+  feed: TranscriptFeed,
+  elapsedMs: number,
+  nowMs: number,
+  onSettled?: () => void,
+): Promise<void> {
+  try {
+    await feed.drain(Math.max(elapsedMs, nowMs));
+  } finally {
+    feed.dispose();
+    onSettled?.();
+  }
+}
+
+/**
  * Connects a transcript source to the batcher. Browser recognition reports the
  * whole text of its current session, so only the part not sent yet is
  * forwarded; the model then sees each stretch of speech roughly once instead

@@ -5,6 +5,7 @@ import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { applySanitizedOpsToBlocks, LiveNoteSynthesisEngine } from './pcAiPipeline';
 import { PcNotebookStore } from './pcStorage';
 import type { BrowserAudioSessionCallbacks } from './pcAudioEngine';
+import { makeMemStorage } from '../../shared/testStorage';
 
 const SETTINGS: AppSettings = {
   baseUrl: 'http://127.0.0.1:8045/v1',
@@ -15,24 +16,6 @@ const SETTINGS: AppSettings = {
   cfAccessClientSecret: '',
   theme: 'light',
 };
-
-function makeMemStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear: () => map.clear(),
-    getItem: (k: string) => map.get(k) ?? null,
-    key: (idx: number) => Array.from(map.keys())[idx] ?? null,
-    removeItem: (k: string) => {
-      map.delete(k);
-    },
-    setItem: (k: string, v: string) => {
-      map.set(k, v);
-    },
-  };
-}
 
 function patchReply(ops: Array<Record<string, unknown>>, verbatimHeard = ''): string {
   return JSON.stringify({
@@ -135,58 +118,60 @@ describe('LiveNoteSynthesisEngine.processTranscriptChunk', () => {
     expect(seenContexts[1]).toContain('sắp xếp nhanh');
   });
 
-  it('forgets the lecture transcript once the lecture is cleared', async () => {
+  /**
+   * An engine whose text answers are recorded, so a case can assert on the
+   * context the model saw. Returns the engine plus the captured contexts.
+   */
+  function makeRecordingEngine() {
     const seenContexts: string[] = [];
     const completeTextChunk = vi.fn(async (_s: AppSettings, _sys: string, ctx: string) => {
       seenContexts.push(ctx);
       return { rawContent: patchReply([]), latencyMs: 5 };
     });
     const synthesis = makeEngine(completeTextChunk);
+    return { synthesis, seenContexts };
+  }
 
-    await synthesis.processTranscriptChunk({
-      lectureId: 'lec_clear',
+  /**
+   * Runs one text-structuring pass for a lecture and returns the context the
+   * model saw, so a case can change one field and assert on the rest.
+   */
+  async function runTranscriptPass(
+    synthesis: LiveNoteSynthesisEngine,
+    lectureId: string,
+    transcript: string,
+    startMs: number,
+    endMs: number,
+  ): Promise<{ committed: boolean; ops: unknown[]; displayTranscript: string | null }> {
+    return (await synthesis.processTranscriptChunk({
+      lectureId,
       glossaryHint: '',
       settings: SETTINGS,
       getCurrentBlocks: () => [],
-      transcript: 'nội dung cũ',
-      startMs: 0,
-      endMs: 1000,
-    });
+      transcript,
+      startMs,
+      endMs,
+    })) as { committed: boolean; ops: unknown[]; displayTranscript: string | null };
+  }
+
+  it('forgets the lecture transcript once the lecture is cleared', async () => {
+    const { synthesis, seenContexts } = makeRecordingEngine();
+
+    await runTranscriptPass(synthesis, 'lec_clear', 'nội dung cũ', 0, 1000);
     synthesis.clearLecture('lec_clear');
-    await synthesis.processTranscriptChunk({
-      lectureId: 'lec_clear',
-      glossaryHint: '',
-      settings: SETTINGS,
-      getCurrentBlocks: () => [],
-      transcript: 'nội dung mới',
-      startMs: 1000,
-      endMs: 2000,
-    });
+    await runTranscriptPass(synthesis, 'lec_clear', 'nội dung mới', 1000, 2000);
 
     expect(seenContexts[1]).not.toContain('nội dung cũ');
   });
 
   it('carries the meeting speaker names into the text path like the audio path', async () => {
-    const seenContexts: string[] = [];
-    const completeTextChunk = vi.fn(async (_s: AppSettings, _sys: string, ctx: string) => {
-      seenContexts.push(ctx);
-      return { rawContent: patchReply([]), latencyMs: 5 };
-    });
-    const synthesis = makeEngine(completeTextChunk);
+    const { synthesis, seenContexts } = makeRecordingEngine();
 
     synthesis.addMeetingCaptionHint('lec_hints', {
       speaker: 'Cô Lan',
       text: 'Hôm nay chúng ta học về vectơ.',
     });
-    await synthesis.processTranscriptChunk({
-      lectureId: 'lec_hints',
-      glossaryHint: '',
-      settings: SETTINGS,
-      getCurrentBlocks: () => [],
-      transcript: 'hôm nay học về vectơ',
-      startMs: 0,
-      endMs: 1000,
-    });
+    await runTranscriptPass(synthesis, 'lec_hints', 'hôm nay học về vectơ', 0, 1000);
 
     expect(seenContexts[0]).toContain('MEETING_CAPTIONS:');
     expect(seenContexts[0]).toContain('Cô Lan');
@@ -233,6 +218,39 @@ describe('LiveNoteSynthesisEngine.processTranscriptChunk', () => {
 });
 
 describe('BrowserLiveAdapter transcript capture', () => {
+  /**
+   * A `BrowserLiveAdapter` wired to a fake audio session and the given model
+   * behaviour. The two capture cases share every line of this scaffolding, so
+   * keeping it here keeps the pair from drifting apart.
+   */
+  function startAdapter(aiClient: {
+    completeAudioChunk: ReturnType<typeof vi.fn>;
+    completeTextChunk?: ReturnType<typeof vi.fn>;
+    consolidateDrafts?: ReturnType<typeof vi.fn>;
+  }) {
+    const callbacks: { current: BrowserAudioSessionCallbacks | null } = { current: null };
+    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const adapter = new BrowserLiveAdapter({
+      store,
+      audioSessionFactory: (cb) => {
+        callbacks.current = cb;
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: aiClient.completeAudioChunk,
+        completeTextChunk: aiClient.completeTextChunk,
+        consolidateDrafts: aiClient.consolidateDrafts ?? vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 }),
+      } as unknown as import('./pcAiPipeline').PcAiClientLike,
+    });
+    return { adapter, store, callbacks };
+  }
+
   it('turns browser speech into notes through the text path and never sends the audio', async () => {
     vi.stubGlobal('SpeechRecognition', FakeSpeechRecognition);
     Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
@@ -249,43 +267,23 @@ describe('BrowserLiveAdapter transcript capture', () => {
     );
     const completeAudioChunk = vi.fn();
 
-    let callbacks: BrowserAudioSessionCallbacks | null = null;
-    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const { adapter, store, callbacks } = startAdapter({ completeAudioChunk, completeTextChunk });
     store.updateEndpoint({ liveModel: 'deepseek-chat' }, { apiKey: 'sk-test' });
-
-    const adapter = new BrowserLiveAdapter({
-      store,
-      audioSessionFactory: (cb) => {
-        callbacks = cb;
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        completeTextChunk,
-        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 }),
-      },
-    });
 
     adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
     const course = store.saveCourse({ title: 'Cấu trúc dữ liệu', colorHex: '#2563EB', glossaryHint: '' });
     adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Buổi 1' } });
-    await vi.waitFor(() => expect(callbacks).not.toBeNull());
+    await vi.waitFor(() => expect(callbacks.current).not.toBeNull());
 
     const speech = Array.from({ length: 40 }, (_, i) => `khái niệm ${i}`).join(' ');
     expect(speech.length).toBeGreaterThan(160);
-    callbacks!.onSpeechResult?.(speech, true);
+    callbacks.current!.onSpeechResult?.(speech, true);
 
     await vi.waitFor(() => expect(store.getBlocks(store.getActiveLectureId()!)).toHaveLength(1));
     expect(completeTextChunk).toHaveBeenCalledTimes(1);
     expect(seenTranscripts[0]).toContain('khái niệm 0');
     // Recording still produced clips, but in transcript mode they carry no audio.
-    callbacks!.onSpeechChunk({ wavBytes: new Uint8Array([1, 2, 3]), startMs: 0, endMs: 1000 });
+    callbacks.current!.onSpeechChunk({ wavBytes: new Uint8Array([1, 2, 3]), startMs: 0, endMs: 1000 });
     await new Promise((r) => setTimeout(r, 20));
     expect(completeAudioChunk).not.toHaveBeenCalled();
 
@@ -302,36 +300,16 @@ describe('BrowserLiveAdapter transcript capture', () => {
     }));
     const completeTextChunk = vi.fn();
 
-    let callbacks: BrowserAudioSessionCallbacks | null = null;
-    const store = new PcNotebookStore({ storage: makeMemStorage() });
+    const { adapter, store, callbacks } = startAdapter({ completeAudioChunk, completeTextChunk });
     store.updateEndpoint({ liveModel: 'gemini-4-hydrogen-low' }, { apiKey: 'sk-test' });
-
-    const adapter = new BrowserLiveAdapter({
-      store,
-      audioSessionFactory: (cb) => {
-        callbacks = cb;
-        return {
-          start: vi.fn().mockResolvedValue(undefined),
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        };
-      },
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk,
-        completeTextChunk,
-        consolidateDrafts: vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 10 }),
-      },
-    });
 
     adapter.send({ type: 'Ready', payload: { anchorBlockId: null } });
     const course = store.saveCourse({ title: 'Vật lý', colorHex: '#2563EB', glossaryHint: '' });
     adapter.send({ type: 'StartLecture', payload: { courseId: course.id, title: 'Buổi 1' } });
-    await vi.waitFor(() => expect(callbacks).not.toBeNull());
+    await vi.waitFor(() => expect(callbacks.current).not.toBeNull());
 
-    expect(callbacks!.onSpeechResult).toBeUndefined();
-    callbacks!.onSpeechChunk({ wavBytes: new Uint8Array([1, 2, 3]), startMs: 0, endMs: 1000 });
+    expect(callbacks.current!.onSpeechResult).toBeUndefined();
+    callbacks.current!.onSpeechChunk({ wavBytes: new Uint8Array([1, 2, 3]), startMs: 0, endMs: 1000 });
 
     await vi.waitFor(() => expect(store.getBlocks(store.getActiveLectureId()!)).toHaveLength(1));
     expect(completeAudioChunk).toHaveBeenCalledTimes(1);

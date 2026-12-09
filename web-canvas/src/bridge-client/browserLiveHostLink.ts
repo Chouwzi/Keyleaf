@@ -26,6 +26,7 @@ import type { ConsolidateStreamEvent } from './live-browser/pcAiClient';
 import { readStoredTranscriptLanguage } from '../shared/transcriptLanguage';
 import {
   createTranscriptFeed,
+  drainTranscriptFeed,
   enqueueTranscriptChunk,
   pickTranscriptSource,
   type TranscriptFeed,
@@ -1119,11 +1120,7 @@ export class BrowserLiveHostLink implements HostLink {
     if (feed) {
       // Every clip is recorded by now. Let the ones still being read finish and
       // hand their text to the queue, so the last words still become notes.
-      try {
-        await feed.drain(Math.max(elapsed, this.elapsedMs));
-      } finally {
-        feed.dispose();
-      }
+      await drainTranscriptFeed(feed, elapsed, this.elapsedMs);
     }
 
     if (!discardAudio && lectureStillExists) {

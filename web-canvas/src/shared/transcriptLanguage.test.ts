@@ -8,23 +8,7 @@ import {
   writeStoredTranscriptLanguage,
 } from './transcriptLanguage';
 
-function makeMemStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear: () => map.clear(),
-    getItem: (k: string) => map.get(k) ?? null,
-    key: (idx: number) => Array.from(map.keys())[idx] ?? null,
-    removeItem: (k: string) => {
-      map.delete(k);
-    },
-    setItem: (k: string, v: string) => {
-      map.set(k, v);
-    },
-  };
-}
+import { makeMemStorage } from './testStorage';
 
 describe('spoken language storage', () => {
   it('defaults when nothing is saved yet', () => {
