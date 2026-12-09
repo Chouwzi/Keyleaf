@@ -252,8 +252,8 @@ body {
   flex: 1 1 auto;
   overflow-y: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: safe center;
+  justify-content: safe center;
   padding: 20px 16px;
 }
 
@@ -497,6 +497,8 @@ body {
 }
 
 .vn-sp-workspace-origin {
+  max-height: min(20dvh, 88px);
+  overflow-y: auto;
   margin: 0;
   padding: 6px 12px;
   overflow-wrap: anywhere;
@@ -505,6 +507,8 @@ body {
 }
 
 .vn-sp-approval-address {
+  max-height: min(24dvh, 112px);
+  overflow-y: auto;
   margin: 0 0 8px;
   overflow-wrap: anywhere;
   color: var(--text-primary);

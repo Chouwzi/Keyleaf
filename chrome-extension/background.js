@@ -1,3 +1,5 @@
+if (typeof importScripts === 'function') importScripts('workspace-config.js');
+
 (() => {
   'use strict';
 
@@ -10,6 +12,11 @@
     if (typeof value !== 'string') return '';
     return value.replace(/\s+/g, ' ').trim().slice(0, maxLen);
   }
+
+  const {
+    WORKSPACE_PREFERENCES_KEY, WORKSPACE_TRUST_KEY, LEGACY_WORKSPACE_TRUST_KEY,
+    readWorkspaceTarget, readWorkspacePreferences,
+  } = globalThis.__KeyleafWorkspaceConfig;
 
   const POSITION_KEY = 'keyleaf_meet_pill_pos_v1';
   const LEGACY_POSITION_KEY = 'voicenote_meet_pill_pos_v1';
@@ -45,9 +52,64 @@
 
   function createBackgroundController(chromeApi) {
     const states = new Map();
+    const panels = new Map();
     const localStorage = chromeApi?.storage?.local;
     const sessionStorage = chromeApi?.storage?.session ?? localStorage;
+    const syncStorage = chromeApi?.storage?.sync;
     let hydration;
+    let protectedStorage;
+    let workspaceTasks = Promise.resolve();
+
+    function protectWorkspaceStorage() {
+      protectedStorage ??= Promise.resolve().then(() => Promise.all([
+        localStorage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
+        syncStorage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
+      ])).catch((error) => {
+        protectedStorage = undefined;
+        throw error;
+      });
+      return protectedStorage;
+    }
+
+    function enqueueWorkspaceTask(task) {
+      const pending = workspaceTasks.then(async () => {
+        await protectWorkspaceStorage();
+        return task();
+      });
+      workspaceTasks = pending.catch(() => {});
+      return pending;
+    }
+
+    async function revokeMismatchedApproval(address) {
+      const saved = await localStorage.get(WORKSPACE_TRUST_KEY);
+      const approvedAddress = saved[WORKSPACE_TRUST_KEY] ?? null;
+      if (!approvedAddress || approvedAddress === address) return approvedAddress;
+      await localStorage.remove([WORKSPACE_TRUST_KEY, LEGACY_WORKSPACE_TRUST_KEY]);
+      return null;
+    }
+
+    async function readWorkspaceSettings() {
+      const saved = await syncStorage.get(WORKSPACE_PREFERENCES_KEY);
+      const preferences = readWorkspacePreferences(saved[WORKSPACE_PREFERENCES_KEY]);
+      const approvedAddress = await revokeMismatchedApproval(preferences.url);
+      return { ok: true, preferences, approvedAddress };
+    }
+
+    async function handleWorkspaceSettings(message) {
+      if (message.type === 'SAVE_WORKSPACE_SETTINGS') {
+        const target = readWorkspaceTarget(message.value?.url);
+        if (!target) return { ok: false };
+        await syncStorage.set({ [WORKSPACE_PREFERENCES_KEY]: {
+          url: target.address, captionsOnly: message.value.captionsOnly === true,
+        } });
+      }
+      const settings = await readWorkspaceSettings();
+      if (message.type === 'APPROVE_WORKSPACE') {
+        if (settings.preferences.captionsOnly || settings.preferences.url !== message.address) return { ok: false };
+        await localStorage.set({ [WORKSPACE_TRUST_KEY]: message.address });
+      }
+      return message.type === 'GET_WORKSPACE_SETTINGS' ? settings : { ok: true };
+    }
 
     function hydrateIfNeeded() {
       hydration ??= loadSnapshot();
@@ -84,7 +146,38 @@
     }
 
     function broadcast(message) {
-      void chromeApi?.runtime?.sendMessage(message).catch(() => {});
+      const windowId = message.callStatus.windowId;
+      for (const [port, subscribedWindow] of panels) {
+        if (windowId !== subscribedWindow) continue;
+        try { port.postMessage(message); } catch { panels.delete(port); }
+      }
+    }
+
+    function fromSidePanel(sender, windowId) {
+      return sender?.url === chromeApi.runtime.getURL('sidepanel.html') &&
+        (!sender.tab || (sender.frameId === 0 && (windowId === undefined || sender.tab.windowId === windowId)));
+    }
+
+    function snapshot(windowId) {
+      const state = states.get(windowId) ?? emptyWindowState(windowId);
+      return { callStatus: { ...state.callStatus }, captions: state.captions.slice() };
+    }
+
+    function connectPanel(port) {
+      if (port.name !== 'keyleaf-meeting-panel' || !fromSidePanel(port.sender)) return;
+      let subscribed = false;
+      let disconnected = false;
+      port.onDisconnect.addListener(() => { disconnected = true; panels.delete(port); });
+      port.onMessage.addListener((message) => {
+        const windowId = message?.windowId;
+        if (subscribed || !Number.isInteger(windowId) || windowId < 0 || !fromSidePanel(port.sender, windowId)) return;
+        subscribed = true;
+        void hydrateIfNeeded().then(() => {
+          if (disconnected) return;
+          panels.set(port, windowId);
+          try { port.postMessage({ type: 'MEET_STATE', ...snapshot(windowId) }); } catch { panels.delete(port); }
+        });
+      });
     }
 
     function broadcastStatus(callStatus) {
@@ -252,18 +345,21 @@
         });
         return true;
       }
+      if (['GET_WORKSPACE_SETTINGS', 'SAVE_WORKSPACE_SETTINGS', 'APPROVE_WORKSPACE'].includes(message.type)) {
+        if (!fromSidePanel(sender)) return false;
+        void enqueueWorkspaceTask(() => handleWorkspaceSettings(message))
+          .then(sendResponse, () => sendResponse({ ok: false }));
+        return true;
+      }
       if (message.type === 'GET_MEET_STATE' || message.type === 'CLEAR_MEET_CAPTIONS') {
-        // A toolbar side panel has no sender tab. A top-level copy opened as a tab is scoped to its own window.
-        if (sender?.url !== chromeApi.runtime.getURL('sidepanel.html') ||
-            !Number.isInteger(message.windowId) || message.windowId < 0 ||
-            (sender.tab && (sender.frameId !== 0 || sender.tab.windowId !== message.windowId))) return false;
+        if (!Number.isInteger(message.windowId) || message.windowId < 0 || !fromSidePanel(sender, message.windowId)) return false;
         void hydrateIfNeeded().then(() => {
           const state = states.get(message.windowId) ?? emptyWindowState(message.windowId);
           if (message.type === 'CLEAR_MEET_CAPTIONS') {
             clearCaptions(state);
             persistSnapshot();
           }
-          sendResponse({ ok: true, callStatus: { ...state.callStatus }, captions: state.captions.slice() });
+          sendResponse({ ok: true, ...snapshot(message.windowId) });
         });
         return true;
       }
@@ -272,9 +368,8 @@
 
     function configureExtension() {
       void chromeApi?.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
-      for (const area of [chromeApi?.storage?.sync, localStorage]) {
-        void area?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
-      }
+      void enqueueWorkspaceTask(readWorkspaceSettings).catch(() => {});
+
     }
 
     function install() {
@@ -282,6 +377,14 @@
       chromeApi?.runtime?.onInstalled?.addListener(configureExtension);
       chromeApi?.runtime?.onStartup?.addListener(configureExtension);
       chromeApi?.runtime?.onMessage?.addListener(handleRuntimeMessage);
+      chromeApi?.runtime?.onConnect?.addListener(connectPanel);
+      chromeApi?.storage?.onChanged?.addListener((changes, area) => {
+        const change = changes[WORKSPACE_PREFERENCES_KEY];
+        if (area !== 'sync' || !change) return;
+        const before = readWorkspacePreferences(change.oldValue).url;
+        const after = readWorkspacePreferences(change.newValue).url;
+        if (before !== after) void enqueueWorkspaceTask(() => revokeMismatchedApproval(after)).catch(() => {});
+      });
       const endMeeting = (tabId, { windowId, oldWindowId } = {}) => {
         void hydrateIfNeeded().then(() => {
           const state = states.get(windowId ?? oldWindowId);

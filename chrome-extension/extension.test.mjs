@@ -227,6 +227,7 @@ async function main() {
 
   await runTest('Manifest V3 schema, permissions, host permissions, and referenced assets', () => {
     assert.equal(manifest.manifest_version, 3);
+    assert.equal(manifest.minimum_chrome_version, '140');
     assert.equal(manifest.name, 'Keyleaf for Meetings');
     assert.equal(manifest.short_name, 'Keyleaf');
     assert.equal(manifest.action?.default_title, 'Open Keyleaf');
@@ -288,6 +289,7 @@ async function main() {
       'background.js',
       'meet-content.js',
       'meeting-captions.js',
+      'workspace-config.js',
       'sidepanel.js',
       'scripts/generate-icons.mjs',
       'extension.test.mjs',
@@ -308,6 +310,7 @@ async function main() {
       'meet-content.css',
       'sidepanel.html',
       'sidepanel.css',
+      'workspace-config.js',
       'sidepanel.js',
       'README.md',
     ];
@@ -382,6 +385,7 @@ async function main() {
 
   await runTest('Service worker isolates meetings, captions and stored data per browser window', async () => {
     const sandbox = { URL };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'workspace-config.js'), 'utf8'), sandbox);
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8'), sandbox);
     const createController = sandbox.__KeyleafCreateBackgroundController;
     const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -398,16 +402,30 @@ async function main() {
     const requests = [];
     const tabListeners = {};
     let closeWindow;
+    let connect;
+    let storageChanged;
+    let rejectSyncWrite = false;
+    const prefsKey = 'keyleaf_meeting_workspace_v1';
+    const trustKey = 'keyleaf_trusted_workspace_address_v2';
     const events = (addListener = () => {}) => ({ addListener });
     const area = (memory) => ({
-      get: async (keys) => Object.fromEntries(keys.map((key) => [key, memory[key]])),
+      get: async (keys) => Object.fromEntries([keys].flat().map((key) => [key, memory[key]])),
       set: async (data) => Object.assign(memory, clone(data)),
+      remove: async (keys) => [keys].flat().forEach((key) => delete memory[key]),
       setAccessLevel: async (options) => requests.push(options.accessLevel),
     });
     const local = { voicenote_meet_pill_pos_v1: { top: 24, right: 42 } };
     const memory = {};
+    const syncArea = area({});
     const fakeChrome = {
-      storage: { local: area(local), sync: area({}), session: area(memory) },
+      storage: {
+        local: area(local), session: area(memory),
+        sync: { ...syncArea, set: async (data) => {
+          if (rejectSyncWrite) throw new Error('Sync write rejected');
+          return syncArea.set(data);
+        } },
+        onChanged: events((listener) => { storageChanged = listener; }),
+      },
       sidePanel: {
         setPanelBehavior: async ({ openPanelOnActionClick }) => assert.equal(openPanelOnActionClick, true),
         open: async ({ tabId }) => opened.push(tabId),
@@ -417,7 +435,7 @@ async function main() {
         onInstalled: events(),
         onStartup: events(),
         onMessage: events(),
-        sendMessage: async (message) => { broadcasts.push(clone(message)); },
+        onConnect: events((listener) => { connect = listener; }),
       },
       tabs: {
         onRemoved: events((listener) => { tabListeners.removed = listener; }),
@@ -429,11 +447,42 @@ async function main() {
 
     const controller = createController(fakeChrome);
     controller.install();
-    assert.deepEqual(requests, ['TRUSTED_CONTEXTS', 'TRUSTED_CONTEXTS']);
     const call = (message, sender, instance = controller) => new Promise((resolve) => {
       if (!instance.handleRuntimeMessage(message, sender, resolve)) resolve(null);
     });
     const snapshot = (windowId, instance) => call({ type: 'GET_MEET_STATE', windowId }, panel, instance);
+    assert.equal((await call({ type: 'GET_WORKSPACE_SETTINGS' }, panel)).ok, true);
+    assert.deepEqual(requests, ['TRUSTED_CONTEXTS', 'TRUSTED_CONTEXTS']);
+    const subscribe = (sender, windowId) => {
+      let listener;
+      connect({
+        name: 'keyleaf-meeting-panel', sender,
+        onMessage: events((receive) => { listener = receive; }), onDisconnect: events(),
+        postMessage: (data) => broadcasts.push(clone(data)),
+      });
+      listener?.({ windowId });
+      return Boolean(listener);
+    };
+    assert.equal(subscribe(first, 5), false);
+    assert.equal(subscribe(panel, 5), true);
+    assert.equal(subscribe(panel, 6), true);
+    const old = 'https://example.test/notes?lang=vi';
+    const next = 'https://example.test/different';
+    await call({ type: 'SAVE_WORKSPACE_SETTINGS', value: { url: old } }, panel);
+    assert.equal((await call({ type: 'APPROVE_WORKSPACE', address: old }, panel)).ok, true);
+    rejectSyncWrite = true;
+    assert.equal((await call({ type: 'SAVE_WORKSPACE_SETTINGS', value: { url: next } }, panel)).ok, false);
+    assert.equal((await call({ type: 'GET_WORKSPACE_SETTINGS' }, panel)).approvedAddress, old);
+    rejectSyncWrite = false;
+    storageChanged({ [prefsKey]: { oldValue: { url: old }, newValue: { url: next } } }, 'sync');
+    storageChanged({ [prefsKey]: { oldValue: { url: next }, newValue: { url: old } } }, 'sync');
+    await call({ type: 'GET_WORKSPACE_SETTINGS' }, panel);
+    assert.equal(local[trustKey], undefined);
+    const unsupported = createController({ ...fakeChrome, storage: { ...fakeChrome.storage, sync: {
+      ...syncArea, setAccessLevel: async () => { throw new Error('Unavailable'); },
+    } } });
+    assert.equal((await call({ type: 'GET_WORKSPACE_SETTINGS' }, panel, unsupported)).ok, false);
+
     const status = { type: 'MEET_CALL_STATUS', inCall: true };
     const caption = (lineId, text) => ({ type: 'MEET_CAPTION_LINE', line: { lineId, speaker: 'An', text } });
     const opening = call({ type: 'OPEN_SIDE_PANEL', inCall: true, callCode: 'abc-defg-hij' }, first);
@@ -474,6 +523,9 @@ async function main() {
     tabListeners.updated(77, { status: 'loading' }, first.tab);
     assert.equal((await snapshot(5)).callStatus.inCall, false);
     assert.equal((await snapshot(6)).callStatus.inCall, true);
+    tabListeners.detached(88, { oldWindowId: 6 });
+    assert.equal((await snapshot(6)).callStatus.inCall, false);
+    await call(status, second);
     tabListeners.removed(88, { windowId: 6 });
     assert.equal((await snapshot(6)).callStatus.inCall, false);
     closeWindow(6);
@@ -616,6 +668,14 @@ async function main() {
     assert.equal(result.lines.length, 1);
     assert.equal(result.lines[0].speaker, 'An');
     assert.equal(result.lines[0].text, 'Teams caption');
+    const direct = el('main', {}, [el('button', { id: 'hangup-button' }),
+      el('section', { 'data-tid': 'closed-captions-renderer' }, [
+        el('div', { 'data-tid': 'closed-caption-text' }, [
+          el('span', { 'data-tid': 'closed-caption-author' }, [], 'An'), el('span', {}, [], 'Actual caption'),
+        ]),
+      ])]);
+    assert.equal(readers.readMeeting(direct, teams, 'teams').lines[0].speaker, 'An');
+    assert.equal(readers.readMeeting(direct, teams, 'teams').lines[0].text, 'Actual caption');
 
     const grouped = el('main', {}, [el('button', { id: 'hangup-button' }), el('section', { 'data-tid': 'closed-captions-renderer' }, [
       el('article', {}, [el('span', { 'data-tid': 'author' }, [], 'An'),
@@ -669,6 +729,7 @@ async function main() {
     };
     sandbox.globalThis = sandbox;
     sandbox.__KeyleafDisableAutoMount = true;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'workspace-config.js'), 'utf8'), sandbox);
     vm.runInNewContext(spCode, sandbox);
 
     const sp = sandbox.__KeyleafSidePanelInternals;
@@ -690,6 +751,7 @@ async function main() {
     const customLocal = sp.readWorkspaceTarget('http://127.0.0.1:5174');
     assert.equal(sp.isTrustedWorkspace(customLocal, null), false);
     assert.equal(customLocal.probeLocally, false);
+    assert.equal(sp.readWorkspaceTarget('https://keyleaf.example/?q=' + 'a'.repeat(2048)), null);
     assert.deepEqual(JSON.parse(JSON.stringify(sp.workspaceCallStatus({
       inCall: true, provider: 'teams', tabId: 9, windowId: 5,
     }))), { inCall: true, provider: 'teams' });
@@ -729,7 +791,6 @@ async function main() {
 
   await runTest('Mounted side panel accepts only worker relay and protects the displayed workspace address', async () => {
     const extensionUrl = 'chrome-extension://keyleaf/';
-    const worker = { url: extensionUrl + 'background.js' };
     const windowId = 5;
     const prefsKey = 'keyleaf_meeting_workspace_v1';
     const trustKey = 'keyleaf_trusted_workspace_address_v2';
@@ -737,7 +798,8 @@ async function main() {
     const elements = new Map();
     const memory = { local: {}, sync: {} };
     let receive;
-    let snapshot;
+    let windowMessage;
+    const challenges = [];
     let changed;
     const timers = [];
     const status = { windowId, provider: 'meet', inCall: true };
@@ -776,19 +838,23 @@ async function main() {
       return elements.get(id);
     }
     const frame = node('vn-workspace-frame');
-    frame.contentWindow = { postMessage: (message, origin) => posts.push([message, origin]) };
+    frame.contentWindow = { postMessage: (message, origin, [port]) => challenges.push({ message, origin, port }) };
+    class Channel {
+      constructor() {
+        this.port1 = { postMessage: (message) => posts.push(message), close() {} };
+        this.port2 = { reply: (data) => this.port1.onmessage({ data }), close() {} };
+      }
+    }
     const chromeArea = (area) => ({
       get: async (key) => ({ [key]: memory[area][key] }),
       set: async (updates) => {
         Object.assign(memory[area], updates);
         changed?.(Object.fromEntries(Object.entries(updates).map(([key, newValue]) => [key, { newValue }])), area);
-      },
-      remove: async (keys) => {
-        for (const key of [keys].flat()) delete memory[area][key];
+        await new Promise((resolve) => setImmediate(resolve));
       },
     });
     const sandbox = {
-      URL, AbortController, Date, fetch: async () => ({ ok: true }),
+      URL, AbortController, Date, MessageChannel: Channel, fetch: async () => ({ ok: true }),
       setTimeout: (callback, delay) => {
         if (delay === 250) timers.push(callback);
         return timers.length;
@@ -801,60 +867,76 @@ async function main() {
         storage: { local: chromeArea('local'), sync: chromeArea('sync'), onChanged: { addListener: (listener) => { changed = listener; } } },
         runtime: {
           getURL: (file) => extensionUrl + file,
-          onMessage: { addListener: (listener) => { receive = listener; } },
-          sendMessage: (message, callback) => {
-            assert.equal(message.windowId, windowId);
-            if (message.type === 'GET_MEET_STATE') snapshot = callback;
+          onMessage: { addListener: (listener) => { windowMessage = listener; } },
+          connect: ({ name }) => {
+            assert.equal(name, 'keyleaf-meeting-panel');
+            return {
+              onMessage: { addListener: (listener) => { receive = listener; } },
+              onDisconnect: { addListener() {} },
+              postMessage: (message) => assert.equal(message.windowId, windowId),
+            };
+          },
+          sendMessage: async (message) => {
+            const preferences = sandbox.__KeyleafWorkspaceConfig.readWorkspacePreferences(memory.sync[prefsKey]);
+            if (message.type === 'APPROVE_WORKSPACE') await sandbox.chrome.storage.local.set({ [trustKey]: message.address });
+            return { ok: true, preferences, approvedAddress: memory.local[trustKey] };
           },
         },
       },
     };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'workspace-config.js'), 'utf8'), sandbox);
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'sidepanel.js'), 'utf8'), sandbox);
-    await new Promise((resolve) => setImmediate(resolve));
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    await settle();
     assert.equal(frame.getAttribute('src'), 'http://127.0.0.1:5173/?live=1&meet=1');
-    receive(line('raw', 'Untrusted caption'), { url: 'https://meet.google.com/', tab: { id: 1 } });
-    receive({ ...line('wrong', 'Wrong window'), callStatus: { windowId: 6 } }, worker);
-    receive({ type: 'MEET_CAPTION_LINE', line: { lineId: 'missing', text: 'No window' } }, worker);
-    receive(line('live', 'New live line'), worker);
-    snapshot({ ok: true, callStatus: status, captions: [line('old', 'History').line] });
+    assert.equal(windowMessage, undefined, 'Content-script broadcasts must have no listener');
+    receive({ ...line('wrong', 'Wrong window'), callStatus: { windowId: 6 } });
+    receive({ type: 'MEET_CAPTION_LINE', line: { lineId: 'missing', text: 'No window' } });
+    receive({ type: 'MEET_STATE', callStatus: status, captions: [line('old', 'History').line] });
+    receive(line('live', 'New live line'));
     assert.equal(node('vn-captions-list').children.length, 2);
-    assert.equal(posts.length, 0);
     frame.trigger('load');
-    assert.deepEqual(posts.map(([entry]) => entry.type), ['MEET_CALL_STATUS', 'MEET_CAPTION_LINE']);
-    assert.equal(posts[1][0].line.text, 'New live line');
-    assert.equal(posts[1][1], 'http://127.0.0.1:5173');
+    assert.equal(posts.length, 0);
+    const first = challenges[0];
+    assert.equal(first.origin, 'http://127.0.0.1:5173');
+    first.port.reply({ type: 'WORKSPACE_READY', url: first.message.url + '&different=true' });
+    assert.equal(posts.length, 0);
+    first.port.reply({ type: 'WORKSPACE_READY', url: first.message.url });
+    assert.deepEqual(posts.map((entry) => entry.type), ['MEET_CALL_STATUS', 'MEET_CAPTION_LINE']);
+    assert.equal(posts[1].line.text, 'New live line');
 
     const approval = node('vn-approve-workspace');
     const sync = sandbox.chrome.storage.sync;
     const remote = 'https://example.com/notes?space=a';
-    await sync.set({ [prefsKey]: { url: remote } });
+    const previousTimers = timers.length;
+    await sync.set({ [prefsKey]: { url: remote, captionsOnly: true } });
+    assert.equal(node('vn-workspace-approval').hidden, true);
+    assert.equal(approval.dataset.address, undefined);
+    assert.equal(timers.length, previousTimers);
+    await sync.set({ [prefsKey]: { url: remote, captionsOnly: false } });
+    assert.equal(timers.length, previousTimers + 1);
     assert.equal(approval.disabled, true);
     assert.equal(node('vn-approval-address').textContent, remote);
     assert.equal(frame.getAttribute('src'), undefined);
     assert.equal(frame.getAttribute('allow'), undefined);
-    receive(line('private', 'Do not relay this'), worker);
+    approval.trigger('click', { isTrusted: true });
+    assert.equal(memory.local[trustKey], undefined);
+    receive(line('private', 'Do not relay this'));
     assert.equal(posts.length, 2);
     timers.at(-1)();
     approval.trigger('click', { isTrusted: false });
     assert.equal(memory.local[trustKey], undefined);
     approval.trigger('click', { isTrusted: true });
-    await new Promise((resolve) => setImmediate(resolve));
+    await settle();
     assert.equal(memory.local[trustKey], remote);
     assert.equal(frame.getAttribute('src'), remote + '&live=1&meet=1');
     frame.trigger('load');
-    assert.equal(posts.some(([entry]) => entry.line?.lineId === 'private'), false);
-
-    const change = 'https://example.com/notes?space=b';
-    await sync.set({ [prefsKey]: { url: change } });
-    assert.equal(approval.disabled, true);
-    assert.equal(frame.getAttribute('src'), undefined);
-    await sync.set({ [prefsKey]: { url: remote } });
-    assert.equal(frame.getAttribute('src'), undefined);
-    assert.equal(memory.local[trustKey], undefined);
-    assert.equal(node('vn-workspace-origin').textContent, 'Workspace: ' + remote);
-    receive({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId: 6 } }, worker);
+    const second = challenges.at(-1);
+    second.port.reply({ type: 'WORKSPACE_READY', url: second.message.url });
+    assert.equal(posts.some((entry) => entry.line?.lineId === 'private'), false);
+    receive({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId: 6 } });
     assert.equal(node('vn-captions-list').children.length, 3);
-    receive({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId } }, worker);
+    receive({ type: 'MEET_CAPTIONS_CLEARED', callStatus: { windowId } });
     assert.equal(node('vn-captions-list').children.length, 0);
   });
 

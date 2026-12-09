@@ -64,22 +64,27 @@
 
     const lastCaption = candidates.at(-1);
     const lines = candidates.slice(-30).map((element) => {
-      let row = overlay && !element.matches(platform.text) ? element : element.parentElement;
+      let row = element;
       let author = null;
-      while (row && row !== region) {
+      while (row && (row !== region || candidates.length === 1)) {
         const names = [...row.querySelectorAll(platform.name)].filter(isVisible);
         if (names.length > 1) break;
         if (names.length === 1) {
           [author] = names;
           break;
         }
+        if (row === region) break;
         row = row.parentElement;
       }
       const namedSpeaker = readText(author);
       const inferred = overlay && element === lastCaption && platform.activeSpeaker && readText(firstVisible(platform.activeSpeaker));
-      const text = readText(element);
-      const spoken = author && element.contains(author) && text.startsWith(namedSpeaker)
-        ? text.slice(namedSpeaker.length).replace(/^[:\s]+/, '') : text;
+      let spoken = readText(element);
+      if (author && element.contains(author)) {
+        const caption = element.cloneNode(true);
+        const names = [...element.querySelectorAll(platform.name)];
+        caption.querySelectorAll(platform.name)[names.indexOf(author)]?.remove();
+        spoken = readText(caption).replace(/^[:\s]+/, '');
+      }
       return { element, speaker: namedSpeaker || inferred || 'Speaker', inferred: !namedSpeaker, overlay: Boolean(overlay), text: spoken };
     }).filter(({ text }) => text);
 

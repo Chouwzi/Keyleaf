@@ -16,7 +16,7 @@ bun run --cwd web-canvas dev
 > **Note (Windows only):** `scripts/env-setup.ps1` is an optional Windows-only helper for Android JDK/SDK and `D:\Caches\` relocation; it is **not** required to run the web workspace or Chrome extension tests.
 
 ### 2. Load the Unpacked Extension in Chrome
-1. Open Google Chrome (or Edge / Brave) and go to `chrome://extensions`.
+1. Open Chrome 140 or newer, or Edge / Brave based on Chromium 140 or newer, and go to `chrome://extensions`.
 2. Turn on **Developer mode** in the top-right corner.
 3. Click **Load unpacked** and select the `chrome-extension` folder in your Keyleaf repository.
 
@@ -25,7 +25,7 @@ bun run --cwd web-canvas dev
 2. Open Keyleaf from Chrome's toolbar. In Google Meet, **Take Notes** in the meeting also opens it.
 3. Turn on live captions in your meeting. In Zoom Web, **View Full Transcript** provides speaker names when available. The side panel uses a generic speaker label when the meeting does not expose a name.
 4. To read and copy captions without opening the workspace or using a microphone, choose **Workspace settings → Captions Only**.
-5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed address with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. If the hosted site blocks embedding, use **Open in Tab** to open it separately.
+5. The workspace address defaults to `http://127.0.0.1:5173`. Use **Workspace settings → Save Address** for a different local port or a trusted HTTPS Keyleaf deployment. Confirm the displayed address with **Trust This Address** on each device before it receives captions or can request recording access. Clear the field and save to return to the default. The web workspace must confirm the connection before it receives meeting events. Use **Open in Tab** for PDF printing or if the site blocks embedding.
 
 ---
 
@@ -41,7 +41,7 @@ bun run --cwd web-canvas dev
 > **Lưu ý (chỉ dành cho Windows):** `scripts/env-setup.ps1` là công cụ tùy chọn trên Windows để cấu hình JDK/Android SDK và thư mục cache; bạn **không** cần chạy tập lệnh này khi phát triển giao diện web hoặc kiểm thử tiện ích Chrome.
 
 ### 2. Cài đặt tiện ích vào Chrome
-1. Mở trình duyệt Chrome (hoặc Edge / Brave) và truy cập `chrome://extensions`.
+1. Mở Chrome từ phiên bản 140, hoặc Edge / Brave dựa trên Chromium từ bản 140, và truy cập `chrome://extensions`.
 2. Bật công tắc **Developer mode** (**Chế độ dành cho nhà phát triển**) ở góc trên bên phải.
 3. Nhấn **Load unpacked** (**Tải tiện ích đã giải nén**) và chọn thư mục `chrome-extension` trong dự án Keyleaf.
 
@@ -50,7 +50,7 @@ bun run --cwd web-canvas dev
 2. Nhấn biểu tượng Keyleaf trên Chrome. Trong Google Meet, có thể dùng nút **Take Notes** trong cuộc họp.
 3. Bật phụ đề trực tiếp trên nền tảng họp. Với Zoom Web, **View Full Transcript** thường cung cấp tên người nói đầy đủ hơn.
 4. Chọn **Workspace settings → Captions Only** để xem và sao chép phụ đề mà không mở trang ghi chú hay dùng micro.
-5. Keyleaf dùng `http://127.0.0.1:5173` theo mặc định. Khi đổi địa chỉ trong **Workspace settings**, kiểm tra địa chỉ hiển thị và chọn **Trust This Address** trên từng thiết bị trước khi gửi phụ đề. Xóa ô địa chỉ rồi lưu để quay lại mặc định.
+5. Keyleaf dùng `http://127.0.0.1:5173` theo mặc định. Khi đổi địa chỉ trong **Workspace settings**, kiểm tra địa chỉ hiển thị và chọn **Trust This Address** trên từng thiết bị trước khi gửi phụ đề. Xóa ô địa chỉ rồi lưu để quay lại mặc định. Trang web cần xác nhận kết nối trước khi nhận phụ đề. Chọn **Open in Tab** để in PDF hoặc khi trang web chặn mở trong tiện ích.
 
 ---
 

@@ -80,7 +80,7 @@
             type="button"
             id="vn-open-tab-btn"
             class="vn-sp-secondary-btn vn-sp-compact-btn"
-            aria-label="Open Keyleaf in a browser tab"
+            aria-label="Open Keyleaf in a browser tab" title="Open the workspace in a browser tab to print a PDF"
           >
             Open in Tab
           </button>
@@ -91,7 +91,7 @@
         <summary>Workspace settings</summary>
         <form id="vn-workspace-settings" hidden>
           <label for="vn-workspace-url">Keyleaf web address</label>
-          <input id="vn-workspace-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" />
+          <input id="vn-workspace-url" type="url" maxlength="2048" inputmode="url" autocomplete="off" spellcheck="false" />
           <div class="vn-sp-settings-actions">
             <button type="submit" class="vn-sp-secondary-btn">Save Address</button>
             <button type="button" id="vn-captions-only-btn" class="vn-sp-secondary-btn" aria-pressed="false">Captions Only</button>
@@ -101,6 +101,7 @@
       </details>
 
       <p id="vn-workspace-origin" class="vn-sp-workspace-origin" hidden></p>
+      <p id="vn-workspace-connection" class="vn-sp-workspace-origin" role="status" hidden>Live captions stay here until the workspace connects.</p>
       <main class="vn-sp-stage" id="vn-workspace-stage">
         <iframe
           id="vn-workspace-frame"
@@ -199,6 +200,7 @@
       </section>
     </div>
 
+    <script src="workspace-config.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>
