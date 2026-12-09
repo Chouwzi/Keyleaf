@@ -1108,39 +1108,21 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     }
   });
 
-  it('DR-08: EditFormattingBar disables Increase indent when multi-item selection spans an intermediate depth-6 nested subtree', () => {
+  const mountListIndentFixture = (id: string, lines: string[]) => {
     const editorHost = document.createElement('div');
     document.body.appendChild(editorHost);
     const editor = createLivingEditor({
       element: editorHost,
-      blocks: [
-        makeBlock({
-          id: 'b_multi_depth',
-          type: 'bullet',
-          contentMd: [
-            '- Anchor Top',
-            '- Start Shallow',
-            '- Middle Deep',
-            '  - D2',
-            '    - D3',
-            '      - D4',
-            '        - D5',
-            '          - D6',
-            '- End Shallow',
-          ].join('\n'),
-        }),
-      ],
+      blocks: [makeBlock({ id, type: 'bullet', contentMd: lines.join('\n') })],
       editable: true,
       onSeekAudio: vi.fn(),
     });
-
     const barHost = document.createElement('div');
     document.body.appendChild(barHost);
     const barRoot = createRoot(barHost);
     act(() => {
       barRoot.render(<EditFormattingBar editor={editor} />);
     });
-
     const findTextPos = (needle: string): number => {
       let found = -1;
       editor.state.doc.descendants((node, pos) => {
@@ -1153,101 +1135,68 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       });
       return found;
     };
+    const selectRange = (startNeedle: string, endNeedle: string) => {
+      const from = findTextPos(startNeedle);
+      const to = findTextPos(endNeedle);
+      expect(from).toBeGreaterThan(0);
+      expect(to).toBeGreaterThan(from);
+      act(() => {
+        editor.commands.setTextSelection({ from, to });
+      });
+    };
+    const button = (label: string) =>
+      barHost.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
+    const cleanup = () => {
+      act(() => {
+        barRoot.unmount();
+      });
+      barHost.remove();
+      editor.destroy();
+      editorHost.remove();
+    };
+    return { selectRange, button, cleanup };
+  };
 
-    const startPos = findTextPos('Start Shallow');
-    const endPos = findTextPos('End Shallow');
-    expect(startPos).toBeGreaterThan(0);
-    expect(endPos).toBeGreaterThan(startPos);
-
-    act(() => {
-      editor.commands.setTextSelection({ from: startPos, to: endPos });
-    });
-
-    const indentBtn = barHost.querySelector(
-      'button[aria-label="Increase indent"]',
-    ) as HTMLButtonElement;
-    // Endpoints are depth 1, but intermediate item "Middle Deep" reaches depth 6 -> sinking would hit depth 7
-    expect(indentBtn.disabled).toBe(true);
-
-    act(() => {
-      barRoot.unmount();
-    });
-    barHost.remove();
-    editor.destroy();
-    editorHost.remove();
+  it('DR-08: EditFormattingBar disables Increase indent when multi-item selection spans an intermediate depth-6 nested subtree', () => {
+    const fixture = mountListIndentFixture('b_multi_depth', [
+      '- Anchor Top',
+      '- Start Shallow',
+      '- Middle Deep',
+      '  - D2',
+      '    - D3',
+      '      - D4',
+      '        - D5',
+      '          - D6',
+      '- End Shallow',
+    ]);
+    try {
+      fixture.selectRange('Start Shallow', 'End Shallow');
+      // Endpoints are depth 1, but intermediate item "Middle Deep" reaches depth 6 -> sinking would hit depth 7
+      expect(fixture.button('Increase indent').disabled).toBe(true);
+    } finally {
+      fixture.cleanup();
+    }
   });
 
   it('DR2-02: EditFormattingBar keeps outdent and indent enabled for multi-item depth-2 sibling selection even when parent has an unselected depth-6 sibling', () => {
-    const editorHost = document.createElement('div');
-    document.body.appendChild(editorHost);
-    const editor = createLivingEditor({
-      element: editorHost,
-      blocks: [
-        makeBlock({
-          id: 'b_nested_siblings',
-          type: 'bullet',
-          contentMd: [
-            '- Parent',
-            '  - Child A',
-            '  - Child B',
-            '  - Child C',
-            '  - Unselected Deep',
-            '    - D3',
-            '      - D4',
-            '        - D5',
-            '          - D6',
-          ].join('\n'),
-        }),
-      ],
-      editable: true,
-      onSeekAudio: vi.fn(),
-    });
-
-    const barHost = document.createElement('div');
-    document.body.appendChild(barHost);
-    const barRoot = createRoot(barHost);
-    act(() => {
-      barRoot.render(<EditFormattingBar editor={editor} />);
-    });
-
-    const findTextPos = (needle: string): number => {
-      let found = -1;
-      editor.state.doc.descendants((node, pos) => {
-        if (found !== -1) return false;
-        if (node.isText && node.text?.includes(needle)) {
-          found = pos + 1;
-          return false;
-        }
-        return true;
-      });
-      return found;
-    };
-
-    const startPos = findTextPos('Child B');
-    const endPos = findTextPos('Child C');
-    expect(startPos).toBeGreaterThan(0);
-    expect(endPos).toBeGreaterThan(startPos);
-
-    act(() => {
-      editor.commands.setTextSelection({ from: startPos, to: endPos });
-    });
-
-    const outdentBtn = barHost.querySelector(
-      'button[aria-label="Decrease indent"]',
-    ) as HTMLButtonElement;
-    const indentBtn = barHost.querySelector(
-      'button[aria-label="Increase indent"]',
-    ) as HTMLButtonElement;
-
-    // Both Child B and Child C are at depth 2 with no depth-6 children; enclosing Parent must NOT disable outdent or indent!
-    expect(outdentBtn.disabled).toBe(false);
-    expect(indentBtn.disabled).toBe(false);
-
-    act(() => {
-      barRoot.unmount();
-    });
-    barHost.remove();
-    editor.destroy();
-    editorHost.remove();
+    const fixture = mountListIndentFixture('b_nested_siblings', [
+      '- Parent',
+      '  - Child A',
+      '  - Child B',
+      '  - Child C',
+      '  - Unselected Deep',
+      '    - D3',
+      '      - D4',
+      '        - D5',
+      '          - D6',
+    ]);
+    try {
+      fixture.selectRange('Child B', 'Child C');
+      // Both Child B and Child C are at depth 2 with no depth-6 children; enclosing Parent must NOT disable outdent or indent!
+      expect(fixture.button('Decrease indent').disabled).toBe(false);
+      expect(fixture.button('Increase indent').disabled).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
   });
 });

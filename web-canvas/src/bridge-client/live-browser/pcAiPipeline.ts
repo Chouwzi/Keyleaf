@@ -1559,33 +1559,53 @@ export function applySanitizedOpsToBlocks(
     }
   };
   const resolveRefId = (id: string): string => tempIdToRealId.get(id) ?? id;
+  const createBlock = (
+    spec: Pick<
+      NoteBlock,
+      'type' | 'contentMd' | 'codeLang' | 'calloutKind' | 'audioStartMs' | 'audioEndMs' | 'status'
+    >,
+    sortKey: string,
+    tempId?: string,
+  ): NoteBlock => {
+    const created: NoteBlock = {
+      id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      lectureId,
+      sortKey,
+      type: spec.type,
+      contentMd: spec.contentMd,
+      codeLang: spec.codeLang,
+      calloutKind: spec.calloutKind,
+      audioStartMs: spec.audioStartMs,
+      audioEndMs: spec.audioEndMs,
+      status: spec.status,
+      supersededBy: null,
+      revision: nextRev,
+      updatedAt: now,
+    };
+    bindTempId(tempId, created.id);
+    return created;
+  };
+  const appendCreatedBlock = (
+    spec: Pick<
+      NoteBlock,
+      'type' | 'contentMd' | 'codeLang' | 'calloutKind' | 'audioStartMs' | 'audioEndMs' | 'status'
+    >,
+    tempId?: string,
+  ): void => {
+    const lastKey = blocks[blocks.length - 1]?.sortKey ?? null;
+    const created = createBlock(spec, nextFractionalSortKey(lastKey), tempId);
+    const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
+    blocks.push(created);
+    mutations.push({
+      type: 'insert',
+      block: created,
+      afterBlockId: prevActive?.id ?? null,
+    });
+  };
 
   for (const op of ops) {
     if (op.kind === 'append') {
-      const lastKey = blocks[blocks.length - 1]?.sortKey ?? null;
-      const created: NoteBlock = {
-        id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
-        lectureId,
-        sortKey: nextFractionalSortKey(lastKey),
-        type: op.type,
-        contentMd: op.contentMd,
-        codeLang: op.codeLang,
-        calloutKind: op.calloutKind,
-        audioStartMs: op.audioStartMs,
-        audioEndMs: op.audioEndMs,
-        status: op.status,
-        supersededBy: null,
-        revision: nextRev,
-        updatedAt: now,
-      };
-      bindTempId(op.tempId, created.id);
-      const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
-      blocks.push(created);
-      mutations.push({
-        type: 'insert',
-        block: created,
-        afterBlockId: prevActive?.id ?? null,
-      });
+      appendCreatedBlock(op, op.tempId);
     } else if (op.kind === 'insert_after') {
       const resolvedAfterId = resolveRefId(op.afterBlockId);
       const idx = blocks.findIndex((b) => b.id === resolvedAfterId);
@@ -1602,22 +1622,7 @@ export function applySanitizedOpsToBlocks(
       const sortKey = afterBlock
         ? betweenSortKey(afterBlock.sortKey, nextStrictlyGreater?.sortKey ?? null)
         : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
-      const created: NoteBlock = {
-        id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
-        lectureId,
-        sortKey,
-        type: op.type,
-        contentMd: op.contentMd,
-        codeLang: op.codeLang,
-        calloutKind: op.calloutKind,
-        audioStartMs: op.audioStartMs,
-        audioEndMs: op.audioEndMs,
-        status: op.status,
-        supersededBy: null,
-        revision: nextRev,
-        updatedAt: now,
-      };
-      bindTempId(op.tempId, created.id);
+      const created = createBlock(op, sortKey, op.tempId);
       if (idx >= 0) {
         blocks.splice(idx + 1, 0, created);
       } else {
@@ -1632,30 +1637,7 @@ export function applySanitizedOpsToBlocks(
       const resolvedBeforeId = resolveRefId(op.beforeBlockId);
       const idx = blocks.findIndex((b) => b.id === resolvedBeforeId);
       if (idx < 0) {
-        const lastKey = blocks[blocks.length - 1]?.sortKey ?? null;
-        const created: NoteBlock = {
-          id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
-          lectureId,
-          sortKey: nextFractionalSortKey(lastKey),
-          type: op.type,
-          contentMd: op.contentMd,
-          codeLang: op.codeLang,
-          calloutKind: op.calloutKind,
-          audioStartMs: op.audioStartMs,
-          audioEndMs: op.audioEndMs,
-          status: op.status,
-          supersededBy: null,
-          revision: nextRev,
-          updatedAt: now,
-        };
-        bindTempId(op.tempId, created.id);
-        const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
-        blocks.push(created);
-        mutations.push({
-          type: 'insert',
-          block: created,
-          afterBlockId: prevActive?.id ?? null,
-        });
+        appendCreatedBlock(op, op.tempId);
         continue;
       }
 
@@ -1678,22 +1660,7 @@ export function applySanitizedOpsToBlocks(
         prevActive && strictLeftIdx >= 0
           ? betweenSortKey(blocks[strictLeftIdx]!.sortKey, targetSortKey)
           : betweenSortKey(null, blocks[0]!.sortKey);
-      const created: NoteBlock = {
-        id: `blk_${now}_${Math.random().toString(36).slice(2, 7)}`,
-        lectureId,
-        sortKey,
-        type: op.type,
-        contentMd: op.contentMd,
-        codeLang: op.codeLang,
-        calloutKind: op.calloutKind,
-        audioStartMs: op.audioStartMs,
-        audioEndMs: op.audioEndMs,
-        status: op.status,
-        supersededBy: null,
-        revision: nextRev,
-        updatedAt: now,
-      };
-      bindTempId(op.tempId, created.id);
+      const created = createBlock(op, sortKey, op.tempId);
       const splicePos = prevActive && strictLeftIdx >= 0 ? strictLeftIdx + 1 : 0;
       let deltaAfterActive: NoteBlock | null = null;
       for (let i = splicePos - 1; i >= 0; i -= 1) {
