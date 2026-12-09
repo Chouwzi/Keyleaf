@@ -57,6 +57,7 @@ import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { STUDY_RECAP_PROMPT } from './StudyRecapPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
@@ -719,6 +720,21 @@ function WorkspaceShellInner() {
       }
     },
     [doc, pushToast, runtime],
+  );
+
+  const [studyRecapBuilding, setStudyRecapBuilding] = useState(false);
+
+  const handleBuildStudyRecap = useCallback(
+    async (lectureId: string): Promise<QaTurn[]> => {
+      if (studyRecapBuilding) return runtime.read().document.qaTurns;
+      setStudyRecapBuilding(true);
+      try {
+        return await handleAskQuestion(lectureId, STUDY_RECAP_PROMPT);
+      } finally {
+        setStudyRecapBuilding(false);
+      }
+    },
+    [handleAskQuestion, runtime, studyRecapBuilding],
   );
 
   const handleUndoQaEdit = useCallback(
@@ -1814,6 +1830,8 @@ function WorkspaceShellInner() {
                 onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
                 onClearQa={supportsLectureQa ? handleClearQa : undefined}
                 onSelectCitation={handleSelectCitation}
+                onBuildStudyRecap={supportsLectureQa ? handleBuildStudyRecap : undefined}
+                studyRecapBuilding={studyRecapBuilding}
               />
             ) : null}
           </div>
@@ -1866,6 +1884,9 @@ function WorkspaceShellInner() {
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
             lecture={activeLecture}
             blocks={doc.state.blocks}
+            studyRecapEnabled={activeLecture.status === 'COMPLETED'}
+            onBuildStudyRecap={handleBuildStudyRecap}
+            studyRecapBuilding={studyRecapBuilding}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}

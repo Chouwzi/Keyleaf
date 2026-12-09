@@ -15,6 +15,7 @@ import {
 } from '../shared/noteFormatting';
 import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+import { isStudyRecapPrompt, StudyRecapPanel } from './StudyRecapPanel';
 
 const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }> = [
   {
@@ -54,6 +55,10 @@ export interface LectureAssistantPanelProps {
   onUndoEdit?: (lectureId: string, actionId: string) => boolean;
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  /** When true, the panel exposes the post-lecture study recap (issue #53). */
+  studyRecapEnabled?: boolean;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
   streamState?: QaStreamState | null;
   queuedQuestion?: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
@@ -477,6 +482,9 @@ export function LectureAssistantPanel({
   onQueuedQuestionConsumed,
   lecture = null,
   blocks = [],
+  studyRecapEnabled = false,
+  onBuildStudyRecap,
+  studyRecapBuilding = false,
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
@@ -556,6 +564,13 @@ export function LectureAssistantPanel({
 
   const hasMessages = turns.length > 0 || pendingQuestion !== null;
 
+  // The recap token is an internal trigger; hide it from the visible chat so the
+  // student only sees the recap itself, never a machine string.
+  const visibleTurns = useMemo(
+    () => turns.filter((turn) => !(turn.role === 'user' && isStudyRecapPrompt(turn.contentMd))),
+    [turns],
+  );
+
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col', className)}>
       {turns.length > 0 ? (
@@ -618,7 +633,7 @@ export function LectureAssistantPanel({
           </div>
         ) : (
           <>
-            {turns.map((turn) =>
+            {visibleTurns.map((turn) =>
               turn.role === 'user' ? (
                 <div
                   key={turn.id}
@@ -752,6 +767,19 @@ export function LectureAssistantPanel({
           </>
         )}
       </div>
+
+      {studyRecapEnabled ? (
+        <StudyRecapPanel
+          lecture={lecture}
+          blocks={blocks}
+          isBuilding={studyRecapBuilding}
+          onBuild={() => {
+            if (!onBuildStudyRecap) return;
+            void onBuildStudyRecap(lectureId);
+          }}
+          onSelectCitation={onSelectCitation}
+        />
+      ) : null}
 
       {errorText ? (
         <p

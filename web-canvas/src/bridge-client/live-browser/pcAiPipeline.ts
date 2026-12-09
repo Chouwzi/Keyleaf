@@ -122,6 +122,33 @@ export const MEETING_DISCUSSION_TEMPLATE = [
   '  - End with "Còn ý kiến trái chiều": the points where the room still disagrees, attributed to whoever raised them when the speaker is known.',
 ].join('\n');
 
+/**
+ * The heading a post-lecture study recap is anchored to, followed by the three
+ * sub-sections a student needs the moment a class ends. The app parses these
+ * exact headings back out of the finished note, so they must stay in sync with
+ * noteFormatting's parseStudyRecapFromBlocks.
+ */
+export const STUDY_RECAP_HEADING = 'Ôn tập sau giờ giảng';
+export const STUDY_RECAP_MISSED_HEADING = 'Chưa hiểu — cần giải thích';
+export const STUDY_RECAP_EXAM_HEADING = 'Ý dễ ra thi';
+export const STUDY_RECAP_QUESTIONS_HEADING = 'Câu hỏi cho giảng viên';
+
+/**
+ * The directive that turns a normal tutor turn into a post-lecture recap
+ * generation. The model appends a compact three-part framework, reusing the
+ * "Chưa hiểu" / "Exam Hint" marks the student dropped during the lecture (see
+ * issue #49) whenever they exist, and keeping the recording moment next to
+ * every explanation so the student can tap back to the exact spot.
+ */
+export const STUDY_RECAP_DIRECTIVE = [
+  `You are asked to build the post-lecture study recap. Append a concise framework at the end of the notes and nothing else (no answer prose outside the JSON):`,
+  `  1. Heading h2: "${STUDY_RECAP_HEADING}".`,
+  `  2. Under it, h3 "${STUDY_RECAP_MISSED_HEADING}": one bullet per segment the student may have missed — segments marked "Need Review"/"Chưa hiểu" (also "Missed"), plus any concept that was rushed or left unexplained. For each bullet: "[MM:SS] short restatement — explanation in 2-3 Vietnamese sentences". Reuse the bookmark's [MM:SS] when it exists, otherwise the closest note timestamp.`,
+  `  3. h3 "${STUDY_RECAP_EXAM_HEADING}": one bullet per point the lecturer repeated or stressed (exam_tip callouts, ==highlight==, repeated phrases) that is likely to appear in an exam; separate these from off-topic chatter, and give each a [MM:SS].`,
+  `  4. h3 "${STUDY_RECAP_QUESTIONS_HEADING}": exactly 2-3 numbered questions the student can ask the lecturer or TA, each grounded in this session, no timestamps needed.`,
+  `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
+].join('\n');
+
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,

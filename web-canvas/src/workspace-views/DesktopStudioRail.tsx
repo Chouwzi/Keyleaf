@@ -110,6 +110,8 @@ export type DesktopStudioRailProps = Readonly<{
   onUndoQaEdit?: (lectureId: string, actionId: string) => boolean;
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
 }>;
 
 function StudioVoiceMonitor({
@@ -360,6 +362,8 @@ export function DesktopStudioRail({
   onUndoQaEdit,
   onClearQa,
   onSelectCitation,
+  onBuildStudyRecap,
+  studyRecapBuilding = false,
 }: DesktopStudioRailProps) {
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
@@ -641,6 +645,9 @@ export function DesktopStudioRail({
                 onQueuedQuestionConsumed={onQueuedQuestionConsumed}
                 lecture={activeLecture}
                 blocks={blocks}
+                studyRecapEnabled={activeLecture.status === 'COMPLETED'}
+                onBuildStudyRecap={onBuildStudyRecap}
+                studyRecapBuilding={studyRecapBuilding}
               />
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-2 px-3 py-6 text-center">

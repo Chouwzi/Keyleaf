@@ -15,6 +15,7 @@ import type { AskStreamEvent } from './pcAiClient';
 import {
   applySanitizedOpsToBlocks,
   parseAiPatchJson,
+  STUDY_RECAP_DIRECTIVE,
   type PcAiClientLike,
   sanitizeAiOps,
 } from './pcAiPipeline';
@@ -154,6 +155,25 @@ export function isVisualEditRequest(question: string): boolean {
   return VISUAL_EDIT_ASCII_RE.test(normalized) || VISUAL_EDIT_VI_RE.test(normalized);
 }
 
+/**
+ * The exact prompt the panel sends when the student presses "Build study
+ * recap". It is a stable token so the tutor can swap in the recap directive
+ * instead of answering it as an ordinary question. Never surfaced to users.
+ */
+export const STUDY_RECAP_QUESTION = '[STUDY_RECAP]';
+
+export function isStudyRecapRequest(question: string): boolean {
+  return question.trim() === STUDY_RECAP_QUESTION;
+}
+
+const STUDY_RECAP_USER_INSTRUCTION = [
+  'Tạo khung ôn tập sau giờ giảng cho buổi học này và chèn vào CUỐI bài ghi chú, đúng 3 mục theo hướng dẫn hệ thống:',
+  '- Giải thích ngắn 2-3 câu cho từng đoạn đánh dấu "Chưa hiểu" (kèm mốc [MM:SS] để nghe lại);',
+  '- Các ý giảng viên nhấn mạnh hoặc nhắc lặp lại, dễ ra thi, tách khỏi chuyện ngoài lề;',
+  '- 2-3 câu hỏi cụ thể để sinh viên hỏi lại giảng viên hoặc trợ giảng.',
+  'Giữ nguyên chính tả thuật ngữ chuyên ngành và từ tiếng Anh đã được cung cấp. Trả về JSON với các ops insert_after (after_id là khối cuối cùng trong ghi chú).',
+].join('\n');
+
 export function formatCitationTimestamp(ms: number): string {
   const safeSeconds = Math.max(0, Math.floor(ms / 1000));
   const hours = Math.floor(safeSeconds / 3600);
@@ -257,6 +277,7 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
     '',
     'Captured session notes:',
     notesSection,
+    ...(isStudyRecapRequest(ctx.question) ? ['', STUDY_RECAP_DIRECTIVE] : []),
   ]
     .filter((line, idx, arr) => line !== '' || arr[idx - 1] !== '')
     .join('\n');
@@ -268,6 +289,11 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
     if (turnBody) messages.push({ role: turn.role, content: turnBody });
   }
   const trimmedQuestion = ctx.question.trim();
+  // A recap request carries a stable token; expand it to the full instruction so
+  // the model never sees the placeholder, and never store the token as a turn.
+  const effectiveQuestion = isStudyRecapRequest(trimmedQuestion)
+    ? STUDY_RECAP_USER_INSTRUCTION
+    : trimmedQuestion;
   // Place volatile live speech in the latest user turn (never messages[0]) so prefix cache stays hot
   const userContent =
     cleanedRecentSpeech.length > 0
@@ -275,9 +301,9 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
           'Recent spoken lines:',
           ...cleanedRecentSpeech.map((line) => `- ${line}`),
           '',
-          trimmedQuestion,
+          effectiveQuestion,
         ].join('\n')
-      : trimmedQuestion;
+      : effectiveQuestion;
   messages.push({ role: 'user', content: userContent });
   return { messages, readOnlyVisualIds };
 }
