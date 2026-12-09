@@ -341,7 +341,7 @@ export function LivingEditor({
     extensions: buildLivingEditorExtensions({
       onSeekAudio: (ms) => {
         if (lectureIdRef.current) {
-          onSeekRef.current(lectureIdRef.current, ms);
+          onSeekRef.current(lectureIdRef.current, Math.max(0, ms - 2_000));
         }
       },
       getTheme: () => themeRef.current,

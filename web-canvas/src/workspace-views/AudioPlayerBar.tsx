@@ -21,6 +21,8 @@ export type AudioPlayerBarProps = Readonly<{
 }>;
 
 const SPEED_OPTIONS = [
+  { value: '0.5', label: '0.5x' },
+  { value: '0.75', label: '0.75x' },
   { value: '1', label: '1.0x' },
   { value: '1.25', label: '1.25x' },
   { value: '1.5', label: '1.5x' },
@@ -111,6 +113,10 @@ export function AudioPlayerBar({
           <Icon name={playback.isPlaying ? 'pause' : 'play'} size={14} />
         </span>
       </button>
+
+      <CustomButton variant="icon" visualSize="sm" aria-label="Rewind 5 seconds" onClick={() => onSeek(lectureId, Math.max(0, position - 5_000))}>
+        <span className="text-[11px] font-semibold">−5</span>
+      </CustomButton>
 
       {!isCompact ? (
         <span
