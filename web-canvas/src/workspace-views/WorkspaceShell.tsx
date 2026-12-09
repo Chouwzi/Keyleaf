@@ -1235,6 +1235,23 @@ function WorkspaceShellInner() {
   const showDesktopInspector =
     isWide && (activeLecture !== null || doc.state.courses.length > 0);
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
+  const handleQuickMark = useCallback((kind: QuickMarkKind) => {
+    const lectureId = capture.state.lectureId;
+    if (!lectureId) return;
+    const labels = {
+      'key-point': 'Key Point',
+      'need-review': 'Need Review',
+      'exam-hint': 'Exam Hint',
+      'follow-up': 'Follow-Up',
+    };
+    void doc.createBlock({
+      lectureId,
+      afterBlockId: doc.state.blocks.at(-1)?.id ?? null,
+      type: 'callout',
+      calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
+      contentMd: `${labels[kind]} · ${formatTimestampMs(captureTelemetry?.elapsedMs ?? 0)}`,
+    });
+  }, [capture.state.lectureId, captureTelemetry?.elapsedMs, doc]);
 
   const renderDesktopMetaBar = () => (
     <LectureHeader
@@ -1276,18 +1293,7 @@ function WorkspaceShellInner() {
       onOpenAsk={() => setAskDialogOpen(true)}
       onExport={handleExportMarkdown}
       onClearExportResult={() => setExportResult(null)}
-      onQuickMark={(kind: QuickMarkKind) => {
-        const lectureId = capture.state.lectureId;
-        if (!lectureId) return;
-        const labels = { 'key-point': 'Key Point', 'need-review': 'Need Review', 'exam-hint': 'Exam Hint', 'follow-up': 'Follow-Up' };
-        void doc.createBlock({
-          lectureId,
-          afterBlockId: doc.state.blocks.at(-1)?.id ?? null,
-          type: 'callout',
-          calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
-          contentMd: `${labels[kind]} · ${formatTimestampMs(captureTelemetry?.elapsedMs ?? 0)}`,
-        });
-      }}
+      onQuickMark={handleQuickMark}
     />
   );
 
@@ -1776,18 +1782,7 @@ function WorkspaceShellInner() {
                   }}
                   onExport={handleExportMarkdown}
                   onOpenExportModal={() => setExportModalOpen(true)}
-                  onQuickMark={(kind) => {
-                    const lectureId = capture.state.lectureId;
-                    if (!lectureId) return;
-                    const labels = { 'key-point': 'Key Point', 'need-review': 'Need Review', 'exam-hint': 'Exam Hint', 'follow-up': 'Follow-Up' };
-                    void doc.createBlock({
-                      lectureId,
-                      afterBlockId: doc.state.blocks.at(-1)?.id ?? null,
-                      type: 'callout',
-                      calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
-                      contentMd: `${labels[kind]} · ${formatTimestampMs(captureTelemetry?.elapsedMs ?? 0)}`,
-                    });
-                  }}
+                  onQuickMark={handleQuickMark}
                 />
               ) : null}
             </div>
