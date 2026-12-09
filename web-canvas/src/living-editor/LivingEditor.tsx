@@ -372,6 +372,8 @@ export function LivingEditor({
   applyPendingHydrateSyncRef.current = (targetEditor) => {
     if (
       !pendingHydrateSyncRef.current ||
+      modeRef.current !== 'live' ||
+      hydratedLectureRef.current !== lectureIdRef.current ||
       isCapturingRef.current ||
       isComposingRef.current ||
       targetEditor.view.composing
@@ -507,14 +509,22 @@ export function LivingEditor({
     const isEditing = mode === 'edit' || isCapturing;
     if (!isEditing) {
       editSync.flushAll(editor);
+      if (isComposingRef.current || editor.view.composing) {
+        pendingCompositionEndedBlockRef.current =
+          composingBlockIdRef.current ?? resolveSelectionBlockId(editor) ?? undefined;
+        isComposingRef.current = false;
+        composingBlockIdRef.current = null;
+        scheduleFlushDeferredPatchesRef.current?.(
+          DEFERRED_COMPOSITION_FLUSH_RETRIES,
+          editor.view.composing,
+        );
+      }
       if (mode === 'live' && pendingHydrateSyncRef.current) {
         applyPendingHydrateSyncRef.current?.(editor);
       } else if (
         !pendingHydrateSyncRef.current &&
         (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current)
       ) {
-        isComposingRef.current = false;
-        composingBlockIdRef.current = null;
         if (deferredCompositionPatchesRef.current.length > 0) {
           scheduleFlushDeferredPatchesRef.current?.(
             DEFERRED_COMPOSITION_FLUSH_RETRIES,
@@ -593,6 +603,25 @@ export function LivingEditor({
   // Hydrate full document ONLY on lectureId or hydrateGeneration changes (never during/after ApplyPatchOps)
   useEffect(() => {
     if (!editor) return;
+    const replaceLiveContent = () => {
+      pendingHydrateSyncRef.current = false;
+      diffEngineRef.current?.dispose();
+      editSync.clearRetracting();
+      editSync.clearPendingEdits();
+      pendingReplacementsRef.current.clear();
+      retractedSlotRef.current.clear();
+      pendingDeferredInsertsRef.current.clear();
+      replacedDeferredRef.current.clear();
+      isComposingRef.current = false;
+      composingBlockIdRef.current = null;
+      clearDeferredCompositionPatches();
+      editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
+      if (restoreAnchorBlockId || hasHighlightedTarget) {
+        scrollAnchorRef.current?.refreshObservedBlocks();
+      } else {
+        scrollAnchorRef.current?.notifyContentMutated(true);
+      }
+    };
     const sig = computeBlocksSignature(lectureId, blocks);
     const hasHighlightedTarget = Boolean(
       highlightedBlockId && blocks.some((b) => b.id === highlightedBlockId),
@@ -668,23 +697,7 @@ export function LivingEditor({
       }
       blocksSignatureRef.current = sig;
       if (modeRef.current === 'live' && !isCapturingRef.current) {
-        pendingHydrateSyncRef.current = false;
-        diffEngineRef.current?.dispose();
-        editSync.clearRetracting();
-        editSync.clearPendingEdits();
-        pendingReplacementsRef.current.clear();
-        retractedSlotRef.current.clear();
-        pendingDeferredInsertsRef.current.clear();
-        replacedDeferredRef.current.clear();
-        isComposingRef.current = false;
-        composingBlockIdRef.current = null;
-        clearDeferredCompositionPatches();
-        editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-        if (restoreAnchorBlockId || hasHighlightedTarget) {
-          scrollAnchorRef.current?.refreshObservedBlocks();
-        } else {
-          scrollAnchorRef.current?.notifyContentMutated(true);
-        }
+        replaceLiveContent();
       } else {
         pendingHydrateSyncRef.current = true;
         if (restoreAnchorBlockId || hasHighlightedTarget) {
@@ -699,23 +712,7 @@ export function LivingEditor({
     blocksSignatureRef.current = sig;
     appliedPatchRevisionsRef.current.clear();
     if (modeRef.current === 'live' && !isCapturingRef.current) {
-      pendingHydrateSyncRef.current = false;
-      diffEngineRef.current?.dispose();
-      editSync.clearRetracting();
-      editSync.clearPendingEdits();
-      pendingReplacementsRef.current.clear();
-      retractedSlotRef.current.clear();
-      pendingDeferredInsertsRef.current.clear();
-      replacedDeferredRef.current.clear();
-      isComposingRef.current = false;
-      composingBlockIdRef.current = null;
-      clearDeferredCompositionPatches();
-      editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-      if (restoreAnchorBlockId || hasHighlightedTarget) {
-        scrollAnchorRef.current?.refreshObservedBlocks();
-      } else {
-        scrollAnchorRef.current?.notifyContentMutated(true);
-      }
+      replaceLiveContent();
     } else {
       pendingHydrateSyncRef.current = true;
     }

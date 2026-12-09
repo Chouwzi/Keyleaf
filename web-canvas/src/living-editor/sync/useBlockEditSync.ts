@@ -396,7 +396,10 @@ export class BlockEditSyncController {
             return;
           }
         }
-        if (this.pendingCompositionEdits.size === 0) return;
+        if (this.pendingCompositionEdits.size === 0) {
+          for (const blockId of Array.from(this.pendingLockedIds)) this.lockBlockNode(ed, blockId);
+          return;
+        }
         const entries = Array.from(this.pendingCompositionEdits.values());
         this.pendingCompositionEdits.clear();
         for (const pending of entries) {
@@ -413,6 +416,9 @@ export class BlockEditSyncController {
             this.lockBlockNode(ed, payload.blockId);
             this.scheduleDebounce(ed, payload);
           }
+        }
+        if (!ed.view.composing) {
+          for (const blockId of Array.from(this.pendingLockedIds)) this.lockBlockNode(ed, blockId);
         }
       };
       attempt(4);
