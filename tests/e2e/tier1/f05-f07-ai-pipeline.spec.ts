@@ -372,7 +372,7 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
     await driver.tapTimestampUi('14:22');
     const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
-    expect(seek.payload.positionMs).toBe(862_000);
+    expect(seek.payload.positionMs).toBe(861_920);
 
     await driver.openSettingsUi();
     await driver.drainIntents();

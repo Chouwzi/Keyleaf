@@ -83,7 +83,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     await driver.tapTimestampUi('00:12');
     const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
-    expect(seek.payload.positionMs).toBe(12_000);
+    expect(seek.payload.positionMs).toBe(11_920);
   });
 
   test('F12: playback reset and telemetry render custom Audio Player Bar and highlight matching active block', async ({

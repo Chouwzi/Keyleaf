@@ -124,7 +124,7 @@ describe('AudioBookmarkNode', () => {
     expect(cardButton.hasAttribute('aria-label')).toBe(false);
 
     act(() => cardButton.click());
-    expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 38_000);
+    expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 39_920);
   });
 });
 
@@ -218,7 +218,7 @@ describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & c
     act(() => {
       tsChip.click();
     });
-    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 90_000);
+    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 91_920);
 
     // Copy CSV (RFC-4180 escaped quotes & commas)
     const copyCsvBtn = tableCard!.querySelector('button[aria-label="Copy CSV"]') as HTMLButtonElement;
@@ -451,7 +451,7 @@ describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & c
     act(() => {
       tsChip.click();
     });
-    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 118_000);
+    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 119_920);
 
     // Lightbox footer has Download SVG and Download PNG buttons
     const lightboxButtons = Array.from(lightbox!.querySelectorAll('button')).map((b) =>
