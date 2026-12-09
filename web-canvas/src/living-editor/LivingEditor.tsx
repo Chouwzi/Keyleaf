@@ -1199,7 +1199,7 @@ export function LivingEditor({
             setSlashMenuOpen(false);
           }}>{label}</button>)}
           <button type="button" role="menuitem" className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
-            editor.chain().focus().insertContent({ type: 'paragraph', content: [{ type: 'text', text: '- [ ] Task — Owner: — Due: —' }] }).run();
+            editor.chain().focus().insertContent({ type: 'paragraph', content: [{ type: 'text', text: '- [ ] Task — Owner: [name] — Due: [date]' }] }).run();
             setSlashMenuOpen(false);
           }}>Task</button>
         </div>

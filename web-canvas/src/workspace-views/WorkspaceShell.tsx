@@ -1689,7 +1689,9 @@ function WorkspaceShellInner() {
                       <TaskOverview
                         blocks={doc.state.blocks}
                         onToggle={(block, line) => {
-                          const nextLine = line.replace(/\[ \]/, '[x]');
+                          const nextLine = line.replace(/\[([ xX])\]/, (_match, state: string) =>
+                            state.trim() ? '[ ]' : '[x]',
+                          );
                           void doc.editBlock({
                             lectureId: block.lectureId,
                             blockId: block.id,
