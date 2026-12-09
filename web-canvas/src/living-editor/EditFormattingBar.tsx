@@ -108,7 +108,7 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
       if (node.type.name === 'listItem') {
         // Skip strictly enclosing ancestor listItems that wrap the entire selection (only evaluate selected/crossed items).
         if (pos < $from.pos && pos + node.nodeSize > $to.pos) {
-          return true;
+          return;
         }
         const itemDepth = countListItemAncestorsAt(editor.state.doc.resolve(pos + 1));
         if (itemDepth > 0) {
@@ -121,7 +121,6 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           }
         }
       }
-      return true;
     });
   }
   const canIndent =
