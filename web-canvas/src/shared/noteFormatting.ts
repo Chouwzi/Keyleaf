@@ -1852,15 +1852,24 @@ export interface MeetingDigest {
 
 // A digest heading is written as a heading block, so the leading `#` is already
 // implied by the block type and must not be required — the model often stores
-// just "Đã chốt" in an h2 block. Matching is done on normalized text instead of
-// a backtracking regex so a heading with odd spacing cannot cost O(N^2).
+// just "Đã chốt" in an h2 block.
 function digestHeadingKey(raw: string): MeetingDigestHeading | null {
-  const normalized = stripInlineFormatting(raw)
-    .replace(/^#{1,6}\s*/, '')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
+  // Bracketed timestamps/labels are dropped by a linear scan rather than a
+  // regex: `\[[^\]]*\]` is flagged as super-linear backtracking by the analyzer.
+  const stripped = stripInlineFormatting(raw).replace(/^#{1,6}\s*/, '');
+  let withoutBrackets = '';
+  let insideBracket = false;
+  for (const ch of stripped) {
+    if (ch === '[') {
+      insideBracket = true;
+    } else if (ch === ']') {
+      insideBracket = false;
+      withoutBrackets += ' ';
+    } else if (!insideBracket) {
+      withoutBrackets += ch;
+    }
+  }
+  const normalized = withoutBrackets.replace(/\s+/g, ' ').trim().toLowerCase();
   if (!normalized) return null;
   return MEETING_DIGEST_HEADINGS.find((heading) => heading.toLowerCase() === normalized) ?? null;
 }
