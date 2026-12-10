@@ -1850,11 +1850,22 @@ export interface MeetingDigest {
   isMeeting: boolean;
 }
 
+// A digest heading is written as a heading block, so the leading `#` is already
+// implied by the block type and must not be required — the model often stores
+// just "Đã chốt" in an h2 block. An optional timestamp may sit on either side.
 const DIGEST_HEADING_RE = new RegExp(
-  `^#{1,3}\\s*(?:\\[[^\\]]+\\]\\s*)?(${MEETING_DIGEST_HEADINGS.join('|')})\\s*(?:\\[[^\\]]+\\])?\\s*$`,
+  `^(?:#{1,6}\\s*)?(?:\\[[^\\]]+\\]\\s*)?(${MEETING_DIGEST_HEADINGS.join('|')})\\s*(?:\\[[^\\]]+\\])?\\s*$`,
 );
 
 const TIMESTAMP_PREFIX_RE = /^\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*/;
+
+/** Block types that carry prose. Anything else is a mark, a rule, or code. */
+const DIGEST_TEXT_BLOCK_TYPES: ReadonlySet<NoteBlock['type']> = new Set<NoteBlock['type']>([
+  'paragraph',
+  'bullet',
+  'numbered',
+  'callout',
+]);
 
 function digestTimestampMs(raw: string): number {
   const parts = raw.split(':').map((v) => Number.parseInt(v, 10));
@@ -1864,17 +1875,23 @@ function digestTimestampMs(raw: string): number {
   return 0;
 }
 
+// Strip only a real list marker. A blanket `[-*\d.]+` would eat the number in a
+// line like "3.5 triệu" or "2026 kế hoạch", silently corrupting the digest text.
+const LIST_MARKER_RE = /^\s*(?:[-*•]\s+|\d+[.)]\s+)/;
+
 function bodyLines(block: NoteBlock): string[] {
   return stripInlineFormatting(block.contentMd)
     .split('\n')
-    .map((line) => line.replace(/^\s*[-*\d.]+\s*/, '').trim())
+    .map((line) => line.replace(LIST_MARKER_RE, '').trim())
     .filter((line) => line.length > 0);
 }
 
 /**
  * Splits a meeting note into its three fixed sections, keeping the moment each
  * line was said. Lines before the first heading fall under "Cần làm rõ thêm",
- * because an untagged statement cannot be counted as settled.
+ * because an untagged statement cannot be counted as settled. A heading that is
+ * not one of the three closes the open section, so prose under an unrelated
+ * heading (an agenda, a discussion) never leaks into the previous one.
  */
 export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
   const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
@@ -1884,6 +1901,10 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
   };
   const discussionRows: string[][] = [];
   let current: MeetingDigestHeading | null = null;
+  // A heading only opens a section; the section counts as real once a prose
+  // line lands in it. Tracking that per heading keeps `isMeeting` tied to
+  // actual meeting content instead of a stray line in the fallback bucket.
+  const filledFromHeading = new Set<MeetingDigestHeading>();
 
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
@@ -1896,16 +1917,22 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
       continue;
     }
 
-    const headingText = block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
-      ? stripInlineFormatting(block.contentMd).trim()
-      : '';
-    const matched = headingText ? DIGEST_HEADING_RE.exec(headingText) : null;
-    if (matched) {
-      current = (MEETING_DIGEST_HEADINGS as readonly string[]).includes(matched[1]!)
-        ? (matched[1] as MeetingDigestHeading)
-        : null;
+    const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
+    if (isHeading) {
+      const headingText = stripInlineFormatting(block.contentMd).trim();
+      const matched = headingText ? DIGEST_HEADING_RE.exec(headingText) : null;
+      if (matched) {
+        current = matched[1] as MeetingDigestHeading;
+      } else {
+        // Any other heading ends the section, so its prose cannot be mistaken
+        // for a decision, an action item, or an open question.
+        current = null;
+      }
       continue;
     }
+
+    // Marks, dividers, code and math are not digest prose.
+    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
 
     const heading = current ?? 'Cần làm rõ thêm';
     for (const line of bodyLines(block)) {
@@ -1916,11 +1943,11 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
         text: line.replace(TIMESTAMP_PREFIX_RE, '').trim(),
         startMs: ts ? digestTimestampMs(ts[1]!) : block.audioStartMs,
       });
+      if (current !== null) filledFromHeading.add(heading);
     }
   }
 
-  const isMeeting = MEETING_DIGEST_HEADINGS.some((heading) => sections[heading].length > 0);
-  return { sections, discussionRows, isMeeting };
+  return { sections, discussionRows, isMeeting: filledFromHeading.size > 0 };
 }
 
 /**
@@ -1971,7 +1998,7 @@ export function formatMeetingClientEmail(
   const lines: string[] = [
     'Kính gửi Anh/Chị,',
     '',
-    `Cảm ơn Anh/Chị đã dành thời gian tham cuộc họp "${title}".`,
+    `Cảm ơn Anh/Chị đã dành thời gian tham gia cuộc họp "${title}".`,
     '',
   ];
   if (decided.length > 0) {
@@ -2016,13 +2043,15 @@ export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): stri
   const digest = buildMeetingDigest(blocks);
   if (digest.discussionRows.length === 0) return null;
 
+  // A pipe inside a cell would split that cell into two columns, so it is escaped.
+  const escapeCell = (cell: string) => cell.replace(/\|/g, '\\|');
   const header = ['Phương án', 'Ưu điểm', 'Nhược điểm', 'Kết luận'];
   const rows = digest.discussionRows
     .filter((row) => row.some((cell) => cell.length > 0))
     .map((row) => {
       const padded = [...row];
       while (padded.length < header.length) padded.push('');
-      return padded.slice(0, header.length);
+      return padded.slice(0, header.length).map(escapeCell);
     });
   if (rows.length === 0) return null;
 
@@ -2054,7 +2083,7 @@ export type StudyRecapPart = keyof typeof STUDY_RECAP_SECTION_TITLES;
 export interface StudyRecapBookmark {
   blockId: string;
   label: string;
-  /** -1 when the mark is not a "missed this" bookmark. */
+  /** True when the mark reads as "I did not understand this part". */
   needsReview: boolean;
   audioStartMs: number;
 }
@@ -2128,10 +2157,12 @@ export function hasStudyRecapContent(recap: StudyRecap): boolean {
  * the anchor; everything above it is treated as the note proper and ignored.
  */
 export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRecap {
-  const missed: StudyRecapLine[] = [];
-  const exam: StudyRecapLine[] = [];
-  const questions: StudyRecapLine[] = [];
   const bookmarks: StudyRecapBookmark[] = [];
+  // A rebuild retracts the old recap and writes a fresh one, so a second root
+  // heading starts over rather than accumulating stale parts from the first.
+  let missed: StudyRecapLine[] = [];
+  let exam: StudyRecapLine[] = [];
+  let questions: StudyRecapLine[] = [];
 
   let currentPart: StudyRecapPart | null = null;
   let insideRecap = false;
@@ -2156,6 +2187,11 @@ export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRe
     if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') {
       const key = recapHeadingKey(block.contentMd);
       if (key === 'root') {
+        if (insideRecap) {
+          missed = [];
+          exam = [];
+          questions = [];
+        }
         insideRecap = true;
         found = true;
         currentPart = null;

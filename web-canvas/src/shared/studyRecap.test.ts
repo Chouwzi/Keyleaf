@@ -1,14 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
-import { makeNoteBlock } from './noteTestFixtures';
+import { block } from './noteTestFixtures';
 import {
   hasStudyRecapContent,
   parseStudyRecapFromBlocks,
   STUDY_RECAP_SECTION_TITLES,
 } from './noteFormatting';
-
-const block = (type: NoteBlock['type'], contentMd: string, options?: Parameters<typeof makeNoteBlock>[2]) =>
-  makeNoteBlock(type, contentMd, options);
 
 const recapNotes = (): NoteBlock[] => [
   block('h2', '## Ôn tập sau giờ giảng'),

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { makeNoteBlock } from '../../shared/noteTestFixtures';
 import {
   buildTutorRequest,
   isStudyRecapRequest,
@@ -12,23 +13,7 @@ const baseContext: TutorPromptContext = {
   glossaryHint: 'đạo hàm, tích phân, giá trị riêng',
   lectureTitle: 'Buổi 3',
   lectureStatus: 'COMPLETED',
-  blocks: [
-    {
-      id: 'b1',
-      lectureId: 'l1',
-      sortKey: 'a1',
-      type: 'paragraph',
-      contentMd: 'Đạo hàm hàm hợp được dùng để tính tốc độ thay đổi.',
-      status: 'stable',
-      codeLang: null,
-      calloutKind: null,
-      audioStartMs: 1000,
-      audioEndMs: 2000,
-      supersededBy: null,
-      revision: 1,
-      updatedAt: 1,
-    },
-  ],
+  blocks: [makeNoteBlock('paragraph', 'Đạo hàm hàm hợp được dùng để tính tốc độ thay đổi.', { lectureId: 'l1', startMs: 1000 })],
   recentTranscripts: [],
   priorTurns: [],
   question: '',

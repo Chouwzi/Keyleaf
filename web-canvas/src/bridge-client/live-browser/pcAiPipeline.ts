@@ -147,6 +147,7 @@ export const STUDY_RECAP_DIRECTIVE = [
   `  3. h3 "${STUDY_RECAP_EXAM_HEADING}": one bullet per point the lecturer repeated or stressed (exam_tip callouts, ==highlight==, repeated phrases) that is likely to appear in an exam; separate these from off-topic chatter, and give each a [MM:SS].`,
   `  4. h3 "${STUDY_RECAP_QUESTIONS_HEADING}": exactly 2-3 numbered questions the student can ask the lecturer or TA, each grounded in this session, no timestamps needed.`,
   `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
+  `  6. Rebuild: if the note already has an "${STUDY_RECAP_HEADING}" block, emit retract_block for every block in the old recap (its heading and everything under it until the next h2) before inserting the new one, so the note never holds two recaps.`,
 ].join('\n');
 
 export function buildLiveSystemPrompt(
@@ -1264,6 +1265,11 @@ export function applySanitizedOpsToBlocks(
   const blocks = [...existingBlocks];
   const now = Date.now();
   const mutations: BlockDelta[] = [];
+  // Several insert_after ops can share one anchor (a recap is a run of blocks
+  // anchored to the last note). Each insert must land after the previous one,
+  // otherwise the run comes out reversed and a parser reading it top-down sees
+  // the sections in the wrong order.
+  const insertCursor = new Map<string, string>();
 
   for (const op of ops) {
     if (op.kind === 'append') {
@@ -1291,7 +1297,11 @@ export function applySanitizedOpsToBlocks(
         afterBlockId: prevActive?.id ?? null,
       });
     } else if (op.kind === 'insert_after') {
-      const idx = blocks.findIndex((b) => b.id === op.afterBlockId);
+      // The first op after a given anchor lands right behind it; a repeat insert
+      // for that same anchor is chained behind the block it just created, so a
+      // run of blocks keeps the order the model wrote them in.
+      const effectiveAfterId = insertCursor.get(op.afterBlockId) ?? op.afterBlockId;
+      const idx = blocks.findIndex((b) => b.id === effectiveAfterId);
       const afterBlock = idx >= 0 ? blocks[idx]! : null;
       const nextBlock = idx >= 0 ? (blocks[idx + 1] ?? null) : null;
       const sortKey = afterBlock
@@ -1317,6 +1327,7 @@ export function applySanitizedOpsToBlocks(
       } else {
         blocks.push(created);
       }
+      insertCursor.set(op.afterBlockId, created.id);
       mutations.push({
         type: 'insert',
         block: created,

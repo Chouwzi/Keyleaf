@@ -285,6 +285,9 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
   const messages: TutorChatMessage[] = [{ role: 'system', content: systemPrompt }];
   for (const turn of ctx.priorTurns.slice(-6)) {
     if (turn.appliedEdit) continue;
+    // Older builds could persist the recap token; never replay it into the
+    // conversation history a later question sees.
+    if (isStudyRecapRequest(turn.contentMd)) continue;
     const turnBody = turn.contentMd.trim();
     if (turnBody) messages.push({ role: turn.role, content: turnBody });
   }
@@ -860,13 +863,19 @@ export async function runLiveLectureQaTurn(params: {
     params.store.getBlocks(params.lectureId),
   );
   const now = Date.now();
+  // A recap build is triggered by an internal token. Persisting that token would
+  // both show a machine string in the chat and replay it as conversation history
+  // on the next turn, so the stored turn records what the user actually did.
+  const storedQuestion = isStudyRecapRequest(cleanQuestion)
+    ? 'Tạo khung ôn tập sau giờ giảng cho buổi này.'
+    : cleanQuestion;
   const nextTurns: QaTurn[] = [
     ...params.store.getQaTurns(params.lectureId),
     {
       id: `qa_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
       lectureId: params.lectureId,
       role: 'user',
-      contentMd: cleanQuestion,
+      contentMd: storedQuestion,
       createdAt: now,
     },
     {

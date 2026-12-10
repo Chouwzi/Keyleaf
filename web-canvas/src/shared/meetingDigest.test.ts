@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
-import { makeLectureFixture, makeNoteBlock } from './noteTestFixtures';
+import { block, makeLectureFixture } from './noteTestFixtures';
 import {
   buildMeetingDigest,
   formatMeetingChatRecap,
@@ -11,9 +11,6 @@ import {
 } from './noteFormatting';
 
 const lecture = makeLectureFixture('Họp kế hoạch quý 3');
-
-const block = (type: NoteBlock['type'], contentMd: string, options?: Parameters<typeof makeNoteBlock>[2]) =>
-  makeNoteBlock(type, contentMd, options);
 
 const meetingNotes = (): NoteBlock[] => [
   block('h2', '## Đã chốt'),

@@ -122,11 +122,23 @@ export function StudyRecapPanel({
           {STUDY_RECAP_SECTION_TITLES.root}
         </h3>
         {!ready ? (
-          <CustomButton variant="secondary" size="sm" loading={isBuilding} disabled={isBuilding} onClick={onBuild}>
+          <CustomButton
+            variant="secondary"
+            size="sm"
+            loading={isBuilding}
+            disabled={isBuilding || !onBuild}
+            onClick={onBuild}
+          >
             {isBuilding ? 'Building...' : 'Build recap'}
           </CustomButton>
         ) : (
-          <CustomButton variant="ghost" size="sm" loading={isBuilding} disabled={isBuilding} onClick={onBuild}>
+          <CustomButton
+            variant="ghost"
+            size="sm"
+            loading={isBuilding}
+            disabled={isBuilding || !onBuild}
+            onClick={onBuild}
+          >
             {isBuilding ? 'Updating...' : 'Rebuild'}
           </CustomButton>
         )}

@@ -6,6 +6,7 @@ import { renderKatexSafe, RichInlineText } from '../living-editor';
 import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
 import {
+  buildMeetingDigest,
   extractVisualTitle,
   formatMeetingChatRecap,
   formatMeetingClientEmail,
@@ -426,6 +427,10 @@ function MeetingQuickCopies({
   );
 
   const hasNotes = blocks.some((block) => block.status !== 'retracted');
+  // These copies are meeting-shaped: they say "Đã chốt", "Việc cần làm", and
+  // "client email". Offering them on a lecture would be confusing, so they only
+  // appear when the note is actually a meeting note.
+  const isMeeting = buildMeetingDigest(blocks).isMeeting;
 
   const handleCopy = (kind: string, build: () => string) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
@@ -445,7 +450,7 @@ function MeetingQuickCopies({
       });
   };
 
-  if (!hasNotes) return null;
+  if (!hasNotes || !isMeeting) return null;
 
   return (
     <div className="flex flex-col gap-1" data-testid="meeting-quick-copies">
