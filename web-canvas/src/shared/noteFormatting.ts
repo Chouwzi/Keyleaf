@@ -1352,7 +1352,7 @@ function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
   return CALLOUT_LABELS[kind] ?? 'Note';
 }
 
-function stripInlineFormatting(text: string): string {
+export function stripInlineFormatting(text: string): string {
   const plain = normalizeHighlightsForExport(text)
     .replace(/\[([^[\]\n]+)\]\(([^)\n]+)\)/g, '$1 ($2)')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -1852,12 +1852,20 @@ export interface MeetingDigest {
 
 // A digest heading is written as a heading block, so the leading `#` is already
 // implied by the block type and must not be required — the model often stores
-// just "Đã chốt" in an h2 block. An optional timestamp may sit on either side.
-const DIGEST_HEADING_RE = new RegExp(
-  `^(?:#{1,6}\\s*)?(?:\\[[^\\]]+\\]\\s*)?(${MEETING_DIGEST_HEADINGS.join('|')})\\s*(?:\\[[^\\]]+\\])?\\s*$`,
-);
+// just "Đã chốt" in an h2 block. Matching is done on normalized text instead of
+// a backtracking regex so a heading with odd spacing cannot cost O(N^2).
+function digestHeadingKey(raw: string): MeetingDigestHeading | null {
+  const normalized = stripInlineFormatting(raw)
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  if (!normalized) return null;
+  return MEETING_DIGEST_HEADINGS.find((heading) => heading.toLowerCase() === normalized) ?? null;
+}
 
-const TIMESTAMP_PREFIX_RE = /^\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*/;
+const INLINE_TIMESTAMP_RE = /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g;
 
 /** Block types that carry prose. Anything else is a mark, a rule, or code. */
 const DIGEST_TEXT_BLOCK_TYPES: ReadonlySet<NoteBlock['type']> = new Set<NoteBlock['type']>([
@@ -1875,6 +1883,21 @@ function digestTimestampMs(raw: string): number {
   return 0;
 }
 
+/**
+ * Splits a line into its text and its moment. The timestamp is usually a prefix
+ * but the model sometimes writes it mid-line or at the end, so any bracketed
+ * [MM:SS] counts and every one is removed from the text — otherwise a line
+ * would render as "[06:30] gửi báo giá [00:00]".
+ */
+export function splitDigestLine(line: string): { text: string; startMs: number | null } {
+  let startMs: number | null = null;
+  for (const match of line.matchAll(INLINE_TIMESTAMP_RE)) {
+    if (startMs === null) startMs = digestTimestampMs(match[1]!);
+  }
+  const text = line.replace(INLINE_TIMESTAMP_RE, ' ').replace(/\s+/g, ' ').trim();
+  return { text, startMs };
+}
+
 // Strip only a real list marker. A blanket `[-*\d.]+` would eat the number in a
 // line like "3.5 triệu" or "2026 kế hoạch", silently corrupting the digest text.
 const LIST_MARKER_RE = /^\s*(?:[-*•]\s+|\d+[.)]\s+)/;
@@ -1889,9 +1912,12 @@ function bodyLines(block: NoteBlock): string[] {
 /**
  * Splits a meeting note into its three fixed sections, keeping the moment each
  * line was said. Lines before the first heading fall under "Cần làm rõ thêm",
- * because an untagged statement cannot be counted as settled. A heading that is
- * not one of the three closes the open section, so prose under an unrelated
- * heading (an agenda, a discussion) never leaks into the previous one.
+ * because an untagged statement cannot be counted as settled.
+ *
+ * A heading that is not one of the three closes the section outright, and prose
+ * under it is dropped rather than attributed: an agenda or a discussion is not
+ * an open question, and letting it fall into the fallback bucket would push it
+ * into the client email.
  */
 export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
   const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
@@ -1900,7 +1926,9 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
     'Cần làm rõ thêm': [],
   };
   const discussionRows: string[][] = [];
-  let current: MeetingDigestHeading | null = null;
+  // null = no heading seen yet (ungrouped preamble), 'closed' = under an
+  // unrelated heading whose prose must not be attributed to any section.
+  let current: MeetingDigestHeading | 'closed' | null = null;
   // A heading only opens a section; the section counts as real once a prose
   // line lands in it. Tracking that per heading keeps `isMeeting` tied to
   // actual meeting content instead of a stray line in the fallback bucket.
@@ -1919,29 +1947,23 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
 
     const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
     if (isHeading) {
-      const headingText = stripInlineFormatting(block.contentMd).trim();
-      const matched = headingText ? DIGEST_HEADING_RE.exec(headingText) : null;
-      if (matched) {
-        current = matched[1] as MeetingDigestHeading;
-      } else {
-        // Any other heading ends the section, so its prose cannot be mistaken
-        // for a decision, an action item, or an open question.
-        current = null;
-      }
+      current = digestHeadingKey(block.contentMd) ?? 'closed';
       continue;
     }
 
     // Marks, dividers, code and math are not digest prose.
     if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
+    if (current === 'closed') continue;
 
-    const heading = current ?? 'Cần làm rõ thêm';
+    const heading: MeetingDigestHeading = current ?? 'Cần làm rõ thêm';
     for (const line of bodyLines(block)) {
-      const ts = TIMESTAMP_PREFIX_RE.exec(line);
+      const { text, startMs } = splitDigestLine(line);
+      if (!text) continue;
       sections[heading].push({
         blockId: block.id,
         heading,
-        text: line.replace(TIMESTAMP_PREFIX_RE, '').trim(),
-        startMs: ts ? digestTimestampMs(ts[1]!) : block.audioStartMs,
+        text,
+        startMs: startMs ?? block.audioStartMs,
       });
       if (current !== null) filledFromHeading.add(heading);
     }
@@ -2043,22 +2065,25 @@ export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): stri
   const digest = buildMeetingDigest(blocks);
   if (digest.discussionRows.length === 0) return null;
 
-  // A pipe inside a cell would split that cell into two columns, so it is escaped.
-  const escapeCell = (cell: string) => cell.replace(/\|/g, '\\|');
   const header = ['Phương án', 'Ưu điểm', 'Nhược điểm', 'Kết luận'];
   const rows = digest.discussionRows
     .filter((row) => row.some((cell) => cell.length > 0))
     .map((row) => {
       const padded = [...row];
       while (padded.length < header.length) padded.push('');
-      return padded.slice(0, header.length).map(escapeCell);
+      return padded.slice(0, header.length);
     });
   if (rows.length === 0) return null;
 
-  const table = parseMarkdownTable(
-    [`| ${header.join(' | ')} |`, `| ${header.map(() => '---').join(' | ')} |`, ...rows.map((row) => `| ${row.join(' | ')} |`)].join('\n'),
-  );
-  return table ? tableToMarkdown(table) : null;
+  // Build the table structure directly and let tableToMarkdown escape each cell:
+  // it knows to leave inline code and math spans alone, which a blind `|` replace
+  // would corrupt (e.g. `$|x| = 5$`).
+  const table: ParsedMarkdownTable = {
+    headers: header,
+    alignments: header.map(() => 'left'),
+    rows,
+  };
+  return tableToMarkdown(table);
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,7 +2160,7 @@ function splitRecapLine(raw: string): { text: string; startMs: number | null } {
   const startMs = tsMatch ? digestTimestampMs(tsMatch[1]!) : null;
   const text = cleaned
     .replace(/^#{1,6}\s*/, '')
-    .replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '')
+    .replace(LIST_MARKER_RE, '')
     .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/, '')
     .trim();
   return { text, startMs };
@@ -2198,7 +2223,16 @@ export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRe
         continue;
       }
       if (!insideRecap) continue;
-      currentPart = key;
+      if (key !== null) {
+        currentPart = key;
+        continue;
+      }
+      // A top-level heading after the recap starts a new chapter of the note, so
+      // the recap is over. Sub-headings inside it are just structure to skip.
+      if (block.type === 'h1' || block.type === 'h2') {
+        insideRecap = false;
+        currentPart = null;
+      }
       continue;
     }
 

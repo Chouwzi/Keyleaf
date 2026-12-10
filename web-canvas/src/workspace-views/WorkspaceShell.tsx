@@ -722,19 +722,21 @@ function WorkspaceShellInner() {
     [doc, pushToast, runtime],
   );
 
-  const [studyRecapBuilding, setStudyRecapBuilding] = useState(false);
+  // Tracked per lecture: switching to another session mid-build must not leave
+  // the new one showing a spinner or holding its button disabled.
+  const [studyRecapBuildingLectureId, setStudyRecapBuildingLectureId] = useState<string | null>(null);
 
   const handleBuildStudyRecap = useCallback(
     async (lectureId: string): Promise<QaTurn[]> => {
-      if (studyRecapBuilding) return runtime.read().document.qaTurns;
-      setStudyRecapBuilding(true);
+      if (studyRecapBuildingLectureId !== null) return runtime.read().document.qaTurns;
+      setStudyRecapBuildingLectureId(lectureId);
       try {
         return await handleAskQuestion(lectureId, STUDY_RECAP_PROMPT);
       } finally {
-        setStudyRecapBuilding(false);
+        setStudyRecapBuildingLectureId(null);
       }
     },
-    [handleAskQuestion, runtime, studyRecapBuilding],
+    [handleAskQuestion, runtime, studyRecapBuildingLectureId],
   );
 
   const handleUndoQaEdit = useCallback(
@@ -1831,7 +1833,7 @@ function WorkspaceShellInner() {
                 onClearQa={supportsLectureQa ? handleClearQa : undefined}
                 onSelectCitation={handleSelectCitation}
                 onBuildStudyRecap={supportsLectureQa ? handleBuildStudyRecap : undefined}
-                studyRecapBuilding={studyRecapBuilding}
+                studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
               />
             ) : null}
           </div>
@@ -1886,7 +1888,7 @@ function WorkspaceShellInner() {
             blocks={doc.state.blocks}
             studyRecapEnabled={activeLecture.status === 'COMPLETED'}
             onBuildStudyRecap={handleBuildStudyRecap}
-            studyRecapBuilding={studyRecapBuilding}
+            studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}

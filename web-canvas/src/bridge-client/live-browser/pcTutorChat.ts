@@ -5,6 +5,9 @@ import {
   isVisualBlock,
   parseFormattedAnswerSegments,
   parseFormattedInlines,
+  parseStudyRecapFromBlocks,
+  stripInlineFormatting,
+  STUDY_RECAP_SECTION_TITLES,
   type FormattedAnswerSegment,
   type FormattedInline,
   type VisualBlockKind,
@@ -20,6 +23,7 @@ import {
   sanitizeAiOps,
 } from './pcAiPipeline';
 import type { PcNotebookStore } from './pcStorage';
+import { nextFractionalSortKey } from './pcStorage';
 
 export {
   getVisualBlockKind,
@@ -477,14 +481,55 @@ export function parseTutorResponseWithOps(rawAnswerMd: string): ParsedTutorTurnP
   };
 }
 
+/**
+ * The blocks a recap turn is allowed to write to: the last active block (the
+ * insert anchor) and any existing recap section with everything under it.
+ * Everything else in the note stays off-limits for that turn.
+ */
+function studyRecapWritableIds(blocks: readonly NoteBlock[]): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  const last = active[active.length - 1];
+  if (last) allowed.add(last.id);
+
+  const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
+  let insideRecap = false;
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    const isHeading = b.type === 'h1' || b.type === 'h2' || b.type === 'h3';
+    if (isHeading) {
+      const text = stripInlineFormatting(b.contentMd).toLowerCase();
+      if ((b.type === 'h1' || b.type === 'h2') && text.includes(rootTitle)) {
+        insideRecap = true;
+        allowed.add(b.id);
+        continue;
+      }
+      if (insideRecap && (b.type === 'h1' || b.type === 'h2')) {
+        insideRecap = false;
+      }
+    }
+    if (insideRecap) allowed.add(b.id);
+  }
+  return allowed;
+}
+
 function applyExplicitAskOps(
   lectureId: string,
   existingBlocks: NoteBlock[],
   nextRevision: number,
   rawOps: RawTutorOp[],
   readOnlyVisualIds?: ReadonlySet<string>,
+  options?: { allowUserLocked?: boolean; writableBlockIds?: ReadonlySet<string> },
 ): { blocks: NoteBlock[]; changedCount: number } {
   const normalizedOps = normalizeTutorOpIds(rawOps).filter((op) => {
+    // A recap turn may only touch the blocks it owns (the old recap and its own
+    // insert anchor). Without this, a prompt injection in the notes or a wrong
+    // target id could retract a user-locked block elsewhere in the note.
+    const writable = options?.writableBlockIds;
+    if (writable && writable.size > 0) {
+      const target = op.op === 'insert_after' ? (op.afterId ?? op.targetId) : op.targetId;
+      if (!target || !writable.has(target)) return false;
+    }
     if (!readOnlyVisualIds || readOnlyVisualIds.size === 0) return true;
     if (
       (op.op === 'update_block' || op.op === 'append_lines' || op.op === 'retract_block') &&
@@ -602,7 +647,7 @@ function applyExplicitAskOps(
     existingBlocks,
     nextRevision,
     sanitized,
-    { allowUserLocked: true },
+    { allowUserLocked: options?.allowUserLocked ?? true },
   );
   return { blocks, changedCount: mutations.length };
 }
@@ -768,12 +813,20 @@ export async function runLiveLectureQaTurn(params: {
           ...protectedWholeTransformVisualIds,
           ...promptReq.readOnlyVisualIds,
         ]);
+        // A recap turn is a narrow, self-contained edit: it may retract the old
+        // recap and insert after its last block, never touch anything else.
+        const recapScope = isStudyRecapRequest(cleanQuestion)
+          ? studyRecapWritableIds(workingBlocks)
+          : null;
         const applied = applyExplicitAskOps(
           params.lectureId,
           workingBlocks,
           nextRev++,
           parsed.ops,
           readOnlyIds,
+          recapScope
+            ? { allowUserLocked: false, writableBlockIds: recapScope }
+            : undefined,
         );
         workingBlocks = applied.blocks;
         totalChangedCount += applied.changedCount;
@@ -917,6 +970,90 @@ export function undoLiveLectureQaEdit(params: {
   return true;
 }
 
+/**
+ * Builds the recap blocks a mock/demo host inserts, from the same inputs the
+ * real model gets: the note's timestamps and the marks the student dropped. An
+ * existing recap is retracted first, so a rebuild replaces instead of piling up.
+ * Only used when no live model is configured.
+ */
+function buildMockStudyRecapBlocks(
+  lectureId: string,
+  blocks: readonly NoteBlock[],
+  lectureTitle: string,
+): NoteBlock[] {
+  const now = Date.now();
+  const recap = parseStudyRecapFromBlocks(blocks);
+
+  // Retract an existing recap first: its root heading and everything after it
+  // up to the next h1/h2, so the note never holds two recaps.
+  const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
+  const base: NoteBlock[] = [];
+  let insideOldRecap = false;
+  for (const b of blocks) {
+    if (b.status === 'retracted') {
+      base.push(b);
+      continue;
+    }
+    if ((b.type === 'h1' || b.type === 'h2') && stripInlineFormatting(b.contentMd).toLowerCase().includes(rootTitle)) {
+      insideOldRecap = true;
+      base.push({ ...b, status: 'retracted', updatedAt: now });
+      continue;
+    }
+    if (insideOldRecap && (b.type === 'h1' || b.type === 'h2')) {
+      insideOldRecap = false;
+    }
+    base.push(insideOldRecap ? { ...b, status: 'retracted', updatedAt: now } : b);
+  }
+
+  const made: NoteBlock[] = [];
+  const push = (type: NoteBlock['type'], contentMd: string) => {
+    const prev = made[made.length - 1] ?? base[base.length - 1];
+    made.push({
+      id: `blk_mock_${now}_${made.length}`,
+      lectureId,
+      sortKey: nextFractionalSortKey(prev?.sortKey ?? null),
+      type,
+      contentMd,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 0,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: now,
+    });
+  };
+
+  push('h2', `## ${STUDY_RECAP_SECTION_TITLES.root}`);
+  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.missed}`);
+  const missed = recap.bookmarks.filter((m) => m.needsReview).slice(0, 3);
+  if (missed.length === 0) {
+    push('bullet', '- Chưa có đoạn nào được đánh dấu "chưa hiểu" trong buổi này.');
+  }
+  for (const mark of missed) {
+    push(
+      'bullet',
+      `- [${formatCitationTimestamp(mark.audioStartMs)}] ${mark.label} — nên xem lại đoạn này; mở lại đúng phút đó và đọc chậm phần định nghĩa trước khi làm bài tập.`,
+    );
+  }
+  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.exam}`);
+  const examHints = blocks
+    .filter((b) => b.status !== 'retracted' && b.calloutKind === 'exam_tip')
+    .slice(0, 3);
+  if (examHints.length === 0) {
+    push('bullet', '- Chưa ghi nhận ý nào được giảng viên nhấn mạnh.');
+  }
+  for (const hint of examHints) {
+    const firstLine = stripInlineFormatting(hint.contentMd).split('\n')[0]!.slice(0, 160);
+    push('bullet', `- [${formatCitationTimestamp(hint.audioStartMs)}] ${firstLine}`);
+  }
+  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.questions}`);
+  push('numbered', `1. Thầy/cô có thể giải thích lại phần khó nhất của buổi "${lectureTitle}" không ạ?`);
+  push('numbered', '2. Phần nào trong bài hôm nay sẽ có trong bài kiểm tra tới?');
+  return [...base, ...made];
+}
+
 export function appendMockLectureQaTurn(
   existing: readonly QaTurn[],
   lectureId: string,
@@ -943,7 +1080,20 @@ export function appendMockLectureQaTurn(
   const preserveVisuals = !isVisualEditRequest(cleanQuestion);
   const mutableActive = preserveVisuals ? active.filter((b) => !isVisualBlock(b)) : active;
 
-  if ((isTranslateVi || isConciseEdit) && mutableActive.length > 0 && options?.onApplyBlocks) {
+  if (isStudyRecapRequest(cleanQuestion) && options?.onApplyBlocks) {
+    const snapshot = blocks.map((b) => ({ ...b }));
+    const recapBlocks = buildMockStudyRecapBlocks(lectureId, blocks, lectureTitle);
+    const actionId = `mock_act_${Date.now()}_${existing.length}`;
+    options.undoSnapshots?.set(`${lectureId}:${actionId}`, snapshot);
+    options.onApplyBlocks(recapBlocks);
+    appliedEdit = {
+      actionId,
+      summary: 'Added the post-lecture study recap',
+      changedCount: recapBlocks.length - blocks.length,
+      undone: false,
+    };
+    answerMd = 'Đã thêm khung **ôn tập sau giờ giảng** vào cuối bài ghi chú.';
+  } else if ((isTranslateVi || isConciseEdit) && mutableActive.length > 0 && options?.onApplyBlocks) {
     const snapshot = blocks.map((b) => ({ ...b }));
     const nextBlocks = blocks.map((b) => {
       if (b.status === 'retracted' || (preserveVisuals && isVisualBlock(b))) return b;
@@ -980,13 +1130,18 @@ export function appendMockLectureQaTurn(
 
   const citations = extractAnswerCitations(answerMd, blocks);
   const now = Date.now();
+  // Same rule as the live path: the trigger token is internal, so the stored
+  // turn records what the user actually did.
+  const storedQuestion = isStudyRecapRequest(cleanQuestion)
+    ? 'Tạo khung ôn tập sau giờ giảng cho buổi này.'
+    : cleanQuestion;
   return [
     ...existing,
     {
       id: `mock_q_${now}_${existing.length}`,
       lectureId,
       role: 'user',
-      contentMd: cleanQuestion,
+      contentMd: storedQuestion,
       createdAt: now,
     },
     {

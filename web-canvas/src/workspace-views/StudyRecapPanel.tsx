@@ -97,7 +97,7 @@ export function StudyRecapPanel({
   lecture: Lecture | null;
   blocks: readonly NoteBlock[];
   isBuilding: boolean;
-  onBuild: () => void;
+  onBuild?: () => void;
   onSelectCitation?: (citation: QaCitation) => void;
 }) {
   const [showMarks, setShowMarks] = useState(false);

@@ -430,7 +430,7 @@ function MeetingQuickCopies({
   // These copies are meeting-shaped: they say "Đã chốt", "Việc cần làm", and
   // "client email". Offering them on a lecture would be confusing, so they only
   // appear when the note is actually a meeting note.
-  const isMeeting = buildMeetingDigest(blocks).isMeeting;
+  const isMeeting = useMemo(() => buildMeetingDigest(blocks).isMeeting, [blocks]);
 
   const handleCopy = (kind: string, build: () => string) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
@@ -526,12 +526,20 @@ export function LectureAssistantPanel({
         : null
       : liveStreamState;
 
+  // The recap token is an internal trigger; hide it from the visible chat so the
+  // student only sees the recap itself, never a machine string. Every count and
+  // scroll decision below reads from this list, not the raw one.
+  const visibleTurns = useMemo(
+    () => turns.filter((turn) => !(turn.role === 'user' && isStudyRecapPrompt(turn.contentMd))),
+    [turns],
+  );
+
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = turns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
+      el.scrollTop = visibleTurns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
     }
-  }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
+  }, [visibleTurns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
   const submitQuestion = async (rawQuestion: string) => {
     const trimmed = rawQuestion.trim();
@@ -567,24 +575,17 @@ export function LectureAssistantPanel({
     void submitQuestion(questionInput);
   };
 
-  const hasMessages = turns.length > 0 || pendingQuestion !== null;
-
-  // The recap token is an internal trigger; hide it from the visible chat so the
-  // student only sees the recap itself, never a machine string.
-  const visibleTurns = useMemo(
-    () => turns.filter((turn) => !(turn.role === 'user' && isStudyRecapPrompt(turn.contentMd))),
-    [turns],
-  );
+  const hasMessages = visibleTurns.length > 0 || pendingQuestion !== null;
 
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col', className)}>
-      {turns.length > 0 ? (
+      {visibleTurns.length > 0 ? (
         <div className="mb-2 flex items-center justify-between gap-2">
           <span
             className="text-[12px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {turns.length} {turns.length === 1 ? 'message' : 'messages'}
+            {visibleTurns.length} {visibleTurns.length === 1 ? 'message' : 'messages'}
           </span>
           <CustomButton
             variant="ghost"
@@ -778,10 +779,16 @@ export function LectureAssistantPanel({
           lecture={lecture}
           blocks={blocks}
           isBuilding={studyRecapBuilding}
-          onBuild={() => {
-            if (!onBuildStudyRecap) return;
-            void onBuildStudyRecap(lectureId);
-          }}
+          // Only pass a handler when one exists: an inline arrow would always be
+          // truthy, so the panel's disabled state could never trigger, and the
+          // rejection from the ask would go unhandled.
+          onBuild={
+            onBuildStudyRecap
+              ? () => {
+                  void onBuildStudyRecap(lectureId).catch(() => undefined);
+                }
+              : undefined
+          }
           onSelectCitation={onSelectCitation}
         />
       ) : null}

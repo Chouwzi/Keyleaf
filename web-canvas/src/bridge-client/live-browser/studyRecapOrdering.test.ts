@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { NoteBlock } from '../types';
 import { applySanitizedOpsToBlocks, type SanitizedPcOp } from './pcAiPipeline';
 import {
@@ -9,25 +9,7 @@ import {
   type TutorPromptContext,
 } from './pcTutorChat';
 import { PcNotebookStore } from './pcStorage';
-import { makeAnchorBlock } from '../../shared/noteTestFixtures';
-
-function makeMemStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear: () => map.clear(),
-    getItem: (k: string) => map.get(k) ?? null,
-    key: (idx: number) => Array.from(map.keys())[idx] ?? null,
-    removeItem: (k: string) => {
-      map.delete(k);
-    },
-    setItem: (k: string, v: string) => {
-      map.set(k, v);
-    },
-  };
-}
+import { makeAnchorBlock, makeAskClient, makeMemStorage } from '../../shared/noteTestFixtures';
 
 const anchor = makeAnchorBlock('l1');
 
@@ -114,15 +96,9 @@ describe('study recap token — never stored, never replayed', () => {
     const lecture = store.createLecture(course.id, 'Buổi 1');
     store.setBlocks(lecture.id, [{ ...anchor, lectureId: lecture.id }]);
 
-    const aiClient = {
-      testConnection: vi.fn(),
-      completeAudioChunk: vi.fn(),
-      consolidateDrafts: vi.fn(),
-      askLectureQuestion: vi.fn().mockResolvedValue({
-        answerMd: JSON.stringify({ reply_md: 'Đã thêm khung ôn tập.', ops: [] }),
-        latencyMs: 10,
-      }),
-    };
+    const aiClient = makeAskClient(
+      JSON.stringify({ reply_md: 'Đã thêm khung ôn tập.', ops: [] }),
+    );
 
     const turns = await runLiveLectureQaTurn({
       store,
