@@ -314,14 +314,24 @@ function sendProxyJsonError(res: ServerResponse, status: number, error: string):
   res.end(JSON.stringify({ error }));
 }
 
-function emitSseErrorFrame(res: ServerResponse, code: 502 | 504): void {
+function emitSseErrorFrame(res: ServerResponse, code: 413 | 502 | 504): void {
   if (res.writableEnded) return;
-  const message = code === 504 ? 'Upstream stream timed out' : 'Upstream stream failed';
+  const message =
+    code === 504
+      ? 'Upstream stream timed out'
+      : code === 413
+        ? 'Upstream stream exceeded size limit'
+        : 'Upstream stream failed';
   try {
     res.write(`\n\ndata: ${JSON.stringify({ error: { code, message } })}\n\n`);
   } catch {
     // Socket already closed
   }
+}
+
+function resolveSseErrorCode(timedOut: boolean, err: unknown): 413 | 502 | 504 {
+  if (err instanceof ProxyResponseTooLargeError) return 413;
+  return timedOut || err instanceof ProxyTimeoutError ? 504 : 502;
 }
 
 function raceProxyTimeout<T>(
@@ -727,6 +737,7 @@ export function handleAiProxyRequest(
             upstreamBodyConsumed = true;
             const reader = upstream.body.getReader();
             let streamDone = false;
+            let totalStreamBytes = 0;
             try {
               while (!res.writableEnded && !clientClosed) {
                 const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
@@ -740,6 +751,11 @@ export function handleAiProxyRequest(
                   break;
                 }
                 if (value && !res.writableEnded && !clientClosed) {
+                  totalStreamBytes += value.byteLength;
+                  if (totalStreamBytes > MAX_AI_PROXY_RESPONSE_BYTES) {
+                    abortController.abort();
+                    throw new ProxyResponseTooLargeError();
+                  }
                   await writeSseChunkWithBackpressure(
                     res,
                     value,
@@ -752,8 +768,7 @@ export function handleAiProxyRequest(
               }
             } catch (streamErr) {
               if (!clientClosed && !res.writableEnded) {
-                const isTimeout = timedOut || streamErr instanceof ProxyTimeoutError;
-                emitSseErrorFrame(res, isTimeout ? 504 : 502);
+                emitSseErrorFrame(res, resolveSseErrorCode(timedOut, streamErr));
               }
             } finally {
               if (!streamDone) {
@@ -769,6 +784,7 @@ export function handleAiProxyRequest(
             upstream.body as unknown as AsyncIterable<Uint8Array>
           )[Symbol.asyncIterator]();
           let streamDone = false;
+          let iterStreamBytes = 0;
           try {
             while (!res.writableEnded && !clientClosed) {
               const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
@@ -778,9 +794,16 @@ export function handleAiProxyRequest(
                 break;
               }
               if (step.value && !res.writableEnded && !clientClosed) {
+                const rawChunk =
+                  step.value instanceof Uint8Array ? step.value : Buffer.from(step.value);
+                iterStreamBytes += rawChunk.byteLength;
+                if (iterStreamBytes > MAX_AI_PROXY_RESPONSE_BYTES) {
+                  abortController.abort();
+                  throw new ProxyResponseTooLargeError();
+                }
                 await writeSseChunkWithBackpressure(
                   res,
-                  step.value,
+                  rawChunk,
                   Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()),
                   abortController.signal,
                   () => clientClosed,
@@ -790,8 +813,7 @@ export function handleAiProxyRequest(
             }
           } catch (streamErr) {
             if (!clientClosed && !res.writableEnded) {
-              const isTimeout = timedOut || streamErr instanceof ProxyTimeoutError;
-              emitSseErrorFrame(res, isTimeout ? 504 : 502);
+              emitSseErrorFrame(res, resolveSseErrorCode(timedOut, streamErr));
             }
           } finally {
             if (!streamDone) {

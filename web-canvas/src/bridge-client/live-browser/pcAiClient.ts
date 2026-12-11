@@ -678,6 +678,66 @@ function findAsciiTag(text: string, lowerTag: string, fromIndex: number): number
   return -1;
 }
 
+function trailingAsciiTagPrefixLen(text: string, lowerTag: string): number {
+  const maxCheck = Math.min(text.length, lowerTag.length - 1);
+  for (let len = maxCheck; len >= 1; len -= 1) {
+    const start = text.length - len;
+    let matched = true;
+    for (let i = 0; i < len; i += 1) {
+      const code = text.charCodeAt(start + i);
+      const lowered = code >= 65 && code <= 90 ? code + 32 : code;
+      if (lowered !== lowerTag.charCodeAt(i)) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return len;
+  }
+  return 0;
+}
+
+function createIncrementalThinkFilter(): {
+  push: (piece: string) => { visible: string; inThink: boolean };
+} {
+  let inThink = false;
+  let pending = '';
+  let visible = '';
+
+  return {
+    push(piece: string): { visible: string; inThink: boolean } {
+      pending += piece;
+      while (pending.length > 0) {
+        if (!inThink) {
+          const openIdx = findAsciiTag(pending, '<think>', 0);
+          if (openIdx !== -1) {
+            visible += pending.slice(0, openIdx);
+            pending = pending.slice(openIdx + 7);
+            inThink = true;
+            continue;
+          }
+          const keep = trailingAsciiTagPrefixLen(pending, '<think>');
+          if (keep < pending.length) {
+            visible += pending.slice(0, pending.length - keep);
+            pending = keep > 0 ? pending.slice(pending.length - keep) : '';
+          }
+          break;
+        }
+        const closeIdx = findAsciiTag(pending, '</think>', 0);
+        if (closeIdx !== -1) {
+          pending = pending.slice(closeIdx + 8);
+          inThink = false;
+          continue;
+        }
+        if (pending.length > 7) {
+          pending = pending.slice(pending.length - 7);
+        }
+        break;
+      }
+      return { visible, inThink };
+    },
+  };
+}
+
 function stripCompletedThinkBlocks(input: string): {
   stripped: string;
   hasUnclosedThink: boolean;
@@ -910,6 +970,9 @@ function processSseDataLine(rawLine: string, state: SseStreamState): boolean {
     extractThoughtContentText(delta?.content);
   if (reasoningPiece) {
     sawActivity = true;
+    if (state.thinkingChars + reasoningPiece.length > MAX_AI_RESPONSE_CHARS) {
+      throw createResponseTooLargeError();
+    }
     state.thinkingChars += reasoningPiece.length;
     state.onReasoningChunk?.(reasoningPiece, state.thinkingChars);
   }
@@ -1324,6 +1387,7 @@ export class PcAiClient implements PcAiClientLike {
         const decoder = new TextDecoder('utf-8');
         let lineBuf = '';
         let scanFrom = 0;
+        let totalBytes = 0;
         let streamDone = false;
         let lastActivityAt = Date.now();
         try {
@@ -1348,8 +1412,11 @@ export class PcAiClient implements PcAiClientLike {
             const { value, done } = readResult;
             if (done) {
               streamDone = true;
-            } else if (value && value.byteLength > MAX_AI_RESPONSE_BYTES) {
-              throw createResponseTooLargeError();
+            } else if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > MAX_AI_RESPONSE_BYTES) {
+                throw createResponseTooLargeError();
+              }
             }
             const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true });
             const prevLineBufLen = lineBuf.length;
@@ -1633,6 +1700,7 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     let emittedContent = false;
+    const thinkFilter = onStreamEvent ? createIncrementalThinkFilter() : null;
     try {
       const result = await this.executeStreamingWithFallback(
         url,
@@ -1655,22 +1723,23 @@ export class PcAiClient implements PcAiClientLike {
                 }
               }
             : undefined,
-          onContentChunk: onStreamEvent
-            ? (_piece, accumulated) => {
-                const { stripped, hasUnclosedThink } = stripCompletedThinkBlocks(accumulated);
-                if (hasUnclosedThink) {
-                  if (!emittedContent) {
-                    onStreamEvent({ phase: 'thinking', text: '' });
+          onContentChunk:
+            onStreamEvent && thinkFilter
+              ? (piece) => {
+                  const { visible, inThink } = thinkFilter.push(piece);
+                  if (inThink) {
+                    if (!emittedContent) {
+                      onStreamEvent({ phase: 'thinking', text: '' });
+                    }
+                    return;
                   }
-                  return;
+                  const trimmed = visible.trimStart();
+                  if (trimmed.length > 0) {
+                    emittedContent = true;
+                    onStreamEvent({ phase: 'content', text: trimmed });
+                  }
                 }
-                const visible = stripped.trimStart();
-                if (visible.length > 0) {
-                  emittedContent = true;
-                  onStreamEvent({ phase: 'content', text: visible });
-                }
-              }
-            : undefined,
+              : undefined,
         },
       );
       const answerMd = cleanTutorAnswer(result.rawContent);

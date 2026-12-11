@@ -2603,5 +2603,114 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       expect(normalized).toBe(`${adversarial}/v1/chat/completions`);
       expect(elapsedMs).toBeLessThan(150);
     });
+
+    it('enforces cumulative 4 MiB SSE stream byte caps in both proxy and PcAiClient and rejects oversized reasoning floods', async () => {
+      // 1. Proxy 2xx SSE cumulative byte cap (> 4 MiB across small chunks -> 413 SSE error frame + abort)
+      const chunkBytes = new Uint8Array(512 * 1024).fill(0x20); // 512 KiB spaces
+      let abortedUpstream = false;
+      const proxyFetch = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+        init?.signal?.addEventListener('abort', () => {
+          abortedUpstream = true;
+        });
+        let emitted = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (emitted >= 10) {
+              controller.close();
+              return;
+            }
+            emitted += 1;
+            controller.enqueue(chunkBytes);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as unknown as typeof fetch;
+
+      const pair = makeMockProxyPair();
+      handleAiProxyRequest(pair.req, pair.res, vi.fn(), proxyFetch, {
+        streamIdleTimeoutMs: 5_000,
+        totalTimeoutMs: 10_000,
+      });
+      pair.reqEmitter.emit(
+        'data',
+        Buffer.from(
+          JSON.stringify({
+            targetUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          }),
+        ),
+      );
+      pair.reqEmitter.emit('end');
+      await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+      expect(abortedUpstream).toBe(true);
+      expect(pair.writtenChunks.join('')).toContain('"code":413');
+
+      // 2. PcAiClient SSE cumulative byte cap across small `: keepalive` chunks -> non-retryable bad_request
+      const keepaliveChunk = new TextEncoder().encode(`: ${'k'.repeat(512 * 1024)}\n`);
+      const clientFetch = vi.fn(async () => {
+        let count = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (count >= 10) {
+              controller.close();
+              return;
+            }
+            count += 1;
+            controller.enqueue(keepaliveChunk);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: clientFetch });
+      await expect(
+        client.consolidateDrafts(GOOGLE_SETTINGS, 'sys', 'drafts'),
+      ).rejects.toMatchObject({ kind: 'bad_request', retryable: false });
+    });
+
+    it('filters split <think> tags incrementally in askLectureQuestion without flashing partial tag prefixes', async () => {
+      const encoder = new TextEncoder();
+      const chunks = [
+        'data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"nk>internal "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"thought</thi"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"nk>Visible "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"<TH"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"INK>hidden</THINK>answer"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ];
+      const fakeFetch = vi.fn(async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const c of chunks) controller.enqueue(encoder.encode(c));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: fakeFetch });
+      const seenEvents: Array<{ phase: string; text: string }> = [];
+      const res = await client.askLectureQuestion(
+        GOOGLE_SETTINGS,
+        [{ role: 'user', content: 'Explain?' }],
+        (ev) => seenEvents.push(ev),
+      );
+      expect(res.answerMd).toBe('Visible answer');
+      expect(seenEvents.some((e) => e.phase === 'thinking')).toBe(true);
+      const contentTexts = seenEvents.filter((e) => e.phase === 'content').map((e) => e.text);
+      expect(contentTexts.every((t) => !t.includes('<thi') && !t.includes('<TH'))).toBe(true);
+      expect(contentTexts.at(-1)).toBe('Visible answer');
+    });
   });
 });
