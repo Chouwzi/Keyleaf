@@ -211,8 +211,8 @@ export class BlockEditSyncController {
     }
   }
 
-  private lockBlockNode(ed: Editor, blockId: string): void {
-    if (ed.isDestroyed || ed.view.composing) return;
+  private lockBlockNode(ed: Editor, blockId: string, allowComposing = false): void {
+    if (ed.isDestroyed || (ed.view.composing && !allowComposing)) return;
     const range = findBlockRange(ed.state.doc, blockId);
     if (range && range.node.attrs.status !== 'user_locked') {
       ed.view.dispatch(
@@ -323,12 +323,12 @@ export class BlockEditSyncController {
     this.flushPendingCompositionEditsForSet(ed);
   }
 
-  flushAll(ed: Editor): void {
+  flushAll(ed: Editor, allowComposing = false): void {
     this.flushPendingCompositionEdit(ed);
     this.flushDebouncedEdits(ed);
-    if (!ed.view.composing) {
+    if (!ed.view.composing || allowComposing) {
       for (const blockId of Array.from(this.pendingLockedIds)) {
-        this.lockBlockNode(ed, blockId);
+        this.lockBlockNode(ed, blockId, allowComposing);
       }
     }
   }

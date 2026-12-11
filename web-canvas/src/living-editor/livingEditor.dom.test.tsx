@@ -511,6 +511,36 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
   });
 
+  it('bounds composition retries and flushes the last edit when WebView omits compositionend', async () => {
+    const block = makeBlock({ id: 'capture-ime-timeout', contentMd: 'Xin chao' });
+    const fixture = mountCaptureEditor([block], 'edit');
+    const { editor, onEditBlock, onLockBlock } = fixture;
+
+    const dom = editor.view.dom;
+    Object.defineProperty(editor.view, 'composing', { configurable: true, value: true });
+    dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.insertText(' Viet', 9));
+      await Promise.resolve();
+    });
+
+    const hydratedBlocks = [makeBlock({ ...block, contentMd: 'Hydrated server text' })];
+    renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
+    expect(editor.state.doc.textContent).toContain('Xin chao Viet');
+
+    await act(async () => {
+      vi.advanceTimersByTime(3_100);
+      await Promise.resolve();
+    });
+
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({ blockId: 'capture-ime-timeout', contentMd: 'Xin chao Viet' }),
+    );
+    expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-ime-timeout');
+    expect(editor.state.doc.textContent).toContain('Xin chao Viet');
+    expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
+  });
+
   it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
     container = document.createElement('div');
     document.body.appendChild(container);

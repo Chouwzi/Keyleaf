@@ -40,6 +40,7 @@ import { useBlockEditSync } from './sync/useBlockEditSync';
 import type { LivingEditorProps } from './types';
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
+const MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS = 100;
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
   return `${lectureId ?? ''}:${blocks
@@ -130,7 +131,6 @@ function mergeBlocksPreservingLocked(
     const range = findBlockRange(doc, block.id);
     if (
       range &&
-      range.node.attrs.status === 'user_locked' &&
       pendingLocalEditIds.has(block.id)
     ) {
       const extracted = extractBlockContentMd(range.node);
@@ -388,14 +388,15 @@ export function LivingEditor({
   });
   editorRef.current = editor;
 
-  const applyPendingHydrateSyncRef = useRef<((targetEditor: Editor) => void) | null>(null);
-  applyPendingHydrateSyncRef.current = (targetEditor) => {
+  const applyPendingHydrateSyncRef = useRef<
+    ((targetEditor: Editor, allowStaleComposition?: boolean) => void) | null
+  >(null);
+  applyPendingHydrateSyncRef.current = (targetEditor, allowStaleComposition = false) => {
     if (
       !pendingHydrateSyncRef.current ||
       modeRef.current !== 'live' ||
       hydratedLectureRef.current !== lectureIdRef.current ||
-      isComposingRef.current ||
-      targetEditor.view.composing
+      (!allowStaleComposition && (isComposingRef.current || targetEditor.view.composing))
     ) {
       return;
     }
@@ -429,15 +430,33 @@ export function LivingEditor({
     if (!editor) return;
     const dom = editor.view.dom;
 
-    const flushOrRetry = () => {
+    const flushOrRetry = (attempt = 0) => {
       if (editor.isDestroyed) {
         clearDeferredCompositionPatches();
         return;
       }
       if (isComposingRef.current || editor.view.composing) {
+        if (attempt >= MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS) {
+          if (isComposingRef.current || modeRef.current === 'edit') return;
+          const endedBlockId = pendingCompositionEndedBlockRef.current;
+          pendingCompositionEndedBlockRef.current = undefined;
+          editSync.flushAll(editor, true);
+          editorAttachmentRef.current?.notifyCompositionEnd(endedBlockId);
+          const activeLecture = lectureIdRef.current;
+          const matching = deferredCompositionPatchesRef.current
+            .filter((entry) => entry.lectureId === activeLecture)
+            .map((entry) => entry.delta);
+          deferredCompositionPatchesRef.current = [];
+          deferredCompositionIdsRef.current.clear();
+          if (activeLecture && matching.length > 0) {
+            applyMutationsRef.current?.(editor, activeLecture, matching);
+          }
+          applyPendingHydrateSyncRef.current?.(editor, true);
+          return;
+        }
         deferredFlushTimerRef.current = setTimeout(() => {
           deferredFlushTimerRef.current = null;
-          flushOrRetry();
+          flushOrRetry(attempt + 1);
         }, DEFERRED_COMPOSITION_FLUSH_DELAY_MS);
         return;
       }
