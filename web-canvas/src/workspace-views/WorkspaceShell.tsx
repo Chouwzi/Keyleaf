@@ -316,7 +316,7 @@ function WorkspaceShellInner() {
       setReviewInterruptKey((key) => key + 1);
       return playback.seek(lectureId, positionMs);
     },
-    [playback],
+    [playback.seek],
   );
 
   const {
