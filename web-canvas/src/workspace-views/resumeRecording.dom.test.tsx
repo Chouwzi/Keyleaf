@@ -1116,6 +1116,7 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       const errorToast = el.querySelector('[data-toast-kind="error"]') as HTMLElement | null;
       expect(errorToast).not.toBeNull();
       expect(errorToast!.textContent).toContain('Could not continue recording');
+      expect(errorToast!.textContent).toContain('Allow microphone access to start recording.');
       expect(el.textContent).not.toContain('Recording resumed');
       expect(el.querySelector('[data-workspace-view="lecture"]')).not.toBeNull();
     });
@@ -1623,6 +1624,107 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       const errorToast = el.querySelector('[data-toast-kind="error"]') as HTMLElement | null;
       expect(errorToast).not.toBeNull();
       expect(errorToast!.textContent).toContain('Recording could not start');
+      expect(errorToast!.textContent).toContain('Allow microphone access to start recording.');
+      expect(el.textContent).not.toContain('Recording started');
+    });
+
+    it('preserves canonical actionable capture error descriptions while still failing closed on raw exception strings', async () => {
+      // 1. Meeting tab audio guidance is preserved verbatim on capture.start failure
+      const { el: meetingEl } = mountWorkspaceShell({
+        lecture: COMPLETED_LECTURE,
+        onStart: (frame, emit) => {
+          emit({
+            frame: 'intent_res',
+            intentId: frame.intentId,
+            ok: false,
+            error: {
+              code: 'PERMISSION_DENIED',
+              userMessage: 'Share a browser tab with audio enabled to capture your meeting.',
+            },
+          });
+        },
+      });
+      const meetingCard = meetingEl.querySelector('section[aria-label="Voice recording"]') as HTMLElement;
+      await act(async () => {
+        findButtonByText(meetingCard, 'Start Lecture')!.click();
+        await Promise.resolve();
+      });
+      expect(meetingEl.querySelector('[data-toast-kind="error"]')?.textContent).toContain(
+        'Share a browser tab with audio enabled to capture your meeting.',
+      );
+
+      // 2. Rebuild conflict guidance is preserved verbatim on capture.resume failure
+      const { el: rebuildEl } = mountWorkspaceShell({
+        lecture: COMPLETED_LECTURE,
+        onResume: (frame, emit) => {
+          emit({
+            frame: 'intent_res',
+            intentId: frame.intentId,
+            ok: false,
+            error: {
+              code: 'CONFLICT',
+              userMessage: 'Cannot continue recording while rebuilding notes.',
+            },
+          });
+        },
+      });
+      const rebuildCard = rebuildEl.querySelector('section[aria-label="Voice recording"]') as HTMLElement;
+      await act(async () => {
+        findButtonByText(rebuildCard, 'Continue Recording')!.click();
+        await Promise.resolve();
+      });
+      expect(rebuildEl.querySelector('[data-toast-kind="error"]')?.textContent).toContain(
+        'Cannot continue recording while rebuilding notes.',
+      );
+
+      // 3. Raw exception / stack string still fails closed to generic fallback
+      const { el: rawErrEl } = mountWorkspaceShell({
+        lecture: COMPLETED_LECTURE,
+        onStart: (frame, emit) => {
+          emit({
+            frame: 'intent_res',
+            intentId: frame.intentId,
+            ok: false,
+            error: {
+              code: 'INTERNAL_ERROR',
+              userMessage: 'DOMException: NotAllowedError at getUserMedia (stack)',
+            },
+          });
+        },
+      });
+      const rawCard = rawErrEl.querySelector('section[aria-label="Voice recording"]') as HTMLElement;
+      await act(async () => {
+        findButtonByText(rawCard, 'Start Lecture')!.click();
+        await Promise.resolve();
+      });
+      const rawToastText = rawErrEl.querySelector('[data-toast-kind="error"]')?.textContent ?? '';
+      expect(rawToastText).toContain('Could not start recording right now.');
+      expect(rawToastText).not.toContain('DOMException');
+    });
+
+    it('suppresses pulsing Recording started toast when capture transitions to PAUSED during capture.start', async () => {
+      const { el } = mountWorkspaceShell({
+        lecture: COMPLETED_LECTURE,
+        capture: { captureState: 'IDLE', lectureId: null },
+        onStart: (frame, emit) => {
+          emit({
+            frame: 'state_patch',
+            kind: 'delta',
+            generation: 1,
+            domain: 'capture',
+            patch: { captureState: 'PAUSED', lectureId: 'lec_paused_on_start' },
+          });
+          emit({ frame: 'intent_res', intentId: frame.intentId, ok: true });
+        },
+      });
+
+      const recordingCard = el.querySelector('section[aria-label="Voice recording"]') as HTMLElement;
+      await act(async () => {
+        findButtonByText(recordingCard, 'Start Lecture')!.click();
+        await Promise.resolve();
+      });
+
+      expect(el.querySelector('[data-toast-id="recording-status"]')).toBeNull();
       expect(el.textContent).not.toContain('Recording started');
     });
   });
