@@ -165,7 +165,41 @@ impl RuntimeContainer {
         })
     }
 
+    fn audio_dir(&self) -> std::path::PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            self.live.paths().audio_dir.clone()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.live.paths.audio_dir.clone()
+        }
+    }
+
+    fn sync_idle_wav_duration_before_stop(&mut self, lecture_id: &str) {
+        let Some(filename) = bridge::safe_wav_filename_for_lecture(lecture_id) else {
+            return;
+        };
+        let audio_dir = self.audio_dir();
+        if let Ok(Some(recovered_ms)) =
+            WavFileRecorder::recover_existing_duration_ms(&audio_dir, &filename)
+        {
+            #[cfg(target_os = "windows")]
+            let router = self.live.runtime_mut().router_mut();
+            #[cfg(not(target_os = "windows"))]
+            let router = self.live.runtime.router_mut();
+            let _ = router.sync_idle_lecture_duration_floor(lecture_id, recovered_ms);
+        }
+    }
+
     fn dispatch_intent(&mut self, caller_window: &str, raw_frame_json: &str) -> String {
+        if caller_window == MAIN_WINDOW_LABEL
+            && self.capture_state_and_lecture().0 == CaptureState::Idle
+            && let Some(stop_lecture_id) = bridge::extract_capture_stop_lecture_id(raw_frame_json)
+        {
+            self.sync_idle_wav_duration_before_stop(&stop_lecture_id);
+        }
+
         #[cfg(target_os = "windows")]
         let reply = handle_host_intent(self.live.runtime_mut(), caller_window, raw_frame_json);
         #[cfg(not(target_os = "windows"))]
@@ -271,15 +305,19 @@ impl RuntimeContainer {
                 }
                 if let Some(filename) = bridge::safe_wav_filename_for_lecture(lid) {
                     let audio_dir = self.live.paths().audio_dir.clone();
-                    match WavFileRecorder::create(&audio_dir, &filename) {
+                    match WavFileRecorder::open_or_create(&audio_dir, &filename) {
                         Ok(recorder) => {
-                            let _ = self
-                                .live
-                                .runtime_mut()
-                                .router_mut()
-                                .pcm_input_mut()
-                                .set_wav_recorder(Some(recorder));
+                            let recovered_ms = recorder.duration_ms();
+                            let floor_raised = {
+                                let router = self.live.runtime_mut().router_mut();
+                                let raised = router.sync_capture_elapsed_floor(lid, recovered_ms);
+                                let _ = router.pcm_input_mut().set_wav_recorder(Some(recorder));
+                                raised
+                            };
                             self.wav_lifecycle.mark_recorder_attached(true);
+                            if floor_raised {
+                                let _ = self.live.runtime_mut().emit_capture_and_notebook_resets();
+                            }
                         }
                         Err(_) => {
                             self.wav_lifecycle.mark_recorder_attached(false);
@@ -307,7 +345,7 @@ impl RuntimeContainer {
     #[cfg(not(target_os = "windows"))]
     fn sync_wav_recorder(&mut self) {
         let (state, lecture_id) = self.capture_state_and_lecture();
-        let _ = (&self.live.paths.audio_dir, WavFileRecorder::create);
+        let _ = (&self.live.paths.audio_dir, WavFileRecorder::open_or_create);
         if let bridge::WavLifecycleAction::CreateForLecture(_) =
             self.wav_lifecycle.plan(state, lecture_id.as_deref())
         {
