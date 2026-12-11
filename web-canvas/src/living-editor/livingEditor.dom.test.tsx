@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
 import { escapeMarkdownText } from '../shared/markdownText';
+import { parseMarkdownTable } from '../shared/noteFormatting';
 import { LivingEditor } from './LivingEditor';
 import {
   createLivingEditor,
@@ -76,12 +77,12 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     document.body.appendChild(container);
     root = createRoot(container);
     const onCreateBlock = vi.fn();
-    act(() => root!.render(
+    const renderEditor = (mode: 'edit' | 'live' = 'edit', lectureId = 'lec_1') => act(() => root!.render(
       <LivingEditor
-        lectureId="lec_1"
+        lectureId={lectureId}
         revision={1}
         blocks={[makeBlock({ contentMd: '' })]}
-        mode="edit"
+        mode={mode}
         theme="light"
         activePlaybackMs={null}
         highlightedBlockId={null}
@@ -89,6 +90,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
         onCreateBlock={onCreateBlock}
       />,
     ));
+    renderEditor();
     const editorBody = container.querySelector('.tiptap')!;
     const openMenu = () => act(() => {
       editorBody.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
@@ -100,6 +102,40 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     openMenu();
     act(() => document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
     expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    openMenu();
+    const slashMenu = container.querySelector<HTMLElement>('[role="menu"]')!;
+    const lastMenuItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].at(-1)!;
+    act(() => {
+      slashMenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    expect(lastMenuItem.tabIndex).toBe(0);
+    act(() => lastMenuItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })));
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    const chooseMenuItem = (label: string) => {
+      const item = [...container!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+        .find((button) => button.textContent === label)!;
+      act(() => item.click());
+    };
+    openMenu();
+    chooseMenuItem('Formula');
+    expect(onCreateBlock.mock.lastCall?.[0]).toMatchObject({ type: 'math', contentMd: 'E = mc^2' });
+
+    openMenu();
+    chooseMenuItem('Table');
+    const tableMarkdown = onCreateBlock.mock.lastCall?.[0].contentMd ?? '';
+    expect(parseMarkdownTable(tableMarkdown)).not.toBeNull();
+
+    openMenu();
+    chooseMenuItem('Chart');
+    const chart = JSON.parse(onCreateBlock.mock.lastCall?.[0].contentMd ?? '{}') as {
+      labels?: unknown[];
+      series?: Array<{ values?: unknown[] }>;
+    };
+    expect(chart.labels).toEqual(['A', 'B']);
+    expect(chart.series?.[0]?.values).toEqual([1, 2]);
+
     openMenu();
     const task = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
       .find((button) => button.textContent === 'Task')!;
@@ -110,6 +146,14 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       type: 'paragraph',
       contentMd: '- [ ] Task — Owner: [name] — Due: [date]',
     });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+
+    openMenu();
+    renderEditor('live');
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    renderEditor('edit', 'lec_2');
+    openMenu();
+    renderEditor('edit', 'lec_3');
     expect(container.querySelector('[role="menu"]')).toBeNull();
   });
 
