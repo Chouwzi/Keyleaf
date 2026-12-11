@@ -26,6 +26,7 @@ export type MobileStudioControlsSheetProps = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   isCapturing: boolean;
+  canEditNotes?: boolean;
   editorMode: EditorMode;
   isStarred?: boolean;
   captureSources?: readonly CaptureSourceOption[];
@@ -46,6 +47,7 @@ export function MobileStudioControlsSheet({
   activeCourse,
   activeLecture,
   isCapturing,
+  canEditNotes,
   editorMode,
   isStarred = false,
   captureSources = [],
@@ -61,6 +63,8 @@ export function MobileStudioControlsSheet({
 }: MobileStudioControlsSheetProps) {
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const showEditNotes =
+    canEditNotes ?? Boolean(activeLecture && (isCapturing || activeLecture.status === 'COMPLETED'));
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
 
   return (
@@ -107,7 +111,7 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
-        {activeLecture && (isCapturing || activeLecture.status === 'COMPLETED') ? (
+        {activeLecture && showEditNotes ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
               Note Mode

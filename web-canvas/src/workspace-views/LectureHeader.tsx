@@ -31,6 +31,7 @@ export type LectureHeaderProps = Readonly<{
   theme: AppTheme;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
+  canEditNotes?: boolean;
   audioStatus: AudioStatusPayload | HeaderCaptureSummary;
   isOnline: boolean;
   editorMode: EditorMode;
@@ -133,6 +134,7 @@ export function LectureHeader({
   isCompact = false,
   activeCourse,
   activeLecture,
+  canEditNotes,
   audioStatus,
   isOnline,
   editorMode,
@@ -158,6 +160,8 @@ export function LectureHeader({
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isEditing = editorMode === 'edit';
+  const showEditNotes =
+    canEditNotes ?? Boolean(activeLecture && (isCapturing || activeLecture.status === 'COMPLETED'));
   const syncLabel = resolveSyncLabel(audioStatus, activeLecture, isOnline, refinementStatus);
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));
 
@@ -384,7 +388,7 @@ export function LectureHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        {activeLecture && (isCapturing || activeLecture.status === 'COMPLETED') ? (
+        {activeLecture && showEditNotes ? (
           <button
             type="button"
             data-testid="edit-notes-toggle"

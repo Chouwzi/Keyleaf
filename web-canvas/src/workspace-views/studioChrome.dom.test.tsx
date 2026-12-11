@@ -16,6 +16,7 @@ import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
+import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { TopCourseStrip } from './TopCourseStrip';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -399,6 +400,55 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     });
     const progressBar = el.querySelector('.kl-read-progress') as HTMLElement;
     expect(progressBar.style.transform).toBe('scaleX(0.5)');
+  });
+
+  it('hides note editing controls when the active lecture cannot be edited', () => {
+    const header = mount(
+      <LectureHeader
+        isCompact={false}
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        canEditNotes={false}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: 'background-lecture', captureState: 'RECORDING' }}
+        isOnline={true}
+        editorMode="live"
+        exportResult={null}
+        onOpenSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onChangeEditorMode={vi.fn()}
+        onExport={vi.fn()}
+        onClearExportResult={vi.fn()}
+      />,
+    );
+
+    expect(header.querySelector('[data-testid="edit-notes-toggle"]')).toBeNull();
+    act(() => root!.unmount());
+    host?.remove();
+    root = null;
+    host = null;
+
+    const mobile = mount(
+      <MobileStudioControlsSheet
+        open={true}
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        isCapturing={true}
+        canEditNotes={false}
+        editorMode="live"
+        onClose={vi.fn()}
+        onChangeEditorMode={vi.fn()}
+        onSetTheme={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(mobile.querySelector('[data-testid="mobile-edit-toggle"]')).toBeNull();
   });
 
   it('DesktopStudioRail wraps FluidSoundVisualizer inside FluidDropletOrb, supports externalTab & emptyMode, and auto-submits queuedQuestion', async () => {
