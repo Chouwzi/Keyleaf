@@ -11,6 +11,10 @@ export interface RichInlineTextProps {
 }
 
 function renderInlineNode(node: JSONContent, key: number): ReactNode {
+  if (node.type === 'hardBreak') {
+    return <br key={key} />;
+  }
+
   if (node.type === 'inlineMath') {
     const latex = typeof node.attrs?.latex === 'string' ? node.attrs.latex : '';
     const rendered = renderKatexSafe(latex, false);

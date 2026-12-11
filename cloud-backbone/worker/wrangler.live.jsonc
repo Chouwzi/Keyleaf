@@ -1,0 +1,43 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "keyleaf-cloud-backbone-live",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // Free-tier live launch profile: Cloudflare Workers Free + D1 + Workers Static Assets (Admin Portal).
+  // No Paid-only `cpu_ms` override and no required R2 binding (audio endpoints degrade cleanly to 503 until R2 is enabled).
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "assets": {
+    "directory": "../../admin-portal/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/v1/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "keyleaf-db",
+      "database_id": "fac87268-53c2-425b-82e8-51dd2aa4ce7e",
+      "migrations_dir": "../d1/migrations"
+    }
+  ],
+  // Non-secret public vars only. Provision secrets via `wrangler secret put`:
+  //   GEMINI_API_KEY, AUTH_JWT_PRIVATE_JWK, ADMIN_BOOTSTRAP_PASSWORD
+  "vars": {
+    "ENVIRONMENT": "live",
+    "AUTH_JWT_ISSUER": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev/v1/auth",
+    "SUPABASE_AUDIENCE": "authenticated",
+    "ADMIN_BOOTSTRAP_EMAIL": "admin@keyleaf.dev",
+    "ALLOWED_ORIGINS": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev,https://app.keyleaf.dev",
+    "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
+    "MAX_AUDIO_UPLOAD_BYTES": "52428800",
+    "MAX_JSON_BODY_BYTES": "1048576",
+    "MAX_SYNTHESIS_BODY_BYTES": "8388608",
+    "DEFAULT_FAST_MODEL": "gemini-flash-lite-latest",
+    "DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest",
+    "AVAILABLE_MODELS_JSON": ""
+  }
+}

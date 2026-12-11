@@ -46,25 +46,29 @@ export function downsampleTo16kHz(
   return out;
 }
 
-export function encodePcm16Wav(
-  samples: Float32Array,
-  sampleRate = 16_000,
-): Uint8Array {
-  const numSamples = samples.length;
-  const dataByteLength = numSamples * 2;
-  const buffer = new ArrayBuffer(44 + dataByteLength);
-  const view = new DataView(buffer);
+function writeAsciiToView(view: DataView, offset: number, str: string): void {
+  for (let i = 0; i < str.length; i += 1) {
+    view.setUint8(offset + i, str.charCodeAt(i));
+  }
+}
 
-  const writeAscii = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i += 1) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
+function readAsciiFromBytes(bytes: Uint8Array, offset: number, len: number): string {
+  let out = '';
+  for (let i = 0; i < len; i += 1) {
+    out += String.fromCharCode(bytes[offset + i]!);
+  }
+  return out;
+}
 
-  writeAscii(0, 'RIFF');
+function writePcm16MonoWavHeader(
+  view: DataView,
+  dataByteLength: number,
+  sampleRate: number,
+): void {
+  writeAsciiToView(view, 0, 'RIFF');
   view.setUint32(4, 36 + dataByteLength, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
+  writeAsciiToView(view, 8, 'WAVE');
+  writeAsciiToView(view, 12, 'fmt ');
   view.setUint32(16, 16, true); // PCM chunk size
   view.setUint16(20, 1, true); // PCM format
   view.setUint16(22, 1, true); // Mono
@@ -72,8 +76,19 @@ export function encodePcm16Wav(
   view.setUint32(28, sampleRate * 2, true); // Byte rate
   view.setUint16(32, 2, true); // Block align
   view.setUint16(34, 16, true); // Bits per sample
-  writeAscii(36, 'data');
+  writeAsciiToView(view, 36, 'data');
   view.setUint32(40, dataByteLength, true);
+}
+
+export function encodePcm16Wav(
+  samples: Float32Array,
+  sampleRate = 16_000,
+): Uint8Array<ArrayBuffer> {
+  const numSamples = samples.length;
+  const dataByteLength = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+  writePcm16MonoWavHeader(view, dataByteLength, sampleRate);
 
   let byteOffset = 44;
   for (let i = 0; i < numSamples; i += 1) {
@@ -84,6 +99,71 @@ export function encodePcm16Wav(
   }
 
   return new Uint8Array(buffer);
+}
+
+export function extractPcm16Mono16kWavData(wavBytes: Uint8Array): Uint8Array | null {
+  if (wavBytes.byteLength <= 44) return null;
+  if (readAsciiFromBytes(wavBytes, 0, 4) !== 'RIFF' || readAsciiFromBytes(wavBytes, 8, 4) !== 'WAVE') {
+    return null;
+  }
+  if (readAsciiFromBytes(wavBytes, 12, 4) !== 'fmt ' || readAsciiFromBytes(wavBytes, 36, 4) !== 'data') {
+    return null;
+  }
+
+  const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+  const fmtChunkSize = view.getUint32(16, true);
+  const audioFormat = view.getUint16(20, true);
+  const numChannels = view.getUint16(22, true);
+  const sampleRate = view.getUint32(24, true);
+  const bitsPerSample = view.getUint16(34, true);
+  if (
+    fmtChunkSize !== 16 ||
+    audioFormat !== 1 ||
+    numChannels !== 1 ||
+    sampleRate !== 16_000 ||
+    bitsPerSample !== 16
+  ) {
+    return null;
+  }
+
+  const dataByteLen = view.getUint32(40, true);
+  if (dataByteLen < 2 || dataByteLen % 2 !== 0 || 44 + dataByteLen > wavBytes.byteLength) {
+    return null;
+  }
+
+  return wavBytes.subarray(44, 44 + dataByteLen);
+}
+
+export function encodePcm16BytesAsWav(
+  pcmChunks: readonly Uint8Array[],
+  sampleRate = 16_000,
+): Uint8Array<ArrayBuffer> {
+  let dataByteLength = 0;
+  for (const chunk of pcmChunks) {
+    dataByteLength += chunk.byteLength;
+  }
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+  writePcm16MonoWavHeader(view, dataByteLength, sampleRate);
+
+  const out = new Uint8Array(buffer);
+  let offset = 44;
+  for (const chunk of pcmChunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export function pcm16BytesToFloat32(pcmBytes: Uint8Array): Float32Array {
+  const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+  const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    const sample = view.getInt16(i * 2, true);
+    out[i] = sample < 0 ? sample / 0x8000 : sample / 0x7fff;
+  }
+  return out;
 }
 
 export function computeRmsDb(samples: Float32Array): number {
@@ -865,6 +945,7 @@ export interface VadChunkSegmenterOptions {
   micSensitivity?: number;
   getMicSensitivity?: () => number;
   maxChunkMs?: number;
+  initialElapsedMs?: number;
   onChunk: (chunk: SegmentedAudioChunk) => void;
   onIdleSilence?: (silenceDurationMs: number) => void;
 }
@@ -877,6 +958,7 @@ export class VadChunkSegmenter {
   private readonly micSensitivity: number;
   private readonly getMicSensitivity?: () => number;
   private readonly maxChunkMs?: number;
+  private readonly baseOffsetMs: number;
   private readonly onChunk: (chunk: SegmentedAudioChunk) => void;
   private readonly onIdleSilence?: (silenceDurationMs: number) => void;
   private readonly classifier: ClassroomVadClassifier;
@@ -905,20 +987,26 @@ export class VadChunkSegmenter {
     this.micSensitivity = options.micSensitivity ?? DEFAULT_MIC_SENSITIVITY;
     this.getMicSensitivity = options.getMicSensitivity;
     this.maxChunkMs = options.maxChunkMs;
+    this.baseOffsetMs =
+      typeof options.initialElapsedMs === 'number' && Number.isFinite(options.initialElapsedMs)
+        ? Math.max(0, Math.round(options.initialElapsedMs))
+        : 0;
+    this.chunkStartMs = this.baseOffsetMs;
     this.onChunk = options.onChunk;
     this.onIdleSilence = options.onIdleSilence;
     this.classifier = new ClassroomVadClassifier({ micSensitivity: this.micSensitivity });
   }
 
   getElapsedMs(): number {
-    return Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
+    return this.baseOffsetMs + Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
   }
 
   pushFrame(frame: Float32Array): void {
     if (frame.length === 0) return;
     const frameCopy = frame.slice();
     const frameMs = (frameCopy.length / this.sampleRate) * 1000;
-    const frameStartMs = Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
+    const frameStartMs =
+      this.baseOffsetMs + Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000);
     this.totalSamplesProcessed += frameCopy.length;
 
     const currentMicSensitivity = this.getMicSensitivity
@@ -947,7 +1035,7 @@ export class VadChunkSegmenter {
         this.idleSilenceFired = false;
         const preRollSamples = this.preRollFrames.reduce((acc, f) => acc + f.length, 0);
         const preRollMs = Math.round((preRollSamples / this.sampleRate) * 1000);
-        this.chunkStartMs = Math.max(0, frameStartMs - preRollMs);
+        this.chunkStartMs = Math.max(this.baseOffsetMs, frameStartMs - preRollMs);
         this.activeBuffers = [...this.preRollFrames, frameCopy];
         this.activeSamplesCount = preRollSamples + frameCopy.length;
         this.preRollFrames.length = 0;
@@ -1144,10 +1232,7 @@ export class VadChunkSegmenter {
       merged.set(buf, offset);
       offset += buf.length;
     }
-    const endMs = Math.max(
-      this.chunkStartMs + 1,
-      Math.round((this.totalSamplesProcessed / this.sampleRate) * 1000),
-    );
+    const endMs = Math.max(this.chunkStartMs + 1, this.getElapsedMs());
     const startMs = this.chunkStartMs;
 
     const overlapFrames = this.activeBuffers.slice(-this.maxPreRollFrames);
