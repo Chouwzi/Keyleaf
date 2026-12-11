@@ -1515,8 +1515,86 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(el.textContent).not.toContain('Recording resumed');
       expect(el.textContent).toContain('Could not continue recording');
       expect(el.textContent).toContain(
-        'Continuing ended sessions is not available on this device yet.',
+        'Continuing this session is not available on this device yet.',
       );
+    });
+
+    it('uses neutral unsupported fallback copy when resuming an interrupted PAUSED session no-ops', async () => {
+      const { el } = mountWorkspaceShell({
+        lecture: INTERRUPTED_LECTURE,
+        lectures: [INTERRUPTED_LECTURE],
+        capture: { captureState: 'IDLE', lectureId: null },
+        onResume: (frame, emit) => {
+          emit({ frame: 'intent_res', intentId: frame.intentId, ok: true });
+        },
+      });
+
+      const banner = Array.from(el.querySelectorAll<HTMLElement>('[role="status"]')).find((node) =>
+        node.textContent?.includes('Recording paused unexpectedly'),
+      );
+      expect(banner).toBeDefined();
+      await act(async () => {
+        findButtonByText(banner!, 'Continue Recording')!.click();
+        await Promise.resolve();
+      });
+
+      expect(el.textContent).toContain(
+        'Continuing this session is not available on this device yet.',
+      );
+      expect(el.textContent).not.toContain('Continuing ended sessions');
+    });
+
+    it('surfaces error or fallback toast instead of false Recording ended when Finish capture.stop fails or no-ops', async () => {
+      // 1. Host returns error (e.g. CONFLICT on iOS or INTERNAL_ERROR on Desktop)
+      const { el: errEl } = mountWorkspaceShell({
+        lecture: INTERRUPTED_LECTURE,
+        lectures: [INTERRUPTED_LECTURE],
+        capture: { captureState: 'IDLE', lectureId: null },
+        onStop: (frame, emit) => {
+          emit({
+            frame: 'intent_res',
+            intentId: frame.intentId,
+            ok: false,
+            error: {
+              code: 'CONFLICT',
+              userMessage: 'No active recording to finish on this device.',
+            },
+          });
+        },
+      });
+      const errBanner = Array.from(errEl.querySelectorAll<HTMLElement>('[role="status"]')).find(
+        (node) => node.textContent?.includes('Recording paused unexpectedly'),
+      );
+      await act(async () => {
+        findButtonByText(errBanner!, 'Finish')!.click();
+        await Promise.resolve();
+      });
+      expect(errEl.querySelector('[data-toast-kind="error"]')).not.toBeNull();
+      expect(errEl.textContent).toContain('Could not end recording');
+      expect(errEl.textContent).toContain('Could not finish this lecture right now.');
+      expect(errEl.textContent).not.toContain('Recording ended');
+
+      // 2. Host silently no-ops (ok: true while lecture remains PAUSED, e.g. Android)
+      const { el: noopEl } = mountWorkspaceShell({
+        lecture: INTERRUPTED_LECTURE,
+        lectures: [INTERRUPTED_LECTURE],
+        capture: { captureState: 'IDLE', lectureId: null },
+        onStop: (frame, emit) => {
+          emit({ frame: 'intent_res', intentId: frame.intentId, ok: true });
+        },
+      });
+      const noopBanner = Array.from(noopEl.querySelectorAll<HTMLElement>('[role="status"]')).find(
+        (node) => node.textContent?.includes('Recording paused unexpectedly'),
+      );
+      await act(async () => {
+        findButtonByText(noopBanner!, 'Finish')!.click();
+        await Promise.resolve();
+      });
+      expect(noopEl.textContent).toContain('Could not end recording');
+      expect(noopEl.textContent).toContain(
+        'Finishing paused sessions is not available on this device yet.',
+      );
+      expect(noopEl.textContent).not.toContain('Recording ended');
     });
 
     it('surfaces Recording could not start error toast when capture.start fails', async () => {

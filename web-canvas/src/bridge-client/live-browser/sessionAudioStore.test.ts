@@ -22,6 +22,7 @@ import {
   loadLectureAudioSegments,
   saveLectureAudioSegment,
   stitchAudioSegmentsToWav,
+  truncateLectureAudioSegments,
 } from './sessionAudioStore';
 
 interface FakeIdbOptions {
@@ -420,6 +421,30 @@ describe('1. sessionAudioStore — multi-segment storage, legacy migration, conc
     expect(loadedBlocked).toHaveLength(1);
     expect(loadedBlocked[0]!.blob).toBe(b0);
   });
+
+  it('truncates trailing segments via truncateLectureAudioSegments while keeping prior segments intact', async () => {
+    const lecId = trackLectureId('lec_truncate_segments');
+    await deleteLectureAudio(lecId);
+
+    const b0 = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/webm' });
+    const b1 = new Blob([new Uint8Array([4, 5, 6])], { type: 'audio/webm' });
+    const b2 = new Blob([new Uint8Array([7, 8, 9])], { type: 'audio/webm' });
+    await saveLectureAudioSegment(lecId, 0, b0, 2_000);
+    await saveLectureAudioSegment(lecId, 1, b1, 3_000);
+    await saveLectureAudioSegment(lecId, 2, b2, 4_000);
+
+    await truncateLectureAudioSegments(lecId, 5);
+    expect(await loadLectureAudioSegments(lecId)).toHaveLength(3);
+
+    await truncateLectureAudioSegments(lecId, 1);
+    const kept = await loadLectureAudioSegments(lecId);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.blob).toBe(b0);
+    expect(kept[0]!.durationMs).toBe(2_000);
+
+    await truncateLectureAudioSegments(lecId, 0);
+    expect(await loadLectureAudioSegments(lecId)).toEqual([]);
+  });
 });
 
 describe('2. stitchAudioSegmentsToWav & loadCombinedLectureAudioBlob', () => {
@@ -522,7 +547,10 @@ describe('3. pcAudioDsp — VadChunkSegmenter initialElapsedMs timeline offset',
 });
 
 describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-segment playback', () => {
-  it('emits periodic onAudioCheckpoint every 5 recorder chunks and on pause with offset elapsedMs', async () => {
+  function installFakeBrowserCaptureGlobals(options: {
+    getUserMedia?: ReturnType<typeof vi.fn>;
+    withSpeechRecognition?: boolean;
+  } = {}) {
     let recorderInstance: {
       state: string;
       mimeType: string;
@@ -533,6 +561,11 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
       resume: ReturnType<typeof vi.fn>;
       stop: ReturnType<typeof vi.fn>;
     } | null = null;
+    let speechInstance: {
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    } | null = null;
+    let processFrameCb: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null = null;
 
     class FakeMediaRecorder {
       static isTypeSupported = vi.fn(() => true);
@@ -558,7 +591,21 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
       }
     }
 
-    let processFrameCb: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null = null;
+    class FakeSpeechRecognition {
+      continuous = false;
+      interimResults = false;
+      maxAlternatives = 1;
+      lang = '';
+      onresult = null;
+      onerror = null;
+      onend = null;
+      start = vi.fn();
+      stop = vi.fn();
+      constructor() {
+        speechInstance = this;
+      }
+    }
+
     class FakeCaptureAudioContext {
       state = 'running';
       sampleRate = 16_000;
@@ -605,17 +652,37 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
       });
     }
 
+    const defaultTrackStop = vi.fn();
+    const getUserMedia =
+      options.getUserMedia ??
+      vi.fn().mockResolvedValue({
+        getTracks: () => [{ stop: defaultTrackStop, readyState: 'live' }],
+        getAudioTracks: () => [{ stop: defaultTrackStop, readyState: 'live' }],
+      });
+
     vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
     vi.stubGlobal('navigator', {
-      mediaDevices: {
-        getUserMedia: vi.fn().mockResolvedValue({
-          getTracks: () => [{ stop: vi.fn() }],
-          getAudioTracks: () => [{ stop: vi.fn() }],
-        }),
-      },
+      webdriver: false,
+      mediaDevices: { getUserMedia },
     });
-    vi.stubGlobal('window', { AudioContext: FakeCaptureAudioContext });
+    vi.stubGlobal('window', {
+      AudioContext: FakeCaptureAudioContext,
+      ...(options.withSpeechRecognition ? { SpeechRecognition: FakeSpeechRecognition } : {}),
+    });
+    if (options.withSpeechRecognition) {
+      vi.stubGlobal('SpeechRecognition', FakeSpeechRecognition);
+    }
 
+    return {
+      getRecorder: () => recorderInstance,
+      getSpeech: () => speechInstance,
+      getProcessFrame: () => processFrameCb,
+      defaultTrackStop,
+    };
+  }
+
+  it('emits periodic onAudioCheckpoint every 5 recorder chunks and on pause with offset elapsedMs', async () => {
+    const env = installFakeBrowserCaptureGlobals();
     const checkpoints: Array<{ size: number; segmentElapsedMs: number; totalElapsedMs: number }> = [];
     const levels: Array<{ rmsDb: number; elapsedMs: number }> = [];
 
@@ -635,6 +702,8 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     });
 
     await session.start();
+    const recorderInstance = env.getRecorder();
+    const processFrameCb = env.getProcessFrame();
     expect(recorderInstance).not.toBeNull();
     expect(processFrameCb).not.toBeNull();
 
@@ -662,6 +731,79 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     const finalBlob = await session.stop();
     expect(finalBlob).not.toBeNull();
     expect(finalBlob!.size).toBe(12);
+  });
+
+  it('honors pause() and stop() invoked while start() is still awaiting media permission', async () => {
+    let resolveMic!: (stream: unknown) => void;
+    const trackStopA = vi.fn();
+    const envPause = installFakeBrowserCaptureGlobals({
+      withSpeechRecognition: true,
+      getUserMedia: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveMic = resolve;
+          }),
+      ),
+    });
+
+    const sessionA = createRealBrowserAudioSession({
+      useBrowserSpeechPreview: true,
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onInterimSpeech: vi.fn(),
+      onMicError: vi.fn(),
+    });
+
+    const startPromiseA = sessionA.start();
+    sessionA.pause();
+    resolveMic({
+      getTracks: () => [{ stop: trackStopA, readyState: 'live' }],
+      getAudioTracks: () => [{ stop: trackStopA, readyState: 'live' }],
+    });
+    await startPromiseA;
+
+    expect(envPause.getRecorder()?.state).toBe('paused');
+    expect(envPause.getRecorder()?.pause).toHaveBeenCalledTimes(1);
+    expect(envPause.getSpeech()?.start).not.toHaveBeenCalled();
+
+    await sessionA.resume();
+    expect(envPause.getRecorder()?.state).toBe('recording');
+    expect(envPause.getSpeech()?.start).toHaveBeenCalledTimes(1);
+    await sessionA.stop();
+    expect(trackStopA).toHaveBeenCalled();
+
+    let resolveMicB!: (stream: unknown) => void;
+    const trackStopB = vi.fn();
+    const envStop = installFakeBrowserCaptureGlobals({
+      withSpeechRecognition: true,
+      getUserMedia: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveMicB = resolve;
+          }),
+      ),
+    });
+
+    const sessionB = createRealBrowserAudioSession({
+      useBrowserSpeechPreview: true,
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onInterimSpeech: vi.fn(),
+      onMicError: vi.fn(),
+    });
+    const startPromiseB = sessionB.start();
+    await sessionB.stop();
+    resolveMicB({
+      getTracks: () => [{ stop: trackStopB, readyState: 'live' }],
+      getAudioTracks: () => [{ stop: trackStopB, readyState: 'live' }],
+    });
+    await startPromiseB;
+
+    expect(trackStopB).toHaveBeenCalled();
+    expect(envStop.getRecorder()).toBeNull();
+    expect(envStop.getSpeech()).toBeNull();
   });
 
   it('decodes multi-segment audio into offset speech chunks and preserves drift-free timing across failed segments', async () => {

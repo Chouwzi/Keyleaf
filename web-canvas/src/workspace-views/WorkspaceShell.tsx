@@ -910,7 +910,8 @@ function WorkspaceShellInner() {
             return next;
           });
           if (!wasIdle) return;
-          if (runtime.read().capture.captureState === 'RECORDING') {
+          const nextCaptureState = runtime.read().capture.captureState;
+          if (nextCaptureState === 'RECORDING') {
             pushToast({
               id: 'recording-status',
               kind: 'info',
@@ -921,10 +922,13 @@ function WorkspaceShellInner() {
             });
             return;
           }
+          if (nextCaptureState === 'PAUSED') {
+            return;
+          }
           pushToast({
             kind: 'info',
             title: 'Could not continue recording',
-            description: 'Continuing ended sessions is not available on this device yet.',
+            description: 'Continuing this session is not available on this device yet.',
           });
         })
         .catch((err) => {
@@ -958,15 +962,49 @@ function WorkspaceShellInner() {
   const handleStopLectureWithFeedback = useCallback(
     (lectureId: string) => {
       const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
-      clearAnchorForLecture(lectureId);
-      void capture.stop(lectureId).catch(() => undefined);
-      pushToast({
-        id: 'recording-status',
-        kind: 'success',
-        icon: 'check',
-        title: 'Recording ended',
-        description: target?.title,
-      });
+      const wasIdle = runtime.read().capture.captureState === 'IDLE';
+      void capture
+        .stop(lectureId)
+        .then((reply) => {
+          if (!reply.ok) {
+            pushToast({
+              kind: 'error',
+              title: 'Could not end recording',
+              description: sanitizePlainError(
+                reply.error?.userMessage,
+                'Could not finish this lecture right now.',
+              ),
+            });
+            return;
+          }
+          const updated = runtime.read().document.lectures.find((l) => l.id === lectureId);
+          if (wasIdle && updated && updated.status !== 'COMPLETED') {
+            pushToast({
+              kind: 'info',
+              title: 'Could not end recording',
+              description: 'Finishing paused sessions is not available on this device yet.',
+            });
+            return;
+          }
+          clearAnchorForLecture(lectureId);
+          pushToast({
+            id: 'recording-status',
+            kind: 'success',
+            icon: 'check',
+            title: 'Recording ended',
+            description: target?.title,
+          });
+        })
+        .catch((err) => {
+          pushToast({
+            kind: 'error',
+            title: 'Could not end recording',
+            description: sanitizePlainError(
+              err instanceof Error ? err.message : undefined,
+              'Could not finish this lecture right now.',
+            ),
+          });
+        });
     },
     [capture, clearAnchorForLecture, pushToast, runtime],
   );

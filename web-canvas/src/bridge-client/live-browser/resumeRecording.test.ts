@@ -13,7 +13,11 @@ import type {
   BrowserAudioSessionCallbacks,
   BrowserAudioSessionFactory,
 } from './pcAudioEngine';
-import { PcNotebookStore } from './pcStorage';
+import {
+  PcNotebookStore,
+  readStoredStudioCapturePreferences,
+  STUDIO_PREFS_STORAGE_KEY,
+} from './pcStorage';
 import {
   deleteLectureAudio,
   loadLectureAudioSegments,
@@ -900,6 +904,7 @@ describe('4. BrowserLiveAdapter — Parity for End -> Continue -> multi-segment 
         capturePace: 'balanced',
         micSensitivity: 75,
         noiseSuppression: true,
+        saveLocalAudioBackup: true,
       }),
     });
 
@@ -1782,5 +1787,135 @@ describe('6. Regression Suite — Differential Review Races, 3-Segment Continuit
     expect(store.getLectures().find((l) => l.id === lecMixed)?.durationMs).toBe(9_000);
 
     runtime.dispose();
+  });
+
+  it('re-applies pause when capture.pause fires while session.start() is still awaiting permission', async () => {
+    let releaseStart!: () => void;
+    const audio = createControlledSessionFactory([
+      {
+        startPromise: () =>
+          new Promise<void>((resolve) => {
+            releaseStart = resolve;
+          }),
+      },
+    ]);
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      defaultPreferences: { finalReviewDepth: 'off', saveLocalAudioBackup: false },
+    });
+    const course = store.saveCourse({ title: 'Physics', colorHex: '#2563EB' });
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: audio.factory,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      targetWindow: createMockEventWindow() as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const startPromise = runtime.submit('capture.start', { courseId: course.id, title: 'Pending Pause' });
+    await vi.waitFor(() => expect(audio.sessions).toHaveLength(1));
+    const lectureId = runtime.read().capture.lectureId!;
+    createdLectureIds.push(lectureId);
+
+    await runtime.submit('capture.pause', { lectureId });
+    expect(runtime.read().capture.captureState).toBe('PAUSED');
+    expect(audio.sessions[0]!.pause).toHaveBeenCalledTimes(1);
+
+    releaseStart();
+    const startReply = await startPromise;
+    expect(startReply.ok).toBe(true);
+    expect(runtime.read().capture.captureState).toBe('PAUSED');
+    expect(audio.sessions[0]!.pause).toHaveBeenCalledTimes(2);
+    expect(store.getLectures().find((l) => l.id === lectureId)?.status).toBe('PAUSED');
+
+    runtime.dispose();
+  });
+
+  it('truncates checkpointed continuation segment when saveLocalAudioBackup is toggled off mid-continuation and syncs BrowserLiveAdapter preference', async () => {
+    const seg0Blob = makeSpeechWavBlob(1, 240);
+    const seg1CheckpointBlob = makeSpeechWavBlob(1, 360);
+    const seg1StopBlob = makeSpeechWavBlob(1, 420);
+    const audio = createControlledSessionFactory([
+      { stopBlob: seg0Blob },
+      { stopBlob: seg1StopBlob },
+    ]);
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      defaultPreferences: { finalReviewDepth: 'off', saveLocalAudioBackup: true },
+    });
+    const course = store.saveCourse({ title: 'History', colorHex: '#7C3AED' });
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: audio.factory,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      targetWindow: createMockEventWindow() as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    await runtime.submit('capture.start', { courseId: course.id, title: 'Mid-Toggle Backup' });
+    const lecId = runtime.read().capture.lectureId!;
+    createdLectureIds.push(lecId);
+    audio.sessions[0]!.callbacks.onLevel(-20, 4_000);
+    await runtime.submit('capture.stop', { lectureId: lecId });
+    expect(await loadLectureAudioSegments(lecId)).toHaveLength(1);
+
+    // Continue with backup still ON, write checkpoint for segment 1, then turn backup OFF before End
+    await runtime.submit('capture.resume', { lectureId: lecId });
+    audio.sessions[1]!.callbacks.onLevel(-20, 9_000);
+    audio.sessions[1]!.callbacks.onAudioCheckpoint?.(seg1CheckpointBlob, 5_000, 9_000);
+    await vi.waitFor(async () => expect(await loadLectureAudioSegments(lecId)).toHaveLength(2));
+
+    await runtime.submit('vault.updatePreferences', { saveLocalAudioBackup: false });
+    await runtime.submit('capture.stop', { lectureId: lecId });
+
+    const kept = await loadLectureAudioSegments(lecId);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.blob).toBe(seg0Blob);
+    runtime.dispose();
+
+    // readStoredStudioCapturePreferences & BrowserLiveAdapter respect saveLocalAudioBackup: false
+    const memStorage = makeMemoryStorage();
+    expect(readStoredStudioCapturePreferences(memStorage).saveLocalAudioBackup).toBe(false);
+    memStorage.setItem(STUDIO_PREFS_STORAGE_KEY, JSON.stringify({ saveLocalAudioBackup: true }));
+    expect(readStoredStudioCapturePreferences(memStorage).saveLocalAudioBackup).toBe(true);
+    memStorage.setItem(STUDIO_PREFS_STORAGE_KEY, JSON.stringify({ saveLocalAudioBackup: false }));
+    expect(readStoredStudioCapturePreferences(memStorage).saveLocalAudioBackup).toBe(false);
+
+    const adapterAudio = createControlledSessionFactory([{ stopBlob: seg0Blob }]);
+    const adapterStore = new PcNotebookStore({ storage: memStorage, secretStorage: makeMemoryStorage() });
+    const adapterCourse = adapterStore.saveCourse({ title: 'AdapterPrivacy', colorHex: '#0F766E' });
+    const adapter = new BrowserLiveAdapter({
+      store: adapterStore,
+      audioSessionFactory: adapterAudio.factory,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      getStudioPreferences: () => readStoredStudioCapturePreferences(memStorage),
+    });
+    adapter.send({ type: 'StartLecture', payload: { courseId: adapterCourse.id, title: 'No Save' } });
+    await vi.waitFor(() => expect(adapterAudio.sessions).toHaveLength(1));
+    const adapterLecId = adapterStore.getActiveLectureId()!;
+    createdLectureIds.push(adapterLecId);
+    adapterAudio.sessions[0]!.callbacks.onAudioCheckpoint?.(seg0Blob, 2_000, 2_000);
+    adapter.send({ type: 'StopLecture', payload: { lectureId: adapterLecId } });
+    await vi.waitFor(() =>
+      expect(adapterStore.getLectures().find((l) => l.id === adapterLecId)?.status).toBe('COMPLETED'),
+    );
+    expect(await loadLectureAudioSegments(adapterLecId)).toHaveLength(0);
+    adapter.dispose();
   });
 });

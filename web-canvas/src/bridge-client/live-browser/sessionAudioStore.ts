@@ -465,6 +465,26 @@ export async function loadCombinedLectureAudioBlob(
   return stitchAudioSegmentsToWav(segments, decodeToMono16k);
 }
 
+export async function truncateLectureAudioSegments(
+  lectureId: string,
+  keepCount: number,
+): Promise<void> {
+  const safeKeep = Number.isInteger(keepCount) ? Math.max(0, keepCount) : 0;
+  if (safeKeep === 0) {
+    await deleteLectureAudio(lectureId);
+    return;
+  }
+
+  const expectedGen = getLectureGeneration(lectureId);
+  await enqueueLectureOp(lectureId, async () => {
+    if (getLectureGeneration(lectureId) !== expectedGen) return;
+    const existing = await readLectureAudioSegmentsUnlocked(lectureId);
+    if (getLectureGeneration(lectureId) !== expectedGen) return;
+    if (existing.length <= safeKeep) return;
+    await persistSegmentsIfCurrent(lectureId, existing.slice(0, safeKeep), expectedGen);
+  });
+}
+
 export async function deleteLectureAudio(lectureId: string): Promise<void> {
   lectureGenerations.set(lectureId, getLectureGeneration(lectureId) + 1);
   clearMemoryFallback(lectureId);

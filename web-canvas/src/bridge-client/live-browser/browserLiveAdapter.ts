@@ -77,6 +77,9 @@ export class BrowserLiveAdapter implements TransportPort {
       delegate: {
         getCaptureMode: () => this.captureMode,
         getCapturePreferences: () => this.readStudioPreferences(),
+        shouldKeepLocalAudio: () =>
+          this.readStudioPreferences().saveLocalAudioBackup ??
+          this.store.getPreferences().saveLocalAudioBackup,
         getRefinementProgressScale: () => 100,
         resetPlayer: () => this.player.reset(),
         onCaptureStateChanged: () => this.emitAudioStatus(),

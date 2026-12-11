@@ -252,6 +252,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   let chunksSinceCheckpoint = 0;
   let recorderMime = 'audio/webm';
   let paused = false;
+  let stopped = false;
   let lastLevelEmitMs = 0;
 
   const baseOffsetMs =
@@ -270,6 +271,39 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
       }
     }
     managedStreams.length = 0;
+  };
+
+  const teardownGraphAndStreams = async (): Promise<void> => {
+    setActiveAcousticAnalyser(null);
+    try {
+      analyserNode?.disconnect();
+      analyserNode = null;
+      captureHandle?.disconnect();
+      captureHandle = null;
+      voiceGraph?.disconnectAll();
+      voiceGraph = null;
+      for (const node of sourceNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          /* ignore */
+        }
+      }
+      sourceNodes.length = 0;
+    } catch {
+      // Ignore disconnect errors
+    }
+    stopManagedStreams();
+    fallbackRecordStream = null;
+    const ctxToClose = audioCtx;
+    audioCtx = null;
+    if (ctxToClose) {
+      try {
+        await ctxToClose.close();
+      } catch {
+        // Ignore
+      }
+    }
   };
 
   const resolveDenoiseEnabled = (): boolean => {
@@ -406,12 +440,21 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         }
       }
 
+      if (stopped) {
+        await teardownGraphAndStreams();
+        return;
+      }
+
       const AudioContextCtor =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioCtx = new AudioContextCtor();
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
+      }
+      if (stopped) {
+        await teardownGraphAndStreams();
+        return;
       }
 
       let inputGraphNode: AudioNode;
@@ -457,11 +500,13 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         analyserNode.fftSize = 128;
         analyserNode.smoothingTimeConstant = 0.74;
         voiceGraph.outputNode.connect(analyserNode);
-        setActiveAcousticAnalyser(analyserNode);
+        if (!paused && !stopped) {
+          setActiveAcousticAnalyser(analyserNode);
+        }
       }
 
       captureHandle = await attachAudioCaptureNode(audioCtx, voiceGraph.outputNode, (frame16k) => {
-        if (paused) return;
+        if (paused || stopped) return;
         segmenter.pushFrame(frame16k);
         const now = Date.now();
         if (now - lastLevelEmitMs >= 180) {
@@ -469,6 +514,14 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           callbacks.onLevel(computeRmsDb(frame16k), segmenter.getElapsedMs());
         }
       });
+      if (stopped) {
+        await teardownGraphAndStreams();
+        return;
+      }
+      if (paused) {
+        captureHandle.setPaused(true);
+        setActiveAcousticAnalyser(null);
+      }
 
       if (callbacks.useBrowserSpeechPreview !== false && callbacks.onInterimSpeech) {
         const sharedTrack =
@@ -481,10 +534,14 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           captureMode: mode,
           sharedTrack,
           onInterimSpeech: callbacks.onInterimSpeech,
+          initiallyPaused: paused,
         });
+        if (paused) {
+          speechPreview.pause();
+        }
       }
 
-      if (typeof MediaRecorder !== 'undefined') {
+      if (!stopped && typeof MediaRecorder !== 'undefined') {
         try {
           recorderMime = pickSupportedMime();
           const recordTargetStream = voiceGraph.processedStream ?? fallbackRecordStream;
@@ -503,6 +560,13 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
               }
             };
             mediaRecorder.start(1000);
+            if (paused && mediaRecorder.state === 'recording') {
+              try {
+                mediaRecorder.pause();
+              } catch {
+                /* ignore */
+              }
+            }
           }
         } catch {
           mediaRecorder = null;
@@ -546,13 +610,14 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     },
 
     async stop(): Promise<Blob | null> {
+      stopped = true;
+      paused = true;
       speechPreview?.stop();
       speechPreview = null;
       if (captureHandle) {
         captureHandle.setPaused(true);
         await captureHandle.flush();
       }
-      paused = true;
       segmenter.flushRemaining();
 
       let archiveBlob: Blob | null = null;
@@ -573,33 +638,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         });
       }
 
-      setActiveAcousticAnalyser(null);
-      try {
-        analyserNode?.disconnect();
-        captureHandle?.disconnect();
-        captureHandle = null;
-        voiceGraph?.disconnectAll();
-        for (const node of sourceNodes) {
-          try {
-            node.disconnect();
-          } catch {
-            /* ignore */
-          }
-        }
-        sourceNodes.length = 0;
-      } catch {
-        // Ignore disconnect errors
-      }
-      stopManagedStreams();
-      fallbackRecordStream = null;
-      if (audioCtx) {
-        try {
-          await audioCtx.close();
-        } catch {
-          // Ignore
-        }
-      }
-      audioCtx = null;
+      await teardownGraphAndStreams();
       return archiveBlob;
     },
   };

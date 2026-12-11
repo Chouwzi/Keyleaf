@@ -48,6 +48,7 @@ const DEFAULT_MIC_SENSITIVITY = 75;
 export interface StudioCapturePreferences extends NoteCapturePreferences {
   micSensitivity: number;
   noiseSuppression: boolean;
+  saveLocalAudioBackup?: boolean;
 }
 
 function resolveSafeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
@@ -109,6 +110,7 @@ export function readStoredStudioCapturePreferences(
   const notePrefs = readStoredNotePreferences(target);
   let noiseSuppression = true;
   let micSensitivity = DEFAULT_MIC_SENSITIVITY;
+  let saveLocalAudioBackup = DEFAULT_STUDIO_PREFERENCES.saveLocalAudioBackup;
   if (target) {
     try {
       const raw = readRawStudioPreferences(target);
@@ -116,18 +118,23 @@ export function readStoredStudioCapturePreferences(
         const parsed = JSON.parse(raw) as {
           noiseSuppression?: unknown;
           micSensitivity?: unknown;
+          saveLocalAudioBackup?: unknown;
         };
         noiseSuppression = parsed.noiseSuppression !== false;
         if (typeof parsed.micSensitivity === 'number' && Number.isFinite(parsed.micSensitivity)) {
           micSensitivity = Math.min(100, Math.max(0, Math.round(parsed.micSensitivity)));
         }
+        if (typeof parsed.saveLocalAudioBackup === 'boolean') {
+          saveLocalAudioBackup = parsed.saveLocalAudioBackup;
+        }
       }
     } catch {
       noiseSuppression = true;
       micSensitivity = DEFAULT_MIC_SENSITIVITY;
+      saveLocalAudioBackup = DEFAULT_STUDIO_PREFERENCES.saveLocalAudioBackup;
     }
   }
-  return { ...notePrefs, micSensitivity, noiseSuppression };
+  return { ...notePrefs, micSensitivity, noiseSuppression, saveLocalAudioBackup };
 }
 
 const IS_DEV_OR_TEST_BUILD =

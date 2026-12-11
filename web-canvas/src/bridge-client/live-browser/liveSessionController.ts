@@ -52,6 +52,7 @@ import {
   loadCombinedLectureAudioBlob,
   loadLectureAudioSegments,
   saveLectureAudioSegment,
+  truncateLectureAudioSegments,
 } from './sessionAudioStore';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
@@ -1038,6 +1039,7 @@ export class LiveSessionController {
     this.activeSegmentBaseOffsetMs = baseOffsetMs;
     this.rmsDb = -54;
     this.silenced = false;
+    const launchEpoch = this.captureStateEpoch;
 
     this.delegate.onNotebookReset(requestId);
     this.delegate.onCaptureStateChanged();
@@ -1082,10 +1084,12 @@ export class LiveSessionController {
       if (micErrorMessage !== null) {
         return { ok: false, code: 'PERMISSION_DENIED', userMessage: micErrorMessage };
       }
+      const currentCaptureState = this.getCaptureState();
       if (
         this.disposed ||
         this.activeSession !== session ||
-        this.recordingLectureId !== lectureId
+        this.recordingLectureId !== lectureId ||
+        currentCaptureState === 'IDLE'
       ) {
         void session.stop().catch(() => undefined);
         return {
@@ -1095,6 +1099,11 @@ export class LiveSessionController {
         };
       }
       this.permissions = { ...this.permissions, microphoneGranted: true };
+      if (currentCaptureState === 'PAUSED' || this.captureStateEpoch !== launchEpoch) {
+        session.pause();
+        this.rmsDb = -60;
+        this.delegate.onCaptureStateChanged();
+      }
       return { ok: true, lectureId };
     } catch {
       startSettled = true;
@@ -1166,6 +1175,8 @@ export class LiveSessionController {
     if (!keepLocalAudio) {
       if (segIndex === 0) {
         await deleteLectureAudio(lectureId).catch(() => undefined);
+      } else {
+        await truncateLectureAudioSegments(lectureId, segIndex).catch(() => undefined);
       }
     } else if (!this.disposed && blob && blob.size > 0) {
       const segDurationMs = Math.max(0, Math.round(elapsed - baseOffset));
