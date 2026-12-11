@@ -17,6 +17,7 @@ export interface InstantSpeechPreviewOptions {
   /** Receives each utterance separately, so a transcript can follow changes. */
   onSpeechResult?: (text: string, isFinal: boolean) => void;
   lang?: string;
+  initiallyPaused?: boolean;
 }
 
 interface SpeechRecognitionResultItemLike {
@@ -163,7 +164,7 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
   recognition.maxAlternatives = 1;
   recognition.lang = options.lang ?? 'vi-VN';
 
-  let paused = false; let stopped = false; let permanentlyDisabled = false;
+  let paused = Boolean(options.initiallyPaused); let stopped = false; let permanentlyDisabled = false;
   let running = false; let emptyRestarts = 0; let lastEmitted = '';
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -207,7 +208,7 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
     restartTimer = setTimeout(tryStart, 600 * emptyRestarts);
   };
 
-  tryStart();
+  if (!paused) tryStart();
   return {
     pause() { paused = true; if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; } try { recognition.stop(); } catch { /* ignore */ } },
     resume() { if (!stopped && !permanentlyDisabled) { paused = false; tryStart(); } },

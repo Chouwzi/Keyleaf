@@ -7,7 +7,6 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import { createFileSummaryMiddleware } from './server/fileSummary.ts';
 import { AI_PROXY_PATH, isLocalAiRequest, PROXY_HOP_HEADER } from './server/localAiRequest.ts';
-import { readBoundedBodyText } from './src/shared/boundedBodyText.ts';
 import { FILE_SUMMARY_PATH } from './src/shared/fileSummary.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -196,31 +195,6 @@ export type ProxyUrlValidationResult =
   | { ok: true; url: string }
   | { ok: false; status: 400 | 403; error: string };
 
-/**
- * Largest envelope this dev proxy will read. Twelve megabytes of recorded audio
- * arrive as roughly sixteen megabytes of base64, so the envelope needs headroom
- * above the decoded limit.
- */
-const MAX_AI_PROXY_REQUEST_BYTES = 17 * 1024 * 1024;
-
-/** Largest upstream body, after decoding, that this proxy will forward. */
-const MAX_AI_PROXY_UPSTREAM_BYTES = 12 * 1024 * 1024;
-
-function endProxyJson(
-  res: ServerResponse,
-  status: number,
-  payload: Record<string, unknown>,
-): void {
-  if (res.headersSent || res.writableEnded) {
-    if (!res.writableEnded) res.end();
-    return;
-  }
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('x-keyleaf-proxy', '1');
-  res.end(JSON.stringify(payload));
-}
-
 export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationResult {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ok: false, status: 400, error: 'Invalid target URL' };
@@ -248,93 +222,533 @@ export function validateAiProxyTargetUrl(rawUrl: unknown): ProxyUrlValidationRes
   return { ok: true, url: parsed.toString() };
 }
 
+export interface AiProxyTimeouts {
+  bodyReadTimeoutMs?: number;
+  headersTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
+  totalTimeoutMs?: number;
+}
+
+const DEFAULT_AI_PROXY_TIMEOUTS = {
+  bodyReadTimeoutMs: 30_000,
+  headersTimeoutMs: 65_000,
+  streamIdleTimeoutMs: 45_000,
+  totalTimeoutMs: 180_000,
+} as const;
+
+/**
+ * Largest envelope this dev proxy will read. Twelve megabytes of recorded audio
+ * arrive as roughly sixteen megabytes of base64, so the envelope needs headroom
+ * above the decoded limit.
+ */
+const MAX_AI_PROXY_REQUEST_BYTES = 17 * 1024 * 1024;
+/** Largest upstream body, after decoding, that this proxy will forward. */
+const MAX_AI_PROXY_UPSTREAM_BYTES = 12 * 1024 * 1024;
+/** Largest upstream answer this proxy will read back into memory. */
+const MAX_AI_PROXY_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_RETRY_AFTER_HEADER_LENGTH = 64;
+const PRINTABLE_ASCII_HEADER_RE = /^[\x20-\x7e]{1,64}$/;
+
+const ALLOWED_PROXY_OUTBOUND_HEADERS = new Set([
+  'content-type',
+  'accept',
+  'authorization',
+  'cf-access-client-id',
+  'cf-access-client-secret',
+]);
+
+class ProxyTimeoutError extends Error {
+  constructor(message = 'Upstream request timed out') {
+    super(message);
+    this.name = 'ProxyTimeoutError';
+  }
+}
+
+class ProxyResponseTooLargeError extends Error {
+  constructor(message = 'Upstream response too large') {
+    super(message);
+    this.name = 'ProxyResponseTooLargeError';
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeRetryAfterHeader(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_RETRY_AFTER_HEADER_LENGTH) return null;
+  return PRINTABLE_ASCII_HEADER_RE.test(trimmed) ? trimmed : null;
+}
+
+function invokeSilently(action: () => unknown): void {
+  let result: unknown;
+  try {
+    result = action();
+  } catch {
+    return;
+  }
+  if (
+    (typeof result === 'object' || typeof result === 'function') &&
+    result !== null &&
+    typeof (result as PromiseLike<unknown>).then === 'function'
+  ) {
+    void Promise.resolve(result).catch(() => {});
+  }
+}
+
+function closeAsyncIterator(iterator: AsyncIterator<unknown>): void {
+  if (typeof iterator.return !== 'function') return;
+  invokeSilently(() => iterator.return!());
+}
+
+function cancelResponseBody(response: Response | null | undefined): void {
+  const body = response?.body;
+  if (!body || body.locked || typeof body.cancel !== 'function') return;
+  invokeSilently(() => body.cancel());
+}
+
+function sendProxyJsonError(res: ServerResponse, status: number, error: string): void {
+  if (res.headersSent || res.writableEnded) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('x-keyleaf-proxy', '1');
+  res.end(JSON.stringify({ error }));
+}
+
+function emitSseErrorFrame(res: ServerResponse, code: 413 | 502 | 504): void {
+  if (res.writableEnded) return;
+  const message =
+    code === 504
+      ? 'Upstream stream timed out'
+      : code === 413
+        ? 'Upstream stream exceeded size limit'
+        : 'Upstream stream failed';
+  try {
+    res.write(`\n\ndata: ${JSON.stringify({ error: { code, message } })}\n\n`);
+  } catch {
+    // Socket already closed
+  }
+}
+
+function resolveSseErrorCode(timedOut: boolean, err: unknown): 413 | 502 | 504 {
+  if (err instanceof ProxyResponseTooLargeError) return 413;
+  return timedOut || err instanceof ProxyTimeoutError ? 504 : 502;
+}
+
+function raceProxyTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => void,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    onTimeout();
+    void promise.then(
+      (value) => {
+        onLateResolve?.(value);
+      },
+      () => {},
+    );
+    return Promise.reject(new ProxyTimeoutError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      onTimeout();
+      void promise.catch(() => {});
+      reject(new ProxyTimeoutError());
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) {
+          onLateResolve?.(value);
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function writeSseChunkWithBackpressure(
+  res: ServerResponse,
+  chunk: Uint8Array,
+  waitMs: number,
+  signal: AbortSignal,
+  isClientClosed: () => boolean,
+  onTimeout: () => void,
+): Promise<void> {
+  if (res.writableEnded || isClientClosed()) return;
+  const canContinue = res.write(chunk);
+  if (canContinue !== false || typeof res.once !== 'function') return;
+  if (res.writableEnded || isClientClosed() || signal.aborted) return;
+
+  let onDrain!: () => void;
+  let onClose!: () => void;
+  let onAbort!: () => void;
+  const drainPromise = new Promise<void>((resolve, reject) => {
+    onDrain = () => resolve();
+    onClose = () => resolve();
+    onAbort = () => {
+      if (isClientClosed()) {
+        resolve();
+      } else {
+        reject(new ProxyTimeoutError());
+      }
+    };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await raceProxyTimeout(drainPromise, waitMs, onTimeout);
+  } finally {
+    if (typeof res.off === 'function') {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+    } else if (typeof res.removeListener === 'function') {
+      res.removeListener('drain', onDrain);
+      res.removeListener('close', onClose);
+    }
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function readResponseTextWithCap(
+  upstream: Response,
+  maxBytes: number,
+  getRemainingMs: () => number,
+  onTimeout: () => void,
+  onBodyClaimed: () => void,
+): Promise<string> {
+  const body = upstream.body;
+  if (body && typeof body.getReader === 'function') {
+    onBodyClaimed();
+    const reader = body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let text = '';
+    let doneReading = false;
+    try {
+      while (true) {
+        const { value, done } = await raceProxyTimeout(reader.read(), getRemainingMs(), onTimeout);
+        if (done) {
+          doneReading = true;
+          text += decoder.decode();
+          break;
+        }
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            throw new ProxyResponseTooLargeError();
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      return text;
+    } finally {
+      if (!doneReading) {
+        void reader.cancel().catch(() => {});
+      }
+    }
+  }
+
+  if (body && typeof (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === 'function') {
+    onBodyClaimed();
+    const iterator = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let text = '';
+    let doneReading = false;
+    try {
+      while (true) {
+        const step = await raceProxyTimeout(iterator.next(), getRemainingMs(), onTimeout);
+        if (step.done) {
+          doneReading = true;
+          text += decoder.decode();
+          break;
+        }
+        if (step.value) {
+          const chunk =
+            step.value instanceof Uint8Array ? step.value : Buffer.from(step.value);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            throw new ProxyResponseTooLargeError();
+          }
+          text += decoder.decode(chunk, { stream: true });
+        }
+      }
+      return text;
+    } finally {
+      if (!doneReading) {
+        closeAsyncIterator(iterator);
+      }
+    }
+  }
+
+  const text = await raceProxyTimeout(upstream.text(), getRemainingMs(), onTimeout);
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new ProxyResponseTooLargeError();
+  }
+  return text;
+}
+
 export function handleAiProxyRequest(
   req: IncomingMessage,
   res: ServerResponse,
   next: () => void,
   fetchImpl: typeof fetch = fetch,
+  timeouts?: AiProxyTimeouts,
 ): void {
   if (req.url !== AI_PROXY_PATH || req.method !== 'POST') {
     next();
     return;
   }
   if (!isLocalAiRequest(req)) {
-    res.statusCode = 403;
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('x-keyleaf-proxy', '1');
-    res.end(JSON.stringify({ error: 'Cross-site proxy requests are not allowed' }));
+    sendProxyJsonError(res, 403, 'Cross-site proxy requests are not allowed');
     return;
   }
+  const rawContentLength = req.headers['content-length'];
+  const declaredLength =
+    typeof rawContentLength === 'string'
+      ? Number(rawContentLength)
+      : Array.isArray(rawContentLength)
+        ? Number(rawContentLength[0])
+        : Number.NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_AI_PROXY_REQUEST_BYTES) {
+    sendProxyJsonError(res, 413, 'Request body too large');
+    return;
+  }
+
+  const bodyReadTimeoutMs =
+    timeouts?.bodyReadTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.bodyReadTimeoutMs;
+  const headersTimeoutMs = timeouts?.headersTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.headersTimeoutMs;
+  const streamIdleTimeoutMs =
+    timeouts?.streamIdleTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.streamIdleTimeoutMs;
+  const totalTimeoutMs = timeouts?.totalTimeoutMs ?? DEFAULT_AI_PROXY_TIMEOUTS.totalTimeoutMs;
+
+  if (!Number.isFinite(bodyReadTimeoutMs) || bodyReadTimeoutMs <= 0) {
+    sendProxyJsonError(res, 408, 'Request body read timed out');
+    return;
+  }
+
   const abortController = new AbortController();
   let requestEnded = false;
-  res.on?.('close', () => {
-    if (!res.writableEnded) abortController.abort();
-  });
-  req.on('close', () => {
-    if (!res.writableEnded && (!requestEnded || !req.socket || req.socket.destroyed)) {
-      abortController.abort();
+  let inboundClosed = false;
+  let clientClosed = false;
+  let bodyReadTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearBodyReadTimer = () => {
+    if (bodyReadTimer !== null) {
+      clearTimeout(bodyReadTimer);
+      bodyReadTimer = null;
     }
-  });
+  };
+  const clearTotalTimer = () => {
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer);
+      totalTimer = null;
+    }
+  };
 
   const chunks: Buffer[] = [];
   let receivedBytes = 0;
-  let envelopeTooLarge = false;
-  req.on('data', (chunk: Buffer) => {
-    if (envelopeTooLarge) return;
-    receivedBytes += chunk.length;
-    if (receivedBytes > MAX_AI_PROXY_REQUEST_BYTES) {
-      // Stop buffering a body that can never be forwarded, and answer once.
-      envelopeTooLarge = true;
-      chunks.length = 0;
+
+  bodyReadTimer = setTimeout(() => {
+    if (requestEnded || inboundClosed) return;
+    inboundClosed = true;
+    chunks.length = 0;
+    abortController.abort();
+    sendProxyJsonError(res, 408, 'Request body read timed out');
+  }, bodyReadTimeoutMs);
+  bodyReadTimer.unref?.();
+
+  res.on?.('close', () => {
+    clearBodyReadTimer();
+    clearTotalTimer();
+    if (!res.writableEnded) {
+      clientClosed = true;
       abortController.abort();
-      endProxyJson(res, 413, { error: 'This recording is too large for the local proxy.' });
+    }
+  });
+  req.on('close', () => {
+    if (!res.writableEnded && (!requestEnded || !req.socket || req.socket.destroyed)) {
+      clientClosed = true;
+      clearBodyReadTimer();
+      clearTotalTimer();
+      abortController.abort();
+    }
+  });
+  req.on('error', () => {
+    clientClosed = true;
+    inboundClosed = true;
+    chunks.length = 0;
+    clearBodyReadTimer();
+    clearTotalTimer();
+    abortController.abort();
+    if (!res.writableEnded) {
+      if (!res.headersSent) {
+        sendProxyJsonError(res, 400, 'Request stream failed');
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  req.on('data', (chunk: Buffer | Uint8Array | string) => {
+    if (inboundClosed || requestEnded || clientClosed || res.writableEnded) return;
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === 'string'
+        ? Buffer.from(chunk, 'utf8')
+        : Buffer.from(chunk);
+    receivedBytes += buf.byteLength;
+    if (receivedBytes > MAX_AI_PROXY_REQUEST_BYTES) {
+      inboundClosed = true;
+      chunks.length = 0;
+      clearBodyReadTimer();
+      sendProxyJsonError(res, 413, 'Request body too large');
       return;
     }
-    chunks.push(chunk);
+    chunks.push(buf);
   });
   req.on('end', () => {
+    clearBodyReadTimer();
     requestEnded = true;
-    if (envelopeTooLarge) return;
+    if (inboundClosed || clientClosed || res.writableEnded) return;
     void (async () => {
+      const deadlineAt = Date.now() + totalTimeoutMs;
+      let timedOut = false;
+      let upstreamResponse: Response | null = null;
+      let upstreamBodyConsumed = false;
+      if (Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0) {
+        totalTimer = setTimeout(() => {
+          timedOut = true;
+          abortController.abort();
+        }, totalTimeoutMs);
+      } else {
+        timedOut = true;
+        abortController.abort();
+      }
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         chunks.length = 0;
-        const parsed = JSON.parse(raw) as {
-          targetUrl?: string;
-          headers?: Record<string, string>;
-          body?: string;
-          bodyBase64?: string;
-        };
-        const validation = validateAiProxyTargetUrl(parsed.targetUrl);
-        if (!validation.ok) {
-          endProxyJson(res, validation.status, { error: validation.error });
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
           return;
         }
-
+        if (!isPlainObject(parsed)) {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
+          return;
+        }
+        const validation = validateAiProxyTargetUrl(parsed.targetUrl);
+        if (!validation.ok) {
+          sendProxyJsonError(res, validation.status, validation.error);
+          return;
+        }
+        if (parsed.body !== undefined && typeof parsed.body !== 'string') {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
+          return;
+        }
+        if (parsed.bodyBase64 !== undefined && typeof parsed.bodyBase64 !== 'string') {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
+          return;
+        }
+        // Audio arrives base64-encoded so JSON stays valid; decode it here and
+        // refuse a body that would expand past the upstream limit.
         let upstreamBody: string | Uint8Array = parsed.body ?? '{}';
         if (typeof parsed.bodyBase64 === 'string' && parsed.bodyBase64.length > 0) {
           const decoded = Buffer.from(parsed.bodyBase64, 'base64');
           if (decoded.byteLength > MAX_AI_PROXY_UPSTREAM_BYTES) {
-            endProxyJson(res, 413, { error: 'This recording is too large for the local proxy.' });
+            sendProxyJsonError(res, 413, 'This recording is too large for the local proxy.');
             return;
           }
           upstreamBody = decoded;
-        } else if (typeof parsed.body === 'string' && parsed.body.length > MAX_AI_PROXY_UPSTREAM_BYTES) {
-          endProxyJson(res, 413, { error: 'This request is too large for the local proxy.' });
+        } else if (
+          typeof parsed.body === 'string' &&
+          parsed.body.length > MAX_AI_PROXY_UPSTREAM_BYTES
+        ) {
+          sendProxyJsonError(res, 413, 'This request is too large for the local proxy.');
+          return;
+        }
+        if (parsed.headers !== undefined && !isPlainObject(parsed.headers)) {
+          sendProxyJsonError(res, 400, 'Invalid proxy request headers');
+          return;
+        }
+        const upstreamHeaders = new Headers();
+        if (parsed.headers !== undefined) {
+          for (const [rawKey, rawVal] of Object.entries(parsed.headers)) {
+            if (typeof rawVal !== 'string') {
+              sendProxyJsonError(res, 400, 'Invalid proxy request headers');
+              return;
+            }
+            const lowerKey = rawKey.toLowerCase();
+            if (!ALLOWED_PROXY_OUTBOUND_HEADERS.has(lowerKey)) continue;
+            try {
+              upstreamHeaders.set(lowerKey, rawVal);
+            } catch {
+              sendProxyJsonError(res, 400, 'Invalid proxy request headers');
+              return;
+            }
+          }
+        }
+        if (!upstreamHeaders.has('content-type')) {
+          upstreamHeaders.set('content-type', 'application/json');
+        }
+        upstreamHeaders.set(PROXY_HOP_HEADER, '1');
+
+        const upstream = await raceProxyTimeout(
+          fetchImpl(validation.url, {
+            method: 'POST',
+            headers: upstreamHeaders,
+            body: upstreamBody as BodyInit,
+            redirect: 'manual',
+            signal: abortController.signal,
+          }),
+          Math.min(headersTimeoutMs, deadlineAt - Date.now()),
+          () => {
+            timedOut = true;
+            abortController.abort();
+          },
+          (lateRes) => {
+            cancelResponseBody(lateRes);
+          },
+        );
+        upstreamResponse = upstream;
+        if (clientClosed || res.writableEnded) {
+          cancelResponseBody(upstream);
+          upstreamBodyConsumed = true;
           return;
         }
 
-        const upstreamHeaders = new Headers(parsed.headers ?? { 'Content-Type': 'application/json' });
-        upstreamHeaders.set(PROXY_HOP_HEADER, '1');
-        const upstream = await fetchImpl(validation.url, {
-          method: 'POST',
-          headers: upstreamHeaders,
-          body: upstreamBody as BodyInit,
-          redirect: 'manual',
-          signal: abortController.signal,
-        });
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
-        if (/text\/event-stream/i.test(contentType) && upstream.body) {
+        const retryAfter = upstream.headers.get('retry-after');
+        if (
+          upstream.status >= 200 &&
+          upstream.status < 300 &&
+          /text\/event-stream/i.test(contentType) &&
+          upstream.body
+        ) {
           res.statusCode = upstream.status;
           res.setHeader('Content-Type', contentType);
           res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -342,31 +756,143 @@ export function handleAiProxyRequest(
           res.setHeader('X-Accel-Buffering', 'no');
           res.setHeader('x-keyleaf-proxy', '1');
           res.flushHeaders?.();
-          try {
-            for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
-              if (res.writableEnded) break;
-              res.write(chunk);
+
+          const triggerTimeout = () => {
+            timedOut = true;
+            abortController.abort();
+          };
+
+          if (typeof upstream.body.getReader === 'function') {
+            upstreamBodyConsumed = true;
+            const reader = upstream.body.getReader();
+            let streamDone = false;
+            let totalStreamBytes = 0;
+            try {
+              while (!res.writableEnded && !clientClosed) {
+                const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
+                const { value, done } = await raceProxyTimeout(
+                  reader.read(),
+                  waitMs,
+                  triggerTimeout,
+                );
+                if (done) {
+                  streamDone = true;
+                  break;
+                }
+                if (value && !res.writableEnded && !clientClosed) {
+                  totalStreamBytes += value.byteLength;
+                  if (totalStreamBytes > MAX_AI_PROXY_RESPONSE_BYTES) {
+                    abortController.abort();
+                    throw new ProxyResponseTooLargeError();
+                  }
+                  await writeSseChunkWithBackpressure(
+                    res,
+                    value,
+                    Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()),
+                    abortController.signal,
+                    () => clientClosed,
+                    triggerTimeout,
+                  );
+                }
+              }
+            } catch (streamErr) {
+              if (!clientClosed && !res.writableEnded) {
+                emitSseErrorFrame(res, resolveSseErrorCode(timedOut, streamErr));
+              }
+            } finally {
+              if (!streamDone) {
+                void reader.cancel().catch(() => {});
+              }
+              if (!res.writableEnded) res.end();
             }
-          } catch {
-            // Client disconnected or upstream SSE terminated mid-flight
+            return;
+          }
+
+          upstreamBodyConsumed = true;
+          const iterator = (
+            upstream.body as unknown as AsyncIterable<Uint8Array>
+          )[Symbol.asyncIterator]();
+          let streamDone = false;
+          let iterStreamBytes = 0;
+          try {
+            while (!res.writableEnded && !clientClosed) {
+              const waitMs = Math.min(streamIdleTimeoutMs, deadlineAt - Date.now());
+              const step = await raceProxyTimeout(iterator.next(), waitMs, triggerTimeout);
+              if (step.done) {
+                streamDone = true;
+                break;
+              }
+              if (step.value && !res.writableEnded && !clientClosed) {
+                const rawChunk =
+                  step.value instanceof Uint8Array ? step.value : Buffer.from(step.value);
+                iterStreamBytes += rawChunk.byteLength;
+                if (iterStreamBytes > MAX_AI_PROXY_RESPONSE_BYTES) {
+                  abortController.abort();
+                  throw new ProxyResponseTooLargeError();
+                }
+                await writeSseChunkWithBackpressure(
+                  res,
+                  rawChunk,
+                  Math.min(streamIdleTimeoutMs, deadlineAt - Date.now()),
+                  abortController.signal,
+                  () => clientClosed,
+                  triggerTimeout,
+                );
+              }
+            }
+          } catch (streamErr) {
+            if (!clientClosed && !res.writableEnded) {
+              emitSseErrorFrame(res, resolveSseErrorCode(timedOut, streamErr));
+            }
           } finally {
+            if (!streamDone) {
+              closeAsyncIterator(iterator);
+            }
             if (!res.writableEnded) res.end();
           }
           return;
         }
-        const bounded = await readBoundedBodyText(upstream, MAX_AI_PROXY_UPSTREAM_BYTES);
-        if (bounded === null) {
-          endProxyJson(res, 413, { error: 'The server sent a response that is too large.' });
-          return;
-        }
+        const text = await readResponseTextWithCap(
+          upstream,
+          MAX_AI_PROXY_RESPONSE_BYTES,
+          () => deadlineAt - Date.now(),
+          () => {
+            timedOut = true;
+            abortController.abort();
+          },
+          () => {
+            upstreamBodyConsumed = true;
+          },
+        );
         res.statusCode = upstream.status;
         res.setHeader('Content-Type', contentType);
+        if (upstream.status === 429 || upstream.status === 503) {
+          const safeRetryAfter = sanitizeRetryAfterHeader(retryAfter);
+          if (safeRetryAfter) {
+            res.setHeader('Retry-After', safeRetryAfter);
+          }
+        }
         res.setHeader('x-keyleaf-proxy', '1');
-        res.end(bounded);
+        res.end(text);
       } catch (err) {
-        endProxyJson(res, 502, {
-          error: err instanceof Error ? err.message : 'Upstream unreachable',
-        });
+        if (!upstreamBodyConsumed) {
+          cancelResponseBody(upstreamResponse);
+        }
+        if (res.headersSent || res.writableEnded) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (timedOut || err instanceof ProxyTimeoutError) {
+          sendProxyJsonError(res, 504, 'Upstream request timed out');
+          return;
+        }
+        sendProxyJsonError(
+          res,
+          502,
+          err instanceof Error ? err.message : 'Upstream unreachable',
+        );
+      } finally {
+        clearTotalTimer();
       }
     })();
   });

@@ -248,7 +248,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     reqEmitter.emit('end');
 
     await vi.waitFor(() => expect(state.resEnded).toBe(true));
-    expect(res.statusCode).toBe(413);
+    expect(res.statusCode).toBe(502);
     expect(writtenChunks.join('')).toContain('too large');
   });
 

@@ -8,6 +8,10 @@ import com.keyleaf.core.model.SanitizedBlockMutation
 import com.keyleaf.core.testutil.FakeSettingsRepository
 import com.keyleaf.core.testutil.InMemoryNotebookRepository
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assume
@@ -22,7 +26,15 @@ import kotlin.test.assertTrue
 
 class LiveAiEndpointIntegrationTest {
     private val adapter = OkHttpAiAdapter()
-    private val settings = AppSettings()
+    private val liveModelOverride = System.getProperty("liveAiModel")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("KEYLEAF_LIVE_AI_MODEL")?.trim()?.takeIf { it.isNotEmpty() }
+    private val settings = if (liveModelOverride != null) {
+        AppSettings(liveModel = liveModelOverride, consolidatorModel = liveModelOverride)
+    } else {
+        AppSettings()
+    }
 
     @BeforeTest
     fun checkLiveServerReachable() {
@@ -31,15 +43,33 @@ class LiveAiEndpointIntegrationTest {
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
             .readTimeout(1500, TimeUnit.MILLISECONDS)
             .build()
-        val reachable = runCatching {
+        val advertisedModels: Set<String>? = runCatching {
             val req = Request.Builder().url("http://127.0.0.1:8045/v1/models").get().build()
-            probeClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+            probeClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@use null
+                val body = res.body?.string().orEmpty()
+                runCatching {
+                    Json.parseToJsonElement(body)
+                        .jsonObject["data"]
+                        ?.jsonArray
+                        ?.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.content }
+                        ?.toSet()
+                        ?: emptySet()
+                }.getOrDefault(emptySet())
+            }
+        }.getOrNull()
+        val reachable = advertisedModels != null
 
         if (required) {
             assertTrue(reachable, "Live AI endpoint http://127.0.0.1:8045/v1 must be reachable when -DliveAiRequired=true")
         } else {
             Assume.assumeTrue("Live AI endpoint http://127.0.0.1:8045/v1 is not reachable", reachable)
+            if (advertisedModels != null && advertisedModels.isNotEmpty() && settings.liveModel !in advertisedModels) {
+                Assume.assumeTrue(
+                    "Live AI endpoint http://127.0.0.1:8045/v1 does not advertise model '${settings.liveModel}'",
+                    false,
+                )
+            }
         }
     }
 

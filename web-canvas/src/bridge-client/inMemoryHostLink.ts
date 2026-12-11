@@ -25,6 +25,8 @@ import {
   nextFractionalSortKey,
 } from './notebookStore';
 import {
+  DEFAULT_CONSOLIDATOR_MODEL,
+  DEFAULT_LIVE_MODEL,
   parseKotlinMessage,
   type AppTheme,
   type KotlinToWebMessage,
@@ -132,6 +134,7 @@ export class InMemoryHostLink implements HostLink {
   private liveTimer: ReturnType<typeof setInterval> | null = null;
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
   private liveStep = 0;
+  private liveSessionSeq = 0;
   private lastTestEndpointIntentId: string | null = null;
   private lastExportIntentId: string | null = null;
   private disposed = false;
@@ -163,8 +166,8 @@ export class InMemoryHostLink implements HostLink {
         persistence: new InMemoryNotebookPersistence(),
         defaultEndpoint: {
           baseUrl: 'http://127.0.0.1:8045/v1',
-          liveModel: 'gemini-4-hydrogen-low',
-          consolidatorModel: 'gemini-4-hydrogen-medium',
+          liveModel: DEFAULT_LIVE_MODEL,
+          consolidatorModel: DEFAULT_CONSOLIDATOR_MODEL,
           cfAccessClientId: '',
         },
         defaultSecrets: {
@@ -409,7 +412,7 @@ export class InMemoryHostLink implements HostLink {
           return;
         }
         if (frame.payload.mode === 'clipboard' && this.win?.navigator?.clipboard?.writeText) {
-          void this.win.navigator.clipboard.writeText(markdown).catch(() => {});
+          void this.win.navigator.clipboard.writeText(markdown).catch(() => undefined);
         }
         this.replyOk(frame.intentId, {
           ok: true,
@@ -451,6 +454,7 @@ export class InMemoryHostLink implements HostLink {
         this.rmsDb = -22;
         this.isSilenced = false;
         this.liveStep = 0;
+        this.liveSessionSeq = 1;
 
         this.emitNotebookReset();
         this.emitPlaybackReset();
@@ -462,52 +466,16 @@ export class InMemoryHostLink implements HostLink {
       }
 
       case 'capture.pause':
-        this.stopLiveSimulation();
-        this.store.updateLecture(frame.payload.lectureId, { status: 'PAUSED' });
-        this.captureLectureId = frame.payload.lectureId;
-        this.captureState = 'PAUSED';
-        this.rmsDb = -60;
-        this.emitCaptureReset();
-        this.emitCaptureTelemetry();
-        this.emitNotebookReset();
-        this.replyOk(frame.intentId);
+        this.handlePauseCapture(frame);
         return;
 
       case 'capture.resume':
-        this.store.updateLecture(frame.payload.lectureId, { status: 'RECORDING' });
-        this.captureLectureId = frame.payload.lectureId;
-        this.captureState = 'RECORDING';
-        this.rmsDb = -20;
-        this.isSilenced = false;
-        this.emitCaptureReset();
-        this.emitCaptureTelemetry();
-        this.emitNotebookReset();
-        this.startLiveSimulation(frame.payload.lectureId);
-        this.replyOk(frame.intentId);
+        this.handleResumeCapture(frame);
         return;
 
-      case 'capture.stop': {
-        this.stopLiveSimulation();
-        const now = this.clock();
-        const lec = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
-        if (lec) {
-          this.store.updateLecture(lec.id, {
-            status: 'COMPLETED',
-            endedAt: now,
-            durationMs: Math.max(lec.durationMs, this.elapsedMs || 60_000),
-          });
-        }
-        this.captureLectureId = null;
-        this.captureState = 'IDLE';
-        this.elapsedMs = 0;
-        this.rmsDb = -60;
-        this.isSilenced = false;
-        this.emitCaptureReset();
-        this.emitCaptureTelemetry();
-        this.emitNotebookReset();
-        this.replyOk(frame.intentId);
+      case 'capture.stop':
+        this.handleStopCapture(frame);
         return;
-      }
 
       case 'capture.selectSource': {
         if (!this.captureSources.some((s) => s.id === frame.payload.sourceId)) {
@@ -666,6 +634,139 @@ export class InMemoryHostLink implements HostLink {
         this.replyOk(frame.intentId);
         return;
     }
+  }
+
+  private handlePauseCapture(
+    frame: Extract<IntentRequest, { op: 'capture.pause' }>,
+  ): void {
+    if (this.captureState !== 'RECORDING' || this.captureLectureId !== frame.payload.lectureId) {
+      this.replyOk(frame.intentId);
+      return;
+    }
+    this.stopLiveSimulation();
+    const existingLec = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
+    this.store.updateLecture(frame.payload.lectureId, {
+      status: 'PAUSED',
+      ...(existingLec ? { durationMs: Math.max(existingLec.durationMs, this.elapsedMs) } : {}),
+    });
+    this.captureLectureId = frame.payload.lectureId;
+    this.captureState = 'PAUSED';
+    this.rmsDb = -60;
+    this.emitCaptureReset();
+    this.emitCaptureTelemetry();
+    this.emitNotebookReset();
+    this.replyOk(frame.intentId);
+  }
+
+  private handleResumeCapture(
+    frame: Extract<IntentRequest, { op: 'capture.resume' }>,
+  ): void {
+    const { lectureId } = frame.payload;
+    if (this.captureState === 'PAUSED' && this.captureLectureId === lectureId) {
+      this.store.updateLecture(lectureId, { status: 'RECORDING', endedAt: null });
+      this.captureState = 'RECORDING';
+      this.rmsDb = -20;
+      this.isSilenced = false;
+      this.emitCaptureReset();
+      this.emitCaptureTelemetry();
+      this.emitNotebookReset();
+      this.startLiveSimulation(lectureId);
+      this.replyOk(frame.intentId, { lectureId });
+      return;
+    }
+    if (this.captureState === 'RECORDING' && this.captureLectureId === lectureId) {
+      this.isSilenced = false;
+      this.emitCaptureReset();
+      this.emitCaptureTelemetry();
+      this.replyOk(frame.intentId, { lectureId });
+      return;
+    }
+    if (this.captureState !== 'IDLE') {
+      this.replyError(frame.intentId, 'CONFLICT', 'Recording is already in progress.');
+      return;
+    }
+
+    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
+    if (!lecture) {
+      this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
+      return;
+    }
+
+    this.stopPlaybackTimer();
+    this.playbackLectureId = null;
+    this.playbackPositionMs = 0;
+    this.playbackDurationMs = 0;
+    this.playbackIsPlaying = false;
+
+    this.store.selectLecture(lecture.id);
+    this.store.updateLecture(lecture.id, {
+      status: 'RECORDING',
+      endedAt: null,
+      audioPath: lecture.audioPath || `lecture_${lecture.id}.ogg`,
+    });
+    this.captureLectureId = lecture.id;
+    this.captureState = 'RECORDING';
+    this.elapsedMs = lecture.durationMs;
+    this.rmsDb = -22;
+    this.isSilenced = false;
+    this.liveStep = 0;
+    this.liveSessionSeq += 1;
+
+    this.emitPlaybackReset();
+    this.emitCaptureReset();
+    this.emitNotebookReset();
+    this.emitCaptureTelemetry();
+    this.startLiveSimulation(lecture.id);
+    this.replyOk(frame.intentId, { lectureId: lecture.id });
+  }
+
+  private handleStopCapture(
+    frame: Extract<IntentRequest, { op: 'capture.stop' }>,
+  ): void {
+    const { lectureId } = frame.payload;
+    if (this.captureState === 'IDLE') {
+      const lec = this.store.getLectures().find((l) => l.id === lectureId);
+      if (lec && lec.status !== 'COMPLETED') {
+        this.store.updateLecture(lec.id, {
+          status: 'COMPLETED',
+          endedAt: this.clock(),
+        });
+        this.emitNotebookReset();
+        this.emitPlaybackReset();
+      }
+      this.replyOk(frame.intentId);
+      return;
+    }
+    if (this.captureLectureId !== lectureId) {
+      this.replyError(frame.intentId, 'CONFLICT', 'Recording is already in progress.');
+      return;
+    }
+
+    this.stopLiveSimulation();
+    const now = this.clock();
+    const lec = this.store.getLectures().find((l) => l.id === lectureId);
+    if (lec) {
+      const durationMs = Math.max(
+        lec.durationMs,
+        this.elapsedMs,
+        lec.durationMs > 0 || this.elapsedMs > 0 ? 1000 : 0,
+      );
+      this.store.updateLecture(lec.id, {
+        status: 'COMPLETED',
+        endedAt: now,
+        durationMs,
+      });
+    }
+    this.captureLectureId = null;
+    this.captureState = 'IDLE';
+    this.elapsedMs = 0;
+    this.rmsDb = -60;
+    this.isSilenced = false;
+    this.emitCaptureReset();
+    this.emitCaptureTelemetry();
+    this.emitNotebookReset();
+    this.emitPlaybackReset();
+    this.replyOk(frame.intentId);
   }
 
   private handleRunAssistant(
@@ -893,14 +994,26 @@ export class InMemoryHostLink implements HostLink {
     }
   }
 
+  private nextUniqueLiveBlockId(baseId: string, existing: readonly NoteBlock[]): string {
+    if (!existing.some((b) => b.id === baseId)) return baseId;
+    let suffix = Math.max(2, this.liveSessionSeq);
+    while (existing.some((b) => b.id === `${baseId}_s${suffix}`)) {
+      suffix += 1;
+    }
+    return `${baseId}_s${suffix}`;
+  }
+
   private startLiveSimulation(lectureId: string): void {
     this.stopLiveSimulation();
     this.liveTimer = setInterval(() => {
       if (this.disposed || this.captureState !== 'RECORDING') return;
       this.liveStep += 1;
-      this.elapsedMs = this.liveStep * 1000;
+      this.elapsedMs += 1000;
       this.rmsDb = -19 + ((this.liveStep % 4) - 2) * 3;
       this.emitCaptureTelemetry();
+
+      const blockEndMs = this.elapsedMs;
+      const blockStartMs = Math.max(0, blockEndMs - 1000);
 
       if (this.liveStep === 1) {
         this.emit({
@@ -914,19 +1027,20 @@ export class InMemoryHostLink implements HostLink {
           },
         });
         const existing = this.store.getBlocks(lectureId);
-        const sortKey = nextFractionalSortKey(existing[existing.length - 1]?.sortKey ?? null);
+        const prevBlock = existing[existing.length - 1];
+        const sortKey = nextFractionalSortKey(prevBlock?.sortKey ?? null);
         const heading = makeLiveBlock(
-          `live_b1_${lectureId}`,
+          this.nextUniqueLiveBlockId(`live_b1_${lectureId}`, existing),
           lectureId,
           sortKey,
           'h1',
           'Binary Search & Complexity',
-          0,
-          1000,
+          blockStartMs,
+          blockEndMs,
           this.clock(),
         );
         const applied = this.store.applyBlockDeltas(lectureId, [
-          { type: 'insert', block: heading, afterBlockId: null },
+          { type: 'insert', block: heading, afterBlockId: prevBlock?.id ?? null },
         ]);
         if (applied.length > 0) {
           this.emitNotebookDelta({
@@ -947,19 +1061,20 @@ export class InMemoryHostLink implements HostLink {
           },
         });
         const existing = this.store.getBlocks(lectureId);
-        const sortKey = nextFractionalSortKey(existing[existing.length - 1]?.sortKey ?? null);
+        const prevBlock = existing[existing.length - 1];
+        const sortKey = nextFractionalSortKey(prevBlock?.sortKey ?? null);
         const para = makeLiveBlock(
-          `live_b2_${lectureId}`,
+          this.nextUniqueLiveBlockId(`live_b2_${lectureId}`, existing),
           lectureId,
           sortKey,
           'paragraph',
           'Binary search halves the search space on every comparison: $T(n) = O(\\log n)$.',
-          1000,
-          2000,
+          blockStartMs,
+          blockEndMs,
           this.clock(),
         );
         const applied = this.store.applyBlockDeltas(lectureId, [
-          { type: 'insert', block: para, afterBlockId: `live_b1_${lectureId}` },
+          { type: 'insert', block: para, afterBlockId: prevBlock?.id ?? null },
         ]);
         if (applied.length > 0) {
           this.emitNotebookDelta({
