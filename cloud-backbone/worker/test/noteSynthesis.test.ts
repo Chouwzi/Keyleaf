@@ -894,6 +894,70 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
     expect(out.mutations[0]?.type === 'insert' && out.mutations[0].block.type).toBe('h1');
     expect(out.mutations[0]?.type === 'insert' && out.mutations[0].block.contentMd).toBe('Heading');
   });
+
+  test('skips coalescing retracted numbered inserts, guards continuation restarts, handles unicode line breaks, and emits actionNote for polish/rebuild', async () => {
+    const mkNum = (id: string, contentMd: string, status: 'draft' | 'retracted' = 'draft') => ({
+      type: 'insert',
+      afterBlockId: null,
+      block: { id, type: 'numbered', contentMd, status },
+    });
+
+    // 1. Retracted numbered inserts are never merged or placed in absorbedBlockIdMap
+    const retractedRes = sanitizeAiMutations(
+      [mkNum('r-1', '1. Old A', 'retracted'), mkNum('r-2', '1. Old B', 'retracted')],
+      new Set(),
+    );
+    expect(retractedRes.mutations).toHaveLength(2);
+    expect(Object.keys(retractedRes.absorbedBlockIdMap)).toHaveLength(0);
+
+    // 2. Continuation followed by explicit "1." restart stays separate
+    const contRestartRes = sanitizeAiMutations(
+      [mkNum('c-1', '3. Continue'), mkNum('c-2', '1. Fresh list')],
+      new Set(),
+    );
+    expect(contRestartRes.mutations).toHaveLength(2);
+
+    const seqRestartRes = sanitizeAiMutations(
+      [mkNum('s-1', '1. A'), mkNum('s-2', '2. B'), mkNum('s-3', '1. Fresh')],
+      new Set(),
+    );
+    expect(seqRestartRes.mutations).toHaveLength(2);
+
+    // 3. Bare CR and U+2028/U+2029 prevent single-line heading promotion, collapse heading titles, and split list lines
+    const lineBreakRes = sanitizeAiMutations(
+      [
+        { type: 'insert', afterBlockId: null, block: { id: 'p-cr', type: 'paragraph', contentMd: '# First\rSecond', status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'p-ls', type: 'paragraph', contentMd: '## First\u2028Second', status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'h-cr', type: 'h2', contentMd: '## Part 1\rPart 2\u2029Part 3', status: 'draft' } },
+        mkNum('n-cr-1', '1. Alpha\r2. Beta'),
+        mkNum('n-cr-2', '1. Restart'),
+      ],
+      new Set(),
+    );
+    expect(lineBreakRes.mutations).toHaveLength(5);
+    expect(lineBreakRes.mutations[0]?.type === 'insert' && lineBreakRes.mutations[0].block.type).toBe('paragraph');
+    expect(lineBreakRes.mutations[1]?.type === 'insert' && lineBreakRes.mutations[1].block.type).toBe('paragraph');
+    expect(lineBreakRes.mutations[2]?.type === 'insert' && lineBreakRes.mutations[2].block.contentMd).toBe('Part 1 Part 2 Part 3');
+
+    // 4. actionNote included for polish & rebuild prompts
+    const prompts: string[] = [];
+    const synthMod = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as { system_instruction: { parts: Array<{ text: string }> } };
+        prompts.push(parsed.system_instruction.parts[0]?.text ?? '');
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"mutations":[]}' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    for (const action of ['polish', 'rebuild'] as const) {
+      await synthMod.synthesize({ action, lectureId: 'lec-1', existingBlocks: [] });
+    }
+    expect(prompts[0]).toContain('merge adjacent fragmented numbered blocks');
+    expect(prompts[1]).toContain('merge adjacent fragmented numbered blocks');
+  });
 });
 
 describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {

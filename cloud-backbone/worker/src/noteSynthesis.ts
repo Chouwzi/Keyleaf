@@ -197,12 +197,15 @@ function hasRiffWaveHeader(bytes: Uint8Array): boolean {
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
 const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
+const LINE_BREAK_RE = /\r\n|[\r\n\u2028\u2029]/;
+const LINE_BREAK_RUN_RE = /[\r\n\u2028\u2029]+/g;
+const LEADING_LINE_BREAKS_RE = /^[\r\n\u2028\u2029]+/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
 const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)][ \t]/;
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
-  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, maxLength);
+  return raw.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').trim().slice(0, maxLength);
 }
 
 function sanitizeCustomInstruction(raw: string | undefined): string {
@@ -214,7 +217,7 @@ function isHeadingBlockType(type: BlockType): boolean {
 }
 
 function stripHeadingPrefix(raw: string): string {
-  return raw.trim().replace(LEADING_HEADING_HASH_RE, '').replace(/\r?\n+/g, ' ').trim();
+  return raw.trim().replace(LEADING_HEADING_HASH_RE, '').replace(LINE_BREAK_RUN_RE, ' ').trim();
 }
 
 function measureLineIndent(line: string): number {
@@ -229,7 +232,7 @@ function measureLineIndent(line: string): number {
 }
 
 function countTopLevelListItems(contentMd: string): number {
-  const nonBlank = contentMd.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const nonBlank = contentMd.split(LINE_BREAK_RE).filter((line) => line.trim().length > 0);
   if (nonBlank.length === 0) return 0;
   let minIndent = Number.POSITIVE_INFINITY;
   for (const line of nonBlank) {
@@ -247,7 +250,7 @@ function countTopLevelListItems(contentMd: string): number {
 
 function parseFirstOrderedNumber(contentMd: string): number | null {
   const firstLine = contentMd
-    .split(/\r?\n/)
+    .split(LINE_BREAK_RE)
     .find((line) => line.trim().length > 0)
     ?.trim();
   if (!firstLine) return null;
@@ -369,7 +372,7 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
       : 'paragraph';
 
   let contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
-  if (type === 'paragraph' && !contentMd.includes('\n')) {
+  if (type === 'paragraph' && !LINE_BREAK_RE.test(contentMd)) {
     const trimmed = contentMd.trim();
     const headingMatch = SINGLE_LINE_HEADING_PREFIX_RE.exec(trimmed);
     if (headingMatch?.[1]) {
@@ -530,6 +533,7 @@ export function sanitizeAiMutations(
   interface CoalescedEntry {
     mutation: SanitizedBlockMutation;
     initialItemCount: number;
+    maxStartNumber: number;
     lines: string[] | null;
   }
 
@@ -544,6 +548,7 @@ export function sanitizeAiMutations(
       curr.type === 'insert' &&
       prev.block.type === 'numbered' &&
       curr.block.type === 'numbered' &&
+      prev.block.status !== 'retracted' &&
       prev.block.status === curr.block.status &&
       ((prev.afterBlockId === null && curr.afterBlockId === null) ||
         curr.afterBlockId === prev.block.id) &&
@@ -553,13 +558,17 @@ export function sanitizeAiMutations(
       curr.block.contentMd.trim().length > 0
     ) {
       const referencedLater = (lastRefIndex.get(curr.block.id) ?? -1) > i;
+      const currFirstNum = parseFirstOrderedNumber(curr.block.contentMd);
       const isExplicitRestart =
-        parseFirstOrderedNumber(curr.block.contentMd) === 1 && prevEntry.initialItemCount >= 2;
+        currFirstNum === 1 && (prevEntry.initialItemCount >= 2 || prevEntry.maxStartNumber >= 2);
       if (!referencedLater && !isExplicitRestart) {
         if (!prevEntry.lines) {
           prevEntry.lines = [prev.block.contentMd.trimEnd()];
         }
-        prevEntry.lines.push(curr.block.contentMd.replace(/^\r?\n+/, '').trimEnd());
+        prevEntry.lines.push(curr.block.contentMd.replace(LEADING_LINE_BREAKS_RE, '').trimEnd());
+        if (currFirstNum !== null && currFirstNum > prevEntry.maxStartNumber) {
+          prevEntry.maxStartNumber = currFirstNum;
+        }
         prev.block = {
           ...prev.block,
           audioEndMs: Math.max(prev.block.audioEndMs, curr.block.audioEndMs),
@@ -568,12 +577,11 @@ export function sanitizeAiMutations(
         continue;
       }
     }
+    const isNumberedInsert = curr.type === 'insert' && curr.block.type === 'numbered';
     entries.push({
       mutation: curr,
-      initialItemCount:
-        curr.type === 'insert' && curr.block.type === 'numbered'
-          ? countTopLevelListItems(curr.block.contentMd)
-          : 0,
+      initialItemCount: isNumberedInsert ? countTopLevelListItems(curr.block.contentMd) : 0,
+      maxStartNumber: isNumberedInsert ? (parseFirstOrderedNumber(curr.block.contentMd) ?? 0) : 0,
       lines: null,
     });
   }

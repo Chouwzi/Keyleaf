@@ -272,4 +272,18 @@ class MarkdownExporterTest {
         assertFalse(md.lines().any { it.trim() == "##" }, "Blank degenerate heading must be omitted:\n$md")
         assertTrue(md.contains("Body text"))
     }
+
+    @Test
+    fun handlesBareCrAndUnicodeLineTerminatorsInHeadingsAndLists() {
+        val blocks = listOf(
+            block("h_u", "a1", BlockType.H2, "## First\rSecond\u0085Third\u2028Fourth"),
+            block("l_u", "a2", BlockType.NUMBERED, "1. Step A\r  - Sub A\u20282. Step B\u20293. Step C"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("## First Second Third Fourth"), md)
+        assertTrue(md.contains("1. Step A\n  - Sub A\n2. Step B\n3. Step C"), md)
+        assertFalse(md.contains('\r'))
+    }
 }

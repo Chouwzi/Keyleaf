@@ -9,8 +9,8 @@ import java.util.Locale
 internal object MarkdownExporter {
     private const val MAX_LIST_NESTING_DEPTH = 6
     private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
-    private val LINE_SPLIT_REGEX = Regex("\\r?\\n")
-    private val NEWLINE_RUN_REGEX = Regex("\\r?\\n+")
+    private val LINE_SPLIT_REGEX = Regex("\\r\\n|[\\r\\n\\u0085\\u2028\\u2029]")
+    private val NEWLINE_RUN_REGEX = Regex("[\\r\\n\\u0085\\u2028\\u2029]+")
     private val ORDERED_MARKER_PREFIX_REGEX = Regex("^(\\d+)[.)][ \\t]")
     private val BULLET_MARKER_PREFIX_REGEX = Regex("^[-*•][ \\t]")
 

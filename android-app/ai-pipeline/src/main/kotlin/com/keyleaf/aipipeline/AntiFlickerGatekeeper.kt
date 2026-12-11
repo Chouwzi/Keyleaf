@@ -14,7 +14,8 @@ class AntiFlickerGatekeeper {
         coalesceNumbered: Boolean = true,
         strictAnchors: Boolean = false,
     ): List<SanitizedBlockMutation> {
-        val normalizedOps = normalizeOpsForHeadingsAndNumbered(ops, coalesceNumbered)
+        val boundedOps = if (ops.size > MAX_OPS_PER_BATCH) ops.take(MAX_OPS_PER_BATCH) else ops
+        val normalizedOps = normalizeOpsForHeadingsAndNumbered(boundedOps, coalesceNumbered)
         val blocksById = existingBlocks.associateBy { it.id }.toMutableMap()
         val activeTail = existingBlocks.lastOrNull { it.status != BlockStatus.RETRACTED }
 
@@ -124,10 +125,11 @@ class AntiFlickerGatekeeper {
                     val safeEndMs = maxOf(target.audioEndMs, rawOp.audioEndMs)
                     val normalizedOp = rawOp.copy(targetBlockId = resolvedId, audioEndMs = safeEndMs)
                     output.add(normalizedOp)
+                    val mergedMd = target.contentMd + "\n" + rawOp.appendedMd
                     updateBlockState(
                         target.id,
                         target.copy(
-                            contentMd = target.contentMd + "\n" + rawOp.appendedMd,
+                            contentMd = mergedMd,
                             audioEndMs = safeEndMs,
                         ),
                     )
@@ -137,7 +139,7 @@ class AntiFlickerGatekeeper {
                     if (tailExistingNumbered?.blockId == target.id) {
                         tailExistingNumbered = tailExistingNumbered.copy(
                             audioEndMs = safeEndMs,
-                            topLevelItemCount = countTopLevelListItems(target.contentMd + "\n" + rawOp.appendedMd),
+                            topLevelItemCount = countTopLevelListItems(mergedMd),
                         )
                     }
                     if (pendingOpenTargetId == target.id) {
@@ -304,12 +306,18 @@ class AntiFlickerGatekeeper {
     private fun isHeadingType(type: BlockType): Boolean =
         type == BlockType.H1 || type == BlockType.H2 || type == BlockType.H3
 
+    private fun containsLineTerminator(text: String): Boolean =
+        text.any { it == '\n' || it == '\r' || it == '\u0085' || it == '\u2028' || it == '\u2029' }
+
+    private fun trimLeadingLineTerminators(text: String): String =
+        text.trimStart { it == '\n' || it == '\r' || it == '\u0085' || it == '\u2028' || it == '\u2029' }
+
     private fun normalizeHeadingTypeAndContent(
         type: BlockType,
         contentMd: String,
     ): Pair<BlockType, String> {
         val trimmed = contentMd.trim()
-        if (type == BlockType.PARAGRAPH && !contentMd.contains('\n')) {
+        if (type == BlockType.PARAGRAPH && !containsLineTerminator(contentMd)) {
             val match = SINGLE_LINE_HEADING_PREFIX_REGEX.find(trimmed)
             if (match != null) {
                 val title = trimmed.substring(match.value.length).trim()
@@ -377,31 +385,70 @@ class AntiFlickerGatekeeper {
 
         if (!coalesceNumbered || headingNormalized.size <= 1) return headingNormalized
 
-        val merged = mutableListOf<SanitizedBlockMutation>()
+        val entries = mutableListOf<CoalescedAppendEntry>()
         for (op in headingNormalized) {
-            val prev = merged.lastOrNull() as? SanitizedBlockMutation.AppendBlock
+            val prevEntry = entries.lastOrNull()
+            val prev = prevEntry?.op as? SanitizedBlockMutation.AppendBlock
             val curr = op as? SanitizedBlockMutation.AppendBlock
             if (
+                prevEntry != null &&
                 prev != null &&
                 curr != null &&
                 prev.type == BlockType.NUMBERED &&
                 curr.type == BlockType.NUMBERED &&
                 prev.tempId.isNullOrBlank() &&
                 curr.tempId.isNullOrBlank() &&
+                prev.targetStatus != BlockStatus.RETRACTED &&
+                prev.targetStatus != BlockStatus.USER_LOCKED &&
                 prev.targetStatus == curr.targetStatus &&
                 prev.contentMd.isNotBlank() &&
                 curr.contentMd.isNotBlank()
             ) {
-                val currTrimmed = curr.contentMd.trimStart('\r', '\n').trimEnd()
-                merged[merged.lastIndex] = prev.copy(
-                    contentMd = "${prev.contentMd.trimEnd()}\n$currTrimmed",
-                    audioEndMs = maxOf(prev.audioEndMs, curr.audioEndMs),
-                )
+                val currFirstNum = parseFirstOrderedNumber(curr.contentMd)
+                val isExplicitRestart =
+                    currFirstNum == 1 && (prevEntry.initialItemCount >= 2 || prevEntry.maxStartNumber >= 2)
+                if (!isExplicitRestart) {
+                    val lines = prevEntry.lines ?: mutableListOf(prev.contentMd.trimEnd()).also {
+                        prevEntry.lines = it
+                    }
+                    val currTrimmed = trimLeadingLineTerminators(curr.contentMd).trimEnd()
+                    lines.add(currTrimmed)
+                    if (currFirstNum != null && currFirstNum > prevEntry.maxStartNumber) {
+                        prevEntry.maxStartNumber = currFirstNum
+                    }
+                    prevEntry.op = prev.copy(
+                        audioEndMs = maxOf(prev.audioEndMs, curr.audioEndMs),
+                    )
+                    continue
+                }
+            }
+            val initialCount = if (curr != null && curr.type == BlockType.NUMBERED) {
+                countTopLevelListItems(curr.contentMd)
             } else {
-                merged.add(op)
+                0
+            }
+            val startNum = if (curr != null && curr.type == BlockType.NUMBERED) {
+                parseFirstOrderedNumber(curr.contentMd) ?: 0
+            } else {
+                0
+            }
+            entries.add(
+                CoalescedAppendEntry(
+                    op = op,
+                    initialItemCount = initialCount,
+                    maxStartNumber = startNum,
+                ),
+            )
+        }
+        return entries.map { entry ->
+            val lines = entry.lines
+            val appendOp = entry.op as? SanitizedBlockMutation.AppendBlock
+            if (lines != null && appendOp != null) {
+                appendOp.copy(contentMd = lines.joinToString("\n"))
+            } else {
+                entry.op
             }
         }
-        return merged
     }
 
     private fun countTopLevelListItems(contentMd: String): Int {
@@ -1006,6 +1053,13 @@ class AntiFlickerGatekeeper {
         val audioEndMs: Long,
     )
 
+    private class CoalescedAppendEntry(
+        var op: SanitizedBlockMutation,
+        val initialItemCount: Int,
+        var maxStartNumber: Int,
+        var lines: MutableList<String>? = null,
+    )
+
     private data class NumberedTail(
         val blockId: String,
         val audioEndMs: Long,
@@ -1016,10 +1070,11 @@ class AntiFlickerGatekeeper {
         const val JACCARD_DOWNGRADE_THRESHOLD = 0.65
         const val CODE_MERGE_GAP_MS = 15_000L
         const val NUMBERED_MERGE_GAP_MS = 20_000L
+        const val MAX_OPS_PER_BATCH = 500
 
         private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
-        private val LINE_SPLIT_REGEX = Regex("\\r?\\n")
-        private val NEWLINE_RUN_REGEX = Regex("\\r?\\n+")
+        private val LINE_SPLIT_REGEX = Regex("\\r\\n|[\\r\\n\\u0085\\u2028\\u2029]")
+        private val NEWLINE_RUN_REGEX = Regex("[\\r\\n\\u0085\\u2028\\u2029]+")
         private val SINGLE_LINE_HEADING_PREFIX_REGEX = Regex("^(#{1,3})[ \\t]")
         private val ORDERED_PREFIX_REGEX = Regex("^(\\d+)[.)][ \\t]")
 

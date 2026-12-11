@@ -19,8 +19,9 @@ data class ContextWindowResult(
 
 class ContextBuilder {
     fun buildLiveSystemPrompt(glossaryHint: String): String {
-        val hintSection = if (glossaryHint.isNotBlank()) {
-            "\nCOURSE GLOSSARY HINT (preserve exact spelling/casing):\n${glossaryHint.trim()}\n"
+        val sanitizedHint = sanitizePromptSegment(glossaryHint, MAX_GLOSSARY_HINT_CHARS)
+        val hintSection = if (sanitizedHint.isNotEmpty()) {
+            "\nCOURSE GLOSSARY HINT (preserve exact spelling/casing):\n$sanitizedHint\n"
         } else {
             ""
         }
@@ -131,8 +132,9 @@ CANONICAL OUTPUT JSON SCHEMA (strictly JSON, no extra prose):
     }
 
     fun buildConsolidationSystemPrompt(glossaryHint: String): String {
-        val hintSection = if (glossaryHint.isNotBlank()) {
-            "\nCOURSE GLOSSARY HINT:\n${glossaryHint.trim()}\n"
+        val sanitizedHint = sanitizePromptSegment(glossaryHint, MAX_GLOSSARY_HINT_CHARS)
+        val hintSection = if (sanitizedHint.isNotEmpty()) {
+            "\nCOURSE GLOSSARY HINT:\n$sanitizedHint\n"
         } else {
             ""
         }
@@ -192,12 +194,10 @@ $hintSection""".trimIndent()
         if (headings.isEmpty()) return "OUTLINE: (none — start with h1/h2)"
 
         val lines = headings.map { b ->
-            val title = b.contentMd
+            val stripped = b.contentMd
                 .trim()
                 .replace(LEADING_HEADING_HASH_REGEX, "")
-                .replace('\n', ' ')
-                .trim()
-                .take(80)
+            val title = sanitizePromptSegment(stripped, MAX_OUTLINE_TITLE_CHARS)
             "- [${b.id}] ${b.type.wireName}: $title"
         }
 
@@ -238,7 +238,7 @@ $hintSection""".trimIndent()
         return buildString {
             appendLine("RECENT_TRANSCRIPTS:")
             transcripts.forEachIndexed { idx, text ->
-                val clipped = text.replace('\n', ' ').trim().take(MAX_SINGLE_TRANSCRIPT_CHARS)
+                val clipped = sanitizePromptSegment(text, MAX_SINGLE_TRANSCRIPT_CHARS)
                 appendLine("${idx + 1}. $clipped")
             }
         }
@@ -287,9 +287,22 @@ $hintSection""".trimIndent()
         const val MAX_CONTEXT_TOKENS = 1500
         const val MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * CHARS_PER_TOKEN
         const val MAX_OUTLINE_CHARS = 900
+        const val MAX_OUTLINE_TITLE_CHARS = 80
+        const val MAX_GLOSSARY_HINT_CHARS = 1000
         const val MAX_SINGLE_TRANSCRIPT_CHARS = 300
         const val BLOCKS_SINCE_HEADING_THRESHOLD = 5
         private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
+
+        private fun sanitizePromptSegment(raw: String, maxLength: Int): String {
+            if (raw.isEmpty() || maxLength <= 0) return ""
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                val isControlOrLineBreak =
+                    ch.code <= 0x1F || ch.code == 0x7F || ch == '\u0085' || ch == '\u2028' || ch == '\u2029'
+                sb.append(if (isControlOrLineBreak) ' ' else ch)
+            }
+            return sb.toString().trim().take(maxLength)
+        }
 
         internal fun isOpenConstruct(block: NoteBlock): Boolean {
             val text = block.contentMd
