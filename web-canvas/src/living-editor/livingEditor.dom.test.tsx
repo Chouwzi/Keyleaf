@@ -13,6 +13,8 @@ import {
   extractBlockContentMd,
   parseInlineMarkdown,
   updateBlockInEditor,
+  type EditorMode,
+  type LivingEditorProps,
 } from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -40,11 +42,12 @@ function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
 }
 
 function renderCaptureEditor(
+  mode: EditorMode,
   isCapturing: boolean,
   hydrateGeneration: number,
   blocks: NoteBlock[],
-  onEditBlock: ReturnType<typeof vi.fn>,
-  onLockBlock: ReturnType<typeof vi.fn>,
+  onEditBlock: NonNullable<LivingEditorProps['onEditBlock']>,
+  onLockBlock: NonNullable<LivingEditorProps['onLockBlock']>,
 ) {
   act(() => {
     root!.render(
@@ -53,7 +56,7 @@ function renderCaptureEditor(
         revision={hydrateGeneration}
         hydrateGeneration={hydrateGeneration}
         blocks={blocks}
-        mode="live"
+        mode={mode}
         theme="light"
         activePlaybackMs={null}
         highlightedBlockId={null}
@@ -64,6 +67,21 @@ function renderCaptureEditor(
       />,
     );
   });
+}
+
+function mountCaptureEditor(blocks: NoteBlock[], mode: EditorMode = 'live') {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const onEditBlock = vi.fn<NonNullable<LivingEditorProps['onEditBlock']>>();
+  const onLockBlock = vi.fn<NonNullable<LivingEditorProps['onLockBlock']>>();
+  const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+  renderCaptureEditor(mode, true, 1, blocks, onEditBlock, onLockBlock);
+  return {
+    editor: setEditableSpy.mock.instances[0] as Editor,
+    onEditBlock,
+    onLockBlock,
+  };
 }
 
 afterEach(() => {
@@ -374,31 +392,23 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(onEditBlock).toHaveBeenCalledTimes(1);
   });
 
-  it('allows editing during active capture', async () => {
-    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
+  it('keeps capture notes read-only until the user switches to Edit mode', () => {
     const block = makeBlock({ id: 'capture-editable', contentMd: 'Handwritten note' });
-    await act(async () => {
-      root!.render(<LivingEditor lectureId="lec_1" revision={1} blocks={[block]} mode="live" theme="light" activePlaybackMs={null} highlightedBlockId={null} isCapturing onSeekAudio={vi.fn()} onEditBlock={vi.fn()} />);
-      await Promise.resolve();
-    });
-    expect((setEditableSpy.mock.instances[0] as Editor).isEditable).toBe(true);
-    expect((setEditableSpy.mock.instances[0] as Editor).view.dom.getAttribute('contenteditable')).toBe('true');
+    const fixture = mountCaptureEditor([block]);
+    expect(fixture.editor.isEditable).toBe(false);
+    expect(fixture.editor.view.dom.getAttribute('contenteditable')).toBe('false');
+
+    renderCaptureEditor('edit', true, 1, [block], fixture.onEditBlock, fixture.onLockBlock);
+    expect(fixture.editor.isEditable).toBe(true);
+    expect(fixture.editor.view.dom.getAttribute('contenteditable')).toBe('true');
   });
 
   it('keeps capture edits through HydrateState and locks the edited block before syncing', async () => {
-    const onEditBlock = vi.fn();
-    const onLockBlock = vi.fn();
-    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
     const block = makeBlock({ id: 'capture-hydrate', contentMd: 'Typed during capture' });
+    const serverBlock = makeBlock({ id: 'server-b2', contentMd: 'Before hydrate' });
+    const fixture = mountCaptureEditor([block, serverBlock], 'edit');
+    const { editor, onEditBlock, onLockBlock } = fixture;
 
-    renderCaptureEditor(true, 1, [block], onEditBlock, onLockBlock);
-    const editor = setEditableSpy.mock.instances[0] as Editor;
     await act(async () => {
       editor.view.dispatch(editor.state.tr.insertText('Edited ', 1));
       vi.advanceTimersByTime(300);
@@ -408,25 +418,26 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-hydrate');
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
 
-    renderCaptureEditor(true, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })], onEditBlock, onLockBlock);
+    const hydratedBlocks = [
+      makeBlock({ ...block, contentMd: 'Hydrated server text' }),
+      makeBlock({ ...serverBlock, contentMd: 'Updated by server' }),
+    ];
+    renderCaptureEditor('edit', true, 2, hydratedBlocks, onEditBlock, onLockBlock);
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
+    expect(editor.state.doc.textContent).toContain('Before hydrate');
 
-    renderCaptureEditor(false, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })], onEditBlock, onLockBlock);
+    renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
     expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
+    expect(editor.state.doc.textContent).toContain('Updated by server');
+    expect(onLockBlock.mock.invocationCallOrder[0]).toBeLessThan(onEditBlock.mock.invocationCallOrder[0]!);
   });
 
   it('finishes deferred HydrateState if capture stops without an IME compositionend event', async () => {
-    const onEditBlock = vi.fn();
-    const onLockBlock = vi.fn();
-    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
     const block = makeBlock({ id: 'capture-ime', contentMd: 'Xin chao' });
+    const fixture = mountCaptureEditor([block], 'edit');
+    const { editor, onEditBlock, onLockBlock } = fixture;
 
-    renderCaptureEditor(true, 1, [block], onEditBlock, onLockBlock);
-    const editor = setEditableSpy.mock.instances[0] as Editor;
     const dom = editor.view.dom;
     Object.defineProperty(editor.view, 'composing', { configurable: true, value: true });
     dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
@@ -435,8 +446,9 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       await Promise.resolve();
     });
 
-    renderCaptureEditor(true, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })], onEditBlock, onLockBlock);
-    renderCaptureEditor(false, 2, [makeBlock({ ...block, contentMd: 'Hydrated server text' })], onEditBlock, onLockBlock);
+    const hydratedBlocks = [makeBlock({ ...block, contentMd: 'Hydrated server text' })];
+    renderCaptureEditor('edit', true, 2, hydratedBlocks, onEditBlock, onLockBlock);
+    renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
     expect(editor.state.doc.textContent).toContain('Xin chao Viet');
 
     Object.defineProperty(editor.view, 'composing', { configurable: true, value: false });

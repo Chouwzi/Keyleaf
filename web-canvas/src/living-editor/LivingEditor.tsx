@@ -40,7 +40,6 @@ import { useBlockEditSync } from './sync/useBlockEditSync';
 import type { LivingEditorProps } from './types';
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
-const DEFERRED_COMPOSITION_FLUSH_RETRIES = 20;
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
   return `${lectureId ?? ''}:${blocks
@@ -127,7 +126,6 @@ function mergeBlocksPreservingLocked(
   incomingBlocks: NoteBlock[],
 ): NoteBlock[] {
   return incomingBlocks.map((block) => {
-    if (block.status === 'user_locked') return block;
     const range = findBlockRange(doc, block.id);
     if (range && range.node.attrs.status === 'user_locked') {
       const extracted = extractBlockContentMd(range.node);
@@ -139,6 +137,7 @@ function mergeBlocksPreservingLocked(
         status: 'user_locked',
       };
     }
+    if (block.status === 'user_locked') return block;
     return block;
   });
 }
@@ -292,7 +291,7 @@ export function LivingEditor({
   const deferredCompositionIdsRef = useRef<Set<string>>(new Set());
   const deferredFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleFlushDeferredPatchesRef = useRef<
-    ((retriesLeft: number, deferFirstTick?: boolean) => void) | null
+    ((deferFirstTick?: boolean) => void) | null
   >(null);
   const editorAttachmentRef = useRef<EditorAttachmentHandle | null>(null);
   const pendingCompositionEndedBlockRef = useRef<string | undefined>(undefined);
@@ -309,6 +308,18 @@ export function LivingEditor({
     }
   };
 
+  const resetLivePipelineState = (clearPendingEdits = false) => {
+    diffEngineRef.current?.dispose();
+    editSync.clearRetracting();
+    if (clearPendingEdits) editSync.clearPendingEdits();
+    pendingReplacementsRef.current.clear();
+    retractedSlotRef.current.clear();
+    pendingDeferredInsertsRef.current.clear();
+    replacedDeferredRef.current.clear();
+    clearDeferredCompositionPatches();
+    appliedPatchRevisionsRef.current.clear();
+  };
+
   const getActiveComposingBlockId = (ed: Editor): string | null => {
     if (ed.isDestroyed) return null;
     if (!isComposingRef.current && !ed.view.composing) return null;
@@ -318,7 +329,7 @@ export function LivingEditor({
   const editSync = useBlockEditSync({
     getLectureId: () => lectureIdRef.current,
     getHydratedLectureId: () => hydratedLectureRef.current,
-    getMode: () => (isCapturingRef.current ? 'edit' : modeRef.current),
+    getMode: () => modeRef.current,
     getOnEditBlock: () => onEditRef.current,
     getOnLockBlock: () => onLockRef.current,
   });
@@ -339,7 +350,7 @@ export function LivingEditor({
   };
 
   const editor = useEditor({
-    editable: mode === 'edit' || isCapturing,
+    editable: mode === 'edit',
     content: noteBlocksToDoc(blocks),
     extensions: buildLivingEditorExtensions({
       onSeekAudio: (ms) => {
@@ -362,7 +373,7 @@ export function LivingEditor({
         !ed.view.composing &&
         deferredCompositionPatchesRef.current.length > 0
       ) {
-        scheduleFlushDeferredPatchesRef.current?.(DEFERRED_COMPOSITION_FLUSH_RETRIES, false);
+        scheduleFlushDeferredPatchesRef.current?.(false);
       }
     },
   });
@@ -381,16 +392,9 @@ export function LivingEditor({
       return;
     }
     editSync.flushAll(targetEditor);
-    pendingHydrateSyncRef.current = false;
-    diffEngineRef.current?.dispose();
-    editSync.clearRetracting();
-    pendingReplacementsRef.current.clear();
-    retractedSlotRef.current.clear();
-    pendingDeferredInsertsRef.current.clear();
-    replacedDeferredRef.current.clear();
-    clearDeferredCompositionPatches();
-    appliedPatchRevisionsRef.current.clear();
     const merged = mergeBlocksPreservingLocked(targetEditor.state.doc, blocksRef.current);
+    pendingHydrateSyncRef.current = false;
+    resetLivePipelineState();
     blocksSignatureRef.current = computeBlocksSignature(lectureIdRef.current, blocksRef.current);
     targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
     syncVisualBlocks(targetEditor);
@@ -412,23 +416,22 @@ export function LivingEditor({
     if (!editor) return;
     const dom = editor.view.dom;
 
-    const flushOrRetry = (retriesLeft: number) => {
+    const flushOrRetry = () => {
       if (editor.isDestroyed) {
         clearDeferredCompositionPatches();
         return;
       }
       if (isComposingRef.current || editor.view.composing) {
-        if (retriesLeft > 0) {
-          deferredFlushTimerRef.current = setTimeout(() => {
-            deferredFlushTimerRef.current = null;
-            flushOrRetry(retriesLeft - 1);
-          }, DEFERRED_COMPOSITION_FLUSH_DELAY_MS);
-        }
+        deferredFlushTimerRef.current = setTimeout(() => {
+          deferredFlushTimerRef.current = null;
+          flushOrRetry();
+        }, DEFERRED_COMPOSITION_FLUSH_DELAY_MS);
         return;
       }
       const endedBlockId = pendingCompositionEndedBlockRef.current;
       pendingCompositionEndedBlockRef.current = undefined;
       editorAttachmentRef.current?.notifyCompositionEnd(endedBlockId);
+      editSync.flushAll(editor);
       const queued = deferredCompositionPatchesRef.current;
       if (queued.length === 0) {
         applyPendingHydrateSyncRef.current?.(editor);
@@ -437,17 +440,18 @@ export function LivingEditor({
       deferredCompositionPatchesRef.current = [];
       deferredCompositionIdsRef.current.clear();
       const activeLecture = lectureIdRef.current;
-      if (!activeLecture) return;
-      const matching = queued
-        .filter((entry) => entry.lectureId === activeLecture)
-        .map((entry) => entry.delta);
-      if (matching.length > 0) {
-        applyMutationsRef.current?.(editor, activeLecture, matching);
+      if (activeLecture) {
+        const matching = queued
+          .filter((entry) => entry.lectureId === activeLecture)
+          .map((entry) => entry.delta);
+        if (matching.length > 0) {
+          applyMutationsRef.current?.(editor, activeLecture, matching);
+        }
       }
       applyPendingHydrateSyncRef.current?.(editor);
     };
 
-    const scheduleFlushDeferredPatches = (retriesLeft: number, deferFirstTick = false) => {
+    const scheduleFlushDeferredPatches = (deferFirstTick = false) => {
       if (deferredFlushTimerRef.current !== null) {
         clearTimeout(deferredFlushTimerRef.current);
         deferredFlushTimerRef.current = null;
@@ -455,11 +459,11 @@ export function LivingEditor({
       if (deferFirstTick) {
         deferredFlushTimerRef.current = setTimeout(() => {
           deferredFlushTimerRef.current = null;
-          flushOrRetry(retriesLeft);
+          flushOrRetry();
         }, DEFERRED_COMPOSITION_FLUSH_DELAY_MS);
         return;
       }
-      flushOrRetry(retriesLeft);
+      flushOrRetry();
     };
     scheduleFlushDeferredPatchesRef.current = scheduleFlushDeferredPatches;
 
@@ -478,7 +482,7 @@ export function LivingEditor({
       composingBlockIdRef.current = null;
       pendingCompositionEndedBlockRef.current = endedId;
       // Defer initial flush by 1 tick so WebKit DOMObserver/input commits & locks via editSync first
-      scheduleFlushDeferredPatches(DEFERRED_COMPOSITION_FLUSH_RETRIES, true);
+      scheduleFlushDeferredPatches(true);
     };
 
     const handleBlur = () => {
@@ -486,7 +490,7 @@ export function LivingEditor({
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
       pendingCompositionEndedBlockRef.current = endedId;
-      scheduleFlushDeferredPatches(DEFERRED_COMPOSITION_FLUSH_RETRIES, false);
+      scheduleFlushDeferredPatches(false);
     };
 
     dom.addEventListener('compositionstart', handleCompositionStart);
@@ -506,7 +510,7 @@ export function LivingEditor({
   // Sync editable state and notify NodeViews immediately
   useEffect(() => {
     if (!editor) return;
-    const isEditing = mode === 'edit' || isCapturing;
+    const isEditing = mode === 'edit';
     if (!isEditing) {
       editSync.flushAll(editor);
       if (isComposingRef.current || editor.view.composing) {
@@ -514,10 +518,7 @@ export function LivingEditor({
           composingBlockIdRef.current ?? resolveSelectionBlockId(editor) ?? undefined;
         isComposingRef.current = false;
         composingBlockIdRef.current = null;
-        scheduleFlushDeferredPatchesRef.current?.(
-          DEFERRED_COMPOSITION_FLUSH_RETRIES,
-          editor.view.composing,
-        );
+        scheduleFlushDeferredPatchesRef.current?.(editor.view.composing);
       }
       if (mode === 'live' && pendingHydrateSyncRef.current) {
         applyPendingHydrateSyncRef.current?.(editor);
@@ -526,10 +527,7 @@ export function LivingEditor({
         (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current)
       ) {
         if (deferredCompositionPatchesRef.current.length > 0) {
-          scheduleFlushDeferredPatchesRef.current?.(
-            DEFERRED_COMPOSITION_FLUSH_RETRIES,
-            editor.view.composing,
-          );
+          scheduleFlushDeferredPatchesRef.current?.(editor.view.composing);
         } else if (deferredFlushTimerRef.current !== null) {
           clearTimeout(deferredFlushTimerRef.current);
           deferredFlushTimerRef.current = null;
@@ -605,16 +603,9 @@ export function LivingEditor({
     if (!editor) return;
     const replaceLiveContent = () => {
       pendingHydrateSyncRef.current = false;
-      diffEngineRef.current?.dispose();
-      editSync.clearRetracting();
-      editSync.clearPendingEdits();
-      pendingReplacementsRef.current.clear();
-      retractedSlotRef.current.clear();
-      pendingDeferredInsertsRef.current.clear();
-      replacedDeferredRef.current.clear();
+      resetLivePipelineState(true);
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
-      clearDeferredCompositionPatches();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       if (restoreAnchorBlockId || hasHighlightedTarget) {
         scrollAnchorRef.current?.refreshObservedBlocks();
@@ -638,21 +629,13 @@ export function LivingEditor({
 
     if (hydratedLectureRef.current !== lectureId) {
       editSync.flushAll(editor);
-      diffEngineRef.current?.dispose();
-      editSync.clearRetracting();
-      editSync.clearPendingEdits();
-      pendingReplacementsRef.current.clear();
-      retractedSlotRef.current.clear();
-      pendingDeferredInsertsRef.current.clear();
-      replacedDeferredRef.current.clear();
+      resetLivePipelineState(true);
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
-      clearDeferredCompositionPatches();
       pendingHydrateSyncRef.current = false;
       hydratedLectureRef.current = lectureId;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
-      appliedPatchRevisionsRef.current.clear();
       editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
       scrollAnchorRef.current?.resetPinned(true);
       if (restoreAnchorBlockId || hasHighlightedTarget) {
@@ -1186,7 +1169,7 @@ export function LivingEditor({
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
           {headerSlot}
-          <EditorEditableContext.Provider value={mode === 'edit' || isCapturing}>
+          <EditorEditableContext.Provider value={mode === 'edit'}>
             <EditorThemeContext.Provider value={theme}>
               <EditorContent editor={editor} />
             </EditorThemeContext.Provider>

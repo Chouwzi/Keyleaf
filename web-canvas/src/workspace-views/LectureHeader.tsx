@@ -384,7 +384,7 @@ export function LectureHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        {!isCapturing && activeLecture?.status === 'COMPLETED' ? (
+        {activeLecture && (isCapturing || activeLecture.status === 'COMPLETED') ? (
           <button
             type="button"
             data-testid="edit-notes-toggle"
@@ -403,16 +403,17 @@ export function LectureHeader({
               <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
             </span>
           </button>
-        ) : isCapturing ? (
+        ) : !isCapturing && activeCourse && !activeLecture ? (
+          <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            No audio recorded
+          </span>
+        ) : null}
+        {isCapturing ? (
           <span
             className="font-mono text-[12px] tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
             <DesktopCaptureClock fallbackElapsedMs={audioStatus.elapsedMs} />
-          </span>
-        ) : activeCourse && !activeLecture ? (
-          <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-            No audio recorded
           </span>
         ) : null}
       </div>

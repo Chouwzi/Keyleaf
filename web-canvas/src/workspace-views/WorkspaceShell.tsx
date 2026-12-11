@@ -1327,7 +1327,7 @@ function WorkspaceShellInner() {
           </span>
         </div>
 
-        {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+        {isCapturing || activeLecture.status === 'COMPLETED' ? (
           <button
             type="button"
             data-testid="mobile-edit-toggle"

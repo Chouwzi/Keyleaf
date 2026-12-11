@@ -107,7 +107,7 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
-        {!isCapturing && activeLecture?.status === 'COMPLETED' ? (
+        {activeLecture && (isCapturing || activeLecture.status === 'COMPLETED') ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
               Note Mode
