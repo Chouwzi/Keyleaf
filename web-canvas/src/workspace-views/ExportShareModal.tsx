@@ -12,12 +12,17 @@ import type { Course, ExportMode, Lecture, NoteBlock } from '../bridge-client/ty
 import {
   DEFAULT_EXPORT_OPTIONS,
   formatExportTimestampMs,
+  formatLectureDocx,
   formatLectureExport,
   formatLecturePlainText,
   formatLecturePrintableHtml,
+  formatTranscriptSubtitles,
+  hasExportableTranscriptCues,
   toSafeExportFilename,
   type LectureExportOptions,
+  type TranscriptCue,
 } from '../shared/noteFormatting';
+import { WORD_DOCUMENT_MIME } from '../shared/wordDocument';
 import {
   CustomButton,
   CustomSwitch,
@@ -28,7 +33,7 @@ import {
 } from '../ui-primitives';
 
 export type ExportShareTab = 'export' | 'share';
-export type ExportFileFormat = 'formatted' | 'note_file' | 'pdf' | 'audio';
+export type ExportFileFormat = 'formatted' | 'note_file' | 'pdf' | 'audio' | 'docx' | 'vtt' | 'srt';
 export type ShareAccessMode = 'view_only' | 'summary' | 'portable';
 
 export type ExportShareModalProps = Readonly<{
@@ -38,6 +43,7 @@ export type ExportShareModalProps = Readonly<{
   lecture: Lecture | null;
   blocks: readonly NoteBlock[];
   hasSavedAudio: boolean;
+  subtitleCues?: readonly TranscriptCue[];
   onClose: () => void;
   onExportBridge: (lectureId: string, mode: ExportMode) => void;
   onDownloadAudio?: (lectureId: string) => Promise<boolean>;
@@ -99,7 +105,7 @@ function buildLocalShareUrl(course: Course | null, lecture: Lecture | null): str
   return query ? `keyleaf://lecture?${query}` : 'keyleaf://lecture';
 }
 
-function triggerBrowserFileDownload(content: string, filename: string, mimeType: string): boolean {
+function triggerBrowserFileDownload(content: string | Uint8Array<ArrayBuffer>, filename: string, mimeType: string): boolean {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return false;
   let url: string | null = null;
   let anchor: HTMLAnchorElement | null = null;
@@ -150,6 +156,7 @@ export function ExportShareModal({
   lecture,
   blocks,
   hasSavedAudio,
+  subtitleCues,
   onClose,
   onExportBridge,
   onDownloadAudio,
@@ -237,6 +244,13 @@ export function ExportShareModal({
     );
   }, [blocks, options.includeCallouts]);
 
+  const subtitleFormat = selectedFormat === 'vtt' || selectedFormat === 'srt' ? selectedFormat : null;
+  const subtitleContent = useMemo(() => subtitleFormat && subtitleCues
+    ? formatTranscriptSubtitles(subtitleCues, subtitleFormat) : null, [subtitleFormat, subtitleCues]);
+
+  const hasSubtitles = useMemo(() => hasExportableTranscriptCues(subtitleCues ?? []), [subtitleCues]);
+  const embedded = typeof window !== 'undefined' && window.parent !== window;
+
   const formatOptions = useMemo<ReadonlyArray<FormatOption>>(
     () => [
       {
@@ -253,9 +267,9 @@ export function ExportShareModal({
       },
       {
         id: 'pdf',
-        badge: 'PDF',
-        name: 'Printable PDF',
-        description: 'Formatted + Equations',
+        badge: embedded ? 'HTML' : 'PDF',
+        name: embedded ? 'Printable Notes' : 'Printable PDF',
+        description: embedded ? 'Download and open in a browser to print' : 'Formatted + Equations',
       },
       {
         id: 'audio',
@@ -265,8 +279,19 @@ export function ExportShareModal({
           ? `${formatExportTimestampMs(lecture?.durationMs ?? 0)} · Full recording`
           : 'No audio recorded yet',
       },
+      {
+        id: 'docx', badge: 'DOCX', name: 'Word (.docx)', description: 'Headings, lists and tables',
+      },
+      {
+        id: 'vtt', badge: 'VTT', name: 'Captions (.vtt)',
+        description: hasSubtitles ? 'Timed captions for web players' : 'Needs a saved transcript',
+      },
+      {
+        id: 'srt', badge: 'SRT', name: 'Captions (.srt)',
+        description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
+      },
     ],
-    [hasSavedAudio, lecture?.durationMs],
+    [embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles],
   );
 
   const shareUrl = useMemo(() => buildLocalShareUrl(course, lecture), [course, lecture]);
@@ -382,39 +407,57 @@ export function ExportShareModal({
     const printableHtml = formatLecturePrintableHtml(lecture, effectiveBlocks, options);
     let printed = false;
     try {
-      const printWin =
-        typeof window !== 'undefined' && typeof window.open === 'function'
-          ? window.open('', '_blank')
-          : null;
-      if (printWin && printWin.document) {
-        printWin.opener = null;
-        printWin.document.open();
-        printWin.document.write(printableHtml);
-        printWin.document.close();
-        printWin.focus?.();
-        printWin.print?.();
-        printed = true;
-      } else if (typeof window !== 'undefined' && typeof window.print === 'function') {
-        window.print();
-        printed = true;
+      // Popups share an embedded workspace's sandbox. Download printable notes from that view.
+      if (!embedded && typeof window !== 'undefined') {
+        const printWin =
+          typeof window.open === 'function'
+            ? window.open('', '_blank')
+            : null;
+        if (printWin && printWin.document) {
+          printWin.opener = null;
+          printWin.document.open();
+          printWin.document.write(printableHtml);
+          printWin.document.close();
+          printWin.focus?.();
+          printWin.print?.();
+          printed = true;
+        } else if (typeof window.print === 'function') {
+          window.print();
+          printed = true;
+        }
       }
     } catch {
       printed = false;
     }
 
-    if (!printed) {
-      const filename = toSafeExportFilename(lecture.title, '.html');
-      triggerBrowserFileDownload(printableHtml, filename, 'text/html;charset=utf-8');
-    }
-
+    const saved = printed || triggerBrowserFileDownload(
+      printableHtml, toSafeExportFilename(lecture.title, '.html'), 'text/html;charset=utf-8',
+    );
     pushToast({
-      kind: 'success',
+      kind: saved ? 'success' : 'error',
       icon: 'export',
-      title: 'Printable notes ready',
+      title: saved ? 'Printable notes ready' : 'Could not export this file',
       description: lecture.title,
     });
-    onClose();
-  }, [effectiveBlocks, lecture, onClose, options, pushToast]);
+    if (saved) onClose();
+  }, [effectiveBlocks, embedded, lecture, onClose, options, pushToast]);
+
+  const handleDownloadDocument = useCallback(() => {
+    if (!lecture) return;
+    const format = selectedFormat === 'docx' ? 'docx' : subtitleFormat;
+    if (!format || (format !== 'docx' && !subtitleContent)) return;
+    const filename = toSafeExportFilename(lecture.title, format);
+    let saved = false;
+    try {
+      const content = format === 'docx' ? formatLectureDocx(lecture, effectiveBlocks, options) : subtitleContent!;
+      const mimeType = format === 'docx' ? WORD_DOCUMENT_MIME : format === 'vtt' ? 'text/vtt;charset=utf-8' : 'application/x-subrip;charset=utf-8';
+      saved = triggerBrowserFileDownload(content, filename, mimeType);
+    } catch {
+      // A large document can exceed the browser's buffer allocation limit.
+    }
+    pushToast({ kind: saved ? 'success' : 'error', title: saved ? 'Export ready' : 'Could not export this file', description: filename });
+    if (saved) onClose();
+  }, [lecture, effectiveBlocks, options, selectedFormat, subtitleFormat, subtitleContent, pushToast, onClose]);
 
   const handleDownloadAudio = useCallback(async () => {
     if (!lecture) return;
@@ -575,7 +618,7 @@ export function ExportShareModal({
           onClick={handlePrintPdf}
         >
           <Icon name="file-text" size={15} />
-          <span>Export PDF</span>
+          <span>{embedded ? 'Download Printable Notes' : 'Export PDF'}</span>
         </CustomButton>
       );
     }
@@ -592,6 +635,15 @@ export function ExportShareModal({
         >
           <Icon name="download" size={15} />
           <span>Download Audio</span>
+        </CustomButton>
+      );
+    }
+    if (selectedFormat === 'docx' || subtitleFormat) {
+      return (
+        <CustomButton variant="primary" visualSize={isCompact ? undefined : 'md'} className={mobileClass} pillClassName={mobilePillClass}
+          disabled={!lecture || (subtitleFormat !== null && !subtitleContent)} onClick={handleDownloadDocument}>
+          <Icon name="download" size={15} />
+          <span>{selectedFormat === 'docx' ? 'Download Word' : 'Download Captions'}</span>
         </CustomButton>
       );
     }

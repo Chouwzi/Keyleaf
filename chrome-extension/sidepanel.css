@@ -85,6 +85,52 @@ body {
   background-color: var(--bg-canvas);
 }
 
+.vn-sp-preferences {
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.vn-sp-preferences > summary {
+  min-height: 44px;
+  padding: 11px 0;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.vn-sp-preferences form {
+  display: grid;
+  gap: 6px;
+  padding: 0 0 12px;
+}
+
+.vn-sp-preferences input {
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.vn-sp-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vn-sp-settings-actions [aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+#vn-workspace-feedback {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
 .vn-sp-header {
   display: flex;
   align-items: center;
@@ -206,8 +252,8 @@ body {
   flex: 1 1 auto;
   overflow-y: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: safe center;
+  justify-content: safe center;
   padding: 20px 16px;
 }
 
@@ -448,4 +494,35 @@ body {
     transition: none !important;
     scroll-behavior: auto !important;
   }
+}
+
+.vn-sp-workspace-origin {
+  max-height: min(20dvh, 88px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 6px 12px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.vn-sp-approval-origin {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.vn-sp-approval-address {
+  max-height: min(24dvh, 112px);
+  overflow-y: auto;
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.vn-sp-shell button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }

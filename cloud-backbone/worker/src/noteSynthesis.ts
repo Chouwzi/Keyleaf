@@ -16,6 +16,7 @@ import {
 } from './types';
 
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
   gemini: ['generativelanguage.googleapis.com'],
@@ -40,7 +41,11 @@ export type SynthesisProvider =
   | 'openai_transcriptions'
   | 'openai_chat_input_audio';
 
-export type AudioDeliveryMode = 'ogg_passthrough' | 'wav_transcode' | 'text_only';
+export type AudioDeliveryMode =
+  | 'ogg_passthrough'
+  | 'wav_passthrough'
+  | 'wav_transcode'
+  | 'text_only';
 
 export type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
 
@@ -64,6 +69,7 @@ export interface SynthesisRequestInput {
   model?: string;
   upstreamUrl?: string;
   audioOggBase64?: string;
+  audioWavBase64?: string;
   transcriptHint?: string;
   fullTranscript?: string;
   question?: string;
@@ -113,6 +119,14 @@ export interface SynthesisCitation {
   audioStartMs: number | null;
 }
 
+export interface SynthesisUsageMeta {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+  audioBytes: number;
+}
+
 export interface SynthesisResult {
   action: SynthesisAction;
   lectureId: string;
@@ -124,6 +138,7 @@ export interface SynthesisResult {
   citations: SynthesisCitation[];
   mutations: SanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
+  usage?: SynthesisUsageMeta;
 }
 
 export interface NoteSynthesisModuleConfig {
@@ -135,9 +150,10 @@ export interface NoteSynthesisModuleConfig {
   defaultOpenAiChatModel?: string;
   fetchFn?: typeof fetch;
   oggToWavTranscoder?: OggToWavTranscoder;
+  clock?: () => number;
 }
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
 const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
 
@@ -180,7 +196,7 @@ function encodeBytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function hasRiffWaveHeader(bytes: Uint8Array): boolean {
+export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   return (
     bytes.byteLength >= 44 &&
     bytes[0] === 0x52 && // R
@@ -287,12 +303,14 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
       ? (rawCallout as CalloutKind)
       : null;
 
-  const rawStart = typeof obj['audioStartMs'] === 'number' && Number.isFinite(obj['audioStartMs'])
-    ? Math.max(0, Math.floor(obj['audioStartMs']))
-    : 0;
-  const rawEnd = typeof obj['audioEndMs'] === 'number' && Number.isFinite(obj['audioEndMs'])
-    ? Math.max(rawStart, Math.floor(obj['audioEndMs']))
-    : rawStart;
+  const rawStart =
+    typeof obj['audioStartMs'] === 'number' && Number.isFinite(obj['audioStartMs'])
+      ? Math.max(0, Math.floor(obj['audioStartMs']))
+      : 0;
+  const rawEnd =
+    typeof obj['audioEndMs'] === 'number' && Number.isFinite(obj['audioEndMs'])
+      ? Math.max(rawStart, Math.floor(obj['audioEndMs']))
+      : rawStart;
 
   // Hosted AI NEVER emits user_locked status.
   const rawStatus = obj['status'];
@@ -418,7 +436,7 @@ function sanitizeCitations(rawCitations: unknown): SynthesisCitation[] {
 }
 
 /**
- * Formats a SynthesisResult as Server-Sent Events (SSE) for Workers Paid streaming clients.
+ * Formats a SynthesisResult as Server-Sent Events (SSE) for Workers streaming clients.
  */
 export function formatSynthesisSse(result: SynthesisResult): string {
   const frames: string[] = [];
@@ -439,9 +457,13 @@ export function formatSynthesisSse(result: SynthesisResult): string {
       skippedLockedBlockIds: result.skippedLockedBlockIds,
     })}\n\n`,
   );
+  if (result.usage) {
+    frames.push(`event: usage\ndata: ${JSON.stringify(result.usage)}\n\n`);
+  }
   frames.push(
     `event: done\ndata: ${JSON.stringify({
       action: result.action,
+      model: result.model,
       audioDeliveryMode: result.audioDeliveryMode,
     })}\n\n`,
   );
@@ -520,12 +542,26 @@ function validatePreferences(raw: unknown): Partial<StudioPreferences> | undefin
   return p as Partial<StudioPreferences>;
 }
 
+function safeNonNegInt(val: unknown): number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+}
+
+export interface ProviderProbeResult {
+  ok: boolean;
+  responseMs: number;
+  providerStatus: number;
+  summary: string;
+  sampleTokens?: { inputTokens: number; outputTokens: number; totalTokens: number };
+}
+
 /**
- * Deep hosted `NoteSynthesisModule` per ADR-003 (Cloudflare Workers Paid, 30s CPU):
- *   - Routes `audio/ogg` directly to Gemini and OpenAI `/v1/audio/transcriptions` (zero transcode CPU)
- *   - Routes WAV transcode adapter path ONLY for OpenAI Chat Completions `input_audio`
+ * Deep hosted `NoteSynthesisModule` per ADR-003:
+ *   - Routes `audio/ogg` natively to Gemini and OpenAI `/v1/audio/transcriptions` (zero transcode CPU)
+ *   - Routes optional browser PCM16 `audio/wav` (`RIFF....WAVE`, <= 5 MiB) natively to Gemini / OpenAI
+ *   - Routes WAV transcode adapter path ONLY for OpenAI Chat Completions `input_audio` when OggS is supplied
  *   - Strictly enforces HTTPS public hostname allowlist (SSRF defense-in-depth, redirect: 'error')
  *   - Excludes every `user_locked` block from AI mutations across all actions
+ *   - Extracts token & latency usage metadata and supports progressive SSE streaming
  */
 export class NoteSynthesisModule {
   private readonly allowedHosts: readonly string[];
@@ -536,6 +572,7 @@ export class NoteSynthesisModule {
   private readonly defaultOpenAiChatModel: string;
   private readonly fetchFn: typeof fetch;
   private readonly oggToWavTranscoder?: OggToWavTranscoder;
+  private readonly clock: () => number;
 
   constructor(config: NoteSynthesisModuleConfig = {}) {
     this.allowedHosts = config.allowedUpstreamHosts ?? DEFAULT_ALLOWED_UPSTREAM_HOSTS;
@@ -547,6 +584,7 @@ export class NoteSynthesisModule {
     this.defaultOpenAiChatModel = config.defaultOpenAiChatModel ?? DEFAULT_OPENAI_CHAT_MODEL;
     this.fetchFn = config.fetchFn ?? fetch;
     this.oggToWavTranscoder = config.oggToWavTranscoder;
+    this.clock = config.clock ?? (() => Date.now());
   }
 
   private resolveDefaultModel(provider: SynthesisProvider): string {
@@ -564,6 +602,7 @@ export class NoteSynthesisModule {
     provider: SynthesisProvider,
     model: string,
     overrideUrl?: string,
+    stream: boolean = false,
   ): URL {
     // Pin allowed hosts strictly to this provider so API keys can never be sent cross-provider.
     const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
@@ -576,7 +615,8 @@ export class NoteSynthesisModule {
       }
       // Prevent same-host confused-deputy path pivoting onto non-synthesis API routes.
       const pathOk =
-        (provider === 'gemini' && /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
+        (provider === 'gemini' &&
+          /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
         (provider === 'openai_transcriptions' && validated.pathname === '/v1/audio/transcriptions') ||
         (provider === 'openai_chat_input_audio' && validated.pathname === '/v1/chat/completions');
       if (!pathOk) {
@@ -587,7 +627,9 @@ export class NoteSynthesisModule {
     switch (provider) {
       case 'gemini':
         return validateUpstreamUrl(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          stream
+            ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`
+            : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           providerHosts,
         );
       case 'openai_transcriptions':
@@ -603,7 +645,7 @@ export class NoteSynthesisModule {
     }
   }
 
-  async synthesize(input: SynthesisRequestInput): Promise<SynthesisResult> {
+  private prepareRequest(input: SynthesisRequestInput, stream: boolean = false) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
@@ -621,12 +663,19 @@ export class NoteSynthesisModule {
       (input.transcriptHint !== undefined && typeof input.transcriptHint !== 'string') ||
       (input.fullTranscript !== undefined && typeof input.fullTranscript !== 'string') ||
       (input.question !== undefined && typeof input.question !== 'string') ||
-      (input.audioOggBase64 !== undefined && typeof input.audioOggBase64 !== 'string')
+      (input.audioOggBase64 !== undefined && typeof input.audioOggBase64 !== 'string') ||
+      (input.audioWavBase64 !== undefined && typeof input.audioWavBase64 !== 'string')
     ) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
 
     if (input.action === 'ask' && (!input.question || input.question.trim().length === 0)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    const hasOgg = input.audioOggBase64 !== undefined && input.audioOggBase64.length > 0;
+    const hasWav = input.audioWavBase64 !== undefined && input.audioWavBase64.length > 0;
+    if (hasOgg && hasWav) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
 
@@ -641,7 +690,7 @@ export class NoteSynthesisModule {
     }
 
     // Validate SSRF allowlist BEFORE decoding audio or calling any external transport.
-    const upstreamUrl = this.resolveUpstreamUrl(provider, model, input.upstreamUrl);
+    const upstreamUrl = this.resolveUpstreamUrl(provider, model, input.upstreamUrl, stream);
 
     const lockedBlockIds = new Set<string>(
       existingBlocks
@@ -650,10 +699,25 @@ export class NoteSynthesisModule {
     );
 
     let audioOggBytes: Uint8Array | null = null;
-    if (input.audioOggBase64 !== undefined && input.audioOggBase64.length > 0) {
-      audioOggBytes = decodeBase64Strict(input.audioOggBase64);
+    if (hasOgg) {
+      audioOggBytes = decodeBase64Strict(input.audioOggBase64!);
       const magic = validateOggMagicBytes(audioOggBytes);
       if (!magic.valid) {
+        throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
+      }
+    }
+
+    let audioWavBytes: Uint8Array | null = null;
+    if (hasWav) {
+      // Quick upper-bound check before allocating decoded array (~4/3 base64 ratio)
+      if (input.audioWavBase64!.length > Math.ceil((MAX_WAV_AUDIO_BYTES * 4) / 3) + 64) {
+        throw new CloudApiError(413, 'AUDIO_TOO_LARGE');
+      }
+      audioWavBytes = decodeBase64Strict(input.audioWavBase64!);
+      if (audioWavBytes.byteLength > MAX_WAV_AUDIO_BYTES) {
+        throw new CloudApiError(413, 'AUDIO_TOO_LARGE');
+      }
+      if (!hasRiffWaveHeader(audioWavBytes)) {
         throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
       }
     }
@@ -681,13 +745,89 @@ export class NoteSynthesisModule {
       })),
     };
 
+    const audioBytes = audioOggBytes?.byteLength ?? audioWavBytes?.byteLength ?? 0;
+
+    return {
+      provider,
+      model,
+      upstreamUrl,
+      lockedBlockIds,
+      audioOggBytes,
+      audioWavBytes,
+      audioBytes,
+      systemInstruction,
+      contextPayload,
+    };
+  }
+
+  private finalizeResult(params: {
+    input: SynthesisRequestInput;
+    provider: SynthesisProvider;
+    model: string;
+    audioDeliveryMode: AudioDeliveryMode;
+    rawModelText: string;
+    lockedBlockIds: ReadonlySet<string>;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    latencyMs: number;
+    audioBytes: number;
+  }): SynthesisResult {
+    const parsed = extractJsonObject(params.rawModelText);
+    const { mutations, skippedLockedBlockIds } = sanitizeAiMutations(
+      parsed['mutations'],
+      params.lockedBlockIds,
+    );
+
+    const verbatimTranscript =
+      typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
+    const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
+    const citations = sanitizeCitations(parsed['citations']);
+
+    return {
+      action: params.input.action,
+      lectureId: params.input.lectureId,
+      provider: params.provider,
+      model: params.model,
+      audioDeliveryMode: params.audioDeliveryMode,
+      verbatimTranscript,
+      answerMd,
+      citations,
+      mutations,
+      skippedLockedBlockIds,
+      usage: {
+        inputTokens: params.inputTokens,
+        outputTokens: params.outputTokens,
+        totalTokens: params.totalTokens || params.inputTokens + params.outputTokens,
+        latencyMs: params.latencyMs,
+        audioBytes: params.audioBytes,
+      },
+    };
+  }
+
+  async synthesize(input: SynthesisRequestInput): Promise<SynthesisResult> {
+    const startedAt = this.clock();
+    const prep = this.prepareRequest(input, false);
+    const {
+      provider,
+      model,
+      upstreamUrl,
+      lockedBlockIds,
+      audioOggBytes,
+      audioWavBytes,
+      audioBytes,
+      systemInstruction,
+      contextPayload,
+    } = prep;
+
     let audioDeliveryMode: AudioDeliveryMode = 'text_only';
     let rawModelText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
 
     if (provider === 'gemini') {
-      const parts: Array<Record<string, unknown>> = [
-        { text: JSON.stringify(contextPayload) },
-      ];
+      const parts: Array<Record<string, unknown>> = [{ text: JSON.stringify(contextPayload) }];
       if (audioOggBytes) {
         // ADR-003: Gemini accepts canonical RFC 7845 audio/ogg directly (zero transcode CPU).
         audioDeliveryMode = 'ogg_passthrough';
@@ -695,6 +835,15 @@ export class NoteSynthesisModule {
           inline_data: {
             mime_type: 'audio/ogg',
             data: encodeBytesToBase64(audioOggBytes),
+          },
+        });
+      } else if (audioWavBytes) {
+        // Web browser PCM16 WAV routed natively to Gemini (zero transcode CPU).
+        audioDeliveryMode = 'wav_passthrough';
+        parts.push({
+          inline_data: {
+            mime_type: 'audio/wav',
+            data: encodeBytesToBase64(audioWavBytes),
           },
         });
       }
@@ -718,18 +867,31 @@ export class NoteSynthesisModule {
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
       };
       rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
+      outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+      totalTokens = safeNonNegInt(body.usageMetadata?.totalTokenCount);
     } else if (provider === 'openai_transcriptions') {
-      if (!audioOggBytes) {
+      const activeAudio = audioOggBytes ?? audioWavBytes;
+      if (!activeAudio) {
         throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
       }
-      // ADR-003: OpenAI /v1/audio/transcriptions accepts audio/ogg natively (zero transcode CPU).
-      audioDeliveryMode = 'ogg_passthrough';
+      const isWav = audioWavBytes !== null;
+      audioDeliveryMode = isWav ? 'wav_passthrough' : 'ogg_passthrough';
       const form = new FormData();
-      const oggCopy = new Uint8Array(audioOggBytes.byteLength);
-      oggCopy.set(audioOggBytes);
-      form.append('file', new Blob([oggCopy.buffer], { type: 'audio/ogg' }), 'lecture_chunk.ogg');
+      const audioCopy = new Uint8Array(activeAudio.byteLength);
+      audioCopy.set(activeAudio);
+      form.append(
+        'file',
+        new Blob([audioCopy.buffer], { type: isWav ? 'audio/wav' : 'audio/ogg' }),
+        isWav ? 'lecture_chunk.wav' : 'lecture_chunk.ogg',
+      );
       form.append('model', model);
       if (input.courseGlossary) {
         form.append('prompt', input.courseGlossary.slice(0, 500));
@@ -749,7 +911,11 @@ export class NoteSynthesisModule {
       const body = (await this.readBoundedUpstreamJson(response)) as {
         text?: string;
         mutations?: unknown;
+        usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
       };
+      inputTokens = safeNonNegInt(body.usage?.input_tokens);
+      outputTokens = safeNonNegInt(body.usage?.output_tokens);
+      totalTokens = safeNonNegInt(body.usage?.total_tokens);
       if (typeof body.text === 'string' && body.mutations === undefined) {
         rawModelText = JSON.stringify({
           verbatimTranscript: body.text,
@@ -766,7 +932,16 @@ export class NoteSynthesisModule {
         { type: 'text', text: JSON.stringify(contextPayload) },
       ];
 
-      if (audioOggBytes) {
+      if (audioWavBytes) {
+        audioDeliveryMode = 'wav_passthrough';
+        userContent.push({
+          type: 'input_audio',
+          input_audio: {
+            data: encodeBytesToBase64(audioWavBytes),
+            format: 'wav',
+          },
+        });
+      } else if (audioOggBytes) {
         // ADR-003: OpenAI Chat Completions input_audio ONLY accepts wav/mp3 (rejects ogg).
         // Transcode via injected adapter strictly on this route.
         if (!this.oggToWavTranscoder) {
@@ -813,33 +988,451 @@ export class NoteSynthesisModule {
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
       };
       rawModelText = body.choices?.[0]?.message?.content ?? '{}';
+      inputTokens = safeNonNegInt(body.usage?.prompt_tokens);
+      outputTokens = safeNonNegInt(body.usage?.completion_tokens);
+      totalTokens = safeNonNegInt(body.usage?.total_tokens);
     }
 
-    const parsed = extractJsonObject(rawModelText);
-    const { mutations, skippedLockedBlockIds } = sanitizeAiMutations(
-      parsed['mutations'],
-      lockedBlockIds,
-    );
-
-    const verbatimTranscript =
-      typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
-    const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
-    const citations = sanitizeCitations(parsed['citations']);
-
-    return {
-      action: input.action,
-      lectureId: input.lectureId,
+    const latencyMs = Math.max(0, this.clock() - startedAt);
+    return this.finalizeResult({
+      input,
       provider,
       model,
       audioDeliveryMode,
-      verbatimTranscript,
-      answerMd,
-      citations,
-      mutations,
-      skippedLockedBlockIds,
+      rawModelText,
+      lockedBlockIds,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      latencyMs,
+      audioBytes,
+    });
+  }
+
+  /**
+   * Streams synthesis as progressive Server-Sent Events (SSE).
+   * Streams Gemini `:streamGenerateContent?alt=sse` incrementally when upstream responds with
+   * `text/event-stream`, and gracefully handles JSON upstream responses while preserving 100%
+   * `user_locked` mutation exclusion and usage accounting.
+   */
+  async synthesizeStream(
+    input: SynthesisRequestInput,
+    onComplete?: (result: SynthesisResult) => Promise<void> | void,
+  ): Promise<Response> {
+    const startedAt = this.clock();
+    const prep = this.prepareRequest(input, input.provider === undefined || input.provider === 'gemini');
+
+    if (prep.provider !== 'gemini') {
+      const result = await this.synthesize(input);
+      if (onComplete) await onComplete(result);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(result), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const parts: Array<Record<string, unknown>> = [{ text: JSON.stringify(prep.contextPayload) }];
+    let audioDeliveryMode: AudioDeliveryMode = 'text_only';
+    if (prep.audioOggBytes) {
+      audioDeliveryMode = 'ogg_passthrough';
+      parts.push({
+        inline_data: {
+          mime_type: 'audio/ogg',
+          data: encodeBytesToBase64(prep.audioOggBytes),
+        },
+      });
+    } else if (prep.audioWavBytes) {
+      audioDeliveryMode = 'wav_passthrough';
+      parts.push({
+        inline_data: {
+          mime_type: 'audio/wav',
+          data: encodeBytesToBase64(prep.audioWavBytes),
+        },
+      });
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
     };
+    if (this.geminiApiKey) {
+      headers['x-goog-api-key'] = this.geminiApiKey;
+    }
+
+    const upstreamResponse = await this.safeUpstreamFetch(prep.upstreamUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: prep.systemInstruction }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+    });
+
+    const contentType = (upstreamResponse.headers.get('content-type') ?? '').toLowerCase();
+    if (!contentType.includes('text/event-stream') || !upstreamResponse.body) {
+      const body = (await this.readBoundedUpstreamJson(upstreamResponse)) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
+      };
+      const rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const result = this.finalizeResult({
+        input,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode,
+        rawModelText,
+        lockedBlockIds: prep.lockedBlockIds,
+        inputTokens: safeNonNegInt(body.usageMetadata?.promptTokenCount),
+        outputTokens: safeNonNegInt(body.usageMetadata?.candidatesTokenCount),
+        totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount),
+        latencyMs: Math.max(0, this.clock() - startedAt),
+        audioBytes: prep.audioBytes,
+      });
+      if (onComplete) await onComplete(result);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(result), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const upstreamBody = upstreamResponse.body;
+
+    let cancelled = false;
+    let accountingRecorded = false;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let accumulatedText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+
+    const recordFinalUsage = async (): Promise<SynthesisResult> => {
+      // If the client disconnected before upstream sent usageMetadata, estimate output tokens conservatively.
+      const effectiveOutputTokens =
+        outputTokens > 0
+          ? outputTokens
+          : accumulatedText.length > 0
+            ? Math.max(1, Math.ceil(accumulatedText.length / 4))
+            : 0;
+      const effectiveTotalTokens =
+        totalTokens > 0 ? totalTokens : inputTokens + effectiveOutputTokens;
+
+      const result = this.finalizeResult({
+        input,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode,
+        rawModelText: accumulatedText || '{}',
+        lockedBlockIds: prep.lockedBlockIds,
+        inputTokens,
+        outputTokens: effectiveOutputTokens,
+        totalTokens: effectiveTotalTokens,
+        latencyMs: Math.max(0, this.clock() - startedAt),
+        audioBytes: prep.audioBytes,
+      });
+
+      if (!accountingRecorded) {
+        accountingRecorded = true;
+        if (onComplete) {
+          await onComplete(result);
+        }
+      }
+      return result;
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start: async (controller) => {
+        const enqueue = (frame: string) => {
+          if (cancelled) return;
+          try {
+            controller.enqueue(encoder.encode(frame));
+          } catch {
+            cancelled = true;
+          }
+        };
+        enqueue(
+          `event: status\ndata: ${JSON.stringify({ stage: 'streaming', model: prep.model, provider: prep.provider })}\n\n`,
+        );
+
+        let buffer = '';
+        let bytesRead = 0;
+
+        const processSseLine = (line: string) => {
+          if (!line.startsWith('data:')) return;
+          const jsonPayload = line.slice(5).trim();
+          if (!jsonPayload || jsonPayload === '[DONE]') return;
+          try {
+            const chunkObj = JSON.parse(jsonPayload) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              usageMetadata?: {
+                promptTokenCount?: number;
+                candidatesTokenCount?: number;
+                totalTokenCount?: number;
+              };
+            };
+            const piece = chunkObj.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+            if (piece) {
+              accumulatedText += piece;
+              enqueue(`event: delta\ndata: ${JSON.stringify({ text: piece })}\n\n`);
+            }
+            if (chunkObj.usageMetadata) {
+              inputTokens = safeNonNegInt(chunkObj.usageMetadata.promptTokenCount) || inputTokens;
+              outputTokens =
+                safeNonNegInt(chunkObj.usageMetadata.candidatesTokenCount) || outputTokens;
+              totalTokens = safeNonNegInt(chunkObj.usageMetadata.totalTokenCount) || totalTokens;
+            }
+          } catch {
+            // Ignore malformed partial SSE frames safely.
+          }
+        };
+
+        const reader = upstreamBody.getReader();
+        activeReader = reader;
+        try {
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done || cancelled) break;
+            if (!value) continue;
+            bytesRead += value.byteLength;
+            if (bytesRead > MAX_UPSTREAM_RESPONSE_BYTES) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              processSseLine(line);
+            }
+          }
+          if (!cancelled) {
+            buffer += decoder.decode();
+            if (buffer.trim().length > 0) {
+              for (const line of buffer.split(/\r?\n/)) {
+                processSseLine(line);
+              }
+            }
+          }
+        } catch {
+          // Swallow stream interruption after recording accumulated token accounting in finally.
+        } finally {
+          if (cancelled) {
+            await reader.cancel().catch(() => undefined);
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Reader may already be released on cancel.
+          }
+          activeReader = null;
+          const result = await recordFinalUsage();
+          if (!cancelled) {
+            enqueue(formatSynthesisSse(result));
+            try {
+              controller.close();
+            } catch {
+              // Controller may already be closed if client disconnected.
+            }
+          }
+        }
+      },
+      cancel: async () => {
+        cancelled = true;
+        if (activeReader) {
+          await activeReader.cancel().catch(() => undefined);
+        }
+        await recordFinalUsage();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  /**
+   * Executes a minimal, SSRF-hardened live probe against a configured model (used by Admin UI).
+   */
+  async testModel(
+    provider: SynthesisProvider,
+    model: string,
+    prompt: string = 'Reply with JSON {"ok":true}',
+  ): Promise<ProviderProbeResult> {
+    const startedAt = this.clock();
+    if (!isValidModelId(model)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    if (provider === 'gemini') {
+      if (!this.geminiApiKey || this.geminiApiKey.startsWith('REPLACE_WITH_')) {
+        return {
+          ok: false,
+          responseMs: 0,
+          providerStatus: 0,
+          summary: 'Gemini provider secret is not configured on this server.',
+        };
+      }
+      const url = this.resolveUpstreamUrl('gemini', model);
+      try {
+        const res = await this.fetchFn(url.toString(), {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': this.geminiApiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt.slice(0, 200) }] }],
+            generationConfig: { maxOutputTokens: 32 },
+          }),
+        });
+        const responseMs = Math.max(0, this.clock() - startedAt);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            responseMs,
+            providerStatus: res.status,
+            summary: `Upstream Gemini service returned status ${res.status}.`,
+          };
+        }
+        const body = (await this.readBoundedUpstreamJson(res)) as {
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            totalTokenCount?: number;
+          };
+        };
+        const inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
+        const outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+        return {
+          ok: true,
+          responseMs,
+          providerStatus: res.status,
+          summary: `Model ${model} responded normally.`,
+          sampleTokens: {
+            inputTokens,
+            outputTokens,
+            totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount) || inputTokens + outputTokens,
+          },
+        };
+      } catch {
+        return {
+          ok: false,
+          responseMs: Math.max(0, this.clock() - startedAt),
+          providerStatus: 502,
+          summary: 'Could not reach the Gemini service.',
+        };
+      }
+    }
+
+    // OpenAI providers
+    return this.probeGetEndpoint({
+      apiKey: this.openaiApiKey,
+      missingKeySummary: 'OpenAI provider secret is not configured on this server.',
+      host: 'api.openai.com',
+      url: `https://api.openai.com/v1/models/${encodeURIComponent(model)}`,
+      headers: { Authorization: `Bearer ${this.openaiApiKey ?? ''}` },
+      okSummary: `Model ${model} is reachable on OpenAI.`,
+      statusSummary: (status) => `OpenAI model check returned status ${status}.`,
+      networkErrorSummary: 'Could not reach the OpenAI service.',
+      startedAt,
+    });
+  }
+
+  /**
+   * Executes a read-only provider health check (used by `/v1/admin/system/providers/:id/health-check`).
+   */
+  async checkProviderHealth(providerId: 'gemini' | 'openai'): Promise<ProviderProbeResult> {
+    const startedAt = this.clock();
+    if (providerId === 'gemini') {
+      return this.probeGetEndpoint({
+        apiKey: this.geminiApiKey,
+        missingKeySummary: 'Gemini provider secret is not configured.',
+        host: 'generativelanguage.googleapis.com',
+        url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        headers: { 'x-goog-api-key': this.geminiApiKey ?? '' },
+        okSummary: 'Google Gemini service is healthy and authenticated.',
+        statusSummary: (status) => `Google Gemini returned status ${status}.`,
+        networkErrorSummary: 'Could not reach Google Gemini service.',
+        startedAt,
+      });
+    }
+    return this.probeGetEndpoint({
+      apiKey: this.openaiApiKey,
+      missingKeySummary: 'OpenAI provider secret is not configured.',
+      host: 'api.openai.com',
+      url: 'https://api.openai.com/v1/models',
+      headers: { Authorization: `Bearer ${this.openaiApiKey ?? ''}` },
+      okSummary: 'OpenAI service is healthy and authenticated.',
+      statusSummary: (status) => `OpenAI returned status ${status}.`,
+      networkErrorSummary: 'Could not reach OpenAI service.',
+      startedAt,
+    });
+  }
+
+  private async probeGetEndpoint(params: {
+    apiKey: string | undefined;
+    missingKeySummary: string;
+    host: string;
+    url: string;
+    headers: Record<string, string>;
+    okSummary: string;
+    statusSummary: (status: number) => string;
+    networkErrorSummary: string;
+    startedAt: number;
+  }): Promise<ProviderProbeResult> {
+    if (!params.apiKey || params.apiKey.startsWith('REPLACE_WITH_')) {
+      return { ok: false, responseMs: 0, providerStatus: 0, summary: params.missingKeySummary };
+    }
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    const hosts = [params.host].filter((h) => configuredSet.has(h));
+    const validatedUrl = validateUpstreamUrl(params.url, hosts);
+    try {
+      const res = await this.fetchFn(validatedUrl.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        headers: params.headers,
+      });
+      try {
+        return {
+          ok: res.ok,
+          responseMs: Math.max(0, this.clock() - params.startedAt),
+          providerStatus: res.status,
+          summary: res.ok ? params.okSummary : params.statusSummary(res.status),
+        };
+      } finally {
+        await res.body?.cancel().catch(() => undefined);
+      }
+    } catch {
+      return {
+        ok: false,
+        responseMs: Math.max(0, this.clock() - params.startedAt),
+        providerStatus: 502,
+        summary: params.networkErrorSummary,
+      };
+    }
   }
 
   private async readBoundedUpstreamJson(response: Response): Promise<Record<string, unknown>> {

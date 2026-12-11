@@ -12,6 +12,7 @@ import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
 import type { KotlinToWebMessage, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe } from '../living-editor';
 import { escapeMarkdownText } from '../shared/markdownText';
+import { stripHeadingMarkdown } from '../shared/noteFormatting';
 import { DesktopStudioRail, extractCleanOutlineItems } from './DesktopStudioRail';
 import { computeOrganicDropletRadii, FluidSoundVisualizer } from './FluidSoundVisualizer';
 
@@ -230,6 +231,37 @@ describe('FluidSoundVisualizer, AcousticFeed, DesktopStudioRail & Summary Qualit
     expect(fileOutline[0]?.title).toBe(fileTitle);
     const formattedOutline = extractCleanOutlineItems([{ ...blocks[0]!, contentMd: '## _Formatted heading_' }]);
     expect(formattedOutline[0]?.title).toBe('Formatted heading');
+
+    // stripHeadingMarkdown preserves colored highlights like ==[blue](n log n)== (NOT turned into "blue"),
+    // unwraps links like ==[blue](https://...)== and [Big O](https://...), strips <u>/<mark>/#/LaTeX, and keeps currency
+    expect(stripHeadingMarkdown('### ==[blue](n log n)== Complexity')).toBe('(n log n) Complexity');
+    expect(stripHeadingMarkdown('## ==[blue](https://example.com)== Link')).toBe('blue Link');
+    expect(stripHeadingMarkdown('## <u>Key</u> <mark>Theorem</mark> \\(O(n)\\)')).toBe(
+      'Key Theorem O(n)',
+    );
+    expect(stripHeadingMarkdown('## [AVL Trees](https://en.wikipedia.org/wiki/AVL_tree)')).toBe(
+      'AVL Trees',
+    );
+    expect(stripHeadingMarkdown('## Budget $5 to $10 per seat')).toBe('Budget $5 to $10 per seat');
+
+    const richOutline = extractCleanOutlineItems([
+      {
+        id: 'h_rich',
+        lectureId: 'lec_1',
+        sortKey: 'a9',
+        type: 'h2',
+        contentMd: '## ==[blue](n log n)== <u>Sorting</u> & \\(O(1)\\)',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 180_000,
+        audioEndMs: 190_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1,
+      },
+    ]);
+    expect(richOutline[0]!.title).toBe('(n log n) Sorting & O(1)');
 
     const onSelectHeading = vi.fn();
     const el = mountElement(
