@@ -1450,6 +1450,7 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
       ],
       getCurrentBlocks: () => [],
       commitOps: vi.fn(),
+      sleep: async () => {},
       onChunkError: (_err, failed, total) => {
         chunkErrors.push({ failed, total });
       },
