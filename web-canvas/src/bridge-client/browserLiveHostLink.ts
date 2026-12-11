@@ -161,6 +161,7 @@ export interface BrowserLiveHostLinkOptions {
   supportsMeetingAudio?: boolean;
   meetExtensionOriginOverride?: string | null;
   clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 function createDefaultBrowserStore(clock: () => number): NotebookStore {
@@ -201,6 +202,7 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private activeSourceId: string;
+  private captureNoticeSeq = 0;
   private lastPlaybackCold: PlaybackProjection = {
     lectureId: null,
     durationMs: 0,
@@ -244,6 +246,7 @@ export class BrowserLiveHostLink implements HostLink {
       aiClient: this.aiClient,
       enableWebSpeechPreview: Boolean(options.enableWebSpeechPreview),
       clock: this.clock,
+      sleep: options.sleep,
       delegate: {
         getCaptureMode: () => this.resolveCaptureMode(),
         getCapturePreferences: () => this.store.getPreferences(),
@@ -274,6 +277,10 @@ export class BrowserLiveHostLink implements HostLink {
         onRefinementStatus: (status) => {
           const stored = this.store.setRefinement(status);
           this.emitNotebookDelta({ refinement: stored });
+        },
+        onPipelineNotice: (code, userMessage) => {
+          this.captureNoticeSeq += 1;
+          this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
         },
       },
     });
@@ -357,6 +364,9 @@ export class BrowserLiveHostLink implements HostLink {
       if (this.disposed || !lecture) throw new Error('This session is no longer available.');
       if (this.sessionController.getCaptureState() !== 'IDLE' || lecture.status !== 'COMPLETED') {
         throw new Error('Finish recording before summarizing files.');
+      }
+      if (this.sessionController.isConsolidatingOrDraining()) {
+        throw new Error('Wait until note review finishes before summarizing files.');
       }
     };
     ensureCanSummarize();
@@ -505,13 +515,18 @@ export class BrowserLiveHostLink implements HostLink {
         void this.handleResumeCapture(frame);
         return;
 
-      case 'capture.stop':
+      case 'capture.stop': {
+        let replied = false;
+        const replyOnce = () => {
+          if (replied) return;
+          replied = true;
+          this.replyOk(frame.intentId);
+        };
         void this.sessionController
-          .stopRecordingSession(frame.payload.lectureId, true)
-          .finally(() => {
-            this.replyOk(frame.intentId);
-          });
+          .stopRecordingSession(frame.payload.lectureId, true, false, replyOnce)
+          .finally(replyOnce);
         return;
+      }
 
       case 'capture.selectSource':
         this.handleSelectSource(frame);
@@ -582,6 +597,7 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'vault.updateEndpoint':
         this.store.updateEndpoint(frame.payload.config, frame.payload.writeOnlySecrets);
+        this.sessionController.resetPipelineRecoveryState(true);
         this.emitVaultReset();
         this.replyOk(frame.intentId);
         return;
@@ -592,6 +608,7 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'vault.reset':
         this.store.resetVault();
+        this.sessionController.resetPipelineRecoveryState(false);
         this.emitVaultReset();
         this.replyOk(frame.intentId);
         return;
@@ -818,11 +835,25 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyOk(frame.intentId);
           return;
         case 'polish': {
-          const updated = await this.sessionController.polishLecture(p.lectureId, false);
+          const result = await this.sessionController.polishLecture(p.lectureId, {
+            emitToastResult: false,
+          });
+          if (result.status === 'busy') {
+            this.replyError(frame.intentId, 'CONFLICT', 'Could not polish notes right now.');
+            return;
+          }
+          if (result.status === 'not_found') {
+            this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
+            return;
+          }
+          if (result.status === 'error') {
+            this.replyError(frame.intentId, result.errorCode, result.message);
+            return;
+          }
           this.replyOk(frame.intentId, {
             ok: true,
-            updated,
-            message: updated ? 'Notes polished.' : 'Notes are already clean.',
+            updated: result.updated,
+            message: result.updated ? 'Notes polished.' : 'Notes are already clean.',
           });
           return;
         }
@@ -831,7 +862,7 @@ export class BrowserLiveHostLink implements HostLink {
           if (rebuilt.ok) {
             this.replyOk(frame.intentId, { ok: true, message: rebuilt.message });
           } else {
-            this.replyError(frame.intentId, 'INTERNAL_ERROR', rebuilt.message);
+            this.replyError(frame.intentId, rebuilt.errorCode ?? 'INTERNAL_ERROR', rebuilt.message);
           }
           return;
         }

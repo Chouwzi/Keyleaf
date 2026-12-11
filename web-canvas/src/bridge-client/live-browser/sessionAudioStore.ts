@@ -80,6 +80,18 @@ export async function decodeAudioBlobToMono16k(blob: Blob): Promise<Float32Array
   return null;
 }
 
+function isBlobLike(value: unknown): value is Blob {
+  if (value instanceof Blob) return true;
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as { size?: unknown; arrayBuffer?: unknown };
+  return (
+    typeof candidate.size === 'number' &&
+    Number.isFinite(candidate.size) &&
+    candidate.size >= 0 &&
+    typeof candidate.arrayBuffer === 'function'
+  );
+}
+
 function normalizeDurationMs(durationMs: unknown): number {
   return typeof durationMs === 'number' && Number.isFinite(durationMs)
     ? Math.max(0, Math.round(durationMs))
@@ -87,7 +99,7 @@ function normalizeDurationMs(durationMs: unknown): number {
 }
 
 function normalizeStoredAudioRecord(raw: unknown): LectureAudioSegment[] {
-  if (raw instanceof Blob) {
+  if (isBlobLike(raw)) {
     return raw.size > 0 ? [{ blob: raw, durationMs: 0 }] : [];
   }
   if (
@@ -100,7 +112,7 @@ function normalizeStoredAudioRecord(raw: unknown): LectureAudioSegment[] {
     for (const entry of (raw as { segments: unknown[] }).segments) {
       if (!entry || typeof entry !== 'object') continue;
       const candidate = entry as { blob?: unknown; durationMs?: unknown };
-      if (!(candidate.blob instanceof Blob) || candidate.blob.size === 0) continue;
+      if (!isBlobLike(candidate.blob) || candidate.blob.size === 0) continue;
       valid.push({
         blob: candidate.blob,
         durationMs: normalizeDurationMs(candidate.durationMs),
@@ -231,7 +243,7 @@ function enqueueLectureOp<T>(lectureId: string, op: () => Promise<T>): Promise<T
 function readMemorySegments(lectureId: string): LectureAudioSegment[] {
   const inMemory = memoryAudioSegments.get(lectureId);
   if (!inMemory || inMemory.length === 0) return [];
-  const valid = inMemory.filter((seg) => seg.blob instanceof Blob && seg.blob.size > 0);
+  const valid = inMemory.filter((seg) => isBlobLike(seg.blob) && seg.blob.size > 0);
   return valid.map((seg) => ({ blob: seg.blob, durationMs: seg.durationMs }));
 }
 
@@ -353,7 +365,7 @@ export async function saveLectureAudioSegment(
   if (!Number.isInteger(segmentIndex) || segmentIndex < 0) {
     throw new RangeError(`Invalid audio segment index: ${segmentIndex}`);
   }
-  if (!(blob instanceof Blob) || blob.size === 0) {
+  if (!isBlobLike(blob) || blob.size === 0) {
     return;
   }
 
@@ -373,7 +385,7 @@ export async function saveLectureAudioSegment(
 }
 
 export async function replaceLectureAudioBlob(lectureId: string, blob: Blob): Promise<void> {
-  if (!(blob instanceof Blob) || blob.size === 0) {
+  if (!isBlobLike(blob) || blob.size === 0) {
     await deleteLectureAudio(lectureId);
     return;
   }
@@ -410,7 +422,7 @@ export async function stitchAudioSegmentsToWav(
   segments: readonly LectureAudioSegment[],
   decodeToMono16k: (blob: Blob) => Promise<Float32Array | null> = decodeAudioBlobToMono16k,
 ): Promise<Blob | null> {
-  const valid = segments.filter((seg) => seg.blob instanceof Blob && seg.blob.size > 0);
+  const valid = segments.filter((seg) => isBlobLike(seg.blob) && seg.blob.size > 0);
   if (valid.length === 0) return null;
   if (valid.length === 1) return valid[0]!.blob;
 

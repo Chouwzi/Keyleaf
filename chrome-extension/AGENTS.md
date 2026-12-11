@@ -14,11 +14,13 @@ Read root `AGENTS.md` first. These rules apply to every change inside `chrome-ex
   ```
 
 ## Architecture & Files
-- `manifest.json` — MV3 manifest (`sidePanel`, `storage`, `activeTab`, `scripting`; host permissions scoped to Google Meet and `127.0.0.1:5173` / `localhost:5173`).
-- `background.js` — Service worker opening the Side Panel synchronously and deduplicating/relaying Meet captions.
+- `manifest.json` — MV3 manifest with host permissions for the supported providers and no blanket loopback permission.
+- `background.js` — Service worker registering meeting scripts after locking storage, opening the Side Panel, and relaying captions for the selected meeting.
 - `meet-content.js` & `meet-content.css` — Content script on `https://meet.google.com/*` for live caption extraction.
-- `sidepanel.html`, `sidepanel.js`, `sidepanel.css` — Companion UI connecting to the local Keyleaf web canvas.
-- `extension.test.mjs` — 8 deterministic verification checks (manifest schema, `node --check`, zero emojis, zero banned jargon cross-checked against `contracts/lexicon/ux-rules.json`, touch targets `>= 44px`, reduced motion, relay logic).
+- `meeting-captions.js` — Reads visible Zoom Web and Microsoft Teams Web captions.
+- `workspace-config.js` - Shared validation for workspace addresses and approvals.
+- `sidepanel.html`, `sidepanel.js`, `sidepanel.css` — Companion UI and synchronized workspace settings.
+- `extension.test.mjs` — 12 deterministic verification checks (manifest schema, `node --check`, zero emojis, zero banned jargon cross-checked against `contracts/lexicon/ux-rules.json`, touch targets `>= 44px`, reduced motion, relay logic).
 
 ## Hard Invariants
 1. **Minimal Permissions:** Never add broad host permissions (`<all_urls>`, `https://*/*`) or unnecessary Chrome APIs without explicit security review.

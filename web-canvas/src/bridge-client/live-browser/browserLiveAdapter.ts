@@ -28,11 +28,14 @@ export interface BrowserLiveAdapterOptions {
   targetWindow?: Window;
   enableWebSpeechPreview?: boolean;
   getStudioPreferences?: () => StudioCapturePreferences;
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export class BrowserLiveAdapter implements TransportPort {
   private readonly store: PcNotebookStore;
   private readonly win: Window | undefined;
+  private readonly clock: () => number;
   private readonly aiClient: PcAiClientLike;
   private readonly readStudioPreferences: () => StudioCapturePreferences;
   private readonly player: PcAudioPlayerController;
@@ -54,6 +57,7 @@ export class BrowserLiveAdapter implements TransportPort {
   constructor(options: BrowserLiveAdapterOptions = {}) {
     const win = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
     this.win = win;
+    this.clock = options.clock ?? (() => Date.now());
     this.store = options.store ?? new PcNotebookStore();
     this.aiClient = options.aiClient ?? new PcAiClient();
     this.readStudioPreferences =
@@ -68,7 +72,8 @@ export class BrowserLiveAdapter implements TransportPort {
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
       enableWebSpeechPreview: Boolean(options.enableWebSpeechPreview),
-      clock: () => Date.now(),
+      clock: this.clock,
+      sleep: options.sleep,
       delegate: {
         getCaptureMode: () => this.captureMode,
         getCapturePreferences: () => this.readStudioPreferences(),
@@ -95,6 +100,7 @@ export class BrowserLiveAdapter implements TransportPort {
           }
         },
         onToast: (ok, message) => this.emitToast(ok, message),
+        onPipelineNotice: (_code, userMessage) => this.emitToast(false, userMessage),
       },
     });
   }
@@ -137,8 +143,11 @@ export class BrowserLiveAdapter implements TransportPort {
     return this.sessionController.getAudioBlob(lectureId);
   }
 
-  polishLecture(lectureId: string): Promise<boolean> {
-    return this.sessionController.polishLecture(lectureId, true);
+  async polishLecture(lectureId: string): Promise<boolean> {
+    const result = await this.sessionController.polishLecture(lectureId, {
+      emitToastResult: true,
+    });
+    return result.status === 'done' ? result.updated : false;
   }
 
   async rebuildLectureFromAudio(lectureId: string): Promise<boolean> {
@@ -322,6 +331,7 @@ export class BrowserLiveAdapter implements TransportPort {
         return;
       case 'SaveSettings':
         this.store.saveSettings(message.payload.settings);
+        this.sessionController.resetPipelineRecoveryState(true);
         this.emitHydrate(reqId);
         return;
       case 'TestConnection':

@@ -27,7 +27,8 @@ function createRelay(win: Window): MeetingWorkspaceRelay {
     const address = new URL(win.location.href);
     address.hash = '';
     const [port] = event.ports;
-    if (!port || address.href !== event.data.url) {
+    // Older panels include an expected URL. Current panels check the URL reported by this frame.
+    if (!port || (event.data.url !== undefined && address.href !== event.data.url)) {
       port?.close();
       return;
     }
