@@ -507,6 +507,39 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
     return verifyLocal();
   }
 
+  async function resolveAuthenticatedUser(
+    claims: VerifiedSupabaseClaims,
+    env: WorkerEnv,
+    adminStore: ControlPlaneStore,
+  ): Promise<StoredUserRecord> {
+    const existing = await adminStore.getStoredUserById(claims.sub);
+    const isLocalToken = claims.iss.replace(/\/+$/, '') === getLocalAuthIssuer(env);
+    if (existing) {
+      if (existing.status === 'suspended') {
+        throw new CloudApiError(403, 'USER_SUSPENDED');
+      }
+      return existing;
+    }
+    if (isLocalToken) {
+      // Fail closed if a Worker-issued local token references a deleted account.
+      throw new CloudApiError(401, 'AUTH_REQUIRED');
+    }
+    const roleFromIdentity =
+      isAdminFromVerifiedClaims(claims) ||
+      isConfiguredAdminIdentity(env, claims.sub, claims.email)
+        ? 'admin'
+        : 'user';
+    const hydrated = await adminStore.ensureExternalUser({
+      id: claims.sub,
+      email: claims.email,
+      role: roleFromIdentity,
+    });
+    if (hydrated.status === 'suspended') {
+      throw new CloudApiError(403, 'USER_SUSPENDED');
+    }
+    return hydrated;
+  }
+
   async function resolveAdminActor(
     request: Request,
     env: WorkerEnv,
@@ -761,21 +794,16 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             const claims = await verifyBearerClaims(bearer, env, 'access');
             authenticated = true;
             logUserId = claims.sub;
-            const user = await initialStores.adminStore.getStoredUserById(claims.sub);
-            if (user) {
-              if (user.status === 'suspended') {
-                throw new CloudApiError(403, 'USER_SUSPENDED');
-              }
-              const storageUsed = await initialStores.adminStore.getUserAudioStorageBytes(user.id);
-              userQuota = {
-                monthlyRequestLimit: user.monthlyRequestLimit,
-                monthlyRequestsUsed: user.monthlyRequestsUsed,
-                monthlyTokenLimit: user.monthlyTokenLimit,
-                monthlyTokensUsed: user.monthlyTokensUsed,
-                r2StorageLimitBytes: user.r2StorageLimitBytes,
-                r2StorageUsedBytes: storageUsed,
-              };
-            }
+            const user = await resolveAuthenticatedUser(claims, env, initialStores.adminStore);
+            const storageUsed = await initialStores.adminStore.getUserAudioStorageBytes(user.id);
+            userQuota = {
+              monthlyRequestLimit: user.monthlyRequestLimit,
+              monthlyRequestsUsed: user.monthlyRequestsUsed,
+              monthlyTokenLimit: user.monthlyTokenLimit,
+              monthlyTokensUsed: user.monthlyTokensUsed,
+              r2StorageLimitBytes: user.r2StorageLimitBytes,
+              r2StorageUsedBytes: storageUsed,
+            };
           }
 
           const models = await initialStores.adminStore.listModels();
@@ -914,21 +942,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           const bearer = extractBearerToken(request.headers.get('authorization'));
           const claims = await verifyBearerClaims(bearer, env, 'access');
           logUserId = claims.sub;
-          const isLocalToken = claims.iss.replace(/\/+$/, '') === getLocalAuthIssuer(env);
-          const roleFromIdentity = isLocalToken
-            ? 'user'
-            : isAdminFromVerifiedClaims(claims) ||
-                isConfiguredAdminIdentity(env, claims.sub, claims.email)
-              ? 'admin'
-              : 'user';
-          const user = await initialStores.adminStore.ensureExternalUser({
-            id: claims.sub,
-            email: claims.email,
-            role: roleFromIdentity,
-          });
-          if (user.status === 'suspended') {
-            throw new CloudApiError(403, 'USER_SUSPENDED');
-          }
+          const user = await resolveAuthenticatedUser(claims, env, initialStores.adminStore);
           const adminView = await initialStores.adminStore.getAdminUserById(user.id);
           return finalize(
             jsonResponse({
@@ -1000,11 +1014,8 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
 
         const { syncEngine, adminStore } = resolveStores(env, bearer);
 
-        const existingUser = await adminStore.getStoredUserById(userId);
-        if (existingUser?.status === 'suspended') {
-          throw new CloudApiError(403, 'USER_SUSPENDED');
-        }
-        if (sysConfig.features.maintenanceMode && existingUser?.role !== 'admin') {
+        const activeUser = await resolveAuthenticatedUser(claims, env, adminStore);
+        if (sysConfig.features.maintenanceMode && activeUser.role !== 'admin') {
           throw new CloudApiError(503, 'SERVICE_MAINTENANCE');
         }
 
@@ -1113,10 +1124,8 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
                 durationMs,
                 nowMs: clock(),
                 checkStorageQuota: async (incomingBytes) => {
-                  if (existingUser) {
-                    const used = await adminStore.getUserAudioStorageBytes(userId);
-                    enforceAudioStorageQuota(existingUser, used, incomingBytes);
-                  }
+                  const used = await adminStore.getUserAudioStorageBytes(userId);
+                  enforceAudioStorageQuota(activeUser, used, incomingBytes);
                 },
                 onUploaded: async (record) => {
                   await adminStore.upsertAudioObject(record);
@@ -1193,9 +1202,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             nowMs: clock(),
           });
 
-          if (existingUser) {
-            enforceMonthlySynthesisQuota(existingUser);
-          }
+          enforceMonthlySynthesisQuota(activeUser);
 
           const body = await readJsonBody(request, maxSynthesisBytes);
 

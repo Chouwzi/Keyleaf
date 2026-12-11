@@ -450,6 +450,7 @@ DECLARE
   v_now_ms bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
   v_entity_type text;
   v_lecture_id text := NULL;
+  v_mic_sensitivity integer := 50;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Authentication required' USING ERRCODE = '28000';
@@ -546,6 +547,11 @@ BEGIN
     WHERE user_id = v_uid AND id = p_entity_id;
   ELSE
     v_entity_type := 'studio_preferences';
+    IF p_payload ? 'micSensitivity'
+       AND jsonb_typeof(p_payload->'micSensitivity') = 'number'
+       AND (p_payload->>'micSensitivity') ~ '^-?[0-9]+$' THEN
+      v_mic_sensitivity := LEAST(100, GREATEST(0, (p_payload->>'micSensitivity')::integer));
+    END IF;
     INSERT INTO public.studio_preferences (user_id, summary_style, custom_summary_prompt, final_review_depth, capture_pace, mic_sensitivity, noise_suppression, auto_record_meetings, save_local_audio_backup, updated_at)
     VALUES (
       v_uid,
@@ -553,7 +559,7 @@ BEGIN
       COALESCE(left(p_payload->>'customSummaryPrompt', 600), ''),
       CASE WHEN (p_payload->>'finalReviewDepth') IN ('thorough','standard','off') THEN p_payload->>'finalReviewDepth' ELSE 'standard' END,
       CASE WHEN (p_payload->>'capturePace') IN ('balanced','fast') THEN p_payload->>'capturePace' ELSE 'balanced' END,
-      50,
+      v_mic_sensitivity,
       COALESCE((p_payload->>'noiseSuppression')::boolean, true),
       COALESCE((p_payload->>'autoRecordMeetings')::boolean, false),
       COALESCE((p_payload->>'saveLocalAudioBackup')::boolean, true),
@@ -564,6 +570,7 @@ BEGIN
         custom_summary_prompt = EXCLUDED.custom_summary_prompt,
         final_review_depth = EXCLUDED.final_review_depth,
         capture_pace = EXCLUDED.capture_pace,
+        mic_sensitivity = EXCLUDED.mic_sensitivity,
         noise_suppression = EXCLUDED.noise_suppression,
         auto_record_meetings = EXCLUDED.auto_record_meetings,
         save_local_audio_backup = EXCLUDED.save_local_audio_backup,

@@ -202,6 +202,9 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(searchPathCount).toBe(fnCount);
 
     expect(sql).toContain("'gemini-flash-lite-latest'");
+    expect(sql).toContain("p_payload ? 'micSensitivity'");
+    expect(sql).toContain('LEAST(100, GREATEST(0,');
+    expect(sql).toContain('mic_sensitivity = EXCLUDED.mic_sensitivity');
     expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
     expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.admin_audit_logs/i);
   });

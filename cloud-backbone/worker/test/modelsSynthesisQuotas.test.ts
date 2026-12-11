@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { generateEs256KeyPair, signEs256Jwt } from '../src/auth';
 import { createCloudBackboneWorker } from '../src/index';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
 import { InMemoryR2Bucket } from '../src/r2Audio';
@@ -542,5 +543,145 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
     const rebal = await backend.rebalanceLecture('11111111-1111-4111-8111-111111111111', 'lec-1');
     expect(rebal.rebalanceEpoch).toBe(2);
     expect(rebal.serverSeq).toBe(43);
+  });
+
+  test('hydrates external Supabase JWT users on tenant routes to enforce quotas and fails closed for deleted local users', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const bucket = new InMemoryR2Bucket();
+    const extKeys = await generateEs256KeyPair('ext-kid-1');
+    const extIssuer = 'https://ext-proj.supabase.co/auth/v1';
+
+    const worker = createCloudBackboneWorker({
+      clock: () => FIXED_NOW,
+      jwksResolver: async () => ({ keys: [extKeys.publicJwk] }),
+      logSink: () => {},
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"verbatimTranscript":"ext ok","mutations":[]}' }] } }],
+            usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10, totalTokenCount: 30 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+
+    const env: WorkerEnv = {
+      DB: db,
+      R2_AUDIO: bucket,
+      SUPABASE_ISSUER: extIssuer,
+      SUPABASE_AUDIENCE: 'authenticated',
+      AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+      ADMIN_BOOTSTRAP_EMAIL: 'ops@keyleaf.dev',
+      ADMIN_BOOTSTRAP_PASSWORD: 'OpsPassword!2026',
+      GEMINI_API_KEY: 'test-gemini-placeholder',
+    };
+
+    try {
+      // Lower default user quota to 1 request/month via admin config before external user arrives.
+      const adminLogin = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'ops@keyleaf.dev', password: 'OpsPassword!2026' }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string };
+
+      await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/system/config', {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${adminLogin.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ defaultUserQuotas: { monthlyRequestLimit: 1 } }),
+        }),
+        env,
+      );
+
+      // Brand-new external Supabase JWT user calls /v1/synthesis/polish directly (never called /v1/auth/me).
+      const extUserId = '55555555-5555-4555-8555-555555555555';
+      const nowSec = Math.floor(FIXED_NOW / 1000);
+      const extJwt = await signEs256Jwt(
+        {
+          iss: extIssuer,
+          aud: 'authenticated',
+          sub: extUserId,
+          email: 'ext-user@example.com',
+          role: 'authenticated',
+          iat: nowSec - 5,
+          exp: nowSec + 3600,
+        },
+        extKeys,
+      );
+
+      const firstSyn = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${extJwt}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lectureId: 'lec-ext-1', existingBlocks: [] }),
+        }),
+        env,
+      );
+      expect(firstSyn.status).toBe(200);
+
+      // Second request MUST be blocked with 429 QUOTA_EXCEEDED (user was auto-hydrated & usage tracked!).
+      const secondSyn = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${extJwt}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lectureId: 'lec-ext-1', existingBlocks: [] }),
+        }),
+        env,
+      );
+      expect(secondSyn.status).toBe(429);
+      expect(((await secondSyn.json()) as { error: { code: string } }).error.code).toBe('QUOTA_EXCEEDED');
+
+      // Deleted local Worker-native user fails closed with 401 AUTH_REQUIRED on tenant & /v1/auth/me routes.
+      const localReg = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'temp@keyleaf.dev', password: 'TempPassword!2026' }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string; user: { id: string } };
+
+      await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/users/${localReg.user.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminLogin.accessToken}` },
+        }),
+        env,
+      );
+
+      const deletedSync = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/sync/ops?afterSeq=0&limit=10', {
+          headers: { Authorization: `Bearer ${localReg.accessToken}` },
+        }),
+        env,
+      );
+      expect(deletedSync.status).toBe(401);
+
+      const deletedMe = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/auth/me', {
+          headers: { Authorization: `Bearer ${localReg.accessToken}` },
+        }),
+        env,
+      );
+      expect(deletedMe.status).toBe(401);
+    } finally {
+      db.close();
+    }
   });
 });

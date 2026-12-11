@@ -934,16 +934,16 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     if (userIdFilter && !isValidUuid(userIdFilter)) throw new CloudApiError(400, 'INVALID_REQUEST');
     const search = url.searchParams.get('search')?.trim().toLowerCase() ?? '';
 
-    const [r2Keys, dbObjects, usersRes, lecturesRes] = await Promise.all([
+    const [r2Keys, dbObjects, allUsers, allLectures] = await Promise.all([
       listAllR2AudioKeys(bucket),
       store.listAudioObjects(),
-      store.listUsers({ page: 1, pageSize: 10000 }),
-      store.listLectures({ page: 1, pageSize: 10000 }),
+      store.listAllAdminUsers(),
+      store.listAllAdminLectures(),
     ]);
 
-    const usersById = new Map(usersRes.items.map((u) => [u.id, u.email]));
+    const usersById = new Map(allUsers.map((u) => [u.id, u.email]));
     const lecturesByTenantKey = new Map(
-      lecturesRes.items.map((l) => [`${l.userId}:${l.id}`, l.title]),
+      allLectures.map((l) => [`${l.userId}:${l.id}`, l.title]),
     );
 
     const { rows, summary } = extractAudioRowState(
@@ -951,6 +951,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       dbObjects,
       usersById,
       lecturesByTenantKey,
+      Boolean(bucket),
     );
 
     const filtered = rows.filter((row) => {

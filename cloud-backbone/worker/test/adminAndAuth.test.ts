@@ -843,4 +843,123 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
       db.close();
     }
   });
+
+  test('overview & audio joins do not truncate past 100 rows and empty bound R2 reports missing_blob accurately', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const emptyBoundBucket = new InMemoryR2Bucket();
+    const worker = createCloudBackboneWorker({
+      clock: () => FIXED_NOW,
+      logSink: () => {},
+    });
+
+    const env: WorkerEnv = {
+      DB: db,
+      R2_AUDIO: emptyBoundBucket,
+      AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+      ADMIN_BOOTSTRAP_EMAIL: 'admin@keyleaf.dev',
+      ADMIN_BOOTSTRAP_PASSWORD: 'AdminStrongPassword!2026',
+    };
+
+    try {
+      const adminLogin = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: 'admin@keyleaf.dev',
+              password: 'AdminStrongPassword!2026',
+            }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string };
+
+      // Seed 105 users + 105 courses + 105 lectures directly in D1 to test >100 row scale.
+      let lastUid = '';
+      let lastLecId = '';
+      for (let i = 1; i <= 105; i += 1) {
+        const suffix = String(i).padStart(12, '0');
+        const uid = `aaaaaaaa-aaaa-4aaa-8aaa-${suffix}`;
+        const courseId = `course-${i}`;
+        const lecId = `lec-${i}`;
+        lastUid = uid;
+        lastLecId = lecId;
+        const ts = FIXED_NOW - i * 1000;
+        db.sqlite.run(
+          `INSERT INTO users (id, email, display_name, role, status, access_mode, monthly_request_limit, monthly_token_limit, r2_storage_limit_bytes, monthly_requests_used, monthly_tokens_used, quota_reset_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'user', 'active', 'hosted', 2000, 5000000, 1073741824, 0, 0, ?, ?, ?)`,
+          uid,
+          `user${i}@keyleaf.dev`,
+          `User ${i}`,
+          ts,
+          ts,
+          ts,
+        );
+        db.sqlite.run(
+          `INSERT INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at)
+           VALUES (?, ?, ?, '#2563EB', '', ?, ?)`,
+          courseId,
+          uid,
+          `Course ${i}`,
+          ts,
+          ts,
+        );
+        db.sqlite.run(
+          `INSERT INTO lectures (id, user_id, course_id, title, started_at, duration_ms, status, rebalance_epoch, updated_at)
+           VALUES (?, ?, ?, ?, ?, 60000, 'COMPLETED', 0, ?)`,
+          lecId,
+          uid,
+          courseId,
+          `Lecture ${i}`,
+          ts,
+          ts,
+        );
+      }
+
+      // Insert 1 audio_objects DB row for the 105th user/lecture while bound R2 bucket has 0 blobs.
+      db.sqlite.run(
+        `INSERT INTO audio_objects (user_id, lecture_id, r2_key, size_bytes, sha256_hex, duration_ms, created_at, updated_at)
+         VALUES (?, ?, ?, 4096, ?, 60000, ?, ?)`,
+        lastUid,
+        lastLecId,
+        `audio/${lastUid}/${lastLecId}.ogg`,
+        'a'.repeat(64),
+        FIXED_NOW,
+        FIXED_NOW,
+      );
+
+      const overviewRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/overview?range=30d', {
+          headers: { Authorization: `Bearer ${adminLogin.accessToken}` },
+        }),
+        env,
+      );
+      expect(overviewRes.status).toBe(200);
+      const overview = (await overviewRes.json()) as {
+        kpis: { totalUsers: number; lecturesRecorded: number };
+      };
+      expect(overview.kpis.totalUsers).toBe(106); // 105 seeded + 1 admin
+      expect(overview.kpis.lecturesRecorded).toBe(105);
+
+      const audioRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/content/audio', {
+          headers: { Authorization: `Bearer ${adminLogin.accessToken}` },
+        }),
+        env,
+      );
+      expect(audioRes.status).toBe(200);
+      const audioBody = (await audioRes.json()) as {
+        items: Array<{ state: string; ownerEmail: string | null; lectureTitle: string | null }>;
+        summary: { missingBlobCount: number; totalObjects: number };
+      };
+      expect(audioBody.summary.totalObjects).toBe(1);
+      expect(audioBody.summary.missingBlobCount).toBe(1);
+      expect(audioBody.items[0]?.state).toBe('missing_blob');
+      expect(audioBody.items[0]?.ownerEmail).toBe('user105@keyleaf.dev');
+      expect(audioBody.items[0]?.lectureTitle).toBe('Lecture 105');
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -1377,11 +1377,15 @@ export class D1AdminStore implements ControlPlaneStore {
     }));
   }
 
-  async listUsers(query: ListUsersQuery): Promise<ListUsersResult> {
+  async listAllAdminUsers(): Promise<AdminUserRecord[]> {
     const res = await this.db
       .prepare(`SELECT * FROM users ORDER BY created_at DESC`)
       .all<Record<string, unknown>>();
-    const all = await this.hydrateAdminUsers(res.results.map((r) => this.mapStoredUser(r)));
+    return this.hydrateAdminUsers(res.results.map((r) => this.mapStoredUser(r)));
+  }
+
+  async listUsers(query: ListUsersQuery): Promise<ListUsersResult> {
+    const all = await this.listAllAdminUsers();
 
     const summary = {
       totalUsers: all.length,
@@ -1784,9 +1788,7 @@ export class D1AdminStore implements ControlPlaneStore {
     return { deletedLectures: lecIds.length, audioKeys };
   }
 
-  async listLectures(
-    query: ListLecturesQuery,
-  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+  private async loadLectureRows(query: Partial<ListLecturesQuery> = {}): Promise<AdminLectureRow[]> {
     const [lecturesRes, coursesRes, blocksRes, audioRes, usersRes] = await Promise.all([
       this.db
         .prepare(`SELECT * FROM lectures WHERE deleted_at IS NULL ORDER BY updated_at DESC`)
@@ -1876,6 +1878,17 @@ export class D1AdminStore implements ControlPlaneStore {
       });
     }
 
+    return rows;
+  }
+
+  async listAllAdminLectures(): Promise<AdminLectureRow[]> {
+    return this.loadLectureRows();
+  }
+
+  async listLectures(
+    query: ListLecturesQuery,
+  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+    const rows = await this.loadLectureRows(query);
     return paginateArray(rows, query.page, query.pageSize);
   }
 
@@ -2045,10 +2058,10 @@ export class D1AdminStore implements ControlPlaneStore {
     const maxWindowMs = (range === '90d' ? 180 : range === '30d' ? 60 : range === '7d' ? 14 : 2) * 86_400_000;
     const cutoff = nowMs - maxWindowMs;
 
-    const [models, usersRes, lecturesRes, audioObjects, usageRes, errorsRes] = await Promise.all([
+    const [models, users, lectures, audioObjects, usageRes, errorsRes] = await Promise.all([
       this.listModels(),
-      this.listUsers({ page: 1, pageSize: 10000 }),
-      this.listLectures({ page: 1, pageSize: 10000 }),
+      this.listAllAdminUsers(),
+      this.listAllAdminLectures(),
       this.listAudioObjects(),
       this.db
         .prepare(`SELECT * FROM usage_events WHERE created_at >= ? ORDER BY created_at ASC`)
@@ -2097,8 +2110,8 @@ export class D1AdminStore implements ControlPlaneStore {
       range,
       nowMs,
       models,
-      users: usersRes.items,
-      lectures: lecturesRes.items,
+      users,
+      lectures,
       audioObjects,
       usageEvents,
       errorLogs,

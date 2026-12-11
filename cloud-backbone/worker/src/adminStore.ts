@@ -218,6 +218,7 @@ export interface ControlPlaneStore {
 
   // Users & Quotas
   listUsers(query: ListUsersQuery): Promise<ListUsersResult>;
+  listAllAdminUsers(): Promise<AdminUserRecord[]>;
   getStoredUserById(id: string): Promise<StoredUserRecord | null>;
   getStoredUserByEmail(email: string): Promise<StoredUserRecord | null>;
   getAdminUserById(id: string): Promise<AdminUserRecord | null>;
@@ -252,6 +253,7 @@ export interface ControlPlaneStore {
   listLectures(
     query: ListLecturesQuery,
   ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }>;
+  listAllAdminLectures(): Promise<AdminLectureRow[]>;
   deleteLecture(
     userId: string,
     lectureId: string,
@@ -960,6 +962,10 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     };
   }
 
+  async listAllAdminUsers(): Promise<AdminUserRecord[]> {
+    return [...this.users.values()].map((u) => this.toAdminUser(u));
+  }
+
   async listUsers(query: ListUsersQuery): Promise<ListUsersResult> {
     const all = [...this.users.values()].map((u) => this.toAdminUser(u));
     const summary = {
@@ -1268,9 +1274,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     return { deletedLectures: deletedLectureIds.length, audioKeys };
   }
 
-  async listLectures(
-    query: ListLecturesQuery,
-  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+  private buildLectureRows(query: Partial<ListLecturesQuery> = {}): AdminLectureRow[] {
     const lectures = this.syncBackend?.listAllLectures(false) ?? [];
     const courses = this.syncBackend?.listAllCourses(true) ?? [];
     const blocks = this.syncBackend?.listAllBlocks() ?? [];
@@ -1323,6 +1327,17 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     }
 
     rows.sort((a, b) => b.updatedAt - a.updatedAt);
+    return rows;
+  }
+
+  async listAllAdminLectures(): Promise<AdminLectureRow[]> {
+    return this.buildLectureRows();
+  }
+
+  async listLectures(
+    query: ListLecturesQuery,
+  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+    const rows = this.buildLectureRows(query);
     return paginateArray(rows, query.page, query.pageSize);
   }
 
@@ -1409,8 +1424,8 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     orphanR2Count: number = 0,
   ): Promise<AdminOverviewResponse> {
     const models = await this.listModels();
-    const users = [...this.users.values()].map((u) => this.toAdminUser(u));
-    const lectures = (await this.listLectures({ page: 1, pageSize: 10000 })).items;
+    const users = await this.listAllAdminUsers();
+    const lectures = await this.listAllAdminLectures();
     const audioObjects = await this.listAudioObjects();
     return computeOverviewAnalytics({
       range,
@@ -1580,6 +1595,7 @@ export function extractAudioRowState(
   dbAudioObjects: readonly AudioObjectRecord[],
   usersById: ReadonlyMap<string, string>,
   lecturesByTenantKey: ReadonlyMap<string, string>,
+  bucketBound: boolean = true,
 ): {
   rows: AdminAudioRow[];
   summary: {
@@ -1598,7 +1614,7 @@ export function extractAudioRowState(
   let missingBlobCount = 0;
 
   for (const obj of dbAudioObjects) {
-    const inR2 = r2Keys.size === 0 ? true : r2Keys.has(obj.r2Key);
+    const inR2 = !bucketBound ? true : r2Keys.has(obj.r2Key);
     const state: AdminAudioRow['state'] = inR2 ? 'linked' : 'missing_blob';
     if (!inR2) missingBlobCount += 1;
     totalBytes += obj.sizeBytes;
