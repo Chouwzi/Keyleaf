@@ -1918,4 +1918,193 @@ describe('6. Regression Suite — Differential Review Races, 3-Segment Continuit
     expect(await loadLectureAudioSegments(adapterLecId)).toHaveLength(0);
     adapter.dispose();
   });
+
+  it('defensively re-pauses active session when capture.pause races with an in-flight capture.resume and stops session on start() throw', async () => {
+    let releaseResume!: () => void;
+    const audio = createControlledSessionFactory([
+      {
+        resumePromise: () =>
+          new Promise<void>((resolve) => {
+            releaseResume = resolve;
+          }),
+      },
+      { failStartWith: 'throw' },
+    ]);
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      defaultPreferences: { finalReviewDepth: 'off', saveLocalAudioBackup: false },
+    });
+    const course = store.saveCourse({ title: 'Audio Races', colorHex: '#2563EB' });
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: audio.factory,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      targetWindow: createMockEventWindow() as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    // 1. Live pause -> capture.resume awaits session.resume() -> capture.pause races in -> epoch mismatch defensively re-pauses
+    await runtime.submit('capture.start', { courseId: course.id, title: 'Pause During Resume' });
+    const lecId = runtime.read().capture.lectureId!;
+    createdLectureIds.push(lecId);
+
+    await runtime.submit('capture.pause', { lectureId: lecId });
+    expect(runtime.read().capture.captureState).toBe('PAUSED');
+    expect(audio.sessions[0]!.pause).toHaveBeenCalledTimes(1);
+
+    const resumePromise = runtime.submit('capture.resume', { lectureId: lecId });
+    await vi.waitFor(() => expect(releaseResume).toBeDefined());
+
+    await runtime.submit('capture.pause', { lectureId: lecId });
+    expect(audio.sessions[0]!.pause).toHaveBeenCalledTimes(2);
+
+    releaseResume();
+    const resumeReply = await resumePromise;
+    expect(resumeReply.ok).toBe(false);
+    if (!resumeReply.ok) {
+      expect(resumeReply.error.code).toBe('CONFLICT');
+    }
+    expect(runtime.read().capture.captureState).toBe('PAUSED');
+    expect(audio.sessions[0]!.pause).toHaveBeenCalledTimes(3);
+
+    await runtime.submit('capture.stop', { lectureId: lecId });
+
+    // 2. Unexpected throw during session.start() stops session on rollback so hardware tracks cannot leak
+    const failedStart = await runtime.submit('capture.start', {
+      courseId: course.id,
+      title: 'Start Throw Rollback',
+    });
+    expect(failedStart.ok).toBe(false);
+    expect(runtime.read().capture.captureState).toBe('IDLE');
+    expect(audio.sessions[1]!.stop).toHaveBeenCalledTimes(1);
+
+    runtime.dispose();
+  });
+
+  it('retains rebuild lock until unwind and never wedges pendingChunksOverride at 0 when a lecture is deleted mid-rebuild', async () => {
+    const segBlob = makeSpeechWavBlob(2, 280);
+    const audio = createControlledSessionFactory([{}]);
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      defaultPreferences: { finalReviewDepth: 'off', saveLocalAudioBackup: false },
+    });
+    const course = store.saveCourse({ title: 'Rebuild Race', colorHex: '#0F766E' });
+    const lec1 = store.createLecture(course.id, 'Delete Mid Rebuild');
+    const lec2 = store.createLecture(course.id, 'Concurrent Neighbor');
+    createdLectureIds.push(lec1.id, lec2.id);
+    store.updateLecture(lec1.id, { status: 'COMPLETED', durationMs: 2_000, audioPath: 'l1.wav' });
+    store.updateLecture(lec2.id, { status: 'COMPLETED', durationMs: 2_000, audioPath: 'l2.wav' });
+    await saveLectureAudioSegment(lec1.id, 0, segBlob, 2_000);
+    await saveLectureAudioSegment(lec2.id, 0, segBlob, 2_000);
+
+    let markRebuildChunkStarted!: () => void;
+    const rebuildChunkStarted = new Promise<void>((resolve) => {
+      markRebuildChunkStarted = resolve;
+    });
+    let releaseRebuildChunk!: () => void;
+    const rebuildChunkGate = new Promise<void>((resolve) => {
+      releaseRebuildChunk = resolve;
+    });
+    let releaseLiveChunk!: () => void;
+    const liveChunkGate = new Promise<void>((resolve) => {
+      releaseLiveChunk = resolve;
+    });
+
+    let completeCalls = 0;
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: audio.factory,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(async () => {
+          completeCalls += 1;
+          if (completeCalls === 1) {
+            markRebuildChunkStarted();
+            await rebuildChunkGate;
+            return {
+              rawContent: JSON.stringify({
+                verbatim_heard: 'Deleted lecture chunk',
+                no_lecture_content: false,
+                ops: [{ op: 'append_block', type: 'paragraph', content_md: 'Must not commit' }],
+              }),
+              latencyMs: 10,
+            };
+          }
+          await liveChunkGate;
+          return {
+            rawContent: JSON.stringify({ verbatim_heard: '', no_lecture_content: true, ops: [] }),
+            latencyMs: 10,
+          };
+        }),
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+      targetWindow: createMockEventWindow() as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    // 1. Start rebuild on L1 and wait until its chunk request is in-flight
+    const rebuildL1 = runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: lec1.id,
+    });
+    await rebuildChunkStarted;
+
+    // 2. Delete L1 while rebuild chunk request is still awaiting HTTP
+    await runtime.submit('notebook.deleteLecture', { lectureId: lec1.id });
+    expect(runtime.read().capture.pendingChunks).toBe(0);
+
+    // 3. While L1's rebuild is unwinding, concurrent rebuild on L2 and capture.start MUST be blocked (lock retained)
+    const overlapRebuild = await runtime.submit('notebook.runAssistant', {
+      action: 'rebuild',
+      lectureId: lec2.id,
+    });
+    expect(overlapRebuild.ok).toBe(false);
+    if (!overlapRebuild.ok) {
+      expect(overlapRebuild.error.code).toBe('CONFLICT');
+    }
+
+    const overlapStart = await runtime.submit('capture.start', {
+      courseId: course.id,
+      title: 'Blocked Until Unwind',
+    });
+    expect(overlapStart.ok).toBe(false);
+    if (!overlapStart.ok) {
+      expect(overlapStart.error.code).toBe('CONFLICT');
+    }
+
+    // 4. Release L1's in-flight chunk so rebuild unwinds cleanly without wedging pendingChunksOverride = 0
+    releaseRebuildChunk();
+    const l1Reply = await rebuildL1;
+    expect(l1Reply.ok).toBe(false);
+    expect(store.getBlocks(lec1.id)).toEqual([]);
+
+    // 5. Start a new live recording and enqueue 3 speech chunks -> pendingChunks MUST reflect 3 (not wedged at 0)
+    const liveStart = await runtime.submit('capture.start', {
+      courseId: course.id,
+      title: 'Post-Delete Live Capture',
+    });
+    expect(liveStart.ok).toBe(true);
+    const liveId = runtime.read().capture.lectureId!;
+    createdLectureIds.push(liveId);
+
+    const wavBytes = encodePcm16Wav(new Float32Array(1600), 16_000);
+    audio.sessions[0]!.callbacks.onSpeechChunk({ wavBytes, startMs: 0, endMs: 2_000 });
+    audio.sessions[0]!.callbacks.onSpeechChunk({ wavBytes, startMs: 2_000, endMs: 4_000 });
+    audio.sessions[0]!.callbacks.onSpeechChunk({ wavBytes, startMs: 4_000, endMs: 6_000 });
+
+    expect(runtime.read().capture.pendingChunks).toBe(3);
+
+    releaseLiveChunk();
+    await vi.waitFor(() => expect(runtime.read().capture.pendingChunks).toBe(0));
+    runtime.dispose();
+  });
 });
