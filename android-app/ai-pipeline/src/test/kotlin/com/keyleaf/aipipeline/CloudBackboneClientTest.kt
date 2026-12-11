@@ -814,7 +814,9 @@ class CloudBackboneClientTest {
                           "supportsAudio": false,
                           "supportsNativeOgg": false,
                           "supportsStreaming": true,
-                          "priority": 20
+                          "priority": 20,
+                          "isDefaultFast": true,
+                          "isDefaultDeep": false
                         },
                         {
                           "id": "gemini-flash-lite-latest",
@@ -825,7 +827,9 @@ class CloudBackboneClientTest {
                           "supportsAudio": true,
                           "supportsNativeOgg": true,
                           "supportsStreaming": true,
-                          "priority": 10
+                          "priority": 10,
+                          "isDefaultFast": false,
+                          "isDefaultDeep": true
                         },
                         {
                           "id": "../invalid-model",
@@ -862,6 +866,8 @@ class CloudBackboneClientTest {
         assertEquals(true, catalog.byokAllowed)
         assertEquals(listOf("gemini-flash-lite-latest", "gemini-2.5-pro"), catalog.models.map { it.id })
         assertTrue(catalog.models[0].isDefaultFast)
+        assertFalse(catalog.models[0].isDefaultDeep)
+        assertFalse(catalog.models[1].isDefaultFast)
         assertTrue(catalog.models[1].isDefaultDeep)
 
         // 2. Non-blank token -> Bearer sent on /v1/models, NEVER sent on /v1/health

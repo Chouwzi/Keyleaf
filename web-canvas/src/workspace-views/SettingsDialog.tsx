@@ -1,13 +1,22 @@
-import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type {
-  AppSettings,
-  AppTheme,
-  CloudModelCatalog,
-  HostCapabilities,
-  PermissionKind,
-  PermissionStatus,
-  ProbePersonalModelsResult,
-  TestConnectionResultPayload,
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import {
+  resolveEffectiveServiceMode,
+  saveStoredServiceMode,
+  type AiServiceMode,
+  type AppSettings,
+  type AppTheme,
+  type CloudModelCatalog,
+  type HostCapabilities,
+  type PermissionKind,
+  type PermissionStatus,
+  type ProbePersonalModelsResult,
+  type TestConnectionResultPayload,
 } from '../bridge-client';
 import {
   CustomButton,
@@ -45,15 +54,17 @@ export type SettingsDialogProps = Readonly<{
   onSave: (settings: AppSettings) => void;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   onTestConnection: (settings: AppSettings) => void;
+  onTestConnectionForMode?: (settings: AppSettings, serviceMode: AiServiceMode) => void;
   onSetTheme: (theme: AppTheme) => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onOpenAccount?: () => void;
   onSignOut?: () => void;
   cloudBaseUrl?: string | null;
+  hasCloudAuth?: boolean;
   serviceModeStorage?: Storage | null;
   fetchHostedCatalog?: (signal?: AbortSignal) => Promise<CloudModelCatalog>;
   probePersonalModels?: (
-    settings: Pick<AppSettings, 'baseUrl' | 'apiKey' | 'cfAccessClientId' | 'cfAccessClientSecret'>,
+    settings: AppSettings,
     signal?: AbortSignal,
   ) => Promise<ProbePersonalModelsResult>;
 }>;
@@ -71,37 +82,97 @@ export function SettingsDialog({
   onSave,
   onSaveStudioPreferences,
   onTestConnection,
+  onTestConnectionForMode,
   onSetTheme,
   onRequestPermission,
   onOpenAccount,
   onSignOut,
   cloudBaseUrl,
+  hasCloudAuth,
   serviceModeStorage,
   fetchHostedCatalog,
   probePersonalModels,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
+  const cloudSyncAvailable = capabilities?.cloudSync === true;
+  const savedHasPersonalCredentials =
+    settings.baseUrl.trim().length > 0 &&
+    (settings.hasApiKey === true || settings.apiKey.trim().length > 0);
   const [settingsForm, setSettingsForm] = useState<AppSettings>(settings);
+  const [draftServiceMode, setDraftServiceMode] = useState<AiServiceMode>(() =>
+    resolveEffectiveServiceMode({
+      cloudSyncAvailable,
+      hasPersonalCredentials: savedHasPersonalCredentials,
+      hasCloudAuth,
+      storage: serviceModeStorage,
+    }),
+  );
   const [prefsForm, setPrefsForm] = useState<StudioPreferences>(studioPreferences);
   const [testing, setTesting] = useState(false);
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
   const [vaultResetPending, setVaultResetPending] = useState(false);
 
+  const settingsFormRef = useRef<AppSettings>(settingsForm);
+  settingsFormRef.current = settingsForm;
+  const effectiveServiceMode: AiServiceMode = cloudSyncAvailable ? draftServiceMode : 'personal';
+  const effectiveServiceModeRef = useRef<AiServiceMode>(effectiveServiceMode);
+  effectiveServiceModeRef.current = effectiveServiceMode;
+
+  const personalModelsRef = useRef<{ liveModel: string; consolidatorModel: string }>({
+    liveModel: settings.liveModel,
+    consolidatorModel: settings.consolidatorModel,
+  });
+  const hostedModelsRef = useRef<{ liveModel: string; consolidatorModel: string }>({
+    liveModel: settings.liveModel,
+    consolidatorModel: settings.consolidatorModel,
+  });
+  const personalModelsPinnedRef = useRef<boolean>(
+    effectiveServiceMode === 'personal' || savedHasPersonalCredentials,
+  );
+
   useEffect(() => {
     if (!open) return;
-    setSettingsForm({
+    const nextSettings: AppSettings = {
       ...settings,
       theme,
       clearApiKey: undefined,
       clearCfAccessSecret: undefined,
+    };
+    const resolvedMode = resolveEffectiveServiceMode({
+      cloudSyncAvailable,
+      hasPersonalCredentials: savedHasPersonalCredentials,
+      hasCloudAuth,
+      storage: serviceModeStorage,
     });
+    settingsFormRef.current = nextSettings;
+    setSettingsForm(nextSettings);
+    setDraftServiceMode(resolvedMode);
+    personalModelsRef.current = {
+      liveModel: settings.liveModel,
+      consolidatorModel: settings.consolidatorModel,
+    };
+    hostedModelsRef.current = {
+      liveModel: settings.liveModel,
+      consolidatorModel: settings.consolidatorModel,
+    };
+    personalModelsPinnedRef.current =
+      resolvedMode === 'personal' || savedHasPersonalCredentials;
     setPrefsForm(studioPreferences);
     setTesting(false);
     setClearApiKey(false);
     setClearCfAccessSecret(false);
     setVaultResetPending(false);
-  }, [open, settings, studioPreferences, theme]);
+  }, [
+    open,
+    settings,
+    studioPreferences,
+    theme,
+    cloudSyncAvailable,
+    savedHasPersonalCredentials,
+    hasCloudAuth,
+    serviceModeStorage,
+  ]);
 
   useEffect(() => {
     if (testConnectionResult !== null) {
@@ -162,12 +233,88 @@ export function SettingsDialog({
     onSave(resetData);
   };
 
+  const handleChangeSettings = useCallback(
+    (updater: (prev: AppSettings) => AppSettings) => {
+      const prev = settingsFormRef.current;
+      const next = updater(prev);
+      settingsFormRef.current = next;
+      setSettingsForm(next);
+
+      if (next.liveModel !== prev.liveModel || next.consolidatorModel !== prev.consolidatorModel) {
+        const pair = { liveModel: next.liveModel, consolidatorModel: next.consolidatorModel };
+        if (effectiveServiceModeRef.current === 'hosted') {
+          hostedModelsRef.current = pair;
+          if (!personalModelsPinnedRef.current) {
+            personalModelsRef.current = pair;
+          }
+        } else {
+          personalModelsPinnedRef.current = true;
+          personalModelsRef.current = pair;
+        }
+      }
+    },
+    [],
+  );
+
+  const handleHostedSelfHeal = useCallback((nextFast: string, nextDeep: string) => {
+    const pair = { liveModel: nextFast, consolidatorModel: nextDeep };
+    hostedModelsRef.current = pair;
+    if (!personalModelsPinnedRef.current) {
+      personalModelsRef.current = pair;
+    }
+    if (effectiveServiceModeRef.current === 'hosted') {
+      const next: AppSettings = {
+        ...settingsFormRef.current,
+        liveModel: nextFast,
+        consolidatorModel: nextDeep,
+      };
+      settingsFormRef.current = next;
+      setSettingsForm(next);
+    }
+  }, []);
+
+  const handleChangeServiceMode = useCallback((nextMode: AiServiceMode) => {
+    const prevMode = effectiveServiceModeRef.current;
+    if (nextMode === prevMode) return;
+    const currentPair = {
+      liveModel: settingsFormRef.current.liveModel,
+      consolidatorModel: settingsFormRef.current.consolidatorModel,
+    };
+    if (prevMode === 'hosted') {
+      hostedModelsRef.current = currentPair;
+      if (!personalModelsPinnedRef.current) {
+        personalModelsRef.current = currentPair;
+      }
+    } else {
+      personalModelsRef.current = currentPair;
+    }
+    effectiveServiceModeRef.current = nextMode;
+    setDraftServiceMode(nextMode);
+    const targetPair =
+      nextMode === 'personal' ? personalModelsRef.current : hostedModelsRef.current;
+    const nextSettings: AppSettings = {
+      ...settingsFormRef.current,
+      liveModel: targetPair.liveModel,
+      consolidatorModel: targetPair.consolidatorModel,
+    };
+    settingsFormRef.current = nextSettings;
+    setSettingsForm(nextSettings);
+  }, []);
+
   const handleTest = () => {
     setTesting(true);
-    onTestConnection(buildOutboundSettings());
+    const outbound = buildOutboundSettings();
+    if (onTestConnectionForMode) {
+      onTestConnectionForMode(outbound, effectiveServiceMode);
+    } else {
+      onTestConnection(outbound);
+    }
   };
 
   const handleSave = () => {
+    if (cloudSyncAvailable) {
+      saveStoredServiceMode(draftServiceMode, serviceModeStorage);
+    }
     onSaveStudioPreferences?.(prefsForm);
     onSave(buildOutboundSettings());
     pushToast({
@@ -490,7 +637,7 @@ export function SettingsDialog({
           clearCfAccessSecret={clearCfAccessSecret}
           testing={testing}
           testConnectionResult={testConnectionResult}
-          onChangeSettings={setSettingsForm}
+          onChangeSettings={handleChangeSettings}
           onToggleClearApiKey={() => setClearApiKey((prev) => !prev)}
           onClearApiKeyFlag={() => setClearApiKey(false)}
           onToggleClearCfSecret={() => setClearCfAccessSecret((prev) => !prev)}
@@ -499,6 +646,11 @@ export function SettingsDialog({
           onTestConnection={handleTest}
           onOpenAccount={onOpenAccount ? handleAccountAction : undefined}
           cloudBaseUrl={cloudBaseUrl}
+          hasCloudAuth={hasCloudAuth}
+          serviceMode={draftServiceMode}
+          onChangeServiceMode={handleChangeServiceMode}
+          onHostedSelfHeal={handleHostedSelfHeal}
+          buildProbeSettings={buildOutboundSettings}
           serviceModeStorage={serviceModeStorage}
           fetchHostedCatalog={fetchHostedCatalog}
           probePersonalModels={probePersonalModels}

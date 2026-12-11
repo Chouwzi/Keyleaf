@@ -3,6 +3,9 @@ import {
   CloudSyncClient,
   CloudSyncError,
   CLOUD_SYNC_USER_MESSAGES,
+  isBlockedMetadataHost,
+  isLoopbackHost,
+  stripTrailingChar,
   validateCloudBaseUrl,
   type CloudModelCatalog,
 } from './pwa/cloudSyncClient';
@@ -11,6 +14,21 @@ import { DEFAULT_AI_MODEL, type AppSettings } from './types';
 export const SERVICE_MODE_STORAGE_KEY = 'keyleaf:service_mode:v1';
 
 export type AiServiceMode = 'hosted' | 'personal';
+
+export type CloudAuthTokenProvider = () => string | null | Promise<string | null>;
+
+let inMemoryCloudAuthTokenProvider: CloudAuthTokenProvider | null = null;
+
+/**
+ * Registers an in-memory Keyleaf Server auth token provider (strictly volatile RAM; never persisted).
+ */
+export function setCloudAuthTokenProvider(provider: CloudAuthTokenProvider | null): void {
+  inMemoryCloudAuthTokenProvider = provider;
+}
+
+export function getCloudAuthTokenProvider(): CloudAuthTokenProvider | null {
+  return inMemoryCloudAuthTokenProvider;
+}
 
 export interface PersonalDiscoveredModel {
   id: string;
@@ -26,18 +44,6 @@ export interface ProbePersonalModelsResult {
 const MAX_PERSONAL_MODELS_RESPONSE_BYTES = 512 * 1024; // 512 KiB
 const DEFAULT_PERSONAL_PROBE_TIMEOUT_MS = 12_000;
 
-const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set([
-  'metadata',
-  'metadata.google.internal',
-  'metadata.goog',
-  'instance-data',
-  'instance-data.ec2.internal',
-  '169.254.169.254',
-  '169.254.170.2',
-  '100.100.100.200',
-  '192.0.0.192',
-]);
-
 function getDefaultStorage(): Storage | null {
   try {
     if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
@@ -47,35 +53,6 @@ function getDefaultStorage(): Storage | null {
     // Storage access blocked (private mode / sandbox)
   }
   return null;
-}
-
-function stripTrailingChar(value: string, charCode: number): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
-    end -= 1;
-  }
-  return end === value.length ? value : value.slice(0, end);
-}
-
-function isBlockedMetadataHost(rawHostname: string): boolean {
-  const host = rawHostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '');
-  if (!host || host === '0.0.0.0' || host === '::') return true;
-  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
-  if (host.endsWith('.metadata.google.internal') || host.endsWith('.metadata.goog')) return true;
-  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  if (
-    host === 'fd00:ec2::254' ||
-    host.startsWith('fe80:') ||
-    host.startsWith('64:ff9b:') ||
-    host.includes('169.254.') ||
-    host.includes('a9fe:')
-  ) {
-    return true;
-  }
-  return false;
 }
 
 /**
@@ -132,6 +109,7 @@ export interface ResolveServiceModeOptions {
   cloudSyncAvailable: boolean;
   storedMode?: AiServiceMode | null;
   hasPersonalCredentials?: boolean;
+  hasCloudAuth?: boolean;
   storage?: Storage | null;
 }
 
@@ -139,7 +117,8 @@ export interface ResolveServiceModeOptions {
  * Resolves the active service mode without mutating saved BYOK credentials:
  * - When `cloudSyncAvailable === false`, always resolves to `'personal'` for 100% offline/test compatibility.
  * - When `cloudSyncAvailable === true`, honors an explicit stored preference first, preserves `'personal'`
- *   for existing users who already configured personal credentials, and defaults fresh users to `'hosted'`.
+ *   for existing users who already configured personal credentials or when no cloud auth session is wired,
+ *   and defaults authenticated fresh users to `'hosted'`.
  */
 export function resolveEffectiveServiceMode(options: ResolveServiceModeOptions): AiServiceMode {
   if (!options.cloudSyncAvailable) {
@@ -153,6 +132,9 @@ export function resolveEffectiveServiceMode(options: ResolveServiceModeOptions):
     return stored;
   }
   if (options.hasPersonalCredentials) {
+    return 'personal';
+  }
+  if (options.hasCloudAuth === false) {
     return 'personal';
   }
   return 'hosted';
@@ -341,18 +323,24 @@ export async function probePersonalServerModels(
   }
 
   const fetchImpl = options.fetchFn ?? fetch;
+  const parsedModelsUrl = new URL(modelsUrl);
+  const canSendCredentials =
+    parsedModelsUrl.protocol === 'https:' || isLoopbackHost(parsedModelsUrl.hostname);
+
   const headers = new Headers({ Accept: 'application/json' });
-  const apiKey = settings.apiKey.trim();
-  if (apiKey.length > 0 && /^[\x21-\x7e]+$/.test(apiKey)) {
-    headers.set('Authorization', `Bearer ${apiKey}`);
-  }
-  const cfId = settings.cfAccessClientId.trim();
-  if (cfId.length > 0 && /^[\x21-\x7e]+$/.test(cfId)) {
-    headers.set('CF-Access-Client-Id', cfId);
-  }
-  const cfSecret = settings.cfAccessClientSecret.trim();
-  if (cfSecret.length > 0 && /^[\x21-\x7e]+$/.test(cfSecret)) {
-    headers.set('CF-Access-Client-Secret', cfSecret);
+  if (canSendCredentials) {
+    const apiKey = settings.apiKey.trim();
+    if (apiKey.length > 0 && /^[\x21-\x7e]+$/.test(apiKey)) {
+      headers.set('Authorization', `Bearer ${apiKey}`);
+    }
+    const cfId = settings.cfAccessClientId.trim();
+    if (cfId.length > 0 && /^[\x21-\x7e]+$/.test(cfId)) {
+      headers.set('CF-Access-Client-Id', cfId);
+    }
+    const cfSecret = settings.cfAccessClientSecret.trim();
+    if (cfSecret.length > 0 && /^[\x21-\x7e]+$/.test(cfSecret)) {
+      headers.set('CF-Access-Client-Secret', cfSecret);
+    }
   }
 
   const controller = new AbortController();

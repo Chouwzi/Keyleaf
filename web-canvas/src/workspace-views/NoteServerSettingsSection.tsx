@@ -5,7 +5,6 @@ import {
   fetchHostedModelCatalog,
   probePersonalServerModels,
   resolveEffectiveServiceMode,
-  saveStoredServiceMode,
   type AiServiceMode,
   type AppSettings,
   type CloudModelCatalog,
@@ -55,10 +54,15 @@ export type NoteServerSettingsSectionProps = Readonly<{
   onTestConnection: () => void;
   onOpenAccount?: () => void;
   cloudBaseUrl?: string | null;
+  hasCloudAuth?: boolean;
+  serviceMode?: AiServiceMode;
+  onChangeServiceMode?: (mode: AiServiceMode) => void;
+  onHostedSelfHeal?: (nextFast: string, nextDeep: string) => void;
+  buildProbeSettings?: () => AppSettings;
   serviceModeStorage?: Storage | null;
   fetchHostedCatalog?: (signal?: AbortSignal) => Promise<CloudModelCatalog>;
   probePersonalModels?: (
-    settings: Pick<AppSettings, 'baseUrl' | 'apiKey' | 'cfAccessClientId' | 'cfAccessClientSecret'>,
+    settings: AppSettings,
     signal?: AbortSignal,
   ) => Promise<ProbePersonalModelsResult>;
   onServiceModeChange?: (mode: AiServiceMode) => void;
@@ -89,6 +93,11 @@ export function NoteServerSettingsSection({
   onTestConnection,
   onOpenAccount,
   cloudBaseUrl,
+  hasCloudAuth,
+  serviceMode: controlledServiceMode,
+  onChangeServiceMode,
+  onHostedSelfHeal,
+  buildProbeSettings,
   serviceModeStorage,
   fetchHostedCatalog,
   probePersonalModels,
@@ -100,13 +109,15 @@ export function NoteServerSettingsSection({
     settingsForm.baseUrl.trim().length > 0 &&
     (settingsForm.hasApiKey === true || settingsForm.apiKey.trim().length > 0);
 
-  const [serviceMode, setServiceMode] = useState<AiServiceMode>(() =>
+  const [uncontrolledServiceMode, setUncontrolledServiceMode] = useState<AiServiceMode>(() =>
     resolveEffectiveServiceMode({
       cloudSyncAvailable,
       hasPersonalCredentials,
+      hasCloudAuth,
       storage: serviceModeStorage,
     }),
   );
+  const serviceMode = controlledServiceMode ?? uncontrolledServiceMode;
   const [privateOpen, setPrivateOpen] = useState(false);
 
   // Hosted catalog state
@@ -128,6 +139,10 @@ export function NoteServerSettingsSection({
   const settingsRef = useRef(settingsForm);
   settingsRef.current = settingsForm;
 
+  const effectiveMode: AiServiceMode = cloudSyncAvailable ? serviceMode : 'personal';
+  const effectiveModeRef = useRef<AiServiceMode>(effectiveMode);
+  effectiveModeRef.current = effectiveMode;
+
   const catalogAbortRef = useRef<AbortController | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
 
@@ -137,17 +152,18 @@ export function NoteServerSettingsSection({
       probeAbortRef.current?.abort();
       return;
     }
-    const resolved = resolveEffectiveServiceMode({
-      cloudSyncAvailable,
-      hasPersonalCredentials,
-      storage: serviceModeStorage,
-    });
-    setServiceMode(resolved);
+    if (controlledServiceMode === undefined) {
+      const resolved = resolveEffectiveServiceMode({
+        cloudSyncAvailable,
+        hasPersonalCredentials,
+        hasCloudAuth,
+        storage: serviceModeStorage,
+      });
+      setUncontrolledServiceMode(resolved);
+    }
     setSelfHealNotice(null);
     setPersonalProbeStatus(null);
-  }, [open, cloudSyncAvailable, serviceModeStorage]);
-
-  const effectiveMode: AiServiceMode = cloudSyncAvailable ? serviceMode : 'personal';
+  }, [open, cloudSyncAvailable, hasCloudAuth, serviceModeStorage, controlledServiceMode]);
 
   const loadHostedCatalog = useCallback(async () => {
     if (!cloudSyncAvailable) return;
@@ -191,12 +207,16 @@ export function NoteServerSettingsSection({
           ? currentDeep
           : result.defaultDeepModel || deepCandidates[0]?.id || DEFAULT_CONSOLIDATOR_MODEL;
 
-        if (!fastValid || !deepValid) {
-          onChangeSettings((prev) => ({
-            ...prev,
-            liveModel: nextFast,
-            consolidatorModel: nextDeep,
-          }));
+        if ((!fastValid || !deepValid) && effectiveModeRef.current === 'hosted') {
+          if (onHostedSelfHeal) {
+            onHostedSelfHeal(nextFast, nextDeep);
+          } else {
+            onChangeSettings((prev) => ({
+              ...prev,
+              liveModel: nextFast,
+              consolidatorModel: nextDeep,
+            }));
+          }
           if (currentFast.length > 0 || currentDeep.length > 0) {
             setSelfHealNotice(
               'Your previous mode was unavailable and was switched to the server default.',
@@ -215,7 +235,7 @@ export function NoteServerSettingsSection({
         setCatalogLoading(false);
       }
     }
-  }, [cloudSyncAvailable, cloudBaseUrl, fetchHostedCatalog, onChangeSettings]);
+  }, [cloudSyncAvailable, cloudBaseUrl, fetchHostedCatalog, onChangeSettings, onHostedSelfHeal]);
 
   useEffect(() => {
     if (!open || effectiveMode !== 'hosted') return;
@@ -226,8 +246,11 @@ export function NoteServerSettingsSection({
   }, [open, effectiveMode, loadHostedCatalog]);
 
   const handleModeChange = (nextMode: AiServiceMode) => {
-    setServiceMode(nextMode);
-    saveStoredServiceMode(nextMode, serviceModeStorage);
+    if (onChangeServiceMode) {
+      onChangeServiceMode(nextMode);
+    } else {
+      setUncontrolledServiceMode(nextMode);
+    }
     setSelfHealNotice(null);
     onServiceModeChange?.(nextMode);
   };
@@ -239,10 +262,11 @@ export function NoteServerSettingsSection({
 
     setPersonalProbeLoading(true);
     setPersonalProbeStatus(null);
+    const probeSettings = buildProbeSettings ? buildProbeSettings() : settingsForm;
     try {
       const result = probePersonalModels
-        ? await probePersonalModels(settingsForm, controller.signal)
-        : await probePersonalServerModels(settingsForm, { signal: controller.signal });
+        ? await probePersonalModels(probeSettings, controller.signal)
+        : await probePersonalServerModels(probeSettings, { signal: controller.signal });
       if (controller.signal.aborted) return;
 
       if (result.ok && result.models.length > 0) {

@@ -3,69 +3,39 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CLOUD_SYNC_USER_MESSAGES,
   DEFAULT_AI_MODEL,
   loadStoredServiceMode,
+  saveStoredServiceMode,
   type AppSettings,
   type CloudModelCatalog,
   type HostCapabilities,
 } from '../bridge-client';
+import {
+  createSampleFastModel,
+  createSampleHostedCatalog,
+  makeMemoryStorage,
+} from '../bridge-client/testCatalogFixtures';
 import { ToastProvider } from '../ui-primitives';
+import { sanitizePlainError } from './plainErrors';
 import { SettingsDialog } from './SettingsDialog';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeMemoryStorage(): Storage {
-  const backing = new Map<string, string>();
-  return {
-    get length() {
-      return backing.size;
-    },
-    clear: () => backing.clear(),
-    getItem: (key: string) => backing.get(key) ?? null,
-    key: (index: number) => Array.from(backing.keys())[index] ?? null,
-    removeItem: (key: string) => {
-      backing.delete(key);
-    },
-    setItem: (key: string, value: string) => {
-      backing.set(key, value);
-    },
-  };
-}
-
-const SAMPLE_CATALOG: CloudModelCatalog = {
-  catalogVersion: 1,
-  updatedAt: 1765450000000,
-  defaultFastModel: DEFAULT_AI_MODEL,
+const SAMPLE_CATALOG: CloudModelCatalog = createSampleHostedCatalog({
   defaultDeepModel: 'gemini-2.5-flash',
   models: [
-    {
-      id: DEFAULT_AI_MODEL,
-      displayName: 'Gemini Flash Lite',
-      provider: 'gemini',
-      tier: 'fast',
-      roles: ['fast', 'deep'],
-      supportsAudio: true,
-      supportsNativeOgg: true,
-      supportsStreaming: true,
-      priority: 10,
-      isDefaultFast: true,
-      isDefaultDeep: false,
-    },
-    {
+    createSampleFastModel({ isDefaultFast: true, isDefaultDeep: false }),
+    createSampleFastModel({
       id: 'gemini-2.5-flash',
       displayName: 'Gemini 2.5 Flash',
-      provider: 'gemini',
       tier: 'balanced',
-      roles: ['fast', 'deep'],
-      supportsAudio: true,
-      supportsNativeOgg: true,
-      supportsStreaming: true,
       priority: 20,
       isDefaultFast: false,
       isDefaultDeep: true,
-    },
+    }),
   ],
-};
+});
 
 const BASE_SETTINGS: AppSettings = {
   baseUrl: '',
@@ -105,9 +75,10 @@ function mountSettings(props: {
   storage?: Storage;
   fetchHostedCatalog?: () => Promise<CloudModelCatalog>;
   probePersonalModels?: (
-    settings: Pick<AppSettings, 'baseUrl' | 'apiKey' | 'cfAccessClientId' | 'cfAccessClientSecret'>,
+    settings: AppSettings,
   ) => Promise<{ ok: boolean; models: Array<{ id: string; displayName: string }>; error?: string }>;
   onSave?: (settings: AppSettings) => void;
+  onClose?: () => void;
   onTestConnection?: (settings: AppSettings) => void;
   onOpenAccount?: () => void;
 }) {
@@ -115,6 +86,7 @@ function mountSettings(props: {
   document.body.appendChild(container);
   root = createRoot(container);
   const onSave = props.onSave ?? vi.fn();
+  const onClose = props.onClose ?? vi.fn();
   const onTestConnection = props.onTestConnection ?? vi.fn();
 
   act(() => {
@@ -135,7 +107,7 @@ function mountSettings(props: {
             batteryUnrestricted: true,
           }}
           testConnectionResult={null}
-          onClose={vi.fn()}
+          onClose={onClose}
           onSave={onSave}
           onTestConnection={onTestConnection}
           onSetTheme={vi.fn()}
@@ -149,6 +121,7 @@ function mountSettings(props: {
   return {
     dialog: document.body.querySelector('[role="dialog"]') as HTMLElement,
     onSave,
+    onClose,
     onTestConnection,
   };
 }
@@ -222,7 +195,7 @@ describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYO
       optionBtn.click();
     });
 
-    // Switch to Personal Service (Free) and verify persistence + personal inputs appear
+    // Switch to Personal Service (Free) — draft only until Save (F-01)
     const personalRadio = Array.from(
       dialog.querySelectorAll('[aria-label="Note service mode"] [role="radio"]'),
     ).find((b) => b.textContent?.includes('Personal Service')) as HTMLButtonElement;
@@ -231,17 +204,18 @@ describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYO
       personalRadio.click();
     });
 
-    expect(loadStoredServiceMode(storage)).toBe('personal');
+    expect(loadStoredServiceMode(storage)).toBeNull();
     expect(dialog.querySelector('#settings-server-address')).not.toBeNull();
     expect(dialog.querySelector('#settings-access-key')).not.toBeNull();
 
-    // Save passes the chosen model without losing values
+    // Save commits stored service mode and passes the chosen model without losing values
     const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Save',
     ) as HTMLButtonElement;
     act(() => {
       saveBtn.click();
     });
+    expect(loadStoredServiceMode(storage)).toBe('personal');
     expect(onSave).toHaveBeenCalledWith(
       expect.objectContaining({
         liveModel: 'gemini-2.5-flash',
@@ -362,5 +336,126 @@ describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYO
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('never mutates stored service mode on toggle or Cancel, and preserves custom Personal BYOK models when previewing Hosted tab (F-01, F-07)', async () => {
+    const storage = makeMemoryStorage();
+    saveStoredServiceMode('personal', storage);
+    const fetchHostedCatalog = vi.fn(async () => SAMPLE_CATALOG);
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+
+    const { dialog } = mountSettings({
+      settings: {
+        ...BASE_SETTINGS,
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        hasApiKey: true,
+        apiKey: '',
+        liveModel: 'gpt-4o-mini-audio',
+        consolidatorModel: 'claude-3-7-sonnet',
+      },
+      capabilities: { cloudSync: true, byokMode: true, assistantAvailable: true },
+      storage,
+      fetchHostedCatalog,
+      onSave,
+      onClose,
+    });
+
+    // Click Keyleaf Server tab to preview hosted catalog (self-heals hosted draft only)
+    const hostedRadio = Array.from(
+      dialog.querySelectorAll('[aria-label="Note service mode"] [role="radio"]'),
+    ).find((b) => b.textContent?.includes('Keyleaf Server')) as HTMLButtonElement;
+    act(() => {
+      hostedRadio.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchHostedCatalog).toHaveBeenCalledTimes(1);
+    expect(loadStoredServiceMode(storage)).toBe('personal');
+
+    // Click Cancel -> localStorage MUST remain 'personal' and onSave MUST NOT run
+    const cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onSave).not.toHaveBeenCalled();
+    expect(loadStoredServiceMode(storage)).toBe('personal');
+
+    // Switch back to Personal Service -> custom BYOK models MUST be restored intact (F-07)
+    const personalRadio = Array.from(
+      dialog.querySelectorAll('[aria-label="Note service mode"] [role="radio"]'),
+    ).find((b) => b.textContent?.includes('Personal Service')) as HTMLButtonElement;
+    act(() => {
+      personalRadio.click();
+    });
+    const fastInput = dialog.querySelector('#settings-fast-mode') as HTMLInputElement;
+    const deepInput = dialog.querySelector('#settings-deep-mode') as HTMLInputElement;
+    expect(fastInput.value).toBe('gpt-4o-mini-audio');
+    expect(deepInput.value).toBe('claude-3-7-sonnet');
+
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save',
+    ) as HTMLButtonElement;
+    act(() => {
+      saveBtn.click();
+    });
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        liveModel: 'gpt-4o-mini-audio',
+        consolidatorModel: 'claude-3-7-sonnet',
+      }),
+    );
+    expect(loadStoredServiceMode(storage)).toBe('personal');
+  });
+
+  it('forwards redacted saved-key state to probePersonalModels seam and allowlists all hosted plain error messages (F-06, F-09)', async () => {
+    const probePersonalModels = vi.fn(async () => ({
+      ok: true,
+      models: [{ id: 'gpt-4o-mini', displayName: 'gpt-4o-mini' }],
+    }));
+
+    const { dialog } = mountSettings({
+      settings: {
+        ...BASE_SETTINGS,
+        baseUrl: 'https://my-gateway.example/v1',
+        hasApiKey: true,
+        apiKey: '',
+      },
+      capabilities: { cloudSync: false, byokMode: true, assistantAvailable: true },
+      probePersonalModels,
+    });
+
+    const checkBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Check available modes'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      checkBtn.click();
+      await Promise.resolve();
+    });
+    expect(probePersonalModels).toHaveBeenCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://my-gateway.example/v1',
+        hasApiKey: true,
+        apiKey: '',
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // F-09: plainErrors allowlist preserves FORBIDDEN, INVALID_SERVER_ADDRESS, and INTERNAL_ERROR
+    expect(sanitizePlainError(CLOUD_SYNC_USER_MESSAGES.FORBIDDEN)).toBe(
+      CLOUD_SYNC_USER_MESSAGES.FORBIDDEN,
+    );
+    expect(sanitizePlainError(CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS)).toBe(
+      CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+    );
+    expect(sanitizePlainError(CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR)).toBe(
+      CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+    );
   });
 });

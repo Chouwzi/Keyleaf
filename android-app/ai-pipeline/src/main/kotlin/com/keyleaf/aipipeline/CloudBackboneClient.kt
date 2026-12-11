@@ -900,6 +900,9 @@ class CloudBackboneClient(
         return out.toByteArray().decodeToString()
     }
 
+    fun hasConfiguredAccessToken(): Boolean =
+        runCatching { resolveOptionalAccessToken() != null }.getOrDefault(false)
+
     private fun resolveOptionalAccessToken(): String? {
         val raw = runCatching { config.accessTokenProvider() }.getOrElse {
             throw CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED)
@@ -1036,8 +1039,8 @@ class CloudBackboneClient(
 
         val markedModels = sorted.map { model ->
             model.copy(
-                isDefaultFast = model.isDefaultFast || model.id == resolvedFast,
-                isDefaultDeep = model.isDefaultDeep || model.id == resolvedDeep,
+                isDefaultFast = model.id == resolvedFast,
+                isDefaultDeep = model.id == resolvedDeep,
             )
         }
 

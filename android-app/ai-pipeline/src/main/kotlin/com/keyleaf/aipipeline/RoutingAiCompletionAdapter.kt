@@ -16,6 +16,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Clean `AiCompletionPort` router keeping `OkHttpAiAdapter` isolated for Free Personal Service (BYOK)
@@ -28,7 +29,11 @@ class RoutingAiCompletionAdapter(
     private val byokAdapter: AiCompletionPort,
     private val clock: PipelineClock = SystemPipelineClock,
     private val lectureIdProvider: () -> String = { DEFAULT_HOSTED_LECTURE_ID },
+    private val blocksProvider: (suspend (String) -> List<HostedSynthesisContextBlock>)? = null,
+    private val onModelHealed: ((slot: String, newModel: String) -> Unit)? = null,
 ) : AiCompletionPort {
+
+    private val healedModels = ConcurrentHashMap<Pair<ModelSlot, String>, String>()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -51,6 +56,8 @@ class RoutingAiCompletionAdapter(
         val requestedModel = settings.liveModel.trim().ifBlank { null }
         val audioOggBase64 = Base64.getEncoder().encodeToString(audioOggBytes)
         val lectureId = resolveSafeLectureId()
+        val resolvedBlocks = blocksProvider?.invoke(lectureId)?.takeIf { it.isNotEmpty() }
+            ?: extractContextBlocks(userContext)
 
         val response = runHostedWithModelSelfHeal(
             client = client,
@@ -60,8 +67,8 @@ class RoutingAiCompletionAdapter(
             initialRequest = HostedAssistantRequest(
                 model = requestedModel,
                 audioOggBase64 = audioOggBase64,
-                transcriptHint = userContext.takeIf { it.isNotBlank() },
-                existingBlocks = extractContextBlocks(userContext),
+                transcriptHint = extractLiveTranscriptHint(userContext),
+                existingBlocks = resolvedBlocks,
             ),
         )
 
@@ -125,12 +132,20 @@ class RoutingAiCompletionAdapter(
             val targetModel = settings.liveModel.trim().ifBlank { catalog.defaultFastModel }
             val totalLatencyMs = maxOf(elapsedMs(startNs), health.latencyMs)
 
-            if (!health.ok) {
+            if (!health.ok || catalog.serverModeAvailable == false) {
                 return EndpointHealth(
                     ok = false,
                     latencyMs = totalLatencyMs,
                     model = targetModel,
                     error = CloudBackboneClient.USER_MSG_SYNTHESIS_UNAVAILABLE,
+                )
+            }
+            if (catalog.authenticated == false || !client.hasConfiguredAccessToken()) {
+                return EndpointHealth(
+                    ok = false,
+                    latencyMs = totalLatencyMs,
+                    model = targetModel,
+                    error = CloudBackboneClient.USER_MSG_AUTH_REQUIRED,
                 )
             }
             if (catalog.models.isNotEmpty() && catalog.models.none { it.id == targetModel }) {
@@ -166,24 +181,39 @@ class RoutingAiCompletionAdapter(
         slot: ModelSlot,
         initialRequest: HostedAssistantRequest,
     ): HostedSynthesisResponse {
+        val cacheKey = initialRequest.model?.takeIf { it.isNotBlank() }?.let { slot to it }
+        val activeModel = cacheKey?.let { healedModels[it] } ?: initialRequest.model
+        val effectiveRequest = if (activeModel != initialRequest.model) {
+            initialRequest.copy(model = activeModel)
+        } else {
+            initialRequest
+        }
         return try {
-            client.runHostedAssistant(action, lectureId, initialRequest)
+            client.runHostedAssistant(action, lectureId, effectiveRequest)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: CloudBackboneException) {
             if (e.errorCode == CloudErrorCode.MODEL_NOT_ALLOWED) {
+                if (cacheKey != null && activeModel != initialRequest.model) {
+                    healedModels.remove(cacheKey, activeModel)
+                }
                 try {
                     val catalog = client.listServerModels()
                     val defaultModel = when (slot) {
                         ModelSlot.FAST -> catalog.defaultFastModel
                         ModelSlot.DEEP -> catalog.defaultDeepModel
                     }
-                    if (defaultModel.isNotBlank() && defaultModel != initialRequest.model) {
-                        return client.runHostedAssistant(
+                    if (defaultModel.isNotBlank() && defaultModel != activeModel) {
+                        val retried = client.runHostedAssistant(
                             action,
                             lectureId,
                             initialRequest.copy(model = defaultModel),
                         )
+                        if (cacheKey != null) {
+                            healedModels[cacheKey] = defaultModel
+                        }
+                        onModelHealed?.invoke(slot.wireName, defaultModel)
+                        return retried
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -319,31 +349,158 @@ class RoutingAiCompletionAdapter(
 
     private fun extractContextBlocks(rawText: String): List<HostedSynthesisContextBlock> {
         val root = runCatching { json.parseToJsonElement(rawText) as? JsonObject }.getOrNull()
-            ?: return emptyList()
-        val array = (root["draft_blocks"] as? JsonArray)
-            ?: (root["existing_blocks"] as? JsonArray)
-            ?: (root["blocks"] as? JsonArray)
-            ?: return emptyList()
-        return array.mapIndexedNotNull { idx, element ->
-            val obj = element as? JsonObject ?: return@mapIndexedNotNull null
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: return@mapIndexedNotNull null
-            val contentMd = (obj["content_md"] ?: obj["contentMd"])?.jsonPrimitive?.contentOrNull
-                ?: return@mapIndexedNotNull null
-            HostedSynthesisContextBlock(
-                id = id,
-                sortKey = (obj["sort_key"] ?: obj["sortKey"])?.jsonPrimitive?.contentOrNull
-                    ?.takeIf { it.isNotBlank() } ?: "a$idx",
-                type = obj["type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "paragraph",
-                contentMd = contentMd,
-                status = obj["status"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "draft",
-                codeLang = (obj["code_lang"] ?: obj["codeLang"])?.jsonPrimitive?.contentOrNull,
-                calloutKind = (obj["callout_kind"] ?: obj["calloutKind"])?.jsonPrimitive?.contentOrNull,
-                audioStartMs = (obj["audio_start_ms"] ?: obj["audioStartMs"])?.jsonPrimitive?.longOrNull,
-                audioEndMs = (obj["audio_end_ms"] ?: obj["audioEndMs"])?.jsonPrimitive?.longOrNull,
-                revision = obj["revision"]?.jsonPrimitive?.intOrNull,
-            )
+        if (root != null) {
+            val array = (root["draft_blocks"] as? JsonArray)
+                ?: (root["existing_blocks"] as? JsonArray)
+                ?: (root["blocks"] as? JsonArray)
+                ?: return emptyList()
+            return array.mapIndexedNotNull { idx, element ->
+                val obj = element as? JsonObject ?: return@mapIndexedNotNull null
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: return@mapIndexedNotNull null
+                val contentMd = (obj["content_md"] ?: obj["contentMd"])?.jsonPrimitive?.contentOrNull
+                    ?: return@mapIndexedNotNull null
+                HostedSynthesisContextBlock(
+                    id = id,
+                    sortKey = (obj["sort_key"] ?: obj["sortKey"])?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.isNotBlank() } ?: "a$idx",
+                    type = obj["type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "paragraph",
+                    contentMd = contentMd,
+                    status = obj["status"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "draft",
+                    codeLang = (obj["code_lang"] ?: obj["codeLang"])?.jsonPrimitive?.contentOrNull,
+                    calloutKind = (obj["callout_kind"] ?: obj["calloutKind"])?.jsonPrimitive?.contentOrNull,
+                    audioStartMs = (obj["audio_start_ms"] ?: obj["audioStartMs"])?.jsonPrimitive?.longOrNull,
+                    audioEndMs = (obj["audio_end_ms"] ?: obj["audioEndMs"])?.jsonPrimitive?.longOrNull,
+                    revision = obj["revision"]?.jsonPrimitive?.intOrNull,
+                )
+            }
         }
+        return parseLiveUserContextBlocks(rawText)
+    }
+
+    private fun parseLiveUserContextBlocks(rawText: String): List<HostedSynthesisContextBlock> {
+        if (rawText.isBlank()) return emptyList()
+        val lines = rawText.lines()
+        val outlineHeadings = mutableListOf<HostedSynthesisContextBlock>()
+        val recentBlocks = mutableListOf<HostedSynthesisContextBlock>()
+        var section = ""
+
+        var currentId: String? = null
+        var currentType = "paragraph"
+        var currentStatus = "draft"
+        var currentLang: String? = null
+        var currentKind: String? = null
+        val currentContent = StringBuilder()
+
+        fun flushCurrentBlock() {
+            val id = currentId ?: return
+            recentBlocks.add(
+                HostedSynthesisContextBlock(
+                    id = id,
+                    sortKey = "r${recentBlocks.size}",
+                    type = currentType,
+                    contentMd = currentContent.toString().trimEnd(),
+                    status = currentStatus,
+                    codeLang = currentLang,
+                    calloutKind = currentKind,
+                ),
+            )
+            currentId = null
+            currentContent.clear()
+        }
+
+        for (line in lines) {
+            when (line.trim()) {
+                "OUTLINE:" -> {
+                    flushCurrentBlock()
+                    section = "OUTLINE"
+                    continue
+                }
+                "RECENT_BLOCKS:" -> {
+                    flushCurrentBlock()
+                    section = "RECENT_BLOCKS"
+                    continue
+                }
+                "RECENT_TRANSCRIPTS:" -> {
+                    flushCurrentBlock()
+                    section = "RECENT_TRANSCRIPTS"
+                    continue
+                }
+            }
+            when (section) {
+                "OUTLINE" -> {
+                    val match = OUTLINE_LINE_REGEX.matchEntire(line.trim())
+                    if (match != null) {
+                        outlineHeadings.add(
+                            HostedSynthesisContextBlock(
+                                id = match.groupValues[1],
+                                sortKey = "o${outlineHeadings.size}",
+                                type = match.groupValues[2],
+                                contentMd = match.groupValues[3].trim(),
+                                status = "stable",
+                            ),
+                        )
+                    }
+                }
+                "RECENT_BLOCKS" -> {
+                    val match = RECENT_BLOCK_HEADER_REGEX.matchEntire(line)
+                    if (match != null) {
+                        flushCurrentBlock()
+                        currentId = match.groupValues[1]
+                        currentType = match.groupValues[2]
+                        currentStatus = match.groupValues[3]
+                        currentLang = match.groupValues[4].takeIf { it.isNotBlank() }
+                        currentKind = match.groupValues[5].takeIf { it.isNotBlank() }
+                        currentContent.append(match.groupValues[6])
+                    } else if (currentId != null) {
+                        currentContent.append('\n').append(line)
+                    }
+                }
+            }
+        }
+        flushCurrentBlock()
+
+        val recentIds = recentBlocks.mapTo(HashSet()) { it.id }
+        val combined = ArrayList<HostedSynthesisContextBlock>(outlineHeadings.size + recentBlocks.size)
+        for (heading in outlineHeadings) {
+            if (heading.id !in recentIds) {
+                combined.add(heading)
+            }
+        }
+        combined.addAll(recentBlocks)
+        return combined.mapIndexed { idx, block -> block.copy(sortKey = "a$idx") }
+    }
+
+    private fun extractLiveTranscriptHint(userContext: String): String? {
+        if (userContext.isBlank()) return null
+        val lines = userContext.lines()
+        val hasStructuredHeader = lines.any { line ->
+            val trimmed = line.trim()
+            trimmed.startsWith("CLIP_WINDOW_MS:") ||
+                trimmed == "OUTLINE:" ||
+                trimmed == "RECENT_BLOCKS:" ||
+                trimmed == "RECENT_TRANSCRIPTS:"
+        }
+        if (!hasStructuredHeader) {
+            return userContext.trim().takeIf { it.isNotEmpty() }
+        }
+        var inTranscripts = false
+        val transcriptLines = mutableListOf<String>()
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed == "RECENT_TRANSCRIPTS:") {
+                inTranscripts = true
+                continue
+            }
+            if (inTranscripts) {
+                if (trimmed == "OUTLINE:" || trimmed == "RECENT_BLOCKS:") break
+                val cleaned = NUMBERED_TRANSCRIPT_PREFIX_REGEX.replaceFirst(trimmed, "").trim()
+                if (cleaned.isNotEmpty()) {
+                    transcriptLines.add(cleaned)
+                }
+            }
+        }
+        return transcriptLines.joinToString("\n").takeIf { it.isNotBlank() }
     }
 
     private fun extractTranscriptHintFromDraftsJson(draftsJson: String): String? {
@@ -369,13 +526,20 @@ class RoutingAiCompletionAdapter(
     private fun elapsedMs(startNs: Long): Long =
         ((clock.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
 
-    private enum class ModelSlot {
-        FAST,
-        DEEP,
+    private enum class ModelSlot(val wireName: String) {
+        FAST("fast"),
+        DEEP("deep"),
     }
 
     companion object {
         const val DEFAULT_HOSTED_LECTURE_ID: String = "lec_hosted_active"
         private val SAFE_LECTURE_ID_REGEX: Regex = Regex("""^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$""")
+        private val OUTLINE_LINE_REGEX: Regex =
+            Regex("""^-\s+\[([^\]]+)\]\s+([a-z0-9_]+):(.*)$""")
+        private val RECENT_BLOCK_HEADER_REGEX: Regex =
+            Regex(
+                """^\[id=([^\s\]]+)\s+type=([^\s\]]+)\s+status=([^\s\]]+)(?:\s+lang=([^\s\]]+))?(?:\s+kind=([^\s\]]+))?\]\s?(.*)$""",
+            )
+        private val NUMBERED_TRANSCRIPT_PREFIX_REGEX: Regex = Regex("""^\d+\.\s*""")
     }
 }

@@ -71,6 +71,10 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
       'https://metadata.google.internal',
       'https://[fd00:ec2::254]',
       'https://[::ffff:169.254.169.254]',
+      'https://[::ffff:100.100.100.200]',
+      'https://[::ffff:192.0.0.192]',
+      'https://[fe90::1]',
+      'https://[febf::1]',
     ];
     for (const url of rejected) {
       expect(() => validateCloudBaseUrl(url), `Expected rejected base URL: ${url}`).toThrow(
@@ -648,6 +652,8 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
                 supportsNativeOgg: false,
                 supportsStreaming: true,
                 priority: 20,
+                isDefaultFast: true,
+                isDefaultDeep: false,
               },
               {
                 id: 'gemini-flash-lite-latest',
@@ -659,6 +665,8 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
                 supportsNativeOgg: true,
                 supportsStreaming: true,
                 priority: 10,
+                isDefaultFast: false,
+                isDefaultDeep: true,
               },
               {
                 id: '../bad-model',
@@ -709,6 +717,8 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
     expect(catalog.byokAllowed).toBe(true);
     expect(catalog.models.map((m) => m.id)).toEqual(['gemini-flash-lite-latest', 'gemini-2.5-pro']);
     expect(catalog.models[0]!.isDefaultFast).toBe(true);
+    expect(catalog.models[0]!.isDefaultDeep).toBe(false);
+    expect(catalog.models[1]!.isDefaultFast).toBe(false);
     expect(catalog.models[1]!.isDefaultDeep).toBe(true);
 
     // 2. Authenticated model catalog sends Bearer header; cookie mode sends credentials: include

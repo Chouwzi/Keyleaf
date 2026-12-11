@@ -1,6 +1,11 @@
 import {
+  getCloudAuthTokenProvider,
+  probePersonalServerModels,
   resolveEffectiveServiceMode,
   resolveHostedCloudBaseUrl,
+  type AiServiceMode,
+  type CloudAuthTokenProvider,
+  type ProbePersonalModelsResult,
 } from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
 import type { FileSummaryProgress } from '../shared/fileSummary';
@@ -11,6 +16,7 @@ import {
   type CaptureProjection,
   type CaptureSourceOption,
   type CaptureTelemetryPayload,
+  type EndpointConfigPatch,
   type EndpointHealthResult,
   type HostCapabilities,
   type HostDomain,
@@ -25,6 +31,7 @@ import {
   type PlaybackTelemetryPayload,
   type StatePatch,
   type VaultIntentRequest,
+  type WriteOnlySecrets,
 } from './hostLink';
 import {
   type CaptureActionResult,
@@ -205,6 +212,10 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly win: Window | undefined;
   private readonly clock: () => number;
   private readonly aiClient: PcAiClientLike;
+  private readonly cloudBaseUrl: string | null;
+  private readonly injectedCloudClient: CloudSyncClient | null;
+  private readonly explicitCloudAuthTokenProvider?: CloudAuthTokenProvider;
+  private readonly useCloudCookieAuth: boolean;
   private readonly hostedBridge: HostedSynthesisBridge | null;
   private readonly capabilities: HostCapabilities;
   private readonly serviceModeStorage: Storage | null | undefined;
@@ -256,16 +267,24 @@ export class BrowserLiveHostLink implements HostLink {
 
     this.aiClient = options.aiClient ?? new PcAiClient();
     this.serviceModeStorage = options.serviceModeStorage;
+    this.explicitCloudAuthTokenProvider = options.getCloudAuthToken;
+    this.useCloudCookieAuth = options.useCloudCookieAuth ?? false;
+    this.injectedCloudClient = options.cloudSyncClient ?? null;
     const resolvedCloudBaseUrl = options.cloudSyncClient
       ? options.cloudSyncClient.baseUrl
       : resolveHostedCloudBaseUrl(options.cloudBaseUrl);
+    this.cloudBaseUrl = resolvedCloudBaseUrl;
     const cloudClient =
       options.cloudSyncClient ??
       (resolvedCloudBaseUrl
         ? new CloudSyncClient({
             baseUrl: resolvedCloudBaseUrl,
-            getAuthToken: options.getCloudAuthToken,
-            useCookieAuth: options.useCloudCookieAuth ?? false,
+            getAuthToken: () => {
+              const provider =
+                this.explicitCloudAuthTokenProvider ?? getCloudAuthTokenProvider();
+              return provider ? provider() : null;
+            },
+            useCookieAuth: this.useCloudCookieAuth,
           })
         : null);
     this.hostedBridge = cloudClient
@@ -287,6 +306,13 @@ export class BrowserLiveHostLink implements HostLink {
       hosted: this.hostedBridge
         ? {
             isActive: () => this.isHostedModeActive(),
+            getServiceFingerprintContext: () => {
+              const active = this.isHostedModeActive();
+              return {
+                serviceMode: active ? 'hosted' : 'personal',
+                cloudBaseUrl: active ? this.cloudBaseUrl ?? '' : '',
+              };
+            },
             bridge: this.hostedBridge,
             onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
             classifyError: (err) => this.classifyHostedOrPipelineError(err),
@@ -398,6 +424,53 @@ export class BrowserLiveHostLink implements HostLink {
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {
     return this.sessionController.getAudioBlob(lectureId);
+  }
+
+  hasCloudAuth(): boolean {
+    if (this.injectedCloudClient) {
+      return this.injectedCloudClient.hasAuthConfigured();
+    }
+    return Boolean(
+      this.explicitCloudAuthTokenProvider || getCloudAuthTokenProvider() || this.useCloudCookieAuth,
+    );
+  }
+
+  probePersonalModels(
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    signal?: AbortSignal,
+  ): Promise<ProbePersonalModelsResult> {
+    const resolved = this.store.resolveSettingsForTest(overrides);
+    return probePersonalServerModels(resolved, { signal });
+  }
+
+  async testEndpointForMode(
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    serviceMode?: AiServiceMode,
+  ): Promise<EndpointHealthResult> {
+    const candidate = this.store.resolveSettingsForTest(overrides);
+    const useHosted =
+      serviceMode !== undefined
+        ? serviceMode === 'hosted' && Boolean(this.hostedBridge)
+        : this.isHostedModeActive() && Boolean(this.hostedBridge);
+    try {
+      if (useHosted && this.hostedBridge) {
+        return await this.hostedBridge.testConnection(candidate);
+      }
+      const payload = await this.aiClient.testConnection(candidate);
+      return {
+        ok: payload.ok,
+        latencyMs: payload.latencyMs,
+        model: payload.model,
+        error: payload.error,
+      };
+    } catch {
+      return {
+        ok: false,
+        latencyMs: 0,
+        model: candidate.liveModel,
+        error: 'Could not reach server. Check the address or Wi-Fi.',
+      };
+    }
   }
 
   async importLectureFile(
@@ -722,42 +795,9 @@ export class BrowserLiveHostLink implements HostLink {
   private handleTestEndpoint(
     frame: Extract<IntentRequest, { op: 'vault.testEndpoint' }>,
   ): void {
-    const candidate = this.store.resolveSettingsForTest(frame.payload);
-    if (this.isHostedModeActive() && this.hostedBridge) {
-      void this.hostedBridge
-        .testConnection(candidate)
-        .then((health) => {
-          this.replyOk(frame.intentId, health);
-        })
-        .catch(() => {
-          this.replyOk(frame.intentId, {
-            ok: false,
-            latencyMs: 0,
-            model: candidate.liveModel,
-            error: 'Could not reach server. Check the address or Wi-Fi.',
-          } satisfies EndpointHealthResult);
-        });
-      return;
-    }
-    void this.aiClient
-      .testConnection(candidate)
-      .then((payload) => {
-        const health: EndpointHealthResult = {
-          ok: payload.ok,
-          latencyMs: payload.latencyMs,
-          model: payload.model,
-          error: payload.error,
-        };
-        this.replyOk(frame.intentId, health);
-      })
-      .catch(() => {
-        this.replyOk(frame.intentId, {
-          ok: false,
-          latencyMs: 0,
-          model: candidate.liveModel,
-          error: 'Could not reach server. Check the address or Wi-Fi.',
-        } satisfies EndpointHealthResult);
-      });
+    void this.testEndpointForMode(frame.payload).then((health) => {
+      this.replyOk(frame.intentId, health);
+    });
   }
 
   private replyCaptureAction(intentId: string, result: CaptureActionResult): void {
@@ -1027,6 +1067,7 @@ export class BrowserLiveHostLink implements HostLink {
       resolveEffectiveServiceMode({
         cloudSyncAvailable: this.capabilities.cloudSync,
         hasPersonalCredentials,
+        hasCloudAuth: this.hasCloudAuth(),
         storage: this.serviceModeStorage,
       }) === 'hosted'
     );

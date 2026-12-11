@@ -45,6 +45,7 @@ import {
   runIdleConsolidationTask,
   selectPostDrainPass2,
   type AiCircuitBreakerState,
+  type AiServiceFingerprintContext,
   type CancelableSleeper,
   type ClassifiedPipelineError,
 } from './pipelineRetry';
@@ -131,6 +132,7 @@ export interface LiveSessionHostDelegate {
 
 export interface HostedSessionAdapter {
   isActive: () => boolean;
+  getServiceFingerprintContext: () => AiServiceFingerprintContext;
   bridge: HostedSynthesisBridge;
   onFallbackModel: (slot: 'fast' | 'deep', model: string | null) => void;
   classifyError: (err: unknown) => ClassifiedPipelineError;
@@ -1702,8 +1704,21 @@ export class LiveSessionController {
 
   // ─── Private Helpers: Chunk Queue Draining & Pass 2 Consolidation ─────────
 
+  private getServiceFingerprintContext(): AiServiceFingerprintContext | undefined {
+    return this.hosted?.getServiceFingerprintContext();
+  }
+
+  private buildHostedTranscriptHint(lectureId: string): string | undefined {
+    const recent = this.getRecentTranscripts(lectureId).slice(-3);
+    const meetCaptions = this.getMeetingCaptionHints(lectureId);
+    const parts: string[] = [];
+    if (recent.length > 0) parts.push(recent.join(' '));
+    if (meetCaptions.length > 0) parts.push(meetCaptions.join('\n'));
+    return parts.join('\n') || undefined;
+  }
+
   private getOpenCircuitBreaker(settings: AppSettings): AiCircuitBreakerState | null {
-    return this.recovery.getOpenBreaker(settings);
+    return this.recovery.getOpenBreaker(settings, this.getServiceFingerprintContext());
   }
 
   private emitPipelineNoticeOnce(
@@ -1751,7 +1766,8 @@ export class LiveSessionController {
       }
 
       const settings = this.store.getInternalSettings();
-      const configFingerprint = buildAiConfigFingerprint(settings);
+      const serviceContext = this.getServiceFingerprintContext();
+      const configFingerprint = buildAiConfigFingerprint(settings, serviceContext);
       if (this.getOpenCircuitBreaker(settings)) {
         this.bookmarkAndDropChunk(chunk, consumedCount);
         continue;
@@ -1768,7 +1784,7 @@ export class LiveSessionController {
             settings,
             preferences: this.delegate.getCapturePreferences(),
             courseGlossary: course?.glossaryHint ?? '',
-            transcriptHint: this.getRecentTranscripts(chunk.lectureId).slice(-3).join(' ') || undefined,
+            transcriptHint: this.buildHostedTranscriptHint(chunk.lectureId),
             existingBlocks: this.store.getBlocks(chunk.lectureId),
             nextRevision: this.store.getRevision() + 1,
           });
@@ -1841,6 +1857,9 @@ export class LiveSessionController {
           consumedCount,
           configFingerprint,
           getSettings: () => this.store.getInternalSettings(),
+          getServiceContext: () =>
+            this.getServiceFingerprintContext() ?? { serviceMode: 'personal', cloudBaseUrl: '' },
+          classifyError: (error) => this.classifyError(error),
           recovery: this.recovery,
           clock: this.clock,
           sleeper: this.sleeper,

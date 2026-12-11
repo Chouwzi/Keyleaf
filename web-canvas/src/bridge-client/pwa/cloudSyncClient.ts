@@ -35,17 +35,172 @@ const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const;
 const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
 const WAVE_MAGIC = [0x57, 0x41, 0x56, 0x45] as const;
 
-const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set([
+const BLOCKED_METADATA_HOSTNAMES: ReadonlySet<string> = new Set([
   'metadata',
   'metadata.google.internal',
   'metadata.goog',
   'instance-data',
   'instance-data.ec2.internal',
-  '169.254.169.254',
-  '169.254.170.2',
-  '100.100.100.200',
-  '192.0.0.192',
 ]);
+
+export function stripTrailingChar(value: string, charCode: number): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function normalizeHostForChecks(rawHostname: string): string {
+  let host = rawHostname.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  return stripTrailingChar(host, 0x2e);
+}
+
+function parseIpv4Octets(host: string): readonly [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number.parseInt(part, 10);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  if (a === 192 && b === 0 && c === 0 && d === 192) return true;
+  return false;
+}
+
+function parseIpv6SegmentList(segmentText: string): number[] | null {
+  if (!segmentText) return [];
+  const rawParts = segmentText.split(':');
+  const groups: number[] = [];
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const part = rawParts[i]!;
+    if (i === rawParts.length - 1 && part.includes('.')) {
+      const octets = parseIpv4Octets(part);
+      if (!octets) return null;
+      groups.push(((octets[0] << 8) | octets[1]) >>> 0, ((octets[2] << 8) | octets[3]) >>> 0);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    groups.push(Number.parseInt(part, 16));
+  }
+  return groups;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  const doubleColonIdx = host.indexOf('::');
+  if (doubleColonIdx !== -1 && host.indexOf('::', doubleColonIdx + 2) !== -1) {
+    return null;
+  }
+  if (doubleColonIdx === -1) {
+    const groups = parseIpv6SegmentList(host);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseIpv6SegmentList(host.slice(0, doubleColonIdx));
+  const right = parseIpv6SegmentList(host.slice(doubleColonIdx + 2));
+  if (!left || !right || left.length + right.length >= 8) {
+    return null;
+  }
+  const zeroFillCount = 8 - left.length - right.length;
+  return [...left, ...new Array<number>(zeroFillCount).fill(0), ...right];
+}
+
+function isBlockedIpv6Groups(g: readonly number[]): boolean {
+  const isAllZero = g.every((word) => word === 0);
+  if (isAllZero) return true;
+  // RFC 4291 link-local fe80::/10 (fe80..febf) and deprecated site-local fec0::/10
+  if ((g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xffc0) === 0xfec0) return true;
+  // AWS IPv6 IMDSv2 (fd00:ec2::254)
+  if (
+    g[0] === 0xfd00 &&
+    g[1] === 0x0ec2 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0 &&
+    g[5] === 0 &&
+    g[6] === 0 &&
+    g[7] === 0x0254
+  ) {
+    return true;
+  }
+  // NAT64 well-known / local-use prefix (64:ff9b::)
+  if (g[0] === 0x0064 && g[1] === 0xff9b) return true;
+  // 6to4 prefix (2002::/16) carrying embedded IPv4 in groups 1..2
+  if (g[0] === 0x2002) {
+    const w1 = g[1]!;
+    const w2 = g[2]!;
+    if (isBlockedIpv4Octets(w1 >> 8, w1 & 0xff, w2 >> 8, w2 & 0xff)) return true;
+  }
+  // IPv4-mapped (::ffff:w:x), IPv4-translated (::ffff:0:w:x), IPv4-compatible (::w:x)
+  const leadingFourZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0;
+  const isIpv4Mapped = leadingFourZero && g[4] === 0 && g[5] === 0xffff;
+  const isIpv4Translated = leadingFourZero && g[4] === 0xffff && g[5] === 0;
+  const isIpv4Compatible =
+    leadingFourZero && g[4] === 0 && g[5] === 0 && (g[6] !== 0 || g[7]! > 1);
+  if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible) {
+    const hi = g[6]!;
+    const lo = g[7]!;
+    if (isBlockedIpv4Octets(hi >> 8, hi & 0xff, lo >> 8, lo & 0xff)) return true;
+  }
+  return false;
+}
+
+export function isBlockedMetadataHost(rawHostname: string): boolean {
+  const host = normalizeHostForChecks(rawHostname);
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTNAMES.has(host)) return true;
+  if (host.endsWith('.metadata.google.internal') || host.endsWith('.metadata.goog')) return true;
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return isBlockedIpv4Octets(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+  const ipv6 = parseIpv6Groups(host);
+  if (ipv6) {
+    return isBlockedIpv6Groups(ipv6);
+  }
+  return false;
+}
+
+export function isLoopbackHost(rawHostname: string): boolean {
+  const host = normalizeHostForChecks(rawHostname);
+  if (host === 'localhost') return true;
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4 && ipv4[0] === 127) return true;
+  const ipv6 = parseIpv6Groups(host);
+  if (
+    ipv6 &&
+    ipv6[0] === 0 &&
+    ipv6[1] === 0 &&
+    ipv6[2] === 0 &&
+    ipv6[3] === 0 &&
+    ipv6[4] === 0 &&
+    ipv6[5] === 0 &&
+    ipv6[6] === 0 &&
+    ipv6[7] === 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isStrictCloudLoopbackHost(host: string): boolean {
+  if (host === 'localhost') return true;
+  const ipv4 = parseIpv4Octets(host);
+  return ipv4 !== null && ipv4[0] === 127 && ipv4[1] === 0 && ipv4[2] === 0 && ipv4[3] === 1;
+}
 
 export const CLOUD_SYNC_USER_MESSAGES = {
   AUTH_REQUIRED: 'Please sign in again to continue.',
@@ -425,24 +580,8 @@ export function validateCloudBaseUrl(rawUrl: string): string {
     });
   }
 
-  const host = parsed.hostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '');
-  if (
-    !host ||
-    host === '0.0.0.0' ||
-    host === '::' ||
-    BLOCKED_METADATA_HOSTS.has(host) ||
-    host.endsWith('.metadata.google.internal') ||
-    host.endsWith('.metadata.goog') ||
-    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
-    host === 'fd00:ec2::254' ||
-    host.startsWith('fe80:') ||
-    host.startsWith('64:ff9b:') ||
-    host.includes('169.254.') ||
-    host.includes('a9fe:')
-  ) {
+  const host = normalizeHostForChecks(parsed.hostname);
+  if (isBlockedMetadataHost(host)) {
     throw new CloudSyncError({
       status: 400,
       hostErrorCode: 'VALIDATION_ERROR',
@@ -452,8 +591,7 @@ export function validateCloudBaseUrl(rawUrl: string): string {
   }
 
   const isHttps = parsed.protocol === 'https:';
-  const isStrictLoopbackHttp =
-    parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost');
+  const isStrictLoopbackHttp = parsed.protocol === 'http:' && isStrictCloudLoopbackHost(host);
 
   if (!isHttps && !isStrictLoopbackHttp) {
     throw new CloudSyncError({
@@ -465,7 +603,7 @@ export function validateCloudBaseUrl(rawUrl: string): string {
   }
 
   // Normalize without trailing slash
-  const basePath = parsed.pathname.replace(/\/+$/, '');
+  const basePath = stripTrailingChar(parsed.pathname, 0x2f);
   return `${parsed.origin}${basePath}`;
 }
 
@@ -630,8 +768,8 @@ function sanitizeModelCatalogResponse(raw: unknown): CloudModelCatalog {
       : fallbackDeep;
 
   for (const m of models) {
-    if (m.id === defaultFastModel) m.isDefaultFast = true;
-    if (m.id === defaultDeepModel) m.isDefaultDeep = true;
+    m.isDefaultFast = m.id === defaultFastModel;
+    m.isDefaultDeep = m.id === defaultDeepModel;
   }
 
   const catalogVersion =
@@ -869,6 +1007,19 @@ export class CloudSyncClient {
         : Math.min(this.maxAudioBytes, DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES);
   }
 
+  hasAuthConfigured(): boolean {
+    return Boolean(this.getAuthToken || this.useCookieAuth);
+  }
+
+  async canAuthenticate(): Promise<boolean> {
+    try {
+      await this.resolveAuthHeader(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async checkHealth(signal?: AbortSignal): Promise<CloudHealthResult> {
     const startMs = nowMonotonicMs();
     let response: Response;
@@ -909,11 +1060,15 @@ export class CloudSyncClient {
   }
 
   async listServerModels(signal?: AbortSignal): Promise<CloudModelCatalog> {
-    const res = await this.optionalAuthFetch('/v1/models', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal,
-    });
+    const res = await this.fetchWithAuth(
+      '/v1/models',
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal,
+      },
+      false,
+    );
     const parsed = await this.parseJsonResponse<unknown>(res, MAX_MODEL_CATALOG_RESPONSE_BYTES);
     return sanitizeModelCatalogResponse(parsed);
   }
@@ -1239,7 +1394,7 @@ export class CloudSyncClient {
     return this.parseJsonResponse<CloudSynthesisResult>(res);
   }
 
-  private async resolveAuthHeader(): Promise<{
+  private async resolveAuthHeader(required: boolean): Promise<{
     authorization?: string;
     credentials: RequestCredentials;
   }> {
@@ -1277,6 +1432,10 @@ export class CloudSyncClient {
       return { credentials: 'include' };
     }
 
+    if (!required) {
+      return { credentials: 'omit' };
+    }
+
     throw new CloudSyncError({
       status: 401,
       hostErrorCode: 'PERMISSION_DENIED',
@@ -1285,47 +1444,7 @@ export class CloudSyncClient {
     });
   }
 
-  private async resolveOptionalAuthHeader(): Promise<{
-    authorization?: string;
-    credentials: RequestCredentials;
-  }> {
-    let rawToken: string | null = null;
-    if (this.getAuthToken) {
-      try {
-        rawToken = await this.getAuthToken();
-      } catch {
-        throw new CloudSyncError({
-          status: 401,
-          hostErrorCode: 'PERMISSION_DENIED',
-          reason: 'AUTH_REQUIRED',
-          userMessage: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
-        });
-      }
-    }
-    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
-    if (token.length > 0) {
-      if (!/^[\x21-\x7e]+$/.test(token)) {
-        throw new CloudSyncError({
-          status: 401,
-          hostErrorCode: 'PERMISSION_DENIED',
-          reason: 'AUTH_REQUIRED',
-          userMessage: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
-        });
-      }
-      return {
-        authorization: `Bearer ${token}`,
-        credentials: 'omit',
-      };
-    }
-
-    if (this.useCookieAuth) {
-      return { credentials: 'include' };
-    }
-
-    return { credentials: 'omit' };
-  }
-
-  private async optionalAuthFetch(
+  private async fetchWithAuth(
     path: string,
     init: {
       method: 'GET' | 'POST' | 'PUT';
@@ -1333,8 +1452,9 @@ export class CloudSyncClient {
       body?: BodyInit;
       signal?: AbortSignal;
     },
+    requireAuth: boolean,
   ): Promise<Response> {
-    const auth = await this.resolveOptionalAuthHeader();
+    const auth = await this.resolveAuthHeader(requireAuth);
     const headers = new Headers(init.headers);
     if (auth.authorization) {
       headers.set('Authorization', auth.authorization);
@@ -1367,7 +1487,7 @@ export class CloudSyncClient {
     return response;
   }
 
-  private async authorizedFetch(
+  private authorizedFetch(
     path: string,
     init: {
       method: 'GET' | 'POST' | 'PUT';
@@ -1376,37 +1496,7 @@ export class CloudSyncClient {
       signal?: AbortSignal;
     },
   ): Promise<Response> {
-    const auth = await this.resolveAuthHeader();
-    const headers = new Headers(init.headers);
-    if (auth.authorization) {
-      headers.set('Authorization', auth.authorization);
-    }
-
-    let response: Response;
-    try {
-      response = await this.fetchFn(`${this.baseUrl}${path}`, {
-        method: init.method,
-        headers,
-        body: init.body,
-        cache: 'no-store',
-        redirect: 'error',
-        credentials: auth.credentials,
-        signal: init.signal,
-      });
-    } catch {
-      throw new CloudSyncError({
-        status: 0,
-        hostErrorCode: 'NETWORK_ERROR',
-        reason: 'NETWORK_UNAVAILABLE',
-        userMessage: CLOUD_SYNC_USER_MESSAGES.NETWORK_UNAVAILABLE,
-      });
-    }
-
-    if (!response.ok) {
-      throw await this.mapHttpErrorResponse(response);
-    }
-
-    return response;
+    return this.fetchWithAuth(path, init, true);
   }
 
   private async parseJsonResponse<T>(

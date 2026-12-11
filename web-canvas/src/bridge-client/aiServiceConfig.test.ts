@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   fetchHostedModelCatalog,
   loadStoredServiceMode,
@@ -8,34 +8,34 @@ import {
   resolveHostedCloudBaseUrl,
   saveStoredServiceMode,
   SERVICE_MODE_STORAGE_KEY,
+  setCloudAuthTokenProvider,
 } from './aiServiceConfig';
-import { BrowserLiveHostLink } from './browserLiveHostLink';
+import { BrowserLiveHostLink, PINNED_MEET_EXTENSION_ORIGIN } from './browserLiveHostLink';
 import type { HostToWebFrame } from './hostLink';
+import type { BrowserAudioSessionCallbacks } from './live-browser/pcAudioEngine';
+import { buildAiConfigFingerprint } from './live-browser/pipelineRetry';
 import { NotebookStore } from './notebookStore';
-import { CloudSyncClient, CloudSyncError } from './pwa/cloudSyncClient';
+import {
+  CLOUD_SYNC_USER_MESSAGES,
+  CloudSyncClient,
+  CloudSyncError,
+  isBlockedMetadataHost,
+} from './pwa/cloudSyncClient';
 import {
   convertCloudMutationsToBlockDeltas,
   HostedSynthesisBridge,
 } from './pwa/hostedSynthesisBridge';
+import {
+  createCatalogJsonResponse,
+  createHealthJsonResponse,
+  createValidWavBytes,
+  makeMemoryStorage,
+} from './testCatalogFixtures';
 import type { NoteBlock } from './types';
 
-function makeMemoryStorage(): Storage {
-  const backing = new Map<string, string>();
-  return {
-    get length() {
-      return backing.size;
-    },
-    clear: () => backing.clear(),
-    getItem: (key: string) => backing.get(key) ?? null,
-    key: (index: number) => Array.from(backing.keys())[index] ?? null,
-    removeItem: (key: string) => {
-      backing.delete(key);
-    },
-    setItem: (key: string, value: string) => {
-      backing.set(key, value);
-    },
-  };
-}
+afterEach(() => {
+  setCloudAuthTokenProvider(null);
+});
 
 describe('aiServiceConfig (Hosted vs Personal Service configuration & model probing)', () => {
   it('validates hosted cloud URLs strictly (HTTPS or localhost/127.0.0.1 only)', () => {
@@ -85,16 +85,25 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     storage.setItem(SERVICE_MODE_STORAGE_KEY, JSON.stringify({ mode: 'byok' }));
     expect(loadStoredServiceMode(storage)).toBe('personal');
 
-    // Fresh user without stored mode defaults to hosted when cloudSyncAvailable=true,
-    // unless existing personal credentials are already configured
+    // Fresh user without stored mode defaults to hosted when cloudSyncAvailable=true and auth is present,
+    // and safely defaults to personal when unauthenticated or when personal credentials are already configured
     const freshStorage = makeMemoryStorage();
     expect(
       resolveEffectiveServiceMode({
         cloudSyncAvailable: true,
         hasPersonalCredentials: false,
+        hasCloudAuth: true,
         storage: freshStorage,
       }),
     ).toBe('hosted');
+    expect(
+      resolveEffectiveServiceMode({
+        cloudSyncAvailable: true,
+        hasPersonalCredentials: false,
+        hasCloudAuth: false,
+        storage: freshStorage,
+      }),
+    ).toBe('personal');
     expect(
       resolveEffectiveServiceMode({
         cloudSyncAvailable: true,
@@ -109,30 +118,7 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
       expect(String(input)).toBe('https://api.keyleaf.dev/v1/models');
       expect(init?.credentials).toBe('omit');
       expect((init?.headers as Headers | undefined)?.get('Authorization')).toBeNull();
-      return new Response(
-        JSON.stringify({
-          catalogVersion: 1,
-          updatedAt: 1765450000000,
-          defaultFastModel: 'gemini-flash-lite-latest',
-          defaultDeepModel: 'gemini-flash-lite-latest',
-          models: [
-            {
-              id: 'gemini-flash-lite-latest',
-              displayName: 'Gemini Flash Lite',
-              provider: 'gemini',
-              tier: 'fast',
-              roles: ['fast', 'deep'],
-              supportsAudio: true,
-              supportsNativeOgg: true,
-              supportsStreaming: true,
-              priority: 10,
-              isDefaultFast: true,
-              isDefaultDeep: true,
-            },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
+      return createCatalogJsonResponse();
     }) as unknown as typeof fetch;
 
     const catalog = await fetchHostedModelCatalog({
@@ -241,9 +227,7 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
   });
 
   it('routes HostedSynthesisBridge and BrowserLiveHostLink hosted mode cleanly with MODEL_NOT_ALLOWED self-heal and user_locked preservation', async () => {
-    const validWav = new Uint8Array(64);
-    validWav.set([0x52, 0x49, 0x46, 0x46], 0);
-    validWav.set([0x57, 0x41, 0x56, 0x45], 8);
+    const validWav = createValidWavBytes();
 
     const seenRoutes: string[] = [];
     const seenModels: string[] = [];
@@ -253,36 +237,10 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
       const url = new URL(String(input));
       seenRoutes.push(`${init?.method ?? 'GET'} ${url.pathname}`);
       if (url.pathname === '/v1/health') {
-        return new Response(
-          JSON.stringify({ ok: true, service: 'keyleaf-cloud-backbone', version: '1.5.0' }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        return createHealthJsonResponse();
       }
       if (url.pathname === '/v1/models') {
-        return new Response(
-          JSON.stringify({
-            catalogVersion: 1,
-            updatedAt: 1765450000000,
-            defaultFastModel: 'gemini-flash-lite-latest',
-            defaultDeepModel: 'gemini-flash-lite-latest',
-            models: [
-              {
-                id: 'gemini-flash-lite-latest',
-                displayName: 'Gemini Flash Lite',
-                provider: 'gemini',
-                tier: 'fast',
-                roles: ['fast', 'deep'],
-                supportsAudio: true,
-                supportsNativeOgg: true,
-                supportsStreaming: true,
-                priority: 10,
-                isDefaultFast: true,
-                isDefaultDeep: true,
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        return createCatalogJsonResponse({ authenticated: true, serverModeAvailable: true });
       }
       if (url.pathname === '/v1/synthesis/chunk_synthesis') {
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -464,46 +422,22 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     expect(seenRoutes).toContain('POST /v1/synthesis/ask');
   });
 
-  it('defaults BrowserLiveHostLink cloudBaseUrl mode to credentials: omit on unauthenticated GET /v1/health and GET /v1/models', async () => {
+  it('defaults BrowserLiveHostLink cloudBaseUrl mode to credentials: omit and fails testConnection closed when unauthenticated or unavailable (F-03)', async () => {
     const seenCredentials: Array<{ path: string; credentials: RequestCredentials | undefined }> = [];
+    let catalogOverrides: Record<string, unknown> = { authenticated: false, serverModeAvailable: true };
     const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       seenCredentials.push({ path: url.pathname, credentials: init?.credentials });
       if (url.pathname === '/v1/health') {
-        return new Response(
-          JSON.stringify({ ok: true, service: 'keyleaf-cloud-backbone', version: '1.5.0' }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        return createHealthJsonResponse();
       }
-      return new Response(
-        JSON.stringify({
-          catalogVersion: 1,
-          updatedAt: 1765450000000,
-          defaultFastModel: 'gemini-flash-lite-latest',
-          defaultDeepModel: 'gemini-flash-lite-latest',
-          models: [
-            {
-              id: 'gemini-flash-lite-latest',
-              displayName: 'Gemini Flash Lite',
-              provider: 'gemini',
-              tier: 'fast',
-              roles: ['fast', 'deep'],
-              supportsAudio: true,
-              supportsNativeOgg: true,
-              supportsStreaming: true,
-              priority: 10,
-              isDefaultFast: true,
-              isDefaultDeep: true,
-            },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
+      return createCatalogJsonResponse(catalogOverrides);
     }) as unknown as typeof fetch;
 
     vi.stubGlobal('fetch', fetchSpy);
     try {
       const storage = makeMemoryStorage();
+      saveStoredServiceMode('hosted', storage);
       const store = new NotebookStore();
       const hostLink = new BrowserLiveHostLink({
         store,
@@ -513,6 +447,7 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
       const frames: HostToWebFrame[] = [];
       hostLink.subscribe((frame) => frames.push(frame));
 
+      // 1. Unauthenticated hosted test uses credentials: 'omit' and reports AUTH_REQUIRED (never false-positive ok: true)
       hostLink.send({
         frame: 'intent_req',
         intentId: 'req_cors_check',
@@ -524,6 +459,9 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
       await vi.waitFor(() => {
         const reply = frames.find((f) => f.frame === 'intent_res' && f.intentId === 'req_cors_check');
         expect(reply && reply.frame === 'intent_res' && reply.ok).toBe(true);
+        const data = reply && reply.frame === 'intent_res' && reply.ok ? (reply.data as { ok: boolean; error?: string }) : null;
+        expect(data?.ok).toBe(false);
+        expect(data?.error).toBe(CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED);
       });
 
       expect(seenCredentials).toEqual(
@@ -532,6 +470,35 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
           { path: '/v1/models', credentials: 'omit' },
         ]),
       );
+
+      // 2. Registering an in-memory auth token flips hasCloudAuth() true and fails with SERVICE_UNAVAILABLE when serverModeAvailable === false
+      setCloudAuthTokenProvider(() => 'jwt-live-in-memory');
+      expect(hostLink.hasCloudAuth()).toBe(true);
+      catalogOverrides = { authenticated: true, serverModeAvailable: false };
+      const maintenanceRes = await hostLink.testEndpointForMode(
+        { config: { liveModel: 'gemini-flash-lite-latest' } },
+        'hosted',
+      );
+      expect(maintenanceRes.ok).toBe(false);
+      expect(maintenanceRes.error).toBe(CLOUD_SYNC_USER_MESSAGES.SERVICE_UNAVAILABLE);
+
+      // 3. Authenticated + serverModeAvailable: true passes cleanly
+      catalogOverrides = { authenticated: true, serverModeAvailable: true };
+      const okRes = await hostLink.testEndpointForMode(
+        { config: { liveModel: 'gemini-flash-lite-latest' } },
+        'hosted',
+      );
+      expect(okRes.ok).toBe(true);
+
+      // 4. Expired session (authenticated: false even with token) fails with AUTH_REQUIRED
+      catalogOverrides = { authenticated: false, serverModeAvailable: true };
+      const expiredRes = await hostLink.testEndpointForMode(
+        { config: { liveModel: 'gemini-flash-lite-latest' } },
+        'hosted',
+      );
+      expect(expiredRes.ok).toBe(false);
+      expect(expiredRes.error).toBe(CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED);
+
       hostLink.dispose();
     } finally {
       vi.unstubAllGlobals();
@@ -631,5 +598,325 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('blocks IPv4-mapped IPv6 and fe80::/10 metadata hosts, omits credentials over non-loopback HTTP, and probes saved vault keys via HostLink (F-06)', async () => {
+    const blockedHosts = [
+      '169.254.169.254',
+      '169.254.170.2',
+      '100.100.100.200',
+      '192.0.0.192',
+      '0.0.0.0',
+      '::',
+      'fd00:ec2::254',
+      'fe80::1',
+      'fe90::1',
+      'fea0::1',
+      'febf::1',
+      '::ffff:100.100.100.200',
+      '::ffff:6464:64c8',
+      '::ffff:192.0.0.192',
+      '::ffff:c000:c0',
+      '::ffff:0:6464:64c8',
+      'metadata.google.internal...',
+    ];
+    for (const host of blockedHosts) {
+      expect(isBlockedMetadataHost(host), `Expected blocked: ${host}`).toBe(true);
+    }
+    expect(isBlockedMetadataHost('127.0.0.1')).toBe(false);
+    expect(isBlockedMetadataHost('::1')).toBe(false);
+    expect(normalizePersonalModelsUrl('http://[::ffff:100.100.100.200]/v1')).toBeNull();
+    expect(normalizePersonalModelsUrl('http://[::ffff:192.0.0.192]/v1')).toBeNull();
+    expect(normalizePersonalModelsUrl('http://[febf::1]/v1')).toBeNull();
+    expect(normalizePersonalModelsUrl('http://[::1]:8045/v1')).toBe('http://[::1]:8045/v1/models');
+
+    // Non-loopback http:// MUST NOT transmit Authorization or CF Access secrets in cleartext
+    const capturedAuthByUrl = new Map<string, { auth: string | null; cfSecret: string | null }>();
+    const probeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = init?.headers as Headers;
+      capturedAuthByUrl.set(String(input), {
+        auth: headers.get('Authorization'),
+        cfSecret: headers.get('CF-Access-Client-Secret'),
+      });
+      return new Response(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    await probePersonalServerModels(
+      {
+        baseUrl: 'http://api.openai.com/v1',
+        apiKey: 'sk-cleartext-secret',
+        cfAccessClientId: 'cf-id',
+        cfAccessClientSecret: 'cf-cleartext-secret',
+      },
+      { fetchFn: probeFetch },
+    );
+    expect(capturedAuthByUrl.get('http://api.openai.com/v1/models')).toEqual({
+      auth: null,
+      cfSecret: null,
+    });
+
+    await probePersonalServerModels(
+      {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        apiKey: 'sk-loopback-ok',
+        cfAccessClientId: 'cf-id',
+        cfAccessClientSecret: 'cf-loopback-ok',
+      },
+      { fetchFn: probeFetch },
+    );
+    expect(capturedAuthByUrl.get('http://127.0.0.1:8045/v1/models')).toEqual({
+      auth: 'Bearer sk-loopback-ok',
+      cfSecret: 'cf-loopback-ok',
+    });
+
+    // BrowserLiveHostLink.probePersonalModels uses saved vault credentials when UI form sends redacted empty apiKey
+    vi.stubGlobal('fetch', probeFetch);
+    try {
+      const store = new NotebookStore({
+        defaultEndpoint: { baseUrl: 'https://saved-byok.example/v1' },
+        defaultSecrets: { apiKey: 'sk-saved-in-vault', cfAccessClientSecret: 'cf-saved-secret' },
+      });
+      const hostLink = new BrowserLiveHostLink({ store });
+      const savedProbe = await hostLink.probePersonalModels({
+        config: { baseUrl: 'https://saved-byok.example/v1' },
+      });
+      expect(savedProbe.ok).toBe(true);
+      expect(capturedAuthByUrl.get('https://saved-byok.example/v1/models')).toEqual({
+        auth: 'Bearer sk-saved-in-vault',
+        cfSecret: 'cf-saved-secret',
+      });
+
+      // Clearing key omits saved credential during probe
+      await hostLink.probePersonalModels({
+        config: { baseUrl: 'https://saved-byok.example/v1' },
+        writeOnlySecrets: { apiKey: null, cfAccessClientSecret: null },
+      });
+      expect(capturedAuthByUrl.get('https://saved-byok.example/v1/models')).toEqual({
+        auth: null,
+        cfSecret: null,
+      });
+      hostLink.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('includes service mode in buildAiConfigFingerprint and clears hosted circuit breakers when switching to Personal BYOK (F-02, F-08, F-09)', async () => {
+    const sampleSettings = {
+      baseUrl: 'https://my-byok.example/v1',
+      apiKey: 'sk-byok',
+      liveModel: 'gemini-flash-lite-latest',
+      consolidatorModel: 'gemini-flash-lite-latest',
+      cfAccessClientId: '',
+      cfAccessClientSecret: '',
+    };
+    expect(
+      buildAiConfigFingerprint(sampleSettings, {
+        serviceMode: 'hosted',
+        cloudBaseUrl: 'https://api.keyleaf.dev',
+      }),
+    ).not.toBe(
+      buildAiConfigFingerprint(sampleSettings, {
+        serviceMode: 'personal',
+        cloudBaseUrl: '',
+      }),
+    );
+
+    // Malformed mutations payload (null / invalid BlockType / non-string contentMd) never throws (F-08)
+    expect(
+      convertCloudMutationsToBlockDeltas('lec_1', null, {
+        existingBlocks: [],
+        nextRevision: 1,
+        nowMs: 100,
+      }),
+    ).toEqual([]);
+    expect(
+      convertCloudMutationsToBlockDeltas(
+        'lec_1',
+        [
+          {
+            type: 'insert',
+            afterBlockId: null,
+            block: {
+              id: 'blk_bad_type',
+              type: 'invalid_type' as unknown as NoteBlock['type'],
+              contentMd: 'bad',
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 0,
+              audioEndMs: 1000,
+              status: 'draft',
+            },
+          },
+          {
+            type: 'insert',
+            afterBlockId: null,
+            block: {
+              id: 'blk_bad_content',
+              type: 'paragraph',
+              contentMd: 123 as unknown as string,
+              codeLang: null,
+              calloutKind: null,
+              audioStartMs: 0,
+              audioEndMs: 1000,
+              status: 'draft',
+            },
+          },
+        ],
+        { existingBlocks: [], nextRevision: 1, nowMs: 100 },
+      ),
+    ).toEqual([]);
+
+    // Drain loop: FORBIDDEN opens permanent breaker -> 2nd chunk skipped; switching to Personal clears breaker cleanly;
+    // retryable NETWORK_UNAVAILABLE preserves hosted error message; Meet captions reach hosted transcriptHint!
+    const storage = makeMemoryStorage();
+    saveStoredServiceMode('hosted', storage);
+    const store = new NotebookStore({
+      defaultEndpoint: {
+        baseUrl: 'https://my-byok.example/v1',
+        liveModel: 'gemini-flash-lite-latest',
+        consolidatorModel: 'gemini-flash-lite-latest',
+      },
+      defaultSecrets: { apiKey: 'sk-byok' },
+    });
+    const course = store.saveCourse({ title: 'Systems', colorHex: '#2563EB' });
+
+    let hostedBehavior: 'ok' | 'forbidden' | 'network' = 'ok';
+    let hostedCalls = 0;
+    const seenTranscriptHints: Array<string | undefined> = [];
+
+    const cloudFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      hostedCalls += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      seenTranscriptHints.push(
+        typeof body['transcriptHint'] === 'string' ? body['transcriptHint'] : undefined,
+      );
+      if (hostedBehavior === 'forbidden') {
+        return new Response(JSON.stringify({ error: { code: 'FORBIDDEN' } }), { status: 403 });
+      }
+      if (hostedBehavior === 'network') {
+        throw new TypeError('offline');
+      }
+      return new Response(
+        JSON.stringify({
+          action: 'chunk_synthesis',
+          lectureId: body['lectureId'],
+          provider: 'gemini',
+          model: 'gemini-flash-lite-latest',
+          audioDeliveryMode: 'wav_passthrough',
+          verbatimTranscript: 'Hosted caption heard',
+          answerMd: null,
+          citations: [],
+          mutations: [],
+          skippedLockedBlockIds: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const byokCompleteSpy = vi.fn(async () => ({
+      rawContent: JSON.stringify({
+        verbatim_heard: 'Personal BYOK succeeded',
+        no_lecture_content: false,
+        ops: [{ op: 'append_block', type: 'paragraph', content_md: 'BYOK note after mode switch.' }],
+      }),
+      latencyMs: 50,
+    }));
+
+    let audioCb: BrowserAudioSessionCallbacks | null = null;
+    const listeners = new Map<string, (ev: unknown) => void>();
+    const fakeWindow = {
+      addEventListener: (type: string, fn: (ev: unknown) => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+      location: { search: '' },
+    } as unknown as Window;
+
+    const hostLink = new BrowserLiveHostLink({
+      store,
+      targetWindow: fakeWindow,
+      cloudSyncClient: new CloudSyncClient({
+        baseUrl: 'https://api.keyleaf.dev',
+        getAuthToken: () => 'jwt-live',
+        fetchFn: cloudFetch,
+      }),
+      serviceModeStorage: storage,
+      sleep: async () => undefined,
+      audioSessionFactory: (cb) => {
+        audioCb = cb;
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(null),
+        };
+      },
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: byokCompleteSpy,
+        consolidateDrafts: vi.fn(),
+      },
+    });
+    const frames: HostToWebFrame[] = [];
+    hostLink.subscribe((f) => frames.push(f));
+    hostLink.start();
+
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'req_start',
+      domain: 'capture',
+      op: 'capture.start',
+      payload: { courseId: course.id, title: 'Live Systems' },
+    });
+    await vi.waitFor(() => expect(audioCb).not.toBeNull());
+
+    // 1. F-09: Post Google Meet caption during hosted recording -> forwarded in transcriptHint
+    const msgHandler = listeners.get('message');
+    expect(msgHandler).toBeDefined();
+    msgHandler!({
+      origin: PINNED_MEET_EXTENSION_ORIGIN,
+      data: {
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_CAPTION_LINE',
+        line: { speaker: 'Dr. Lan', text: 'Raft elects one leader per term.', lineId: 'ln_1' },
+      },
+    });
+
+    const wav = createValidWavBytes();
+    audioCb!.onSpeechChunk({ wavBytes: wav, startMs: 0, endMs: 4000 });
+    await vi.waitFor(() => expect(hostedCalls).toBe(1));
+    expect(seenTranscriptHints[0]).toContain('[Dr. Lan]: Raft elects one leader per term.');
+
+    // 2. F-08: Retryable NETWORK_UNAVAILABLE preserves hosted cloud copy (not BYOK copy)
+    hostedBehavior = 'network';
+    audioCb!.onSpeechChunk({ wavBytes: wav, startMs: 4000, endMs: 8000 });
+    await vi.waitFor(() => {
+      const notice = frames.find(
+        (f) => f.frame === 'intent_res' && !f.ok && f.intentId.startsWith('capture_notice_'),
+      );
+      expect(notice).toBeDefined();
+      if (notice && notice.frame === 'intent_res' && !notice.ok) {
+        expect(notice.error.userMessage).toBe(CLOUD_SYNC_USER_MESSAGES.NETWORK_UNAVAILABLE);
+      }
+    });
+
+    // 3. F-08: FORBIDDEN opens permanent circuit breaker -> subsequent hosted chunk makes 0 extra HTTP calls
+    hostedBehavior = 'forbidden';
+    const callsBeforeForbidden = hostedCalls;
+    audioCb!.onSpeechChunk({ wavBytes: wav, startMs: 8000, endMs: 12000 });
+    await vi.waitFor(() => expect(hostedCalls).toBe(callsBeforeForbidden + 1));
+    audioCb!.onSpeechChunk({ wavBytes: wav, startMs: 12000, endMs: 16000 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hostedCalls).toBe(callsBeforeForbidden + 1);
+
+    // 4. F-02: Switch mode to Personal BYOK (same baseUrl/apiKey/liveModel) -> breaker clears immediately & BYOK runs!
+    saveStoredServiceMode('personal', storage);
+    audioCb!.onSpeechChunk({ wavBytes: wav, startMs: 16000, endMs: 20000 });
+    await vi.waitFor(() => expect(byokCompleteSpy).toHaveBeenCalledTimes(1));
+
+    hostLink.dispose();
   });
 });

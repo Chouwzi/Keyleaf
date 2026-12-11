@@ -1,4 +1,10 @@
-import type { BlockDelta, EndpointHealthResult, StudioPreferences } from '../hostLink';
+import type {
+  BlockDelta,
+  BlockType,
+  CalloutKind,
+  EndpointHealthResult,
+  StudioPreferences,
+} from '../hostLink';
 import type { QaCitation } from '../transport';
 import { DEFAULT_AI_MODEL, type AppSettings, type NoteBlock } from '../types';
 import {
@@ -98,9 +104,30 @@ export function convertBlocksToCloudContext(
     }));
 }
 
+const VALID_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
+  'h1',
+  'h2',
+  'h3',
+  'paragraph',
+  'bullet',
+  'numbered',
+  'callout',
+  'code',
+  'math',
+  'divider',
+  'audio_bookmark',
+]);
+
+const VALID_CALLOUT_KINDS: ReadonlySet<CalloutKind> = new Set([
+  'definition',
+  'warning',
+  'exam_tip',
+  'note',
+]);
+
 function materializeNoteBlock(
   lectureId: string,
-  payload: CloudSanitizedBlockPayload,
+  payload: CloudSanitizedBlockPayload | null | undefined,
   existing: NoteBlock | undefined,
   options: {
     nextRevision: number;
@@ -108,7 +135,12 @@ function materializeNoteBlock(
     defaultAudioStartMs: number;
     defaultAudioEndMs: number;
   },
-): NoteBlock {
+): NoteBlock | null {
+  if (!payload || typeof payload !== 'object') return null;
+  if (typeof payload.id !== 'string' || payload.id.trim().length === 0) return null;
+  if (typeof payload.type !== 'string' || !VALID_BLOCK_TYPES.has(payload.type)) return null;
+  if (typeof payload.contentMd !== 'string') return null;
+
   const safeStatus: NoteBlock['status'] =
     payload.status === 'draft' || payload.status === 'stable'
       ? payload.status
@@ -125,6 +157,15 @@ function materializeNoteBlock(
       ? payload.audioEndMs
       : Math.max(audioStartMs, existing?.audioEndMs ?? options.defaultAudioEndMs);
 
+  const safeCodeLang =
+    typeof payload.codeLang === 'string' && payload.codeLang.trim().length > 0
+      ? payload.codeLang
+      : null;
+  const safeCalloutKind: CalloutKind | null =
+    typeof payload.calloutKind === 'string' && VALID_CALLOUT_KINDS.has(payload.calloutKind)
+      ? payload.calloutKind
+      : null;
+
   return {
     id: payload.id,
     lectureId,
@@ -134,8 +175,8 @@ function materializeNoteBlock(
         : existing?.sortKey ?? '',
     type: payload.type,
     contentMd: payload.contentMd,
-    codeLang: payload.codeLang ?? null,
-    calloutKind: payload.calloutKind ?? null,
+    codeLang: safeCodeLang,
+    calloutKind: safeCalloutKind,
     audioStartMs,
     audioEndMs,
     status: safeStatus,
@@ -151,7 +192,7 @@ function materializeNoteBlock(
  */
 export function convertCloudMutationsToBlockDeltas(
   lectureId: string,
-  mutations: readonly CloudSanitizedBlockMutation[],
+  mutations: readonly CloudSanitizedBlockMutation[] | null | undefined,
   options: {
     existingBlocks: readonly NoteBlock[];
     nextRevision: number;
@@ -160,6 +201,10 @@ export function convertCloudMutationsToBlockDeltas(
     defaultAudioEndMs?: number;
   },
 ): BlockDelta[] {
+  if (!Array.isArray(mutations) || mutations.length === 0) {
+    return [];
+  }
+
   const existingById = new Map<string, NoteBlock>();
   const lockedIds = new Set<string>();
   for (const block of options.existingBlocks) {
@@ -178,13 +223,15 @@ export function convertCloudMutationsToBlockDeltas(
 
   const deltas: BlockDelta[] = [];
   for (const mutation of mutations) {
+    if (!mutation || typeof mutation !== 'object') continue;
     switch (mutation.type) {
       case 'insert': {
         if (!mutation.block || !mutation.block.id || lockedIds.has(mutation.block.id)) break;
         const block = materializeNoteBlock(lectureId, mutation.block, undefined, defaults);
+        if (!block) break;
         deltas.push({
           type: 'insert',
-          afterBlockId: mutation.afterBlockId ?? null,
+          afterBlockId: typeof mutation.afterBlockId === 'string' ? mutation.afterBlockId : null,
           block,
         });
         break;
@@ -193,6 +240,7 @@ export function convertCloudMutationsToBlockDeltas(
         if (!mutation.block || !mutation.block.id || lockedIds.has(mutation.block.id)) break;
         const existing = existingById.get(mutation.block.id);
         const block = materializeNoteBlock(lectureId, mutation.block, existing, defaults);
+        if (!block) break;
         deltas.push({
           type: 'update',
           block,
@@ -200,7 +248,7 @@ export function convertCloudMutationsToBlockDeltas(
         break;
       }
       case 'retract': {
-        if (!mutation.blockId || lockedIds.has(mutation.blockId)) break;
+        if (typeof mutation.blockId !== 'string' || !mutation.blockId || lockedIds.has(mutation.blockId)) break;
         deltas.push({
           type: 'retract',
           blockId: mutation.blockId,
@@ -209,6 +257,7 @@ export function convertCloudMutationsToBlockDeltas(
       }
       case 'replace': {
         if (
+          typeof mutation.retractedBlockId !== 'string' ||
           !mutation.retractedBlockId ||
           !mutation.replacement ||
           !mutation.replacement.id ||
@@ -224,6 +273,7 @@ export function convertCloudMutationsToBlockDeltas(
           existing,
           defaults,
         );
+        if (!replacement) break;
         deltas.push({
           type: 'replace',
           retractedBlockId: mutation.retractedBlockId,
@@ -260,12 +310,20 @@ export class HostedSynthesisBridge {
         this.client.listServerModels(signal),
       ]);
       const targetModel = candidate.liveModel.trim() || catalog.defaultFastModel || DEFAULT_AI_MODEL;
-      if (!health.ok) {
+      if (!health.ok || catalog.serverModeAvailable === false) {
         return {
           ok: false,
           latencyMs: health.latencyMs,
           model: targetModel,
           error: CLOUD_SYNC_USER_MESSAGES.SERVICE_UNAVAILABLE,
+        };
+      }
+      if (catalog.authenticated === false || !(await this.client.canAuthenticate())) {
+        return {
+          ok: false,
+          latencyMs: health.latencyMs,
+          model: targetModel,
+          error: CLOUD_SYNC_USER_MESSAGES.AUTH_REQUIRED,
         };
       }
       if (catalog.models.length > 0 && !catalog.models.some((m) => m.id === targetModel)) {
@@ -327,18 +385,31 @@ export class HostedSynthesisBridge {
     });
 
     return {
-      verbatimTranscript: result.verbatimTranscript ?? '',
+      verbatimTranscript: typeof result.verbatimTranscript === 'string' ? result.verbatimTranscript : '',
       deltas,
       model: result.model || fallbackModelUsed || model || DEFAULT_AI_MODEL,
-      skippedLockedBlockIds: result.skippedLockedBlockIds ?? [],
+      skippedLockedBlockIds: Array.isArray(result.skippedLockedBlockIds)
+        ? result.skippedLockedBlockIds
+        : [],
       fallbackModelUsed,
     };
   }
 
-  async polishLecture(input: HostedPolishInput): Promise<HostedPolishOutput> {
+  polishLecture(input: HostedPolishInput): Promise<HostedPolishOutput> {
+    return this.runDocumentReview('polish', input);
+  }
+
+  rebuildLecture(input: HostedPolishInput): Promise<HostedPolishOutput> {
+    return this.runDocumentReview('rebuild', input);
+  }
+
+  private async runDocumentReview(
+    action: 'polish' | 'rebuild',
+    input: HostedPolishInput,
+  ): Promise<HostedPolishOutput> {
     const model = input.settings.consolidatorModel.trim() || undefined;
     const { result, fallbackModelUsed } = await this.runWithModelSelfHeal(
-      'polish',
+      action,
       'deep',
       {
         lectureId: input.lectureId,
@@ -360,37 +431,9 @@ export class HostedSynthesisBridge {
     return {
       deltas,
       model: result.model || fallbackModelUsed || model || DEFAULT_AI_MODEL,
-      skippedLockedBlockIds: result.skippedLockedBlockIds ?? [],
-      fallbackModelUsed,
-    };
-  }
-
-  async rebuildLecture(input: HostedPolishInput): Promise<HostedPolishOutput> {
-    const model = input.settings.consolidatorModel.trim() || undefined;
-    const { result, fallbackModelUsed } = await this.runWithModelSelfHeal(
-      'rebuild',
-      'deep',
-      {
-        lectureId: input.lectureId,
-        model,
-        fullTranscript: input.fullTranscript,
-        courseGlossary: input.courseGlossary,
-        preferences: input.preferences,
-        existingBlocks: convertBlocksToCloudContext(input.existingBlocks),
-      },
-      input.signal,
-    );
-
-    const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
-      existingBlocks: input.existingBlocks,
-      nextRevision: input.nextRevision,
-      nowMs: this.clock(),
-    });
-
-    return {
-      deltas,
-      model: result.model || fallbackModelUsed || model || DEFAULT_AI_MODEL,
-      skippedLockedBlockIds: result.skippedLockedBlockIds ?? [],
+      skippedLockedBlockIds: Array.isArray(result.skippedLockedBlockIds)
+        ? result.skippedLockedBlockIds
+        : [],
       fallbackModelUsed,
     };
   }
@@ -421,18 +464,22 @@ export class HostedSynthesisBridge {
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
     });
-    const citations: QaCitation[] = (result.citations ?? []).map((c) => ({
-      label: c.label,
-      blockId: c.blockId ?? null,
-      audioStartMs: c.audioStartMs ?? null,
-    }));
+    const citations: QaCitation[] = (Array.isArray(result.citations) ? result.citations : [])
+      .filter((c): c is NonNullable<typeof c> => Boolean(c && typeof c === 'object' && typeof c.label === 'string'))
+      .map((c) => ({
+        label: c.label,
+        blockId: c.blockId ?? null,
+        audioStartMs: c.audioStartMs ?? null,
+      }));
 
     return {
-      answerMd: result.answerMd?.trim() ?? '',
+      answerMd: typeof result.answerMd === 'string' ? result.answerMd.trim() : '',
       citations,
       deltas,
       model: result.model || fallbackModelUsed || model || DEFAULT_AI_MODEL,
-      skippedLockedBlockIds: result.skippedLockedBlockIds ?? [],
+      skippedLockedBlockIds: Array.isArray(result.skippedLockedBlockIds)
+        ? result.skippedLockedBlockIds
+        : [],
       fallbackModelUsed,
     };
   }
