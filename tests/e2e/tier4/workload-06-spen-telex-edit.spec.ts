@@ -1,11 +1,15 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeExportResult,
-  makeHydrateState,
+  makeExportResultData,
+  makeIntentReplyOk,
   makeLecture,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { BridgeDriver } from '../helpers/bridge-driver';
 import { assertCustomControlsOnly, assertPageZeroJargon } from '../helpers/ui-audit';
@@ -55,8 +59,18 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
       status: 'draft',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: null,
+        captureState: 'IDLE',
+      }),
+      makeCaptureTelemetry({
+        lectureId: null,
+        captureState: 'IDLE',
+        elapsedMs: 0,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -64,7 +78,7 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
         blocks: [blkPara, blkMath, blkCode],
         revision: 1,
       }),
-    );
+    ]);
 
     const prose = page.locator('.ProseMirror');
     await expect(prose).toHaveAttribute('contenteditable', 'false');
@@ -76,7 +90,7 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
     const p = prose.locator('p').first();
     await p.click();
     await page.keyboard.press('End');
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     const cdp = await page.context().newCDPSession(page);
     try {
@@ -98,12 +112,12 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
       await cdp.detach().catch(() => null);
     }
 
-    let paraEditMsg = await driver.waitForOutbound('UserEditBlock');
+    let paraEditMsg = await driver.waitForIntent('notebook.editBlock');
     const editDeadline = Date.now() + 5_000;
     while (!paraEditMsg.payload.contentMd.includes('độ phức tạp') && Date.now() < editDeadline) {
       const remaining = Math.max(200, editDeadline - Date.now());
       try {
-        paraEditMsg = await driver.waitForOutbound('UserEditBlock', remaining);
+        paraEditMsg = await driver.waitForIntent('notebook.editBlock', remaining);
       } catch {
         break;
       }
@@ -117,32 +131,42 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
     expect(pText).not.toMatch(/đđ|độđộ|tạptạp/);
 
     // Lock paragraph and verify stale AI update cannot overwrite user edit
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lecture],
-        activeLectureId: lecture.id,
-        blocks: [
-          { ...blkPara, contentMd: 'độ phức tạp', status: 'user_locked', revision: 2 },
-          blkMath,
-          blkCode,
-        ],
-        revision: 2,
-      }),
-    );
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
+    await driver.injectFrame(
+      makeNotebookReset(
         {
-          type: 'update',
-          block: {
-            ...blkPara,
-            contentMd: 'Unwanted AI overwrite',
-            status: 'draft',
-            revision: 3,
-          },
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lecture],
+          activeLectureId: lecture.id,
+          blocks: [
+            { ...blkPara, contentMd: 'độ phức tạp', status: 'user_locked', revision: 2 },
+            blkMath,
+            blkCode,
+          ],
+          revision: 2,
         },
-      ]),
+        { generation: 2 },
+      ),
+    );
+    await driver.injectFrame(
+      makeNotebookDelta(
+        {
+          lectureId: lecture.id,
+          revision: 3,
+          mutations: [
+            {
+              type: 'update',
+              block: {
+                ...blkPara,
+                contentMd: 'Unwanted AI overwrite',
+                status: 'draft',
+                revision: 3,
+              },
+            },
+          ],
+        },
+        { generation: 2, revision: 3 },
+      ),
     );
     await expect(prose).toContainText('độ phức tạp');
     await expect(prose).not.toContainText('Unwanted AI overwrite');
@@ -165,7 +189,7 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
     await expect(mathDialog.locator('.katex').first()).toBeVisible();
     await mathDialog.getByRole('button', { name: /^Done$/i }).click();
 
-    const mathEditMsg = await driver.waitForOutbound('UserEditBlock');
+    const mathEditMsg = await driver.waitForIntent('notebook.editBlock');
     expect(mathEditMsg.payload.type).toBe('math');
     expect(mathEditMsg.payload.contentMd).toBe('O(n \\log n)');
 
@@ -183,15 +207,18 @@ test.describe('Tier 4 Workload 6: S Pen & Vietnamese Telex Edit Mode', () => {
     await codeArea.fill('def dfs(node):\n    return node');
     await codeDialog.getByRole('button', { name: /^Done$/i }).click();
 
-    const codeEditMsg = await driver.waitForOutbound('UserEditBlock');
+    const codeEditMsg = await driver.waitForIntent('notebook.editBlock');
     expect(codeEditMsg.payload.type).toBe('code');
     expect(codeEditMsg.payload.codeLang).toBe('python');
 
     await driver.exportNotesUi('Copy Notes');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload.mode).toBe('clipboard');
-    await driver.injectEnvelope(
-      makeExportResult({ ok: true, mode: 'clipboard', message: 'Copied' }),
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        expMsg.intentId,
+        makeExportResultData({ ok: true, mode: 'clipboard', message: 'Copied' }),
+      ),
     );
     await expect(page.getByText('Copied').first()).toBeVisible();
 

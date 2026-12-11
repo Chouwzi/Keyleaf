@@ -15,24 +15,27 @@ One canonical script (`scripts/verify.mjs`) runs the same deterministic checks l
 | Goal | Command |
 | :--- | :--- |
 | Fast diff-aware verification (default before push/PR) | `node scripts/verify.mjs` |
-| Architectural, living-doc, 5-file version lockstep, Unicode/Bidi, extension & secret lint | `node scripts/verify.mjs --harness` |
+| Architectural, living-doc, 8-file version lockstep, Unicode/Bidi, extension & secret lint | `node scripts/verify.mjs --harness` |
 | Strict `contracts/` JSON/schema validation & TS/Kotlin wire-contract parity | `node scripts/verify.mjs --contracts` |
 | Web UX audit + Chrome Extension UX/lexicon suite | `node scripts/verify.mjs --ux` |
 | ADR-001 import-direction & behavioral seam gates | `node scripts/verify.mjs --seam` |
 | Validate current Gitflow branch name (rejects `main`/`develop` unless `--allow-protected`) | `node scripts/verify.mjs --check-gitflow` |
 | Machine-readable JSON summary (combinable with any mode) | `node scripts/verify.mjs --all --json` |
-| Full Harness + Contracts + Web + Extension + E2E typecheck | `node scripts/verify.mjs --all` |
+| Full Harness + Contracts + Web + Extension + E2E typecheck + Cloud | `node scripts/verify.mjs --all` |
 | Full check including Android Gradle unit tests | `node scripts/verify.mjs --all --android` |
-| Release preflight (checks SemVer tag matches all 5 version files) | `node scripts/verify.mjs --release vX.Y.Z` |
-| Explicit surface selection | `node scripts/verify.mjs --web --ext --e2e` |
+| Cloud Backbone `bun test` + pinned TypeScript typecheck | `node scripts/verify.mjs --cloud` |
+| Desktop Rust `cargo test` + `cargo clippy` | `node scripts/verify.mjs --desktop` |
+| Apple iOS `KeyleafCore` Swift 6 tests (macOS / `macos-15` CI) | `node scripts/verify.mjs --apple` |
+| Release preflight (checks SemVer tag matches all 8 version files) | `node scripts/verify.mjs --release vX.Y.Z` |
+| Explicit surface selection | `node scripts/verify.mjs --web --ext --e2e --cloud --desktop --apple --android` |
 
 ## Interpreting Common Failures
 
 1. **Living-doc broken path check failed:**
-   - A backticked relative path inside `AGENTS.md`, `web-canvas/AGENTS.md`, `android-app/AGENTS.md`, `chrome-extension/AGENTS.md`, `tests/e2e/AGENTS.md`, `CLAUDE.md`, `README.md`, `GLOSSARY.md`, `.github/copilot-instructions.md`, `.cursor/rules/00-keyleaf-agents.mdc`, `.agents/skills/`, `docs/architecture/`, or `docs/adr/` no longer exists on disk.
+   - A backticked relative path inside `AGENTS.md`, `web-canvas/AGENTS.md`, `android-app/AGENTS.md`, `desktop-app/AGENTS.md`, `apple-app/AGENTS.md`, `cloud-backbone/AGENTS.md`, `chrome-extension/AGENTS.md`, `tests/e2e/AGENTS.md`, `CLAUDE.md`, `README.md`, `GLOSSARY.md`, `.github/copilot-instructions.md`, `.cursor/rules/00-keyleaf-agents.mdc`, `.agents/skills/`, `docs/architecture/`, or `docs/adr/` no longer exists on disk.
    - Update the documentation path or restore the missing file; never disable the check.
-2. **5-file version lockstep check failed:**
-   - The 5 version files (`contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`) drifted out of sync.
+2. **8-file version lockstep check failed:**
+   - The 8 version files (`contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`, `desktop-app/Cargo.toml`, `apple-app/Config/Version.xcconfig`, `cloud-backbone/package.json`) drifted out of sync.
    - Fix atomically with `node scripts/bump-version.mjs <X.Y.Z>`.
 3. **`uxAudit.test.ts` or `chrome-extension/extension.test.mjs` failed (`--ux`):**
    - Remove emojis, replace native `<select>`/`checkbox`/`range` with custom primitives from `web-canvas/src/ui-primitives/`, replace banned engineering jargon with plain user language, and preserve `prefers-reduced-motion`.

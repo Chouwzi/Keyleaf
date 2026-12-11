@@ -5,6 +5,8 @@ import com.keyleaf.core.model.AbnormalTerminationInfo
 import com.keyleaf.core.model.BlockDelta
 import com.keyleaf.core.model.CaptionSource
 import com.keyleaf.core.model.CaptionTelemetryPayload
+import com.keyleaf.core.model.CaptureProjection
+import com.keyleaf.core.model.CaptureSourceOption
 import com.keyleaf.core.model.CaptureTelemetryPayload
 import com.keyleaf.core.model.CasCommitStatus
 import com.keyleaf.core.model.DocumentProjection
@@ -71,6 +73,10 @@ class WebBridge(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val lastAbnormalTerminationFlow: StateFlow<AbnormalTerminationInfo?> = MutableStateFlow(null),
+    private val captureSourcesProvider: () -> List<CaptureSourceOption> = {
+        CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES
+    },
+    private val onSourceSelected: (String) -> Unit = {},
 ) {
     private val observing = AtomicBoolean(false)
     private val actorLock = Any()
@@ -156,6 +162,8 @@ class WebBridge(
         platformActions = platformActions,
         lastAbnormalTerminationProvider = { lastAbnormalTerminationFlow.value },
         emitter = emitter,
+        captureSourcesProvider = captureSourcesProvider,
+        onSourceSelected = onSourceSelected,
     )
 
     private val playbackHandler: PlaybackHostHandler = PlaybackHostHandler(
@@ -257,6 +265,12 @@ class WebBridge(
     }
 
     fun refreshPermissions() {
+        enqueueMutation {
+            captureHandler.emitCaptureReset()
+        }
+    }
+
+    fun refreshCaptureSources() {
         enqueueMutation {
             captureHandler.emitCaptureReset()
         }

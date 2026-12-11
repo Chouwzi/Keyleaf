@@ -11,6 +11,7 @@ import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAda
 import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
 import type { KotlinToWebMessage, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe } from '../living-editor';
+import { escapeMarkdownText } from '../shared/markdownText';
 import { DesktopStudioRail, extractCleanOutlineItems } from './DesktopStudioRail';
 import { computeOrganicDropletRadii, FluidSoundVisualizer } from './FluidSoundVisualizer';
 
@@ -43,7 +44,7 @@ describe('FluidSoundVisualizer, AcousticFeed, DesktopStudioRail & Summary Qualit
     vi.restoreAllMocks();
   });
 
-  it('publishes live 8-band acoustic spectrum frames and deforms 2D organic liquid contour smoothly', () => {
+  it('publishes live 8-band acoustic spectrum frames and computes 24-node 360-degree outward radial-lobe deformation', () => {
     const received: number[] = [];
     const unsub = subscribeAcousticSpectrum((frame) => {
       received.push(frame.energy);
@@ -54,30 +55,121 @@ describe('FluidSoundVisualizer, AcousticFeed, DesktopStudioRail & Summary Qualit
     expect(received[0]!).toBeGreaterThan(0.35);
     unsub();
 
-    const calmRadii = computeOrganicDropletRadii(48, [0, 0, 0, 0, 0, 0, 0, 0], 0, 1.2);
+    const baseRadius = 48;
+    const calmRadii = computeOrganicDropletRadii(baseRadius, [0, 0, 0, 0, 0, 0, 0, 0], 0, 1.2);
     const loudRadii = computeOrganicDropletRadii(
-      48,
+      baseRadius,
       [0.85, 0.8, 0.65, 0.55, 0.45, 0.3, 0.25, 0.2],
       0.72,
       1.2,
     );
+    const previewRadii = computeOrganicDropletRadii(baseRadius, [], 0.72, 1.2);
 
-    expect(calmRadii).toHaveLength(10);
-    expect(loudRadii).toHaveLength(10);
+    expect(calmRadii).toHaveLength(24);
+    expect(loudRadii).toHaveLength(24);
+    expect(previewRadii).toHaveLength(24);
+
     const avgCalm = calmRadii.reduce((a, b) => a + b, 0) / calmRadii.length;
     const avgLoud = loudRadii.reduce((a, b) => a + b, 0) / loudRadii.length;
     expect(avgLoud).toBeGreaterThan(avgCalm * 1.12);
 
+    // Genuine outward-only multi-lobe deformation (NOT uniform scaling)
+    const maxLoud = Math.max(...loudRadii);
+    const minLoud = Math.min(...loudRadii);
+    expect(maxLoud).toBeGreaterThan(baseRadius * 1.25);
+    expect(minLoud).toBeGreaterThanOrEqual(baseRadius * 0.9);
+    expect(maxLoud - minLoud).toBeGreaterThan(baseRadius * 0.18);
+
+    // Preview fallback with flat/empty bands also produces multi-lobe outward morph
+    const maxPreview = Math.max(...previewRadii);
+    const minPreview = Math.min(...previewRadii);
+    expect(maxPreview).toBeGreaterThan(baseRadius * 1.25);
+    expect(minPreview).toBeGreaterThanOrEqual(baseRadius * 0.9);
+    expect(maxPreview - minPreview).toBeGreaterThan(baseRadius * 0.18);
+
     const uniqueRounded = new Set(loudRadii.map((r) => r.toFixed(1)));
-    expect(uniqueRounded.size).toBeGreaterThanOrEqual(4);
+    expect(uniqueRounded.size).toBeGreaterThanOrEqual(8);
   });
 
-  it('renders FluidSoundVisualizer canvas cleanly in both active and idle states', () => {
+  it('renders FluidSoundVisualizer canvas cleanly and honors prefers-reduced-motion with zero RAF', () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query: string) =>
+        ({
+          matches: query.includes('prefers-reduced-motion'),
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        }) as unknown as MediaQueryList,
+    );
+
     const el = mountElement(
-      <FluidSoundVisualizer active={true} rmsDb={-18} theme="light" variant="panel" />,
+      <FluidSoundVisualizer
+        active={true}
+        rmsDb={-18}
+        theme="light"
+        variant="panel"
+        previewUntilMs={Date.now() + 3200}
+      />,
     );
     const canvas = el.querySelector('canvas[data-testid="fluid-sound-visualizer"]');
     expect(canvas).not.toBeNull();
+    expect(rafSpy).not.toHaveBeenCalled();
+  });
+
+  it('triggers click-to-preview safely on the Voice Monitor orb in DesktopStudioRail', () => {
+    const el = mountElement(
+      <DesktopStudioRail
+        theme="light"
+        activeLecture={{
+          id: 'lec_preview',
+          courseId: 'c_1',
+          title: 'Balanced Search Trees',
+          startedAt: Date.now(),
+          endedAt: null,
+          durationMs: 600_000,
+          audioPath: 'pc',
+          status: 'COMPLETED',
+        }}
+        blocks={[]}
+        audioStatus={{
+          lectureId: null,
+          captureState: 'IDLE',
+          elapsedMs: 0,
+          rmsDb: -60,
+          pendingChunks: 0,
+          isSilenced: false,
+        }}
+        playback={{
+          lectureId: null,
+          positionMs: 0,
+          durationMs: 0,
+          isPlaying: false,
+          speed: 1,
+        }}
+        liveTranscript=""
+        highlightedBlockId={null}
+        onSelectHeading={vi.fn()}
+      />,
+    );
+
+    const previewBtn = el.querySelector(
+      'button[aria-label="Preview voice monitor"]',
+    ) as HTMLButtonElement | null;
+    expect(previewBtn).not.toBeNull();
+    expect(previewBtn?.className).toContain('min-h-[44px]');
+    expect(previewBtn?.className).toContain('min-w-[44px]');
+    expect(previewBtn?.querySelector('canvas[data-testid="fluid-sound-visualizer"]')).not.toBeNull();
+
+    expect(() => {
+      act(() => {
+        previewBtn!.click();
+      });
+    }).not.toThrow();
   });
 
   it('extracts clean lecture outline headings and navigates on click in DesktopStudioRail', () => {
@@ -133,6 +225,11 @@ describe('FluidSoundVisualizer, AcousticFeed, DesktopStudioRail & Summary Qualit
     expect(outline).toHaveLength(2);
     expect(outline[0]!.title).toContain('Dạng 3: Tích vô hướng');
     expect(outline[0]!.title).not.toContain('**');
+    const fileTitle = 'Summary: lecture_01.pdf #topic &#95;';
+    const fileOutline = extractCleanOutlineItems([{ ...blocks[0]!, contentMd: escapeMarkdownText(fileTitle) }]);
+    expect(fileOutline[0]?.title).toBe(fileTitle);
+    const formattedOutline = extractCleanOutlineItems([{ ...blocks[0]!, contentMd: '## _Formatted heading_' }]);
+    expect(formattedOutline[0]?.title).toBe('Formatted heading');
 
     const onSelectHeading = vi.fn();
     const el = mountElement(

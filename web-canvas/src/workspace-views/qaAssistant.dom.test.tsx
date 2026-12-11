@@ -351,25 +351,23 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     expect(rail).not.toBeNull();
     expect(rail.textContent).toContain('Outline');
 
-    // Audio source selector is visible in LectureHeader with Microphone | Online meeting
+    // Audio source selector is visible in DesktopStudioRail Card 1 with Microphone | Meeting (aria-label="Online meeting")
     const audioSourceGroup = el.querySelector('[role="radiogroup"][aria-label="Audio source"]') as HTMLElement;
     expect(audioSourceGroup).not.toBeNull();
-    const meetingRadio = Array.from(audioSourceGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Online meeting',
+    const meetingRadio = audioSourceGroup.querySelector<HTMLButtonElement>(
+      '[role="radio"][aria-label="Online meeting"]',
     );
-    expect(meetingRadio).toBeDefined();
+    expect(meetingRadio).not.toBeNull();
     act(() => {
       meetingRadio!.click();
     });
     expect(runtime.read().capture.activeSourceId).toBe('meeting_tab');
 
-    // Switch Studio view SegmentedControl to Ask
-    const studioGroup = rail.querySelector('[role="radiogroup"][aria-label="Studio view"]') as HTMLElement;
-    expect(studioGroup).not.toBeNull();
-    const askTab = Array.from(studioGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Ask',
-    );
-    expect(askTab).toBeDefined();
+    // Switch Studio view segmented control to Ask AI (accessible name "Ask")
+    const studioTabs = rail.querySelector('[role="radiogroup"][aria-label="Studio view"]') as HTMLElement;
+    expect(studioTabs).not.toBeNull();
+    const askTab = studioTabs.querySelector<HTMLButtonElement>('[role="radio"][aria-label="Ask"]');
+    expect(askTab).not.toBeNull();
     act(() => {
       askTab!.click();
     });
@@ -460,9 +458,10 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(rail.textContent).toContain('Listening to meeting');
 
-    const askTab = Array.from(rail.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Ask',
-    );
+    const askTab = rail.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement | null;
+    expect(askTab).not.toBeNull();
     act(() => {
       askTab!.click();
     });
@@ -490,8 +489,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     expect(input.value).toBe('Explain conservation of momentum');
   });
 
-  it('opens Ask CustomDialog from LectureHeader on compact/tablet (<1280px) and submits custom question', async () => {
-    mockViewportWidth(980);
+  it('opens Ask CustomDialog from MobileFloatingDock on compact (<960px) and submits custom question', async () => {
+    mockViewportWidth(768);
     const link = new InMemoryHostLink({
       targetWindow: window,
       autoInstallHook: false,
@@ -500,15 +499,17 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     const runtime = createHostRuntime(link);
     const el = mountWithRuntime(runtime);
 
-    // Desktop rail is hidden < 1280px, Ask button is visible in LectureHeader
+    // Desktop rail is hidden < 960px, Ask button is visible in MobileFloatingDock
     expect(el.querySelector('aside[aria-label="Lecture overview"]')).toBeNull();
-    const askHeaderBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('header button')).find(
+    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
+    expect(dock).not.toBeNull();
+    const askDockBtn = Array.from(dock.querySelectorAll<HTMLButtonElement>('button')).find(
       (btn) => btn.textContent?.trim() === 'Ask',
     );
-    expect(askHeaderBtn).toBeDefined();
+    expect(askDockBtn).toBeDefined();
 
     act(() => {
-      askHeaderBtn!.click();
+      askDockBtn!.click();
     });
 
     const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;

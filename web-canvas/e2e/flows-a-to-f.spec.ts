@@ -26,7 +26,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await page.getByRole('button', { name: 'Create Course' }).click();
 
     await expect(page.getByRole('heading', { name: 'No lectures yet' })).toBeVisible();
-    await page.getByRole('button', { name: 'Start Lecture' }).click();
+    await page.getByRole('button', { name: 'Start Lecture' }).first().click();
     await expect(page.getByText('Listening quietly...')).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Binary Search & Complexity' })).toBeVisible({
       timeout: 5000,
@@ -39,9 +39,9 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await page.goto('/?demo=1');
     await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
 
-    // Inject 18 blocks into a live lecture so the scroll container overflows cleanly
+    // Inject 22 blocks into a live lecture so the scroll container overflows cleanly even on tall portrait viewports
     await page.evaluate(() => {
-      const blocks = Array.from({ length: 18 }, (_, i) => ({
+      const blocks = Array.from({ length: 22 }, (_, i) => ({
         id: `scroll_b_${i}`,
         lectureId: 'lec_scroll',
         sortKey: `a${String(i).padStart(2, '0')}`,
@@ -114,7 +114,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
       });
     });
 
-    await expect(page.getByText('Paragraph 18:')).toBeVisible();
+    await expect(page.getByText('Paragraph 22:')).toBeVisible();
 
     // Scroll to top (away from live edge)
     const initialTop = await page.evaluate(() => {
@@ -132,7 +132,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
       for (let i = 0; i < 5; i++) {
         mutations.push({
           type: 'insert',
-          afterBlockId: i === 0 ? 'scroll_b_17' : `scroll_ins_${i - 1}`,
+          afterBlockId: i === 0 ? 'scroll_b_21' : `scroll_ins_${i - 1}`,
           block: {
             id: `scroll_ins_${i}`,
             lectureId: 'lec_scroll',
@@ -542,7 +542,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     }, makeEditLectureState('lec_edit_a', 'Edit Lecture A', 'ea'));
     await expect(page.getByText('Edit Lecture A paragraph 18:')).toBeVisible();
 
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
     await page.evaluate(() => {
       const scroller = document.querySelector('.vn-canvas-scroll') as HTMLElement;
       scroller.scrollTop = 80;
@@ -555,7 +555,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(page.getByText('Edit Lecture B paragraph 18:')).toBeVisible();
 
     await page.waitForTimeout(100);
-    await page.getByRole('radio', { name: 'Read' }).click();
+    await page.getByRole('button', { name: 'Done editing' }).click();
     await expect(page.getByRole('button', { name: 'Jump to live' })).toHaveCount(0);
 
     await page.evaluate(() => {
@@ -767,14 +767,14 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await expect(player.getByRole('combobox', { name: 'Playback speed' })).toContainText('1.5x');
 
     // Switch Read -> Edit and edit Math formula via Popover
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
     await page
       .locator('[data-block-id="blk_7"]')
       .getByRole('button', { name: 'Edit math formula' })
       .click();
     await expect(page.getByText('Edit Math Formula')).toBeVisible();
     await page.getByRole('textbox', { name: 'Formula' }).fill('T(n) = O(n \\log n)');
-    await page.getByRole('button', { name: 'Done' }).click();
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
 
     // Edit Code block via Popover
     await page
@@ -785,7 +785,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     await page.getByRole('combobox', { name: 'Language' }).click();
     await page.getByRole('option', { name: 'Python' }).click();
     await page.getByRole('textbox', { name: 'Code' }).fill('def height(node):\n    return 0');
-    await page.getByRole('button', { name: 'Done' }).click();
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(page.locator('[data-block-id="blk_8"]')).toContainText('Python');
 
     // Export Popover
@@ -812,7 +812,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
   }) => {
     await page.goto('/?demo=1');
     await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
 
     // Position blk_8 near the bottom edge of the scroll viewport so ProseMirror scroll-into-view would fire if stopEvent were missing
     await page.evaluate(() => {
@@ -4035,7 +4035,6 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
       makePayload('lec_empty_other', [], 'IDLE', 'COMPLETED'),
     );
     await expect(page.getByText('Listening for speech...')).toHaveCount(0);
-    await expect(page.getByRole('radio', { name: 'Read' })).toBeVisible();
-    await expect(page.getByRole('radio', { name: 'Edit' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit notes' })).toBeVisible();
   });
 });

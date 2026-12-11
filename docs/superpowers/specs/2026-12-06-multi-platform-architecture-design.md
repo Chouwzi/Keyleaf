@@ -1,7 +1,7 @@
 # VoiceNote Multi-Platform Architecture & Phase 1A/1B/2 Design Specification
 
 **Date:** 2026-12-06  
-**Status:** Proposed (Ready for Builder Check & Approval)  
+**Status:** Implemented (Phase 1A, Phase 1B & Phase 2 Complete)  
 **Scope:** Complete cross-platform architecture and tech stack across 5 surfaces (**Windows Desktop Rust**, **Website PWA + Chrome Extension**, **Android Kotlin**, **macOS Desktop Rust**, **iOS Swift 6**), shared cloud/audio/SQLite/seam backbone, and concrete vertical-slice execution specifications for **Phase 1A (`1A.1`–`1A.4`)** on the existing repository.
 
 ---
@@ -178,3 +178,26 @@ During planning (`superpowers:writing-plans`) and implementation of each Phase 1
 - Whether `ProjectionCore` uses `useSyncExternalStore` selectors per slice or per facet hook inside `web-canvas` (provided hot 15–60 Hz telemetry never re-renders cold `WorkspaceShell` / `LivingEditor` trees).
 - Exact migration fallback code if AGP `8.13.2` / Kotlin `2.2.21` encounters metadata friction with `datastore-tink:1.3.0` (fallback allowed: `datastore:1.2.1` + 40-line `TinkAeadSerializer` with identical fail-closed Keystore AEAD and zero plaintext fallback).
 - Deferral of Candidates 5, 6 (`LivingDocumentController`), and 7 (`WorkspaceController`) to Phase 1B unless a Phase 1A PR naturally eliminates part of their plumbing.
+
+---
+
+## 8. Implementation Status & AGP 9 / Gradle 9 Compatibility Verdict
+
+### 8.1 Completed Multi-Platform Delivery (Phase 1A, Phase 1B & Phase 2)
+All surfaces specified in Sections 5–6 are implemented on `develop` over the frozen 4-frame `HostLink` v2 contract (`contracts/seam/*.schema.json` + `contracts/golden-vectors/host-link-v2.json`), unified 8-file SemVer lockstep (`1.5.0`), and fail-closed CI + `scripts/verify.mjs` gates:
+- **Shared Contracts & Harness (`contracts/`, `scripts/`, `.github/workflows/ci.yml`):** Canonical UX lexicon (`contracts/lexicon/ux-rules.json`), domain-split `HostLink` v2 schemas, golden round-trip vectors, 8-file SemVer lockstep (`contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`, `desktop-app/Cargo.toml`, `apple-app/Config/Version.xcconfig`, `cloud-backbone/package.json`), and path-filtered CI jobs wired into `"CI Gate"`.
+- **Web Canvas PWA & Chrome Extension (`web-canvas/`, `chrome-extension/`):** `HostRuntime` + `ProjectionCore` + `AndroidHostLink` / `TauriHostLink` / `WebKitHostLink` / `WorkerHostLink`, OPFS/IDB Ogg/Opus storage, bundled SQLite FTS5 persistence, `CloudSyncClient`, WebKit guardrails, and MV3 Meet caption relay.
+- **Android App (`android-app/`):** Play-Store-hardened `targetSdk = 36` Kotlin thin shell, fail-closed Tink DataStore vault, single inset seam, vendored `xiph/opus v1.5.2` JNI, 16 KB ELF alignment, `CloudBackboneClient`, Media3 `MediaSessionService`, and opt-in BLE/SCO capture.
+- **Desktop App (`desktop-app/`):** Shared Rust edition 2024 workspace (`desktop-core` + `desktop-shell` with `direct-updater` Store MSIX feature matrix), Windows WASAPI loopback, macOS Swift 6 `AudioTapBridge` (`AudioHardwareCreateProcessTap` + silent-frame TCC watchdog), Tauri v2 shell, and `.dmg`/Homebrew/MSIX/WinGet packaging.
+- **Apple iOS App (`apple-app/`):** Swift 6 `KeyleafCore` package (`HostLink` v2 golden parity, `LoopbackAssetAdapter` on `127.0.0.1/<token>/`, `OggRangeBisection`, SQLite FTS5 Vietnamese store, fail-closed `KeychainVault`) + SwiftUI `WKWebView` thin shell (`KeyleafIOS`), `ActivityKit` Live Activities, iOS 18 `ControlWidget`, and `KeyleafShareExtension`.
+- **Cloud Backbone (`cloud-backbone/`):** Supabase Postgres RLS + `SECURITY INVOKER` Op-Log CAS & server-only `FractionalIndex` rebalance migrations (`0001`, `0002`), Cloudflare Workers Paid `NoteSynthesisModule`, JWT/SSRF guards, R2 `OggS` Range gateway, and CI + `verify.mjs --cloud` fail-closed wiring.
+
+### 8.2 Android Dependency Modernization & AGP 9 / Gradle 9 Compatibility Verdict
+- **Verified Safe Upgrades (kept on AGP `8.13.2` + Gradle `8.14` + Kotlin `2.2.21` + KSP `2.2.21-2.0.5` + Room `2.8.5` + NDK `27.0.12077973`):**
+  - `kotlinx-coroutines` `1.10.2 -> 1.11.0`, `kotlinx-serialization-json` `1.9.0 -> 1.11.0`, `okhttp` `5.3.2 -> 5.4.0`, `onnxruntime` (`onnxruntime-android` + JVM `onnxruntime`) `1.24.3 -> 1.32.0`, `androidx.appcompat` `1.7.1 -> 1.8.0`, `androidx.work` `2.11.2 -> 2.12.0`, and `androidx.browser` `1.9.0 -> 1.10.0`.
+  - Verified with `:core-model:test`, all 5 Android module `testDebugUnitTest` suites, `:app:assembleDebug`, `:app:lintVitalRelease`, `:app:minifyReleaseWithR8` / `:app:assembleRelease`, and `llvm-readelf` 16 KB (`0x4000`) `PT_LOAD` ELF alignment across all 5 `lib/arm64-v8a/*.so` libraries (`libkeyleaf_opus.so`, `libonnxruntime.so`, `libonnxruntime4j_jni.so`, `libsqliteJni.so`, `libdatastore_shared_counter.so`).
+- **AGP 9.x / Gradle 9.x / Kotlin 2.5.0 / OkHttp 5.5.x Verdict — Deferred to a Dedicated Lockstep Toolchain Migration PR:**
+  1. **Gradle `9.9.3` (Dependabot PR `#7`) is incompatible with AGP `8.13.2`:** Gradle `9.6.0+` removed the internal `org.gradle.api.problems.internal.InternalProblems` API that AGP `8.13.2`'s `com.android.internal.library` requires (verified in CI run `47606121798`).
+  2. **AGP `9.5.3` (Dependabot PR `#8`) requires Gradle `>= 9.6.0` and removes legacy `org.jetbrains.kotlin.android`:** Upgrading AGP to `9.x` fails on Gradle `8.14` (`Minimum supported Gradle version is 9.6.0`, CI run `47618739232`) and requires migrating all 5 Android modules to AGP built-in Kotlin alongside KSP2 (`2.3.x`), Room `2.8.5` KSP2 schema verification, and full R8 release validation.
+  3. **`okhttp-android:5.5.1` (Dependabot PR `#24`) requires `compileSdk >= 37`:** Its `aar-metadata.properties` declares `minCompileSdk=37`, which fails `:app:checkDebugAarMetadata` on AGP `8.13.2` (maximum supported `compileSdk = 36`, CI run `47718388061`). `okhttp 5.4.0` is the latest release supporting `compileSdk = 36`.
+  4. **`kotlinx-serialization-json:1.12.0` / `1.13.0` (Dependabot PR `#24`) targets Kotlin `2.4.10` metadata:** Kotlin `2.2.21` reads Kotlin metadata up to `2.3.x` (`1.11.0` targets `kotlin-stdlib 2.3.20` and builds cleanly), whereas `1.12.0+` and `kotlin = "2.5.0"` (which emits `org.jetbrains.kotlin.android` deprecation warnings across all 5 modules on AGP `8.13.2`) belong in the coordinated AGP `9.x` + Gradle `9.6+` + `compileSdk = 37` migration PR.

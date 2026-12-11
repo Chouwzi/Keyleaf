@@ -223,6 +223,7 @@ export function LivingEditor({
   activePlaybackMs,
   highlightedBlockId,
   restoreAnchorBlockId = null,
+  headerSlot,
   onAnchorRestored,
   onSeekAudio,
   onEditBlock,
@@ -1171,6 +1172,7 @@ export function LivingEditor({
       {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
+          {headerSlot}
           <EditorEditableContext.Provider value={mode === 'edit'}>
             <EditorThemeContext.Provider value={theme}>
               <EditorContent editor={editor} />

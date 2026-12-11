@@ -27,10 +27,12 @@ export type MobileStudioControlsSheetProps = Readonly<{
   activeLecture: Lecture | null;
   isCapturing: boolean;
   editorMode: EditorMode;
+  isStarred?: boolean;
   captureSources?: readonly CaptureSourceOption[];
   activeSourceId?: string;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onToggleStarred?: (lectureId: string) => void;
   onClose: () => void;
   onChangeEditorMode: (mode: EditorMode) => void;
   onSelectSource?: (sourceId: string) => void;
@@ -45,10 +47,12 @@ export function MobileStudioControlsSheet({
   activeLecture,
   isCapturing,
   editorMode,
+  isStarred = false,
   captureSources = [],
   activeSourceId,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
+  onToggleStarred,
   onClose,
   onChangeEditorMode,
   onSelectSource,
@@ -58,6 +62,10 @@ export function MobileStudioControlsSheet({
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
+  const noteModeValue: 'read' | 'edit' = editorMode === 'edit' ? 'edit' : 'read';
+  const handleNoteModeChange = (val: 'read' | 'edit') => {
+    onChangeEditorMode(val === 'edit' ? 'edit' : 'live');
+  };
 
   return (
     <CustomDialog
@@ -67,6 +75,27 @@ export function MobileStudioControlsSheet({
       maxWidthClass="max-w-[388px]"
     >
       <div className="flex flex-col gap-4">
+        {activeLecture && onToggleStarred ? (
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Bookmark
+            </span>
+            <CustomButton
+              variant="secondary"
+              size="sm"
+              aria-pressed={isStarred}
+              onClick={() => onToggleStarred(activeLecture.id)}
+            >
+              <Icon
+                name="star"
+                size={15}
+                filled={isStarred}
+                style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
+              />
+              <span>{isStarred ? 'Starred' : 'Star lecture'}</span>
+            </CustomButton>
+          </div>
+        ) : null}
         {showSourcePicker ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -82,15 +111,15 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
-        {!isCapturing && activeLecture?.status === 'COMPLETED' ? (
+        {!isCapturing && activeLecture !== null ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
               Note Mode
             </span>
             <SegmentedControl<'read' | 'edit'>
               ariaLabel="Note mode"
-              value={editorMode === 'edit' ? 'edit' : 'read'}
-              onChange={(val) => onChangeEditorMode(val === 'edit' ? 'edit' : 'live')}
+              value={noteModeValue}
+              onChange={handleNoteModeChange}
               className="w-full"
               options={[
                 { value: 'read', label: 'Read' },

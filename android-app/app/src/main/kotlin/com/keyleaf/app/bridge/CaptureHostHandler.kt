@@ -1,10 +1,12 @@
 package com.keyleaf.app.bridge
 
+import com.keyleaf.audiocapture.audio.AudioInputDeviceSelector
 import com.keyleaf.core.model.AbnormalTerminationInfo
 import com.keyleaf.core.model.CaptureDeltaPatch
 import com.keyleaf.core.model.CaptureProjection
 import com.keyleaf.core.model.CaptureRequestPermissionsPayload
 import com.keyleaf.core.model.CaptureSelectSourcePayload
+import com.keyleaf.core.model.CaptureSourceOption
 import com.keyleaf.core.model.CaptureStartPayload
 import com.keyleaf.core.model.CaptureTelemetryPayload
 import com.keyleaf.core.model.HostDomain
@@ -33,6 +35,10 @@ internal class CaptureHostHandler(
     private val platformActions: PlatformActions,
     private val lastAbnormalTerminationProvider: () -> AbnormalTerminationInfo?,
     private val emitter: HostBridgeEmitter,
+    private val captureSourcesProvider: () -> List<CaptureSourceOption> = {
+        CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES
+    },
+    private val onSourceSelected: (String) -> Unit = {},
 ) {
     private val json = HostLinkCodec.strictJson
     private val notificationPromptedInSession = AtomicBoolean(false)
@@ -40,13 +46,28 @@ internal class CaptureHostHandler(
     @Volatile
     private var activeSourceId: String = CaptureProjection.DEFAULT_MIC_SOURCE_ID
 
+    private fun availableCaptureSources(): List<CaptureSourceOption> =
+        captureSourcesProvider().ifEmpty { CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES }
+
     fun buildProjection(): CaptureProjection {
         val status = captureController.audioStatusFlow.value
+        val sources = availableCaptureSources()
+        val activeSourcePermitted = !isBluetoothSourceId(activeSourceId) ||
+            platformActions.isBluetoothConnectGranted()
+        val resolvedActiveSourceId = if (activeSourcePermitted && sources.any { it.id == activeSourceId }) {
+            activeSourceId
+        } else {
+            if (activeSourceId != CaptureProjection.DEFAULT_MIC_SOURCE_ID) {
+                activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+                onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
+            }
+            CaptureProjection.DEFAULT_MIC_SOURCE_ID
+        }
         return CaptureProjection(
             lectureId = status.lectureId,
             captureState = status.captureState.toHostCaptureState(),
-            activeSourceId = activeSourceId,
-            captureSources = CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES,
+            activeSourceId = resolvedActiveSourceId,
+            captureSources = sources,
             pendingChunks = status.pendingChunks,
             isSilenced = status.isSilenced,
             permissions = platformActions.currentPermissions(),
@@ -116,8 +137,14 @@ internal class CaptureHostHandler(
             )
             return
         }
+        val availableSources = availableCaptureSources()
         val requestedSource = payload.sourceId?.takeIf { it.isNotBlank() }
-        if (requestedSource != null && CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES.none { it.id == requestedSource }) {
+        val targetSource = requestedSource ?: activeSourceId
+        if (isBluetoothSourceId(targetSource) && !platformActions.isBluetoothConnectGranted()) {
+            requestBluetoothConnectAndFallBack(request)
+            return
+        }
+        if (requestedSource != null && availableSources.none { it.id == requestedSource }) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
                     request.intentId,
@@ -129,6 +156,10 @@ internal class CaptureHostHandler(
         }
         if (requestedSource != null) {
             activeSourceId = requestedSource
+            onSourceSelected(requestedSource)
+        } else if (availableSources.none { it.id == activeSourceId }) {
+            activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+            onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
         }
 
         val perms = platformActions.currentPermissions()
@@ -198,7 +229,12 @@ internal class CaptureHostHandler(
 
     private fun handleSelectSource(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<CaptureSelectSourcePayload>(request.payload)
-        if (CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES.none { it.id == payload.sourceId }) {
+        if (isBluetoothSourceId(payload.sourceId) && !platformActions.isBluetoothConnectGranted()) {
+            requestBluetoothConnectAndFallBack(request)
+            return
+        }
+        val availableSources = availableCaptureSources()
+        if (availableSources.none { it.id == payload.sourceId }) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
                     request.intentId,
@@ -209,6 +245,7 @@ internal class CaptureHostHandler(
             return
         }
         activeSourceId = payload.sourceId
+        onSourceSelected(activeSourceId)
         val delta = CaptureDeltaPatch(activeSourceId = activeSourceId)
         emitter.emitStatePatch(
             StatePatchFrame(
@@ -232,5 +269,36 @@ internal class CaptureHostHandler(
         platformActions.requestPermissions(kind)
         emitCaptureReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private fun requestBluetoothConnectAndFallBack(request: IntentRequestFrame) {
+        activeSourceId = CaptureProjection.DEFAULT_MIC_SOURCE_ID
+        onSourceSelected(CaptureProjection.DEFAULT_MIC_SOURCE_ID)
+        platformActions.requestPermissions(PermissionKind.BLUETOOTH_CONNECT)
+        emitCaptureReset()
+        emitter.emitReply(
+            IntentReplyFrame.failure(
+                request.intentId,
+                HostErrorCode.PERMISSION_DENIED,
+                BLUETOOTH_PERMISSION_REQUIRED_MESSAGE,
+            ),
+        )
+    }
+
+    companion object {
+        internal const val BLUETOOTH_PERMISSION_REQUIRED_MESSAGE: String =
+            "Allow Bluetooth access to use a wireless headset. Using the built-in microphone for now."
+
+        internal fun isBluetoothSourceId(sourceId: String): Boolean {
+            val suffix = when {
+                sourceId.startsWith(AudioInputDeviceSelector.BLE_PREFIX) ->
+                    sourceId.removePrefix(AudioInputDeviceSelector.BLE_PREFIX)
+                sourceId.startsWith(AudioInputDeviceSelector.SCO_PREFIX) ->
+                    sourceId.removePrefix(AudioInputDeviceSelector.SCO_PREFIX)
+                else -> return false
+            }
+            val deviceId = suffix.toIntOrNull() ?: return false
+            return deviceId > 0 && suffix == deviceId.toString()
+        }
     }
 }

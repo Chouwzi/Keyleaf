@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "keyleaf-cloud-backbone",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  // Workers Paid plan required per ADR-003 for 30s CPU headroom during NoteSynthesisModule runs.
+  "limits": {
+    "cpu_ms": 30000
+  },
+  "r2_buckets": [
+    {
+      "binding": "R2_AUDIO",
+      "bucket_name": "keyleaf-audio-prod",
+      "preview_bucket_name": "keyleaf-audio-preview"
+    }
+  ],
+  // Non-secret public configuration only. Secrets MUST be provisioned via `wrangler secret put`
+  // or local gitignored `.dev.vars` (never committed to git).
+  "vars": {
+    "SUPABASE_ISSUER": "https://project-ref.supabase.co/auth/v1",
+    "SUPABASE_AUDIENCE": "authenticated",
+    "SUPABASE_JWKS_URL": "https://project-ref.supabase.co/auth/v1/.well-known/jwks.json",
+    "ALLOWED_ORIGINS": "https://app.keyleaf.dev,http://127.0.0.1:5173",
+    "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
+    "MAX_AUDIO_UPLOAD_BYTES": "52428800",
+    "MAX_JSON_BODY_BYTES": "1048576",
+    "MAX_SYNTHESIS_BODY_BYTES": "8388608"
+  }
+}

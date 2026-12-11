@@ -1,10 +1,15 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeAudioStatus,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
   makeNoteBlock,
+  makeNotebookReset,
+  makePlaybackReset,
+  makePlaybackTelemetry,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -13,11 +18,7 @@ import {
   assertPageZeroEmojis,
   assertPageZeroJargon,
 } from '../helpers/ui-audit';
-import {
-  makeAudioStatusEnvelope,
-  makePlaybackProgressEnvelope,
-  runGradleSerialized,
-} from '../tier4/workload-helpers';
+import { runGradleSerialized } from '../tier4/workload-helpers';
 
 test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
   test('T3-04: 3-retry dead-letter audio bookmark renders plain-language card and seeks ExoPlayer playback', async ({
@@ -47,8 +48,10 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
       status: 'stable',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -56,7 +59,7 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
         blocks: [bookmarkBlock],
         revision: 1,
       }),
-    );
+    ]);
 
     const prose = page.locator('.ProseMirror');
     await expect(prose).toContainText(APPROVED_CONTROL_TEXT.missedAudioCard);
@@ -65,20 +68,26 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
     await assertPageZeroEmojis(page);
 
     await driver.tapTimestampUi('01:26');
-    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
     expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(85_920);
     expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(86_000);
 
-    await driver.injectEnvelope(
-      makePlaybackProgressEnvelope({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 180_000,
+        isPlaying: true,
+        speed: 1.0,
+      }),
+      makePlaybackTelemetry({
         lectureId: lecture.id,
         positionMs: 85_920,
         durationMs: 180_000,
         isPlaying: true,
         speed: 1.0,
       }),
-    );
+    ]);
 
     await expect(page.getByRole('button', { name: /Pause audio/i })).toBeVisible();
     await expect(page.getByRole('slider', { name: /Audio position/i })).toBeVisible();
@@ -108,8 +117,20 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
       status: 'RECORDING',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 25_000,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -122,17 +143,17 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
             status: 'stable',
           }),
         ],
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 25_000,
-          isSilenced: false,
-        }),
       }),
-    );
+    ]);
 
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+        isSilenced: true,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 32_000,
@@ -140,7 +161,7 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
         pendingChunks: 0,
         isSilenced: true,
       }),
-    );
+    ]);
 
     const silencedBanner = page
       .locator('[role="status"], [role="alert"]')
@@ -156,11 +177,17 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
     await assertPageZeroEmojis(page);
 
     await driver.resumeLectureUi();
-    const resumeMsg = await driver.waitForOutbound('ResumeLecture');
+    const resumeMsg = await driver.waitForIntent('capture.resume');
     expect(resumeMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 36_000,
@@ -168,7 +195,7 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
         pendingChunks: 0,
         isSilenced: false,
       }),
-    );
+    ]);
 
     await expect(silencedBanner).toBeHidden();
   });

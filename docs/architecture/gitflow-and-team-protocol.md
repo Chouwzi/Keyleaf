@@ -49,7 +49,7 @@ flowchart LR
 Format: `<type>(<optional-scope>): <imperative lowercase summary>`
 
 - **Allowed types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
-- **Recommended scopes:** `web`, `editor`, `visual`, `audio`, `ai`, `android`, `ext`, `e2e`, `contracts`, `ci`, `harness`, `docs`, `release`
+- **Recommended scopes:** `web`, `editor`, `visual`, `audio`, `ai`, `android`, `desktop`, `apple`, `cloud`, `ext`, `e2e`, `contracts`, `ci`, `harness`, `docs`, `release`
 - **Examples:**
   - `feat(editor): add collapsible callout keyboard shortcut`
   - `fix(audio): prevent VAD ring buffer underflow on pause`
@@ -88,14 +88,14 @@ Format: `<type>(<optional-scope>): <imperative lowercase summary>`
    ```bash
    git fetch origin && git checkout -b release/v1.6.0 origin/develop
    ```
-2. Bump all **5 version files** (`contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`) + Android `versionCode` atomically:
+2. Bump all **8 version files** (`contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`, `desktop-app/Cargo.toml`, `apple-app/Config/Version.xcconfig`, `cloud-backbone/package.json`) + Android `versionCode` & Apple `CURRENT_PROJECT_VERSION` atomically:
    ```bash
    node scripts/bump-version.mjs 1.6.0
    node scripts/verify.mjs --release v1.6.0
    git commit -am "chore(release): prepare v1.6.0"
    git push -u origin release/v1.6.0
    ```
-3. Open PR `release/v1.6.0 -> main` (CI automatically sets `force_all = true`, running Web + Chrome Extension + Web E2E + Android Unit Tests + APK build).
+3. Open PR `release/v1.6.0 -> main` (CI automatically sets `force_all = true`, running Harness + Web + Chrome Extension + Web E2E + Android Unit Tests & APK + Desktop Rust Ubuntu/macOS + Apple iOS Swift 6 + Cloud Backbone).
 4. After 1 approval and green `CI Gate`, **Create a merge commit** into `main`.
 5. Wait for `.github/workflows/backmerge.yml` to automatically open a `backmerge/* -> develop` PR and merge it with a merge commit. Note: `.github/workflows/backmerge.yml` prefers `secrets.BACKMERGE_TOKEN` (falling back to `secrets.GITHUB_TOKEN`) for both `actions/checkout` and `GH_TOKEN`; configuring `BACKMERGE_TOKEN` ensures auto-created/updated backmerge PRs trigger `CI Gate` automatically without needing a manual close/reopen.
 6. Tag `main` with an annotated tag to trigger automated CD (`.github/workflows/release.yml`):

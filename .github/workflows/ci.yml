@@ -138,6 +138,9 @@ jobs:
       extension: ${{ steps.detect.outputs.extension }}
       e2e: ${{ steps.detect.outputs.e2e }}
       android: ${{ steps.detect.outputs.android }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+      apple: ${{ steps.detect.outputs.apple }}
+      cloud: ${{ steps.detect.outputs.cloud }}
       force_all: ${{ steps.detect.outputs.force_all }}
     steps:
       - name: Checkout repository
@@ -185,23 +188,35 @@ jobs:
           EXT="false"
           E2E="false"
           ANDROID="false"
+          DESKTOP="false"
+          APPLE="false"
+          CLOUD="false"
 
           if [ "$FORCE_ALL" = "true" ]; then
             WEB="true"
             EXT="true"
             E2E="true"
             ANDROID="true"
+            DESKTOP="true"
+            APPLE="true"
+            CLOUD="true"
           else
             echo "$CHANGED" | grep -Eq '^(web-canvas/|contracts/)' && WEB="true" || true
             echo "$CHANGED" | grep -Eq '^(chrome-extension/|contracts/|tests/e2e/fixtures/lexicon/ux-rules\.ts$)' && EXT="true" || true
             echo "$CHANGED" | grep -Eq '^(tests/e2e/|web-canvas/|contracts/|scripts/)' && E2E="true" || true
             echo "$CHANGED" | grep -Eq '^(android-app/|contracts/)' && ANDROID="true" || true
+            echo "$CHANGED" | grep -Eq '^(desktop-app/|contracts/)' && DESKTOP="true" || true
+            echo "$CHANGED" | grep -Eq '^(apple-app/|contracts/)' && APPLE="true" || true
+            echo "$CHANGED" | grep -Eq '^(cloud-backbone/|contracts/)' && CLOUD="true" || true
           fi
 
           echo "web=$WEB" >> "$GITHUB_OUTPUT"
           echo "extension=$EXT" >> "$GITHUB_OUTPUT"
           echo "e2e=$E2E" >> "$GITHUB_OUTPUT"
           echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
+          echo "desktop=$DESKTOP" >> "$GITHUB_OUTPUT"
+          echo "apple=$APPLE" >> "$GITHUB_OUTPUT"
+          echo "cloud=$CLOUD" >> "$GITHUB_OUTPUT"
           echo "force_all=$FORCE_ALL" >> "$GITHUB_OUTPUT"
 
   harness:
@@ -222,7 +237,7 @@ jobs:
         run: node scripts/verify.mjs --harness
 
       - name: Run harness & hook unit tests
-        run: node --test scripts/harness.test.mjs
+        run: node --test scripts/harness.test.mjs scripts/surface-guards.test.mjs
 
   web-canvas:
     name: Web Canvas (Typecheck, Vitest, Build)
@@ -474,6 +489,405 @@ jobs:
           done
           exit "$FAILED"
 
+  desktop-rust-ubuntu:
+    name: Desktop Rust Core (Ubuntu)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Desktop Rust workspace presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping Desktop Rust Core checks."
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          elif [ ! -f desktop-app/Cargo.toml ]; then
+            echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+            exit 1
+          else
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust stable toolchain via preinstalled rustup
+        if: steps.presence.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target directory
+        if: steps.presence.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop-app/target
+          key: cargo-ubuntu-${{ runner.os }}-${{ hashFiles('desktop-app/Cargo.lock', 'desktop-app/Cargo.toml', 'desktop-app/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-ubuntu-${{ runner.os }}-
+
+      - name: Run Desktop Rust workspace tests
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace
+
+      - name: Run Desktop Rust clippy
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings
+
+  desktop-macos:
+    name: Desktop macOS & Swift Audio Tap
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Desktop macOS & Swift Audio Tap presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_CARGO="false"
+          HAS_SHELL="false"
+          HAS_MACOS_TAP="false"
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping macOS Desktop checks."
+          else
+            if [ ! -f desktop-app/Cargo.toml ]; then
+              echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+              exit 1
+            fi
+            HAS_CARGO="true"
+            if [ -d desktop-app/crates/desktop-shell ]; then
+              if [ ! -f desktop-app/crates/desktop-shell/Cargo.toml ]; then
+                echo "::error::desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing."
+                exit 1
+              fi
+              HAS_SHELL="true"
+            fi
+            if [ -d desktop-app/macos-audio-tap ]; then
+              if [ ! -f desktop-app/macos-audio-tap/Package.swift ]; then
+                echo "::error::desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing."
+                exit 1
+              fi
+              HAS_MACOS_TAP="true"
+            fi
+          fi
+          echo "has_cargo=$HAS_CARGO" >> "$GITHUB_OUTPUT"
+          echo "has_shell=$HAS_SHELL" >> "$GITHUB_OUTPUT"
+          echo "has_macos_tap=$HAS_MACOS_TAP" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust stable toolchain via preinstalled rustup
+        if: steps.presence.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target directory
+        if: steps.presence.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop-app/target
+          key: cargo-macos-${{ runner.os }}-${{ hashFiles('desktop-app/Cargo.lock', 'desktop-app/Cargo.toml', 'desktop-app/crates/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-macos-${{ runner.os }}-
+
+      - name: Run Desktop Rust workspace tests (macOS)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace
+
+      - name: Run Desktop Rust clippy (macOS)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets -- -D warnings
+
+      - name: Verify desktop-shell --no-default-features (Store build)
+        if: steps.presence.outputs.has_shell == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-app/Cargo.toml -p desktop-shell --no-default-features
+          cargo clippy --manifest-path desktop-app/Cargo.toml -p desktop-shell --no-default-features --all-targets -- -D warnings
+
+      - name: Run macOS Swift AudioTapBridge tests
+        if: steps.presence.outputs.has_macos_tap == 'true'
+        run: swift test --package-path desktop-app/macos-audio-tap
+
+  desktop-windows:
+    name: Desktop Windows (Tauri Binary & WASAPI)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Desktop Windows & Tauri presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_CARGO="false"
+          HAS_TAURI="false"
+          if [ ! -d desktop-app ]; then
+            echo "desktop-app/ does not exist yet; skipping Windows Desktop checks."
+          else
+            if [ ! -f desktop-app/Cargo.toml ]; then
+              echo "::error::desktop-app/ exists but desktop-app/Cargo.toml is missing."
+              exit 1
+            fi
+            HAS_CARGO="true"
+            if [ -d desktop-app/src-tauri ]; then
+              if [ ! -f desktop-app/src-tauri/Cargo.toml ]; then
+                echo "::error::desktop-app/src-tauri/ exists but desktop-app/src-tauri/Cargo.toml is missing."
+                exit 1
+              fi
+              if [ ! -f desktop-app/src-tauri/tauri.conf.json ]; then
+                echo "::error::desktop-app/src-tauri/ exists but desktop-app/src-tauri/tauri.conf.json is missing."
+                exit 1
+              fi
+              HAS_TAURI="true"
+            fi
+          fi
+          echo "has_cargo=$HAS_CARGO" >> "$GITHUB_OUTPUT"
+          echo "has_tauri=$HAS_TAURI" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Bun
+        if: steps.presence.outputs.has_tauri == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        if: steps.presence.outputs.has_tauri == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
+
+      - name: Build web-canvas bundle for Tauri
+        if: steps.presence.outputs.has_tauri == 'true'
+        working-directory: web-canvas
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile --ignore-scripts
+          bun run build
+
+      - name: Set up Rust stable toolchain via preinstalled rustup
+        if: steps.presence.outputs.has_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target directories
+        if: steps.presence.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop-app/target
+            desktop-app/src-tauri/target
+          key: cargo-windows-${{ runner.os }}-${{ hashFiles('desktop-app/Cargo.lock', 'desktop-app/Cargo.toml', 'desktop-app/crates/**/Cargo.toml', 'desktop-app/src-tauri/Cargo.lock', 'desktop-app/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            cargo-windows-${{ runner.os }}-
+
+      - name: Run Desktop Rust workspace tests (Windows)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo test --manifest-path desktop-app/Cargo.toml --workspace --locked
+
+      - name: Run Desktop Rust clippy (Windows)
+        if: steps.presence.outputs.has_cargo == 'true'
+        run: cargo clippy --manifest-path desktop-app/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run Tauri desktop crate tests and clippy
+        if: steps.presence.outputs.has_tauri == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Verify Tauri desktop crate --no-default-features (Store build)
+        if: steps.presence.outputs.has_tauri == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --locked
+          cargo clippy --manifest-path desktop-app/src-tauri/Cargo.toml --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Build release keyleaf.exe and verify artifact
+        if: steps.presence.outputs.has_tauri == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path desktop-app/src-tauri/Cargo.toml --release --locked
+          BIN="desktop-app/src-tauri/target/release/keyleaf.exe"
+          if [ ! -s "$BIN" ]; then
+            echo "::error::Expected non-empty Windows binary at $BIN"
+            exit 1
+          fi
+          ls -lh "$BIN"
+
+  apple-ios:
+    name: Apple iOS Swift 6 Core & Shell
+    needs: changes
+    if: needs.changes.outputs.apple == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Apple iOS Swift 6 surface presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_CORE="false"
+          HAS_PROJECT="false"
+          if [ ! -d apple-app ]; then
+            echo "apple-app/ does not exist yet; skipping Apple iOS Swift 6 checks."
+          else
+            if [ ! -f apple-app/KeyleafCore/Package.swift ]; then
+              echo "::error::apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing."
+              exit 1
+            fi
+            HAS_CORE="true"
+            if [ -f apple-app/project.yml ]; then
+              HAS_PROJECT="true"
+            elif [ -d apple-app/KeyleafIOS ]; then
+              echo "::error::apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing."
+              exit 1
+            fi
+          fi
+          echo "has_core=$HAS_CORE" >> "$GITHUB_OUTPUT"
+          echo "has_project=$HAS_PROJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Run KeyleafCore Swift 6 tests
+        if: steps.presence.outputs.has_core == 'true'
+        run: swift test --package-path apple-app/KeyleafCore
+
+      - name: Install XcodeGen via Homebrew
+        if: steps.presence.outputs.has_project == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Generate Xcode project and build iOS Simulator app
+        if: steps.presence.outputs.has_project == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec apple-app/project.yml
+          xcodebuild build \
+            -project apple-app/KeyleafIOS.xcodeproj \
+            -scheme KeyleafIOS \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO
+
+  cloud-backbone:
+    name: Cloud Backbone (Supabase SQL & CF Workers)
+    needs: changes
+    if: needs.changes.outputs.cloud == 'true' || needs.changes.outputs.force_all == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Cloud Backbone surface presence
+        id: presence
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d cloud-backbone ]; then
+            echo "cloud-backbone/ does not exist yet; skipping Cloud Backbone checks."
+            echo "has_cloud=false" >> "$GITHUB_OUTPUT"
+          elif [ ! -f cloud-backbone/package.json ]; then
+            echo "::error::cloud-backbone/ exists but cloud-backbone/package.json is missing."
+            exit 1
+          elif [ ! -f cloud-backbone/tsconfig.json ]; then
+            echo "::error::cloud-backbone/ exists but cloud-backbone/tsconfig.json is missing."
+            exit 1
+          elif [ ! -d cloud-backbone/supabase/migrations ]; then
+            echo "::error::cloud-backbone/ exists but cloud-backbone/supabase/migrations/ is missing."
+            exit 1
+          else
+            HAS_SQL="false"
+            for sql_file in cloud-backbone/supabase/migrations/*.sql; do
+              if [ -f "$sql_file" ]; then
+                HAS_SQL="true"
+                break
+              fi
+            done
+            if [ "$HAS_SQL" != "true" ]; then
+              echo "::error::cloud-backbone/ exists but cloud-backbone/supabase/migrations/ has no .sql migration files."
+              exit 1
+            fi
+            echo "has_cloud=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Bun
+        if: steps.presence.outputs.has_cloud == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Set up Node.js
+        if: steps.presence.outputs.has_cloud == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run Cloud Backbone Bun test suite
+        if: steps.presence.outputs.has_cloud == 'true'
+        working-directory: cloud-backbone
+        run: bun test
+
+      - name: Cache Bun install cache for pinned TypeScript compiler
+        if: steps.presence.outputs.has_cloud == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web-canvas/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
+
+      - name: Install web-canvas pinned TypeScript toolchain
+        if: steps.presence.outputs.has_cloud == 'true'
+        working-directory: web-canvas
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Typecheck Cloud Backbone with pinned TypeScript
+        if: steps.presence.outputs.has_cloud == 'true'
+        run: node web-canvas/node_modules/typescript/bin/tsc -p cloud-backbone/tsconfig.json --noEmit
+
   ci-gate:
     # CRITICAL RULESET CONTRACT: NEVER rename "CI Gate" (required status check in GitHub Rulesets 28849152 & 28849153).
     name: CI Gate
@@ -485,6 +899,11 @@ jobs:
       - chrome-extension
       - web-e2e
       - android
+      - desktop-rust-ubuntu
+      - desktop-macos
+      - desktop-windows
+      - apple-ios
+      - cloud-backbone
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -499,6 +918,11 @@ jobs:
           RES_EXT: ${{ needs.chrome-extension.result }}
           RES_E2E: ${{ needs.web-e2e.result }}
           RES_ANDROID: ${{ needs.android.result }}
+          RES_DESKTOP_UBUNTU: ${{ needs.desktop-rust-ubuntu.result }}
+          RES_DESKTOP_MACOS: ${{ needs.desktop-macos.result }}
+          RES_DESKTOP_WINDOWS: ${{ needs.desktop-windows.result }}
+          RES_APPLE_IOS: ${{ needs.apple-ios.result }}
+          RES_CLOUD: ${{ needs.cloud-backbone.result }}
         run: |
           set -euo pipefail
           {
@@ -513,6 +937,11 @@ jobs:
             echo "| Chrome Extension | \`$RES_EXT\` |"
             echo "| Web E2E & Typecheck | \`$RES_E2E\` |"
             echo "| Android (Unit + APK) | \`$RES_ANDROID\` |"
+            echo "| Desktop Rust Core (Ubuntu) | \`$RES_DESKTOP_UBUNTU\` |"
+            echo "| Desktop macOS & Swift Audio Tap | \`$RES_DESKTOP_MACOS\` |"
+            echo "| Desktop Windows (Tauri Binary & WASAPI) | \`$RES_DESKTOP_WINDOWS\` |"
+            echo "| Apple iOS Swift 6 Core & Shell | \`$RES_APPLE_IOS\` |"
+            echo "| Cloud Backbone (Supabase SQL & CF Workers) | \`$RES_CLOUD\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$RES_CHANGES" != "success" ] || [ "$RES_HARNESS" != "success" ]; then
@@ -529,7 +958,12 @@ jobs:
             "web-canvas:$RES_WEB" \
             "chrome-extension:$RES_EXT" \
             "web-e2e:$RES_E2E" \
-            "android:$RES_ANDROID"; do
+            "android:$RES_ANDROID" \
+            "desktop-rust-ubuntu:$RES_DESKTOP_UBUNTU" \
+            "desktop-macos:$RES_DESKTOP_MACOS" \
+            "desktop-windows:$RES_DESKTOP_WINDOWS" \
+            "apple-ios:$RES_APPLE_IOS" \
+            "cloud-backbone:$RES_CLOUD"; do
             name="${pair%%:*}"
             res="${pair##*:}"
             if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then

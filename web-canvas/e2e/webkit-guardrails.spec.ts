@@ -66,7 +66,7 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
       page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' }),
     ).toBeVisible();
 
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
 
     const targetPara = page.locator('[data-block-id="blk_2"] .vn-block-content p');
     await targetPara.click();

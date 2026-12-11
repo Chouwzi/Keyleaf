@@ -43,8 +43,11 @@ class SileroOpusAudioEngine(
     private val telemetryIntervalMs: Long = DEFAULT_TELEMETRY_INTERVAL_MS,
 ) : LectureAudioEngine {
 
-    constructor(context: Context) : this(
-        inputSourceFactory = { AndroidMicSource(context.applicationContext) },
+    constructor(
+        context: Context,
+        preferredSourceIdProvider: () -> String? = { com.keyleaf.audiocapture.audio.AudioInputDeviceSelector.DEFAULT_SOURCE_ID },
+    ) : this(
+        inputSourceFactory = { AndroidMicSource(context.applicationContext, preferredSourceIdProvider = preferredSourceIdProvider) },
         vadEngineFactory = { OnnxSileroVadEngine.fromAssets(context.applicationContext) },
         opusEncoderFactory = { JniOpusFrameEncoder() },
     )

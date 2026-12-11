@@ -29,6 +29,9 @@ const REQUIRED_AGENT_FILES = [
   'android-app/AGENTS.md',
   'chrome-extension/AGENTS.md',
   'tests/e2e/AGENTS.md',
+  'desktop-app/AGENTS.md',
+  'apple-app/AGENTS.md',
+  'cloud-backbone/AGENTS.md',
   '.agents/hooks.json',
 ];
 
@@ -42,6 +45,9 @@ const AGENT_DOCS_TO_LINT = [
   'android-app/AGENTS.md',
   'chrome-extension/AGENTS.md',
   'tests/e2e/AGENTS.md',
+  'desktop-app/AGENTS.md',
+  'apple-app/AGENTS.md',
+  'cloud-backbone/AGENTS.md',
   '.cursor/rules/00-keyleaf-agents.mdc',
   '.github/copilot-instructions.md',
   '.github/PULL_REQUEST_TEMPLATE.md',
@@ -64,6 +70,8 @@ const KNOWN_GENERATED_PATHS = new Set([
   'android-app/app/src/main/assets/web',
   'android-app/audio-capture/src/main/cpp/third_party/opus',
   'android-app/local.properties',
+  'apple-app/KeyleafIOS.xcodeproj',
+  'apple-app/KeyleafIOS.xcodeproj/',
 ]);
 
 const SKIP_SECRET_SCAN_PREFIXES = [
@@ -162,6 +170,9 @@ function parseArgs(argv) {
     ext: false,
     e2e: false,
     android: false,
+    desktop: false,
+    apple: false,
+    cloud: false,
     ux: false,
     seam: false,
     json: false,
@@ -178,6 +189,9 @@ function parseArgs(argv) {
     else if (arg === '--ext' || arg === '--extension') opts.ext = true;
     else if (arg === '--e2e') opts.e2e = true;
     else if (arg === '--android') opts.android = true;
+    else if (arg === '--desktop') opts.desktop = true;
+    else if (arg === '--apple') opts.apple = true;
+    else if (arg === '--cloud') opts.cloud = true;
     else if (arg === '--ux') opts.ux = true;
     else if (arg === '--seam') opts.seam = true;
     else if (arg === '--json') opts.json = true;
@@ -195,12 +209,15 @@ Usage:
   node scripts/verify.mjs --contracts               Validate contracts/** JSON, manifest, schemas & wire parity
   node scripts/verify.mjs --ux                      Run Web Canvas UX audit + Chrome Extension MV3 tests
   node scripts/verify.mjs --seam                    Run ADR-001 Seam Gates (liveStreamCoverage.test.ts)
-  node scripts/verify.mjs --all                     Harness + Contracts + Web + Extension + E2E typecheck
+  node scripts/verify.mjs --all                     Harness + Contracts + Web + Extension + E2E typecheck + Cloud
   node scripts/verify.mjs --all --android           Include Android Gradle unit tests (with OPUS preflight)
+  node scripts/verify.mjs --desktop                 Run Desktop Rust cargo test + clippy (when desktop-app/Cargo.toml exists)
+  node scripts/verify.mjs --apple                   Run Apple Swift package tests (on macOS with swift installed)
+  node scripts/verify.mjs --cloud                   Run Cloud Backbone bun test + pinned tsc typecheck
   node scripts/verify.mjs --release vX.Y.Z          Validate SemVer tag & ${VERSION_FILES.length}-file version lockstep
   node scripts/verify.mjs --check-gitflow           Validate active branch (rejects main/develop unless --allow-protected)
   node scripts/verify.mjs --json                    Emit machine-readable JSON summary on stdout
-  node scripts/verify.mjs --web --ext --e2e --android`);
+  node scripts/verify.mjs --web --ext --e2e --android --desktop --apple --cloud`);
       process.exit(0);
     } else {
       const wantJson = argv.includes('--json');
@@ -347,6 +364,9 @@ export function extractBacktickedRepoPaths(markdownContent) {
     'web-canvas/',
     'android-app/',
     'chrome-extension/',
+    'desktop-app/',
+    'apple-app/',
+    'cloud-backbone/',
     'tests/',
     'scripts/',
     'docs/',
@@ -483,8 +503,330 @@ export function validateHooksJson(hooksObj, agentsDir) {
   return failures;
 }
 
+const ALLOWED_ENV_JSON_KEYS = new Set(['install', 'terminals']);
+const ALLOWED_ENV_SCRIPT_RUNNERS = new Set(['bash', 'sh', 'node']);
+const SHELL_ARG_FLAGS = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
+const NODE_INLINE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+const NODE_INLINE_PREFIXES = ['-e=', '--eval=', '-p=', '--print='];
+const NODE_ARG_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '-C',
+  '--conditions',
+  '--env-file',
+  '--env-file-if-exists',
+  '--input-type',
+]);
+
+function isLexicallyInsideDir(targetPath, baseDir) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isSameOrInsideDir(targetPath, baseDir) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function findNearestExistingPath(candidatePath) {
+  let current = path.resolve(candidatePath);
+  for (;;) {
+    try {
+      fs.lstatSync(current);
+      return current;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return null;
+      const parent = path.dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+  }
+}
+
+function isContainedInDir(targetPath, baseDir) {
+  if (!isLexicallyInsideDir(targetPath, baseDir)) {
+    return false;
+  }
+  const resolvedBase = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : path.resolve(baseDir);
+  const nearest = findNearestExistingPath(targetPath);
+  if (!nearest) return false;
+  try {
+    const resolvedNearest = fs.realpathSync(nearest);
+    if (path.resolve(nearest) === path.resolve(targetPath)) {
+      return isLexicallyInsideDir(resolvedNearest, resolvedBase);
+    }
+    return isSameOrInsideDir(resolvedNearest, resolvedBase);
+  } catch {
+    return false;
+  }
+}
+
+function flushToken(tokens, state) {
+  if (!state.hasToken) return;
+  tokens.push(state.current);
+  state.current = '';
+  state.hasToken = false;
+}
+
+function consumeQuotedChar(state, ch) {
+  if (state.quote === '\'') {
+    if (ch === '\'') state.quote = '';
+    else state.current += ch;
+    return;
+  }
+  if (state.escaped) {
+    state.current += ch === '"' || ch === '\\' ? ch : `\\${ch}`;
+    state.escaped = false;
+    return;
+  }
+  if (ch === '\\') {
+    state.escaped = true;
+    return;
+  }
+  if (ch === '"') {
+    state.quote = '';
+    return;
+  }
+  state.current += ch;
+}
+
+function consumeCommandChar(tokens, state, ch) {
+  if (state.quote) {
+    consumeQuotedChar(state, ch);
+    return;
+  }
+  if (state.escaped) {
+    state.current += ch;
+    state.hasToken = true;
+    state.escaped = false;
+    return;
+  }
+  if (ch === '\\') {
+    state.escaped = true;
+    state.hasToken = true;
+    return;
+  }
+  if (ch === '\'' || ch === '"') {
+    state.quote = ch;
+    state.hasToken = true;
+    return;
+  }
+  if (/\s/.test(ch)) {
+    flushToken(tokens, state);
+    return;
+  }
+  state.current += ch;
+  state.hasToken = true;
+}
+
+function tokenizeSimpleCommand(cmd) {
+  const tokens = [];
+  const state = { current: '', quote: '', hasToken: false, escaped: false };
+  for (const ch of cmd) {
+    consumeCommandChar(tokens, state, ch);
+  }
+  if (state.quote) return null;
+  if (state.escaped) state.current += '\\';
+  flushToken(tokens, state);
+  return tokens;
+}
+
+function isShellInlineFlag(token) {
+  return /^-[a-zA-Z]+$/.test(token) && (token.includes('c') || token.includes('s'));
+}
+
+function countShellFlagArgs(token) {
+  if (SHELL_ARG_FLAGS.has(token)) return 1;
+  if (token.length < 2 || (token[0] !== '-' && token[0] !== '+')) return 0;
+  const body = token.slice(1);
+  if (!/^[a-zA-Z]+$/.test(body)) return 0;
+  let count = 0;
+  for (const ch of body) {
+    if (ch === 'o' || ch === 'O') count += 1;
+  }
+  return count;
+}
+
+function isNodeInlineFlag(token) {
+  if (NODE_INLINE_FLAGS.has(token)) return true;
+  if (NODE_INLINE_PREFIXES.some((prefix) => token.startsWith(prefix))) return true;
+  return /^-[a-zA-Z]+$/.test(token) && (token.includes('e') || token.includes('p'));
+}
+
+function classifyRunnerToken(isShell, token) {
+  if (token === '--') return { kind: 'end', skip: 0 };
+  if (isShell) {
+    if (isShellInlineFlag(token)) return { kind: 'inline', skip: 0 };
+    const argCount = countShellFlagArgs(token);
+    if (argCount > 0) return { kind: 'skip', skip: argCount };
+    return { kind: token.startsWith('-') || token.startsWith('+') ? 'skip' : 'script', skip: 0 };
+  }
+  if (isNodeInlineFlag(token)) return { kind: 'inline', skip: 0 };
+  if (NODE_ARG_FLAGS.has(token)) return { kind: 'skip', skip: 1 };
+  return { kind: token.startsWith('-') ? 'skip' : 'script', skip: 0 };
+}
+
+export function extractEnvironmentScriptRef(installCmd) {
+  if (typeof installCmd !== 'string') return null;
+  const parts = tokenizeSimpleCommand(installCmd.trim());
+  if (!parts || parts.length < 2 || !ALLOWED_ENV_SCRIPT_RUNNERS.has(parts[0])) {
+    return null;
+  }
+  const runner = parts[0];
+  const isShell = runner === 'bash' || runner === 'sh';
+  for (let i = 1; i < parts.length; i += 1) {
+    const step = classifyRunnerToken(isShell, parts[i]);
+    switch (step.kind) {
+      case 'end':
+        return i + 1 < parts.length ? { runner, scriptRel: parts[i + 1] } : null;
+      case 'inline':
+        return null;
+      case 'script':
+        return { runner, scriptRel: parts[i] };
+      default:
+        i += step.skip;
+        break;
+    }
+  }
+  return null;
+}
+
+export function resolveEnvInstallScriptRel(repoRoot) {
+  const envJsonPath = path.join(repoRoot, '.agents', 'environment.json');
+  if (!fs.existsSync(envJsonPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(envJsonPath, 'utf8'));
+    const ref = extractEnvironmentScriptRef(parsed?.install);
+    if (!ref) return null;
+    const absRef = path.resolve(repoRoot, ref.scriptRel);
+    if (!isContainedInDir(absRef, repoRoot)) return null;
+    if (!fs.existsSync(absRef) || !fs.statSync(absRef).isFile()) return null;
+    return path.relative(repoRoot, absRef).replaceAll('\\', '/');
+  } catch {
+    return null;
+  }
+}
+
+function validateEnvironmentTerminals(terminals) {
+  if (!Array.isArray(terminals)) {
+    return ['.agents/environment.json "terminals" must be an array when present'];
+  }
+  const failures = [];
+  for (let i = 0; i < terminals.length; i += 1) {
+    const entry = terminals[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      failures.push(`.agents/environment.json terminals[${i}] must be an object`);
+      continue;
+    }
+    if (typeof entry.name !== 'string' || entry.name.trim().length === 0) {
+      failures.push(`.agents/environment.json terminals[${i}].name must be a non-empty string`);
+    }
+    if (typeof entry.command !== 'string' || entry.command.trim().length === 0) {
+      failures.push(`.agents/environment.json terminals[${i}].command must be a non-empty string`);
+    } else if (/[\r\n]/.test(entry.command)) {
+      failures.push(`.agents/environment.json terminals[${i}].command must be a single line`);
+    }
+  }
+  return failures;
+}
+
+function checkBashFileSyntax(scriptAbs, scriptRel) {
+  let bashBin = '';
+  if (fs.existsSync('/bin/bash')) {
+    bashBin = '/bin/bash';
+  } else if (fs.existsSync('/usr/bin/bash')) {
+    bashBin = '/usr/bin/bash';
+  } else {
+    return [];
+  }
+  const res = spawnSync(bashBin, ['-n', '--', scriptAbs], {
+    encoding: 'utf8',
+    env: { PATH: '/usr/bin:/bin' },
+  });
+  if (res.error) {
+    if (res.error.code === 'ENOENT') return [];
+    return [`.agents/environment.json bash -n failed to execute on ${scriptRel}: ${res.error.message}`];
+  }
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || '').trim();
+    return [`.agents/environment.json bash syntax error in ${scriptRel}: ${detail}`];
+  }
+  return [];
+}
+
+function validateEnvironmentScript(installCmd, repoRoot, checkBashSyntax) {
+  if (tokenizeSimpleCommand(installCmd.trim()) === null) {
+    return ['.agents/environment.json "install" command has unbalanced quotes'];
+  }
+  const ref = extractEnvironmentScriptRef(installCmd);
+  if (!ref) return [];
+  const { runner, scriptRel } = ref;
+  const scriptAbs = path.resolve(repoRoot, scriptRel);
+  if (!isContainedInDir(scriptAbs, repoRoot)) {
+    return [`.agents/environment.json install script escapes repository root: ${scriptRel}`];
+  }
+  if (!fs.existsSync(scriptAbs) || !fs.statSync(scriptAbs).isFile()) {
+    return [`.agents/environment.json references missing install script: ${scriptRel}`];
+  }
+  if (!checkBashSyntax || runner !== 'bash') return [];
+  return checkBashFileSyntax(scriptAbs, scriptRel);
+}
+
+export function validateEnvironmentJson(envObj, repoRoot, options = {}) {
+  const checkBashSyntax = options.checkBashSyntax ?? process.platform !== 'win32';
+  const failures = [];
+  if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) {
+    return ['.agents/environment.json root must be a JSON object'];
+  }
+  for (const key of Object.keys(envObj)) {
+    if (!ALLOWED_ENV_JSON_KEYS.has(key)) {
+      failures.push(`.agents/environment.json contains unknown top-level key "${key}"`);
+    }
+  }
+  if (typeof envObj.install !== 'string' || envObj.install.trim().length === 0) {
+    failures.push('.agents/environment.json must declare a non-empty string "install" command');
+  } else if (/[\r\n]/.test(envObj.install)) {
+    failures.push('.agents/environment.json "install" command must be a single line');
+  } else {
+    failures.push(...validateEnvironmentScript(envObj.install, repoRoot, checkBashSyntax));
+  }
+  if (envObj.terminals !== undefined) {
+    failures.push(...validateEnvironmentTerminals(envObj.terminals));
+  }
+  return failures;
+}
+
+function runEnvironmentJsonAudit(reporter) {
+  const t0 = Date.now();
+  const failures = [];
+  const envJsonPath = path.join(REPO_ROOT, '.agents', 'environment.json');
+  const exists = fs.existsSync(envJsonPath);
+  if (exists) {
+    try {
+      const envObj = JSON.parse(fs.readFileSync(envJsonPath, 'utf8'));
+      failures.push(...validateEnvironmentJson(envObj, REPO_ROOT));
+    } catch (err) {
+      failures.push(`Invalid JSON in .agents/environment.json: ${err.message}`);
+    }
+  }
+  const durationMs = Date.now() - t0;
+  if (failures.length === 0) {
+    const msg = exists
+      ? '.agents/environment.json schema and install script verified'
+      : '.agents/environment.json absent (optional)';
+    reporter.log(`[PASS] ${msg}`);
+    reporter.record({ name: 'harness:environment-json', status: 'pass', durationMs, message: msg });
+    return true;
+  }
+  for (const f of failures) reporter.error(`[FAIL] ${f}`);
+  reporter.record({ name: 'harness:environment-json', status: 'fail', durationMs, details: failures });
+  return false;
+}
+
 export function isAgentInstructionFile(rel) {
-  const norm = rel.replace(/\\/g, '/');
+  const norm = rel.replaceAll('\\', '/');
   if (
     norm === 'AGENTS.md' ||
     norm.endsWith('/AGENTS.md') ||
@@ -493,7 +835,8 @@ export function isAgentInstructionFile(rel) {
     norm === 'GEMINI.md' ||
     norm.endsWith('/GEMINI.md') ||
     norm === 'README.md' ||
-    norm === 'GLOSSARY.md'
+    norm === 'GLOSSARY.md' ||
+    norm === 'scripts/setup-cloud-env.sh'
   ) {
     return true;
   }
@@ -986,6 +1329,11 @@ function runHarnessAudit(releaseTag, reporter) {
     }
   }
 
+  // 4b. Cloud agent .agents/environment.json schema and install script syntax validation
+  if (!runEnvironmentJsonAudit(reporter)) {
+    allOk = false;
+  }
+
   // 5. Tracked files hygiene (secrets, forbidden files, conflict markers) + hidden-Unicode/Bidi prompt-injection scan
   {
     const t0 = Date.now();
@@ -994,11 +1342,15 @@ function runHarnessAudit(releaseTag, reporter) {
     const trackedRaw = runGit(['ls-files']);
     const trackedFiles = trackedRaw ? trackedRaw.split(/\r?\n/).filter(Boolean) : [];
     const unicodeTargets = new Set(trackedFiles.filter(isAgentInstructionFile));
-    // Also include living docs on disk in case newly created before git add
+    // Also include living docs and any .agents/environment.json install script on disk
     for (const docRel of AGENT_DOCS_TO_LINT) {
       if (fs.existsSync(path.join(REPO_ROOT, docRel))) {
         unicodeTargets.add(docRel);
       }
+    }
+    const envScriptRel = resolveEnvInstallScriptRel(REPO_ROOT);
+    if (envScriptRel) {
+      unicodeTargets.add(envScriptRel);
     }
 
     let scannedTextFiles = 0;
@@ -1269,6 +1621,239 @@ function runAndroidPreflight(reporter) {
   return true;
 }
 
+function recordSurfaceStatus(reporter, name, status, message) {
+  if (status === 'fail') {
+    reporter.error(`[FAIL] ${message}`);
+    reporter.record({ name, status: 'fail', durationMs: 0, exitCode: 1, message });
+    return false;
+  }
+  reporter.warn(`[WARN] ${message}`);
+  reporter.record({ name, status: 'warn', durationMs: 0, message });
+  return true;
+}
+
+function resolveCargoCommand() {
+  const cargoExe = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const homeCargo = path.join(os.homedir(), '.cargo', 'bin', cargoExe);
+  if (fs.existsSync(homeCargo)) return homeCargo;
+  return 'cargo';
+}
+
+export function runDesktopChecks(reporter, repoRoot = REPO_ROOT) {
+  const desktopDir = path.join(repoRoot, 'desktop-app');
+  if (!fs.existsSync(desktopDir)) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'warn',
+      'desktop-app/ directory not present yet; skipping Desktop Rust checks.',
+    );
+  }
+
+  if (!fs.existsSync(path.join(desktopDir, 'Cargo.toml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'fail',
+      'desktop-app/ exists but desktop-app/Cargo.toml is missing.',
+    );
+  }
+
+  const desktopShellDir = path.join(desktopDir, 'crates', 'desktop-shell');
+  if (fs.existsSync(desktopShellDir) && !fs.existsSync(path.join(desktopShellDir, 'Cargo.toml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:rust',
+      'fail',
+      'desktop-app/crates/desktop-shell/ exists but desktop-app/crates/desktop-shell/Cargo.toml is missing.',
+    );
+  }
+
+  const macosTapDir = path.join(desktopDir, 'macos-audio-tap');
+  if (fs.existsSync(macosTapDir) && !fs.existsSync(path.join(macosTapDir, 'Package.swift'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'desktop:macos-tap',
+      'fail',
+      'desktop-app/macos-audio-tap/ exists but desktop-app/macos-audio-tap/Package.swift is missing.',
+    );
+  }
+
+  const cargoCmd = resolveCargoCommand();
+  let ok = true;
+  ok =
+    runStep(
+      'Desktop Rust: Cargo Test',
+      'desktop:cargo-test',
+      cargoCmd,
+      ['test', '--manifest-path', 'desktop-app/Cargo.toml', '--workspace'],
+      repoRoot,
+      reporter,
+    ) && ok;
+  ok =
+    runStep(
+      'Desktop Rust: Cargo Clippy',
+      'desktop:cargo-clippy',
+      cargoCmd,
+      ['clippy', '--manifest-path', 'desktop-app/Cargo.toml', '--all-targets', '--', '-D', 'warnings'],
+      repoRoot,
+      reporter,
+    ) && ok;
+  return ok;
+}
+
+export function runAppleChecks(reporter, repoRoot = REPO_ROOT, platform = process.platform) {
+  const appleDir = path.join(repoRoot, 'apple-app');
+  if (!fs.existsSync(appleDir)) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'apple-app/ directory not present yet; skipping Apple Swift checks.',
+    );
+  }
+
+  if (!fs.existsSync(path.join(appleDir, 'KeyleafCore', 'Package.swift'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'fail',
+      'apple-app/ exists but apple-app/KeyleafCore/Package.swift is missing.',
+    );
+  }
+
+  if (fs.existsSync(path.join(appleDir, 'KeyleafIOS')) && !fs.existsSync(path.join(appleDir, 'project.yml'))) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:project-spec',
+      'fail',
+      'apple-app/KeyleafIOS/ exists but apple-app/project.yml is missing.',
+    );
+  }
+
+  if (platform !== 'darwin') {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      `Apple Swift checks require macOS (current host: ${platform}); skipping local swift test (verified on macos-15 CI).`,
+    );
+  }
+
+  if (!fs.existsSync('/usr/bin/swift')) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'Swift toolchain is not installed on this host; skipping local swift test.',
+    );
+  }
+
+  const probe = spawnSync('/usr/bin/swift', ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  if (probe.error || probe.status !== 0) {
+    return recordSurfaceStatus(
+      reporter,
+      'apple:swift-test',
+      'warn',
+      'Swift toolchain is not installed on this host; skipping local swift test.',
+    );
+  }
+
+  return runStep(
+    'Apple iOS Core: Swift Test',
+    'apple:swift-test',
+    '/usr/bin/swift',
+    ['test', '--package-path', 'apple-app/KeyleafCore'],
+    repoRoot,
+    reporter,
+  );
+}
+
+export function runCloudChecks(reporter, repoRoot = REPO_ROOT) {
+  const cloudDir = path.join(repoRoot, 'cloud-backbone');
+  if (!fs.existsSync(cloudDir)) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'warn',
+      'cloud-backbone/ directory not present yet; skipping Cloud Backbone checks.',
+    );
+  }
+
+  const pkgPath = path.join(cloudDir, 'package.json');
+  if (!fs.existsSync(pkgPath) || !fs.statSync(pkgPath).isFile()) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/package.json is missing.',
+    );
+  }
+
+  const tsconfigPath = path.join(cloudDir, 'tsconfig.json');
+  if (!fs.existsSync(tsconfigPath) || !fs.statSync(tsconfigPath).isFile()) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/tsconfig.json is missing.',
+    );
+  }
+
+  const migrationsDir = path.join(cloudDir, 'supabase', 'migrations');
+  if (!fs.existsSync(migrationsDir) || !fs.statSync(migrationsDir).isDirectory()) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/supabase/migrations/ is missing.',
+    );
+  }
+
+  const hasSqlMigration = fs
+    .readdirSync(migrationsDir, { withFileTypes: true })
+    .some((entry) => entry.isFile() && entry.name.endsWith('.sql'));
+  if (!hasSqlMigration) {
+    return recordSurfaceStatus(
+      reporter,
+      'cloud:backbone',
+      'fail',
+      'cloud-backbone/ exists but cloud-backbone/supabase/migrations/ has no .sql migration files.',
+    );
+  }
+
+  let ok = runStep(
+    'Cloud Backbone: Bun Test',
+    'cloud:test',
+    'bun',
+    ['test'],
+    cloudDir,
+    reporter,
+  );
+
+  const tscBin = path.join(repoRoot, 'web-canvas', 'node_modules', 'typescript', 'bin', 'tsc');
+  if (fs.existsSync(tscBin)) {
+    ok =
+      runStep(
+        'Cloud Backbone: TypeScript Typecheck',
+        'cloud:typecheck',
+        process.execPath,
+        [tscBin, '-p', 'cloud-backbone/tsconfig.json', '--noEmit'],
+        repoRoot,
+        reporter,
+      ) && ok;
+  } else {
+    recordSurfaceStatus(
+      reporter,
+      'cloud:typecheck',
+      'warn',
+      'web-canvas/node_modules/typescript/bin/tsc not found; skipping Cloud Backbone tsc typecheck (run `bun install` in web-canvas/).',
+    );
+  }
+
+  return ok;
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const reporter = createReporter(opts.json);
@@ -1295,6 +1880,9 @@ function main() {
       !opts.ext &&
       !opts.e2e &&
       !opts.android &&
+      !opts.desktop &&
+      !opts.apple &&
+      !opts.cloud &&
       !opts.ux &&
       !opts.seam &&
       opts.releaseTag === null;
@@ -1311,6 +1899,9 @@ function main() {
     !opts.ext &&
     !opts.e2e &&
     !opts.android &&
+    !opts.desktop &&
+    !opts.apple &&
+    !opts.cloud &&
     !opts.ux &&
     !opts.seam &&
     opts.releaseTag === null;
@@ -1354,6 +1945,9 @@ function main() {
     !opts.ext &&
     !opts.e2e &&
     !opts.android &&
+    !opts.desktop &&
+    !opts.apple &&
+    !opts.cloud &&
     opts.releaseTag === null;
 
   if (targetedUxOrSeamOnly) {
@@ -1399,15 +1993,28 @@ function main() {
   ok = runHarnessAudit(opts.releaseTag, reporter) && ok;
   const harnessRanExt = true;
 
-  if (opts.harness || opts.releaseTag !== null) {
+  const explicitSurface =
+    opts.web ||
+    opts.ext ||
+    opts.e2e ||
+    opts.android ||
+    opts.desktop ||
+    opts.apple ||
+    opts.cloud ||
+    opts.ux ||
+    opts.seam;
+
+  if ((opts.harness || opts.releaseTag !== null) && !opts.all && !explicitSurface) {
     reporter.finish(ok);
   }
 
-  const explicitSurface = opts.web || opts.ext || opts.e2e || opts.android || opts.ux || opts.seam;
   let runWeb = opts.all || opts.web;
   let runExt = opts.all || opts.ext;
   let runE2e = opts.all || opts.e2e;
   const runAndroid = opts.android;
+  const runDesktop = opts.desktop;
+  const runApple = opts.apple;
+  let runCloud = opts.all || opts.cloud;
 
   if (!opts.all && !explicitSurface) {
     const changed = getChangedFiles();
@@ -1420,10 +2027,23 @@ function main() {
         (f) => f.startsWith('chrome-extension/') || f === 'tests/e2e/fixtures/lexicon/ux-rules.ts',
       );
     runE2e = contractsTouched || changed.some((f) => f.startsWith('tests/e2e/'));
+    runCloud = contractsTouched || changed.some((f) => f.startsWith('cloud-backbone/'));
     const androidTouched = changed.some((f) => f.startsWith('android-app/'));
     if (androidTouched && !runAndroid) {
       reporter.warn(
         '[WARN] android-app/ changes detected. Run `node scripts/verify.mjs --android` to execute Gradle unit tests.',
+      );
+    }
+    const desktopTouched = changed.some((f) => f.startsWith('desktop-app/'));
+    if (desktopTouched && !runDesktop) {
+      reporter.warn(
+        '[WARN] desktop-app/ changes detected. Run `node scripts/verify.mjs --desktop` to execute Rust tests and clippy.',
+      );
+    }
+    const appleTouched = changed.some((f) => f.startsWith('apple-app/'));
+    if (appleTouched && !runApple) {
+      reporter.warn(
+        '[WARN] apple-app/ changes detected. Run `node scripts/verify.mjs --apple` on macOS to execute Swift tests.',
       );
     }
   }
@@ -1506,6 +2126,18 @@ function main() {
         androidDir,
         reporter,
       ) && ok;
+  }
+
+  if (runDesktop) {
+    ok = runDesktopChecks(reporter) && ok;
+  }
+
+  if (runApple) {
+    ok = runAppleChecks(reporter) && ok;
+  }
+
+  if (runCloud) {
+    ok = runCloudChecks(reporter) && ok;
   }
 
   reporter.log(

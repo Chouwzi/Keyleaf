@@ -1,4 +1,6 @@
+import { buildWordDocument, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
+import { decodeMarkdownText } from './markdownText';
 
 // ---------------------------------------------------------------------------
 // 1. Semantic Highlight Vocabulary
@@ -121,6 +123,7 @@ function isEscapedAt(text: string, index: number): boolean {
  */
 function findProtectedSpans(line: string): TextSpan[] {
   const n = line.length;
+  if (!line.includes('`') && !line.includes('$')) return [];
 
   interface BacktickRun {
     start: number;
@@ -130,24 +133,21 @@ function findProtectedSpans(line: string): TextSpan[] {
   const backtickRuns: BacktickRun[] = [];
   const runIndicesByLen = new Map<number, number[]>();
 
-  let i = 0;
-  while (i < n) {
-    if (line[i] === '`') {
-      const start = i;
-      const canOpen = !isEscapedAt(line, start);
-      while (i < n && line[i] === '`') i += 1;
-      const len = i - start;
-      const runIdx = backtickRuns.length;
-      backtickRuns.push({ start, len, canOpen });
-      let bucket = runIndicesByLen.get(len);
-      if (!bucket) {
-        bucket = [];
-        runIndicesByLen.set(len, bucket);
-      }
-      bucket.push(runIdx);
-    } else {
-      i += 1;
+  let i = line.indexOf('`');
+  while (i !== -1) {
+    const start = i;
+    const canOpen = !isEscapedAt(line, start);
+    while (i < n && line[i] === '`') i += 1;
+    const len = i - start;
+    const runIdx = backtickRuns.length;
+    backtickRuns.push({ start, len, canOpen });
+    let bucket = runIndicesByLen.get(len);
+    if (!bucket) {
+      bucket = [];
+      runIndicesByLen.set(len, bucket);
     }
+    bucket.push(runIdx);
+    i = line.indexOf('`', i);
   }
 
   const codeSpans: TextSpan[] = [];
@@ -179,6 +179,8 @@ function findProtectedSpans(line: string): TextSpan[] {
       cursorByLen.set(run.len, cursor + 1);
     }
   }
+
+  if (!line.includes('$')) return codeSpans;
 
   interface DollarToken {
     pos: number;
@@ -349,6 +351,7 @@ function splitTableRowDetailed(line: string): SplitRowResult {
   }
 
   const protectedSpans = findProtectedSpans(trimmed);
+  const hasEscapedPipes = trimmed.includes('\\|');
   const pipeIndices: number[] = [];
   let spanIdx = 0;
 
@@ -366,6 +369,7 @@ function splitTableRowDetailed(line: string): SplitRowResult {
   }
 
   if (pipeIndices.length === 0) {
+    if (!hasEscapedPipes) return { cells: [trimmed], pipeCount: 0 };
     const single = unescapeCellSegment(trimmed, 0, trimmed.length, protectedSpans, 0);
     return { cells: [single.text], pipeCount: 0 };
   }
@@ -390,20 +394,20 @@ function splitTableRowDetailed(line: string): SplitRowResult {
 
   for (let p = firstIdx; p < lastIdx; p += 1) {
     const pipePos = pipeIndices[p]!;
-    const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
-    cells.push(seg.text);
-    unescapeSpanIdx = seg.nextSpanIdx;
+    if (hasEscapedPipes) {
+      const seg = unescapeCellSegment(trimmed, segStart, pipePos, protectedSpans, unescapeSpanIdx);
+      cells.push(seg.text);
+      unescapeSpanIdx = seg.nextSpanIdx;
+    } else {
+      cells.push(trimmed.slice(segStart, pipePos).trim());
+    }
     segStart = pipePos + 1;
   }
 
-  const finalSeg = unescapeCellSegment(
-    trimmed,
-    segStart,
-    endOffset,
-    protectedSpans,
-    unescapeSpanIdx,
-  );
-  cells.push(finalSeg.text);
+  const finalCell = hasEscapedPipes
+    ? unescapeCellSegment(trimmed, segStart, endOffset, protectedSpans, unescapeSpanIdx).text
+    : trimmed.slice(segStart, endOffset).trim();
+  cells.push(finalCell);
 
   return { cells, pipeCount: pipeIndices.length };
 }
@@ -1245,7 +1249,7 @@ export function formatLectureMarkdown(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      const inner = stripDisplayMath(b.contentMd);
       lines.push('$$', inner, '$$', '');
       continue;
     }
@@ -1274,6 +1278,508 @@ export function formatLectureMarkdown(
   return `${lines.join('\n').trim()}\n`;
 }
 
+export interface LectureExportOptions {
+  includeTimestamps: boolean;
+  includeCallouts: boolean;
+  includeAudioMoments: boolean;
+}
+
+export const DEFAULT_EXPORT_OPTIONS: LectureExportOptions = {
+  includeTimestamps: true,
+  includeCallouts: true,
+  includeAudioMoments: false,
+};
+
+const CALLOUT_LABELS: Record<string, string> = {
+  definition: 'Definition',
+  exam_tip: 'Exam Tip',
+  warning: 'Warning',
+  note: 'Note',
+};
+
+function resolveExportOptions(
+  options?: Partial<LectureExportOptions>,
+): LectureExportOptions {
+  return {
+    includeTimestamps: options?.includeTimestamps ?? DEFAULT_EXPORT_OPTIONS.includeTimestamps,
+    includeCallouts: options?.includeCallouts ?? DEFAULT_EXPORT_OPTIONS.includeCallouts,
+    includeAudioMoments:
+      options?.includeAudioMoments ?? DEFAULT_EXPORT_OPTIONS.includeAudioMoments,
+  };
+}
+
+export function formatExportTimestampMs(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+const MAX_EXPORT_FILENAME_BASE_LENGTH = 80;
+const WINDOWS_RESERVED_FILENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const EXPORT_CONTROL_AND_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function toSafeExportFilename(
+  title: string | undefined,
+  extension: string,
+): string {
+  const base = String(title ?? 'keyleaf-notes')
+    .replace(EXPORT_CONTROL_AND_BIDI_RE, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_EXPORT_FILENAME_BASE_LENGTH)
+    .replace(/-+$/g, '');
+  const normalizedBase = base || 'keyleaf-notes';
+  const safeBase = WINDOWS_RESERVED_FILENAME_RE.test(normalizedBase)
+    ? `note-${normalizedBase}`
+    : normalizedBase;
+  const cleanExt =
+    String(extension ?? '')
+      .replace(/[^a-z0-9]+/gi, '')
+      .toLowerCase()
+      .slice(0, 12) || 'txt';
+  return `${safeBase}.${cleanExt}`;
+}
+
+function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
+  if (!kind) return 'Note';
+  return CALLOUT_LABELS[kind] ?? 'Note';
+}
+
+function stripInlineFormatting(text: string): string {
+  const plain = normalizeHighlightsForExport(text)
+    .replace(/\[([^[\]\n]+)\]\(([^)\n]+)\)/g, '$1 ($2)')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/==([^=]+)==/g, '$1')
+    .replace(/<\/?u>/gi, '')
+    .replace(/<\/?mark>/gi, '')
+    .replace(/`([^`]+)`/g, '$1');
+  return decodeMarkdownText(plain);
+}
+
+function escapeHtml(text: string | null | undefined): string {
+  return String(text ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function stripDisplayMath(source: string): string {
+  const text = source.trim();
+  const start = text.startsWith('$$') ? 2 : 0;
+  const end = text.endsWith('$$') ? text.length - 2 : text.length;
+  return text.slice(start, end).trim();
+}
+
+export function formatLectureExport(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): string {
+  const opts = resolveExportOptions(options);
+  const lines: string[] = [];
+  const audioMoments: NoteBlock[] = [];
+
+  if (lecture) {
+    lines.push(`# ${lecture.title}`, '');
+  }
+
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'callout' && !opts.includeCallouts) continue;
+    if (b.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) audioMoments.push(b);
+      continue;
+    }
+
+    const tsChip = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}]` : '';
+
+    if (b.type === 'code') {
+      if (tsChip) lines.push(tsChip);
+      lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
+      continue;
+    }
+    if (b.type === 'math') {
+      const inner = stripDisplayMath(b.contentMd);
+      if (tsChip) lines.push(tsChip);
+      lines.push('$$', inner, '$$', '');
+      continue;
+    }
+
+    const normalized = normalizeHighlightsForExport(b.contentMd);
+    if (b.type === 'h1') {
+      lines.push(tsChip ? `# ${normalized} ${tsChip}` : `# ${normalized}`, '');
+    } else if (b.type === 'h2') {
+      lines.push(tsChip ? `## ${normalized} ${tsChip}` : `## ${normalized}`, '');
+    } else if (b.type === 'h3') {
+      lines.push(tsChip ? `### ${normalized} ${tsChip}` : `### ${normalized}`, '');
+    } else if (b.type === 'bullet') {
+      const bulletLines = normalized
+        .split('\n')
+        .map((line, idx) => {
+          const item = line.startsWith('- ') ? line.slice(2) : line;
+          return idx === 0 && tsChip ? `- ${tsChip} ${item}` : `- ${item}`;
+        });
+      lines.push(...bulletLines, '');
+    } else if (b.type === 'numbered') {
+      const numLines = normalized
+        .split('\n')
+        .map((line, idx) => {
+          const item = line.replace(/^\d+\.\s*/, '');
+          return idx === 0 && tsChip ? `${idx + 1}. ${tsChip} ${item}` : `${idx + 1}. ${item}`;
+        });
+      lines.push(...numLines, '');
+    } else if (b.type === 'callout') {
+      const label = resolveCalloutLabel(b.calloutKind);
+      lines.push(
+        tsChip ? `> **${label}** ${tsChip}: ${normalized}` : `> **${label}:** ${normalized}`,
+        '',
+      );
+    } else if (b.type === 'divider') {
+      lines.push('---', '');
+    } else {
+      lines.push(tsChip ? `${tsChip} ${normalized}` : normalized, '');
+    }
+  }
+
+  if (opts.includeAudioMoments && audioMoments.length > 0) {
+    lines.push('## Saved Audio Moments', '');
+    for (const moment of audioMoments) {
+      const ts = formatExportTimestampMs(moment.audioStartMs);
+      const body = normalizeHighlightsForExport(moment.contentMd).trim() || 'Saved audio moment';
+      lines.push(`- [${ts}] ${body}`);
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trim()}\n`;
+}
+
+export function formatLecturePlainText(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): string {
+  const opts = resolveExportOptions(options);
+  const lines: string[] = [];
+  const audioMoments: NoteBlock[] = [];
+
+  if (lecture) {
+    lines.push(lecture.title, '='.repeat(Math.min(60, Math.max(8, lecture.title.length))), '');
+  }
+
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'callout' && !opts.includeCallouts) continue;
+    if (b.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) audioMoments.push(b);
+      continue;
+    }
+
+    const tsPrefix = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}] ` : '';
+
+    if (b.type === 'divider') {
+      lines.push('--------', '');
+      continue;
+    }
+    if (b.type === 'code') {
+      if (tsPrefix) lines.push(tsPrefix.trim());
+      lines.push(b.contentMd, '');
+      continue;
+    }
+    if (b.type === 'math') {
+      const inner = stripDisplayMath(b.contentMd);
+      lines.push(`${tsPrefix}${inner}`, '');
+      continue;
+    }
+
+    const plain = stripInlineFormatting(b.contentMd);
+    if (b.type === 'h1' || b.type === 'h2' || b.type === 'h3') {
+      lines.push(`${tsPrefix}${plain}`, '');
+    } else if (b.type === 'bullet') {
+      lines.push(
+        ...plain.split('\n').map((l, idx) => {
+          const item = l.startsWith('- ') ? l.slice(2) : l;
+          return idx === 0 ? `- ${tsPrefix}${item}` : `- ${item}`;
+        }),
+        '',
+      );
+    } else if (b.type === 'numbered') {
+      lines.push(
+        ...plain.split('\n').map((l, idx) => {
+          const item = l.replace(/^\d+\.\s*/, '');
+          return idx === 0 ? `${idx + 1}. ${tsPrefix}${item}` : `${idx + 1}. ${item}`;
+        }),
+        '',
+      );
+    } else if (b.type === 'callout') {
+      const label = resolveCalloutLabel(b.calloutKind);
+      lines.push(`${label.toUpperCase()}: ${tsPrefix}${plain}`, '');
+    } else {
+      lines.push(`${tsPrefix}${plain}`, '');
+    }
+  }
+
+  if (opts.includeAudioMoments && audioMoments.length > 0) {
+    lines.push('Saved Audio Moments', '-------------------', '');
+    for (const moment of audioMoments) {
+      const ts = formatExportTimestampMs(moment.audioStartMs);
+      const body = stripInlineFormatting(moment.contentMd).trim() || 'Saved audio moment';
+      lines.push(`- [${ts}] ${body}`);
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trim()}\n`;
+}
+
+export function formatLecturePrintableHtml(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): string {
+  const opts = resolveExportOptions(options);
+  const title = escapeHtml(lecture?.title ?? 'Keyleaf Notes');
+  const bodyParts: string[] = [];
+  const audioMoments: NoteBlock[] = [];
+
+  if (lecture) {
+    bodyParts.push(`<h1 class="doc-title">${title}</h1>`);
+  }
+
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'callout' && !opts.includeCallouts) continue;
+    if (b.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) audioMoments.push(b);
+      continue;
+    }
+
+    const tsHtml = opts.includeTimestamps
+      ? `<span class="ts">${escapeHtml(formatExportTimestampMs(b.audioStartMs))}</span>`
+      : '';
+
+    if (b.type === 'divider') {
+      bodyParts.push('<hr />');
+    } else if (b.type === 'code') {
+      const langLabel = b.codeLang ? `<div class="code-lang">${escapeHtml(b.codeLang)}</div>` : '';
+      bodyParts.push(
+        `<div class="block">${tsHtml}<div class="code-box">${langLabel}<pre><code>${escapeHtml(b.contentMd)}</code></pre></div></div>`,
+      );
+    } else if (b.type === 'math') {
+      const inner = stripDisplayMath(b.contentMd);
+      bodyParts.push(
+        `<div class="block">${tsHtml}<div class="math-box"><code>${escapeHtml(inner)}</code></div></div>`,
+      );
+    } else if (b.type === 'h1' || b.type === 'h2' || b.type === 'h3') {
+      const tag = b.type;
+      bodyParts.push(
+        `<${tag} class="heading">${escapeHtml(stripInlineFormatting(b.contentMd))} ${tsHtml}</${tag}>`,
+      );
+    } else if (b.type === 'bullet' || b.type === 'numbered') {
+      const tag = b.type === 'bullet' ? 'ul' : 'ol';
+      const items = stripInlineFormatting(b.contentMd)
+        .split('\n')
+        .map((line) => line.replace(/^(?:-\s+|\d+\.\s*)/, '').trim())
+        .filter(Boolean)
+        .map((item) => `<li>${escapeHtml(item)}</li>`)
+        .join('');
+      bodyParts.push(`<div class="block">${tsHtml}<${tag}>${items}</${tag}></div>`);
+    } else if (b.type === 'callout') {
+      const label = escapeHtml(resolveCalloutLabel(b.calloutKind));
+      bodyParts.push(
+        `<aside class="callout"><div class="callout-head"><strong>${label}</strong> ${tsHtml}</div><p>${escapeHtml(stripInlineFormatting(b.contentMd))}</p></aside>`,
+      );
+    } else {
+      bodyParts.push(
+        `<p class="para">${tsHtml}${escapeHtml(stripInlineFormatting(b.contentMd))}</p>`,
+      );
+    }
+  }
+
+  if (opts.includeAudioMoments && audioMoments.length > 0) {
+    const items = audioMoments
+      .map((m) => {
+        const ts = escapeHtml(formatExportTimestampMs(m.audioStartMs));
+        const text = escapeHtml(stripInlineFormatting(m.contentMd).trim() || 'Saved audio moment');
+        return `<li><span class="ts">${ts}</span> ${text}</li>`;
+      })
+      .join('');
+    bodyParts.push(`<section class="appendix"><h2>Saved Audio Moments</h2><ul>${items}</ul></section>`);
+  }
+
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="UTF-8" />',
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />`,
+    `<title>${title}</title>`,
+    '<style>',
+    'body{font-family:"IBM Plex Sans",system-ui,-apple-system,sans-serif;color:#0f172a;background:#ffffff;max-width:740px;margin:0 auto;padding:32px 24px;line-height:1.65;}',
+    '.doc-title{font-size:28px;font-weight:600;margin:0 0 20px;letter-spacing:-0.02em;}',
+    '.heading{margin:20px 0 8px;font-weight:600;}',
+    '.para,.block{margin:0 0 12px;}',
+    '.ts{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;color:#475569;background:#f1f5f9;border-radius:4px;padding:1px 6px;margin-right:8px;}',
+    '.callout{background:#f8fafc;border-left:3px solid #2563eb;border-radius:6px;padding:10px 14px;margin:12px 0;}',
+    '.callout-head{margin-bottom:4px;font-size:13px;}',
+    '.callout p{margin:0;}',
+    '.code-box,.math-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;overflow-x:auto;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;}',
+    '.code-lang{font-size:11px;color:#475569;text-transform:uppercase;margin-bottom:6px;}',
+    'pre{margin:0;white-space:pre-wrap;}',
+    'hr{border:0;border-top:1px solid #e2e8f0;margin:20px 0;}',
+    '@media print{body{padding:0;}}',
+    '</style>',
+    '</head>',
+    `<body>${bodyParts.join('\n')}</body>`,
+    '</html>',
+  ].join('\n');
+}
+
+export function formatLectureDocx(
+  lecture: Lecture,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): Uint8Array<ArrayBuffer> {
+  const opts = resolveExportOptions(options);
+  const sections: WordSection[] = [{ kind: 'heading', level: 1, text: lecture.title }];
+  const moments: NoteBlock[] = [];
+
+  for (const block of blocks) {
+    if (block.status === 'retracted' || (block.type === 'callout' && !opts.includeCallouts)) continue;
+    if (block.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) moments.push(block);
+      continue;
+    }
+    if (block.type === 'divider') continue;
+
+    const timestamp = opts.includeTimestamps ? formatExportTimestampMs(block.audioStartMs) : '';
+    const raw = block.contentMd;
+    const text = stripInlineFormatting(raw);
+    switch (block.type) {
+      case 'h1':
+      case 'h2':
+      case 'h3': {
+        const level = block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3;
+        const heading = text.replace(/^\s*#{1,6}\s+/, '').trim();
+        sections.push({ kind: 'heading', level, text: timestamp ? `${heading} · ${timestamp}` : heading });
+        break;
+      }
+      case 'bullet':
+      case 'numbered': {
+        const items = raw.split(/\r?\n/).map((line) => ({
+          text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '')).trim(),
+          level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
+        })).filter((item) => item.text);
+        if (items.length === 0) break;
+        if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+        sections.push({ kind: 'list', ordered: block.type === 'numbered', items });
+        break;
+      }
+      case 'math': {
+        const expression = stripDisplayMath(raw);
+        if (expression) sections.push({ kind: 'paragraph', text: [timestamp, expression].filter(Boolean).join('  ') });
+        break;
+      }
+      case 'code': {
+        if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+        const visual = getVisualBlockKind(block);
+        if (visual) {
+          const title = extractVisualTitle(visual, raw) ?? (visual === 'svg' ? 'Diagram' : 'Chart');
+          sections.push({ kind: 'paragraph', text: title });
+        } else {
+          const language = block.codeLang?.trim();
+          if (language) sections.push({ kind: 'paragraph', text: language });
+          sections.push({ kind: 'paragraph', text: raw });
+        }
+        break;
+      }
+      case 'callout':
+        sections.push({ kind: 'paragraph', text: [timestamp, `${resolveCalloutLabel(block.calloutKind)} — ${text}`].filter(Boolean).join('  ') });
+        break;
+      case 'paragraph': {
+        const table = parseMarkdownTable(raw);
+        if (table) {
+          if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+          sections.push({ kind: 'table', rows: [table.headers, ...table.rows].map((row) => row.map(stripInlineFormatting)) });
+        } else {
+          sections.push({ kind: 'paragraph', text: [timestamp, text].filter(Boolean).join('  ') });
+        }
+        break;
+      }
+      default:
+        sections.push({ kind: 'paragraph', text: [timestamp, raw].filter(Boolean).join('  ') });
+    }
+  }
+
+  if (moments.length) {
+    sections.push({ kind: 'heading', level: 2, text: 'Saved Audio Moments' }, {
+      kind: 'list', ordered: false,
+      items: moments.map((block) => ({ level: 0, text: `${formatExportTimestampMs(block.audioStartMs)}  ${stripInlineFormatting(block.contentMd).trim() || 'Saved audio moment'}` })),
+    });
+  }
+  return buildWordDocument(sections);
+}
+
+export interface TranscriptCue {
+  startMs: number;
+  endMs: number;
+  speaker?: string;
+  text: string;
+}
+
+function normalizeSubtitleText(text: string): string {
+  return text.replace(EXPORT_CONTROL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeSubtitleCue(cue: TranscriptCue) {
+  const start = Math.floor(cue.startMs);
+  const end = Math.floor(cue.endMs);
+  const text = normalizeSubtitleText(cue.text);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || !text) return null;
+  return { start, end, text };
+}
+
+export function hasExportableTranscriptCues(cues: readonly TranscriptCue[]): boolean {
+  return cues.some((cue) => normalizeSubtitleCue(cue) !== null);
+}
+
+export function formatTranscriptSubtitles(cues: readonly TranscriptCue[], format: 'vtt' | 'srt'): string | null {
+  const unit = format === 'vtt' ? '.' : ',';
+  const timestamp = (ms: number) => {
+    const fields = [Math.floor(ms / 3_600_000), Math.floor(ms / 60_000) % 60, Math.floor(ms / 1000) % 60];
+    return fields.map((value) => String(value).padStart(2, '0')).join(':') + unit + String(ms % 1000).padStart(3, '0');
+  };
+  const entries = cues.flatMap((cue) => {
+    const normalized = normalizeSubtitleCue(cue);
+    if (!normalized) return [];
+    const speaker = normalizeSubtitleText(cue.speaker ?? '');
+    const text = speaker ? `${speaker}: ${normalized.text}` : normalized.text;
+    const payload = format === 'vtt'
+      ? text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      // ASS-based renderers consume ASCII braces even with a word joiner inside.
+      : text.replace(/<(?=[^<>]*>)/g, '<\u2060').replaceAll('{', '｛').replaceAll('}', '｝')
+        .replace(/^(\d+:\d{2}:\d{2}(?:[,.]\d+)?\s*)-->/, '$1→');
+    return [{ ...normalized, text: payload }];
+  }).sort((a, b) => a.start - b.start || a.end - b.end);
+  if (!entries.length) return null;
+  const lines = entries.map(({ start, end, text }, index) => {
+    const timing = `${timestamp(start)} --> ${timestamp(end)}\n${text}`;
+    return format === 'srt' ? `${index + 1}\n${timing}` : timing;
+  });
+  return (format === 'vtt' ? 'WEBVTT\n\n' : '') + lines.join('\n\n') + '\n';
+}
+
 export async function exportPcLectureMarkdown(
   lecture: Lecture | undefined,
   blocks: NoteBlock[],
@@ -1290,22 +1796,32 @@ export async function exportPcLectureMarkdown(
     }
   }
 
+  let url: string | null = null;
+  let anchor: HTMLAnchorElement | null = null;
   try {
     const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    const safeName = (lecture?.title ?? 'keyleaf-notes')
-      .toLowerCase()
-      .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
-      .replace(/^-+|-+$/g, '');
-    a.download = `${safeName || 'keyleaf-notes'}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    url = URL.createObjectURL(blob);
+    anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = toSafeExportFilename(lecture?.title, 'md');
+    document.body.appendChild(anchor);
+    anchor.click();
     return { ok: true, mode, message: 'Saved notes file.' };
   } catch {
     return { ok: false, mode, message: 'Could not save file.' };
+  } finally {
+    if (anchor && anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
+    if (url) {
+      const toRevoke = url;
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL?.(toRevoke);
+        } catch {
+          // Ignore teardown errors
+        }
+      }, 1000);
+    }
   }
 }

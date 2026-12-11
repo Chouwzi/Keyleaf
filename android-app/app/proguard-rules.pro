@@ -54,8 +54,13 @@
 -keep class androidx.sqlite.** { *; }
 -keep class com.keyleaf.store.db.** { *; }
 
-# Media3 ExoPlayer reflection factories
+# Media3 ExoPlayer & MediaSessionService reflection factories
 -keep class androidx.media3.** { *; }
+-keep class com.keyleaf.audioplayback.KeyleafPlaybackService { *; }
+
+# Cloud backbone sync/synthesis DTOs (Kotlinx Serialization)
+-keep class com.keyleaf.aipipeline.Cloud* { *; }
+-keep class com.keyleaf.aipipeline.Hosted* { *; }
 
 # OkHttp and optional TLS providers not bundled on Android
 -keep class okhttp3.** { *; }

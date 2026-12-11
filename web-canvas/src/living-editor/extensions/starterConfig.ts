@@ -1,4 +1,5 @@
 import StarterKit from '@tiptap/starter-kit';
+import { toSafeHttpHref } from '../../shared/markdownText';
 
 export function createStarterExtension() {
   return StarterKit.configure({
@@ -11,6 +12,7 @@ export function createStarterExtension() {
     link: {
       openOnClick: false,
       autolink: true,
+      isAllowedUri: (href, { defaultValidate }) => toSafeHttpHref(href) !== null && defaultValidate(href),
       HTMLAttributes: {
         rel: 'noopener noreferrer nofollow',
         class: 'vn-link',

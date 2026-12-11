@@ -8,8 +8,11 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import type { LectureFileImporter } from '../shared/fileSummary';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
+import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
+import { WebKitHostLink, hasWebKitHostLink } from './webkitHostLink';
 import {
   createIntentRequest,
   type AppTheme,
@@ -55,6 +58,7 @@ export interface SubmitOptions {
 }
 
 export interface HostRuntime {
+  readonly importLectureFile?: LectureFileImporter;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -72,6 +76,9 @@ export interface HostRuntime {
   observeIntentReply(listener: (reply: IntentReply) => void): () => void;
   getLatestTelemetry<TKind extends TelemetryKind>(kind: TKind): TelemetryPayloadForKind<TKind> | null;
   markBlockLocallyLocked(lectureId: string, blockId: string): void;
+  createBlankLecture(courseId: string, title?: string): string | null;
+  importAudioFile(courseId: string, file: File): Promise<string | null>;
+  getAudioBlob(lectureId: string): Promise<Blob | null>;
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice;
   dismissNotice(id: string): void;
   start(anchorBlockId?: string | null): void;
@@ -83,6 +90,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 }
 
 export class DefaultHostRuntime implements HostRuntime {
+  readonly importLectureFile?: LectureFileImporter;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -93,6 +101,9 @@ export class DefaultHostRuntime implements HostRuntime {
 
   constructor(link: HostLink, options: DefaultHostRuntimeOptions = {}) {
     this.link = link;
+    if (link instanceof BrowserLiveHostLink) {
+      this.importLectureFile = link.importLectureFile.bind(link);
+    }
     this.core = new ProjectionCore(options);
     let seq = 0;
     this.generateIntentId =
@@ -190,6 +201,18 @@ export class DefaultHostRuntime implements HostRuntime {
     this.core.markBlockLocallyLocked(lectureId, blockId);
   }
 
+  createBlankLecture(courseId: string, title?: string): string | null {
+    return this.link.createBlankLecture?.(courseId, title) ?? null;
+  }
+
+  importAudioFile(courseId: string, file: File): Promise<string | null> {
+    return this.link.importAudioFile?.(courseId, file) ?? Promise.resolve(null);
+  }
+
+  getAudioBlob(lectureId: string): Promise<Blob | null> {
+    return this.link.getAudioBlob?.(lectureId) ?? Promise.resolve(null);
+  }
+
   pushNotice(notice: Omit<HostNotice, 'id' | 'createdAt'>): HostNotice {
     return this.core.pushNotice(notice);
   }
@@ -221,6 +244,12 @@ export function createDefaultHostLink(targetWindow?: Window): HostLink {
   }
   if (hasAndroidHostLink(win)) {
     return new AndroidHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  if (hasWebKitHostLink(win)) {
+    return new WebKitHostLink({ targetWindow: win, autoSendReady: false });
+  }
+  if (hasTauriHostLink(win)) {
+    return new TauriHostLink({ targetWindow: win, autoSendReady: false });
   }
   const search = win.location?.search ?? '';
   if (search.includes('live=1')) {
@@ -283,6 +312,9 @@ export interface DocumentFacet {
   saveAnchor(lectureId: string, blockId: string | null): Promise<IntentReply>;
   runAssistant(payload: RunAssistantPayload): Promise<IntentReply>;
   markBlockLocallyLocked(lectureId: string, blockId: string): void;
+  createBlankLecture(courseId: string, title?: string): string | null;
+  importAudioFile(courseId: string, file: File): Promise<string | null>;
+  getAudioBlob(lectureId: string): Promise<Blob | null>;
   attachEditor(sink: EditorProjectionSink): EditorAttachmentHandle;
   dismissNotice(id: string): void;
 }
@@ -463,9 +495,21 @@ export function useDocumentFacet(): DocumentFacet {
         runtime.submit('notebook.exportMarkdown', { lectureId, mode }),
       saveAnchor: (lectureId: string, blockId: string | null) =>
         runtime.submit('notebook.saveAnchor', { lectureId, blockId }),
-      runAssistant: (payload: RunAssistantPayload) => runtime.submit('notebook.runAssistant', payload),
+      runAssistant: (payload: RunAssistantPayload) => {
+        if (payload.action === 'polish' || payload.action === 'rebuild') {
+          return runtime.submit('notebook.runAssistant', payload, { timeoutMs: 180_000 });
+        }
+        if (payload.action === 'ask') {
+          return runtime.submit('notebook.runAssistant', payload, { timeoutMs: 95_000 });
+        }
+        return runtime.submit('notebook.runAssistant', payload);
+      },
       markBlockLocallyLocked: (lectureId: string, blockId: string) =>
         runtime.markBlockLocallyLocked(lectureId, blockId),
+      createBlankLecture: (courseId: string, title?: string) =>
+        runtime.createBlankLecture(courseId, title),
+      importAudioFile: (courseId: string, file: File) => runtime.importAudioFile(courseId, file),
+      getAudioBlob: (lectureId: string) => runtime.getAudioBlob(lectureId),
       attachEditor: (sink: EditorProjectionSink) => runtime.attachEditor(sink),
       dismissNotice: (id: string) => runtime.dismissNotice(id),
     }),
