@@ -295,6 +295,19 @@ impl StorageSyncEngine {
             params![DEFAULT_AI_MODEL, DEFAULT_AI_MODEL],
         )?;
 
+        self.conn.execute(
+            r#"
+            UPDATE endpoint_config
+            SET live_model = ?1,
+                consolidator_model = ?2
+            WHERE id = 1
+              AND base_url = ''
+              AND live_model = ''
+              AND consolidator_model = ''
+            "#,
+            params![DEFAULT_AI_MODEL, DEFAULT_AI_MODEL],
+        )?;
+
         Ok(())
     }
 
@@ -569,6 +582,16 @@ impl StorageSyncEngine {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Converts any stale `'RECORDING'` lectures left behind by an unexpected crash or power loss
+    /// into `'PAUSED'` so they can be cleanly resumed or finalized on startup.
+    pub fn mark_interrupted_recordings_paused(&self) -> Result<usize, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE lectures SET status = 'PAUSED' WHERE status = 'RECORDING'",
+            [],
+        )?;
+        Ok(changed)
     }
 
     pub fn delete_lecture(&mut self, lecture_id: &str) -> Result<bool, StorageError> {
@@ -1855,6 +1878,69 @@ mod tests {
     }
 
     #[test]
+    fn mark_interrupted_recordings_paused_converts_only_stale_recording_rows() {
+        let mut engine = StorageSyncEngine::open_in_memory().expect("open");
+        seed_course_and_lecture(&mut engine);
+        engine
+            .upsert_lecture(&Lecture {
+                id: "l_stale_rec".to_string(),
+                course_id: "c_math".to_string(),
+                title: "Stale Recording".to_string(),
+                started_at: 1_700_000_150_000,
+                ended_at: None,
+                duration_ms: 4_500,
+                audio_path: "recordings/l_stale_rec.ogg".to_string(),
+                status: LectureStatus::Recording,
+            })
+            .expect("seed stale recording");
+        engine
+            .upsert_lecture(&Lecture {
+                id: "l_paused".to_string(),
+                course_id: "c_math".to_string(),
+                title: "Paused Session".to_string(),
+                started_at: 1_700_000_200_000,
+                ended_at: None,
+                duration_ms: 9_000,
+                audio_path: "recordings/l_paused.ogg".to_string(),
+                status: LectureStatus::Paused,
+            })
+            .expect("seed paused");
+        engine
+            .upsert_lecture(&Lecture {
+                id: "l_done".to_string(),
+                course_id: "c_math".to_string(),
+                title: "Completed Session".to_string(),
+                started_at: 1_700_000_300_000,
+                ended_at: Some(1_700_000_360_000),
+                duration_ms: 60_000,
+                audio_path: "recordings/l_done.ogg".to_string(),
+                status: LectureStatus::Completed,
+            })
+            .expect("seed completed");
+
+        let updated = engine
+            .mark_interrupted_recordings_paused()
+            .expect("mark interrupted recordings paused");
+        assert_eq!(updated, 1);
+
+        let (recovered, _) = engine.get_lecture("l_stale_rec").unwrap().unwrap();
+        assert_eq!(recovered.status, LectureStatus::Paused);
+        assert_eq!(recovered.ended_at, None);
+        assert_eq!(recovered.duration_ms, 4_500);
+
+        let (paused, _) = engine.get_lecture("l_paused").unwrap().unwrap();
+        assert_eq!(paused.status, LectureStatus::Paused);
+        assert_eq!(paused.duration_ms, 9_000);
+
+        let (done, _) = engine.get_lecture("l_done").unwrap().unwrap();
+        assert_eq!(done.status, LectureStatus::Completed);
+        assert_eq!(done.ended_at, Some(1_700_000_360_000));
+
+        // Second call is an idempotent no-op
+        assert_eq!(engine.mark_interrupted_recordings_paused().unwrap(), 0);
+    }
+
+    #[test]
     fn fresh_database_seeds_default_gemini_flash_lite_model() {
         let engine = StorageSyncEngine::open_in_memory().expect("open in-memory db");
         let (theme, endpoint) = engine.get_theme_and_endpoint().expect("get endpoint");
@@ -1863,5 +1949,92 @@ mod tests {
         assert_eq!(endpoint.live_model, "gemini-flash-lite-latest");
         assert_eq!(endpoint.consolidator_model, "gemini-flash-lite-latest");
         assert_eq!(endpoint.base_url, "");
+    }
+
+    struct TempDbFile(std::path::PathBuf);
+
+    impl Drop for TempDbFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite3-wal"));
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite3-shm"));
+        }
+    }
+
+    fn seed_legacy_endpoint_db(
+        label: &str,
+        theme: &str,
+        base_url: &str,
+        live_model: &str,
+        consolidator_model: &str,
+    ) -> TempDbFile {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "keyleaf-upgrade-{label}-{}-{nanos}.sqlite3",
+            std::process::id()
+        ));
+        let conn = Connection::open(&path).expect("open legacy sqlite db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE endpoint_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')),
+                base_url TEXT NOT NULL,
+                live_model TEXT NOT NULL,
+                consolidator_model TEXT NOT NULL,
+                cf_access_client_id TEXT NOT NULL
+            );
+            "#,
+        )
+        .expect("create legacy endpoint_config table");
+        conn.execute(
+            r#"
+            INSERT INTO endpoint_config (
+                id, theme, base_url, live_model, consolidator_model, cf_access_client_id
+            ) VALUES (1, ?1, ?2, ?3, ?4, '')
+            "#,
+            params![theme, base_url, live_model, consolidator_model],
+        )
+        .expect("seed legacy endpoint_config row");
+        drop(conn);
+        TempDbFile(path)
+    }
+
+    #[test]
+    fn upgrade_backfills_blank_untouched_endpoint_config_without_overwriting_custom_values() {
+        // 1. Pre-existing untouched DB migrates blank models to DEFAULT_AI_MODEL while preserving theme
+        let untouched = seed_legacy_endpoint_db("untouched", "dark", "", "", "");
+        let upgraded = StorageSyncEngine::open(&untouched.0).expect("open untouched legacy db");
+        let (theme, endpoint) = upgraded
+            .get_theme_and_endpoint()
+            .expect("read upgraded endpoint");
+        assert_eq!(theme, AppTheme::Dark);
+        assert_eq!(endpoint, EndpointConfig::default());
+        drop(upgraded);
+
+        // 2. Pre-existing DB with custom base_url preserves blank models untouched
+        let custom_base =
+            seed_legacy_endpoint_db("custom-base", "light", "https://api.example/v1", "", "");
+        let engine_base = StorageSyncEngine::open(&custom_base.0).expect("open custom-base db");
+        let (_, endpoint_base) = engine_base
+            .get_theme_and_endpoint()
+            .expect("read custom-base endpoint");
+        assert_eq!(endpoint_base.base_url, "https://api.example/v1");
+        assert_eq!(endpoint_base.live_model, "");
+        assert_eq!(endpoint_base.consolidator_model, "");
+        drop(engine_base);
+
+        // 3. Pre-existing DB with custom live_model preserves user-configured models untouched
+        let custom_model =
+            seed_legacy_endpoint_db("custom-model", "light", "", "custom-live-v1", "");
+        let engine_model = StorageSyncEngine::open(&custom_model.0).expect("open custom-model db");
+        let (_, endpoint_model) = engine_model
+            .get_theme_and_endpoint()
+            .expect("read custom-model endpoint");
+        assert_eq!(endpoint_model.live_model, "custom-live-v1");
+        assert_eq!(endpoint_model.consolidator_model, "");
     }
 }

@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSummary, type FileSummary } from '../src/shared/fileSummary.ts';
 
 const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-const SUMMARY_MODELS = ['gemini-flash-lite-latest', 'gemini-3.8-flash'] as const;
+const SUMMARY_MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'] as const;
 const TRANSIENT_STATUSES = [500, 502, 503, 504];
 const SHORT_COOLDOWN_MS = 60_000;
 
@@ -94,6 +94,7 @@ export function createGeminiFileSummarizer(key: string, fetchImpl: typeof fetch)
   ): Promise<FileSummary> => {
     const retryTimes: number[] = [];
     let invalidOutput = false;
+    let unavailableModels = 0;
     for (const model of SUMMARY_MODELS) {
       signal.throwIfAborted();
       const now = Date.now();
@@ -136,11 +137,15 @@ export function createGeminiFileSummarizer(key: string, fetchImpl: typeof fetch)
         throw new GeminiFileSummaryError(422, 'Gemini could not read this file. Try another copy or format.');
       } else if (response.status === 401 || response.status === 403) {
         throw new GeminiFileSummaryError(503, 'Gemini access was denied. Check your local server settings.');
-      } else if (!TRANSIENT_STATUSES.includes(response.status) && response.status !== 404) {
+      } else if (response.status === 404) {
+        unavailableModels += 1;
+      } else if (!TRANSIENT_STATUSES.includes(response.status)) {
         throw new GeminiFileSummaryError(502, 'Gemini could not summarize this file. Please try again.');
       }
     }
-    if (retryTimes.length === SUMMARY_MODELS.length) throw quotaError(Math.min(...retryTimes));
+    if (retryTimes.length > 0 && retryTimes.length + unavailableModels === SUMMARY_MODELS.length) {
+      throw quotaError(Math.min(...retryTimes));
+    }
     if (invalidOutput) throw new GeminiFileSummaryError(422, 'No readable content was found to summarize.');
     throw new GeminiFileSummaryError(503, 'Gemini is temporarily unavailable for file summaries. Try again shortly.');
   };

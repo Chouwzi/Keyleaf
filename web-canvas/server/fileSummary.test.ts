@@ -264,7 +264,7 @@ describe('file summary middleware', () => {
       ]);
     }
     const requests = upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-    expect(requests.map(({ model }) => model)).toEqual(['gemini-flash-lite-latest', 'gemini-3.8-flash', 'gemini-3.8-flash']);
+    expect(requests.map(({ model }) => model)).toEqual(['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-flash-latest']);
     expect(requests[0].input).toEqual(requests[1].input);
   });
 
@@ -284,6 +284,23 @@ describe('file summary middleware', () => {
         error: expect.stringMatching(/^Gemini has reached its usage limit for file summaries\. Try again in about 30 min\.$/),
       });
     }
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves 429 quota guidance when primary hits rate limit and fallback model returns 404', async () => {
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '1800' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const url = await listen(upstream);
+    const result = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' },
+      body: 'sample',
+    });
+    expect(result.status).toBe(429);
+    expect(await result.json()).toEqual({
+      error: expect.stringMatching(/^Gemini has reached its usage limit for file summaries\. Try again in about 30 min\.$/),
+    });
     expect(upstream).toHaveBeenCalledTimes(2);
   });
 
