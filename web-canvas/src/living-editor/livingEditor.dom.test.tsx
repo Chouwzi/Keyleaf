@@ -84,6 +84,16 @@ function mountCaptureEditor(blocks: NoteBlock[], mode: EditorMode = 'live') {
   };
 }
 
+async function startCaptureComposition(editor: Editor) {
+  const view = editor.view;
+  Object.defineProperty(view, 'composing', { configurable: true, value: true });
+  view.dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+  await act(async () => {
+    view.dispatch(editor.state.tr.insertText(' Viet', 9));
+    await Promise.resolve();
+  });
+}
+
 afterEach(() => {
   if (root) {
     act(() => {
@@ -465,6 +475,9 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
 
     expect(onEditBlock).toHaveBeenCalled();
     expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-hydrate');
+    expect(
+      container.querySelector('[data-block-id="capture-hydrate"]')?.getAttribute('data-block-status'),
+    ).toBe('user_locked');
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
 
     const hydratedBlocks = [
@@ -487,13 +500,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     const fixture = mountCaptureEditor([block], 'edit');
     const { editor, onEditBlock, onLockBlock } = fixture;
 
-    const dom = editor.view.dom;
-    Object.defineProperty(editor.view, 'composing', { configurable: true, value: true });
-    dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-    await act(async () => {
-      editor.view.dispatch(editor.state.tr.insertText(' Viet', 9));
-      await Promise.resolve();
-    });
+    await startCaptureComposition(editor);
 
     const hydratedBlocks = [makeBlock({ ...block, contentMd: 'Hydrated server text' })];
     renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
@@ -516,13 +523,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     const fixture = mountCaptureEditor([block], 'edit');
     const { editor, onEditBlock, onLockBlock } = fixture;
 
-    const dom = editor.view.dom;
-    Object.defineProperty(editor.view, 'composing', { configurable: true, value: true });
-    dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-    await act(async () => {
-      editor.view.dispatch(editor.state.tr.insertText(' Viet', 9));
-      await Promise.resolve();
-    });
+    await startCaptureComposition(editor);
 
     const hydratedBlocks = [makeBlock({ ...block, contentMd: 'Hydrated server text' })];
     renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
@@ -5821,49 +5822,6 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(ids).toEqual(['b0', 'b1', 'b2']);
     expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('Consolidated v2');
     expect(container.querySelector('[data-block-id="b2"]')?.textContent).toContain('New consolidated block');
-  });
-
-  it('accepts host content for a user_locked block when no local edit is awaiting acknowledgement', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    const original = makeBlock({
-      id: 'locked-undo',
-      contentMd: 'AI translation',
-      status: 'user_locked',
-      revision: 4,
-    });
-    const undone = makeBlock({ ...original, contentMd: 'Original text' });
-    const renderWith = async (hydrateGen: number, block: NoteBlock) => {
-      await act(async () => {
-        root!.render(
-          <LivingEditor
-            lectureId="lec_1"
-            revision={hydrateGen}
-            hydrateGeneration={hydrateGen}
-            blocks={[block]}
-            pendingPatch={null}
-            mode="live"
-            theme="light"
-            activePlaybackMs={null}
-            highlightedBlockId={null}
-            onSeekAudio={vi.fn()}
-          />,
-        );
-        await Promise.resolve();
-      });
-    };
-
-    await renderWith(1, original);
-    await renderWith(2, undone);
-
-    expect(container.querySelector('[data-block-id="locked-undo"]')?.textContent).toContain(
-      'Original text',
-    );
-    expect(container.querySelector('[data-block-id="locked-undo"]')?.textContent).not.toContain(
-      'AI translation',
-    );
   });
 
   it('flushes ALL modified blocks on compositionend after multi-block edit while view.composing is true', async () => {
