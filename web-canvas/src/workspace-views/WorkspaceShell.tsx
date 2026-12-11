@@ -2069,7 +2069,10 @@ function WorkspaceShellInner() {
         }}
       />
 
-      <ToastViewport isCompact={isCompact} />
+      <ToastViewport
+        isCompact={isCompact}
+        compactPlacement={activeView === 'lecture' ? 'bottom' : 'top'}
+      />
     </div>
   );
 }
