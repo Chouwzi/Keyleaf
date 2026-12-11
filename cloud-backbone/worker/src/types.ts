@@ -77,7 +77,28 @@ export const VALID_CALLOUT_KINDS: ReadonlySet<CalloutKind> = new Set([
   'note',
 ]);
 
-// Minimal Web-Standard R2 bindings compatible with Cloudflare Workers Runtime & unit tests.
+export const VALID_SUMMARY_STYLES: ReadonlySet<NoteSummaryStyle> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+
+export const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<FinalReviewDepth> = new Set([
+  'thorough',
+  'standard',
+  'off',
+]);
+
+export const VALID_CAPTURE_PACES: ReadonlySet<CapturePace> = new Set([
+  'balanced',
+  'fast',
+]);
+
+// ---------------------------------------------------------------------------
+// Minimal Web-Standard Cloudflare Workers Structural Bindings (Zero npm deps)
+// ---------------------------------------------------------------------------
 export interface R2Range {
   offset?: number;
   length?: number;
@@ -98,10 +119,17 @@ export interface R2GetOptions {
   range?: R2Range;
 }
 
+export interface R2ListOptions {
+  prefix?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 export interface R2ObjectLike {
   readonly key: string;
   readonly size: number;
   readonly etag: string;
+  readonly uploaded?: Date;
   readonly httpMetadata?: R2HTTPMetadata;
   readonly customMetadata?: Record<string, string>;
 }
@@ -109,6 +137,12 @@ export interface R2ObjectLike {
 export interface R2ObjectBodyLike extends R2ObjectLike {
   readonly body: ReadableStream<Uint8Array>;
   arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface R2ObjectsLike {
+  readonly objects: readonly R2ObjectLike[];
+  readonly truncated: boolean;
+  readonly cursor?: string;
 }
 
 export interface R2BucketLike {
@@ -120,14 +154,83 @@ export interface R2BucketLike {
     options?: R2PutOptions,
   ): Promise<R2ObjectLike>;
   delete(key: string): Promise<void>;
+  list?(options?: R2ListOptions): Promise<R2ObjectsLike>;
+}
+
+export interface D1MetaLike {
+  readonly changes?: number;
+  readonly last_row_id?: number;
+  readonly duration?: number;
+}
+
+export interface D1ResultLike<T = Record<string, unknown>> {
+  readonly results: T[];
+  readonly success: boolean;
+  readonly meta?: D1MetaLike;
+}
+
+export interface D1ExecResultLike {
+  readonly count: number;
+  readonly duration: number;
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  run<T = Record<string, unknown>>(): Promise<D1ResultLike<T>>;
+  all<T = Record<string, unknown>>(): Promise<D1ResultLike<T>>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+  batch<T = Record<string, unknown>>(
+    statements: readonly D1PreparedStatementLike[],
+  ): Promise<D1ResultLike<T>[]>;
+  exec?(query: string): Promise<D1ExecResultLike>;
+}
+
+export interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException?(): void;
+}
+
+export interface RateLimitOutcomeLike {
+  readonly success: boolean;
+}
+
+export interface RateLimitLike {
+  limit(options: { key: string }): Promise<RateLimitOutcomeLike>;
+}
+
+export interface AssetsFetcherLike {
+  fetch(request: Request): Promise<Response>;
 }
 
 export interface WorkerEnv {
-  R2_AUDIO: R2BucketLike;
-  SUPABASE_ISSUER: string;
+  DB?: D1DatabaseLike;
+  R2_AUDIO?: R2BucketLike;
+  ASSETS?: AssetsFetcherLike;
+  RATE_LIMITER?: RateLimitLike;
+  ENVIRONMENT?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  SUPABASE_ISSUER?: string;
   SUPABASE_AUDIENCE?: string;
   SUPABASE_JWKS_URL?: string;
   SUPABASE_JWKS_JSON?: string;
+  AUTH_JWT_PRIVATE_JWK?: string;
+  AUTH_JWT_ISSUER?: string;
+  ADMIN_BOOTSTRAP_EMAIL?: string;
+  ADMIN_BOOTSTRAP_PASSWORD?: string;
+  ADMIN_BOOTSTRAP_SECRET?: string;
+  ADMIN_EMAILS?: string;
+  ADMIN_USER_IDS?: string;
+  AVAILABLE_MODELS_JSON?: string;
+  DEFAULT_FAST_MODEL?: string;
+  DEFAULT_DEEP_MODEL?: string;
+  DEFAULT_GEMINI_MODEL?: string;
+  TRUST_X_FORWARDED_FOR?: string;
   ALLOWED_ORIGINS?: string;
   ALLOWED_UPSTREAM_HOSTS?: string;
   MAX_AUDIO_UPLOAD_BYTES?: string;
@@ -135,7 +238,407 @@ export interface WorkerEnv {
   MAX_SYNTHESIS_BODY_BYTES?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
-  DEFAULT_GEMINI_MODEL?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Control-Plane Domain Models (Aligned with Contracts #5 & #7)
+// ---------------------------------------------------------------------------
+export type ModelProvider = 'gemini' | 'openai_transcriptions' | 'openai_chat_input_audio';
+export type ModelTier = 'fast' | 'balanced' | 'deep';
+export type ModelRole = 'fast' | 'deep';
+
+export interface AdminModelRecord {
+  id: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  roles: ModelRole[];
+  enabled: boolean;
+  supportsAudio: boolean;
+  supportsNativeOgg: boolean;
+  supportsStreaming: boolean;
+  priority: number;
+  maxContextTokens: number;
+  inputCostPer1mUsd: number;
+  outputCostPer1mUsd: number;
+  description: string;
+  isDefaultFast: boolean;
+  isDefaultDeep: boolean;
+  requests30d: number;
+  tokens30d: number;
+  estimatedCost30dUsd: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PublicModelDescriptor {
+  id: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  roles: ModelRole[];
+  supportsAudio: boolean;
+  supportsNativeOgg: boolean;
+  supportsStreaming: boolean;
+  priority: number;
+  description: string;
+  isDefaultFast: boolean;
+  isDefaultDeep: boolean;
+}
+
+export interface PublicModelCatalogResponse {
+  catalogVersion: number;
+  updatedAt: number;
+  defaultFastModel: string;
+  defaultDeepModel: string;
+  defaultFastModelId: string;
+  defaultDeepModelId: string;
+  serverModeAvailable: boolean;
+  byokAllowed: boolean;
+  byokSupported: boolean;
+  authenticated: boolean;
+  serverVersion: string;
+  models: PublicModelDescriptor[];
+  userQuota?: {
+    monthlyRequestLimit: number;
+    monthlyRequestsUsed: number;
+    monthlyTokenLimit: number;
+    monthlyTokensUsed: number;
+    r2StorageLimitBytes: number;
+    r2StorageUsedBytes: number;
+  };
+}
+
+export type UserRole = 'user' | 'admin';
+export type UserStatus = 'active' | 'suspended';
+export type AccessMode = 'hosted' | 'byok' | 'hybrid';
+
+export interface UserQuotas {
+  monthlyRequestLimit: number;
+  monthlyTokenLimit: number;
+  r2StorageLimitBytes: number;
+}
+
+export interface AdminUserRecord {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  status: UserStatus;
+  suspendedReason: string | null;
+  accessMode: AccessMode;
+  quotas: UserQuotas;
+  usage: {
+    monthlyRequestsUsed: number;
+    monthlyTokensUsed: number;
+    r2StorageUsedBytes: number;
+    courseCount: number;
+    lectureCount: number;
+    estimatedCost30dUsd: number;
+  };
+  quotaResetAt: number;
+  lastActiveAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StoredUserRecord {
+  id: string;
+  email: string;
+  displayName: string;
+  passwordHash: string | null;
+  role: UserRole;
+  status: UserStatus;
+  suspendedReason: string | null;
+  accessMode: AccessMode;
+  monthlyRequestLimit: number;
+  monthlyTokenLimit: number;
+  r2StorageLimitBytes: number;
+  monthlyRequestsUsed: number;
+  monthlyTokensUsed: number;
+  quotaResetAt: number;
+  lastActiveAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CourseRecord {
+  id: string;
+  userId: string;
+  title: string;
+  colorHex: string;
+  glossaryHint: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
+export interface AudioObjectRecord {
+  userId: string;
+  lectureId: string;
+  r2Key: string;
+  sizeBytes: number;
+  sha256Hex: string;
+  durationMs: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AdminCourseRow {
+  id: string;
+  userId: string;
+  ownerEmail: string;
+  title: string;
+  colorHex: string;
+  lectureCount: number;
+  blockCount: number;
+  audioBytes: number;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
+export interface AdminLectureRow {
+  id: string;
+  userId: string;
+  ownerEmail: string;
+  courseId: string;
+  courseTitle: string;
+  title: string;
+  status: 'RECORDING' | 'PAUSED' | 'COMPLETED';
+  durationMs: number;
+  blockCount: number;
+  lockedBlockCount: number;
+  rebalanceEpoch: number;
+  maxSortKeyLength: number;
+  needsRebalance: boolean;
+  audioObject: AudioObjectRecord | null;
+  startedAt: number;
+  endedAt: number | null;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
+export interface AdminAudioRow {
+  r2Key: string;
+  userId: string | null;
+  ownerEmail: string | null;
+  lectureId: string | null;
+  lectureTitle: string | null;
+  sizeBytes: number;
+  sha256Hex: string | null;
+  durationMs: number;
+  state: 'linked' | 'orphan_r2' | 'missing_blob';
+  updatedAt: number;
+}
+
+export interface RateLimitsConfig {
+  synthesisPerMin: number;
+  synthesisPerDay: number;
+  syncOpsPerMin: number;
+  audioUploadsPerHour: number;
+  authPerMin: number;
+  adminPerMin: number;
+  globalPerMin: number;
+}
+
+export interface UploadCapsConfig {
+  maxAudioUploadBytes: number;
+  maxJsonBodyBytes: number;
+  maxSynthesisBodyBytes: number;
+}
+
+export interface SystemFeaturesConfig {
+  hostedSynthesisEnabled: boolean;
+  byokAllowed: boolean;
+  registrationEnabled: boolean;
+  maintenanceMode: boolean;
+  maintenanceNotice: string;
+}
+
+export interface SystemConfigRecord {
+  corsAllowedOrigins: string[];
+  allowedUpstreamHosts: string[];
+  rateLimits: RateLimitsConfig;
+  defaultUserQuotas: UserQuotas;
+  uploadCaps: UploadCapsConfig;
+  features: SystemFeaturesConfig;
+  updatedAt: number;
+  updatedBy: string | null;
+}
+
+export interface ProviderStatusSummary {
+  id: 'gemini' | 'openai';
+  displayName: string;
+  pinnedHost: string;
+  secretConfigured: boolean;
+  secretHint: string | null;
+  enabledModelCount: number;
+  status: 'healthy' | 'unconfigured' | 'degraded';
+}
+
+export interface AdminSystemConfigResponse extends SystemConfigRecord {
+  providers: ProviderStatusSummary[];
+}
+
+export type AuditOutcome = 'success' | 'denied' | 'error';
+
+export interface AdminAuditLogRow {
+  id: number;
+  actorId: string | null;
+  actorEmail: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  outcome: AuditOutcome;
+  summary: string;
+  beforeState: Record<string, unknown> | null;
+  afterState: Record<string, unknown> | null;
+  sourceIp: string;
+  createdAt: number;
+}
+
+export type ErrorSeverity = 'info' | 'warn' | 'error';
+
+export interface ServerErrorLogRow {
+  id: number;
+  requestId: string;
+  route: string;
+  method: string;
+  statusCode: number;
+  errorCode: string;
+  severity: ErrorSeverity;
+  userId: string | null;
+  modelId: string | null;
+  latencyMs: number;
+  summary: string;
+  createdAt: number;
+}
+
+export interface UsageEventInput {
+  userId: string;
+  lectureId?: string | null;
+  action: 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild' | 'sync' | 'audio_upload' | 'byok_session';
+  provider: string;
+  modelId: string;
+  clientMode?: 'hosted' | 'byok';
+  statusCode: number;
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  audioBytes?: number;
+  errorCode?: string | null;
+  createdAt?: number;
+}
+
+export interface UsageEventRecord extends UsageEventInput {
+  id: number;
+  lectureId: string | null;
+  clientMode: 'hosted' | 'byok';
+  audioBytes: number;
+  errorCode: string | null;
+  createdAt: number;
+}
+
+export interface PaginationMeta {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export type AdminOverviewRange = '24h' | '7d' | '30d' | '90d';
+
+export interface AdminOverviewAlert {
+  id: string;
+  severity: 'info' | 'warning' | 'danger';
+  title: string;
+  detail: string;
+  route: '/models' | '/users' | '/content' | '/system';
+}
+
+export interface AdminOverviewResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  kpis: {
+    activeUsers: number;
+    totalUsers: number;
+    activeUsersDeltaPct: number;
+    lecturesRecorded: number;
+    lecturesDeltaPct: number;
+    aiRequests: number;
+    aiRequestsDeltaPct: number;
+    estimatedAiCostUsd: number;
+    estimatedCostDeltaPct: number;
+    totalTokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    r2StorageBytes: number;
+    audioObjectCount: number;
+    orphanAudioCount: number;
+    errorRatePct: number;
+    rateLimitedCount: number;
+    p95ResponseMs: number;
+  };
+  activeDefaults: {
+    fastModelId: string;
+    deepModelId: string;
+    enabledModelCount: number;
+    providerStatus: ProviderStatusSummary[];
+  };
+  series: {
+    dailyUsage: Array<{
+      bucket: string;
+      activeUsers: number;
+      lecturesRecorded: number;
+      aiRequests: number;
+      syncOps: number;
+      audioMinutes: number;
+    }>;
+    usageByModel: Array<{
+      modelId: string;
+      displayName: string;
+      provider: string;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+    }>;
+    storageGrowth: Array<{
+      bucket: string;
+      addedBytes: number;
+      cumulativeBytes: number;
+      objectCount: number;
+    }>;
+    errorBreakdown: {
+      timeline: Array<{
+        bucket: string;
+        rateLimited429: number;
+        auth401: number;
+        server5xx: number;
+        client4xx: number;
+      }>;
+      byCode: Array<{
+        code: string;
+        count: number;
+      }>;
+    };
+    modeShare: {
+      hostedUsers: number;
+      byokUsers: number;
+      hybridUsers: number;
+      hostedRequests: number;
+      byokReportedSessions: number;
+      trend: Array<{
+        bucket: string;
+        hostedRequests: number;
+        byokSessions: number;
+      }>;
+    };
+  };
+  recentAlerts: AdminOverviewAlert[];
 }
 
 /**
@@ -145,6 +648,8 @@ export interface WorkerEnv {
 export const USER_ERROR_MESSAGES = {
   AUTH_REQUIRED: 'Please sign in again to continue.',
   FORBIDDEN: 'You do not have access to this lecture.',
+  ADMIN_FORBIDDEN: 'Administrator access is required for this area.',
+  USER_SUSPENDED: 'This account is currently paused. Contact support for help.',
   ORIGIN_NOT_ALLOWED: 'This app location is not permitted.',
   INVALID_REQUEST: 'The request could not be processed. Please try again.',
   BODY_TOO_LARGE: 'The request is too large to process.',
@@ -155,12 +660,29 @@ export const USER_ERROR_MESSAGES = {
   AUDIO_TOO_LARGE: 'This recording is too large to upload.',
   AUDIO_NOT_FOUND: 'Audio for this lecture was not found.',
   AUDIO_RANGE_INVALID: 'The requested audio position is outside this recording.',
+  STORAGE_UNAVAILABLE: 'Cloud audio storage is not available right now.',
+  STORAGE_QUOTA_EXCEEDED: 'Your audio storage limit has been reached.',
   SYNC_ITEM_LOCKED: 'This note was edited by you and was kept unchanged.',
   SYNC_ORDER_INVALID: 'Note ordering could not be verified. Please refresh and try again.',
   SYNC_STALE_CHANGE: 'A newer version of this note is already saved. Please refresh and try again.',
   UPSTREAM_HOST_BLOCKED: 'The selected note service address is not allowed.',
   SYNTHESIS_UNAVAILABLE: 'The note service is temporarily unavailable. Please try again shortly.',
   SYNTHESIS_AUDIO_UNSUPPORTED: 'This note service requires a different recording format.',
+  RATE_LIMITED: 'Too many requests right now. Please wait a moment and try again.',
+  QUOTA_EXCEEDED: 'Your monthly usage limit has been reached.',
+  MODEL_NOT_FOUND: 'The selected note mode was not found.',
+  MODEL_NOT_AVAILABLE: 'This note mode is currently unavailable. Please choose another option.',
+  MODEL_DISABLED: 'The selected note mode is currently unavailable.',
+  MODEL_IN_USE: 'Reassign the default note mode before removing this entry.',
+  MODEL_DUPLICATE: 'A note mode with this identifier already exists.',
+  USER_NOT_FOUND: 'The requested account was not found.',
+  USER_DUPLICATE: 'An account with this email already exists.',
+  INVALID_CREDENTIALS: 'The email or password is not valid.',
+  CONFIG_INVALID: 'One or more settings values are not valid.',
+  SELF_ACTION_BLOCKED: 'You cannot pause, demote, or delete your own administrator account.',
+  LAST_ADMIN_BLOCKED: 'At least one active administrator account must remain.',
+  SERVICE_MAINTENANCE: 'The note service is undergoing maintenance. Please try again shortly.',
+  SERVICE_UNAVAILABLE: 'The note service is temporarily unavailable. Please try again shortly.',
   INTERNAL_ERROR: 'Something went wrong. Please try again shortly.',
 } as const;
 
@@ -170,14 +692,21 @@ export class CloudApiError extends Error {
   readonly status: number;
   readonly code: UserErrorCode;
   readonly userMessage: string;
+  readonly retryAfterSeconds?: number;
 
-  constructor(status: number, code: UserErrorCode, customUserMessage?: string) {
+  constructor(
+    status: number,
+    code: UserErrorCode,
+    customUserMessage?: string,
+    retryAfterSeconds?: number,
+  ) {
     const safeMessage = customUserMessage ?? USER_ERROR_MESSAGES[code];
     super(safeMessage);
     this.name = 'CloudApiError';
     this.status = status;
     this.code = code;
     this.userMessage = safeMessage;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -187,6 +716,16 @@ export const UUID_REGEX =
 export const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 export const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
 
 export function isValidUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_REGEX.test(value);
@@ -209,6 +748,55 @@ export function isValidModelId(value: unknown): value is string {
     MODEL_ID_REGEX.test(value) &&
     !value.includes('..')
   );
+}
+
+export function isValidEmail(value: unknown): value is string {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < 3 || trimmed.length > 320 || !EMAIL_REGEX.test(trimmed)) {
+    return false;
+  }
+  const lastDot = trimmed.lastIndexOf('.');
+  return lastDot > 0 && trimmed.length - lastDot - 1 >= 2;
+}
+
+export function normalizeEmail(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function maskSecretHint(secret: string | undefined): {
+  secretConfigured: boolean;
+  secretHint: string | null;
+} {
+  const trimmed = secret?.trim() ?? '';
+  if (!trimmed || trimmed.startsWith('REPLACE_WITH_')) {
+    return { secretConfigured: false, secretHint: null };
+  }
+  if (trimmed.length < 8) {
+    return { secretConfigured: true, secretHint: 'configured' };
+  }
+  return { secretConfigured: true, secretHint: `****${trimmed.slice(-4)}` };
+}
+
+export function validateCorsOriginEntry(entry: string): string | null {
+  const trimmed = entry.trim();
+  if (!trimmed || trimmed === '*') {
+    return null;
+  }
+  try {
+    const url = new URL(trimmed);
+    const isHttps = url.protocol === 'https:';
+    const isLoopbackHttp =
+      url.protocol === 'http:' && (url.hostname === '127.0.0.1' || url.hostname === 'localhost');
+    if ((isHttps || isLoopbackHttp) && url.origin !== 'null') {
+      return url.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export const DEFAULT_ALLOWED_UPSTREAM_HOSTS: readonly string[] = [
@@ -274,7 +862,7 @@ export function isPrivateOrBlockedHost(rawHost: string): boolean {
 }
 
 /**
- * Strict SSRF guard for all outbound Worker requests (AI gateways & JWKS).
+ * Strict SSRF guard for all outbound Worker requests (AI gateways, Supabase & JWKS).
  * Enforces HTTPS-only, zero credentials, default 443 port, non-private public DNS host,
  * and exact case-insensitive membership in an explicit allowlist.
  */

@@ -177,19 +177,12 @@ impl RuntimeContainer {
     }
 
     fn sync_idle_wav_duration_before_stop(&mut self, lecture_id: &str) {
-        let Some(filename) = bridge::safe_wav_filename_for_lecture(lecture_id) else {
-            return;
-        };
         let audio_dir = self.audio_dir();
-        if let Ok(Some(recovered_ms)) =
-            WavFileRecorder::recover_existing_duration_ms(&audio_dir, &filename)
-        {
-            #[cfg(target_os = "windows")]
-            let router = self.live.runtime_mut().router_mut();
-            #[cfg(not(target_os = "windows"))]
-            let router = self.live.runtime.router_mut();
-            let _ = router.sync_idle_lecture_duration_floor(lecture_id, recovered_ms);
-        }
+        #[cfg(target_os = "windows")]
+        let router = self.live.runtime_mut().router_mut();
+        #[cfg(not(target_os = "windows"))]
+        let router = self.live.runtime.router_mut();
+        let _ = bridge::sync_idle_wav_duration_before_stop(router, &audio_dir, lecture_id);
     }
 
     fn dispatch_intent(&mut self, caller_window: &str, raw_frame_json: &str) -> String {
