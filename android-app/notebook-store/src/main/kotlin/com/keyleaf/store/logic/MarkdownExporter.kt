@@ -11,8 +11,8 @@ internal object MarkdownExporter {
     private val LEADING_HEADING_HASH_REGEX = Regex("^#{1,6}(?:\\s+|$)")
     private val LINE_SPLIT_REGEX = Regex("\\r\\n|[\\r\\n\\u0085\\u2028\\u2029]")
     private val NEWLINE_RUN_REGEX = Regex("[\\r\\n\\u0085\\u2028\\u2029]+")
-    private val ORDERED_MARKER_PREFIX_REGEX = Regex("^(\\d+)[.)][ \\t]")
-    private val BULLET_MARKER_PREFIX_REGEX = Regex("^[-*•][ \\t]")
+    private val ORDERED_MARKER_PREFIX_REGEX = Regex("^(\\d+)[.)](?:[ \\t]|$)")
+    private val BULLET_MARKER_PREFIX_REGEX = Regex("^[-*•](?:[ \\t]|$)")
 
     private enum class ListKind {
         BULLET,
@@ -126,9 +126,9 @@ internal object MarkdownExporter {
     }
 
     private fun stripLeadingHeadingHashes(raw: String): String =
-        raw.trim()
+        raw.replace(NEWLINE_RUN_REGEX, " ")
+            .trim()
             .replace(LEADING_HEADING_HASH_REGEX, "")
-            .replace(NEWLINE_RUN_REGEX, " ")
             .trim()
 
     private fun resolveOrderedListStart(

@@ -293,6 +293,23 @@ class ContextBuilderTest {
         }
     }
 
+    @Test
+    fun dr4StripsLeadingHeadingHashesAcrossUnicodeLineTerminatorsInOutline() {
+        val headings = listOf(
+            block("h1", BlockType.H2, "##\u2028Title"),
+            block("h2", BlockType.H2, "\u2028## Leading"),
+            block("h3", BlockType.H3, "\u0007###\u0085Section"),
+        )
+        val ctx = builder.buildLiveUserContext(headings, emptyList(), 0L, 1000L)
+        val lines = ctx.userContext.lines()
+
+        assertTrue(lines.contains("- [h1] h2: Title"), ctx.userContext)
+        assertTrue(lines.contains("- [h2] h2: Leading"), ctx.userContext)
+        assertTrue(lines.contains("- [h3] h3: Section"), ctx.userContext)
+        assertFalse(ctx.userContext.contains("h2: ##"), ctx.userContext)
+        assertFalse(ctx.userContext.contains("h3: ###"), ctx.userContext)
+    }
+
     private fun block(
         id: String,
         type: BlockType,

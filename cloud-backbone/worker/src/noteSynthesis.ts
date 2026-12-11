@@ -197,15 +197,15 @@ function hasRiffWaveHeader(bytes: Uint8Array): boolean {
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
 const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
-const LINE_BREAK_RE = /\r\n|[\r\n\u2028\u2029]/;
-const LINE_BREAK_RUN_RE = /[\r\n\u2028\u2029]+/g;
-const LEADING_LINE_BREAKS_RE = /^[\r\n\u2028\u2029]+/;
+const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
+const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
+const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
-const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)][ \t]/;
+const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
-  return raw.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').trim().slice(0, maxLength);
+  return raw.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, ' ').trim().slice(0, maxLength);
 }
 
 function sanitizeCustomInstruction(raw: string | undefined): string {
@@ -217,7 +217,7 @@ function isHeadingBlockType(type: BlockType): boolean {
 }
 
 function stripHeadingPrefix(raw: string): string {
-  return raw.trim().replace(LEADING_HEADING_HASH_RE, '').replace(LINE_BREAK_RUN_RE, ' ').trim();
+  return raw.replace(LINE_BREAK_RUN_RE, ' ').trim().replace(LEADING_HEADING_HASH_RE, '').trim();
 }
 
 function measureLineIndent(line: string): number {
@@ -510,23 +510,28 @@ export function sanitizeAiMutations(
     }
   }
 
-  // O(M) single-pass reference index so coalescing never scans forward quadratically.
-  const lastRefIndex = new Map<string, number>();
-  const recordRef = (id: string | null | undefined, idx: number) => {
-    if (id) lastRefIndex.set(id, idx);
+  // O(M) single-pass bidirectional reference and duplicate-ID index so coalescing never
+  // absorbs a block referenced anywhere in the batch (including earlier retract.supersededBy)
+  // or mis-remaps citations when duplicate insert IDs exist.
+  const referencedIds = new Set<string>();
+  const insertIdCounts = new Map<string, number>();
+  const recordRef = (id: string | null | undefined) => {
+    if (id) referencedIds.add(id);
   };
-  for (let i = 0; i < mutations.length; i += 1) {
-    const m = mutations[i]!;
+  for (const m of mutations) {
     if (m.type === 'insert') {
-      recordRef(m.afterBlockId, i);
+      insertIdCounts.set(m.block.id, (insertIdCounts.get(m.block.id) ?? 0) + 1);
+      if (m.afterBlockId !== m.block.id) {
+        recordRef(m.afterBlockId);
+      }
     } else if (m.type === 'update') {
-      recordRef(m.block.id, i);
+      recordRef(m.block.id);
     } else if (m.type === 'retract') {
-      recordRef(m.blockId, i);
-      recordRef(m.supersededBy, i);
+      recordRef(m.blockId);
+      recordRef(m.supersededBy);
     } else if (m.type === 'replace') {
-      recordRef(m.retractedBlockId, i);
-      recordRef(m.replacement.id, i);
+      recordRef(m.retractedBlockId);
+      recordRef(m.replacement.id);
     }
   }
 
@@ -557,11 +562,12 @@ export function sanitizeAiMutations(
       prev.block.contentMd.trim().length > 0 &&
       curr.block.contentMd.trim().length > 0
     ) {
-      const referencedLater = (lastRefIndex.get(curr.block.id) ?? -1) > i;
+      const isReferencedOrDuplicated =
+        referencedIds.has(curr.block.id) || (insertIdCounts.get(curr.block.id) ?? 0) > 1;
       const currFirstNum = parseFirstOrderedNumber(curr.block.contentMd);
       const isExplicitRestart =
         currFirstNum === 1 && (prevEntry.initialItemCount >= 2 || prevEntry.maxStartNumber >= 2);
-      if (!referencedLater && !isExplicitRestart) {
+      if (!isReferencedOrDuplicated && !isExplicitRestart) {
         if (!prevEntry.lines) {
           prevEntry.lines = [prev.block.contentMd.trimEnd()];
         }

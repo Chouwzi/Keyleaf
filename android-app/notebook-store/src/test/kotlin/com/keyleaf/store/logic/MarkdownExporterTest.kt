@@ -286,4 +286,33 @@ class MarkdownExporterTest {
         assertTrue(md.contains("1. Step A\n  - Sub A\n2. Step B\n3. Step C"), md)
         assertFalse(md.contains('\r'))
     }
+
+    @Test
+    fun dr4ExportsEmptyParentListMarkersAndUnicodeSeparatedHeadingsWithoutDuplication() {
+        val blocks = listOf(
+            block("h_u1", "a1", BlockType.H2, "##\u2028Title"),
+            block("h_u2", "a2", BlockType.H2, "\u2028## Leading"),
+            block("h_u3", "a3", BlockType.H3, "\u0085###\u2029Sub"),
+            block("h_blank", "a4", BlockType.H2, "##\u2028"),
+            block("b_empty_parent", "a5", BlockType.BULLET, "- \n  - Child"),
+            block("n_empty_parent", "a6", BlockType.NUMBERED, "5. \n  - Sub"),
+            block("p_sep", "a7", BlockType.PARAGRAPH, "Break"),
+            block("n_one_empty", "a8", BlockType.NUMBERED, "1. \n  - Nested"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("## Title"), md)
+        assertTrue(md.contains("## Leading"), md)
+        assertTrue(md.contains("### Sub"), md)
+        assertFalse(md.contains("## ##"), md)
+        assertFalse(md.contains("### ###"), md)
+        assertFalse(md.lines().any { it.trim() == "##" }, md)
+        assertTrue(md.contains("- \n  - Child"), md)
+        assertFalse(md.contains("- -"), md)
+        assertTrue(md.contains("5. \n  - Sub"), md)
+        assertFalse(md.contains("1. 5."), md)
+        assertTrue(md.contains("1. \n  - Nested"), md)
+        assertFalse(md.contains("1. 1."), md)
+    }
 }

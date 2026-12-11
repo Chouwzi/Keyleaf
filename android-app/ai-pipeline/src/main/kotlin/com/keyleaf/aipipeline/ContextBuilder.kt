@@ -194,10 +194,11 @@ $hintSection""".trimIndent()
         if (headings.isEmpty()) return "OUTLINE: (none — start with h1/h2)"
 
         val lines = headings.map { b ->
-            val stripped = b.contentMd
-                .trim()
+            val sanitized = sanitizePromptSegment(b.contentMd, Int.MAX_VALUE)
+            val title = sanitized
                 .replace(LEADING_HEADING_HASH_REGEX, "")
-            val title = sanitizePromptSegment(stripped, MAX_OUTLINE_TITLE_CHARS)
+                .trim()
+                .take(MAX_OUTLINE_TITLE_CHARS)
             "- [${b.id}] ${b.type.wireName}: $title"
         }
 

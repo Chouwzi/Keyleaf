@@ -958,6 +958,98 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
     expect(prompts[0]).toContain('merge adjacent fragmented numbered blocks');
     expect(prompts[1]).toContain('merge adjacent fragmented numbered blocks');
   });
+
+  test('DR4-01/DR4-04/DR4-05: guards empty parent restarts, earlier retract.supersededBy, duplicate insert IDs, and U+0085 NEL parity', async () => {
+    const mkNum = (id: string, contentMd: string) => ({
+      type: 'insert',
+      afterBlockId: null,
+      block: { id, type: 'numbered', contentMd, status: 'draft' },
+    });
+
+    // DR4-01: Empty parent list markers ("1. \n  - Sub", "5. \n  - Sub") trigger explicit restart
+    const emptyParentRes = sanitizeAiMutations(
+      [mkNum('ep-1', '1. Alpha\n2. Beta'), mkNum('ep-2', '1. \n  - Sub')],
+      new Set(),
+    );
+    expect(emptyParentRes.mutations).toHaveLength(2);
+
+    const highEmptyParentRes = sanitizeAiMutations(
+      [mkNum('ep-3', '5. \n  - Parentless'), mkNum('ep-4', '1. \n  - Fresh')],
+      new Set(),
+    );
+    expect(highEmptyParentRes.mutations).toHaveLength(2);
+
+    // DR4-04a: Earlier retract.supersededBy pointing at a later numbered insert blocks absorption
+    const earlierRetractRes = sanitizeAiMutations(
+      [
+        { type: 'retract', blockId: 'old-1', reason: 'fix', supersededBy: 'n-2' },
+        mkNum('n-1', '1. Step A'),
+        mkNum('n-2', '1. Step B'),
+      ],
+      new Set(),
+    );
+    expect(earlierRetractRes.mutations).toHaveLength(3);
+    expect(earlierRetractRes.absorbedBlockIdMap['n-2']).toBeUndefined();
+
+    // DR4-04b: Duplicate insert IDs are not absorbed or mis-mapped in absorbedBlockIdMap
+    const dupInsertRes = sanitizeAiMutations(
+      [
+        mkNum('n-base', '1. First'),
+        mkNum('dup-id', '1. Second'),
+        { type: 'insert', afterBlockId: null, block: { id: 'dup-id', type: 'paragraph', contentMd: 'Surviving', status: 'draft' } },
+      ],
+      new Set(),
+    );
+    expect(dupInsertRes.mutations).toHaveLength(3);
+    expect(dupInsertRes.absorbedBlockIdMap['dup-id']).toBeUndefined();
+
+    // DR4-05: U+0085 (NEL) parity across paragraph promotion, heading stripping, list splitting, and prompt sanitization
+    const nelRes = sanitizeAiMutations(
+      [
+        { type: 'insert', afterBlockId: null, block: { id: 'p-nel', type: 'paragraph', contentMd: '# Title\u0085Body', status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'h-nel-1', type: 'h2', contentMd: '##\u0085Title', status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'h-nel-2', type: 'h2', contentMd: '\u0085## Leading', status: 'draft' } },
+        { type: 'insert', afterBlockId: null, block: { id: 'h-nel-empty', type: 'h2', contentMd: '##\u0085', status: 'draft' } },
+        mkNum('n-nel-1', '1. One\u00852. Two'),
+        mkNum('n-nel-2', '1. Restart'),
+      ],
+      new Set(),
+    );
+    expect(nelRes.mutations).toHaveLength(5);
+    expect(nelRes.mutations[0]?.type === 'insert' && nelRes.mutations[0].block.type).toBe('paragraph');
+    expect(nelRes.mutations[1]?.type === 'insert' && nelRes.mutations[1].block.contentMd).toBe('Title');
+    expect(nelRes.mutations[2]?.type === 'insert' && nelRes.mutations[2].block.contentMd).toBe('Leading');
+
+    let observedSystem = '';
+    let observedOutline: unknown = null;
+    const mod = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as {
+          system_instruction: { parts: Array<{ text: string }> };
+          contents: Array<{ parts: Array<{ text?: string }> }>;
+        };
+        observedSystem = parsed.system_instruction.parts[0]?.text ?? '';
+        const ctx = JSON.parse(parsed.contents[0]?.parts[0]?.text ?? '{}') as Record<string, unknown>;
+        observedOutline = ctx['outline'] ?? null;
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"mutations":[]}' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    await mod.synthesize({
+      action: 'polish',
+      lectureId: 'lec-1',
+      courseGlossary: 'TermA\u0085TermB',
+      preferences: { summaryStyle: 'custom', customSummaryPrompt: 'RuleA\u0085RuleB' },
+      existingBlocks: [{ id: 'h-u', sortKey: '0001V', type: 'h2', contentMd: '##\u0085Heading', status: 'stable' }],
+    });
+    expect(observedSystem).toContain('TermA TermB');
+    expect(observedSystem).toContain('RuleA RuleB');
+    expect(observedSystem).not.toContain('\u0085');
+    expect(observedOutline).toEqual([{ id: 'h-u', type: 'h2', title: 'Heading' }]);
+  });
 });
 
 describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
