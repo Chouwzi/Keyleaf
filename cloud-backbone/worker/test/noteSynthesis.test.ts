@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { encodeBytesToBase64Url, type PublicJwk } from '../src/auth';
 import { createCloudBackboneWorker } from '../src/index';
 import {
+  DEFAULT_GEMINI_MODEL,
   NoteSynthesisModule,
   sanitizeAiMutations,
   type SynthesisContextBlock,
@@ -121,6 +122,7 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
 
   test('routes audio/ogg natively to Gemini (zero transcode) and excludes user_locked blocks from AI mutations', async () => {
     let transcoderCalled = false;
+    let observedUrl = '';
     let observedMime = '';
     let observedRedirect: RequestRedirect | undefined;
 
@@ -130,7 +132,8 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
         transcoderCalled = true;
         return buildMinimalWavFixture();
       },
-      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        observedUrl = String(input);
         observedRedirect = init?.redirect;
         const payload = JSON.parse(String(init?.body)) as {
           contents: Array<{ parts: Array<{ inline_data?: { mime_type: string } }> }>;
@@ -192,6 +195,9 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
     });
 
     expect(transcoderCalled).toBe(false);
+    expect(observedUrl).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
+    );
     expect(observedMime).toBe('audio/ogg');
     expect(observedRedirect).toBe('error');
     expect(result.audioDeliveryMode).toBe('ogg_passthrough');
@@ -1291,6 +1297,74 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     );
     expect(nullOriginRes.status).toBe(403);
     expect(nullOriginRes.headers.get('access-control-allow-origin')).toBeNull();
+  });
+
+  test('applies validated env.DEFAULT_GEMINI_MODEL override and falls back safely when invalid or unset', async () => {
+    const auth = await createSignedTestAuth();
+    const observedUrls: string[] = [];
+    const geminiPayload = JSON.stringify({
+      candidates: [
+        {
+          content: {
+            parts: [{ text: JSON.stringify({ verbatimTranscript: 'ok', mutations: [] }) }],
+          },
+        },
+      ],
+    });
+    const worker = createCloudBackboneWorker({
+      jwksResolver: async () => ({ keys: [auth.publicJwk] }),
+      clock: () => FIXED_NOW_MS,
+      fetchFn: (async (input: RequestInfo | URL) => {
+        observedUrls.push(String(input));
+        return new Response(geminiPayload, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+
+    const baseEnv: WorkerEnv = {
+      R2_AUDIO: new InMemoryR2Bucket(),
+      SUPABASE_ISSUER: TEST_ISSUER,
+      SUPABASE_AUDIENCE: 'authenticated',
+      GEMINI_API_KEY: 'test-gemini-placeholder',
+    };
+
+    const callPolish = (envOverride?: string) =>
+      worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${auth.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lectureId: 'lec-env-model', existingBlocks: [] }),
+        }),
+        envOverride === undefined ? baseEnv : { ...baseEnv, DEFAULT_GEMINI_MODEL: envOverride },
+      );
+
+    const pinnedRes = await callPolish('  gemini-2.5-flash  ');
+    expect(pinnedRes.status).toBe(200);
+    expect(((await pinnedRes.json()) as { model: string }).model).toBe('gemini-2.5-flash');
+
+    const invalidRes = await callPolish('../evil/model');
+    expect(invalidRes.status).toBe(200);
+    expect(((await invalidRes.json()) as { model: string }).model).toBe(DEFAULT_GEMINI_MODEL);
+
+    const blankRes = await callPolish('   ');
+    expect(blankRes.status).toBe(200);
+    expect(((await blankRes.json()) as { model: string }).model).toBe(DEFAULT_GEMINI_MODEL);
+
+    const unsetRes = await callPolish();
+    expect(unsetRes.status).toBe(200);
+    expect(((await unsetRes.json()) as { model: string }).model).toBe(DEFAULT_GEMINI_MODEL);
+
+    expect(observedUrls).toEqual([
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
+    ]);
   });
 
   test('all USER_ERROR_MESSAGES contain zero banned jargon and zero emojis per contracts/lexicon/ux-rules.json', async () => {

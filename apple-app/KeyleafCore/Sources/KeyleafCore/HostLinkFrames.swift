@@ -2068,6 +2068,8 @@ public struct StudioPreferencesPatch: Sendable, Equatable, Codable {
 }
 
 public struct EndpointConfig: Sendable, Equatable, Codable {
+    public static let defaultModel = "gemini-flash-lite-latest"
+
     public let baseUrl: String
     public let liveModel: String
     public let consolidatorModel: String
@@ -2077,6 +2079,13 @@ public struct EndpointConfig: Sendable, Equatable, Codable {
         baseUrl: "",
         liveModel: "",
         consolidatorModel: "",
+        cfAccessClientId: ""
+    )
+
+    public static let defaultValue = EndpointConfig(
+        baseUrl: "",
+        liveModel: defaultModel,
+        consolidatorModel: defaultModel,
         cfAccessClientId: ""
     )
 

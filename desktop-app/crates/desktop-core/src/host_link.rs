@@ -1367,13 +1367,26 @@ impl StudioPreferencesPatch {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub const DEFAULT_AI_MODEL: &str = "gemini-flash-lite-latest";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndpointConfig {
     pub base_url: String,
     pub live_model: String,
     pub consolidator_model: String,
     pub cf_access_client_id: String,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            live_model: DEFAULT_AI_MODEL.to_string(),
+            consolidator_model: DEFAULT_AI_MODEL.to_string(),
+            cf_access_client_id: String::new(),
+        }
+    }
 }
 
 impl EndpointConfig {

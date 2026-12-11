@@ -18,6 +18,8 @@ import {
   type NotebookStoredSecrets,
 } from '../notebookStore';
 import {
+  DEFAULT_CONSOLIDATOR_MODEL as WIRE_DEFAULT_CONSOLIDATOR_MODEL,
+  DEFAULT_LIVE_MODEL as WIRE_DEFAULT_LIVE_MODEL,
   DEFAULT_STUDIO_PREFERENCES,
   type AppSettings,
   type Course,
@@ -142,6 +144,8 @@ const IS_DEV_OR_TEST_BUILD =
 
 export const DEFAULT_BASE_URL = IS_DEV_OR_TEST_BUILD ? 'http://127.0.0.1:8045/v1' : '';
 export const DEFAULT_API_KEY = IS_DEV_OR_TEST_BUILD ? 'sk-test' : '';
+export const DEFAULT_LIVE_MODEL = WIRE_DEFAULT_LIVE_MODEL;
+export const DEFAULT_CONSOLIDATOR_MODEL = WIRE_DEFAULT_CONSOLIDATOR_MODEL;
 
 export function createDefaultPcSettings(
   devOrTest: boolean = IS_DEV_OR_TEST_BUILD,
@@ -149,8 +153,8 @@ export function createDefaultPcSettings(
   return {
     baseUrl: devOrTest ? DEFAULT_BASE_URL : '',
     apiKey: devOrTest ? DEFAULT_API_KEY : '',
-    liveModel: 'gemini-4-hydrogen-low',
-    consolidatorModel: 'gemini-4-hydrogen-medium',
+    liveModel: DEFAULT_LIVE_MODEL,
+    consolidatorModel: DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: '',
     cfAccessClientSecret: '',
     theme: 'light',

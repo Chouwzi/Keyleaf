@@ -28,7 +28,11 @@ import {
   type VaultStatus,
   type WriteOnlySecrets,
 } from './hostLink';
-import type { AppSettings } from './types';
+import {
+  DEFAULT_CONSOLIDATOR_MODEL,
+  DEFAULT_LIVE_MODEL,
+  type AppSettings,
+} from './types';
 
 export const NOTEBOOK_SCHEMA_VERSION = 2;
 
@@ -451,8 +455,8 @@ function clampRefinementProgress(progress: number): number {
 function defaultEndpointConfig(overrides?: Partial<EndpointConfig>): EndpointConfig {
   return {
     baseUrl: overrides?.baseUrl ?? '',
-    liveModel: overrides?.liveModel ?? 'gemini-4-hydrogen-low',
-    consolidatorModel: overrides?.consolidatorModel ?? 'gemini-4-hydrogen-medium',
+    liveModel: overrides?.liveModel ?? DEFAULT_LIVE_MODEL,
+    consolidatorModel: overrides?.consolidatorModel ?? DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: overrides?.cfAccessClientId ?? '',
   };
 }
