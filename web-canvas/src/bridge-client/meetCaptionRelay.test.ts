@@ -7,6 +7,7 @@ import {
   resolveAllowedMeetExtensionOrigins,
 } from './browserLiveHostLink';
 import { createHostRuntime } from './hostRuntime';
+import { subscribeToMeetingWorkspace } from './meetWorkspace';
 import type { HostToWebFrame, TelemetryFrame } from './hostLink';
 import type { PcAiClientLike } from './live-browser/pcAiPipeline';
 import type {
@@ -44,6 +45,57 @@ function createMockMessageWindow() {
   };
   return mockWin;
 }
+
+it('confirms only the configured document for a trusted extension parent and replaces stale connections', () => {
+  const parent = {} as Window;
+  const href = 'https://example.test/notes?live=1&meet=1';
+  const listeners = new Set<(event: MessageEvent) => void>();
+  const win = {
+    parent, location: { href },
+    addEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.add(listener),
+    removeEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.delete(listener),
+  } as unknown as Window;
+  const origins = new Set([PINNED_MEET_EXTENSION_ORIGIN]);
+  const observe = vi.fn();
+  const receive = vi.fn();
+  const detachObserver = subscribeToMeetingWorkspace(win, origins, observe);
+  function send(url?: string, origin = PINNED_MEET_EXTENSION_ORIGIN, source = parent) {
+    const port = { onmessage: null as null | ((event: { data: unknown }) => void), postMessage: vi.fn(), close: vi.fn() };
+    const data = url === undefined ? { type: 'KEYLEAF_WORKSPACE_CONNECT' } : { type: 'KEYLEAF_WORKSPACE_CONNECT', url };
+    const event = { source, origin, data, ports: [port] };
+    for (const listener of listeners) listener(event as unknown as MessageEvent);
+    return port;
+  }
+
+  expect(send().postMessage).not.toHaveBeenCalled();
+  const detachReceiver = subscribeToMeetingWorkspace(win, origins, receive, true);
+  expect(send(href, 'https://not-the-extension.test').postMessage).not.toHaveBeenCalled();
+  expect(send(href, PINNED_MEET_EXTENSION_ORIGIN, {} as Window).postMessage).not.toHaveBeenCalled();
+  const wrongPath = send(href.replace('/notes?', '/other?'));
+  expect(wrongPath.postMessage).not.toHaveBeenCalled();
+  expect(wrongPath.close).toHaveBeenCalledOnce();
+  const first = send();
+  expect(first.postMessage).toHaveBeenCalledWith({ type: 'WORKSPACE_READY', url: href });
+  const status = { source: 'keyleaf-meet-extension', type: 'MEET_CALL_STATUS', callStatus: { inCall: true } };
+  first.onmessage?.({ data: status });
+  expect(receive).toHaveBeenCalledWith({ data: status, source: parent, origin: PINNED_MEET_EXTENSION_ORIGIN });
+  expect(observe).toHaveBeenCalledOnce();
+  const late = vi.fn();
+  const detachLate = subscribeToMeetingWorkspace(win, origins, late);
+  expect(late).toHaveBeenCalledOnce();
+  const second = send(href);
+  expect(second.postMessage).toHaveBeenCalledWith({ type: 'WORKSPACE_READY', url: href });
+  expect(first.close).toHaveBeenCalledOnce();
+  first.onmessage?.({ data: status });
+  expect(receive).toHaveBeenCalledOnce();
+  detachReceiver();
+  second.onmessage?.({ data: status });
+  expect(observe).toHaveBeenCalledOnce();
+  detachObserver();
+  detachLate();
+  expect(second.close).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+});
 
 function createFakeAudioSessionFactory() {
   let latestCallbacks: BrowserAudioSessionCallbacks | null = null;
@@ -118,6 +170,31 @@ function createStubAiClient() {
 }
 
 describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', () => {
+  it.each([false, true])('finalizes new browser recordings with local audio backup %s', async (saveLocalAudioBackup) => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Backup Test', colorHex: '#15803D' });
+    const blob = new Blob(['sample audio'], { type: 'audio/webm' });
+    const link = new BrowserLiveHostLink({
+      store, aiClient: createStubAiClient().client, enableWebSpeechPreview: false,
+      audioSessionFactory: () => ({ async start() {}, pause() {}, async resume() {}, async stop() { return blob; } }),
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    try {
+      await runtime.submit('vault.updatePreferences', { saveLocalAudioBackup, finalReviewDepth: 'off' });
+      expect((await runtime.submit('capture.start', { courseId: course.id })).ok).toBe(true);
+      const lectureId = runtime.read().capture.lectureId!;
+      expect((await runtime.submit('capture.stop', { lectureId })).ok).toBe(true);
+      expect(store.getLectures().find((lecture) => lecture.id === lectureId)?.status).toBe('COMPLETED');
+      expect(await loadPcAudioBlob(lectureId)).toEqual(saveLocalAudioBackup ? blob : null);
+      await runtime.submit('vault.updatePreferences', { saveLocalAudioBackup: false });
+      await runtime.submit('capture.stop', { lectureId });
+      expect(await loadPcAudioBlob(lectureId)).toEqual(saveLocalAudioBackup ? blob : null);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it('validates exact pinned extension origin and VITE_MEET_EXTENSION_ORIGIN while rejecting wildcards/subdomains/null', () => {
     expect(PINNED_MEET_EXTENSION_ID).toBe('cpdncineeejjkjfdemcaedklicmohkcl');
     expect(PINNED_MEET_EXTENSION_ORIGIN).toBe('chrome-extension://cpdncineeejjkjfdemcaedklicmohkcl');

@@ -218,7 +218,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(dialog.textContent).toContain('75%');
     expect(dialog.textContent).toContain('Noise suppression');
     expect(dialog.textContent).toContain('Meeting Recording');
-    expect(dialog.textContent).toContain('Auto-record online meetings');
+    expect(dialog.textContent).toContain('Offer to record online meetings');
     expect(dialog.textContent).toContain('Save local audio backup');
     expect(dialog.textContent).toContain('Display theme');
     expect(dialog.textContent).toContain('Server Address');
