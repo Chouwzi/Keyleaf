@@ -25,6 +25,8 @@ import {
   nextFractionalSortKey,
 } from './notebookStore';
 import {
+  DEFAULT_CONSOLIDATOR_MODEL,
+  DEFAULT_LIVE_MODEL,
   parseKotlinMessage,
   type AppTheme,
   type KotlinToWebMessage,
@@ -164,8 +166,8 @@ export class InMemoryHostLink implements HostLink {
         persistence: new InMemoryNotebookPersistence(),
         defaultEndpoint: {
           baseUrl: 'http://127.0.0.1:8045/v1',
-          liveModel: 'gemini-4-hydrogen-low',
-          consolidatorModel: 'gemini-4-hydrogen-medium',
+          liveModel: DEFAULT_LIVE_MODEL,
+          consolidatorModel: DEFAULT_CONSOLIDATOR_MODEL,
           cfAccessClientId: '',
         },
         defaultSecrets: {

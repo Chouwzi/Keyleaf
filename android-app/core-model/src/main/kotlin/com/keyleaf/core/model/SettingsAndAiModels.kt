@@ -182,8 +182,8 @@ data class AppSettings(
     companion object {
         const val DEFAULT_BASE_URL = "http://127.0.0.1:8045/v1"
         const val DEFAULT_API_KEY = "sk-test"
-        const val DEFAULT_LIVE_MODEL = "gemini-4-hydrogen-low"
-        const val DEFAULT_CONSOLIDATOR_MODEL = "gemini-4-hydrogen-medium"
+        const val DEFAULT_LIVE_MODEL = "gemini-flash-lite-latest"
+        const val DEFAULT_CONSOLIDATOR_MODEL = "gemini-flash-lite-latest"
 
         fun default(isDebugBuild: Boolean = true): AppSettings = if (isDebugBuild) {
             AppSettings(

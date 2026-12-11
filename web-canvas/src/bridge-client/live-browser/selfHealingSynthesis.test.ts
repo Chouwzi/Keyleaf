@@ -439,8 +439,15 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       override?: { primary: string; fallback: string };
     }> = [];
 
+    const store = new PcNotebookStore({ storage: memStorage });
+    store.saveSettings({
+      ...store.getSettings(),
+      liveModel: 'gemini-4-hydrogen-low',
+      consolidatorModel: 'gemini-4-hydrogen-medium',
+    });
+
     const link = new BrowserLiveHostLink({
-      store: new PcNotebookStore({ storage: memStorage }),
+      store,
       audioSessionFactory: (cb) => {
         emitChunk = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
         return {
