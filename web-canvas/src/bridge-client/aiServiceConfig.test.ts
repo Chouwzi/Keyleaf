@@ -104,9 +104,11 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     ).toBe('personal');
   });
 
-  it('fetches hosted model catalog from Keyleaf Server via GET /v1/models', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  it('fetches hosted model catalog from Keyleaf Server via GET /v1/models with credentials: omit by default', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toBe('https://api.keyleaf.dev/v1/models');
+      expect(init?.credentials).toBe('omit');
+      expect((init?.headers as Headers | undefined)?.get('Authorization')).toBeNull();
       return new Response(
         JSON.stringify({
           catalogVersion: 1,
@@ -460,6 +462,80 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     expect(seenRoutes).toContain('GET /v1/health');
     expect(seenRoutes).toContain('GET /v1/models');
     expect(seenRoutes).toContain('POST /v1/synthesis/ask');
+  });
+
+  it('defaults BrowserLiveHostLink cloudBaseUrl mode to credentials: omit on unauthenticated GET /v1/health and GET /v1/models', async () => {
+    const seenCredentials: Array<{ path: string; credentials: RequestCredentials | undefined }> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      seenCredentials.push({ path: url.pathname, credentials: init?.credentials });
+      if (url.pathname === '/v1/health') {
+        return new Response(
+          JSON.stringify({ ok: true, service: 'keyleaf-cloud-backbone', version: '1.5.0' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          catalogVersion: 1,
+          updatedAt: 1765450000000,
+          defaultFastModel: 'gemini-flash-lite-latest',
+          defaultDeepModel: 'gemini-flash-lite-latest',
+          models: [
+            {
+              id: 'gemini-flash-lite-latest',
+              displayName: 'Gemini Flash Lite',
+              provider: 'gemini',
+              tier: 'fast',
+              roles: ['fast', 'deep'],
+              supportsAudio: true,
+              supportsNativeOgg: true,
+              supportsStreaming: true,
+              priority: 10,
+              isDefaultFast: true,
+              isDefaultDeep: true,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const storage = makeMemoryStorage();
+      const store = new NotebookStore();
+      const hostLink = new BrowserLiveHostLink({
+        store,
+        cloudBaseUrl: 'https://api.keyleaf.dev',
+        serviceModeStorage: storage,
+      });
+      const frames: HostToWebFrame[] = [];
+      hostLink.subscribe((frame) => frames.push(frame));
+
+      hostLink.send({
+        frame: 'intent_req',
+        intentId: 'req_cors_check',
+        domain: 'vault',
+        op: 'vault.testEndpoint',
+        payload: { config: { liveModel: 'gemini-flash-lite-latest' } },
+      });
+
+      await vi.waitFor(() => {
+        const reply = frames.find((f) => f.frame === 'intent_res' && f.intentId === 'req_cors_check');
+        expect(reply && reply.frame === 'intent_res' && reply.ok).toBe(true);
+      });
+
+      expect(seenCredentials).toEqual(
+        expect.arrayContaining([
+          { path: '/v1/health', credentials: 'omit' },
+          { path: '/v1/models', credentials: 'omit' },
+        ]),
+      );
+      hostLink.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('triggers importAudioFile auto-rebuild in hosted mode without a personal apiKey', async () => {

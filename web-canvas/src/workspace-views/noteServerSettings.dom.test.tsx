@@ -101,6 +101,7 @@ afterEach(() => {
 function mountSettings(props: {
   settings?: AppSettings;
   capabilities?: HostCapabilities;
+  cloudBaseUrl?: string | null;
   storage?: Storage;
   fetchHostedCatalog?: () => Promise<CloudModelCatalog>;
   probePersonalModels?: (
@@ -123,6 +124,7 @@ function mountSettings(props: {
           open
           settings={props.settings ?? BASE_SETTINGS}
           capabilities={props.capabilities}
+          cloudBaseUrl={props.cloudBaseUrl}
           serviceModeStorage={props.storage}
           fetchHostedCatalog={props.fetchHostedCatalog}
           probePersonalModels={props.probePersonalModels}
@@ -326,5 +328,39 @@ describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYO
     expect(dialog.textContent).toContain('Could not load mode list. Enter a mode name directly.');
     const fastInput = dialog.querySelector('#settings-fast-mode') as HTMLInputElement;
     expect(fastInput.tagName).toBe('INPUT');
+  });
+
+  it('sends credentials: omit on unauthenticated GET /v1/models when loading hosted catalog directly', async () => {
+    const storage = makeMemoryStorage();
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(JSON.stringify(SAMPLE_CATALOG), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+    vi.stubGlobal('fetch', fetchSpy);
+
+    try {
+      const { dialog } = mountSettings({
+        capabilities: { cloudSync: true, byokMode: true, assistantAvailable: true },
+        cloudBaseUrl: 'https://api.keyleaf.dev',
+        storage,
+      });
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [reqUrl, reqInit] = vi.mocked(fetchSpy).mock.calls[0]!;
+      expect(String(reqUrl)).toBe('https://api.keyleaf.dev/v1/models');
+      expect(reqInit?.credentials).toBe('omit');
+      expect((reqInit?.headers as Headers | undefined)?.get('Authorization')).toBeNull();
+      expect(dialog.textContent).toContain('Gemini Flash Lite (Default)');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

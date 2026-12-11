@@ -162,7 +162,6 @@ export function NoteServerSettingsSection({
         ? await fetchHostedCatalog(controller.signal)
         : await fetchHostedModelCatalog({
             baseUrl: cloudBaseUrl,
-            useCookieAuth: true,
             signal: controller.signal,
           });
       if (controller.signal.aborted) return;

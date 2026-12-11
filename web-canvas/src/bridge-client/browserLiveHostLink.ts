@@ -374,7 +374,7 @@ export class BrowserLiveHostLink implements HostLink {
         ? new CloudSyncClient({
             baseUrl: resolvedCloudBaseUrl,
             getAuthToken: options.getCloudAuthToken,
-            useCookieAuth: options.useCloudCookieAuth ?? true,
+            useCookieAuth: options.useCloudCookieAuth ?? false,
           })
         : null);
     this.hostedBridge = cloudClient
