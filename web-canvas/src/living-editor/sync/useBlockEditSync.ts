@@ -2,7 +2,7 @@ import type { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { Transaction } from '@tiptap/pm/state';
 import { useRef } from 'react';
-import type { BlockType } from '../../bridge-client/types';
+import type { BlockType, NoteBlock } from '../../bridge-client/types';
 import { extractBlockContentMd, findBlockRange } from './blockMapper';
 
 export interface BlockEditPayload {
@@ -132,6 +132,10 @@ export class BlockEditSyncController {
   private compositionFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private retractingIds = new Set<string>();
   private pendingLockedIds = new Set<string>();
+  private pendingLocalEdits = new Map<
+    string,
+    { payload: BlockEditPayload; baseRevision: number }
+  >();
 
   constructor(deps: BlockEditSyncDeps) {
     this.deps = deps;
@@ -157,13 +161,35 @@ export class BlockEditSyncController {
     return (
       this.editDebounceTimers.has(blockId) ||
       this.pendingCompositionEdits.has(blockId) ||
-      this.pendingLockedIds.has(blockId)
+      this.pendingLockedIds.has(blockId) ||
+      this.pendingLocalEdits.has(blockId)
     );
+  }
+
+  pendingLocalEditIds(): ReadonlySet<string> {
+    return new Set(this.pendingLocalEdits.keys());
+  }
+
+  reconcileHostBlocks(blocks: readonly NoteBlock[]): void {
+    const currentBlocks = new Map(blocks.map((block) => [block.id, block]));
+    for (const [blockId, pending] of this.pendingLocalEdits) {
+      const current = currentBlocks.get(blockId);
+      if (
+        !current ||
+        (current.type === pending.payload.type &&
+          current.contentMd === pending.payload.contentMd &&
+          current.codeLang === pending.payload.codeLang) ||
+        current.revision > pending.baseRevision
+      ) {
+        this.pendingLocalEdits.delete(blockId);
+      }
+    }
   }
 
   clearPendingEdits(): void {
     this.pendingLockedIds.clear();
     this.pendingCompositionEdits.clear();
+    this.pendingLocalEdits.clear();
     if (this.compositionFlushTimer) {
       clearTimeout(this.compositionFlushTimer);
       this.compositionFlushTimer = null;
@@ -220,6 +246,11 @@ export class BlockEditSyncController {
   private emitIfLive(ed: Editor, pending: BlockEditPayload): void {
     const live = this.extractLiveBlockPayload(ed, pending);
     if (live) {
+      const range = findBlockRange(ed.state.doc, live.blockId);
+      this.pendingLocalEdits.set(live.blockId, {
+        payload: live,
+        baseRevision: Number(range?.node.attrs.revision) || 0,
+      });
       if (!ed.view.composing) {
         this.lockBlockNode(ed, live.blockId);
       } else {
@@ -365,10 +396,22 @@ export class BlockEditSyncController {
     this.cancelPendingForBlock(input.blockId);
     this.deps.getOnLockBlock?.()?.(targetLectureId, input.blockId);
     this.lockBlockNode(ed, input.blockId);
-    this.deps.getOnEditBlock()?.({
+    const payload = {
       lectureId: targetLectureId,
       ...input,
+    };
+    const range = findBlockRange(ed.state.doc, input.blockId);
+    this.pendingLocalEdits.set(input.blockId, {
+      payload: {
+        lectureId: targetLectureId,
+        blockId: input.blockId,
+        type: input.type ?? range!.node.attrs.type,
+        contentMd: input.contentMd,
+        codeLang: input.codeLang ?? null,
+      },
+      baseRevision: Number(range?.node.attrs.revision) || 0,
     });
+    this.deps.getOnEditBlock()?.(payload);
   }
 
   attachEditor(ed: Editor): () => void {

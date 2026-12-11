@@ -5793,6 +5793,49 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(container.querySelector('[data-block-id="b2"]')?.textContent).toContain('New consolidated block');
   });
 
+  it('accepts host content for a user_locked block when no local edit is awaiting acknowledgement', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const original = makeBlock({
+      id: 'locked-undo',
+      contentMd: 'AI translation',
+      status: 'user_locked',
+      revision: 4,
+    });
+    const undone = makeBlock({ ...original, contentMd: 'Original text' });
+    const renderWith = async (hydrateGen: number, block: NoteBlock) => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_1"
+            revision={hydrateGen}
+            hydrateGeneration={hydrateGen}
+            blocks={[block]}
+            pendingPatch={null}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith(1, original);
+    await renderWith(2, undone);
+
+    expect(container.querySelector('[data-block-id="locked-undo"]')?.textContent).toContain(
+      'Original text',
+    );
+    expect(container.querySelector('[data-block-id="locked-undo"]')?.textContent).not.toContain(
+      'AI translation',
+    );
+  });
+
   it('flushes ALL modified blocks on compositionend after multi-block edit while view.composing is true', async () => {
     const onEditBlock = vi.fn();
     const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');

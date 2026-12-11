@@ -124,13 +124,14 @@ function trackDeferredMutationIds(delta: BlockDelta, deferredIds: Set<string>): 
 function mergeBlocksPreservingLocked(
   doc: ProseMirrorNode,
   incomingBlocks: NoteBlock[],
+  pendingLocalEditIds: ReadonlySet<string>,
 ): NoteBlock[] {
   return incomingBlocks.map((block) => {
     const range = findBlockRange(doc, block.id);
     if (
       range &&
       range.node.attrs.status === 'user_locked' &&
-      Number(range.node.attrs.revision) === block.revision
+      pendingLocalEditIds.has(block.id)
     ) {
       const extracted = extractBlockContentMd(range.node);
       if (
@@ -148,7 +149,6 @@ function mergeBlocksPreservingLocked(
         status: 'user_locked',
       };
     }
-    if (block.status === 'user_locked') return block;
     return block;
   });
 }
@@ -341,6 +341,7 @@ export function LivingEditor({
     getOnEditBlock: () => onEditRef.current,
     getOnLockBlock: () => onLockRef.current,
   });
+  editSync.reconcileHostBlocks(blocks);
 
   const syncVisualBlocks = (ed: Editor | null) => {
     const currentLectureId = lectureIdRef.current;
@@ -399,7 +400,12 @@ export function LivingEditor({
       return;
     }
     editSync.flushAll(targetEditor);
-    const merged = mergeBlocksPreservingLocked(targetEditor.state.doc, blocksRef.current);
+    const pendingLocalEditIds = editSync.pendingLocalEditIds();
+    const merged = mergeBlocksPreservingLocked(
+      targetEditor.state.doc,
+      blocksRef.current,
+      pendingLocalEditIds,
+    );
     pendingHydrateSyncRef.current = false;
     resetLivePipelineState();
     blocksSignatureRef.current = computeBlocksSignature(lectureIdRef.current, blocksRef.current);
