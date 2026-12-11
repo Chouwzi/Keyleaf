@@ -491,6 +491,17 @@ impl<S: SecretStore, P: PcmInputPort, E: MainWindowEmitter> DesktopAppRuntime<S,
         self.emit_host_frame(&HostToWebFrame::from(frame))
     }
 
+    /// Emits fresh `CaptureReset`, `NotebookReset`, and capture telemetry frames strictly
+    /// to `"main"` after syncing a crash-recovered local audio duration floor.
+    pub fn emit_capture_and_notebook_resets(&mut self) -> Result<(), EmitterError> {
+        let patches = self.router.build_capture_and_notebook_reset_patches();
+        for patch in patches {
+            self.emit_host_frame(&HostToWebFrame::from(patch))?;
+        }
+        let telemetry = self.router.build_capture_telemetry();
+        self.emit_host_frame(&HostToWebFrame::from(telemetry))
+    }
+
     /// Polls one capture frame from `HostLinkRouter`, emitting any `TelemetryFrame` strictly to `"main"`.
     ///
     /// When the underlying capture adapter signals `AudioError::PermissionDenied` (such as macOS
