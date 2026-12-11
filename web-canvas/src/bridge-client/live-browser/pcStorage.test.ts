@@ -260,11 +260,15 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     const prodDefaults = createDefaultPcSettings(false);
     expect(prodDefaults.baseUrl).toBe('');
     expect(prodDefaults.apiKey).toBe('');
+    expect(prodDefaults.liveModel).toBe('gemini-flash-lite-latest');
+    expect(prodDefaults.consolidatorModel).toBe('gemini-flash-lite-latest');
     expect(prodDefaults.cfAccessClientSecret).toBe('');
 
     const devDefaults = createDefaultPcSettings(true);
     expect(devDefaults.baseUrl).toBe('http://127.0.0.1:8045/v1');
     expect(devDefaults.apiKey).toBe('sk-test');
+    expect(devDefaults.liveModel).toBe('gemini-flash-lite-latest');
+    expect(devDefaults.consolidatorModel).toBe('gemini-flash-lite-latest');
 
     const prodStore = new PcNotebookStore({
       storage: makeMemoryStorage(),
@@ -273,6 +277,8 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     });
     expect(prodStore.getSettings().baseUrl).toBe('');
     expect(prodStore.getSettings().apiKey).toBe('');
+    expect(prodStore.getSettings().liveModel).toBe('gemini-flash-lite-latest');
+    expect(prodStore.getSettings().consolidatorModel).toBe('gemini-flash-lite-latest');
   });
 
   it('performs one-time migration from legacy notebook, session secret, and studio preference keys', () => {
