@@ -63,19 +63,19 @@ export function TaskOverview({
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
       <h2 className="text-sm font-semibold">Open tasks · {openTasks.length}</h2>
       <div className="flex flex-wrap gap-1">
-        {hasOtherLectures ? <CustomButton variant="ghost" size="sm" aria-pressed={showAllNotes} onClick={() => {
+        {hasOtherLectures ? <CustomButton variant={showAllNotes ? 'primary' : 'outline'} size="sm" aria-pressed={showAllNotes} onClick={() => {
           setShowAllNotes((visible) => !visible);
         }}>
           {showAllNotes ? 'Current note only' : 'Search all notes'}
         </CustomButton> : null}
-        <CustomButton variant="ghost" size="sm" aria-pressed={showCompleted} onClick={() => setShowCompleted((visible) => !visible)}>
+        <CustomButton variant={showCompleted ? 'primary' : 'outline'} size="sm" aria-pressed={showCompleted} onClick={() => setShowCompleted((visible) => !visible)}>
           {showCompleted ? 'Open tasks only' : 'Show completed'}
         </CustomButton>
       </div>
     </div>
     <ul className="grid gap-1">
       {visibleTasks.map((task) => <li key={JSON.stringify([task.block?.lectureId ?? task.hit?.lectureId, task.block?.id ?? task.hit?.blockId, task.lineIndex])} className="flex items-center gap-2">
-        <CustomButton variant="ghost" size="sm" aria-label={task.done ? 'Mark task incomplete' : 'Complete task'} aria-pressed={task.done} disabled={Boolean(task.hit && savingRemoteTask)} onClick={async () => {
+        <CustomButton variant={task.done ? 'secondary' : 'outline'} size="sm" aria-label={task.done ? 'Mark task incomplete' : 'Complete task'} aria-pressed={task.done} disabled={Boolean(task.hit && savingRemoteTask)} onClick={async () => {
           if (task.block) onToggle(task.block, task.lineIndex);
           else if (task.hit) {
             setSavingRemoteTask(true);
@@ -94,7 +94,13 @@ export function TaskOverview({
         </span>
       </li>)}
     </ul>
-    {showAllNotes && allNotesLoading ? <p className="text-sm opacity-70">Searching other notes…</p> : null}
-    {showAllNotes && allNotesLoaded && !allNotesLoading && tasks.length === 0 ? <p className="text-sm opacity-70">No tasks found in other notes.</p> : null}
+    {showAllNotes && allNotesLoading ? <p role="status" className="px-2 py-3 text-sm opacity-70">Searching other notes…</p> : null}
+    {!allNotesLoading && visibleTasks.length === 0 ? <p role="status" className="px-2 py-3 text-sm opacity-70">
+      {tasks.length > 0
+        ? 'No open tasks. Show completed tasks to review them.'
+        : showAllNotes && allNotesLoaded
+          ? 'No tasks found in other notes.'
+          : 'No tasks in this note. Search all notes to include tasks from other notes.'}
+    </p> : null}
   </section>;
 }

@@ -18,6 +18,42 @@ afterEach(() => {
 });
 
 describe('TaskOverview', () => {
+  it('distinguishes selected scope controls and explains empty task states', async () => {
+    const onLoadAllNotes = vi.fn(async () => undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => root!.render(
+      <TaskOverview
+        blocks={[]}
+        remoteTaskHits={[]}
+        activeLectureId="lecture-current"
+        hasOtherLectures
+        onLoadAllNotes={onLoadAllNotes}
+        onToggle={vi.fn()}
+        onToggleRemote={vi.fn()}
+      />,
+    ));
+
+    expect(container.textContent).toContain('No tasks in this note.');
+    const searchAllNotes = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === 'Search all notes')!;
+    expect(searchAllNotes.getAttribute('aria-pressed')).toBe('false');
+    expect(searchAllNotes.className).toContain('transition-');
+
+    await act(async () => {
+      searchAllNotes.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    const currentNoteOnly = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === 'Current note only')!;
+    expect(currentNoteOnly.getAttribute('aria-pressed')).toBe('true');
+    expect(currentNoteOnly.style.backgroundColor).toBe('var(--accent)');
+    expect(container.textContent).toContain('No tasks found in other notes.');
+    expect(onLoadAllNotes).toHaveBeenCalledOnce();
+  });
+
   it('shows open tasks from other lectures and routes completion to their source note', async () => {
     const hit: SearchHit = {
       blockId: 'block-old',
