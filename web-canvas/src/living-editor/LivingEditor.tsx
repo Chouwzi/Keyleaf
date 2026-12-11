@@ -775,12 +775,14 @@ export function LivingEditor({
 
       switch (delta.type) {
         case 'insert': {
+          const first = blocksRef.current.find((block) => block.id !== delta.block.id && block.status !== 'retracted');
+          const prependIfNull = delta.afterBlockId == null && first !== undefined && delta.block.sortKey < first.sortKey;
           if (engine) {
             const deferredEntry: DeferredInsertEntry = {
               block: delta.block,
               blockId: delta.block.id,
               afterBlockId: delta.afterBlockId,
-              prependIfNull: false,
+              prependIfNull,
             };
             pendingDeferredInsertsRef.current.set(delta.block.id, deferredEntry);
             engine.animateInsert(delta.block.id, () => {
@@ -799,7 +801,7 @@ export function LivingEditor({
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
-            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId);
+            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId, prependIfNull);
             insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
               prependIfNull: resolved.prependIfNull,
             });

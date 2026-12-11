@@ -12,7 +12,7 @@ import {
   type FileSummaryProgress,
 } from '../src/shared/fileSummary.ts';
 import { createGeminiFileSummarizer, GeminiFileSummaryError, type GeminiSummaryInput } from './geminiFileSummary.ts';
-import { MAX_VISUAL_IMAGE_BYTES, readVisualTask, visualFormat, visualPage } from '../src/shared/lectureVisuals.ts';
+import { readVisualTask, visualFormat, visualPage } from '../src/shared/lectureVisuals.ts';
 import { GeminiWordFileError, withGeminiWordFile } from './geminiWordFile.ts';
 import { isLocalAiRequest } from './localAiRequest.ts';
 import { extractVideoAudio, VideoAudioError, type VideoAudioTools } from './videoAudio.ts';
@@ -53,9 +53,7 @@ async function* checkedUpload(
   media: FileFormat,
   signal: AbortSignal,
 ): AsyncGenerator<Buffer> {
-  const { bytes: limit, message: sizeMessage } = media.type === 'image'
-    ? { bytes: MAX_VISUAL_IMAGE_BYTES, message: 'Choose an image that is 8 MB or smaller.' }
-    : summaryFileLimit(media);
+  const { bytes: limit, message: sizeMessage } = summaryFileLimit(media);
   if (Number(req.headers['content-length']) > limit) {
     throw new SummaryError(413, sizeMessage);
   }

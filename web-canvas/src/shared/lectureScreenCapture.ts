@@ -1,3 +1,5 @@
+import { MAX_VISUAL_IMAGE_BYTES } from './fileSummary';
+
 async function waitForScreenFrame(video: HTMLVideoElement) {
   if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) return;
   const wait = AbortSignal.timeout(8_000);
@@ -25,9 +27,13 @@ export async function takeLectureScreenshot(): Promise<File> {
     const context = canvas.getContext('2d');
     if (!context || !video.videoWidth) throw new Error('The shared screen did not provide an image.');
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-    if (!blob) throw new Error('Could not save the screen image.');
-    return new File([blob], 'Screen capture.png', { type: 'image/png' });
+    for (const quality of [0.92, 0.75, 0.55]) {
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+      if (blob?.type === 'image/jpeg' && blob.size && blob.size <= MAX_VISUAL_IMAGE_BYTES) {
+        return new File([blob], 'Screen capture.jpg', { type: blob.type });
+      }
+    }
+    throw new Error('Could not save a screen image within the 8 MB limit.');
   } finally {
     video.srcObject = null;
     for (const track of stream.getTracks()) track.stop();

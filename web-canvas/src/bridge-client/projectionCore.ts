@@ -238,6 +238,7 @@ function applyBlockDeltas(current: readonly NoteBlock[], deltas: readonly BlockD
         if (next.some((b) => b.id === delta.block.id)) break;
         const idx = delta.afterBlockId ? next.findIndex((b) => b.id === delta.afterBlockId) : -1;
         if (idx >= 0) next.splice(idx + 1, 0, delta.block);
+        else if (delta.afterBlockId == null && next[0] && delta.block.sortKey < next[0].sortKey) next.unshift(delta.block);
         else next.push(delta.block);
         break;
       }

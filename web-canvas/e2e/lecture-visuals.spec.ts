@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 function twoPagePdf(): Buffer {
   const drawing = '0 0 100 100 re f\n';
@@ -21,7 +21,23 @@ function twoPagePdf(): Buffer {
   return Buffer.from(text + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + start + '\n%%EOF\n');
 }
 
+function attachmentCounts(page: Page): Promise<number[]> {
+  return page.evaluate(() => new Promise<number[]>((resolve, reject) => {
+    const open = indexedDB.open('keyleaf_lecture_visuals_v1');
+    open.onerror = () => reject(new Error('Could not open attachment storage.', { cause: open.error }));
+    open.onsuccess = () => {
+      const database = open.result;
+      const transaction = database.transaction(['visuals', 'files'], 'readonly');
+      const metadata = transaction.objectStore('visuals').count();
+      const bytes = transaction.objectStore('files').count();
+      transaction.oncomplete = () => { database.close(); resolve([metadata.result, bytes.result]); };
+    };
+  }));
+}
+
 test('stages PDF slides, saves vocabulary, and expands the saved deck after reload', async ({ page }) => {
+  let completeVocabulary!: () => void;
+  const vocabularyResponse = new Promise<void>((resolve) => { completeVocabulary = resolve; });
   await page.addInitScript(() => {
     const key = 'keyleaf:pc:notebook:v1';
     if (localStorage.getItem(key)) return;
@@ -33,24 +49,53 @@ test('stages PDF slides, saves vocabulary, and expands the saved deck after relo
   });
   await page.route('**/__file_summary', async (route) => {
     expect(route.request().headers()['x-keyleaf-visual-task']).toBe('vocabulary');
+    await vocabularyResponse;
     await route.fulfill({ json: { overview: 'Graph theory', points: ['Dijkstra', 'Đồ thị', 'shortest path'] } });
   });
   await page.goto('/?live=1');
   await page.getByText('Slides & Images', { exact: true }).click();
   await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
+  try {
+    await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+    const preview = page.getByRole('dialog', { name: 'deck.pdf' });
+    await preview.getByRole('button', { name: 'Next slide' }).click();
+    await expect(preview.locator('iframe')).toHaveAttribute('src', /#page=2&view=Fit$/);
+    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+  } finally {
+    completeVocabulary();
+  }
+  const glossaryText = () => page.evaluate(() => JSON.parse(localStorage.getItem('keyleaf:pc:notebook:v1')!).courses[0].glossaryHint);
+  await expect(page.getByText(/Suggested vocabulary from deck.pdf/)).toBeVisible();
+  expect(await glossaryText()).toBe('Shortest path');
+  await page.getByRole('button', { name: 'Add Vocabulary' }).click();
   await expect(page.getByText('Slide vocabulary added to this course.')).toBeVisible();
-  const glossary = await page.evaluate(() => JSON.parse(localStorage.getItem('keyleaf:pc:notebook:v1')!).courses[0].glossaryHint);
-  expect(glossary).toBe('Shortest path\nDijkstra, Đồ thị');
+  expect(await glossaryText()).toBe('Shortest path, Dijkstra, Đồ thị');
   await page.reload();
   await page.getByText(/^Slides & Images/).click();
   await expect(page.getByText('Next recording', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
   const dialog = page.getByRole('dialog', { name: 'deck.pdf' });
-  await expect(dialog.locator('iframe')).toHaveAttribute('src', /#page=1&zoom=page-fit$/);
+  await expect(dialog.locator('iframe')).toHaveAttribute('src', /#page=1&view=Fit$/);
+  const firstFrame = await dialog.locator('iframe').elementHandle();
   await dialog.getByRole('button', { name: 'Next slide' }).click();
+  expect(await firstFrame?.evaluate((frame) => frame.isConnected)).toBe(false);
   await dialog.getByRole('button', { name: 'Zoom in' }).click();
   await expect(dialog.locator('iframe')).toHaveAttribute('src', /#page=2&zoom=150$/);
   await expect(dialog.getByRole('link', { name: 'Open PDF in a tab' })).toHaveAttribute('href', /^blob:/);
+  await dialog.getByRole('button', { name: 'Remove Attachment' }).click();
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(page.getByRole('button', { name: /deck\.pdf.*Slide/ })).toHaveCount(0);
+  expect(await attachmentCounts(page)).toEqual([0, 0]);
+  if (test.info().project.name === 'tablet-landscape') {
+    await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'next.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
+    await expect(page.getByRole('button', { name: /next\.pdf.*Slide 1/ })).toBeVisible();
+    expect(await attachmentCounts(page)).toEqual([1, 1]);
+    await page.goto('/?live=1&view=course&course=course');
+    await page.getByRole('button', { name: 'Course actions for Algorithms' }).filter({ visible: true }).first().click();
+    await page.getByRole('button', { name: 'Delete Course', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Course', exact: true }).click();
+    await expect.poll(() => attachmentCounts(page)).toEqual([0, 0]);
+  }
 });
 
 test('pins slide changes and captures a screen image while recording, then creates a code note', async ({ page, browserName }) => {
@@ -62,6 +107,17 @@ test('pins slide changes and captures a screen image while recording, then creat
       : { overview: 'function f() {\n  return 42;\n}', points: ['javascript'] } });
   });
   await page.addInitScript(() => {
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+      if (type === 'image/jpeg') {
+        sessionStorage.setItem('screen-encoding-quality', String(quality));
+        if (quality === 0.92) {
+          callback(new Blob([new Uint8Array(8 * 1024 * 1024 + 1)], { type }));
+          return;
+        }
+      }
+      encode.call(this, callback, type, quality);
+    };
     navigator.mediaDevices.getUserMedia = async () => {
       const audio = new AudioContext();
       await audio.resume();
@@ -91,24 +147,38 @@ test('pins slide changes and captures a screen image while recording, then creat
   await page.getByRole('button', { name: 'Create Course', exact: true }).click();
   await page.getByText('Slides & Images', { exact: true }).click();
   await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
+  await page.getByRole('button', { name: 'Add Vocabulary' }).click();
   await expect(page.getByText('Slide vocabulary added to this course.')).toBeVisible();
-  await page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first().click();
-  await expect(page.getByText('Recording started', { exact: true })).toBeVisible();
-  await expect(page.getByText('Next recording', { exact: true })).toHaveCount(0);
+  const startLecture = await page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first().elementHandle();
   await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
   const deck = page.getByRole('dialog', { name: 'deck.pdf' });
-  await expect(deck.locator('iframe')).toHaveAttribute('src', /#page=1&zoom=page-fit$/);
+  await expect(deck.getByRole('button', { name: 'Extract Formula' })).toHaveCount(0);
+  // Start through the workspace action while the PDF dialog is already open.
+  await startLecture!.evaluate((button: HTMLElement) => button.click());
+  await expect(page.getByText('Recording started', { exact: true })).toBeVisible();
+  await expect(page.getByText('Next recording', { exact: true })).toHaveCount(0);
+  await expect(deck.getByRole('button', { name: 'Extract Formula' })).toBeVisible();
+  await expect(deck.locator('iframe')).toHaveAttribute('src', /#page=1&view=Fit$/);
   // The real capture clock needs a tick before this transition can be distinguished from the initial marker.
   await page.waitForTimeout(1_300);
   await deck.getByRole('button', { name: 'Next slide' }).click();
   await expect(deck.getByRole('status')).toContainText('Slide 2 marked at');
   await deck.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page.getByRole('button', { name: /deck\.pdf.*Slide 2/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Pause', exact: true }).filter({ visible: true }).first().click();
+  await expect(page.getByRole('button', { name: 'Resume', exact: true }).filter({ visible: true }).first()).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Take or Add Photo' })).toBeVisible();
+  await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+  await deck.getByRole('button', { name: 'Next slide' }).click();
+  await expect(deck.getByRole('status')).toContainText('Slide 2 marked at');
+  await deck.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Resume', exact: true }).filter({ visible: true }).first().click();
   await page.getByRole('button', { name: 'Capture Screen' }).click();
-  await expect(page.getByRole('button', { name: 'Screen capture.png', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Screen capture.jpg', exact: true })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem('screen-stopped'))).toBe('yes');
-  await page.getByRole('button', { name: 'Screen capture.png', exact: true }).click();
-  const image = page.getByRole('dialog', { name: 'Screen capture.png' });
+  expect(await page.evaluate(() => sessionStorage.getItem('screen-encoding-quality'))).toBe('0.75');
+  await page.getByRole('button', { name: 'Screen capture.jpg', exact: true }).click();
+  const image = page.getByRole('dialog', { name: 'Screen capture.jpg' });
   await expect(image.getByRole('img')).toBeVisible();
   await image.getByRole('button', { name: 'Zoom in' }).click();
   await expect(image.getByRole('button', { name: 'Fit to view' })).toBeVisible();
@@ -118,11 +188,11 @@ test('pins slide changes and captures a screen image while recording, then creat
   await expect(image.getByRole('status')).toHaveText('Formula added to the notes.');
   const markers = await page.evaluate(() => new Promise<{ slide: number; image: number }>((resolve, reject) => {
     const open = indexedDB.open('keyleaf_lecture_visuals_v1');
-    open.onerror = () => reject(open.error);
+    open.onerror = () => reject(new Error('Could not open attachment storage.', { cause: open.error }));
     open.onsuccess = () => {
       const database = open.result;
       const read = database.transaction('visuals', 'readonly').objectStore('visuals').getAll();
-      read.onerror = () => { database.close(); reject(read.error); };
+      read.onerror = () => { database.close(); reject(new Error('Could not read attachment markers.', { cause: read.error })); };
       read.onsuccess = () => {
         const deck = read.result.find((visual) => visual.kind === 'pdf');
         const screenshot = read.result.find((visual) => visual.kind === 'image');
@@ -138,4 +208,13 @@ test('pins slide changes and captures a screen image while recording, then creat
     type: 'code', contentMd: 'function f() {\n  return 42;\n}', codeLang: 'javascript', audioStartMs: markers.image,
   }));
   expect(notes).toContainEqual(expect.objectContaining({ type: 'math', contentMd: 'E = mc^2', audioStartMs: markers.image }));
+  await image.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+  await deck.getByRole('button', { name: 'Extract Formula' }).click();
+  await expect(deck.getByRole('status')).toHaveText('Formula added to the notes.');
+  await deck.getByRole('button', { name: 'Close', exact: true }).click();
+  const blocks = page.locator('[data-block-id]');
+  await expect(blocks.first()).toContainText(/E\s*=\s*m\s*c/);
+  expect(await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('keyleaf:pc:notebook:v1')!).blocksByLecture).flat()[0]))
+    .toMatchObject({ type: 'math', contentMd: 'E = mc^2', audioStartMs: 0 });
 });

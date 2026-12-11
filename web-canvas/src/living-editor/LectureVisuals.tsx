@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'reac
 import { CustomButton, CustomDialog } from '../ui-primitives';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
-  analyzeLectureVisual, makeLectureVisual, MAX_SLIDE_PAGE, visualPage,
+  analyzeLectureVisual, makeLectureVisual, MAX_SLIDE_PAGE, slideVocabularyTerms, visualPage,
   type LectureVisual, type LectureVisualFile, type VisualNoteWriter, type VisualTask,
 } from '../shared/lectureVisuals';
 import {
-  attachStagedVisuals, getLectureVisualFile, getLectureVisuals, markSlidePage, putLectureVisual,
+  attachStagedVisuals, deleteLectureVisual, getLectureVisualFile, getLectureVisuals, markSlidePage, putLectureVisual,
 } from '../shared/lectureVisualStorage';
 import { takeLectureScreenshot } from '../shared/lectureScreenCapture';
 
@@ -14,6 +14,7 @@ interface Props {
   courseId: string;
   lectureId: string | null;
   recordingId: string | null;
+  isCollectionAvailable: (id: string) => boolean;
   readRecordingMs: (id: string) => number;
   onSeek: (id: string, ms: number) => void;
   onVocabulary: (terms: readonly string[]) => Promise<boolean>;
@@ -35,13 +36,18 @@ function showError(error: unknown): string {
 }
 
 export function LectureVisuals({
-  courseId, lectureId, recordingId, readRecordingMs, onSeek, onVocabulary, onInsertNote,
+  courseId, lectureId, recordingId, isCollectionAvailable, readRecordingMs, onSeek, onVocabulary, onInsertNote,
 }: Props) {
   const staged = 'next:' + courseId;
   const collection = recordingId ?? lectureId;
   const [visuals, setVisuals] = useState<LectureVisual[]>([]);
   const [revision, setRevision] = useState(0);
   const [feedback, setFeedback] = useState('');
+  const [previewFeedback, setPreviewFeedback] = useState('');
+  const [extracting, setExtracting] = useState(false);
+  const [suggestions, setSuggestions] = useState<{ visualId: string; name: string; terms: string[] } | null>(null);
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const [working, setWorking] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [pageInput, setPageInput] = useState('');
@@ -49,6 +55,9 @@ export function LectureVisuals({
   const pdfInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const work = useRef<AbortController | null>(null);
+  const extraction = useRef<AbortController | null>(null);
+  const previewRequest = useRef<AbortController | null>(null);
+  const previewUrl = useRef<string | null>(null);
   const pickingImageAt = useRef<{ id: string; ms: number } | null>(null);
   const refresh = () => setRevision((value) => value + 1);
 
@@ -60,7 +69,16 @@ export function LectureVisuals({
         const values = await Promise.all([
           getLectureVisuals(staged), collection ? getLectureVisuals(collection) : Promise.resolve([]),
         ]);
-        if (current) setVisuals(values.flat());
+        if (current) {
+          const loaded = values.flat();
+          setVisuals(loaded);
+          setPreview((previous) => {
+            const latest = previous && loaded.find(({ id }) => id === previous.visual.id);
+            return latest && latest.collection !== previous.visual.collection
+              ? { ...previous, visual: { ...previous.visual, ...latest } }
+              : previous;
+          });
+        }
       } catch {
         if (current) setFeedback('Could not open attachments on this device.');
       }
@@ -68,14 +86,23 @@ export function LectureVisuals({
     return () => { current = false; };
   }, [collection, recordingId, staged, revision]);
 
-  useEffect(() => () => work.current?.abort(), []);
-  useEffect(() => {
-    const url = preview?.url;
-    return () => { if (url) URL.revokeObjectURL(url); };
-  }, [preview?.url]);
+  useEffect(() => () => {
+    work.current?.abort();
+    extraction.current?.abort();
+    previewRequest.current?.abort();
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+  }, []);
 
   const closePreview = useCallback(() => {
-    work.current?.abort();
+    previewRequest.current?.abort();
+    extraction.current?.abort();
+    extraction.current = null;
+    setExtracting(false);
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    previewUrl.current = null;
+    setPreviewFeedback('');
+    setConfirmRemoval(false);
+    setRemoving(false);
     setPreview(null);
   }, []);
 
@@ -101,11 +128,24 @@ export function LectureVisuals({
     }
   }
 
-  async function addVocabulary(visual: LectureVisualFile, signal: AbortSignal) {
+  async function suggestVocabulary(visual: LectureVisualFile, signal: AbortSignal) {
     const result = await analyzeLectureVisual(visual, 'vocabulary', 1, signal);
     signal.throwIfAborted();
-    const updated = await onVocabulary(result.points);
-    if (!signal.aborted) setFeedback(updated ? 'Slide vocabulary added to this course.' : 'No new vocabulary was found.');
+    const terms = slideVocabularyTerms(result.points);
+    setSuggestions(terms.length ? { visualId: visual.id, name: visual.name, terms } : null);
+    setFeedback(terms.length ? '' : 'No vocabulary was found in these slides.');
+  }
+
+  async function saveVisual(visual: LectureVisualFile, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!isCollectionAvailable(visual.collection)) throw new Error('This session is no longer available.');
+    await putLectureVisual(visual);
+    if (!isCollectionAvailable(visual.collection)) {
+      await deleteLectureVisual(visual.id);
+      throw new Error('This session is no longer available.');
+    }
+    signal.throwIfAborted();
+    refresh();
   }
 
   function takePdf(event: ChangeEvent<HTMLInputElement>) {
@@ -114,19 +154,15 @@ export function LectureVisuals({
     if (!file) return;
     void run(async (signal) => {
       const visual = await makeLectureVisual(file, recordingId ?? staged, recordingId ? readRecordingMs(recordingId) : 0, true);
-      signal.throwIfAborted();
-      await putLectureVisual(visual);
-      refresh();
+      await saveVisual(visual, signal);
       setFeedback('Slides saved. Reading course vocabulary…');
-      await addVocabulary(visual, signal);
+      await suggestVocabulary(visual, signal);
     });
   }
 
   async function addImage(file: File, target: { id: string; ms: number }, signal: AbortSignal) {
     const visual = await makeLectureVisual(file, target.id, target.ms);
-    signal.throwIfAborted();
-    await putLectureVisual(visual);
-    refresh();
+    await saveVisual(visual, signal);
     setFeedback('Image saved at ' + formatExportTimestampMs(target.ms) + '.');
   }
 
@@ -137,15 +173,24 @@ export function LectureVisuals({
     if (file && target) void run((signal) => addImage(file, target, signal));
   }
 
-  function showVisual(visual: LectureVisual, page: number, atMs: number) {
-    void run(async (signal) => {
-      const file = await getLectureVisualFile(visual);
-      signal.throwIfAborted();
+  async function showVisual(visual: LectureVisual, page: number, atMs: number) {
+    closePreview();
+    const request = new AbortController();
+    previewRequest.current = request;
+    try {
+      const file = await getLectureVisualFile(visual.id);
+      if (request.signal.aborted) return;
       setPageInput(String(page));
       setZoomed(false);
       const media = new Blob([file.bytes], { type: file.mimeType });
-      setPreview({ visual: file, page, atMs, url: URL.createObjectURL(media) });
-    });
+      const url = URL.createObjectURL(media);
+      previewUrl.current = url;
+      setPreview({ visual: file, page, atMs, url });
+    } catch (error) {
+      if (!request.signal.aborted) setFeedback(showError(error));
+    } finally {
+      if (previewRequest.current === request) previewRequest.current = null;
+    }
   }
 
   function goToPage(value: number) {
@@ -158,28 +203,72 @@ export function LectureVisuals({
     if (isLiveSlide) {
       void markSlidePage(visual.id, value, atMs).then(() => {
         refresh();
-        setFeedback('Slide ' + value + ' marked at ' + formatExportTimestampMs(atMs) + '.');
-      }).catch((error: unknown) => setFeedback(showError(error)));
+        if (previewUrl.current === preview.url) setPreviewFeedback('Slide ' + value + ' marked at ' + formatExportTimestampMs(atMs) + '.');
+      }).catch((error: unknown) => {
+        if (previewUrl.current === preview.url) setPreviewFeedback(showError(error));
+      });
     }
   }
 
-  function extract(task: Extract<VisualTask, 'formula' | 'code'>) {
-    if (!preview || preview.visual.collection === staged || preview.visual.collection !== collection) return;
+  async function extract(task: Extract<VisualTask, 'formula' | 'code'>) {
+    if (!preview || extraction.current || preview.visual.collection !== collection) return;
     const { visual, page, atMs } = preview;
-    void run(async (signal) => {
-      const result = await analyzeLectureVisual(visual, task, page, signal);
-      signal.throwIfAborted();
+    const request = new AbortController();
+    extraction.current = request;
+    setExtracting(true);
+    setPreviewFeedback('');
+    try {
+      const result = await analyzeLectureVisual(visual, task, page, request.signal);
+      request.signal.throwIfAborted();
       onInsertNote(visual.collection, task === 'formula' ? 'math' : 'code', result.overview, atMs, result.points[0]);
-      setFeedback(task === 'formula' ? 'Formula added to the notes.' : 'Code added to the notes.');
-    });
+      setPreviewFeedback(task === 'formula' ? 'Formula added to the notes.' : 'Code added to the notes.');
+    } catch (error) {
+      if (!request.signal.aborted) setPreviewFeedback(showError(error));
+    } finally {
+      if (extraction.current === request) {
+        extraction.current = null;
+        setExtracting(false);
+      }
+    }
+  }
+
+  async function removeAttachment() {
+    if (!preview || removing) return;
+    const { url, visual } = preview;
+    setRemoving(true);
+    try {
+      await deleteLectureVisual(visual.id);
+      setSuggestions((current) => current?.visualId === visual.id ? null : current);
+      refresh();
+      if (previewUrl.current === url) closePreview();
+      setFeedback('Attachment removed from this device.');
+    } catch (error) {
+      if (previewUrl.current === url) {
+        setRemoving(false);
+        setPreviewFeedback(showError(error));
+      }
+    }
   }
 
   const entries = visuals.filter((visual) => visual.collection === staged || visual.collection === collection)
     .flatMap((visual) => visual.markers.map((marker, index) => ({ visual, ...marker, index })))
     .sort((left, right) => left.atMs - right.atMs);
   const visiblePreview = preview && (preview.visual.collection === collection || preview.visual.collection === staged) ? preview : null;
-  const pageUrl = visiblePreview ? visiblePreview.url + '#page=' + visiblePreview.page + '&zoom=' + (zoomed ? '150' : 'page-fit') : undefined;
+  const pageUrl = visiblePreview
+    ? visiblePreview.url + '#page=' + visiblePreview.page + (zoomed ? '&zoom=150' : '&view=Fit')
+    : undefined;
   const captureAvailable = typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+  const vocabularyReview = suggestions && (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] p-2">
+      <p className="m-0 text-sm">Suggested vocabulary from {suggestions.name} · {suggestions.terms.join(', ')}</p>
+      <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => void run(async (signal) => {
+        const updated = await onVocabulary(suggestions.terms);
+        if (signal.aborted) return;
+        setSuggestions(null);
+        setFeedback(updated ? 'Slide vocabulary added to this course.' : 'No new vocabulary was found.');
+      })}>Add Vocabulary</CustomButton>
+    </div>
+  );
 
   return (
     <>
@@ -211,12 +300,13 @@ export function LectureVisuals({
           {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
           <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
           {!visiblePreview && (feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
+          {!visiblePreview && vocabularyReview}
           {entries.length > 0 && (
             <ul className="m-0 grid max-h-60 list-none gap-2 overflow-y-auto p-0">
               {entries.map(({ visual, page, atMs, index }) => (
                 <li key={visual.id + ':' + index} className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] px-2">
                   <button type="button" className="min-h-[44px] min-w-0 flex-1 truncate text-left text-sm font-medium"
-                    onClick={() => showVisual(visual, page, atMs)}>
+                    onClick={() => void showVisual(visual, page, atMs)}>
                     {visual.name}{visual.kind === 'pdf' ? ' · Slide ' + page : ''}
                   </button>
                   {visual.collection === staged ? <span className="text-xs">Next recording</span> : (
@@ -241,22 +331,22 @@ export function LectureVisuals({
                   event.preventDefault();
                   const value = visualPage(pageInput.trim());
                   if (value) goToPage(value);
-                  else setFeedback('Enter a slide number between 1 and ' + MAX_SLIDE_PAGE + '.');
+                  else setPreviewFeedback('Enter a slide number between 1 and ' + MAX_SLIDE_PAGE + '.');
                 }}>
-                  <CustomButton type="button" variant="secondary" size="sm" disabled={working || visiblePreview.page <= 1}
+                  <CustomButton type="button" variant="secondary" size="sm" disabled={extracting || visiblePreview.page <= 1}
                     onClick={() => goToPage(visiblePreview.page - 1)}>Previous slide</CustomButton>
                   <label className="flex items-center gap-2 text-sm">Slide
                     <input value={pageInput} onChange={(event) => setPageInput(event.target.value)} inputMode="numeric"
                       className="min-h-[44px] w-16 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-base" />
                   </label>
-                  <CustomButton type="submit" variant="secondary" size="sm" disabled={working}>Go</CustomButton>
-                  <CustomButton type="button" variant="secondary" size="sm" disabled={working || visiblePreview.page >= MAX_SLIDE_PAGE}
+                  <CustomButton type="submit" variant="secondary" size="sm" disabled={extracting}>Go</CustomButton>
+                  <CustomButton type="button" variant="secondary" size="sm" disabled={extracting || visiblePreview.page >= MAX_SLIDE_PAGE}
                     onClick={() => goToPage(visiblePreview.page + 1)}>Next slide</CustomButton>
                 </form>
                 {recordingId === visiblePreview.visual.collection && (
-                  <p className="text-xs text-[var(--text-secondary)]">Changing slides here saves the current recording time.</p>
+                  <p className="text-xs text-[var(--text-secondary)]">Use the slide controls above to save slide changes with the current recording time.</p>
                 )}
-                <iframe title={'Slide ' + visiblePreview.page} src={pageUrl} className="h-[50dvh] min-h-[240px] w-full rounded-lg border border-[var(--border-subtle)]" />
+                <iframe key={pageUrl} title={'Slide ' + visiblePreview.page} src={pageUrl} className="h-[50dvh] min-h-[240px] w-full rounded-lg border border-[var(--border-subtle)]" />
                 <a href={pageUrl} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-[44px] items-center text-sm underline">Open PDF in a tab</a>
               </>
             ) : (
@@ -271,19 +361,31 @@ export function LectureVisuals({
               </CustomButton>
               {visiblePreview.visual.kind === 'pdf' && (
                 <CustomButton variant="secondary" size="sm" disabled={working}
-                  onClick={() => void run((signal) => addVocabulary(visiblePreview.visual, signal))}>Read Vocabulary</CustomButton>
+                  onClick={() => void run((signal) => suggestVocabulary(visiblePreview.visual, signal))}>Read Vocabulary</CustomButton>
               )}
               {visiblePreview.visual.collection !== staged && (
                 <>
-                  <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => extract('formula')}>Extract Formula</CustomButton>
-                  <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => extract('code')}>Extract Code</CustomButton>
+                  <CustomButton variant="secondary" size="sm" disabled={extracting || removing} onClick={() => void extract('formula')}>Extract Formula</CustomButton>
+                  <CustomButton variant="secondary" size="sm" disabled={extracting || removing} onClick={() => void extract('code')}>Extract Code</CustomButton>
                 </>
               )}
+              <CustomButton variant="secondary" size="sm" disabled={working || extracting || removing}
+                onClick={() => setConfirmRemoval(true)}>Remove Attachment</CustomButton>
             </div>
+            {confirmRemoval && (
+              <div className="flex flex-wrap items-center gap-2" aria-label="Remove attachment confirmation" role="group">
+                <span className="text-sm">Remove this attachment and its time markers?</span>
+                <CustomButton variant="secondary" size="sm" disabled={removing} onClick={() => setConfirmRemoval(false)}>Keep Attachment</CustomButton>
+                <CustomButton variant="primary" size="sm" disabled={removing} onClick={() => void removeAttachment()}>Remove</CustomButton>
+              </div>
+            )}
             {visiblePreview.visual.collection !== staged && (
               <p className="text-xs text-[var(--text-secondary)]">Formula and code extraction sends this attachment to Gemini.</p>
             )}
-            {(feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
+            {suggestions?.visualId === visiblePreview.visual.id && vocabularyReview}
+            {(previewFeedback || extracting || feedback || working) && (
+              <p role="status" className="text-sm">{previewFeedback || (extracting ? 'Reading this attachment…' : feedback || 'Working on the attachment…')}</p>
+            )}
           </div>
         )}
       </CustomDialog>

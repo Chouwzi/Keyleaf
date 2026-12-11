@@ -1,6 +1,6 @@
-import { FILE_SUMMARY_PATH, MAX_SUMMARY_FILE_BYTES, readFileSummary, summaryFileExtension, type FileFormat, type FileSummary } from './fileSummary.ts';
+import { FILE_SUMMARY_PATH, readFileSummary, summaryFileExtension, summaryFileLimit, type FileFormat, type FileSummary } from './fileSummary.ts';
+import type { CaptureProjection } from '../bridge-client/hostLink';
 
-export const MAX_VISUAL_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_SLIDE_PAGE = 1_000;
 export type VisualTask = 'vocabulary' | 'formula' | 'code';
 export type VisualNoteWriter = (lectureId: string, type: 'math' | 'code', source: string, atMs: number, language?: string) => void;
@@ -8,6 +8,16 @@ export type VisualNoteWriter = (lectureId: string, type: 'math' | 'code', source
 const imageFormats = new Map([
   ['png', 'image/png'], ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['webp', 'image/webp'],
 ]);
+
+export function visualRecordingId(
+  capture: Pick<CaptureProjection, 'captureState' | 'lectureId'>,
+  viewedLecture: { id: string; courseId: string } | null | undefined,
+  courseId: string,
+): string | null {
+  return (capture.captureState === 'RECORDING' || capture.captureState === 'PAUSED')
+    && viewedLecture?.id === capture.lectureId && viewedLecture?.courseId === courseId
+    ? capture.lectureId : null;
+}
 
 export function readVisualTask(value: unknown): VisualTask | undefined {
   return value === 'vocabulary' || value === 'formula' || value === 'code' ? value : undefined;
@@ -32,20 +42,32 @@ export function readVisualResult(value: unknown, task: VisualTask): FileSummary 
   return { ...result, overview: original.replace(/\r\n?/g, '\n').trimEnd().slice(0, 16_000) };
 }
 
-export function mergeSlideVocabulary(existing: string, terms: readonly string[]): string {
-  // Preserve the teacher's text and add only bounded, plain-text glossary entries.
-  const known = new Set(existing.split(/[,;\n]/).map((term) => term.trim().toLowerCase()));
-  const additions: string[] = [];
+export function slideVocabularyTerms(terms: readonly string[]): string[] {
+  const known = new Set<string>();
+  const result: string[] = [];
   for (const raw of terms) {
     const term = raw.normalize('NFC').replace(/\s+/g, ' ').trim();
-    if (term.length < 2 || term.length > 100 || !/^[\p{L}\p{N}][\p{L}\p{N}(). /+&_'’-]*$/u.test(term)) continue;
+    if (term.length < 2 || term.length > 64 || !/^[\p{L}\p{N}][\p{L}\p{N}(). /+&_'’-]*$/u.test(term)) continue;
     const key = term.toLowerCase();
     if (known.has(key)) continue;
-    if (existing.length + additions.join(', ').length + term.length + 3 > 2_000) break;
     known.add(key);
-    additions.push(term);
+    result.push(term);
+    if (result.length === 16) break;
   }
-  return additions.length ? [existing.trimEnd(), additions.join(', ')].filter(Boolean).join('\n') : existing;
+  return result;
+}
+
+export function mergeSlideVocabulary(existing: string, terms: readonly string[]): string {
+  const entries = existing.split(/[,;\r\n]+/).map((term) => term.trim()).filter(Boolean);
+  const known = new Set(entries.map((term) => term.normalize('NFC').toLowerCase()));
+  let result = entries.join(', ');
+  for (const term of slideVocabularyTerms(terms)) {
+    if (known.has(term.toLowerCase())) continue;
+    const next = result ? result + ', ' + term : term;
+    if (next.length > 2_000) break;
+    result = next;
+  }
+  return result;
 }
 
 export interface LectureVisual {
@@ -67,8 +89,9 @@ export async function makeLectureVisual(file: File, collection: string, atMs: nu
   const extension = summaryFileExtension(file.name);
   const format = visualFormat(extension);
   if (!format || pdfOnly && extension !== 'pdf') throw new Error(pdfOnly ? 'Choose a slide PDF.' : 'Choose a PNG, JPEG, or WebP image.');
-  const limit = extension === 'pdf' ? MAX_SUMMARY_FILE_BYTES : MAX_VISUAL_IMAGE_BYTES;
-  if (!file.size || file.size > limit) throw new Error(extension === 'pdf' ? 'Choose a PDF between 1 byte and 50 MB.' : 'Choose an image between 1 byte and 8 MB.');
+  if (!file.size) throw new Error('This file is empty.');
+  const limit = summaryFileLimit(format);
+  if (file.size > limit.bytes) throw new Error(limit.message);
   const contents = await file.arrayBuffer();
   const bytes = new Uint8Array(contents, 0, Math.min(contents.byteLength, 1024));
   const valid = extension === 'pdf' ? new TextDecoder().decode(bytes).includes('%PDF-')

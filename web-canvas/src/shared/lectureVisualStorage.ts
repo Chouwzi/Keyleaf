@@ -12,7 +12,7 @@ function openVisuals(): Promise<IDBDatabase> {
       request.result.createObjectStore(STORE, { keyPath: 'id' }).createIndex('collection', 'collection');
       request.result.createObjectStore(FILES);
     };
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(new Error('Could not open attachments on this device.', { cause: request.error }));
     request.onsuccess = () => {
       const database = request.result;
       database.onversionchange = () => { database.close(); connection = undefined; };
@@ -50,13 +50,40 @@ export function putLectureVisual({ bytes, ...visual }: LectureVisualFile): Promi
   });
 }
 
-export async function getLectureVisualFile(visual: LectureVisual): Promise<LectureVisualFile> {
-  const bytes = await useVisualStore<ArrayBuffer | undefined>('readonly', (_store, result, files) => {
-    const request = files.get(visual.id);
-    request.onsuccess = () => result(request.result as ArrayBuffer | undefined);
+export function deleteLectureVisual(id: string): Promise<void> {
+  return useVisualStore('readwrite', (store, _result, files) => {
+    store.delete(id);
+    files.delete(id);
   });
-  if (!bytes) throw new Error('The attachment is missing from this device.');
-  return { ...visual, bytes };
+}
+
+export function deleteLectureVisuals(collections: readonly string[]): Promise<void> {
+  return useVisualStore('readwrite', (store, _result, files) => {
+    const index = store.index('collection');
+    for (const collection of collections) {
+      const request = index.getAllKeys(collection);
+      request.onsuccess = () => {
+        for (const id of request.result) {
+          store.delete(id);
+          files.delete(id);
+        }
+      };
+    }
+  });
+}
+
+export async function getLectureVisualFile(id: string): Promise<LectureVisualFile> {
+  const file = await useVisualStore<LectureVisualFile | undefined>('readonly', (store, result, files) => {
+    const metadata = store.get(id);
+    const bytes = files.get(id);
+    bytes.onsuccess = () => {
+      const visual = metadata.result as LectureVisual | undefined;
+      const data = bytes.result as ArrayBuffer | undefined;
+      result(visual && data ? { ...visual, bytes: data } : undefined);
+    };
+  });
+  if (!file) throw new Error('The attachment is missing from this device.');
+  return file;
 }
 
 export function attachStagedVisuals(staged: string, lecture: string): Promise<void> {

@@ -37,7 +37,7 @@ import {
 import { LectureVisuals, LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
-import { mergeSlideVocabulary } from '../shared/lectureVisuals';
+import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
   CustomDialog,
   Icon,
@@ -1630,27 +1630,33 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
+              {activeCourse && runtime.addLectureVisualNote && (
+                <LectureVisuals key={activeCourse.id} courseId={activeCourse.id} lectureId={activeLecture?.id ?? null}
+                  recordingId={visualRecordingId(capture.state, activeLecture, activeCourse.id)}
+                  isCollectionAvailable={(id) => {
+                    const current = runtime.read().document;
+                    return id === 'next:' + activeCourse.id
+                      ? current.courses.some((course) => course.id === activeCourse.id)
+                      : current.lectures.some((lecture) => lecture.id === id && lecture.courseId === activeCourse.id);
+                  }}
+                  readRecordingMs={(id) => {
+                    const latest = capture.getLatestTelemetry();
+                    return latest?.lectureId === id ? latest.elapsedMs : 0;
+                  }}
+                  onSeek={(id, ms) => void playback.seek(id, ms)}
+                  onVocabulary={async (terms) => {
+                    const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
+                    if (!course) throw new Error('This course is no longer available.');
+                    const glossaryHint = mergeSlideVocabulary(course.glossaryHint, terms);
+                    if (glossaryHint === course.glossaryHint) return false;
+                    const reply = await doc.saveCourse({ ...course, glossaryHint });
+                    if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not save course vocabulary.');
+                    return true;
+                  }}
+                  onInsertNote={runtime.addLectureVisualNote}
+                />
+              )}
               <main className="flex min-h-0 flex-1 flex-col">
-                {activeCourse && runtime.addLectureVisualNote && (
-                  <LectureVisuals key={activeCourse.id} courseId={activeCourse.id} lectureId={activeLecture?.id ?? null}
-                    recordingId={capture.state.captureState === 'RECORDING' ? capture.state.lectureId : null}
-                    readRecordingMs={(id) => {
-                      const latest = capture.getLatestTelemetry();
-                      return latest?.lectureId === id ? latest.elapsedMs : 0;
-                    }}
-                    onSeek={(id, ms) => void playback.seek(id, ms)}
-                    onVocabulary={async (terms) => {
-                      const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
-                      if (!course) throw new Error('This course is no longer available.');
-                      const glossaryHint = mergeSlideVocabulary(course.glossaryHint, terms);
-                      if (glossaryHint === course.glossaryHint) return false;
-                      const reply = await doc.saveCourse({ ...course, glossaryHint });
-                      if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not save course vocabulary.');
-                      return true;
-                    }}
-                    onInsertNote={runtime.addLectureVisualNote}
-                  />
-                )}
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"

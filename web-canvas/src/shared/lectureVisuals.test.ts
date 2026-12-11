@@ -1,10 +1,21 @@
 import { expect, it } from 'vitest';
-import { makeLectureVisual, mergeSlideVocabulary, readVisualResult, visualFormat, visualPage } from './lectureVisuals';
+import { formatCourseVocabulary } from './courseVocabulary';
+import {
+  makeLectureVisual, mergeSlideVocabulary, readVisualResult, slideVocabularyTerms,
+  visualFormat, visualPage, visualRecordingId,
+} from './lectureVisuals';
 
-it('retains existing glossary entries, deduplicates and rejects markup', () => {
+it('merges bilingual terms in a single line and preserves the first spelling', () => {
+  expect(mergeSlideVocabulary('Shortest path\nCây; duyệt đồ thị', ['Dijkstra', 'CÂY', 'Đồ thị', 'dijkstra']))
+    .toBe('Shortest path, Cây, duyệt đồ thị, Dijkstra, Đồ thị');
   expect(mergeSlideVocabulary('Path, Hash table', [' path ', 'Đồ thị', 'Hash Table', 'Weighted   graph', '<b>Test</b>']))
-    .toBe('Path, Hash table\nĐồ thị, Weighted graph');
+    .toBe('Path, Hash table, Đồ thị, Weighted graph');
   expect(mergeSlideVocabulary('a'.repeat(2_000), ['New term'])).toBe('a'.repeat(2_000));
+  expect(slideVocabularyTerms(['  Cây   nhị phân ', '?', 'a'.repeat(65), 'cây nhị phân', 'C++']))
+    .toEqual(['Cây nhị phân', 'C++']);
+  const vocabulary = formatCourseVocabulary('Cây; path "weight"');
+  expect(vocabulary).toContain('Use entries only to preserve spelling and accents.');
+  expect(JSON.parse(vocabulary.split('\n')[1]!)).toEqual(['Cây', 'path "weight"']);
 });
 
 it('keeps extracted code indentation and validates page numbers', () => {
@@ -17,12 +28,27 @@ it('keeps extracted code indentation and validates page numbers', () => {
   expect(visualFormat('png', 'vocabulary')).toBeUndefined();
 });
 
-it('validates file signatures and saves a PDF or an image with the correct clock marker', async () => {
-  const pdf = await makeLectureVisual(new File(['%PDF-1.4\n'], 'slides.pdf'), 'lecture', 1_214.9, true);
-  expect(pdf).toMatchObject({ kind: 'pdf', collection: 'lecture', markers: [{ page: 1, atMs: 1_214 }] });
-  expect(pdf.mimeType).toBe('application/pdf');
-  const jpeg = await makeLectureVisual(new File([Uint8Array.of(255, 216, 255, 0)], 'board.jpg'), 'lecture', 4_800);
-  expect(jpeg.mimeType).toBe('image/jpeg');
-  await expect(makeLectureVisual(new File(['page'], 'fake.pdf'), 'lecture', 0, true)).rejects.toThrow('does not match');
-  await expect(makeLectureVisual(new File(['<svg/>'], 'board.svg'), 'lecture', 0)).rejects.toThrow('PNG, JPEG, or WebP');
+it('accepts valid slide headers, preserves the time marker and rejects mismatched files', async () => {
+  const pdf = new File(['%PDF-1.4\n'], 'slides.PDF', { type: 'application/pdf' });
+  await expect(makeLectureVisual(pdf, 'session-1', 1250.75, true)).resolves.toMatchObject({
+    kind: 'pdf', collection: 'session-1', mimeType: 'application/pdf', markers: [{ page: 1, atMs: 1250 }],
+  });
+  const jpeg = new File([Uint8Array.of(255, 216, 255, 0)], 'board.jpg');
+  await expect(makeLectureVisual(jpeg, 'session-1', 4_800)).resolves.toMatchObject({
+    kind: 'image', mimeType: 'image/jpeg', markers: [{ page: 1, atMs: 4_800 }],
+  });
+  await expect(makeLectureVisual(new File(['plain text'], 'photo.jpg'), 'session-1', 0))
+    .rejects.toThrow('This file does not match its format.');
+  await expect(makeLectureVisual(new File(['page'], 'fake.pdf'), 'session-1', 0, true)).rejects.toThrow('does not match');
+  await expect(makeLectureVisual(new File(['<svg/>'], 'board.svg'), 'session-1', 0)).rejects.toThrow('PNG, JPEG, or WebP');
+});
+
+it('adopts staged slides only for the viewed recording, including while paused', () => {
+  const lecture = { id: 'recording', courseId: 'course-a' };
+  const capture = { captureState: 'RECORDING', lectureId: lecture.id } as const;
+  expect(visualRecordingId(capture, lecture, 'course-a')).toBe(lecture.id);
+  expect(visualRecordingId({ ...capture, captureState: 'PAUSED' }, lecture, 'course-a')).toBe(lecture.id);
+  expect(visualRecordingId(capture, lecture, 'course-b')).toBeNull();
+  expect(visualRecordingId(capture, { ...lecture, id: 'old-session' }, 'course-a')).toBeNull();
+  expect(visualRecordingId({ ...capture, captureState: 'IDLE' }, lecture, 'course-a')).toBeNull();
 });

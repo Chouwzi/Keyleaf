@@ -6,6 +6,7 @@ import {
   type NoteCapturePreferences,
 } from '../shared/noteFormatting';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
+import { deleteLectureVisuals } from '../shared/lectureVisualStorage';
 import { validateImportedAudioFile } from './audioImportValidation';
 import {
   type CaptureProjection,
@@ -439,7 +440,10 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.deleteCourse': {
-        for (const lecId of this.store.deleteCourse(frame.payload.courseId)) {
+        const courseId = frame.payload.courseId;
+        const lectureIds = this.store.deleteCourse(courseId);
+        this.removeLectureAttachments(['next:' + courseId, ...lectureIds]);
+        for (const lecId of lectureIds) {
           this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lecId);
           this.synthesis.clearLecture(lecId);
           if (this.recordingLectureId === lecId) {
@@ -466,6 +470,7 @@ export class BrowserLiveHostLink implements HostLink {
       case 'notebook.deleteLecture': {
         const lecId = frame.payload.lectureId;
         this.store.deleteLecture(lecId);
+        this.removeLectureAttachments([lecId]);
         this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lecId);
         this.synthesis.clearLecture(lecId);
         if (this.recordingLectureId === lecId) {
@@ -1574,12 +1579,18 @@ export class BrowserLiveHostLink implements HostLink {
     if (!contentMd.trim()) throw new Error('No readable formula or code was found.');
     const time = Number.isFinite(atMs) ? Math.max(0, Math.floor(atMs)) : 0;
     const anchor = this.store.getActiveBlocks(lectureId).findLast((block) => block.audioStartMs <= time);
-    this.commitSanitizedOps(lectureId, [{
-      ...(anchor ? { kind: 'insert_after', afterBlockId: anchor.id } : { kind: 'append' }),
-      type, contentMd, codeLang, calloutKind: null, audioStartMs: time, audioEndMs: time,
-      status: 'user_locked',
-    }], { renameSession: false });
+    const mutations = this.store.applyUserCreateBlock({
+      lectureId, afterBlockId: anchor?.id, type, contentMd, codeLang, audioStartMs: time, audioEndMs: time,
+    }, { prepend: !anchor });
+    this.emitNotebookDelta({ lectureId, revision: this.store.getRevision(), mutations });
   };
+
+  private removeLectureAttachments(collections: string[]): void {
+    if (typeof indexedDB === 'undefined') return;
+    void deleteLectureVisuals(collections).catch((error: unknown) => {
+      console.warn('Could not remove local attachments.', error);
+    });
+  }
 
   private commitSanitizedOps(
     lectureId: string,
