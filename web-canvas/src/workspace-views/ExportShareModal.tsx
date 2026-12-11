@@ -186,15 +186,17 @@ export function ExportShareModal({
   const [maskedLecture, setMaskedLecture] = useState<string | null>(null);
   const { ids, unavailable } = usePrivateNotes(open ? sourceLecture?.id : null, blocks);
   const masked = Boolean(sourceLecture && maskedLecture === sourceLecture.id);
-  const privacy = useMemo(() => reviewNotePrivacy(blocks, ids, masked), [blocks, ids, masked]);
-  const lectureTitleReview = redactNoteText(sourceLecture?.title ?? '');
-  const courseTitleReview = redactNoteText(sourceCourse?.title ?? '');
+  const privacy = useMemo(() => reviewNotePrivacy(open ? blocks : [], ids, masked), [open, blocks, ids, masked]);
+  const lectureTitle = open ? sourceLecture?.title ?? '' : '';
+  const courseTitle = open ? sourceCourse?.title ?? '' : '';
+  const lectureTitleReview = useMemo(() => redactNoteText(lectureTitle), [lectureTitle]);
+  const courseTitleReview = useMemo(() => redactNoteText(courseTitle), [courseTitle]);
   const protectedExport = ids.size > 0 || masked || unavailable;
   const hasSavedAudio = sourceHasAudio && !protectedExport;
   const lecture = useMemo(() => masked && sourceLecture
-    ? { ...sourceLecture, title: redactNoteText(sourceLecture.title).text } : sourceLecture, [masked, sourceLecture]);
+    ? { ...sourceLecture, title: lectureTitleReview.text } : sourceLecture, [masked, sourceLecture, lectureTitleReview]);
   const course = useMemo(() => masked && sourceCourse
-    ? { ...sourceCourse, title: redactNoteText(sourceCourse.title).text } : sourceCourse, [masked, sourceCourse]);
+    ? { ...sourceCourse, title: courseTitleReview.text } : sourceCourse, [masked, sourceCourse, courseTitleReview]);
 
   useFocusRestore(open);
 

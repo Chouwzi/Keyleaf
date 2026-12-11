@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { NoteBlock } from '../bridge-client/types';
+import { PrivateBlockIds } from '../living-editor/privateBlockIds';
 import {
-  parsePrivateNoteIds, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, setPrivateNote,
+  parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, setPrivateNote,
 } from '../shared/notePrivacy';
 import { CustomButton, useToast } from '../ui-primitives';
 import './notePrivacy.css';
 
 const unreadable = Symbol('unreadable');
+const noPrivateNotes = { ids: new Set<string>(), unavailable: false };
 
 export function usePrivateNotes(lectureId: string | null | undefined, blocks: readonly NoteBlock[]) {
   const snapshot = useSyncExternalStore(
-    (notify) => {
+    useCallback((notify) => {
       const onStorage = (event: StorageEvent) => {
         if (!event.key || lectureId && event.key === privateNoteKey(lectureId)) notify();
       };
@@ -20,20 +22,24 @@ export function usePrivateNotes(lectureId: string | null | undefined, blocks: re
         window.removeEventListener('storage', onStorage);
         window.removeEventListener(PRIVATE_NOTES_CHANGED, notify);
       };
-    },
+    }, [lectureId]),
     () => {
       try { return readPrivateNoteSnapshot(lectureId); } catch { return unreadable; }
     },
     () => null,
   );
-  return useMemo(() => {
+  const settings = useMemo(() => {
     try {
-      if (snapshot === unreadable) throw new Error('Private note settings are unavailable');
-      return { ids: privateBlockIds(blocks, parsePrivateNoteIds(snapshot)), unavailable: false };
+      return snapshot === unreadable ? null : parsePrivateNoteSettings(snapshot);
     } catch {
-      return { ids: new Set(blocks.map(({ id }) => id)), unavailable: true };
+      return null;
     }
-  }, [blocks, snapshot]);
+  }, [snapshot]);
+  return useMemo(() => {
+    if (!settings) return { ids: new Set(blocks.map(({ id }) => id)), unavailable: true };
+    if (!settings.marked.size) return noPrivateNotes;
+    return { ids: privateBlockIds(blocks, settings.marked, settings.publicIds), unavailable: false };
+  }, [blocks, settings]);
 }
 
 export function NotePrivacyControls({ lectureId, blocks, children }: {
@@ -44,7 +50,9 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   const host = useRef<HTMLDivElement>(null);
   const { pushToast } = useToast();
   const { ids, unavailable } = usePrivateNotes(lectureId, blocks);
+  const [expanded, setExpanded] = useState(false);
   const visibleBlocks = blocks.filter(({ status, type }) => status !== 'retracted' && type !== 'divider');
+  const privateCount = ids.size ? visibleBlocks.filter(({ id }) => ids.has(id)).length : 0;
 
   useEffect(() => {
     const root = host.current;
@@ -63,31 +71,41 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   useEffect(() => {
     if (!ids.size) return;
     const protectSelection = (event: Event) => {
+      const root = host.current;
+      if (!root) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const targetBlock = target?.closest<HTMLElement>('[data-block-id]');
+      const insidePrivate = Boolean(target?.closest('.vn-private-note-surface')
+        || targetBlock && root.contains(targetBlock) && ids.has(targetBlock.dataset.blockId ?? ''));
+      const textField = target?.closest('input, textarea');
+      if (!insidePrivate && (textField || target && target !== document.body && target !== document.documentElement && !root.contains(target))) return;
       const selection = window.getSelection();
       const ranges = selection && !selection.isCollapsed
         ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index)) : [];
-      const nodes = Array.from(host.current?.querySelectorAll<HTMLElement>('[data-block-id]') ?? []);
+      const nodes = Array.from(root.querySelectorAll<HTMLElement>('[data-block-id]'));
       const isPrivate = (node: HTMLElement) => ids.has(node.dataset.blockId ?? '');
-      const target = event.target instanceof Element
-        ? event.target.closest<HTMLElement>('[data-block-id]') : null;
-      const insidePrivate = target && host.current?.contains(target) && isPrivate(target);
       if (!insidePrivate && !nodes.some((node) => isPrivate(node) && ranges.some((range) => range.intersectsNode(node)))) return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.type === 'copy' && !insidePrivate) {
+      if (event.type === 'copy' && !textField) {
         const chunks: string[] = [];
         for (const range of ranges) {
           for (const node of nodes) {
-            if (isPrivate(node) || !range.intersectsNode(node)) continue;
+            const content = node.querySelector(':scope > .vn-block-content');
+            if (isPrivate(node) || !content || !range.intersectsNode(content)) continue;
             const clipped = document.createRange();
-            clipped.selectNodeContents(node);
+            clipped.selectNodeContents(content);
             if (range.compareBoundaryPoints(Range.START_TO_START, clipped) > 0) {
               clipped.setStart(range.startContainer, range.startOffset);
             }
             if (range.compareBoundaryPoints(Range.END_TO_END, clipped) < 0) {
               clipped.setEnd(range.endContainer, range.endOffset);
             }
-            if (!clipped.collapsed) chunks.push(clipped.toString());
+            if (!clipped.collapsed) {
+              const fragment = clipped.cloneContents();
+              fragment.querySelectorAll('button, [role="group"], .vn-ts-chip').forEach((chrome) => chrome.remove());
+              if (fragment.textContent) chunks.push(fragment.textContent);
+            }
           }
         }
         if (chunks.length) (event as ClipboardEvent).clipboardData?.setData('text/plain', chunks.join('\n'));
@@ -106,11 +124,15 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
       className="vn-private-notes flex min-h-0 flex-1 flex-col"
     >
       {lectureId && visibleBlocks.length ? (
-        <details className="mx-4 mt-2 rounded-lg border border-[var(--border-subtle)] px-3">
-          <summary className="flex min-h-[44px] cursor-pointer items-center text-sm font-medium">
-            Private Notes{ids.size ? ` (${visibleBlocks.filter(({ id }) => ids.has(id)).length})` : ''}
-          </summary>
-          <div className="max-h-52 overflow-y-auto pb-2">
+        <div data-private-note-controls className="mx-4 mt-2 rounded-lg border border-[var(--border-subtle)] px-3">
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}
+            className="flex min-h-[44px] w-full cursor-pointer items-center text-sm font-medium">
+            Private Notes{privateCount ? ` (${privateCount})` : ''}
+          </button>
+          {expanded ? <div className="max-h-52 overflow-y-auto pb-2">
+            <p className="pb-2 text-xs text-[var(--text-secondary)]">
+              Private notes stay out of note copies, exports and shares on this device. AI can still use them when processing notes.
+            </p>
             {unavailable ? <p role="status" className="text-sm">Private note settings are unavailable.</p> : visibleBlocks.map((block, index) => (
               <div key={block.id} className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]">
                 <span className="min-w-0 truncate text-sm">{ids.has(block.id) ? `Private note ${index + 1}` : block.contentMd.trim().slice(0, 100) || `Note ${index + 1}`}</span>
@@ -123,10 +145,10 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
                 </CustomButton>
               </div>
             ))}
-          </div>
-        </details>
+          </div> : null}
+        </div>
       ) : null}
-      {children}
+      <PrivateBlockIds.Provider value={ids}>{children}</PrivateBlockIds.Provider>
     </div>
   );
 }

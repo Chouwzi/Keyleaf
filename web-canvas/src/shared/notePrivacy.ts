@@ -1,52 +1,136 @@
-import type { NoteBlock } from '../bridge-client/types';
+import type { BlockDelta, NoteBlock } from '../bridge-client/types';
 
 export const PRIVATE_NOTES_CHANGED = 'keyleaf-private-notes-changed';
 const keyPrefix = 'keyleaf:private-notes:v1:';
 const emptyIds: ReadonlySet<string> = new Set();
+type BlockLineage = Pick<NoteBlock, 'id' | 'supersededBy'>;
+const pendingLineage = new Map<string, Map<string, BlockLineage>>();
 
 export function privateNoteKey(lectureId: string): string {
   return keyPrefix + lectureId;
 }
 
-export function readPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
+function readStoredPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
   return lectureId && typeof window !== 'undefined'
-    ? window.localStorage?.getItem(privateNoteKey(lectureId)) ?? null
+    ? window.localStorage.getItem(privateNoteKey(lectureId))
     : null;
 }
 
-export function parsePrivateNoteIds(raw: string | null): ReadonlySet<string> {
-  if (!raw) return emptyIds;
-  const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed) || !parsed.every((id) => typeof id === 'string')) {
+export function readPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
+  const stored = readStoredPrivateNoteSnapshot(lectureId);
+  const pending = lectureId ? pendingLineage.get(lectureId) : undefined;
+  if (!pending) return stored;
+  const { marked, publicIds } = parsePrivateNoteSettings(stored);
+  return serializePrivateNoteIds(privateBlockIds([...pending.values()], marked, publicIds), publicIds);
+}
+
+function parseIds(value: unknown): Set<string> {
+  if (!Array.isArray(value) || !value.every((id) => typeof id === 'string')) {
     throw new Error('Private note settings are invalid');
   }
-  return new Set(parsed);
+  return new Set(value);
+}
+
+export function parsePrivateNoteSettings(raw: string | null) {
+  const parsed: unknown = raw === null ? [] : JSON.parse(raw);
+  if (Array.isArray(parsed)) return { marked: parseIds(parsed), publicIds: new Set<string>() };
+  if (!parsed || typeof parsed !== 'object' || !('marked' in parsed) || !('publicIds' in parsed)) {
+    throw new Error('Private note settings are invalid');
+  }
+  const marked = parseIds(parsed.marked);
+  const publicIds = parseIds(parsed.publicIds);
+  if ([...publicIds].some((id) => marked.has(id))) throw new Error('Private note settings are invalid');
+  return { marked, publicIds };
 }
 
 export function setPrivateNote(lectureId: string, blockId: string, privateNote: boolean): void {
-  const ids = new Set(parsePrivateNoteIds(readPrivateNoteSnapshot(lectureId)));
-  if (privateNote) ids.add(blockId);
-  else ids.delete(blockId);
+  const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+  if (privateNote) {
+    marked.add(blockId);
+    publicIds.delete(blockId);
+  } else {
+    marked.delete(blockId);
+    publicIds.add(blockId);
+  }
+  writePrivateNoteIds(lectureId, marked, publicIds);
+}
+
+function serializePrivateNoteIds(marked: ReadonlySet<string>, publicIds: ReadonlySet<string>): string {
+  return JSON.stringify({ marked: [...marked], publicIds: [...publicIds] });
+}
+
+function writePrivateNoteIds(lectureId: string, marked: ReadonlySet<string>, publicIds = emptyIds): void {
   const key = privateNoteKey(lectureId);
-  if (ids.size) window.localStorage.setItem(key, JSON.stringify([...ids]));
-  else window.localStorage.removeItem(key);
+  if (marked.size || publicIds.size) {
+    window.localStorage.setItem(key, serializePrivateNoteIds(marked, publicIds));
+  } else {
+    window.localStorage.removeItem(key);
+  }
+  pendingLineage.delete(lectureId);
   window.dispatchEvent(new Event(PRIVATE_NOTES_CHANGED));
 }
 
-export function privateBlockIds(blocks: readonly NoteBlock[], marked: ReadonlySet<string>): ReadonlySet<string> {
-  if (!marked.size) return marked;
-  const replacements = new Map(blocks.map(({ id, supersededBy }) => [id, supersededBy]));
-  const result = new Set(marked);
+export function clearPrivateNotes(lectureId: string): void {
+  pendingLineage.delete(lectureId);
+  if (typeof window === 'undefined') return;
+  try { writePrivateNoteIds(lectureId, emptyIds); } catch { /* Storage may be blocked. */ }
+}
+
+export function privateBlockIds(
+  blocks: readonly BlockLineage[],
+  marked: ReadonlySet<string>,
+  publicIds = emptyIds,
+): ReadonlySet<string> {
+  if (!marked.size || !blocks.some(({ supersededBy }) => supersededBy)) return marked;
+  const replacements = new Map<string, string[]>();
+  for (const { id, supersededBy } of blocks) {
+    if (!supersededBy) continue;
+    const next = replacements.get(id);
+    if (next) next.push(supersededBy);
+    else replacements.set(id, [supersededBy]);
+  }
+  const result = new Set([...marked].filter((id) => !publicIds.has(id)));
   for (const id of result) {
-    const replacement = replacements.get(id);
-    if (replacement) result.add(replacement);
+    for (const replacement of replacements.get(id) ?? []) {
+      if (!publicIds.has(replacement)) result.add(replacement);
+    }
   }
   return result;
 }
 
+export function persistPrivateNoteLineage(lectureId: string | null, blocks: readonly BlockLineage[]): void {
+  if (!lectureId || typeof window === 'undefined' || !blocks.some(({ supersededBy }) => supersededBy)) return;
+  const previous = pendingLineage.get(lectureId);
+  const lineage = previous ? [...previous.values(), ...blocks] : blocks;
+  try {
+    const { marked, publicIds } = parsePrivateNoteSettings(readStoredPrivateNoteSnapshot(lectureId));
+    const inherited = privateBlockIds(lineage, marked, publicIds);
+    if (inherited.size > marked.size) writePrivateNoteIds(lectureId, inherited, publicIds);
+    else pendingLineage.delete(lectureId);
+  } catch {
+    // Retain replacement edges for this tab if storage runs out of space.
+    const pending = previous ?? new Map<string, BlockLineage>();
+    for (const { id, supersededBy } of blocks) {
+      if (supersededBy) pending.set(JSON.stringify([id, supersededBy]), { id, supersededBy });
+    }
+    pendingLineage.set(lectureId, pending);
+    window.dispatchEvent?.(new Event(PRIVATE_NOTES_CHANGED));
+  }
+}
+
+export function persistPrivateNoteDeltas(lectureId: string, deltas: readonly BlockDelta[]): void {
+  const lineage: BlockLineage[] = [];
+  for (const delta of deltas) {
+    if (delta.type === 'replace') lineage.push({ id: delta.retractedBlockId, supersededBy: delta.replacement.id });
+    if (delta.type === 'retract' && delta.supersededBy) lineage.push({ id: delta.blockId, supersededBy: delta.supersededBy });
+  }
+  persistPrivateNoteLineage(lectureId, lineage);
+}
+
 export function filterPrivateNotesForExport(lectureId: string | undefined, blocks: NoteBlock[]): NoteBlock[] {
   try {
-    const ids = privateBlockIds(blocks, parsePrivateNoteIds(readPrivateNoteSnapshot(lectureId)));
+    const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+    const ids = privateBlockIds(blocks, marked, publicIds);
     return ids.size ? blocks.filter(({ id }) => !ids.has(id)) : blocks;
   } catch {
     return [];

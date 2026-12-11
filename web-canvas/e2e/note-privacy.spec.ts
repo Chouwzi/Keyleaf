@@ -18,16 +18,55 @@ test('persists private notes and filters clipboard, files and sharing without ch
         { ...base, id: 'hidden', sortKey: 'a0', contentMd: 'Personal budget limit' },
         { ...base, id: 'contacts', sortKey: 'a1', contentMd: 'Keep the agenda. Contact name@example.com or +84 912 345 678.' },
         { ...base, id: 'aside', sortKey: 'a2', contentMd: 'Nói riêng: follow up on the price.' },
+        { ...base, id: 'diagram', sortKey: 'a3', type: 'code', codeLang: 'svg',
+          contentMd: '<svg viewBox="0 0 100 100"><title>Private diagram</title><circle cx="50" cy="50" r="30"/></svg>' },
       ] },
     }));
   });
   await page.goto('/?live=1');
+  await expect(page.getByText('Personal budget limit', { exact: true })).toHaveCount(1);
+  const diagram = page.locator('[data-block-id="diagram"]');
+  await expect(diagram.getByRole('button', { name: 'Download SVG' })).toBeVisible();
   await page.getByText('Private Notes', { exact: true }).click();
   await page.getByRole('button', { name: 'Make private, note 1' }).click();
+  await page.getByRole('button', { name: 'Make private, note 4' }).click();
   await expect(page.locator('[data-block-id="hidden"]')).toHaveAttribute('data-private-note', '');
+  await page.evaluate(() => {
+    const key = 'keyleaf:pc:notebook:v1';
+    const stored = JSON.parse(localStorage.getItem(key)!);
+    const original = stored.blocksByLecture.lecture[0];
+    stored.blocksByLecture.lecture.splice(0, 1,
+      { ...original, status: 'retracted', supersededBy: 'replacement' },
+      { ...original, id: 'replacement' },
+    );
+    localStorage.setItem(key, JSON.stringify(stored));
+  });
   await page.reload();
-  const privateNote = page.locator('[data-block-id="hidden"]');
+  const privateNote = page.locator('[data-block-id="replacement"]');
   await expect(privateNote).toHaveAttribute('data-private-note', '');
+  await expect(diagram).toHaveAttribute('data-private-note', '');
+  await expect(diagram.getByRole('button', { name: 'Download SVG' })).toHaveCount(0);
+  await expect(diagram.getByRole('button', { name: 'Expand visual' })).toHaveCount(0);
+  await expect(diagram.getByRole('button', { name: 'Copy source' })).toBeHidden();
+  await page.emulateMedia({ media: 'print' });
+  await expect(diagram).toBeHidden();
+  await expect(privateNote).toBeHidden();
+  await page.emulateMedia({ media: 'screen' });
+  if (test.info().project.name === 'tablet-landscape') {
+    await page.getByRole('button', { name: 'Edit notes', exact: true }).filter({ visible: true }).first().click();
+    await diagram.getByRole('button', { name: 'Edit visual' }).click();
+    const editor = page.getByRole('dialog', { name: 'Edit Diagram' });
+    const source = editor.getByRole('textbox', { name: 'Diagram markup (SVG)' });
+    await expect(source).toBeVisible();
+    expect(await source.evaluate((input) => input.dispatchEvent(new Event('copy', {
+      bubbles: true, cancelable: true,
+    })))).toBe(false);
+    await page.emulateMedia({ media: 'print' });
+    await expect(editor).toBeHidden();
+    await page.emulateMedia({ media: 'screen' });
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('button', { name: 'Done editing' }).filter({ visible: true }).first().click();
+  }
   const prevented = await privateNote.evaluate((node) => {
     const range = document.createRange();
     range.selectNodeContents(node);
@@ -41,7 +80,7 @@ test('persists private notes and filters clipboard, files and sharing without ch
   expect(prevented).toBe(true);
   const publicCopy = await privateNote.evaluate((node) => {
     const range = document.createRange();
-    range.setStartBefore(node);
+    range.setStart(node.querySelector('.vn-block-content')!, 0);
     range.setEndAfter(document.querySelector('[data-block-id="contacts"]')!);
     const selection = window.getSelection()!;
     selection.removeAllRanges();
@@ -49,12 +88,25 @@ test('persists private notes and filters clipboard, files and sharing without ch
     let copied = '';
     const event = new Event('copy', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', { value: { setData: (_format: string, text: string) => { copied = text; } } });
-    document.body.dispatchEvent(event);
+    node.dispatchEvent(event);
     selection.removeAllRanges();
     return copied;
   });
-  expect(publicCopy).toContain('Keep the agenda');
-  expect(publicCopy).not.toContain('Personal budget limit');
+  expect(publicCopy).toBe('Keep the agenda. Contact name@example.com or +84 912 345 678.');
+  const unrelatedCopyAllowed = await privateNote.evaluate((node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const selection = window.getSelection()!;
+    const outside = document.createElement('textarea');
+    document.body.append(outside);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const allowed = outside.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
+    selection.removeAllRanges();
+    outside.remove();
+    return allowed;
+  });
+  expect(unrelatedCopyAllowed).toBe(true);
   const openExport = () => page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
   const maskedExport = async () => {
     await openExport();
@@ -67,7 +119,7 @@ test('persists private notes and filters clipboard, files and sharing without ch
     expect(value).toContain('Keep the agenda');
     expect(value).toContain('email hidden');
     expect(value).toContain('phone hidden');
-    expect(value).not.toMatch(/Personal budget limit|name@example\.com|912 345 678|follow up on the price/);
+    expect(value).not.toMatch(/Personal budget limit|Private diagram|name@example\.com|912 345 678|follow up on the price/);
   };
   const clipboard = () => page.evaluate(() => sessionStorage.getItem('privacy-test-clipboard'));
   let dialog = await maskedExport();

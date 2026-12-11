@@ -22,6 +22,7 @@ import {
   type VaultDeltaPatch,
   type VaultProjection,
 } from './hostLink';
+import { persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
 
 export interface HostNotice {
   id: string;
@@ -666,6 +667,7 @@ export class ProjectionCore {
     generations: Record<HostDomain, number>,
     generation: number,
   ): void {
+    persistPrivateNoteLineage(patch.activeLectureId, patch.blocks);
     const activeBlocks = patch.blocks.filter((b) => b.status !== 'retracted');
     this.hydratedRevision = patch.revision;
     this.appliedPatchRevisions.clear();
@@ -766,6 +768,7 @@ export class ProjectionCore {
       }
 
       if (ready.length > 0) {
+        persistPrivateNoteDeltas(targetLectureId, ready);
         recordDeltaRevisions(ready, patchRevision, this.blockRevisions);
         nextBlocks = applyBlockDeltas(prevDoc.blocks, ready);
         immediateMutations = ready;
@@ -888,6 +891,7 @@ export class ProjectionCore {
     if (safe.length === 0) return;
 
     const maxRev = readyEntries.reduce((acc, e) => Math.max(acc, e.revision), this.snapshot.document.revision);
+    persistPrivateNoteDeltas(activeLectureId, safe);
     recordDeltaRevisions(safe, maxRev, this.blockRevisions);
     const nextBlocks = applyBlockDeltas(this.snapshot.document.blocks, safe);
     this.commitColdUpdate('notebook', {

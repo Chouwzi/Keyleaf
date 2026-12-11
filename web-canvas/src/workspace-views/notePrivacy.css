@@ -10,7 +10,8 @@
 
 @media print {
   .vn-private-notes [data-private-note],
-  .vn-private-notes details {
+  .vn-private-note-surface,
+  .vn-private-notes [data-private-note-controls] {
     display: none !important;
   }
 }

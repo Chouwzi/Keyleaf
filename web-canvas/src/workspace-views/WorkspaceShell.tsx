@@ -36,7 +36,7 @@ import {
 } from '../bridge-client';
 import { LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
-import { parsePrivateNoteIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
+import { clearPrivateNotes, parsePrivateNoteSettings, readPrivateNoteSnapshot } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import {
   CustomDialog,
@@ -825,7 +825,9 @@ function WorkspaceShellInner() {
   const handleDeleteLecture = useCallback(
     (lectureId: string) => {
       clearAnchorForLecture(lectureId);
-      void doc.deleteLecture(lectureId);
+      void doc.deleteLecture(lectureId).then((reply) => {
+        if (reply.ok) clearPrivateNotes(lectureId);
+      });
     },
     [clearAnchorForLecture, doc],
   );
@@ -833,7 +835,10 @@ function WorkspaceShellInner() {
   const handleDeleteCourse = useCallback(
     (courseId: string) => {
       clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
-      void doc.deleteCourse(courseId);
+      const lectureIds = doc.state.lectures.filter((lecture) => lecture.courseId === courseId).map(({ id }) => id);
+      void doc.deleteCourse(courseId).then((reply) => {
+        if (reply.ok) lectureIds.forEach(clearPrivateNotes);
+      });
     },
     [clearAnchorsForCourse, doc],
   );
@@ -1132,7 +1137,7 @@ function WorkspaceShellInner() {
   const handleExportMarkdown = useCallback(
     (lectureId: string, mode: ExportMode) => {
       try {
-        if (parsePrivateNoteIds(readPrivateNoteSnapshot(lectureId)).size) {
+        if (parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId)).marked.size) {
           setExportModalOpen(true);
           return;
         }
@@ -1216,6 +1221,9 @@ function WorkspaceShellInner() {
   }, []);
 
   const isCapturing = capture.state.captureState !== 'IDLE';
+  const showRecordingNotice = isCapturing || capture.state.captureSources.some(
+    (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
+  );
   const editorHasVisualBlocks =
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const showListeningEmpty =
@@ -1641,6 +1649,9 @@ function WorkspaceShellInner() {
               />
 
               <main className="flex min-h-0 flex-1 flex-col">
+                {isCompact && showRecordingNotice && (
+                  <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
+                )}
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -1726,9 +1737,7 @@ function WorkspaceShellInner() {
                 )}
               </main>
 
-              {(isCapturing || capture.state.captureSources.some(
-                (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
-              )) && (
+              {!isCompact && showRecordingNotice && (
                 <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
               )}
               <TranscriptStrip
