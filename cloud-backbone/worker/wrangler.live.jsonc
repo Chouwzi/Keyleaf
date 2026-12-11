@@ -20,17 +20,18 @@
     {
       "binding": "DB",
       "database_name": "keyleaf-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "fac87268-53c2-425b-82e8-51dd2aa4ce7e",
       "migrations_dir": "../d1/migrations"
     }
   ],
   // Non-secret public vars only. Provision secrets via `wrangler secret put`:
-  //   GEMINI_API_KEY, AUTH_JWT_PRIVATE_JWK, ADMIN_BOOTSTRAP_EMAIL, ADMIN_BOOTSTRAP_PASSWORD
+  //   GEMINI_API_KEY, AUTH_JWT_PRIVATE_JWK, ADMIN_BOOTSTRAP_PASSWORD
   "vars": {
     "ENVIRONMENT": "live",
-    "AUTH_JWT_ISSUER": "https://keyleaf-cloud-backbone-live.workers.dev/v1/auth",
+    "AUTH_JWT_ISSUER": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev/v1/auth",
     "SUPABASE_AUDIENCE": "authenticated",
-    "ALLOWED_ORIGINS": "https://app.keyleaf.dev,http://127.0.0.1:5173,http://localhost:5173",
+    "ADMIN_BOOTSTRAP_EMAIL": "admin@keyleaf.dev",
+    "ALLOWED_ORIGINS": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev,https://app.keyleaf.dev,http://127.0.0.1:5173,http://localhost:5173",
     "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
     "MAX_AUDIO_UPLOAD_BYTES": "52428800",
     "MAX_JSON_BODY_BYTES": "1048576",
