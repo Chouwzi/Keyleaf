@@ -5,6 +5,7 @@ import type {
   AdminCourseRow,
   AdminLectureRow,
   AudioListResponse,
+  LectureStatus,
   OrphanCleanupResponse,
 } from '../api/types';
 import {
@@ -21,7 +22,7 @@ import {
 } from '../ui';
 import {
   formatBytes,
-  formatDurationSeconds,
+  formatDurationMs,
   formatNumber,
   formatTimestamp,
 } from '../utils/format';
@@ -43,7 +44,7 @@ export function ContentPage() {
   // Lectures state
   const [lectures, setLectures] = useState<AdminLectureRow[]>([]);
   const [lecturesSearch, setLecturesSearch] = useState('');
-  const [lectureStatusFilter, setLectureStatusFilter] = useState('all');
+  const [lectureStatusFilter, setLectureStatusFilter] = useState<'all' | LectureStatus>('all');
   const [needsRebalanceOnly, setNeedsRebalanceOnly] = useState(false);
   const [rebalancingId, setRebalancingId] = useState<string | null>(null);
   const [deleteLectureTarget, setDeleteLectureTarget] = useState<{
@@ -122,7 +123,7 @@ export function ContentPage() {
     if (!deleteCourseTarget) return;
     setBusyAction(true);
     try {
-      const res = await client.deleteCourse(deleteCourseTarget.userId, deleteCourseTarget.courseId);
+      const res = await client.deleteCourse(deleteCourseTarget.userId, deleteCourseTarget.id);
       pushToast({
         kind: 'success',
         title: 'Course deleted',
@@ -142,9 +143,9 @@ export function ContentPage() {
   };
 
   const handleRebalance = async (lecture: AdminLectureRow) => {
-    setRebalancingId(lecture.lectureId);
+    setRebalancingId(lecture.id);
     try {
-      const res = await client.rebalanceLecture(lecture.userId, lecture.lectureId);
+      const res = await client.rebalanceLecture(lecture.userId, lecture.id);
       pushToast({
         kind: 'success',
         title: 'Order rebalanced',
@@ -168,7 +169,7 @@ export function ContentPage() {
     try {
       const res = await client.deleteLecture(
         deleteLectureTarget.lecture.userId,
-        deleteLectureTarget.lecture.lectureId,
+        deleteLectureTarget.lecture.id,
         deleteLectureTarget.audioOnly,
       );
       pushToast({
@@ -351,7 +352,7 @@ export function ContentPage() {
                 ) : (
                   courses.map((course) => (
                     <tr
-                      key={`${course.userId}:${course.courseId}`}
+                      key={`${course.userId}:${course.id}`}
                       style={{ borderBottom: '1px solid var(--border-hairline)' }}
                     >
                       <td className="px-4 py-3.5">
@@ -364,13 +365,13 @@ export function ContentPage() {
                           <div>
                             <div className="flex items-center gap-2 font-medium">
                               <span>{course.title}</span>
-                              {course.deleted ? <Badge tone="danger">Deleted</Badge> : null}
+                              {course.deletedAt !== null ? <Badge tone="danger">Deleted</Badge> : null}
                             </div>
                             <div
                               className="font-mono text-[11.5px] tabular-nums"
                               style={{ color: 'var(--text-muted)' }}
                             >
-                              {course.courseId}
+                              {course.id}
                             </div>
                           </div>
                         </div>
@@ -432,12 +433,12 @@ export function ContentPage() {
                 id="lectures-status-filter"
                 ariaLabel="Filter by lecture status"
                 value={lectureStatusFilter}
-                onChange={setLectureStatusFilter}
+                onChange={(v) => setLectureStatusFilter(v as 'all' | LectureStatus)}
                 options={[
                   { value: 'all', label: 'All statuses' },
-                  { value: 'recording', label: 'Recording' },
-                  { value: 'completed', label: 'Completed' },
-                  { value: 'archived', label: 'Archived' },
+                  { value: 'RECORDING', label: 'Recording' },
+                  { value: 'PAUSED', label: 'Paused' },
+                  { value: 'COMPLETED', label: 'Completed' },
                 ]}
               />
             </div>
@@ -480,7 +481,7 @@ export function ContentPage() {
                 ) : (
                   lectures.map((lec) => (
                     <tr
-                      key={`${lec.userId}:${lec.lectureId}`}
+                      key={`${lec.userId}:${lec.id}`}
                       style={{ borderBottom: '1px solid var(--border-hairline)' }}
                     >
                       <td className="px-4 py-3.5 align-top">
@@ -504,25 +505,25 @@ export function ContentPage() {
                         <div className="flex flex-col items-start gap-1">
                           <Badge
                             tone={
-                              lec.status === 'recording'
+                              lec.status === 'RECORDING'
                                 ? 'accent'
-                                : lec.status === 'completed'
+                                : lec.status === 'COMPLETED'
                                   ? 'success'
-                                  : 'neutral'
+                                  : 'warning'
                             }
                             dot
                           >
-                            {lec.status === 'recording'
+                            {lec.status === 'RECORDING'
                               ? 'Recording'
-                              : lec.status === 'completed'
+                              : lec.status === 'COMPLETED'
                                 ? 'Completed'
-                                : 'Archived'}
+                                : 'Paused'}
                           </Badge>
                           <span
                             className="font-mono text-[12px] tabular-nums"
                             style={{ color: 'var(--text-secondary)' }}
                           >
-                            {formatDurationSeconds(lec.durationSec)}
+                            {formatDurationMs(lec.durationMs)}
                           </span>
                         </div>
                       </td>
@@ -558,7 +559,7 @@ export function ContentPage() {
                           <CustomButton
                             variant={lec.needsRebalance ? 'primary' : 'outline'}
                             visualSize="xs"
-                            loading={rebalancingId === lec.lectureId}
+                            loading={rebalancingId === lec.id}
                             onClick={() => {
                               void handleRebalance(lec);
                             }}
@@ -709,11 +710,11 @@ export function ContentPage() {
                         {formatBytes(obj.sizeBytes)}
                       </td>
                       <td className="px-3 py-3.5">
-                        {obj.isOrphan ? (
+                        {obj.state === 'orphan_r2' ? (
                           <Badge tone="warning" dot>
                             Orphan
                           </Badge>
-                        ) : obj.missingBlob ? (
+                        ) : obj.state === 'missing_blob' ? (
                           <Badge tone="danger" dot>
                             Missing
                           </Badge>

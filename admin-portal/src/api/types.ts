@@ -2,11 +2,20 @@ export type AdminRange = '7d' | '30d' | '90d';
 
 export type AdminRoutePath = '/' | '/models' | '/users' | '/content' | '/system';
 
-export type ModelProvider = 'gemini' | 'openai_transcriptions' | 'openai_audio_chat';
+export type ModelProvider = 'gemini' | 'openai_transcriptions' | 'openai_chat_input_audio';
 export type ModelTier = 'fast' | 'balanced' | 'deep';
 export type UserRole = 'admin' | 'user';
 export type UserStatus = 'active' | 'suspended';
 export type UserAccessMode = 'hosted' | 'byok' | 'hybrid';
+export type LectureStatus = 'RECORDING' | 'PAUSED' | 'COMPLETED';
+export type AudioObjectState = 'linked' | 'orphan_r2' | 'missing_blob';
+export type ErrorSeverity = 'info' | 'warn' | 'error';
+
+export const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+export function isValidModelIdentifier(value: string): boolean {
+  return MODEL_ID_REGEX.test(value) && !value.includes('..');
+}
 
 export interface PaginationMeta {
   page: number;
@@ -22,14 +31,15 @@ export interface AdminMeResponse {
   role: 'admin';
   serviceVersion: string;
   environment: string;
-  serverTime: string;
+  serverTime: number | string;
 }
 
 export interface LoginResponse {
   accessToken: string;
   refreshToken?: string;
   user?: {
-    userId: string;
+    userId?: string;
+    id?: string;
     email: string;
     displayName?: string;
     role?: string;
@@ -37,7 +47,7 @@ export interface LoginResponse {
 }
 
 export interface DailyUsagePoint {
-  date: string;
+  bucket: string;
   activeUsers: number;
   lecturesRecorded: number;
   aiRequests: number;
@@ -50,29 +60,34 @@ export interface ModelUsageBar {
   displayName: string;
   provider: ModelProvider;
   requests: number;
-  tokens: number;
+  totalTokens: number;
   estimatedCostUsd: number;
 }
 
 export interface StorageGrowthPoint {
-  date: string;
-  totalBytes: number;
+  bucket: string;
+  cumulativeBytes: number;
   addedBytes: number;
   objectCount: number;
 }
 
 export interface ErrorTimelinePoint {
-  date: string;
-  rateLimited: number;
-  authErrors: number;
-  serverErrors: number;
-  clientErrors: number;
+  bucket: string;
+  rateLimited429: number;
+  auth401: number;
+  server5xx: number;
+  client4xx: number;
 }
 
 export interface ErrorCodeCount {
   code: string;
-  label: string;
   count: number;
+}
+
+export interface ModeShareTrendPoint {
+  bucket: string;
+  hostedRequests: number;
+  byokSessions: number;
 }
 
 export interface ModeShareData {
@@ -81,12 +96,12 @@ export interface ModeShareData {
   hybridUsers: number;
   hostedRequests: number;
   byokReportedSessions: number;
-  trend: Array<{ date: string; hosted: number; byok: number }>;
+  trend: ModeShareTrendPoint[];
 }
 
 export interface OperationalAlert {
   id: string;
-  severity: 'info' | 'warning' | 'critical';
+  severity: 'info' | 'warning' | 'danger';
   title: string;
   detail: string;
   route: AdminRoutePath;
@@ -95,7 +110,7 @@ export interface OperationalAlert {
 
 export interface OverviewResponse {
   range: AdminRange;
-  generatedAt: string;
+  generatedAt: number | string;
   kpis: {
     activeUsers: number;
     totalUsers: number;
@@ -108,7 +123,7 @@ export interface OverviewResponse {
     estimatedCostDeltaPct: number;
     totalTokens: number;
     r2StorageBytes: number;
-    r2ObjectCount: number;
+    audioObjectCount: number;
     orphanAudioCount: number;
     storageDeltaPct: number;
     errorRatePct: number;
@@ -120,12 +135,7 @@ export interface OverviewResponse {
     fastModelId: string;
     deepModelId: string;
     enabledModelCount: number;
-    providerStatus: Array<{
-      provider: string;
-      ok: boolean;
-      configured: boolean;
-      status: string;
-    }>;
+    providerStatus: ProviderStatusSummary[];
   };
   series: {
     dailyUsage: DailyUsagePoint[];
@@ -157,8 +167,9 @@ export interface AdminModelRecord {
   isDefaultFast?: boolean;
   isDefaultDeep?: boolean;
   requests30d?: number;
+  tokens30d?: number;
   estimatedCost30dUsd?: number;
-  updatedAt?: string;
+  updatedAt?: number | string;
 }
 
 export interface ModelsListResponse {
@@ -186,16 +197,20 @@ export interface CreateModelInput {
   setAsDefaultDeep?: boolean;
 }
 
-export type UpdateModelInput = Partial<Omit<CreateModelInput, 'id' | 'setAsDefaultFast' | 'setAsDefaultDeep'>>;
+export type UpdateModelInput = Partial<
+  Omit<CreateModelInput, 'id' | 'setAsDefaultFast' | 'setAsDefaultDeep'>
+>;
 
 export interface ModelTestResult {
   modelId: string;
   ok: boolean;
   responseMs: number;
   providerStatus: string;
-  checkedAt: string;
+  checkedAt: number | string;
   summary: string;
-  sampleTokens?: number;
+  sampleTotalUnits: number;
+  sampleInputUnits?: number;
+  sampleOutputUnits?: number;
 }
 
 export interface UserQuotas {
@@ -207,13 +222,14 @@ export interface UserQuotas {
 export interface UserUsageStats {
   monthlyRequestsUsed: number;
   monthlyTokensUsed: number;
-  r2StorageBytesUsed: number;
-  coursesCount: number;
-  lecturesCount: number;
+  r2StorageUsedBytes: number;
+  courseCount: number;
+  lectureCount: number;
+  estimatedCost30dUsd?: number;
 }
 
 export interface AdminUserRecord {
-  userId: string;
+  id: string;
   email: string;
   displayName: string;
   role: UserRole;
@@ -222,8 +238,8 @@ export interface AdminUserRecord {
   accessMode: UserAccessMode;
   quotas: UserQuotas;
   usage: UserUsageStats;
-  lastActiveAt: string | null;
-  createdAt: string;
+  lastActiveAt: number | string | null;
+  createdAt: number | string;
 }
 
 export interface UsersListResponse {
@@ -240,14 +256,14 @@ export interface UsersListResponse {
 
 export interface UserDetailResponse {
   user: AdminUserRecord;
-  dailyUsage30d: Array<{ date: string; requests: number; tokens: number }>;
+  dailyUsage30d: Array<{ bucket: string; requests: number; tokens: number; costUsd?: number }>;
   recentLectures: Array<{
-    lectureId: string;
+    id: string;
     courseTitle: string;
     title: string;
-    status: string;
-    durationSec: number;
-    updatedAt: string;
+    status: LectureStatus;
+    durationMs: number;
+    updatedAt: number | string;
   }>;
 }
 
@@ -267,7 +283,7 @@ export interface UpdateUserInput {
 }
 
 export interface AdminCourseRow {
-  courseId: string;
+  id: string;
   userId: string;
   ownerEmail: string;
   title: string;
@@ -275,19 +291,19 @@ export interface AdminCourseRow {
   lectureCount: number;
   blockCount: number;
   audioBytes: number;
-  deleted: boolean;
-  updatedAt: string;
+  deletedAt: number | null;
+  updatedAt: number | string;
 }
 
 export interface AdminLectureRow {
-  lectureId: string;
+  id: string;
   courseId: string;
   courseTitle: string;
   userId: string;
   ownerEmail: string;
   title: string;
-  status: 'recording' | 'completed' | 'archived';
-  durationSec: number;
+  status: LectureStatus;
+  durationMs: number;
   blockCount: number;
   lockedBlockCount: number;
   rebalanceEpoch: number;
@@ -297,7 +313,7 @@ export interface AdminLectureRow {
     r2Key: string;
     sizeBytes: number;
   } | null;
-  updatedAt: string;
+  updatedAt: number | string;
 }
 
 export interface AdminAudioRow {
@@ -307,9 +323,8 @@ export interface AdminAudioRow {
   lectureId: string | null;
   lectureTitle: string | null;
   sizeBytes: number;
-  isOrphan: boolean;
-  missingBlob: boolean;
-  uploadedAt: string;
+  state: AudioObjectState;
+  updatedAt: number | string;
 }
 
 export interface AudioListResponse {
@@ -332,41 +347,49 @@ export interface OrphanCleanupResponse {
   freedBytes: number;
 }
 
-export interface ProviderHealthRecord {
+export interface ProviderStatusSummary {
   id: 'gemini' | 'openai';
-  name: string;
-  upstreamHost: string;
+  displayName: string;
+  pinnedHost: string;
   secretConfigured: boolean;
   secretHint: string | null;
+  enabledModelCount: number;
   status: 'healthy' | 'degraded' | 'unconfigured';
-  lastResponseMs: number | null;
-  lastCheckedAt: string | null;
+}
+
+export interface RateLimitsConfig {
+  synthesisPerMin: number;
+  synthesisPerDay: number;
+  syncOpsPerMin: number;
+  audioUploadsPerHour: number;
+  authPerMin: number;
+  adminPerMin: number;
+  globalPerMin: number;
+}
+
+export interface UploadCapsConfig {
+  maxAudioUploadBytes: number;
+  maxJsonBodyBytes: number;
+  maxSynthesisBodyBytes: number;
+}
+
+export interface SystemFeaturesConfig {
+  hostedSynthesisEnabled: boolean;
+  byokAllowed: boolean;
+  registrationEnabled: boolean;
+  maintenanceMode: boolean;
+  maintenanceNotice: string;
 }
 
 export interface AdminSystemConfig {
   corsAllowedOrigins: string[];
   allowedUpstreamHosts: string[];
-  rateLimits: {
-    synthesisPerMinute: number;
-    synthesisPerDay: number;
-    syncOpsPerMinute: number;
-    audioUploadsPerHour: number;
-    globalRequestsPerMinute: number;
-  };
+  rateLimits: RateLimitsConfig;
   defaultUserQuotas: UserQuotas;
-  uploadCaps: {
-    maxAudioUploadMb: number;
-    maxSynthesisAudioMb: number;
-    maxSyncBatchSize: number;
-  };
-  features: {
-    hostedModeEnabled: boolean;
-    freePersonalModeEnabled: boolean;
-    maintenanceMode: boolean;
-    maintenanceNotice: string;
-  };
-  providers: ProviderHealthRecord[];
-  updatedAt: string;
+  uploadCaps: UploadCapsConfig;
+  features: SystemFeaturesConfig;
+  providers: ProviderStatusSummary[];
+  updatedAt: number | string;
 }
 
 export type SystemConfigPatch = Partial<
@@ -386,14 +409,14 @@ export interface ProviderHealthCheckResult {
   ok: boolean;
   status: string;
   responseMs: number;
-  checkedAt: string;
+  checkedAt: number | string;
   summary: string;
 }
 
 export interface AdminAuditLogRow {
-  id: string;
-  timestamp: string;
-  actorId: string;
+  id: string | number;
+  createdAt: number | string;
+  actorId: string | null;
   actorEmail: string;
   action: string;
   targetType: string;
@@ -406,15 +429,15 @@ export interface AdminAuditLogRow {
 }
 
 export interface AdminErrorLogRow {
-  id: string;
+  id: string | number;
   requestId: string;
-  timestamp: string;
+  createdAt: number | string;
   route: string;
   statusCode: number;
-  code: string;
-  severity: 'info' | 'warning' | 'error';
+  errorCode: string;
+  severity: ErrorSeverity;
   modelId: string | null;
   userId: string | null;
-  responseMs: number;
+  latencyMs: number;
   summary: string;
 }

@@ -105,7 +105,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
       ? Math.round(((series.modeShare.hostedUsers + series.modeShare.hybridUsers) / totalModeUsers) * 100)
       : 0;
 
-  const dates = series.dailyUsage.map((d) => d.date);
+  const dates = series.dailyUsage.map((d) => d.bucket);
   const dailySeries: AreaSeriesConfig[] =
     dailyView === 'usage'
       ? [
@@ -170,7 +170,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
       modelView === 'cost'
         ? b.estimatedCostUsd - a.estimatedCostUsd
         : modelView === 'units'
-          ? b.tokens - a.tokens
+          ? b.totalTokens - a.totalTokens
           : b.requests - a.requests,
     )
     .map((m, idx) => ({
@@ -180,13 +180,13 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
         modelView === 'cost'
           ? m.estimatedCostUsd
           : modelView === 'units'
-            ? m.tokens
+            ? m.totalTokens
             : m.requests,
       formattedValue:
         modelView === 'cost'
           ? formatUsd(m.estimatedCostUsd)
           : modelView === 'units'
-            ? `${formatCompactNumber(m.tokens)} units`
+            ? `${formatCompactNumber(m.totalTokens)} units`
             : `${formatNumber(m.requests)} req`,
       secondaryValue:
         modelView === 'cost'
@@ -196,6 +196,19 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
       highlight:
         m.modelId === activeDefaults.fastModelId || m.modelId === activeDefaults.deepModelId,
     }));
+
+  const modeTrend = series.modeShare.trend;
+  const hostedShareDeltaPct = (() => {
+    if (modeTrend.length < 2) return 0;
+    const first = modeTrend[0]!;
+    const last = modeTrend[modeTrend.length - 1]!;
+    const firstTotal = first.hostedRequests + first.byokSessions;
+    const lastTotal = last.hostedRequests + last.byokSessions;
+    if (firstTotal <= 0 || lastTotal <= 0) return 0;
+    const firstShare = (first.hostedRequests / firstTotal) * 100;
+    const lastShare = (last.hostedRequests / lastTotal) * 100;
+    return Number((lastShare - firstShare).toFixed(1));
+  })();
 
   const kpiCells = [
     {
@@ -230,11 +243,11 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
       value: formatBytes(kpis.r2StorageBytes),
       sub:
         kpis.orphanAudioCount > 0
-          ? `${formatNumber(kpis.r2ObjectCount)} files · ${kpis.orphanAudioCount} unreferenced`
-          : `${formatNumber(kpis.r2ObjectCount)} stored files`,
+          ? `${formatNumber(kpis.audioObjectCount)} files · ${kpis.orphanAudioCount} unreferenced`
+          : `${formatNumber(kpis.audioObjectCount)} stored files`,
       delta: kpis.storageDeltaPct,
       goodWhenPositive: false,
-      spark: series.storageGrowth.slice(-14).map((d) => d.totalBytes),
+      spark: series.storageGrowth.slice(-14).map((d) => d.cumulativeBytes),
       color: 'var(--chart-6)',
     },
     {
@@ -245,16 +258,16 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
       goodWhenPositive: false,
       spark: series.errorBreakdown.timeline
         .slice(-14)
-        .map((d) => d.rateLimited + d.serverErrors + d.authErrors),
+        .map((d) => d.rateLimited429 + d.server5xx + d.auth401),
       color: 'var(--chart-3)',
     },
     {
       label: 'Hosted vs Free Personal',
       value: `${hostedSharePct}% Hosted`,
       sub: `${100 - hostedSharePct}% Free Personal Service`,
-      delta: 3.2,
+      delta: hostedShareDeltaPct,
       goodWhenPositive: true,
-      spark: series.modeShare.trend.map((d) => d.hosted),
+      spark: series.modeShare.trend.map((d) => d.hostedRequests),
       color: 'var(--chart-2)',
     },
   ];
@@ -509,13 +522,13 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
 
           <AreaLineChart
             ariaLabel="Audio storage growth over time"
-            dates={series.storageGrowth.map((p) => p.date)}
+            dates={series.storageGrowth.map((p) => p.bucket)}
             series={[
               {
-                id: 'totalBytes',
+                id: 'cumulativeBytes',
                 label: 'Total Stored',
                 color: 'var(--chart-6)',
-                values: series.storageGrowth.map((p) => p.totalBytes),
+                values: series.storageGrowth.map((p) => p.cumulativeBytes),
                 formatValue: (v) => formatBytes(v),
                 fillArea: true,
               },
@@ -563,18 +576,18 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
           <StackedBarChart
             ariaLabel="Daily request outcomes and error breakdown"
             series={[
-              { id: 'rateLimited', label: 'Rate Limited (429)', color: 'var(--chart-3)' },
-              { id: 'clientErrors', label: 'Invalid Request (4xx)', color: 'var(--chart-1)' },
-              { id: 'authErrors', label: 'Sign-in Denied', color: 'var(--chart-4)' },
-              { id: 'serverErrors', label: 'Service Error (5xx)', color: 'var(--danger)' },
+              { id: 'rateLimited429', label: 'Rate Limited (429)', color: 'var(--chart-3)' },
+              { id: 'client4xx', label: 'Invalid Request (4xx)', color: 'var(--chart-1)' },
+              { id: 'auth401', label: 'Sign-in Denied', color: 'var(--chart-4)' },
+              { id: 'server5xx', label: 'Service Error (5xx)', color: 'var(--danger)' },
             ]}
             points={series.errorBreakdown.timeline.map((p) => ({
-              date: p.date,
+              date: p.bucket,
               values: {
-                rateLimited: p.rateLimited,
-                clientErrors: p.clientErrors,
-                authErrors: p.authErrors,
-                serverErrors: p.serverErrors,
+                rateLimited429: p.rateLimited429,
+                client4xx: p.client4xx,
+                auth401: p.auth401,
+                server5xx: p.server5xx,
               },
             }))}
           />
@@ -619,7 +632,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             <div className="flex flex-col gap-2.5">
               {recentAlerts.map((alert) => {
                 const tone =
-                  alert.severity === 'critical'
+                  alert.severity === 'danger'
                     ? 'danger'
                     : alert.severity === 'warning'
                       ? 'warning'
@@ -638,7 +651,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <Badge tone={tone} dot>
-                          {alert.severity === 'critical'
+                          {alert.severity === 'danger'
                             ? 'Action required'
                             : alert.severity === 'warning'
                               ? 'Attention'

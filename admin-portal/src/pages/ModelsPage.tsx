@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useAdmin } from '../api/AdminContext';
 import { AdminApiError } from '../api/adminApiClient';
-import type {
-  AdminModelRecord,
-  CreateModelInput,
-  ModelProvider,
-  ModelsListResponse,
-  ModelTestResult,
-  ModelTier,
+import {
+  isValidModelIdentifier,
+  type AdminModelRecord,
+  type CreateModelInput,
+  type ModelProvider,
+  type ModelsListResponse,
+  type ModelTestResult,
+  type ModelTier,
 } from '../api/types';
 import {
   Badge,
@@ -28,7 +29,7 @@ import { formatCompactNumber, formatUsd } from '../utils/format';
 const PROVIDER_LABELS: Record<ModelProvider, string> = {
   gemini: 'Google Gemini',
   openai_transcriptions: 'OpenAI Speech',
-  openai_audio_chat: 'OpenAI Audio',
+  openai_chat_input_audio: 'OpenAI Audio',
 };
 
 const TIER_LABELS: Record<ModelTier, string> = {
@@ -36,8 +37,6 @@ const TIER_LABELS: Record<ModelTier, string> = {
   balanced: 'Balanced',
   deep: 'Deep',
 };
-
-const MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,127}$/;
 
 interface ModelFormState {
   id: string;
@@ -177,8 +176,10 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
     setFormError(null);
 
     const trimmedId = form.id.trim();
-    if (!editingModel && !MODEL_ID_REGEX.test(trimmedId)) {
-      setFormError('Model identifier must start with a letter or digit and use only letters, digits, ., _, :, /, or -.');
+    if (!editingModel && !isValidModelIdentifier(trimmedId)) {
+      setFormError(
+        'Model identifier must start with a letter or digit, be at most 80 characters, and use only letters, digits, ., _, or -.',
+      );
       return;
     }
     if (!form.displayName.trim()) {
@@ -428,7 +429,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
               { value: 'all', label: 'All providers' },
               { value: 'gemini', label: 'Google Gemini' },
               { value: 'openai_transcriptions', label: 'OpenAI Speech' },
-              { value: 'openai_audio_chat', label: 'OpenAI Audio' },
+              { value: 'openai_chat_input_audio', label: 'OpenAI Audio' },
             ]}
           />
 
@@ -688,7 +689,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
               options={[
                 { value: 'gemini', label: 'Google Gemini' },
                 { value: 'openai_transcriptions', label: 'OpenAI Speech' },
-                { value: 'openai_audio_chat', label: 'OpenAI Audio' },
+                { value: 'openai_chat_input_audio', label: 'OpenAI Audio' },
               ]}
             />
             <CustomSelect
@@ -907,7 +908,16 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
               <div>
                 <div style={{ color: 'var(--text-secondary)' }}>Sample Usage Units</div>
                 <div className="mt-0.5 font-mono font-medium tabular-nums">
-                  {testResult.sampleTokens ?? 0}
+                  {testResult.sampleTotalUnits}
+                  {testResult.sampleInputUnits !== undefined &&
+                  testResult.sampleOutputUnits !== undefined ? (
+                    <span
+                      className="ml-1.5 text-[11px] font-normal"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      ({testResult.sampleInputUnits} in / {testResult.sampleOutputUnits} out)
+                    </span>
+                  ) : null}
                 </div>
               </div>
             </div>

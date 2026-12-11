@@ -4,6 +4,7 @@ import type {
   AdminAuditLogRow,
   AdminErrorLogRow,
   AdminSystemConfig,
+  ErrorSeverity,
   ProviderHealthCheckResult,
 } from '../api/types';
 import {
@@ -67,7 +68,7 @@ export function SystemPage() {
   // Error feed state
   const [errorLogs, setErrorLogs] = useState<AdminErrorLogRow[]>([]);
   const [errorCodeFilter, setErrorCodeFilter] = useState('all');
-  const [errorSeverityFilter, setErrorSeverityFilter] = useState('all');
+  const [errorSeverityFilter, setErrorSeverityFilter] = useState<'all' | ErrorSeverity>('all');
 
   const loadConfig = useCallback(async () => {
     try {
@@ -281,22 +282,33 @@ export function SystemPage() {
               <CustomSwitch
                 label="Hosted Server Mode"
                 description="Allow accounts to synthesize lecture notes using Keyleaf server-managed models."
-                checked={workingConfig.features.hostedModeEnabled}
+                checked={workingConfig.features.hostedSynthesisEnabled}
                 onCheckedChange={(checked) =>
                   setWorkingConfig({
                     ...workingConfig,
-                    features: { ...workingConfig.features, hostedModeEnabled: checked },
+                    features: { ...workingConfig.features, hostedSynthesisEnabled: checked },
                   })
                 }
               />
               <CustomSwitch
                 label="Free Personal Service Mode"
                 description="Allow users to attach their own Server Address and Access Key with zero hosted fees."
-                checked={workingConfig.features.freePersonalModeEnabled}
+                checked={workingConfig.features.byokAllowed}
                 onCheckedChange={(checked) =>
                   setWorkingConfig({
                     ...workingConfig,
-                    features: { ...workingConfig.features, freePersonalModeEnabled: checked },
+                    features: { ...workingConfig.features, byokAllowed: checked },
+                  })
+                }
+              />
+              <CustomSwitch
+                label="New Account Registration"
+                description="Allow new users to create accounts on this Keyleaf server."
+                checked={workingConfig.features.registrationEnabled}
+                onCheckedChange={(checked) =>
+                  setWorkingConfig({
+                    ...workingConfig,
+                    features: { ...workingConfig.features, registrationEnabled: checked },
                   })
                 }
               />
@@ -344,13 +356,13 @@ export function SystemPage() {
                   label="Synthesis / min / user"
                   type="number"
                   monospace
-                  value={String(workingConfig.rateLimits.synthesisPerMinute)}
+                  value={String(workingConfig.rateLimits.synthesisPerMin)}
                   onChange={(e) =>
                     setWorkingConfig({
                       ...workingConfig,
                       rateLimits: {
                         ...workingConfig.rateLimits,
-                        synthesisPerMinute: Number(e.target.value) || 0,
+                        synthesisPerMin: Number(e.target.value) || 0,
                       },
                     })
                   }
@@ -376,13 +388,13 @@ export function SystemPage() {
                   label="Sync ops / min / user"
                   type="number"
                   monospace
-                  value={String(workingConfig.rateLimits.syncOpsPerMinute)}
+                  value={String(workingConfig.rateLimits.syncOpsPerMin)}
                   onChange={(e) =>
                     setWorkingConfig({
                       ...workingConfig,
                       rateLimits: {
                         ...workingConfig.rateLimits,
-                        syncOpsPerMinute: Number(e.target.value) || 0,
+                        syncOpsPerMin: Number(e.target.value) || 0,
                       },
                     })
                   }
@@ -404,17 +416,33 @@ export function SystemPage() {
                   }
                 />
                 <CustomInput
-                  id="rl-global-min"
-                  label="Global requests / min"
+                  id="rl-auth-min"
+                  label="Sign-in attempts / min"
                   type="number"
                   monospace
-                  value={String(workingConfig.rateLimits.globalRequestsPerMinute)}
+                  value={String(workingConfig.rateLimits.authPerMin)}
                   onChange={(e) =>
                     setWorkingConfig({
                       ...workingConfig,
                       rateLimits: {
                         ...workingConfig.rateLimits,
-                        globalRequestsPerMinute: Number(e.target.value) || 0,
+                        authPerMin: Number(e.target.value) || 0,
+                      },
+                    })
+                  }
+                />
+                <CustomInput
+                  id="rl-global-min"
+                  label="Global requests / min"
+                  type="number"
+                  monospace
+                  value={String(workingConfig.rateLimits.globalPerMin)}
+                  onChange={(e) =>
+                    setWorkingConfig({
+                      ...workingConfig,
+                      rateLimits: {
+                        ...workingConfig.rateLimits,
+                        globalPerMin: Number(e.target.value) || 0,
                       },
                     })
                   }
@@ -487,13 +515,17 @@ export function SystemPage() {
                   label="Max Audio Upload (MB)"
                   type="number"
                   monospace
-                  value={String(workingConfig.uploadCaps.maxAudioUploadMb)}
+                  value={String(
+                    Number((workingConfig.uploadCaps.maxAudioUploadBytes / (1024 * 1024)).toFixed(1)),
+                  )}
                   onChange={(e) =>
                     setWorkingConfig({
                       ...workingConfig,
                       uploadCaps: {
                         ...workingConfig.uploadCaps,
-                        maxAudioUploadMb: Number(e.target.value) || 0,
+                        maxAudioUploadBytes: Math.round(
+                          (Number(e.target.value) || 0) * 1024 * 1024,
+                        ),
                       },
                     })
                   }
@@ -503,29 +535,38 @@ export function SystemPage() {
                   label="Max Synthesis Audio (MB)"
                   type="number"
                   monospace
-                  value={String(workingConfig.uploadCaps.maxSynthesisAudioMb)}
+                  value={String(
+                    Number(
+                      (workingConfig.uploadCaps.maxSynthesisBodyBytes / (1024 * 1024)).toFixed(1),
+                    ),
+                  )}
                   onChange={(e) =>
                     setWorkingConfig({
                       ...workingConfig,
                       uploadCaps: {
                         ...workingConfig.uploadCaps,
-                        maxSynthesisAudioMb: Number(e.target.value) || 0,
+                        maxSynthesisBodyBytes: Math.round(
+                          (Number(e.target.value) || 0) * 1024 * 1024,
+                        ),
                       },
                     })
                   }
                 />
                 <CustomInput
                   id="cap-sync-size"
-                  label="Max Sync Operations"
+                  label="Max Sync Request (MB)"
                   type="number"
+                  step="0.5"
                   monospace
-                  value={String(workingConfig.uploadCaps.maxSyncBatchSize)}
+                  value={String(
+                    Number((workingConfig.uploadCaps.maxJsonBodyBytes / (1024 * 1024)).toFixed(2)),
+                  )}
                   onChange={(e) =>
                     setWorkingConfig({
                       ...workingConfig,
                       uploadCaps: {
                         ...workingConfig.uploadCaps,
-                        maxSyncBatchSize: Number(e.target.value) || 0,
+                        maxJsonBodyBytes: Math.round((Number(e.target.value) || 0) * 1024 * 1024),
                       },
                     })
                   }
@@ -673,7 +714,7 @@ export function SystemPage() {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h2 className="m-0 text-[15.5px] font-semibold">{provider.name}</h2>
+                      <h2 className="m-0 text-[15.5px] font-semibold">{provider.displayName}</h2>
                       <Badge
                         tone={
                           provider.status === 'healthy'
@@ -695,7 +736,8 @@ export function SystemPage() {
                       className="mt-1 font-mono text-[12px]"
                       style={{ color: 'var(--text-secondary)' }}
                     >
-                      {provider.upstreamHost}
+                      {provider.pinnedHost} · {provider.enabledModelCount} enabled{' '}
+                      {provider.enabledModelCount === 1 ? 'model' : 'models'}
                     </div>
                   </div>
                   <CustomButton
@@ -732,9 +774,9 @@ export function SystemPage() {
                     </div>
                   </div>
                   <div>
-                    <div style={{ color: 'var(--text-secondary)' }}>Last Response Time</div>
+                    <div style={{ color: 'var(--text-secondary)' }}>Last Health Check</div>
                     <div className="mt-1 font-mono font-medium tabular-nums">
-                      {provider.lastResponseMs !== null ? `${provider.lastResponseMs} ms` : 'Not checked'}
+                      {liveCheck ? `${liveCheck.responseMs} ms` : 'Run check to measure'}
                     </div>
                   </div>
                 </div>
@@ -778,11 +820,14 @@ export function SystemPage() {
               onChange={setAuditTargetFilter}
               options={[
                 { value: 'all', label: 'All targets' },
-                { value: 'model', label: 'Models' },
+                { value: 'ai_model', label: 'AI Models' },
                 { value: 'user', label: 'Users' },
-                { value: 'system', label: 'System' },
+                { value: 'course', label: 'Courses' },
                 { value: 'lecture', label: 'Lectures' },
-                { value: 'audio', label: 'Audio' },
+                { value: 'audio_object', label: 'Audio Files' },
+                { value: 'audio_storage', label: 'Audio Storage' },
+                { value: 'system_config', label: 'System Settings' },
+                { value: 'provider', label: 'Providers' },
               ]}
             />
             <CustomSelect
@@ -834,7 +879,7 @@ export function SystemPage() {
                         className="px-4 py-3 font-mono text-[12px] tabular-nums"
                         style={{ color: 'var(--text-secondary)' }}
                       >
-                        {formatTimestamp(row.timestamp)}
+                        {formatTimestamp(row.createdAt)}
                       </td>
                       <td className="px-3 py-3">
                         <div className="font-medium">{row.actorEmail}</div>
@@ -907,11 +952,11 @@ export function SystemPage() {
               id="errors-severity-filter"
               ariaLabel="Filter by severity"
               value={errorSeverityFilter}
-              onChange={setErrorSeverityFilter}
+              onChange={(v) => setErrorSeverityFilter(v as 'all' | ErrorSeverity)}
               options={[
                 { value: 'all', label: 'All severities' },
                 { value: 'error', label: 'Error' },
-                { value: 'warning', label: 'Warning' },
+                { value: 'warn', label: 'Warning' },
                 { value: 'info', label: 'Info' },
               ]}
             />
@@ -952,7 +997,7 @@ export function SystemPage() {
                         className="px-4 py-3 font-mono text-[12px] tabular-nums"
                         style={{ color: 'var(--text-secondary)' }}
                       >
-                        {formatTimestamp(row.timestamp)}
+                        {formatTimestamp(row.createdAt)}
                       </td>
                       <td className="px-3 py-3 font-mono text-[12px]">
                         <div>{row.route}</div>
@@ -964,13 +1009,13 @@ export function SystemPage() {
                             tone={
                               row.severity === 'error'
                                 ? 'danger'
-                                : row.severity === 'warning'
+                                : row.severity === 'warn'
                                   ? 'warning'
                                   : 'neutral'
                             }
                             mono
                           >
-                            {row.code}
+                            {row.errorCode}
                           </Badge>
                           <span
                             className="font-mono text-[12px] tabular-nums"
@@ -987,7 +1032,7 @@ export function SystemPage() {
                         {row.modelId ?? '—'}
                       </td>
                       <td className="px-3 py-3 font-mono text-[12px] tabular-nums">
-                        {row.responseMs} ms
+                        {row.latencyMs} ms
                       </td>
                       <td className="px-4 py-3 text-[12.5px]">{row.summary}</td>
                     </tr>
@@ -1022,7 +1067,7 @@ export function SystemPage() {
               >
                 <span>Actor: {selectedAudit.actorEmail}</span>
                 <span>Target: {selectedAudit.targetType}:{selectedAudit.targetId}</span>
-                <span>Time: {formatTimestamp(selectedAudit.timestamp)} UTC</span>
+                <span>Time: {formatTimestamp(selectedAudit.createdAt)} UTC</span>
               </div>
             </div>
 

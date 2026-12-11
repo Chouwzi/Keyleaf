@@ -25,7 +25,7 @@ import {
 import {
   formatBytes,
   formatCompactNumber,
-  formatDurationSeconds,
+  formatDurationMs,
   formatNumber,
   formatTimestamp,
   shortId,
@@ -41,7 +41,7 @@ export function UsersPage() {
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [modeFilter, setModeFilter] = useState('all');
-  const [sortBy, setSortBy] = useState('lastActive');
+  const [sortBy, setSortBy] = useState<'lastActiveAt' | 'requests' | 'storage'>('lastActiveAt');
   const [page, setPage] = useState(1);
 
   // Add User modal
@@ -188,7 +188,7 @@ export function UsersPage() {
     setEditError(null);
     setSavingEdit(true);
     try {
-      const res = await client.updateUser(editTarget.userId, {
+      const res = await client.updateUser(editTarget.id, {
         displayName: editName.trim(),
         role: editRole,
         status: editStatus,
@@ -207,7 +207,7 @@ export function UsersPage() {
         description: `Saved profile and quotas for ${res.user.email}.`,
       });
       setEditTarget(null);
-      if (inspectingId === res.user.userId && detail) {
+      if (inspectingId === res.user.id && detail) {
         setDetail({ ...detail, user: res.user });
       }
       await loadUsers();
@@ -223,7 +223,7 @@ export function UsersPage() {
     setResetting(true);
     try {
       const res = await client.resetUserQuota(
-        resetTarget.userId,
+        resetTarget.id,
         resetScope,
         resetReason.trim() || undefined,
       );
@@ -234,7 +234,7 @@ export function UsersPage() {
       });
       setResetTarget(null);
       setResetReason('');
-      if (inspectingId === res.user.userId && detail) {
+      if (inspectingId === res.user.id && detail) {
         setDetail({ ...detail, user: res.user });
       }
       await loadUsers();
@@ -254,7 +254,7 @@ export function UsersPage() {
     setSuspending(true);
     const nextStatus: UserStatus = suspendTarget.status === 'active' ? 'suspended' : 'active';
     try {
-      const res = await client.updateUser(suspendTarget.userId, {
+      const res = await client.updateUser(suspendTarget.id, {
         status: nextStatus,
         suspendedReason: nextStatus === 'suspended' ? suspendReason.trim() || null : null,
       });
@@ -265,7 +265,7 @@ export function UsersPage() {
       });
       setSuspendTarget(null);
       setSuspendReason('');
-      if (inspectingId === res.user.userId && detail) {
+      if (inspectingId === res.user.id && detail) {
         setDetail({ ...detail, user: res.user });
       }
       await loadUsers();
@@ -284,7 +284,7 @@ export function UsersPage() {
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const res = await client.deleteUser(deleteTarget.userId, purgeAudio);
+      const res = await client.deleteUser(deleteTarget.id, purgeAudio);
       pushToast({
         kind: 'success',
         title: 'Account deleted',
@@ -292,7 +292,7 @@ export function UsersPage() {
           ? `Removed account and ${res.purgedAudioObjects} audio files.`
           : 'Removed account record.',
       });
-      if (inspectingId === deleteTarget.userId) setInspectingId(null);
+      if (inspectingId === deleteTarget.id) setInspectingId(null);
       setDeleteTarget(null);
       await loadUsers();
     } catch (err) {
@@ -417,9 +417,9 @@ export function UsersPage() {
             id="users-sort"
             ariaLabel="Sort users"
             value={sortBy}
-            onChange={setSortBy}
+            onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'storage')}
             options={[
-              { value: 'lastActive', label: 'Sort: Last active' },
+              { value: 'lastActiveAt', label: 'Sort: Last active' },
               { value: 'requests', label: 'Sort: Highest usage' },
               { value: 'storage', label: 'Sort: Audio storage' },
             ]}
@@ -472,14 +472,15 @@ export function UsersPage() {
               </tr>
             ) : (
               items.map((user) => {
-                const isSelf = user.userId === adminUser?.userId;
+                const isSelf =
+                  user.id.toLowerCase() === (adminUser?.userId ?? '').toLowerCase();
                 return (
-                  <tr key={user.userId} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
+                  <tr key={user.id} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
                     <td className="px-4 py-3.5 align-top">
                       <button
                         type="button"
                         onClick={() => {
-                          void openInspector(user.userId);
+                          void openInspector(user.id);
                         }}
                         className="cursor-pointer border-0 bg-transparent p-0 text-left"
                       >
@@ -501,8 +502,8 @@ export function UsersPage() {
                           className="mt-0.5 font-mono text-[11px] tabular-nums"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          {shortId(user.userId)} · {user.usage.coursesCount} courses ·{' '}
-                          {user.usage.lecturesCount} lectures
+                          {shortId(user.id)} · {user.usage.courseCount} courses ·{' '}
+                          {user.usage.lectureCount} lectures
                         </div>
                       </button>
                     </td>
@@ -546,9 +547,9 @@ export function UsersPage() {
                         />
                         <QuotaMeterBar
                           label="Audio"
-                          used={user.usage.r2StorageBytesUsed}
+                          used={user.usage.r2StorageUsedBytes}
                           limit={user.quotas.r2StorageLimitBytes}
-                          usedLabel={formatBytes(user.usage.r2StorageBytesUsed)}
+                          usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
                           limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
                         />
                       </div>
@@ -567,7 +568,7 @@ export function UsersPage() {
                           variant="outline"
                           visualSize="xs"
                           onClick={() => {
-                            void openInspector(user.userId);
+                            void openInspector(user.id);
                           }}
                         >
                           Inspect
@@ -657,7 +658,7 @@ export function UsersPage() {
         open={Boolean(inspectingId)}
         onClose={() => setInspectingId(null)}
         title={detail?.user.displayName ?? 'Account Inspector'}
-        subtitle={detail ? `${detail.user.email} · ${detail.user.userId}` : undefined}
+        subtitle={detail ? `${detail.user.email} · ${detail.user.id}` : undefined}
         footer={
           detail ? (
             <>
@@ -720,7 +721,7 @@ export function UsersPage() {
               >
                 <AreaLineChart
                   ariaLabel="User 30-day request volume"
-                  dates={detail.dailyUsage30d.map((d) => d.date)}
+                  dates={detail.dailyUsage30d.map((d) => d.bucket)}
                   series={[
                     {
                       id: 'userRequests',
@@ -761,9 +762,9 @@ export function UsersPage() {
                 />
                 <QuotaMeterBar
                   label="Audio Storage"
-                  used={detail.user.usage.r2StorageBytesUsed}
+                  used={detail.user.usage.r2StorageUsedBytes}
                   limit={detail.user.quotas.r2StorageLimitBytes}
-                  usedLabel={formatBytes(detail.user.usage.r2StorageBytesUsed)}
+                  usedLabel={formatBytes(detail.user.usage.r2StorageUsedBytes)}
                   limitLabel={formatBytes(detail.user.quotas.r2StorageLimitBytes)}
                 />
               </div>
@@ -782,7 +783,7 @@ export function UsersPage() {
                 <div className="flex flex-col gap-2">
                   {detail.recentLectures.map((lec) => (
                     <div
-                      key={lec.lectureId}
+                      key={lec.id}
                       className="rounded-[8px] p-3 text-[12.5px]"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
@@ -796,7 +797,7 @@ export function UsersPage() {
                       >
                         <span>{lec.courseTitle}</span>
                         <span className="font-mono tabular-nums">
-                          {formatDurationSeconds(lec.durationSec)} · {formatTimestamp(lec.updatedAt)}
+                          {formatDurationMs(lec.durationMs)} · {formatTimestamp(lec.updatedAt)}
                         </span>
                       </div>
                     </div>

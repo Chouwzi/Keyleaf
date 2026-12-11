@@ -40,23 +40,48 @@ export function formatDurationSeconds(seconds: number): string {
   return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-export function formatTimestamp(iso: string | null | undefined): string {
-  if (!iso) return 'Never';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
+export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '00:00';
+  return formatDurationSeconds(Math.floor(ms / 1000));
+}
+
+export function parseDateInput(value: string | number | null | undefined): Date | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const trimmed = value.trim();
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const num = Number(trimmed);
+    const ms = trimmed.length <= 10 ? num * 1000 : num;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(trimmed);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function formatTimestamp(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return 'Never';
+  const date = parseDateInput(value);
+  if (!date) return String(value);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`;
 }
 
-export function formatShortDate(isoOrDate: string): string {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) {
-    const [, m, d] = isoOrDate.split('-');
+export function formatShortDate(isoOrBucket: string): string {
+  const datePrefixMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoOrBucket);
+  if (datePrefixMatch) {
+    const monthIdx = Math.max(0, Number(datePrefixMatch[2]) - 1);
+    const dayNum = Number(datePrefixMatch[3]);
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const monthName = months[Math.max(0, Number(m) - 1)] ?? m;
-    return `${monthName} ${Number(d)}`;
+    const monthName = months[monthIdx] ?? datePrefixMatch[2];
+    return `${monthName} ${dayNum}`;
   }
-  const date = new Date(isoOrDate);
-  if (Number.isNaN(date.getTime())) return isoOrDate;
+  const date = parseDateInput(isoOrBucket);
+  if (!date) return isoOrBucket;
   return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 

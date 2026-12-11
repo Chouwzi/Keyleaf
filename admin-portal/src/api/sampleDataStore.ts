@@ -13,6 +13,8 @@ import type {
   AudioListResponse,
   CreateModelInput,
   CreateUserInput,
+  ErrorSeverity,
+  LectureStatus,
   LoginResponse,
   ModelsListResponse,
   ModelTestResult,
@@ -50,7 +52,7 @@ function buildDateRange(days: number): string[] {
 }
 
 export class SampleAdminDataStore implements AdminDataSource {
-  private readonly currentAdminId = 'usr_admin_chouwzi';
+  private readonly currentAdminId = '11111111-1111-4111-8111-111111111111';
   private defaultFastModelId = 'gemini-flash-lite-latest';
   private defaultDeepModelId = 'gemini-flash-lite-latest';
   private models: AdminModelRecord[];
@@ -80,7 +82,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         description: 'Default low-cost bilingual lecture synthesis and deep summary mode.',
         requests30d: 48_920,
         estimatedCost30dUsd: 34.18,
-        updatedAt: '2026-12-10T14:22:00Z',
+        updatedAt: Date.parse('2026-12-10T14:22:00Z'),
       },
       {
         id: 'gemini-2.5-flash',
@@ -98,7 +100,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         description: 'Higher reasoning depth for technical math derivations and bilingual study guides.',
         requests30d: 14_310,
         estimatedCost30dUsd: 48.62,
-        updatedAt: '2026-12-09T09:15:00Z',
+        updatedAt: Date.parse('2026-12-09T09:15:00Z'),
       },
       {
         id: 'gemini-2.5-pro',
@@ -116,7 +118,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         description: 'Maximum precision post-lecture polish for graduate courses and proofs.',
         requests30d: 3_140,
         estimatedCost30dUsd: 29.45,
-        updatedAt: '2026-12-05T11:40:00Z',
+        updatedAt: Date.parse('2026-12-05T11:40:00Z'),
       },
       {
         id: 'gpt-4o-mini-transcribe',
@@ -134,12 +136,12 @@ export class SampleAdminDataStore implements AdminDataSource {
         description: 'OpenAI speech capture fallback for mixed English and Vietnamese lectures.',
         requests30d: 5_480,
         estimatedCost30dUsd: 12.14,
-        updatedAt: '2026-12-03T16:05:00Z',
+        updatedAt: Date.parse('2026-12-03T16:05:00Z'),
       },
       {
         id: 'gpt-4o-audio-preview',
         displayName: 'GPT-4o Audio Studio',
-        provider: 'openai_audio_chat',
+        provider: 'openai_chat_input_audio',
         tier: 'deep',
         enabled: false,
         supportsAudio: true,
@@ -152,13 +154,13 @@ export class SampleAdminDataStore implements AdminDataSource {
         description: 'Disabled high-cost audio reasoning model reserved for faculty testing.',
         requests30d: 420,
         estimatedCost30dUsd: 7.9,
-        updatedAt: '2026-11-28T08:00:00Z',
+        updatedAt: Date.parse('2026-11-28T08:00:00Z'),
       },
     ];
 
     this.users = [
       {
-        userId: this.currentAdminId,
+        id: this.currentAdminId,
         email: 'admin@keyleaf.dev',
         displayName: 'Chouwzi (Operator)',
         role: 'admin',
@@ -172,15 +174,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 3_420,
           monthlyTokensUsed: 5_180_000,
-          r2StorageBytesUsed: 2.4 * 1024 ** 3,
-          coursesCount: 8,
-          lecturesCount: 46,
+          r2StorageUsedBytes: 2.4 * 1024 ** 3,
+          courseCount: 8,
+          lectureCount: 46,
         },
-        lastActiveAt: '2026-12-11T12:45:00Z',
-        createdAt: '2026-06-15T08:00:00Z',
+        lastActiveAt: Date.parse('2026-12-11T12:45:00Z'),
+        createdAt: Date.parse('2026-06-15T08:00:00Z'),
       },
       {
-        userId: 'usr_minh_nguyen',
+        id: '22222222-2222-4222-8222-222222222222',
         email: 'minh.nguyen@hcmut.edu.vn',
         displayName: 'Nguyen Hoang Minh',
         role: 'user',
@@ -194,15 +196,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 1_880,
           monthlyTokensUsed: 3_710_000,
-          r2StorageBytesUsed: 4.15 * 1024 ** 3,
-          coursesCount: 6,
-          lecturesCount: 38,
+          r2StorageUsedBytes: 4.15 * 1024 ** 3,
+          courseCount: 6,
+          lectureCount: 38,
         },
-        lastActiveAt: '2026-12-11T12:12:00Z',
-        createdAt: '2026-08-22T10:15:00Z',
+        lastActiveAt: Date.parse('2026-12-11T12:12:00Z'),
+        createdAt: Date.parse('2026-08-22T10:15:00Z'),
       },
       {
-        userId: 'usr_linh_tran',
+        id: '33333333-3333-4333-8333-333333333333',
         email: 'linh.tran@uit.edu.vn',
         displayName: 'Tran Khanh Linh',
         role: 'user',
@@ -216,15 +218,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 1_640,
           monthlyTokensUsed: 3_190_000,
-          r2StorageBytesUsed: 2.8 * 1024 ** 3,
-          coursesCount: 5,
-          lecturesCount: 29,
+          r2StorageUsedBytes: 2.8 * 1024 ** 3,
+          courseCount: 5,
+          lectureCount: 29,
         },
-        lastActiveAt: '2026-12-11T11:30:00Z',
-        createdAt: '2026-09-01T07:40:00Z',
+        lastActiveAt: Date.parse('2026-12-11T11:30:00Z'),
+        createdAt: Date.parse('2026-09-01T07:40:00Z'),
       },
       {
-        userId: 'usr_bao_le',
+        id: '44444444-4444-4444-8444-444444444444',
         email: 'bao.le@keyleaf.dev',
         displayName: 'Le Quoc Bao',
         role: 'admin',
@@ -238,15 +240,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 2_190,
           monthlyTokensUsed: 3_420_000,
-          r2StorageBytesUsed: 1.9 * 1024 ** 3,
-          coursesCount: 4,
-          lecturesCount: 21,
+          r2StorageUsedBytes: 1.9 * 1024 ** 3,
+          courseCount: 4,
+          lectureCount: 21,
         },
-        lastActiveAt: '2026-12-11T10:08:00Z',
-        createdAt: '2026-07-04T11:20:00Z',
+        lastActiveAt: Date.parse('2026-12-11T10:08:00Z'),
+        createdAt: Date.parse('2026-07-04T11:20:00Z'),
       },
       {
-        userId: 'usr_thien_pham',
+        id: '55555555-5555-4555-8555-555555555555',
         email: 'thien.pham@hust.edu.vn',
         displayName: 'Pham Duc Thien',
         role: 'user',
@@ -260,15 +262,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 120,
           monthlyTokensUsed: 240_000,
-          r2StorageBytesUsed: 0.62 * 1024 ** 3,
-          coursesCount: 4,
-          lecturesCount: 19,
+          r2StorageUsedBytes: 0.62 * 1024 ** 3,
+          courseCount: 4,
+          lectureCount: 19,
         },
-        lastActiveAt: '2026-12-10T21:40:00Z',
-        createdAt: '2026-09-14T13:00:00Z',
+        lastActiveAt: Date.parse('2026-12-10T21:40:00Z'),
+        createdAt: Date.parse('2026-09-14T13:00:00Z'),
       },
       {
-        userId: 'usr_hannah_vu',
+        id: '66666666-6666-4666-8666-666666666666',
         email: 'hannah.vu@stanford.edu',
         displayName: 'Hannah Vu',
         role: 'user',
@@ -282,15 +284,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 1_940,
           monthlyTokensUsed: 3_880_000,
-          r2StorageBytesUsed: 4.55 * 1024 ** 3,
-          coursesCount: 7,
-          lecturesCount: 42,
+          r2StorageUsedBytes: 4.55 * 1024 ** 3,
+          courseCount: 7,
+          lectureCount: 42,
         },
-        lastActiveAt: '2026-12-11T09:50:00Z',
-        createdAt: '2026-08-11T16:30:00Z',
+        lastActiveAt: Date.parse('2026-12-11T09:50:00Z'),
+        createdAt: Date.parse('2026-08-11T16:30:00Z'),
       },
       {
-        userId: 'usr_david_chen',
+        id: '77777777-7777-4777-8777-777777777777',
         email: 'david.chen@mit.edu',
         displayName: 'David Chen',
         role: 'user',
@@ -305,15 +307,15 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 2_000,
           monthlyTokensUsed: 4_000_000,
-          r2StorageBytesUsed: 1.15 * 1024 ** 3,
-          coursesCount: 2,
-          lecturesCount: 9,
+          r2StorageUsedBytes: 1.15 * 1024 ** 3,
+          courseCount: 2,
+          lectureCount: 9,
         },
-        lastActiveAt: '2026-12-08T15:11:00Z',
-        createdAt: '2026-10-03T19:45:00Z',
+        lastActiveAt: Date.parse('2026-12-08T15:11:00Z'),
+        createdAt: Date.parse('2026-10-03T19:45:00Z'),
       },
       {
-        userId: 'usr_vy_doan',
+        id: '88888888-8888-4888-8888-888888888888',
         email: 'vy.doan@vnu.edu.vn',
         displayName: 'Doan Tuong Vy',
         role: 'user',
@@ -327,244 +329,238 @@ export class SampleAdminDataStore implements AdminDataSource {
         usage: {
           monthlyRequestsUsed: 410,
           monthlyTokensUsed: 810_000,
-          r2StorageBytesUsed: 0.94 * 1024 ** 3,
-          coursesCount: 3,
-          lecturesCount: 14,
+          r2StorageUsedBytes: 0.94 * 1024 ** 3,
+          courseCount: 3,
+          lectureCount: 14,
         },
-        lastActiveAt: '2026-12-11T08:15:00Z',
-        createdAt: '2026-10-18T06:20:00Z',
+        lastActiveAt: Date.parse('2026-12-11T08:15:00Z'),
+        createdAt: Date.parse('2026-10-18T06:20:00Z'),
       },
     ];
 
     this.courses = [
       {
-        courseId: 'crs_cs229',
-        userId: 'usr_hannah_vu',
+        id: 'crs_cs229',
+        userId: '66666666-6666-4666-8666-666666666666',
         ownerEmail: 'hannah.vu@stanford.edu',
         title: 'CS229 Machine Learning',
         colorHex: '#2563eb',
         lectureCount: 18,
         blockCount: 1_420,
         audioBytes: 1.62 * 1024 ** 3,
-        deleted: false,
-        updatedAt: '2026-12-11T09:42:00Z',
+        deletedAt: null,
+        updatedAt: Date.parse('2026-12-11T09:42:00Z'),
       },
       {
-        courseId: 'crs_dsa_hcmut',
-        userId: 'usr_minh_nguyen',
+        id: 'crs_dsa_hcmut',
+        userId: '22222222-2222-4222-8222-222222222222',
         ownerEmail: 'minh.nguyen@hcmut.edu.vn',
         title: 'CO2003 Data Structures & Algorithms',
         colorHex: '#0d9488',
         lectureCount: 14,
         blockCount: 1_088,
         audioBytes: 1.38 * 1024 ** 3,
-        deleted: false,
-        updatedAt: '2026-12-11T12:10:00Z',
+        deletedAt: null,
+        updatedAt: Date.parse('2026-12-11T12:10:00Z'),
       },
       {
-        courseId: 'crs_os_uit',
-        userId: 'usr_linh_tran',
+        id: 'crs_os_uit',
+        userId: '33333333-3333-4333-8333-333333333333',
         ownerEmail: 'linh.tran@uit.edu.vn',
         title: 'IT007 Operating Systems',
         colorHex: '#7c3aed',
         lectureCount: 12,
         blockCount: 890,
         audioBytes: 980 * 1024 ** 2,
-        deleted: false,
-        updatedAt: '2026-12-11T11:22:00Z',
+        deletedAt: null,
+        updatedAt: Date.parse('2026-12-11T11:22:00Z'),
       },
       {
-        courseId: 'crs_calc3',
-        userId: 'usr_thien_pham',
+        id: 'crs_calc3',
+        userId: '55555555-5555-4555-8555-555555555555',
         ownerEmail: 'thien.pham@hust.edu.vn',
         title: 'MI1131 Multivariable Calculus',
         colorHex: '#d97706',
         lectureCount: 11,
         blockCount: 745,
         audioBytes: 620 * 1024 ** 2,
-        deleted: false,
-        updatedAt: '2026-12-10T21:35:00Z',
+        deletedAt: null,
+        updatedAt: Date.parse('2026-12-10T21:35:00Z'),
       },
       {
-        courseId: 'crs_archived_01',
-        userId: 'usr_david_chen',
+        id: 'crs_archived_01',
+        userId: '77777777-7777-4777-8777-777777777777',
         ownerEmail: 'david.chen@mit.edu',
         title: '6.824 Distributed Systems (Old Term)',
         colorHex: '#64748b',
         lectureCount: 6,
         blockCount: 310,
         audioBytes: 410 * 1024 ** 2,
-        deleted: true,
-        updatedAt: '2026-11-29T18:00:00Z',
+        deletedAt: Date.parse('2026-11-29T18:00:00Z'),
+        updatedAt: Date.parse('2026-11-29T18:00:00Z'),
       },
     ];
 
     this.lectures = [
       {
-        lectureId: 'lec_backprop_12',
+        id: 'lec_backprop_12',
         courseId: 'crs_cs229',
         courseTitle: 'CS229 Machine Learning',
-        userId: 'usr_hannah_vu',
+        userId: '66666666-6666-4666-8666-666666666666',
         ownerEmail: 'hannah.vu@stanford.edu',
         title: 'Lecture 12: Backpropagation & Regularization',
-        status: 'completed',
-        durationSec: 4_860,
+        status: 'COMPLETED',
+        durationMs: 4_860_000,
         blockCount: 142,
         lockedBlockCount: 19,
         rebalanceEpoch: 2,
         maxSortKeyLength: 56,
         needsRebalance: true,
         audioObject: {
-          r2Key: 'audio/usr_hannah_vu/lec_backprop_12.audio',
+          r2Key: 'audio/66666666-6666-4666-8666-666666666666/lec_backprop_12.audio',
           sizeBytes: 94_200_000,
         },
-        updatedAt: '2026-12-11T09:42:00Z',
+        updatedAt: Date.parse('2026-12-11T09:42:00Z'),
       },
       {
-        lectureId: 'lec_avl_trees_09',
+        id: 'lec_avl_trees_09',
         courseId: 'crs_dsa_hcmut',
         courseTitle: 'CO2003 Data Structures & Algorithms',
-        userId: 'usr_minh_nguyen',
+        userId: '22222222-2222-4222-8222-222222222222',
         ownerEmail: 'minh.nguyen@hcmut.edu.vn',
         title: 'Week 9: AVL Rotations and Red-Black Balancing',
-        status: 'completed',
-        durationSec: 5_210,
+        status: 'COMPLETED',
+        durationMs: 5_210_000,
         blockCount: 168,
         lockedBlockCount: 24,
         rebalanceEpoch: 1,
         maxSortKeyLength: 52,
         needsRebalance: true,
         audioObject: {
-          r2Key: 'audio/usr_minh_nguyen/lec_avl_trees_09.audio',
+          r2Key: 'audio/22222222-2222-4222-8222-222222222222/lec_avl_trees_09.audio',
           sizeBytes: 108_400_000,
         },
-        updatedAt: '2026-12-11T12:10:00Z',
+        updatedAt: Date.parse('2026-12-11T12:10:00Z'),
       },
       {
-        lectureId: 'lec_vm_paging_07',
+        id: 'lec_vm_paging_07',
         courseId: 'crs_os_uit',
         courseTitle: 'IT007 Operating Systems',
-        userId: 'usr_linh_tran',
+        userId: '33333333-3333-4333-8333-333333333333',
         ownerEmail: 'linh.tran@uit.edu.vn',
         title: 'Virtual Memory & Multi-Level Page Tables',
-        status: 'recording',
-        durationSec: 2_315,
+        status: 'RECORDING',
+        durationMs: 2_315_000,
         blockCount: 74,
         lockedBlockCount: 6,
         rebalanceEpoch: 1,
         maxSortKeyLength: 18,
         needsRebalance: false,
         audioObject: {
-          r2Key: 'audio/usr_linh_tran/lec_vm_paging_07.audio',
+          r2Key: 'audio/33333333-3333-4333-8333-333333333333/lec_vm_paging_07.audio',
           sizeBytes: 44_900_000,
         },
-        updatedAt: '2026-12-11T11:30:00Z',
+        updatedAt: Date.parse('2026-12-11T11:30:00Z'),
       },
       {
-        lectureId: 'lec_stokes_theorem',
+        id: 'lec_stokes_theorem',
         courseId: 'crs_calc3',
         courseTitle: 'MI1131 Multivariable Calculus',
-        userId: 'usr_thien_pham',
+        userId: '55555555-5555-4555-8555-555555555555',
         ownerEmail: 'thien.pham@hust.edu.vn',
         title: 'Vector Fields, Divergence and Stokes Theorem',
-        status: 'completed',
-        durationSec: 3_780,
+        status: 'COMPLETED',
+        durationMs: 3_780_000,
         blockCount: 98,
         lockedBlockCount: 14,
         rebalanceEpoch: 3,
         maxSortKeyLength: 14,
         needsRebalance: false,
         audioObject: {
-          r2Key: 'audio/usr_thien_pham/lec_stokes_theorem.audio',
+          r2Key: 'audio/55555555-5555-4555-8555-555555555555/lec_stokes_theorem.audio',
           sizeBytes: 72_100_000,
         },
-        updatedAt: '2026-12-10T21:35:00Z',
+        updatedAt: Date.parse('2026-12-10T21:35:00Z'),
       },
       {
-        lectureId: 'lec_raft_consensus',
+        id: 'lec_raft_consensus',
         courseId: 'crs_archived_01',
         courseTitle: '6.824 Distributed Systems (Old Term)',
-        userId: 'usr_david_chen',
+        userId: '77777777-7777-4777-8777-777777777777',
         ownerEmail: 'david.chen@mit.edu',
         title: 'Raft Leader Election & Log Replication',
-        status: 'archived',
-        durationSec: 4_120,
+        status: 'PAUSED',
+        durationMs: 4_120_000,
         blockCount: 83,
         lockedBlockCount: 0,
         rebalanceEpoch: 1,
         maxSortKeyLength: 12,
         needsRebalance: false,
         audioObject: null,
-        updatedAt: '2026-11-29T18:00:00Z',
+        updatedAt: Date.parse('2026-11-29T18:00:00Z'),
       },
     ];
 
     this.audioObjects = [
       {
-        r2Key: 'audio/usr_hannah_vu/lec_backprop_12.audio',
-        userId: 'usr_hannah_vu',
+        r2Key: 'audio/66666666-6666-4666-8666-666666666666/lec_backprop_12.audio',
+        userId: '66666666-6666-4666-8666-666666666666',
         ownerEmail: 'hannah.vu@stanford.edu',
         lectureId: 'lec_backprop_12',
         lectureTitle: 'Lecture 12: Backpropagation & Regularization',
         sizeBytes: 94_200_000,
-        isOrphan: false,
-        missingBlob: false,
-        uploadedAt: '2026-12-11T09:42:00Z',
+        state: 'linked',
+        updatedAt: Date.parse('2026-12-11T09:42:00Z'),
       },
       {
-        r2Key: 'audio/usr_minh_nguyen/lec_avl_trees_09.audio',
-        userId: 'usr_minh_nguyen',
+        r2Key: 'audio/22222222-2222-4222-8222-222222222222/lec_avl_trees_09.audio',
+        userId: '22222222-2222-4222-8222-222222222222',
         ownerEmail: 'minh.nguyen@hcmut.edu.vn',
         lectureId: 'lec_avl_trees_09',
         lectureTitle: 'Week 9: AVL Rotations and Red-Black Balancing',
         sizeBytes: 108_400_000,
-        isOrphan: false,
-        missingBlob: false,
-        uploadedAt: '2026-12-11T12:10:00Z',
+        state: 'linked',
+        updatedAt: Date.parse('2026-12-11T12:10:00Z'),
       },
       {
-        r2Key: 'audio/usr_linh_tran/lec_vm_paging_07.audio',
-        userId: 'usr_linh_tran',
+        r2Key: 'audio/33333333-3333-4333-8333-333333333333/lec_vm_paging_07.audio',
+        userId: '33333333-3333-4333-8333-333333333333',
         ownerEmail: 'linh.tran@uit.edu.vn',
         lectureId: 'lec_vm_paging_07',
         lectureTitle: 'Virtual Memory & Multi-Level Page Tables',
         sizeBytes: 44_900_000,
-        isOrphan: false,
-        missingBlob: false,
-        uploadedAt: '2026-12-11T11:30:00Z',
+        state: 'linked',
+        updatedAt: Date.parse('2026-12-11T11:30:00Z'),
       },
       {
-        r2Key: 'audio/usr_david_chen/lec_deleted_01.audio',
-        userId: 'usr_david_chen',
+        r2Key: 'audio/77777777-7777-4777-8777-777777777777/lec_deleted_01.audio',
+        userId: '77777777-7777-4777-8777-777777777777',
         ownerEmail: 'david.chen@mit.edu',
         lectureId: null,
         lectureTitle: null,
         sizeBytes: 136_800_000,
-        isOrphan: true,
-        missingBlob: false,
-        uploadedAt: '2026-11-24T13:18:00Z',
+        state: 'orphan_r2',
+        updatedAt: Date.parse('2026-11-24T13:18:00Z'),
       },
       {
-        r2Key: 'audio/usr_minh_nguyen/lec_cancelled_test.audio',
-        userId: 'usr_minh_nguyen',
+        r2Key: 'audio/22222222-2222-4222-8222-222222222222/lec_cancelled_test.audio',
+        userId: '22222222-2222-4222-8222-222222222222',
         ownerEmail: 'minh.nguyen@hcmut.edu.vn',
         lectureId: null,
         lectureTitle: null,
         sizeBytes: 82_500_000,
-        isOrphan: true,
-        missingBlob: false,
-        uploadedAt: '2026-11-30T07:05:00Z',
+        state: 'orphan_r2',
+        updatedAt: Date.parse('2026-11-30T07:05:00Z'),
       },
       {
-        r2Key: 'audio/usr_hannah_vu/lec_aborted_upload_03.audio',
-        userId: 'usr_hannah_vu',
+        r2Key: 'audio/66666666-6666-4666-8666-666666666666/lec_aborted_upload_03.audio',
+        userId: '66666666-6666-4666-8666-666666666666',
         ownerEmail: 'hannah.vu@stanford.edu',
         lectureId: null,
         lectureTitle: null,
         sizeBytes: 64_100_000,
-        isOrphan: true,
-        missingBlob: false,
-        uploadedAt: '2026-12-02T19:40:00Z',
+        state: 'orphan_r2',
+        updatedAt: Date.parse('2026-12-02T19:40:00Z'),
       },
     ];
 
@@ -579,93 +575,97 @@ export class SampleAdminDataStore implements AdminDataSource {
         'api.openai.com',
       ],
       rateLimits: {
-        synthesisPerMinute: 24,
-        synthesisPerDay: 800,
-        syncOpsPerMinute: 120,
-        audioUploadsPerHour: 20,
-        globalRequestsPerMinute: 600,
+        synthesisPerMin: 30,
+        synthesisPerDay: 1000,
+        syncOpsPerMin: 120,
+        audioUploadsPerHour: 60,
+        authPerMin: 20,
+        adminPerMin: 120,
+        globalPerMin: 600,
       },
       defaultUserQuotas: {
         monthlyRequestLimit: 2_000,
-        monthlyTokenLimit: 4_000_000,
+        monthlyTokenLimit: 5_000_000,
         r2StorageLimitBytes: 5 * 1024 ** 3,
       },
       uploadCaps: {
-        maxAudioUploadMb: 250,
-        maxSynthesisAudioMb: 5,
-        maxSyncBatchSize: 100,
+        maxAudioUploadBytes: 52_428_800,
+        maxSynthesisBodyBytes: 8_388_608,
+        maxJsonBodyBytes: 1_048_576,
       },
       features: {
-        hostedModeEnabled: true,
-        freePersonalModeEnabled: true,
+        hostedSynthesisEnabled: true,
+        byokAllowed: true,
+        registrationEnabled: true,
         maintenanceMode: false,
         maintenanceNotice: '',
       },
       providers: [
         {
           id: 'gemini',
-          name: 'Google Gemini',
-          upstreamHost: 'generativelanguage.googleapis.com',
+          displayName: 'Google Gemini',
+          pinnedHost: 'generativelanguage.googleapis.com',
           secretConfigured: true,
-          secretHint: 'AIza...7K9p',
+          secretHint: '****7K9p',
+          enabledModelCount: 3,
           status: 'healthy',
-          lastResponseMs: 312,
-          lastCheckedAt: '2026-12-11T12:30:00Z',
         },
         {
           id: 'openai',
-          name: 'OpenAI',
-          upstreamHost: 'api.openai.com',
+          displayName: 'OpenAI',
+          pinnedHost: 'api.openai.com',
           secretConfigured: true,
-          secretHint: 'sk-p...94Qx',
+          secretHint: '****94Qx',
+          enabledModelCount: 1,
           status: 'healthy',
-          lastResponseMs: 428,
-          lastCheckedAt: '2026-12-11T12:30:00Z',
         },
       ],
-      updatedAt: '2026-12-11T10:15:00Z',
+      updatedAt: Date.parse('2026-12-11T10:15:00Z'),
     };
 
     this.auditLogs = [
       {
-        id: 'aud_01',
-        timestamp: '2026-12-11T11:48:00Z',
+        id: 104,
+        createdAt: Date.parse('2026-12-11T11:48:00Z'),
         actorId: this.currentAdminId,
         actorEmail: 'admin@keyleaf.dev',
         action: 'model.set_default',
-        targetType: 'model',
+        targetType: 'ai_model',
         targetId: 'gemini-flash-lite-latest',
         outcome: 'success',
         summary: 'Set gemini-flash-lite-latest as default Fast and Deep model.',
         sourceIp: '203.162.4.19',
-        beforeState: { defaultFastModelId: 'gemini-2.5-flash', defaultDeepModelId: 'gemini-2.5-flash' },
+        beforeState: {
+          defaultFastModelId: 'gemini-2.5-flash',
+          defaultDeepModelId: 'gemini-2.5-flash',
+        },
         afterState: {
           defaultFastModelId: 'gemini-flash-lite-latest',
           defaultDeepModelId: 'gemini-flash-lite-latest',
         },
       },
       {
-        id: 'aud_02',
-        timestamp: '2026-12-11T10:15:00Z',
-        actorId: 'usr_bao_le',
+        id: 103,
+        createdAt: Date.parse('2026-12-11T10:15:00Z'),
+        actorId: '44444444-4444-4444-8444-444444444444',
         actorEmail: 'bao.le@keyleaf.dev',
-        action: 'system.config_update',
-        targetType: 'system',
-        targetId: 'global',
+        action: 'system.update_config',
+        targetType: 'system_config',
+        targetId: 'singleton',
         outcome: 'success',
         summary: 'Raised sync ops rate limit from 90 to 120 per minute.',
         sourceIp: '118.70.128.44',
-        beforeState: { syncOpsPerMinute: 90, freePersonalModeEnabled: true },
-        afterState: { syncOpsPerMinute: 120, freePersonalModeEnabled: true },
+        beforeState: { syncOpsPerMin: 90, byokAllowed: true },
+        afterState: { syncOpsPerMin: 120, byokAllowed: true },
       },
       {
-        id: 'aud_03',
-        timestamp: '2026-12-10T18:22:00Z',
+        id: 102,
+        createdAt: Date.parse('2026-12-10T18:22:00Z'),
         actorId: this.currentAdminId,
         actorEmail: 'admin@keyleaf.dev',
-        action: 'user.suspend',
+        action: 'user.update',
         targetType: 'user',
-        targetId: 'usr_david_chen',
+        targetId: '77777777-7777-4777-8777-777777777777',
         outcome: 'success',
         summary: 'Paused david.chen@mit.edu after automated burst traffic alert.',
         sourceIp: '203.162.4.19',
@@ -676,72 +676,72 @@ export class SampleAdminDataStore implements AdminDataSource {
         },
       },
       {
-        id: 'aud_04',
-        timestamp: '2026-12-10T09:05:00Z',
-        actorId: 'usr_bao_le',
+        id: 101,
+        createdAt: Date.parse('2026-12-10T09:05:00Z'),
+        actorId: '44444444-4444-4444-8444-444444444444',
         actorEmail: 'bao.le@keyleaf.dev',
         action: 'model.delete',
-        targetType: 'model',
+        targetType: 'ai_model',
         targetId: 'gemini-flash-lite-latest',
         outcome: 'denied',
         summary: 'Blocked attempt to remove active default model.',
         sourceIp: '118.70.128.44',
-        beforeState: { enabled: true, isDefault: true },
+        beforeState: { enabled: true, isDefaultFast: true },
         afterState: null,
       },
     ];
 
     this.errorLogs = [
       {
-        id: 'err_01',
+        id: 504,
         requestId: 'req_9f4b2c1a',
-        timestamp: '2026-12-11T12:34:12Z',
+        createdAt: Date.parse('2026-12-11T12:34:12Z'),
         route: '/v1/synthesis/live',
         statusCode: 429,
-        code: 'RATE_LIMITED',
-        severity: 'warning',
+        errorCode: 'RATE_LIMITED',
+        severity: 'warn',
         modelId: 'gemini-flash-lite-latest',
-        userId: 'usr_minh_nguyen',
-        responseMs: 18,
+        userId: '22222222-2222-4222-8222-222222222222',
+        latencyMs: 18,
         summary: 'Per-minute synthesis request cap reached for user.',
       },
       {
-        id: 'err_02',
+        id: 503,
         requestId: 'req_8e1a9d40',
-        timestamp: '2026-12-11T11:51:04Z',
+        createdAt: Date.parse('2026-12-11T11:51:04Z'),
         route: '/v1/synthesis/polish',
         statusCode: 429,
-        code: 'QUOTA_EXCEEDED',
-        severity: 'warning',
+        errorCode: 'QUOTA_EXCEEDED',
+        severity: 'warn',
         modelId: 'gemini-2.5-flash',
-        userId: 'usr_hannah_vu',
-        responseMs: 22,
+        userId: '66666666-6666-4666-8666-666666666666',
+        latencyMs: 22,
         summary: 'Monthly usage allocation exceeded threshold.',
       },
       {
-        id: 'err_03',
+        id: 502,
         requestId: 'req_7c3d551e',
-        timestamp: '2026-12-11T10:19:45Z',
+        createdAt: Date.parse('2026-12-11T10:19:45Z'),
         route: '/v1/synthesis/live',
         statusCode: 503,
-        code: 'SYNTHESIS_UNAVAILABLE',
+        errorCode: 'SYNTHESIS_UNAVAILABLE',
         severity: 'error',
         modelId: 'gpt-4o-mini-transcribe',
-        userId: 'usr_linh_tran',
-        responseMs: 4_820,
+        userId: '33333333-3333-4333-8333-333333333333',
+        latencyMs: 4_820,
         summary: 'Upstream provider returned temporary overload status.',
       },
       {
-        id: 'err_04',
+        id: 501,
         requestId: 'req_6b01ef29',
-        timestamp: '2026-12-11T08:44:31Z',
+        createdAt: Date.parse('2026-12-11T08:44:31Z'),
         route: '/v1/admin/models',
         statusCode: 403,
-        code: 'ADMIN_FORBIDDEN',
+        errorCode: 'ADMIN_FORBIDDEN',
         severity: 'info',
         modelId: null,
-        userId: 'usr_thien_pham',
-        responseMs: 9,
+        userId: '55555555-5555-4555-8555-555555555555',
+        latencyMs: 9,
         summary: 'Standard account attempted to open an administrator route.',
       },
     ];
@@ -757,8 +757,8 @@ export class SampleAdminDataStore implements AdminDataSource {
     outcome: 'success' | 'denied' | 'error' = 'success',
   ): void {
     this.auditLogs.unshift({
-      id: `aud_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      timestamp: new Date().toISOString(),
+      id: Date.now(),
+      createdAt: Date.now(),
       actorId: this.currentAdminId,
       actorEmail: 'admin@keyleaf.dev',
       action,
@@ -792,7 +792,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       role: 'admin',
       serviceVersion: '1.5.0',
       environment: 'preview',
-      serverTime: new Date().toISOString(),
+      serverTime: Date.now(),
     };
   }
 
@@ -801,14 +801,14 @@ export class SampleAdminDataStore implements AdminDataSource {
     const dates = buildDateRange(days);
     const scale = range === '7d' ? 0.28 : range === '30d' ? 1 : 2.7;
 
-    const dailyUsage = dates.map((date, index) => {
+    const dailyUsage = dates.map((bucket, index) => {
       const wave = Math.sin((index + 1) * 0.55) * 0.14 + Math.cos(index * 0.28) * 0.08;
       const growth = 0.85 + (index / Math.max(1, days - 1)) * 0.3;
       const activeUsers = Math.round(145 * growth * (1 + wave));
       const lecturesRecorded = Math.round(68 * growth * (1 + wave * 1.1));
       const aiRequests = Math.round(2_380 * growth * (1 + wave * 1.15));
       return {
-        date,
+        bucket,
         activeUsers,
         lecturesRecorded,
         aiRequests,
@@ -818,23 +818,23 @@ export class SampleAdminDataStore implements AdminDataSource {
     });
 
     let runningBytes = 14.2 * 1024 ** 3;
-    const storageGrowth = dates.map((date, index) => {
+    const storageGrowth = dates.map((bucket, index) => {
       const addedBytes = Math.round((240 + ((index * 37) % 180)) * 1024 ** 2);
       runningBytes += addedBytes;
       return {
-        date,
-        totalBytes: runningBytes,
+        bucket,
+        cumulativeBytes: runningBytes,
         addedBytes,
         objectCount: 410 + index * 14,
       };
     });
 
-    const errorTimeline = dates.map((date, index) => ({
-      date,
-      rateLimited: 6 + ((index * 5) % 14),
-      authErrors: 2 + ((index * 3) % 6),
-      serverErrors: index % 4 === 0 ? 3 : 1,
-      clientErrors: 3 + ((index * 2) % 7),
+    const errorTimeline = dates.map((bucket, index) => ({
+      bucket,
+      rateLimited429: 6 + ((index * 5) % 14),
+      auth401: 2 + ((index * 3) % 6),
+      server5xx: index % 4 === 0 ? 3 : 1,
+      client4xx: 3 + ((index * 2) % 7),
     }));
 
     const usageByModel = this.models.map((m) => ({
@@ -842,20 +842,20 @@ export class SampleAdminDataStore implements AdminDataSource {
       displayName: m.displayName,
       provider: m.provider,
       requests: Math.round((m.requests30d ?? 600) * scale),
-      tokens: Math.round((m.requests30d ?? 600) * scale * 1_680),
+      totalTokens: Math.round((m.requests30d ?? 600) * scale * 1_680),
       estimatedCostUsd: Number(((m.estimatedCost30dUsd ?? 1.2) * scale).toFixed(2)),
     }));
 
     const totalRequests = usageByModel.reduce((acc, m) => acc + m.requests, 0);
     const totalCost = usageByModel.reduce((acc, m) => acc + m.estimatedCostUsd, 0);
-    const totalTokens = usageByModel.reduce((acc, m) => acc + m.tokens, 0);
+    const totalTokens = usageByModel.reduce((acc, m) => acc + m.totalTokens, 0);
     const totalLectures = dailyUsage.reduce((acc, d) => acc + d.lecturesRecorded, 0);
-    const totalRateLimited = errorTimeline.reduce((acc, d) => acc + d.rateLimited, 0);
+    const totalRateLimited = errorTimeline.reduce((acc, d) => acc + d.rateLimited429, 0);
     const totalErrors = errorTimeline.reduce(
-      (acc, d) => acc + d.rateLimited + d.authErrors + d.serverErrors + d.clientErrors,
+      (acc, d) => acc + d.rateLimited429 + d.auth401 + d.server5xx + d.client4xx,
       0,
     );
-    const orphanCount = this.audioObjects.filter((a) => a.isOrphan).length;
+    const orphanCount = this.audioObjects.filter((a) => a.state === 'orphan_r2').length;
     const nearQuotaUsers = this.users.filter(
       (u) => u.usage.monthlyRequestsUsed / Math.max(1, u.quotas.monthlyRequestLimit) >= 0.85,
     ).length;
@@ -878,7 +878,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     }
     if (orphanCount > 0) {
       const orphanBytes = this.audioObjects
-        .filter((a) => a.isOrphan)
+        .filter((a) => a.state === 'orphan_r2')
         .reduce((acc, a) => acc + a.sizeBytes, 0);
       recentAlerts.push({
         id: 'alert_orphans',
@@ -905,7 +905,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     if (disabledDefault) {
       recentAlerts.push({
         id: 'alert_default_disabled',
-        severity: 'critical',
+        severity: 'danger',
         title: `Default model ${disabledDefault.id} is disabled`,
         detail: 'Reassign or re-enable the default model immediately.',
         route: '/models',
@@ -914,7 +914,7 @@ export class SampleAdminDataStore implements AdminDataSource {
 
     return {
       range,
-      generatedAt: new Date().toISOString(),
+      generatedAt: Date.now(),
       kpis: {
         activeUsers: Math.round(218 * (range === '7d' ? 0.88 : range === '30d' ? 1 : 1.24)),
         totalUsers: 342,
@@ -926,8 +926,8 @@ export class SampleAdminDataStore implements AdminDataSource {
         estimatedAiCostUsd: Number(totalCost.toFixed(2)),
         estimatedCostDeltaPct: -11.4,
         totalTokens,
-        r2StorageBytes: storageGrowth[storageGrowth.length - 1]?.totalBytes ?? 18 * 1024 ** 3,
-        r2ObjectCount: this.audioObjects.length + 512,
+        r2StorageBytes: storageGrowth[storageGrowth.length - 1]?.cumulativeBytes ?? 18 * 1024 ** 3,
+        audioObjectCount: this.audioObjects.length + 512,
         orphanAudioCount: orphanCount,
         storageDeltaPct: 9.3,
         errorRatePct: Number(((totalErrors / Math.max(1, totalRequests)) * 100).toFixed(2)),
@@ -939,12 +939,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         fastModelId: this.defaultFastModelId,
         deepModelId: this.defaultDeepModelId,
         enabledModelCount: this.models.filter((m) => m.enabled).length,
-        providerStatus: this.config.providers.map((p) => ({
-          provider: p.id,
-          ok: p.status === 'healthy',
-          configured: p.secretConfigured,
-          status: p.status,
-        })),
+        providerStatus: this.config.providers.map((p) => ({ ...p })),
       },
       series: {
         dailyUsage,
@@ -953,21 +948,18 @@ export class SampleAdminDataStore implements AdminDataSource {
         errorBreakdown: {
           timeline: errorTimeline,
           byCode: [
-            { code: 'RATE_LIMITED', label: 'Rate Limited (429)', count: totalRateLimited },
+            { code: 'RATE_LIMITED', count: totalRateLimited },
             {
               code: 'CLIENT_ERROR',
-              label: 'Invalid Request (4xx)',
-              count: errorTimeline.reduce((a, b) => a + b.clientErrors, 0),
+              count: errorTimeline.reduce((a, b) => a + b.client4xx, 0),
             },
             {
               code: 'AUTH_DENIED',
-              label: 'Sign-in Denied',
-              count: errorTimeline.reduce((a, b) => a + b.authErrors, 0),
+              count: errorTimeline.reduce((a, b) => a + b.auth401, 0),
             },
             {
               code: 'SERVER_ERROR',
-              label: 'Service Error (5xx)',
-              count: errorTimeline.reduce((a, b) => a + b.serverErrors, 0),
+              count: errorTimeline.reduce((a, b) => a + b.server5xx, 0),
             },
           ],
         },
@@ -977,10 +969,10 @@ export class SampleAdminDataStore implements AdminDataSource {
           hybridUsers,
           hostedRequests: totalRequests,
           byokReportedSessions: Math.round(totalLectures * 0.42),
-          trend: dates.slice(-7).map((date, idx) => ({
-            date,
-            hosted: 68 + idx,
-            byok: 32 - idx,
+          trend: dates.slice(-7).map((bucket, idx) => ({
+            bucket,
+            hostedRequests: 68 + idx,
+            byokSessions: 32 - idx,
           })),
         },
       },
@@ -997,11 +989,13 @@ export class SampleAdminDataStore implements AdminDataSource {
     const q = (filters?.search ?? '').trim().toLowerCase();
     const items = this.models
       .filter((m) => {
-        if (filters?.provider && filters.provider !== 'all' && m.provider !== filters.provider) return false;
+        if (filters?.provider && filters.provider !== 'all' && m.provider !== filters.provider)
+          return false;
         if (filters?.tier && filters.tier !== 'all' && m.tier !== filters.tier) return false;
         if (filters?.enabled === 'true' && !m.enabled) return false;
         if (filters?.enabled === 'false' && m.enabled) return false;
-        if (q && !m.id.toLowerCase().includes(q) && !m.displayName.toLowerCase().includes(q)) return false;
+        if (q && !m.id.toLowerCase().includes(q) && !m.displayName.toLowerCase().includes(q))
+          return false;
         return true;
       })
       .sort((a, b) => a.priority - b.priority)
@@ -1040,17 +1034,24 @@ export class SampleAdminDataStore implements AdminDataSource {
       description: input.description.trim(),
       requests30d: 0,
       estimatedCost30dUsd: 0,
-      updatedAt: new Date().toISOString(),
+      updatedAt: Date.now(),
     };
     this.models.push(created);
     if (input.setAsDefaultFast && created.enabled) this.defaultFastModelId = created.id;
     if (input.setAsDefaultDeep && created.enabled) this.defaultDeepModelId = created.id;
-    this.appendAudit('model.create', 'model', created.id, `Added model ${created.displayName}.`, null, {
-      id: created.id,
-      provider: created.provider,
-      tier: created.tier,
-      enabled: created.enabled,
-    });
+    this.appendAudit(
+      'model.create',
+      'ai_model',
+      created.id,
+      `Added model ${created.displayName}.`,
+      null,
+      {
+        id: created.id,
+        provider: created.provider,
+        tier: created.tier,
+        enabled: created.enabled,
+      },
+    );
     return { model: created };
   }
 
@@ -1068,10 +1069,10 @@ export class SampleAdminDataStore implements AdminDataSource {
       );
     }
     const before = { displayName: target.displayName, enabled: target.enabled, tier: target.tier };
-    Object.assign(target, patch, { updatedAt: new Date().toISOString() });
+    Object.assign(target, patch, { updatedAt: Date.now() });
     this.appendAudit(
       'model.update',
-      'model',
+      'ai_model',
       modelId,
       `Updated configuration for ${target.displayName}.`,
       before,
@@ -1099,7 +1100,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     if (slot === 'deep' || slot === 'both') this.defaultDeepModelId = target.id;
     this.appendAudit(
       'model.set_default',
-      'model',
+      'ai_model',
       target.id,
       `Assigned ${target.id} as default for ${slot}.`,
       before,
@@ -1127,11 +1128,13 @@ export class SampleAdminDataStore implements AdminDataSource {
       ok,
       responseMs: baseMs,
       providerStatus: ok ? '200 OK' : 'Disabled in catalog',
-      checkedAt: new Date().toISOString(),
+      checkedAt: Date.now(),
       summary: ok
         ? `Model ${target.displayName} responded cleanly in ${baseMs} ms with valid structured notes.`
         : 'Model is currently disabled in the catalog. Enable it before serving traffic.',
-      sampleTokens: ok ? 148 : 0,
+      sampleTotalUnits: ok ? 148 : 0,
+      sampleInputUnits: ok ? 64 : 0,
+      sampleOutputUnits: ok ? 84 : 0,
     };
   }
 
@@ -1158,7 +1161,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     const [removed] = this.models.splice(index, 1);
     this.appendAudit(
       'model.delete',
-      'model',
+      'ai_model',
       modelId,
       `Removed model ${removed?.displayName ?? modelId}.`,
       { id: modelId, provider: removed?.provider },
@@ -1172,8 +1175,8 @@ export class SampleAdminDataStore implements AdminDataSource {
     role?: string;
     status?: string;
     mode?: string;
-    sort?: string;
-    order?: string;
+    sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
+    order?: 'asc' | 'desc';
     page?: number;
     pageSize?: number;
   }): Promise<UsersListResponse> {
@@ -1186,22 +1189,22 @@ export class SampleAdminDataStore implements AdminDataSource {
         q &&
         !u.email.toLowerCase().includes(q) &&
         !u.displayName.toLowerCase().includes(q) &&
-        !u.userId.toLowerCase().includes(q)
+        !u.id.toLowerCase().includes(q)
       ) {
         return false;
       }
       return true;
     });
 
-    const sortBy = filters?.sort ?? 'lastActive';
+    const sortBy = filters?.sort ?? 'lastActiveAt';
     filtered.sort((a, b) => {
       if (sortBy === 'requests') {
         return b.usage.monthlyRequestsUsed - a.usage.monthlyRequestsUsed;
       }
       if (sortBy === 'storage') {
-        return b.usage.r2StorageBytesUsed - a.usage.r2StorageBytesUsed;
+        return b.usage.r2StorageUsedBytes - a.usage.r2StorageUsedBytes;
       }
-      return (b.lastActiveAt ?? '').localeCompare(a.lastActiveAt ?? '');
+      return Number(b.lastActiveAt ?? 0) - Number(a.lastActiveAt ?? 0);
     });
 
     const paged = paginate(filtered, filters?.page ?? 1, filters?.pageSize ?? 25);
@@ -1223,24 +1226,24 @@ export class SampleAdminDataStore implements AdminDataSource {
   }
 
   async getUserDetail(userId: string): Promise<UserDetailResponse> {
-    const user = this.users.find((u) => u.userId === userId);
+    const user = this.users.find((u) => u.id === userId);
     if (!user) {
       throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
     }
     const dates = buildDateRange(30);
     const dailyBase = Math.max(4, Math.round(user.usage.monthlyRequestsUsed / 30));
-    const dailyUsage30d = dates.map((date, idx) => {
+    const dailyUsage30d = dates.map((bucket, idx) => {
       const requests = Math.max(1, Math.round(dailyBase * (0.65 + ((idx * 17) % 10) * 0.08)));
-      return { date, requests, tokens: requests * 1_850 };
+      return { bucket, requests, tokens: requests * 1_850 };
     });
     const recentLectures = this.lectures
       .filter((l) => l.userId === userId)
       .map((l) => ({
-        lectureId: l.lectureId,
+        id: l.id,
         courseTitle: l.courseTitle,
         title: l.title,
         status: l.status,
-        durationSec: l.durationSec,
+        durationMs: l.durationMs,
         updatedAt: l.updatedAt,
       }));
     return { user: { ...user }, dailyUsage30d, recentLectures };
@@ -1255,7 +1258,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       throw new AdminApiError(409, 'USER_DUPLICATE', 'An account with this email already exists.');
     }
     const created: AdminUserRecord = {
-      userId: `usr_${Date.now().toString(36)}`,
+      id: `99999999-9999-4999-8999-${String(Date.now()).slice(-12)}`,
       email,
       displayName: input.displayName?.trim() || email.split('@')[0] || 'New User',
       role: input.role ?? 'user',
@@ -1272,15 +1275,15 @@ export class SampleAdminDataStore implements AdminDataSource {
       usage: {
         monthlyRequestsUsed: 0,
         monthlyTokensUsed: 0,
-        r2StorageBytesUsed: 0,
-        coursesCount: 0,
-        lecturesCount: 0,
+        r2StorageUsedBytes: 0,
+        courseCount: 0,
+        lectureCount: 0,
       },
       lastActiveAt: null,
-      createdAt: new Date().toISOString(),
+      createdAt: Date.now(),
     };
     this.users.unshift(created);
-    this.appendAudit('user.create', 'user', created.userId, `Created account ${created.email}.`, null, {
+    this.appendAudit('user.create', 'user', created.id, `Created account ${created.email}.`, null, {
       email: created.email,
       role: created.role,
     });
@@ -1288,7 +1291,7 @@ export class SampleAdminDataStore implements AdminDataSource {
   }
 
   async updateUser(userId: string, patch: UpdateUserInput): Promise<{ user: AdminUserRecord }> {
-    const target = this.users.find((u) => u.userId === userId);
+    const target = this.users.find((u) => u.id === userId);
     if (!target) {
       throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
     }
@@ -1296,7 +1299,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       throw new AdminApiError(
         400,
         'SELF_ACTION_BLOCKED',
-        'You cannot suspend or demote your own administrator account.',
+        'You cannot pause, demote, or delete your own administrator account.',
       );
     }
     const before = {
@@ -1332,8 +1335,8 @@ export class SampleAdminDataStore implements AdminDataSource {
     userId: string,
     scope: 'requests' | 'tokens' | 'all',
     reason?: string,
-  ): Promise<{ user: AdminUserRecord; resetAt: string }> {
-    const target = this.users.find((u) => u.userId === userId);
+  ): Promise<{ user: AdminUserRecord; resetAt: number }> {
+    const target = this.users.find((u) => u.id === userId);
     if (!target) {
       throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
     }
@@ -1343,7 +1346,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     };
     if (scope === 'requests' || scope === 'all') target.usage.monthlyRequestsUsed = 0;
     if (scope === 'tokens' || scope === 'all') target.usage.monthlyTokensUsed = 0;
-    const resetAt = new Date().toISOString();
+    const resetAt = Date.now();
     this.appendAudit(
       'user.reset_quota',
       'user',
@@ -1366,10 +1369,10 @@ export class SampleAdminDataStore implements AdminDataSource {
       throw new AdminApiError(
         400,
         'SELF_ACTION_BLOCKED',
-        'You cannot suspend or demote your own administrator account.',
+        'You cannot pause, demote, or delete your own administrator account.',
       );
     }
-    const idx = this.users.findIndex((u) => u.userId === userId);
+    const idx = this.users.findIndex((u) => u.id === userId);
     if (idx === -1) {
       throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
     }
@@ -1402,13 +1405,13 @@ export class SampleAdminDataStore implements AdminDataSource {
   }): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }> {
     const q = (filters?.search ?? '').trim().toLowerCase();
     const rows = this.courses.filter((c) => {
-      if (!filters?.includeDeleted && c.deleted) return false;
+      if (!filters?.includeDeleted && c.deletedAt !== null) return false;
       if (filters?.userId && c.userId !== filters.userId) return false;
       if (
         q &&
         !c.title.toLowerCase().includes(q) &&
         !c.ownerEmail.toLowerCase().includes(q) &&
-        !c.courseId.toLowerCase().includes(q)
+        !c.id.toLowerCase().includes(q)
       ) {
         return false;
       }
@@ -1420,13 +1423,18 @@ export class SampleAdminDataStore implements AdminDataSource {
   async deleteCourse(
     userId: string,
     courseId: string,
-  ): Promise<{ deleted: true; deletedLectures: number; deletedAudioObjects: number; freedBytes: number }> {
-    const course = this.courses.find((c) => c.userId === userId && c.courseId === courseId);
-    this.courses = this.courses.filter((c) => !(c.userId === userId && c.courseId === courseId));
+  ): Promise<{
+    deleted: true;
+    deletedLectures: number;
+    deletedAudioObjects: number;
+    freedBytes: number;
+  }> {
+    const course = this.courses.find((c) => c.userId === userId && c.id === courseId);
+    this.courses = this.courses.filter((c) => !(c.userId === userId && c.id === courseId));
     const removedLectures = this.lectures.filter(
       (l) => l.userId === userId && l.courseId === courseId,
     );
-    const removedLectureIds = new Set(removedLectures.map((l) => l.lectureId));
+    const removedLectureIds = new Set(removedLectures.map((l) => l.id));
     this.lectures = this.lectures.filter((l) => !(l.userId === userId && l.courseId === courseId));
     const removedAudio = this.audioObjects.filter(
       (a) => a.lectureId && removedLectureIds.has(a.lectureId),
@@ -1436,7 +1444,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       (a) => !(a.lectureId && removedLectureIds.has(a.lectureId)),
     );
     this.appendAudit(
-      'content.course_delete',
+      'content.delete_course',
       'course',
       courseId,
       `Deleted course ${course?.title ?? courseId} and ${removedLectures.length} lectures.`,
@@ -1454,7 +1462,7 @@ export class SampleAdminDataStore implements AdminDataSource {
   async listLectures(filters?: {
     userId?: string;
     courseId?: string;
-    status?: string;
+    status?: LectureStatus;
     hasAudio?: boolean;
     needsRebalance?: boolean;
     search?: string;
@@ -1465,7 +1473,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     const rows = this.lectures.filter((l) => {
       if (filters?.userId && l.userId !== filters.userId) return false;
       if (filters?.courseId && l.courseId !== filters.courseId) return false;
-      if (filters?.status && filters.status !== 'all' && l.status !== filters.status) return false;
+      if (filters?.status && l.status !== filters.status) return false;
       if (filters?.needsRebalance && !l.needsRebalance) return false;
       if (filters?.hasAudio && !l.audioObject) return false;
       if (
@@ -1484,18 +1492,24 @@ export class SampleAdminDataStore implements AdminDataSource {
   async rebalanceLecture(
     userId: string,
     lectureId: string,
-  ): Promise<{ lectureId: string; userId: string; rebalanceEpoch: number; serverSeq: number; updatedCount: number }> {
-    const lecture = this.lectures.find((l) => l.userId === userId && l.lectureId === lectureId);
+  ): Promise<{
+    lectureId: string;
+    userId: string;
+    rebalanceEpoch: number;
+    serverSeq: number;
+    updatedCount: number;
+  }> {
+    const lecture = this.lectures.find((l) => l.userId === userId && l.id === lectureId);
     if (!lecture) {
-      throw new AdminApiError(404, 'LECTURE_NOT_FOUND', 'Lecture was not found.');
+      throw new AdminApiError(404, 'NOT_FOUND', 'Lecture was not found.');
     }
     const prevEpoch = lecture.rebalanceEpoch;
     lecture.rebalanceEpoch += 1;
     lecture.maxSortKeyLength = 8;
     lecture.needsRebalance = false;
-    lecture.updatedAt = new Date().toISOString();
+    lecture.updatedAt = Date.now();
     this.appendAudit(
-      'content.lecture_rebalance',
+      'content.rebalance_lecture',
       'lecture',
       lectureId,
       `Rebalanced ${lecture.blockCount} blocks in ${lecture.title}.`,
@@ -1516,7 +1530,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     lectureId: string,
     audioOnly: boolean,
   ): Promise<{ deleted: true; audioOnly: boolean; freedBytes: number }> {
-    const lecture = this.lectures.find((l) => l.userId === userId && l.lectureId === lectureId);
+    const lecture = this.lectures.find((l) => l.userId === userId && l.id === lectureId);
     const freedBytes = lecture?.audioObject?.sizeBytes ?? 0;
     if (lecture?.audioObject) {
       const key = lecture.audioObject.r2Key;
@@ -1524,10 +1538,10 @@ export class SampleAdminDataStore implements AdminDataSource {
       lecture.audioObject = null;
     }
     if (!audioOnly) {
-      this.lectures = this.lectures.filter((l) => !(l.userId === userId && l.lectureId === lectureId));
+      this.lectures = this.lectures.filter((l) => !(l.userId === userId && l.id === lectureId));
     }
     this.appendAudit(
-      audioOnly ? 'content.lecture_audio_delete' : 'content.lecture_delete',
+      audioOnly ? 'content.delete_lecture_audio' : 'content.delete_lecture',
       'lecture',
       lectureId,
       audioOnly
@@ -1548,7 +1562,7 @@ export class SampleAdminDataStore implements AdminDataSource {
   }): Promise<AudioListResponse> {
     const q = (filters?.search ?? '').trim().toLowerCase();
     const rows = this.audioObjects.filter((a) => {
-      if (filters?.orphansOnly && !a.isOrphan) return false;
+      if (filters?.orphansOnly && a.state !== 'orphan_r2') return false;
       if (filters?.userId && a.userId !== filters.userId) return false;
       if (
         q &&
@@ -1561,7 +1575,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       return true;
     });
     const paged = paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
-    const orphans = this.audioObjects.filter((a) => a.isOrphan);
+    const orphans = this.audioObjects.filter((a) => a.state === 'orphan_r2');
     return {
       items: paged.items,
       pagination: paged.pagination,
@@ -1570,14 +1584,14 @@ export class SampleAdminDataStore implements AdminDataSource {
         totalBytes: this.audioObjects.reduce((acc, a) => acc + a.sizeBytes, 0),
         orphanR2Count: orphans.length,
         orphanR2Bytes: orphans.reduce((acc, a) => acc + a.sizeBytes, 0),
-        missingBlobCount: this.audioObjects.filter((a) => a.missingBlob).length,
+        missingBlobCount: this.audioObjects.filter((a) => a.state === 'missing_blob').length,
       },
     };
   }
 
   async cleanupOrphanAudio(dryRun: boolean, r2Keys?: string[]): Promise<OrphanCleanupResponse> {
     const candidates = this.audioObjects.filter(
-      (a) => a.isOrphan && (!r2Keys || r2Keys.includes(a.r2Key)),
+      (a) => a.state === 'orphan_r2' && (!r2Keys || r2Keys.includes(a.r2Key)),
     );
     const matchedKeys = candidates.map((c) => c.r2Key);
     const freedBytes = candidates.reduce((acc, c) => acc + c.sizeBytes, 0);
@@ -1585,9 +1599,9 @@ export class SampleAdminDataStore implements AdminDataSource {
       const keySet = new Set(matchedKeys);
       this.audioObjects = this.audioObjects.filter((a) => !keySet.has(a.r2Key));
       this.appendAudit(
-        'content.audio_cleanup',
-        'storage',
-        'audio-bucket',
+        'content.audio_orphan_cleanup',
+        'audio_storage',
+        'r2',
         `Cleaned ${matchedKeys.length} unreferenced audio objects.`,
         { orphanCount: matchedKeys.length },
         { orphanCount: 0, freedBytes },
@@ -1611,7 +1625,7 @@ export class SampleAdminDataStore implements AdminDataSource {
     }
     this.appendAudit(
       'content.audio_delete',
-      'audio',
+      'audio_object',
       r2Key,
       `Deleted audio object ${r2Key}.`,
       { r2Key, sizeBytes: freedBytes },
@@ -1639,18 +1653,24 @@ export class SampleAdminDataStore implements AdminDataSource {
     this.config = {
       ...this.config,
       ...patch,
-      rateLimits: patch.rateLimits ? { ...this.config.rateLimits, ...patch.rateLimits } : this.config.rateLimits,
+      rateLimits: patch.rateLimits
+        ? { ...this.config.rateLimits, ...patch.rateLimits }
+        : this.config.rateLimits,
       defaultUserQuotas: patch.defaultUserQuotas
         ? { ...this.config.defaultUserQuotas, ...patch.defaultUserQuotas }
         : this.config.defaultUserQuotas,
-      uploadCaps: patch.uploadCaps ? { ...this.config.uploadCaps, ...patch.uploadCaps } : this.config.uploadCaps,
-      features: patch.features ? { ...this.config.features, ...patch.features } : this.config.features,
-      updatedAt: new Date().toISOString(),
+      uploadCaps: patch.uploadCaps
+        ? { ...this.config.uploadCaps, ...patch.uploadCaps }
+        : this.config.uploadCaps,
+      features: patch.features
+        ? { ...this.config.features, ...patch.features }
+        : this.config.features,
+      updatedAt: Date.now(),
     };
     this.appendAudit(
-      'system.config_update',
-      'system',
-      'global',
+      'system.update_config',
+      'system_config',
+      'singleton',
       'Updated global rate limits, quotas, and service toggles.',
       before,
       {
@@ -1664,20 +1684,18 @@ export class SampleAdminDataStore implements AdminDataSource {
   async runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
     const provider = this.config.providers.find((p) => p.id === providerId);
     const responseMs = providerId === 'gemini' ? 274 : 392;
-    const checkedAt = new Date().toISOString();
+    const checkedAt = Date.now();
     if (provider) {
       provider.status = provider.secretConfigured ? 'healthy' : 'unconfigured';
-      provider.lastResponseMs = responseMs;
-      provider.lastCheckedAt = checkedAt;
     }
     return {
       provider: providerId,
       ok: Boolean(provider?.secretConfigured),
-      status: provider?.secretConfigured ? 'Healthy' : 'Not configured',
+      status: provider?.secretConfigured ? 'healthy' : 'unconfigured',
       responseMs,
       checkedAt,
       summary: provider?.secretConfigured
-        ? `${provider.name} responded normally in ${responseMs} ms.`
+        ? `${provider.displayName} responded normally in ${responseMs} ms.`
         : 'Provider secret is not configured in server environment.',
     };
   }
@@ -1693,9 +1711,16 @@ export class SampleAdminDataStore implements AdminDataSource {
   }): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }> {
     const q = (filters?.search ?? '').trim().toLowerCase();
     const rows = this.auditLogs.filter((row) => {
-      if (filters?.action && filters.action !== 'all' && !row.action.startsWith(filters.action)) return false;
-      if (filters?.targetType && filters.targetType !== 'all' && row.targetType !== filters.targetType) return false;
-      if (filters?.outcome && filters.outcome !== 'all' && row.outcome !== filters.outcome) return false;
+      if (filters?.action && filters.action !== 'all' && !row.action.startsWith(filters.action))
+        return false;
+      if (
+        filters?.targetType &&
+        filters.targetType !== 'all' &&
+        row.targetType !== filters.targetType
+      )
+        return false;
+      if (filters?.outcome && filters.outcome !== 'all' && row.outcome !== filters.outcome)
+        return false;
       if (
         q &&
         !row.summary.toLowerCase().includes(q) &&
@@ -1713,14 +1738,15 @@ export class SampleAdminDataStore implements AdminDataSource {
   async listErrorLogs(filters?: {
     code?: string;
     route?: string;
-    severity?: string;
+    severity?: ErrorSeverity;
     page?: number;
     pageSize?: number;
   }): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
     const rows = this.errorLogs.filter((row) => {
-      if (filters?.code && filters.code !== 'all' && row.code !== filters.code) return false;
-      if (filters?.severity && filters.severity !== 'all' && row.severity !== filters.severity) return false;
-      if (filters?.route && !row.route.toLowerCase().includes(filters.route.toLowerCase())) return false;
+      if (filters?.code && filters.code !== 'all' && row.errorCode !== filters.code) return false;
+      if (filters?.severity && row.severity !== filters.severity) return false;
+      if (filters?.route && !row.route.toLowerCase().includes(filters.route.toLowerCase()))
+        return false;
       return true;
     });
     return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);

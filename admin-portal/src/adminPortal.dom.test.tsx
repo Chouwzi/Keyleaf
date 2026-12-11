@@ -177,7 +177,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     });
     await flush();
     expect(el.textContent).toContain('Google Gemini');
-    expect(el.textContent).toContain('AIza...7K9p');
+    expect(el.textContent).toContain('****7K9p');
 
     const healthBtn = findButton(el, /Run Health Check/i);
     await act(async () => {
