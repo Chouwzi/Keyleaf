@@ -67,6 +67,7 @@ import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
 import { TaskOverview } from './TaskOverview';
+import { toggleTaskLine } from './taskMarkdown';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
@@ -307,49 +308,30 @@ function WorkspaceShellInner() {
   const startingCaptureRef = useRef(false);
 
   const refreshAllNoteTaskHits = useCallback(async () => {
-    const previousQuery = runtime.read().document.searchQuery ?? '';
-    const openReply = await doc.search('[ ]');
-    const completedReply = await doc.search('[x]');
-    const hitsFromReply = (reply: IntentReply): SearchHit[] => {
-      if (!reply.ok || !reply.data || typeof reply.data !== 'object') return [];
-      const hits = (reply.data as { hits?: unknown }).hits;
-      return Array.isArray(hits)
-        ? hits.filter((hit): hit is SearchHit =>
-            typeof hit === 'object' && hit !== null &&
-            typeof (hit as SearchHit).lectureId === 'string' &&
-            typeof (hit as SearchHit).blockId === 'string' &&
-            typeof (hit as SearchHit).snippet === 'string',
-          )
-        : [];
-    };
-    const hits = [...hitsFromReply(openReply), ...hitsFromReply(completedReply)];
-    const uniqueHits = [...new Map(hits.map((hit) => [`${hit.lectureId}:${hit.blockId}`, hit])).values()];
-    setAllNoteTaskHits(uniqueHits);
-    if ((runtime.read().document.searchQuery ?? '') !== previousQuery) {
-      await doc.search(previousQuery);
-    }
-  }, [doc.search, runtime]);
+    const reply = await doc.searchTasks();
+    const hits = reply.ok && Array.isArray(reply.data?.hits) ? reply.data.hits : [];
+    if (!reply.ok) pushToast({ kind: 'error', title: 'Could not search for tasks' });
+    setAllNoteTaskHits(hits);
+    return hits;
+  }, [doc.searchTasks, pushToast]);
 
-  const handleRemoteTaskToggle = useCallback(async (hit: SearchHit, line: string) => {
-    if (runtime.read().document.activeLectureId !== hit.lectureId) {
-      const selected = await doc.selectLecture(hit.lectureId);
-      if (!selected.ok) return;
+  const handleRemoteTaskToggle = useCallback(async (hit: SearchHit, lineIndex: number) => {
+    const hits = await refreshAllNoteTaskHits();
+    const latest = hits.find(({ lectureId, blockId }) => lectureId === hit.lectureId && blockId === hit.blockId);
+    if (latest?.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
+      pushToast({ kind: 'info', title: 'This task changed. Check the updated list.' });
+      return;
     }
-    const block = runtime.read().document.blocks.find((candidate) => candidate.id === hit.blockId);
-    if (!block) return;
-    const lines = block.contentMd.split(/\r?\n/);
-    const lineIndex = lines.findIndex((candidate) => candidate.trim() === line.trim());
-    if (lineIndex < 0) return;
-    lines[lineIndex] = lines[lineIndex]!.replace(/\[([ xX])\]/, (_match, state: string) =>
-      state.trim() ? '[ ]' : '[x]',
-    );
-    await doc.editBlock({
-      lectureId: block.lectureId,
-      blockId: block.id,
-      contentMd: lines.join('\n'),
+    const contentMd = toggleTaskLine(latest.snippet, latest.blockType, lineIndex);
+    if (contentMd === null) return;
+    const reply = await doc.editBlock({
+      lectureId: hit.lectureId,
+      blockId: hit.blockId,
+      contentMd,
     });
+    if (!reply.ok) pushToast({ kind: 'error', title: 'Could not update task' });
     await refreshAllNoteTaskHits();
-  }, [doc.editBlock, doc.selectLecture, refreshAllNoteTaskHits, runtime]);
+  }, [doc.editBlock, pushToast, refreshAllNoteTaskHits]);
 
   const {
     restoreAnchorBlockId,
@@ -1737,18 +1719,16 @@ function WorkspaceShellInner() {
                         remoteTaskHits={allNoteTaskHits}
                         activeLectureId={doc.state.activeLectureId}
                         hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
-                        onLoadAllNotes={() => void refreshAllNoteTaskHits()}
-                        onToggle={(block, line) => {
-                          const nextLine = line.replace(/\[([ xX])\]/, (_match, state: string) =>
-                            state.trim() ? '[ ]' : '[x]',
-                          );
-                          void doc.editBlock({
+                        onLoadAllNotes={refreshAllNoteTaskHits}
+                        onToggle={(block, lineIndex) => {
+                          const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+                          if (contentMd !== null) void doc.editBlock({
                             lectureId: block.lectureId,
                             blockId: block.id,
-                            contentMd: block.contentMd.replace(line, nextLine),
+                            contentMd,
                           });
                         }}
-                        onToggleRemote={(hit, line) => void handleRemoteTaskToggle(hit, line)}
+                        onToggleRemote={handleRemoteTaskToggle}
                       />
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}

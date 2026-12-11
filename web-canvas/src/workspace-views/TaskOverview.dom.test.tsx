@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 describe('TaskOverview', () => {
-  it('shows open tasks from other lectures and routes completion to their source note', () => {
+  it('shows open tasks from other lectures and routes completion to their source note', async () => {
     const hit: SearchHit = {
       blockId: 'block-old',
       lectureId: 'lecture-old',
@@ -26,7 +26,7 @@ describe('TaskOverview', () => {
       lectureTitle: 'Previous lecture',
       courseTitle: 'Course 1',
       blockType: 'paragraph',
-      snippet: '- [ ] Prepare exam notes — Owner: Linh — Due: Friday',
+      snippet: 'Intro\n- [ ] Prepare exam notes — Owner: Linh — Due: Friday',
       audioStartMs: 0,
       rank: 1,
     };
@@ -48,15 +48,19 @@ describe('TaskOverview', () => {
       />,
     ));
 
-    act(() => container!.querySelector('button[aria-pressed="false"]')?.dispatchEvent(
-      new MouseEvent('click', { bubbles: true }),
-    ));
+    await act(async () => {
+      container!.querySelector('button[aria-pressed="false"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
     expect(onLoadAllNotes).toHaveBeenCalledOnce();
     expect(container.textContent).toContain('Prepare exam notes');
     expect(container.textContent).toContain('Previous lecture');
-    act(() => container!.querySelector('[aria-label="Complete task"]')?.dispatchEvent(
-      new MouseEvent('click', { bubbles: true }),
-    ));
-    expect(onToggleRemote).toHaveBeenCalledWith(hit, hit.snippet);
+    await act(async () => {
+      container!.querySelector('[aria-label="Complete task"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    expect(onToggleRemote).toHaveBeenCalledWith(hit, 1);
   });
 });
