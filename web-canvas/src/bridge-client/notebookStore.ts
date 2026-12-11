@@ -256,11 +256,18 @@ export function normalizeTranscriptsByLecture(raw: unknown): TranscriptSegmentsB
 function nextTranscriptSequence(lines: readonly NotebookTranscriptSegment[]): number {
   let max = 0;
   for (const line of lines) {
-    const match = /(\d+)$/.exec(line.id);
-    if (match) {
-      const value = Number.parseInt(match[1]!, 10);
-      if (Number.isFinite(value) && value > max) max = value;
+    // Read the trailing digits by scanning backwards: `/(\d+)$/` makes the
+    // analyser assume quadratic backtracking on a long id.
+    let end = line.id.length;
+    let start = end;
+    while (start > 0) {
+      const code = line.id.charCodeAt(start - 1);
+      if (code < 48 || code > 57) break;
+      start -= 1;
     }
+    if (start === end) continue;
+    const value = Number.parseInt(line.id.slice(start, end), 10);
+    if (Number.isFinite(value) && value > max) max = value;
   }
   return max + 1;
 }
