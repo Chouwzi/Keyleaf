@@ -428,9 +428,24 @@ function MeetingQuickCopies({
 
   const copies = useMemo(
     () => [
-      { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, blocks) },
-      { kind: 'email', label: 'Copy client email', build: () => formatMeetingClientEmail(lecture ?? undefined, blocks) },
-      { kind: 'tasks', label: 'Copy task list', build: () => formatMeetingTaskList(lecture ?? undefined, blocks) },
+      {
+        kind: 'chat',
+        short: 'Chat',
+        label: 'Copy recap for chat',
+        build: () => formatMeetingChatRecap(lecture ?? undefined, blocks),
+      },
+      {
+        kind: 'email',
+        short: 'Email',
+        label: 'Copy client email',
+        build: () => formatMeetingClientEmail(lecture ?? undefined, blocks),
+      },
+      {
+        kind: 'tasks',
+        short: 'Tasks',
+        label: 'Copy task list',
+        build: () => formatMeetingTaskList(lecture ?? undefined, blocks),
+      },
     ],
     [lecture, blocks],
   );
@@ -456,24 +471,33 @@ function MeetingQuickCopies({
   if (!isMeeting) return null;
 
   return (
-    <div className="flex flex-col gap-1" data-testid="meeting-quick-copies">
+    <div
+      className="mt-2 flex shrink-0 flex-col gap-1.5 pt-2.5"
+      // A divider keeps the scrolled messages from running into the label with
+      // no gap at all, which is what a bare stack of buttons looked like.
+      style={{ borderTop: '1px solid var(--border-hairline)' }}
+      data-testid="meeting-quick-copies"
+    >
       <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
         Copy the session
       </span>
-      {copies.map((copy) => (
-        <CustomButton
-          key={copy.kind}
-          variant="ghost"
-          visualSize="sm"
-          className="w-full"
-          aria-label={copy.label}
-          onClick={() => handleCopy(copy.kind, copy.build)}
-          pillClassName="w-full justify-start text-left"
-        >
-          <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
-          <span>{copiedKind === copy.kind ? 'Copied' : copy.label}</span>
-        </CustomButton>
-      ))}
+      {/* One row, not a column: three stacked buttons took 162px away from the
+          transcript on a 1280x800 dialog and squeezed the reading area to 172px. */}
+      <div className="grid grid-cols-3 gap-1">
+        {copies.map((copy) => (
+          <CustomButton
+            key={copy.kind}
+            variant="ghost"
+            visualSize="sm"
+            aria-label={copy.label}
+            onClick={() => handleCopy(copy.kind, copy.build)}
+            pillClassName="w-full justify-center gap-1 whitespace-nowrap px-1.5"
+          >
+            <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
+            <span className="truncate">{copiedKind === copy.kind ? 'Copied' : copy.short}</span>
+          </CustomButton>
+        ))}
+      </div>
     </div>
   );
 }

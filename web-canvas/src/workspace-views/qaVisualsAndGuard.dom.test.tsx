@@ -385,6 +385,43 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
     expect(writeText.mock.calls[2]![0]).toContain('- [ ] Lan gửi báo giá trước 20/9');
   });
 
+  it('keeps the copy row to one line so it cannot squeeze the transcript', () => {
+    const blocks = [
+      makeBlock({ id: 'r1', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'r2', type: 'bullet', contentMd: '- Chốt ngân sách 120 triệu' }),
+    ];
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_row',
+        courseId: 'c1',
+        title: 'Họp kế hoạch quý 3',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      blocks,
+    });
+
+    const group = el.querySelector('[data-testid="meeting-quick-copies"]') as HTMLElement;
+    expect(group).not.toBeNull();
+    // Three stacked buttons once took 162px out of a 1280x800 dialog. The copies
+    // are a single row now, and the block cannot be shrunk by the flex column.
+    expect(group.className).toMatch(/shrink-0/);
+    expect(group.className).toMatch(/pt-2\.5/);
+    expect(group.getAttribute('style')).toContain('border-top');
+    const row = group.querySelector('div');
+    expect(row?.className).toMatch(/grid-cols-3/);
+    expect(group.querySelectorAll('button')).toHaveLength(3);
+    // Short labels keep three buttons on one line at 390px; the full text stays
+    // in the accessible name.
+    for (const button of Array.from(group.querySelectorAll('button'))) {
+      expect(button.textContent?.trim()).toMatch(/^(Chat|Email|Tasks|Copied)$/);
+      expect(button.getAttribute('aria-label')).toMatch(/^Copy /);
+    }
+  });
+
   it('hides the meeting copies when a session has no notes yet', () => {
     const el = mountPanel({ lecture: null, blocks: [] });
     expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
