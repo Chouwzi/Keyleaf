@@ -194,6 +194,24 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     }));
     expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.width);
     expect(bounds.buttons.every((button) => button.left >= 0 && button.right <= 390)).toBe(true);
+
+    const playerBounds = await player.boundingBox();
+    const dockBounds = await page.getByRole('navigation', { name: 'Lecture quick actions' }).boundingBox();
+    expect(playerBounds).not.toBeNull();
+    expect(dockBounds).not.toBeNull();
+    expect(playerBounds!.y + playerBounds!.height).toBeLessThanOrEqual(dockBounds!.y);
+
+    for (const name of ['Close audio player', 'Play marked review clips']) {
+      const button = player.getByRole('button', { name });
+      await expect(button).toBeVisible();
+      expect(
+        await button.evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          const hitTarget = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return hitTarget !== null && element.contains(hitTarget);
+        }),
+      ).toBe(true);
+    }
   });
 
   test('F12: Audio Player Play/Pause and CustomSlider keyboard/pointer seek emit HostLink playback intents', async ({

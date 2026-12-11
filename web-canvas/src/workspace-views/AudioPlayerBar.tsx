@@ -198,7 +198,7 @@ export function AudioPlayerBar({
       data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
       className={
         isCompact
-          ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[54px] shrink-0 flex-wrap items-center gap-1.5 rounded-[14px] px-2.5 py-1'
+          ? 'kl-mobile-mini-player mx-3 mb-[calc(78px+env(safe-area-inset-bottom))] flex min-h-[54px] shrink-0 flex-wrap items-center gap-1.5 rounded-[14px] px-2.5 py-1'
           : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
       }
       style={{
@@ -233,7 +233,7 @@ export function AudioPlayerBar({
 
       {!isCompact ? (
         <span
-          className="hidden max-w-[230px] shrink-0 truncate text-[12.5px] font-medium tabular-nums lg:inline"
+          className="hidden max-w-[230px] shrink-0 truncate text-[12.5px] font-medium tabular-nums xl:inline"
           style={{ color: 'var(--text-primary)' }}
         >
           {statusText}
@@ -273,22 +273,10 @@ export function AudioPlayerBar({
         onChange={(val) => onChangeSpeed(Number(val))}
       />
 
-      <CustomButton
-        variant="icon"
-        visualSize="sm"
-        aria-label="Close audio player"
-        onClick={() => {
-          stopReviewSequence();
-          onClose();
-        }}
-      >
-        <Icon name="x" size={16} />
-      </CustomButton>
-
       {reviewSegments.length > 0 || isReviewingMarks ? (
         <CustomButton
           variant={isCompact ? 'icon' : 'secondary'}
-          visualSize={isCompact ? 'sm' : undefined}
+          visualSize="sm"
           size={isCompact ? undefined : 'sm'}
           aria-label={isReviewingMarks ? 'Stop marked review clips' : 'Play marked review clips'}
           aria-pressed={isReviewingMarks}
@@ -301,6 +289,18 @@ export function AudioPlayerBar({
           )}
         </CustomButton>
       ) : null}
+
+      <CustomButton
+        variant="icon"
+        visualSize="sm"
+        aria-label="Close audio player"
+        onClick={() => {
+          stopReviewSequence();
+          onClose();
+        }}
+      >
+        <Icon name="x" size={16} />
+      </CustomButton>
     </div>
   );
 }
