@@ -6,7 +6,11 @@ const FILES = 'files';
 let connection: Promise<IDBDatabase> | undefined;
 
 function openVisuals(): Promise<IDBDatabase> {
-  connection ??= new Promise<IDBDatabase>((resolve, reject) => {
+  if (connection) return connection;
+  const invalidate = () => {
+    if (connection === opening) connection = undefined;
+  };
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DATABASE, 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore(STORE, { keyPath: 'id' }).createIndex('collection', 'collection');
@@ -15,23 +19,37 @@ function openVisuals(): Promise<IDBDatabase> {
     request.onerror = () => reject(new Error('Could not open attachments on this device.', { cause: request.error }));
     request.onsuccess = () => {
       const database = request.result;
-      database.onversionchange = () => { database.close(); connection = undefined; };
+      database.onclose = invalidate;
+      database.onversionchange = () => { invalidate(); database.close(); };
       resolve(database);
     };
-  }).catch((error: unknown) => { connection = undefined; throw error; });
-  return connection;
+  }).catch((error: unknown) => { invalidate(); throw error; });
+  connection = opening;
+  return opening;
 }
 
 async function useVisualStore<T>(
-  mode: IDBTransactionMode,
+  mode: 'readonly' | 'readwrite',
   run: (store: IDBObjectStore, result: (value: T) => void, files: IDBObjectStore) => void,
 ): Promise<T> {
-  const database = await openVisuals();
+  const cached = openVisuals();
+  const database = await cached;
+  let transaction: IDBTransaction;
+  try {
+    transaction = database.transaction([STORE, FILES], mode);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error;
+    if (connection === cached) connection = undefined;
+    const reopened = await openVisuals();
+    transaction = reopened.transaction([STORE, FILES], mode);
+  }
+  // Queue requests in the same turn that opens the transaction.
   return new Promise<T>((resolve, reject) => {
-    const transaction = database.transaction([STORE, FILES], mode);
     let output: T;
     transaction.oncomplete = () => resolve(output);
-    transaction.onabort = () => reject(transaction.error ?? new Error('The attachment could not be saved.'));
+    transaction.onabort = () => reject(transaction.error ?? new Error(
+      mode === 'readonly' ? 'The attachment could not be opened.' : 'The attachment change could not be saved.',
+    ));
     run(transaction.objectStore(STORE), (value) => { output = value; }, transaction.objectStore(FILES));
   });
 }

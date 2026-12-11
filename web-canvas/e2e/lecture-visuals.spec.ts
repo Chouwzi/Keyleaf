@@ -35,6 +35,78 @@ function attachmentCounts(page: Page): Promise<number[]> {
   }));
 }
 
+test('aligns the attachment panel with the notes and keeps keyboard focus clear of the progress bar', async ({ page }, info) => {
+  if (info.project.name === 'tablet-landscape') await page.setViewportSize({ width: 1280, height: 500 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => {
+    localStorage.setItem('keyleaf:pc:notebook:v1', JSON.stringify({
+      revision: 1,
+      courses: [{ id: 'course', title: 'Algorithms', glossaryHint: '', colorHex: '#2563eb', createdAt: 1, updatedAt: 1 }],
+      lectures: [{ id: 'lecture', courseId: 'course', title: 'Existing notes', startedAt: 1, endedAt: 2,
+        durationMs: 0, audioPath: '', status: 'COMPLETED' }],
+      activeCourseId: 'course', activeLectureId: 'lecture',
+      blocksByLecture: { lecture: Array.from({ length: 24 }, (_, index) => ({
+        id: 'note-' + index, lectureId: 'lecture', sortKey: 'a' + String(index).padStart(3, '0'),
+        type: 'paragraph', contentMd: 'A note from the lesson.', codeLang: null, calloutKind: null,
+        status: 'stable', audioStartMs: 0, audioEndMs: 0, supersededBy: null, revision: 1, updatedAt: 1,
+      })) },
+    }));
+  });
+  await page.goto('/?live=1');
+  const panel = page.getByRole('region', { name: 'Slide and image attachments' });
+  const summary = panel.locator('summary');
+  const chevron = summary.locator('svg');
+  await expect(chevron).toBeVisible();
+  expect(await chevron.evaluate((icon) => parseFloat(getComputedStyle(icon).transitionDuration))).toBeLessThanOrEqual(0.01);
+  await summary.focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Shift+Tab');
+  await expect(summary).toBeFocused();
+
+  const measure = () => summary.evaluate((element) => {
+    const card = element.closest('details')!;
+    const notes = document.querySelector('.vn-editor-prose')!;
+    const progress = document.querySelector('.kl-read-progress--top');
+    const cardRect = card.getBoundingClientRect();
+    const notesRect = notes.getBoundingClientRect();
+    const notesStyle = getComputedStyle(notes);
+    const focus = getComputedStyle(element);
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--border-hairline)';
+    card.append(probe);
+    const expectedBorder = getComputedStyle(probe).color;
+    probe.remove();
+
+    return {
+      top: cardRect.top,
+      gapAboveFocus: cardRect.top - parseFloat(focus.outlineWidth) - parseFloat(focus.outlineOffset)
+        - (progress?.getBoundingClientRect().bottom ?? 0),
+      outlineWidth: parseFloat(focus.outlineWidth),
+      leftShift: Math.abs(cardRect.left - (notesRect.left + parseFloat(notesStyle.paddingLeft))),
+      rightShift: Math.abs(cardRect.right - (notesRect.right - parseFloat(notesStyle.paddingRight))),
+      border: getComputedStyle(card).borderTopColor,
+      expectedBorder,
+    };
+  });
+  const initial = await measure();
+  expect(initial.outlineWidth).toBeGreaterThanOrEqual(2);
+  expect(initial.gapAboveFocus).toBeGreaterThanOrEqual(6);
+  expect(initial.leftShift).toBeLessThanOrEqual(8);
+  expect(initial.rightShift).toBeLessThanOrEqual(8);
+  expect(initial.border).toBe(initial.expectedBorder);
+
+  const scroll = page.locator('.vn-canvas-scroll');
+  await scroll.evaluate((container) => { container.scrollTop = 140; });
+  await expect.poll(() => scroll.evaluate((container) => container.scrollTop)).toBeGreaterThan(0);
+  expect((await measure()).top).toBe(initial.top);
+
+  await page.keyboard.press('Space');
+  await expect(panel.getByRole('button', { name: 'Add Slide PDF' })).toBeVisible();
+  await expect(chevron).toHaveCSS('rotate', '180deg');
+  await page.keyboard.press('Enter');
+  await expect(panel.getByRole('button', { name: 'Add Slide PDF' })).toBeHidden();
+});
+
 test('stages PDF slides, saves vocabulary, and expands the saved deck after reload', async ({ page }) => {
   let completeVocabulary!: () => void;
   const vocabularyResponse = new Promise<void>((resolve) => { completeVocabulary = resolve; });
@@ -58,6 +130,8 @@ test('stages PDF slides, saves vocabulary, and expands the saved deck after relo
   try {
     await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
     const preview = page.getByRole('dialog', { name: 'deck.pdf' });
+    expect(await preview.getByRole('textbox', { name: 'Slide' }).evaluate((input) => getComputedStyle(input).borderTopColor))
+      .toBe(await preview.locator('iframe').evaluate((frame) => getComputedStyle(frame).borderTopColor));
     await preview.getByRole('button', { name: 'Next slide' }).click();
     await expect(preview.locator('iframe')).toHaveAttribute('src', /#page=2&view=Fit$/);
     await preview.getByRole('button', { name: 'Close', exact: true }).click();
@@ -159,10 +233,14 @@ test('pins slide changes and captures a screen image while recording, then creat
   await expect(page.getByText('Next recording', { exact: true })).toHaveCount(0);
   await expect(deck.getByRole('button', { name: 'Extract Formula' })).toBeVisible();
   await expect(deck.locator('iframe')).toHaveAttribute('src', /#page=1&view=Fit$/);
+  await deck.getByRole('button', { name: 'Read Vocabulary' }).click();
+  await expect(deck.getByRole('button', { name: 'Add Vocabulary' })).toBeEnabled();
   // The real capture clock needs a tick before this transition can be distinguished from the initial marker.
   await page.waitForTimeout(1_300);
   await deck.getByRole('button', { name: 'Next slide' }).click();
   await expect(deck.getByRole('status')).toContainText('Slide 2 marked at');
+  await deck.getByRole('button', { name: 'Add Vocabulary' }).click();
+  await expect(deck.getByRole('status')).toHaveText('No new vocabulary was found.');
   await deck.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page.getByRole('button', { name: /deck\.pdf.*Slide 2/ })).toBeVisible();
   await page.getByRole('button', { name: 'Pause', exact: true }).filter({ visible: true }).first().click();

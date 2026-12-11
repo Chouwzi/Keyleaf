@@ -61,13 +61,15 @@ export function mergeSlideVocabulary(existing: string, terms: readonly string[])
   const entries = existing.split(/[,;\r\n]+/).map((term) => term.trim()).filter(Boolean);
   const known = new Set(entries.map((term) => term.normalize('NFC').toLowerCase()));
   let result = entries.join(', ');
+  let added = false;
   for (const term of slideVocabularyTerms(terms)) {
     if (known.has(term.toLowerCase())) continue;
     const next = result ? result + ', ' + term : term;
     if (next.length > 2_000) break;
     result = next;
+    added = true;
   }
-  return result;
+  return added ? result : existing;
 }
 
 export interface LectureVisual {

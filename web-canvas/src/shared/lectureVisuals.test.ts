@@ -11,6 +11,8 @@ it('merges bilingual terms in a single line and preserves the first spelling', (
   expect(mergeSlideVocabulary('Path, Hash table', [' path ', 'Đồ thị', 'Hash Table', 'Weighted   graph', '<b>Test</b>']))
     .toBe('Path, Hash table, Đồ thị, Weighted graph');
   expect(mergeSlideVocabulary('a'.repeat(2_000), ['New term'])).toBe('a'.repeat(2_000));
+  const existing = 'Shortest path; Cây\nDijkstra';
+  expect(mergeSlideVocabulary(existing, ['shortest path', 'CÂY', 'Dijkstra'])).toBe(existing);
   expect(slideVocabularyTerms(['  Cây   nhị phân ', '?', 'a'.repeat(65), 'cây nhị phân', 'C++']))
     .toEqual(['Cây nhị phân', 'C++']);
   const vocabulary = formatCourseVocabulary('Cây; path "weight"');
