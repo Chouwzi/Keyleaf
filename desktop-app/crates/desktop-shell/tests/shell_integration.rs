@@ -858,9 +858,22 @@ fn desktop_crash_recovery_syncs_wav_duration_floor_on_resume() {
     assert_eq!(rec2.duration_ms(), 2_000);
 
     let recovered_ms = rec2.duration_ms();
-    let router_mut = runtime.router_mut();
-    router_mut.sync_capture_elapsed_floor(&lecture_id, recovered_ms);
-    router_mut.pcm_input_mut().set_wav_recorder(Some(rec2));
+    runtime.emitter_mut().drain();
+    let raised = {
+        let router_mut = runtime.router_mut();
+        let raised = router_mut.sync_capture_elapsed_floor(&lecture_id, recovered_ms);
+        router_mut.pcm_input_mut().set_wav_recorder(Some(rec2));
+        raised
+    };
+    assert!(raised);
+    runtime
+        .emit_capture_and_notebook_resets()
+        .expect("emit refreshed capture/notebook resets");
+    let emitted = runtime.emitter_mut().drain();
+    assert_eq!(emitted.len(), 3);
+    assert!(emitted.iter().all(|f| f.target_window == MAIN_WINDOW_LABEL));
+    assert!(emitted[1].frame_json.contains("\"durationMs\":2000"));
+    assert!(emitted[2].frame_json.contains("\"elapsedMs\":2000"));
 
     match runtime.router().build_capture_telemetry() {
         TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 2_000),
@@ -903,6 +916,46 @@ fn desktop_crash_recovery_syncs_wav_duration_floor_on_resume() {
         .expect("final lecture");
     assert_eq!(final_row.status, LectureStatus::Completed);
     assert_eq!(final_row.duration_ms, 2_500);
+
+    // 4. Idle Finish after crash: sync on-disk WAV duration before CaptureStop
+    let idle_lid =
+        create_course_and_start_lecture(&mut runtime, "op_idle_c", "Networks", "Idle Finish");
+    let idle_wav = format!("{idle_lid}.wav");
+    let mut idle_rec = desktop_shell::WavFileRecorder::open_or_create(&paths.audio_dir, &idle_wav)
+        .expect("create idle wav");
+    idle_rec
+        .append_pcm16_samples(&vec![24_i16; 24_000])
+        .expect("write 1.5s");
+    let _ = idle_rec.finalize().expect("finalize idle wav");
+    drop(runtime);
+
+    let mut restarted =
+        open_mock_wasapi_runtime(&paths.db_path, MockWasapiBackend::new(Vec::new()));
+    let recovered_idle_ms =
+        desktop_shell::WavFileRecorder::recover_existing_duration_ms(&paths.audio_dir, &idle_wav)
+            .expect("recover idle wav")
+            .expect("wav exists");
+    assert_eq!(recovered_idle_ms, 1_500);
+    assert!(
+        restarted
+            .router_mut()
+            .sync_idle_lecture_duration_floor(&idle_lid, recovered_idle_ms)
+    );
+    dispatch_main_op(
+        &mut restarted,
+        "op_idle_stop",
+        IntentOp::CaptureStop(LectureIdPayload {
+            lecture_id: idle_lid.clone(),
+        }),
+    );
+    let (finished_idle, _) = restarted
+        .router()
+        .storage()
+        .get_lecture(&idle_lid)
+        .unwrap()
+        .expect("finished idle lecture");
+    assert_eq!(finished_idle.status, LectureStatus::Completed);
+    assert_eq!(finished_idle.duration_ms, 1_500);
 
     let _ = fs::remove_dir_all(&root);
 }

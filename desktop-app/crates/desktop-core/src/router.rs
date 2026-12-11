@@ -269,12 +269,15 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
 
     /// Aligns the active capture timeline floor with a crash-recovered local audio file
     /// duration so resumed telemetry and note timestamps never lag behind audio on disk.
-    pub fn sync_capture_elapsed_floor(&mut self, lecture_id: &str, min_elapsed_ms: u64) {
+    ///
+    /// Returns `true` when the active elapsed floor increased and callers should refresh
+    /// downstream capture/notebook projections.
+    pub fn sync_capture_elapsed_floor(&mut self, lecture_id: &str, min_elapsed_ms: u64) -> bool {
         if self.capture_state == CaptureState::Idle
             || self.capture_lecture_id.as_deref() != Some(lecture_id)
             || min_elapsed_ms <= self.capture_elapsed_ms
         {
-            return;
+            return false;
         }
         self.capture_elapsed_base_ms = self.capture_elapsed_base_ms.max(min_elapsed_ms);
         self.capture_elapsed_ms = self.capture_elapsed_ms.max(min_elapsed_ms);
@@ -288,6 +291,44 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
                 self.capture_elapsed_ms,
             );
         }
+        true
+    }
+
+    /// Aligns an idle interrupted lecture's stored `duration_ms` floor with a crash-recovered
+    /// local audio file before finalizing it via `capture.stop`.
+    ///
+    /// Returns `true` when SQLite `duration_ms` was raised.
+    pub fn sync_idle_lecture_duration_floor(
+        &mut self,
+        lecture_id: &str,
+        min_duration_ms: u64,
+    ) -> bool {
+        if self.capture_state != CaptureState::Idle || min_duration_ms == 0 {
+            return false;
+        }
+        let Ok(Some((lecture, _))) = self.storage.get_lecture(lecture_id) else {
+            return false;
+        };
+        if !matches!(
+            lecture.status,
+            LectureStatus::Paused | LectureStatus::Recording
+        ) || min_duration_ms <= lecture.duration_ms
+        {
+            return false;
+        }
+        self.storage
+            .update_lecture_status(
+                lecture_id,
+                lecture.status,
+                lecture.ended_at,
+                min_duration_ms,
+            )
+            .is_ok()
+    }
+
+    /// Builds fresh `CaptureReset` and `NotebookReset` patches advancing both domain generations.
+    pub fn build_capture_and_notebook_reset_patches(&mut self) -> Vec<StatePatch> {
+        vec![self.make_capture_reset(), self.make_notebook_reset()]
     }
 
     pub fn storage(&self) -> &StorageSyncEngine {
@@ -3209,9 +3250,15 @@ mod tests {
         );
 
         // sync_capture_elapsed_floor raises floor + persists duration_ms, ignores lower/other IDs
-        router.sync_capture_elapsed_floor("l_blank_note", 15_000);
-        router.sync_capture_elapsed_floor("l_blank_note", 8_000);
-        router.sync_capture_elapsed_floor("l_other", 99_000);
+        assert!(router.sync_capture_elapsed_floor("l_blank_note", 15_000));
+        assert!(!router.sync_capture_elapsed_floor("l_blank_note", 8_000));
+        assert!(!router.sync_capture_elapsed_floor("l_other", 99_000));
+
+        // build_capture_and_notebook_reset_patches yields CaptureReset + NotebookReset with updated duration
+        let refresh = router.build_capture_and_notebook_reset_patches();
+        assert_eq!(refresh.len(), 2);
+        assert!(matches!(refresh[0].body, StatePatchBody::CaptureReset(_)));
+        assert!(matches!(refresh[1].body, StatePatchBody::NotebookReset(_)));
 
         match router.build_capture_telemetry() {
             TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 15_000),
@@ -3258,5 +3305,29 @@ mod tests {
             TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 0),
             _ => panic!("expected capture telemetry"),
         }
+
+        // sync_idle_lecture_duration_floor updates idle PAUSED lecture before CaptureStop,
+        // and ignores COMPLETED lectures or non-increasing durations.
+        assert!(!router.sync_idle_lecture_duration_floor("l_blank_note", 25_000));
+        router
+            .storage_mut()
+            .update_lecture_status("l_blank_note", LectureStatus::Paused, None, 4_000)
+            .expect("mark paused");
+        assert!(!router.sync_idle_lecture_duration_floor("l_blank_note", 3_000));
+        assert!(router.sync_idle_lecture_duration_floor("l_blank_note", 9_500));
+        let (idle_stop_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_idle_synced",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(idle_stop_reply.is_ok());
+        let (final_idle, _) = router
+            .storage()
+            .get_lecture("l_blank_note")
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_idle.status, LectureStatus::Completed);
+        assert_eq!(final_idle.duration_ms, 9_500);
     }
 }

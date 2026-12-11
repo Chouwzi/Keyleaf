@@ -458,6 +458,49 @@ impl WavFileRecorder {
         Self::create_with_max_data_bytes(audio_dir, filename, MAX_WAV_DATA_BYTES)
     }
 
+    /// Recovers and returns the duration in milliseconds of an existing canonical 16 kHz mono
+    /// PCM16 `.wav` file without creating a new file when none exists yet.
+    ///
+    /// Repairs unsynced RIFF headers or odd trailing bytes from crash-interrupted writes so the
+    /// finalized file remains playable even when finished directly from Idle.
+    pub fn recover_existing_duration_ms(
+        audio_dir: &Path,
+        filename: &str,
+    ) -> Result<Option<u64>, AudioIoError> {
+        Self::recover_existing_duration_ms_with_max_data_bytes(
+            audio_dir,
+            filename,
+            MAX_WAV_DATA_BYTES,
+        )
+    }
+
+    pub fn recover_existing_duration_ms_with_max_data_bytes(
+        audio_dir: &Path,
+        filename: &str,
+        max_data_bytes: u32,
+    ) -> Result<Option<u64>, AudioIoError> {
+        validate_safe_audio_filename(filename, &["wav"])?;
+        let canonical_dir = validate_and_canonicalize_dir(audio_dir)?;
+        let candidate = canonical_dir.join(filename);
+        let effective_max = max_data_bytes.min(MAX_WAV_DATA_BYTES);
+
+        let existing_meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(AudioIoError::Io(err)),
+        };
+
+        if is_symlink_or_reparse_point(&existing_meta) || !existing_meta.file_type().is_file() {
+            return Err(AudioIoError::PathContainmentViolation);
+        }
+
+        let mut file = open_file_nofollow(&candidate, false, true)?;
+        let _ = verify_contained_regular_file(&canonical_dir, &candidate, &file)?;
+        let recovered_data_bytes = recover_existing_wav_header(&mut file, effective_max)?;
+        let samples = u64::from(recovered_data_bytes) / 2;
+        Ok(Some((samples * 1_000) / u64::from(WAV_SAMPLE_RATE_HZ)))
+    }
+
     /// Opens an existing canonical 16 kHz mono PCM16 `.wav` file in crash-safe append mode,
     /// or creates a brand-new `.wav` file when it does not exist yet.
     pub fn open_or_create(audio_dir: &Path, filename: &str) -> Result<Self, AudioIoError> {
@@ -2060,6 +2103,40 @@ mod tests {
             raw,
             "rejected multi-chunk WAV must remain untouched on disk"
         );
+    }
+
+    #[test]
+    fn wav_recorder_recover_existing_duration_ms_handles_missing_torn_and_unsafe_paths() {
+        let dir = TempDirGuard::new("wav_recover_dur");
+
+        // Missing file returns Ok(None) WITHOUT creating any file on disk
+        assert_eq!(
+            WavFileRecorder::recover_existing_duration_ms(&dir.path, "missing.wav")
+                .expect("missing ok"),
+            None
+        );
+        assert!(!dir.path.join("missing.wav").exists());
+
+        // Existing WAV with torn header (size=0) + odd trailing byte is repaired and reports exact duration
+        let mut rec = WavFileRecorder::create(&dir.path, "torn.wav").expect("create");
+        rec.append_pcm16_samples(&vec![100_i16; 16_000])
+            .expect("write 1s");
+        let wav_path = rec.finalize().expect("finalize").path;
+        let mut raw = fs::read(&wav_path).expect("read");
+        raw[4..8].copy_from_slice(&36u32.to_le_bytes());
+        raw[40..44].copy_from_slice(&0u32.to_le_bytes());
+        raw.push(0xAA);
+        fs::write(&wav_path, raw).expect("corrupt header");
+
+        let recovered = WavFileRecorder::recover_existing_duration_ms(&dir.path, "torn.wav")
+            .expect("recover torn wav");
+        assert_eq!(recovered, Some(1_000));
+        let repaired = fs::read(&wav_path).expect("read repaired");
+        assert_eq!(repaired.len(), 44 + 32_000);
+        assert_eq!(&repaired[40..44], &32_000u32.to_le_bytes());
+
+        // Path traversal fails closed
+        assert!(WavFileRecorder::recover_existing_duration_ms(&dir.path, "../escape.wav").is_err());
     }
 
     #[cfg(unix)]

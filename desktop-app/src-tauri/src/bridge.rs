@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use desktop_core::router::MSG_INVALID_REQUEST;
 use desktop_core::{
-    CaptureState, HostErrorCode, HostToWebFrame, IntentReply, encode_host_to_web_frame,
+    CaptureState, HostErrorCode, HostToWebFrame, IntentOp, IntentReply, encode_host_to_web_frame,
+    parse_and_validate_intent,
 };
 use desktop_shell::{MAX_INBOUND_FRAME_BYTES, TrayAction, validate_safe_audio_filename};
 use serde_json::Value;
@@ -114,6 +115,21 @@ pub fn is_allowed_webview_url(raw_url: &str, allow_dev_server: bool) -> bool {
             parsed.port() == Some(DEV_SERVER_PORT) && raw_authority == "127.0.0.1:5173"
         }
         _ => false,
+    }
+}
+
+/// Extracts the target `lectureId` when `raw_frame_json` is a valid `capture.stop` intent,
+/// returning `None` for any other intent or invalid/oversized frame.
+pub fn extract_capture_stop_lecture_id(raw_frame_json: &str) -> Option<String> {
+    if raw_frame_json.len() > MAX_INBOUND_FRAME_BYTES {
+        return None;
+    }
+    match parse_and_validate_intent(raw_frame_json) {
+        Ok(req) => match req.op {
+            IntentOp::CaptureStop(payload) => Some(payload.lecture_id),
+            _ => None,
+        },
+        Err(_) => None,
     }
 }
 
@@ -915,5 +931,20 @@ mod tests {
             tracker.plan(CaptureState::Idle, None),
             WavLifecycleAction::Finalize
         );
+    }
+
+    #[test]
+    fn extract_capture_stop_lecture_id_parses_only_valid_capture_stop_intents() {
+        let valid = r#"{"frame":"intent_req","intentId":"op_1","domain":"capture","op":"capture.stop","payload":{"lectureId":"l_42"}}"#;
+        assert_eq!(
+            extract_capture_stop_lecture_id(valid).as_deref(),
+            Some("l_42")
+        );
+
+        let other_op = r#"{"frame":"intent_req","intentId":"op_2","domain":"capture","op":"capture.pause","payload":{"lectureId":"l_42"}}"#;
+        assert_eq!(extract_capture_stop_lecture_id(other_op), None);
+        assert_eq!(extract_capture_stop_lecture_id("{invalid"), None);
+        let huge = "x".repeat(MAX_INBOUND_FRAME_BYTES + 1);
+        assert_eq!(extract_capture_stop_lecture_id(&huge), None);
     }
 }
