@@ -10,9 +10,10 @@ import { useEditorEditable } from './useEditorEditable';
 function InlineMathView({ node, editor, getPos, updateAttributes }: NodeViewProps) {
   const privateIds = useContext(PrivateBlockIds);
   const position = getPos();
-  const parent = typeof position === 'number' && position <= editor.state.doc.content.size
-    ? editor.state.doc.resolve(position).parent : null;
-  const isPrivate = privateIds.has(String(parent?.attrs.blockId ?? ''));
+  const resolved = typeof position === 'number' && position >= 0 && position <= editor.state.doc.content.size
+    ? editor.state.doc.resolve(position) : null;
+  const block = resolved && resolved.depth >= 1 ? resolved.node(1) : null;
+  const isPrivate = privateIds.has(String(block?.attrs.blockId ?? ''));
   const latex = String(node.attrs.latex ?? '');
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [draft, setDraft] = useState(latex);

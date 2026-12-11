@@ -191,7 +191,7 @@ export function ExportShareModal({
   const courseTitle = open ? sourceCourse?.title ?? '' : '';
   const lectureTitleReview = useMemo(() => redactNoteText(lectureTitle), [lectureTitle]);
   const courseTitleReview = useMemo(() => redactNoteText(courseTitle), [courseTitle]);
-  const protectedExport = ids.size > 0 || masked || unavailable;
+  const protectedExport = privacy.privateCount > 0 || masked || unavailable;
   const hasSavedAudio = sourceHasAudio && !protectedExport;
   const lecture = useMemo(() => masked && sourceLecture
     ? { ...sourceLecture, title: lectureTitleReview.text } : sourceLecture, [masked, sourceLecture, lectureTitleReview]);

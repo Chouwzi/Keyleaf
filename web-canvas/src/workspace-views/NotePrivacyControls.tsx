@@ -73,18 +73,24 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
     const protectSelection = (event: Event) => {
       const root = host.current;
       if (!root) return;
-      const target = event.target instanceof Element ? event.target : null;
+      const eventTarget = event.target;
+      const parent = eventTarget instanceof Node ? eventTarget.parentElement : null;
+      const target = eventTarget instanceof Element ? eventTarget : parent;
       const targetBlock = target?.closest<HTMLElement>('[data-block-id]');
       const insidePrivate = Boolean(target?.closest('.vn-private-note-surface')
         || targetBlock && root.contains(targetBlock) && ids.has(targetBlock.dataset.blockId ?? ''));
       const textField = target?.closest('input, textarea');
-      if (!insidePrivate && (textField || target && target !== document.body && target !== document.documentElement && !root.contains(target))) return;
+      if (!insidePrivate && textField) return;
       const selection = window.getSelection();
       const ranges = selection && !selection.isCollapsed
         ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index)) : [];
       const nodes = Array.from(root.querySelectorAll<HTMLElement>('[data-block-id]'));
       const isPrivate = (node: HTMLElement) => ids.has(node.dataset.blockId ?? '');
-      if (!insidePrivate && !nodes.some((node) => isPrivate(node) && ranges.some((range) => range.intersectsNode(node)))) return;
+      const protectedNodes = [
+        ...nodes.filter(isPrivate),
+        ...document.querySelectorAll('.vn-private-note-surface'),
+      ];
+      if (!insidePrivate && !protectedNodes.some((node) => ranges.some((range) => range.intersectsNode(node)))) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.type === 'copy' && !textField) {
@@ -137,8 +143,8 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
               <div key={block.id} className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]">
                 <span className="min-w-0 truncate text-sm">{ids.has(block.id) ? `Private note ${index + 1}` : block.contentMd.trim().slice(0, 100) || `Note ${index + 1}`}</span>
                 <CustomButton variant="secondary" size="sm" aria-label={`${ids.has(block.id) ? 'Make public' : 'Make private'}, note ${index + 1}`}
-                  onClick={() => {
-                    try { setPrivateNote(lectureId, block.id, !ids.has(block.id)); }
+                  onClick={async () => {
+                    try { await setPrivateNote(lectureId, block.id, !ids.has(block.id)); }
                     catch { pushToast({ kind: 'error', title: 'Could not save privacy setting' }); }
                   }}>
                   {ids.has(block.id) ? 'Make public' : 'Make private'}

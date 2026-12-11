@@ -3,6 +3,36 @@ import XCTest
 import KeyleafCore
 
 final class KeyleafSQLiteStoreTests: XCTestCase {
+    func testPrivacyChoicesSurviveNewLoopbackOriginAndCanBeCleared() throws {
+        let suite = "keyleaf-note-privacy-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initial = NotePrivacyStorage(defaults: defaults)
+        let settings = #"{"marked":["previous"],"publicIds":[],"unrelated":"omit this"}"#
+        XCTAssertTrue(initial.save(["lectureId": "lecture", "settings": settings]))
+        XCTAssertFalse(initial.save([
+            "lectureId": "lecture",
+            "settings": #"{"marked":["previous"],"publicIds":["previous"]}"#,
+        ]))
+
+        let reopened = NotePrivacyStorage(defaults: defaults)
+        let origin = LoopbackOriginSpec(port: 50123, launchToken: "another-token")
+        func snapshot() throws -> [String: String] {
+            let script = try XCTUnwrap(reopened.bootstrapScript(origin: origin))
+            let encoded = try XCTUnwrap(script.components(separatedBy: "atob(\"").last?.split(separator: "\"").first)
+            let bytes = try XCTUnwrap(Data(base64Encoded: String(encoded)))
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            XCTAssertEqual(payload["url"] as? String, origin.baseURL?.absoluteString)
+            return try XCTUnwrap(payload["snapshots"] as? [String: String])
+        }
+        let reopenedSettings = try XCTUnwrap(snapshot()["lecture"])
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reopenedSettings.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["marked"] as? [String], ["previous"])
+        XCTAssertNil(decoded["unrelated"])
+        XCTAssertTrue(reopened.save(["lectureId": "lecture", "settings": NSNull()]))
+        XCTAssertTrue(try snapshot().isEmpty)
+    }
+
     private func seedCourseAndLecture(_ store: KeyleafSQLiteStore) throws {
         try store.upsertCourse(
             Course(
@@ -185,6 +215,19 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         XCTAssertEqual(try store.getBlock("b_locked")?.status, .userLocked)
         XCTAssertNil(try store.getBlock("b_repl"))
         XCTAssertEqual(try store.getBlock("b_ai")?.contentMd, "AI stabilized block")
+
+        let replaceReport = try store.reconcileRemote(
+            lectureId: "l_1",
+            deltas: [.replace(retractedBlockId: "b_ai", replacement: replacementForLocked)],
+            nowMs: 1_700_000_300_001
+        )
+        XCTAssertEqual(replaceReport.appliedCount, 1)
+        let history = try store.listBlocks(lectureId: "l_1", includeReplacementHistory: true)
+        let replaced = try XCTUnwrap(history.first(where: { $0.id == "b_ai" }))
+        XCTAssertEqual(replaced.status, .retracted)
+        XCTAssertEqual(replaced.supersededBy, "b_repl")
+        XCTAssertEqual(replaced.contentMd, "")
+        XCTAssertFalse(try store.listBlocks(lectureId: "l_1").contains(where: { $0.id == "b_ai" }))
 
         // Invalid remote sortKey rejected cleanly
         let badSortBlock = NoteBlock(

@@ -5,15 +5,40 @@ const keyPrefix = 'keyleaf:private-notes:v1:';
 const emptyIds: ReadonlySet<string> = new Set();
 type BlockLineage = Pick<NoteBlock, 'id' | 'supersededBy'>;
 const pendingLineage = new Map<string, Map<string, BlockLineage>>();
+interface NativeNotePrivacy {
+  snapshots: Map<string, string>;
+  save: (lectureId: string, settings: string | null) => Promise<boolean>;
+}
+
+let nativeWrite = Promise.resolve();
+
+function getNativeNotePrivacy(): NativeNotePrivacy | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const host = window as Window & {
+    __KEYLEAF_NOTE_PRIVACY__?: NativeNotePrivacy;
+    webkit?: { messageHandlers?: { keyleafNotePrivacy?: unknown } };
+  };
+  const store = host.__KEYLEAF_NOTE_PRIVACY__;
+  if (!store && host.webkit?.messageHandlers?.keyleafNotePrivacy) {
+    throw new Error('Private note settings are unavailable');
+  }
+  return store;
+}
+
+function enqueueNativeWrite(write: () => Promise<void>): Promise<void> {
+  const operation = nativeWrite.then(write);
+  nativeWrite = operation.catch(() => {});
+  return operation;
+}
 
 export function privateNoteKey(lectureId: string): string {
   return keyPrefix + lectureId;
 }
 
 function readStoredPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
-  return lectureId && typeof window !== 'undefined'
-    ? window.localStorage.getItem(privateNoteKey(lectureId))
-    : null;
+  if (!lectureId || typeof window === 'undefined') return null;
+  const store = getNativeNotePrivacy();
+  return store ? store.snapshots.get(lectureId) ?? null : window.localStorage.getItem(privateNoteKey(lectureId));
 }
 
 export function readPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
@@ -43,7 +68,7 @@ export function parsePrivateNoteSettings(raw: string | null) {
   return { marked, publicIds };
 }
 
-export function setPrivateNote(lectureId: string, blockId: string, privateNote: boolean): void {
+function togglePrivateNote(lectureId: string, blockId: string, privateNote: boolean) {
   const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
   if (privateNote) {
     marked.add(blockId);
@@ -52,7 +77,27 @@ export function setPrivateNote(lectureId: string, blockId: string, privateNote: 
     marked.delete(blockId);
     publicIds.add(blockId);
   }
-  writePrivateNoteIds(lectureId, marked, publicIds);
+  return { marked, publicIds };
+}
+
+export async function setPrivateNote(lectureId: string, blockId: string, privateNote: boolean): Promise<void> {
+  const native = getNativeNotePrivacy();
+  if (!native) {
+    const { marked, publicIds } = togglePrivateNote(lectureId, blockId, privateNote);
+    writePrivateNoteIds(lectureId, marked, publicIds);
+    return;
+  }
+  await enqueueNativeWrite(async () => {
+    const settings = togglePrivateNote(lectureId, blockId, privateNote);
+    if (privateNote) writePrivateNoteIds(lectureId, settings.marked, settings.publicIds);
+    if (!await native.save(lectureId, serializePrivateNoteIds(settings.marked, settings.publicIds))) {
+      throw new Error('Could not save the privacy setting');
+    }
+    if (!privateNote) {
+      const latest = togglePrivateNote(lectureId, blockId, false);
+      writePrivateNoteIds(lectureId, latest.marked, latest.publicIds);
+    }
+  });
 }
 
 function serializePrivateNoteIds(marked: ReadonlySet<string>, publicIds: ReadonlySet<string>): string {
@@ -60,11 +105,15 @@ function serializePrivateNoteIds(marked: ReadonlySet<string>, publicIds: Readonl
 }
 
 function writePrivateNoteIds(lectureId: string, marked: ReadonlySet<string>, publicIds = emptyIds): void {
-  const key = privateNoteKey(lectureId);
-  if (marked.size || publicIds.size) {
-    window.localStorage.setItem(key, serializePrivateNoteIds(marked, publicIds));
+  const snapshot = marked.size || publicIds.size ? serializePrivateNoteIds(marked, publicIds) : null;
+  const native = getNativeNotePrivacy();
+  if (native) {
+    if (snapshot) native.snapshots.set(lectureId, snapshot);
+    else native.snapshots.delete(lectureId);
+  } else if (snapshot) {
+    window.localStorage.setItem(privateNoteKey(lectureId), snapshot);
   } else {
-    window.localStorage.removeItem(key);
+    window.localStorage.removeItem(privateNoteKey(lectureId));
   }
   pendingLineage.delete(lectureId);
   window.dispatchEvent(new Event(PRIVATE_NOTES_CHANGED));
@@ -73,7 +122,16 @@ function writePrivateNoteIds(lectureId: string, marked: ReadonlySet<string>, pub
 export function clearPrivateNotes(lectureId: string): void {
   pendingLineage.delete(lectureId);
   if (typeof window === 'undefined') return;
-  try { writePrivateNoteIds(lectureId, emptyIds); } catch { /* Storage may be blocked. */ }
+  try {
+    const native = getNativeNotePrivacy();
+    if (native) {
+      void enqueueNativeWrite(async () => {
+        if (await native.save(lectureId, null)) writePrivateNoteIds(lectureId, emptyIds);
+      }).catch(() => {});
+    } else {
+      writePrivateNoteIds(lectureId, emptyIds);
+    }
+  } catch { /* Storage may be blocked. */ }
 }
 
 export function privateBlockIds(
@@ -138,6 +196,7 @@ export function filterPrivateNotesForExport(lectureId: string | undefined, block
 }
 
 const privatePhrase = /(?:^|[^\p{L}])(?:nói[\s_-]+riêng|off[\s_-]+the[\s_-]+record)(?=$|[^\p{L}])/iu;
+const markdownEmphasis = /[*\x60~]|(?<![\p{L}_])_+|(?<!_)_+(?![\p{L}_])/gu;
 const emailPattern = /(?<![\p{L}\p{N}.%+_'’-])[\p{L}\p{N}.%+_'’-]{1,64}@(?:[\p{L}\p{N}-]{1,63}\.){1,8}[\p{L}]{2,24}(?![\p{L}\p{N}-])/giu;
 const phonePattern = /(?<![\p{L}\p{N}])(?:\+?\d|\(\d{2,4}\))[\d(). \u00a0-]{6,26}\d(?![\p{L}\p{N}])/gu;
 
@@ -164,7 +223,7 @@ export function reviewNotePrivacy(blocks: readonly NoteBlock[], ids: ReadonlySet
   const publicBlocks = blocks.flatMap((block) => {
     if (block.status === 'retracted') return [];
     if (ids.has(block.id)) { privateCount += 1; return []; }
-    if (privatePhrase.test(block.contentMd.normalize('NFC').replace(/[*_\x60~]/g, ''))) {
+    if (privatePhrase.test(block.contentMd.normalize('NFC').replace(markdownEmphasis, ''))) {
       asides += 1;
       return mask ? [] : [block];
     }

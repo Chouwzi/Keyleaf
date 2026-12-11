@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 
-test('persists private notes and filters clipboard, files and sharing without changing the original', async ({ page }) => {
+test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
       writeText: async (text: string) => { sessionStorage.setItem('privacy-test-clipboard', text); },
@@ -20,9 +20,14 @@ test('persists private notes and filters clipboard, files and sharing without ch
         { ...base, id: 'aside', sortKey: 'a2', contentMd: 'Nói riêng: follow up on the price.' },
         { ...base, id: 'diagram', sortKey: 'a3', type: 'code', codeLang: 'svg',
           contentMd: '<svg viewBox="0 0 100 100"><title>Private diagram</title><circle cx="50" cy="50" r="30"/></svg>' },
+        { ...base, id: 'bullet', sortKey: 'a4', type: 'bullet', contentMd: 'Budget ratio $a/b$' },
+        { ...base, id: 'numbered', sortKey: 'a5', type: 'numbered', contentMd: 'Forecast $x+2$' },
       ] },
     }));
   });
+});
+
+test('persists private notes and filters clipboard, files and sharing without changing the original', async ({ page }) => {
   await page.goto('/?live=1');
   await expect(page.getByText('Personal budget limit', { exact: true })).toHaveCount(1);
   const diagram = page.locator('[data-block-id="diagram"]');
@@ -78,9 +83,12 @@ test('persists private notes and filters clipboard, files and sharing without ch
     return !allowed;
   });
   expect(prevented).toBe(true);
-  const publicCopy = await privateNote.evaluate((node) => {
+  const publicCopy = await privateNote.evaluate(() => {
+    const outside = document.createElement('button');
+    outside.textContent = 'Outside the editor';
+    document.body.prepend(outside);
     const range = document.createRange();
-    range.setStart(node.querySelector('.vn-block-content')!, 0);
+    range.setStartBefore(outside);
     range.setEndAfter(document.querySelector('[data-block-id="contacts"]')!);
     const selection = window.getSelection()!;
     selection.removeAllRanges();
@@ -88,8 +96,9 @@ test('persists private notes and filters clipboard, files and sharing without ch
     let copied = '';
     const event = new Event('copy', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', { value: { setData: (_format: string, text: string) => { copied = text; } } });
-    node.dispatchEvent(event);
+    outside.dispatchEvent(event);
     selection.removeAllRanges();
+    outside.remove();
     return copied;
   });
   expect(publicCopy).toBe('Keep the agenda. Contact name@example.com or +84 912 345 678.');
@@ -136,10 +145,54 @@ test('persists private notes and filters clipboard, files and sharing without ch
   checkFiltered(await clipboard());
   await expect(privateNote).toContainText('Personal budget limit');
   await expect(page.locator('[data-block-id="contacts"]')).toContainText('name@example.com');
+  await page.getByRole('button', { name: /^Private Notes/ }).click();
+  await page.getByRole('button', { name: 'Make public, note 1' }).click();
+  await page.getByRole('button', { name: 'Make public, note 4' }).click();
+  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await openExport();
+  dialog = page.getByRole('dialog', { name: /^Export & Share/ });
+  await dialog.getByRole('tab', { name: /Share/ }).click();
+  await expect(dialog.getByRole('button', { name: 'Copy Link', exact: true })).toBeVisible();
+  await dialog.getByRole('tab', { name: 'Export File', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Copy Notes' }).click();
+  await expect.poll(clipboard).toContain('Personal budget limit');
   const meetingSource = page.getByRole('button', { name: 'Online meeting', exact: true }).filter({ visible: true });
   if (await meetingSource.count()) {
     await meetingSource.first().click();
     await page.getByRole('button', { name: 'Copy recording notice' }).click();
     expect(await clipboard()).toContain('recording this meeting to help prepare the notes');
+  }
+});
+
+test('keeps inline formulas in private list notes out of copies and print', async ({ page }) => {
+  await page.goto('/?live=1');
+  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await page.getByRole('button', { name: 'Make private, note 5' }).click();
+  await page.getByRole('button', { name: 'Make private, note 6' }).click();
+  await page.getByRole('button', { name: 'Private Notes (2)', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit notes', exact: true }).filter({ visible: true }).first().click();
+  for (const blockId of ['bullet', 'numbered']) {
+    const block = page.locator(`[data-block-id="${blockId}"]`);
+    await block.getByRole('button', { name: 'Edit math formula' }).click();
+    const editor = page.getByRole('dialog', { name: 'Edit Math Formula' });
+    await expect(editor).toBeVisible();
+    const guardedEvents = await editor.getByRole('heading', { name: 'Edit Math Formula' }).evaluate((heading) => {
+      const text = heading.firstChild!;
+      const canceled = ['copy', 'cut', 'dragstart'].map((type) =>
+        !text.dispatchEvent(new Event(type, { bubbles: true, cancelable: true })));
+      const selection = window.getSelection()!;
+      const range = document.createRange();
+      range.selectNodeContents(heading);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      canceled.push(!document.body.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true })));
+      selection.removeAllRanges();
+      return canceled;
+    });
+    expect(guardedEvents).toEqual([true, true, true, true]);
+    await page.emulateMedia({ media: 'print' });
+    await expect(editor).toBeHidden();
+    await page.emulateMedia({ media: 'screen' });
+    await editor.getByRole('button', { name: 'Cancel' }).click();
   }
 });

@@ -28,7 +28,16 @@ it('ignores short numbers and masks international and Vietnamese contact formats
   expect(() => parsePrivateNoteSettings('{"wrong":true}')).toThrow();
 });
 
-it('persists replacement privacy and respects a later decision to make a replacement public', () => {
+it.each(['nói_riêng', 'off_the_record', '__off_the_record__', '_nói_ _riêng_', '**Nói** riêng'])(
+  'finds and removes a private aside written as %s',
+  (label) => {
+    const notes = [block('aside', label + ' Keep this to ourselves.'), block('public', 'Public agenda')];
+    expect(reviewNotePrivacy(notes, new Set(), false).asides).toBe(1);
+    expect(reviewNotePrivacy(notes, new Set(), true).blocks).toEqual([notes[1]]);
+  },
+);
+
+it('persists replacement privacy and respects a later decision to make a replacement public', async () => {
   const storage = new Map<string, string>();
   let quotaReached = false;
   vi.stubGlobal('window', {
@@ -45,7 +54,7 @@ it('persists replacement privacy and respects a later decision to make a replace
   try {
     const next = block('next', 'Rewritten notes');
     const last = block('last', 'Final notes');
-    setPrivateNote('lecture', 'original', true);
+    await setPrivateNote('lecture', 'original', true);
     const deltas = [
       { type: 'replace', retractedBlockId: 'original', replacement: next, reason: null },
       { type: 'retract', blockId: next.id, reason: null, supersededBy: last.id },
@@ -56,9 +65,35 @@ it('persists replacement privacy and respects a later decision to make a replace
     quotaReached = false;
     persistPrivateNoteDeltas('lecture', deltas);
     expect(filterPrivateNotesForExport('lecture', [last])).toEqual([]);
-    setPrivateNote('lecture', last.id, false);
+    await setPrivateNote('lecture', last.id, false);
     const ancestry = [block('original', '', next.id), block(next.id, '', last.id)];
     expect(filterPrivateNotesForExport('lecture', [...ancestry, last])).toEqual([last]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('restores native privacy choices in a new window and waits for a successful unmark', async () => {
+  const saved = new Map<string, string>();
+  const save = vi.fn(async (lectureId: string, settings: string) => {
+    saved.set(lectureId, settings);
+    return true;
+  });
+  const makeWindow = () => ({
+    dispatchEvent: vi.fn(),
+    __KEYLEAF_NOTE_PRIVACY__: { snapshots: new Map(saved), save },
+  });
+  const notes = [block('private', 'Keep this in the session')];
+  vi.stubGlobal('window', makeWindow());
+  try {
+    await setPrivateNote('lecture', 'private', true);
+    vi.stubGlobal('window', makeWindow());
+    expect(filterPrivateNotesForExport('lecture', notes)).toEqual([]);
+    save.mockResolvedValueOnce(false);
+    await expect(setPrivateNote('lecture', 'private', false)).rejects.toThrow('Could not save');
+    expect(filterPrivateNotesForExport('lecture', notes)).toEqual([]);
+    await setPrivateNote('lecture', 'private', false);
+    expect(filterPrivateNotesForExport('lecture', notes)).toEqual(notes);
   } finally {
     vi.unstubAllGlobals();
   }

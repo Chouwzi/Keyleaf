@@ -703,7 +703,9 @@ export class ProjectionCore {
     const patchRevision = frameRevision ?? patch.revision ?? prevDoc.revision;
 
     if (patch.mutations && patch.mutations.length > 0) {
-      if (targetLectureId !== prevDoc.activeLectureId || targetLectureId === null) {
+      if (targetLectureId === null) return { accepted: false };
+      if (targetLectureId !== prevDoc.activeLectureId) {
+        persistPrivateNoteDeltas(targetLectureId, patch.mutations);
         return { accepted: false };
       }
       if (patchRevision <= this.hydratedRevision || this.appliedPatchRevisions.has(patchRevision)) {
@@ -716,6 +718,7 @@ export class ProjectionCore {
           ? filterStaleOutOfOrderDeltas(patch.mutations, patchRevision, this.blockRevisions)
           : patch.mutations;
       const safe = filterProtectedDeltas(prevDoc.blocks, fresh);
+      persistPrivateNoteDeltas(targetLectureId, safe);
 
       const deferredBlockOrigins = new Map<string, Set<string>>();
       for (const entry of this.deferredDeltas) {
@@ -768,7 +771,6 @@ export class ProjectionCore {
       }
 
       if (ready.length > 0) {
-        persistPrivateNoteDeltas(targetLectureId, ready);
         recordDeltaRevisions(ready, patchRevision, this.blockRevisions);
         nextBlocks = applyBlockDeltas(prevDoc.blocks, ready);
         immediateMutations = ready;

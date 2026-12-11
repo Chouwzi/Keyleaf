@@ -517,7 +517,10 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
                     .ok()
                     .flatten()
                     .map_or(0, |(_, r)| r);
-                let blks = self.storage.list_blocks(lid).unwrap_or_default();
+                let blks = self
+                    .storage
+                    .list_blocks_with_replacement_history(lid)
+                    .unwrap_or_default();
                 (blks, rev)
             }
             None => (Vec::new(), 0),

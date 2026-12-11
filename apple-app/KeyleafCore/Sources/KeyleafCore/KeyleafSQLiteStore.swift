@@ -550,20 +550,24 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
     // Note Blocks, Local Mutations & Remote Reconciliation (`user_locked`)
     // ========================================================================
 
-    public func listBlocks(lectureId: String) throws -> [NoteBlock] {
+    public func listBlocks(lectureId: String, includeReplacementHistory: Bool = false) throws -> [NoteBlock] {
         try withDB { db in
             let sql = """
             SELECT
-                id, lecture_id, sort_key, block_type, content_md, code_lang,
+                id, lecture_id, sort_key, block_type,
+                CASE WHEN status = 'retracted' THEN '' ELSE content_md END AS content_md,
+                code_lang,
                 callout_kind, audio_start_ms, audio_end_ms, status, superseded_by,
                 revision, updated_at
             FROM note_blocks
-            WHERE lecture_id = ?1 AND status != 'retracted'
+            WHERE lecture_id = ?1
+              AND (status != 'retracted' OR (?2 AND superseded_by IS NOT NULL))
             ORDER BY sort_key ASC, id ASC;
             """
             let stmt = try prepare(db, sql: sql)
             defer { sqlite3_finalize(stmt) }
             try bindText(db, stmt, index: 1, value: lectureId)
+            try bindInt64(db, stmt, index: 2, value: includeReplacementHistory ? 1 : 0)
             var out: [NoteBlock] = []
             while true {
                 let rc = sqlite3_step(stmt)

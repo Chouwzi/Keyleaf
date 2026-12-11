@@ -36,7 +36,7 @@ import {
 } from '../bridge-client';
 import { LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
-import { clearPrivateNotes, parsePrivateNoteSettings, readPrivateNoteSnapshot } from '../shared/notePrivacy';
+import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import {
   CustomDialog,
@@ -1137,7 +1137,12 @@ function WorkspaceShellInner() {
   const handleExportMarkdown = useCallback(
     (lectureId: string, mode: ExportMode) => {
       try {
-        if (parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId)).marked.size) {
+        const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+        const { activeLectureId, blocks } = runtime.read().document;
+        const privateIds = privateBlockIds(blocks, marked, publicIds);
+        const needsPrivacyCheck = marked.size > 0 && (activeLectureId !== lectureId
+          || blocks.some(({ id, status }) => status !== 'retracted' && privateIds.has(id)));
+        if (needsPrivacyCheck) {
           setExportModalOpen(true);
           return;
         }
@@ -1161,7 +1166,7 @@ function WorkspaceShellInner() {
         }
       });
     },
-    [doc],
+    [doc, runtime],
   );
 
   const handleSaveSettings = useCallback(
