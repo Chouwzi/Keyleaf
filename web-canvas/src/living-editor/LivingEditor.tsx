@@ -127,8 +127,19 @@ function mergeBlocksPreservingLocked(
 ): NoteBlock[] {
   return incomingBlocks.map((block) => {
     const range = findBlockRange(doc, block.id);
-    if (range && range.node.attrs.status === 'user_locked') {
+    if (
+      range &&
+      range.node.attrs.status === 'user_locked' &&
+      Number(range.node.attrs.revision) === block.revision
+    ) {
       const extracted = extractBlockContentMd(range.node);
+      if (
+        extracted.type === block.type &&
+        extracted.contentMd === block.contentMd &&
+        extracted.codeLang === block.codeLang
+      ) {
+        return block;
+      }
       return {
         ...block,
         type: extracted.type,
@@ -220,7 +231,6 @@ export function LivingEditor({
   mode,
   theme,
   activePlaybackMs,
-  isCapturing = false,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
@@ -261,8 +271,6 @@ export function LivingEditor({
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
-  const isCapturingRef = useRef(isCapturing);
-  isCapturingRef.current = isCapturing;
   const prevModeRef = useRef(mode);
 
   const editorRef = useRef<Editor | null>(null);
@@ -385,7 +393,6 @@ export function LivingEditor({
       !pendingHydrateSyncRef.current ||
       modeRef.current !== 'live' ||
       hydratedLectureRef.current !== lectureIdRef.current ||
-      isCapturingRef.current ||
       isComposingRef.current ||
       targetEditor.view.composing
     ) {
@@ -539,7 +546,7 @@ export function LivingEditor({
       .setMeta('editableChange', isEditing ? 'edit' : mode)
       .setMeta('addToHistory', false);
     editor.view.dispatch(tr);
-  }, [editor, editSync, mode, isCapturing]);
+  }, [editor, editSync, mode]);
 
   // Force nodeViews re-render when theme changes (Shiki Light <-> Dark)
   useEffect(() => {
@@ -601,18 +608,6 @@ export function LivingEditor({
   // Hydrate full document ONLY on lectureId or hydrateGeneration changes (never during/after ApplyPatchOps)
   useEffect(() => {
     if (!editor) return;
-    const replaceLiveContent = () => {
-      pendingHydrateSyncRef.current = false;
-      resetLivePipelineState(true);
-      isComposingRef.current = false;
-      composingBlockIdRef.current = null;
-      editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
-      if (restoreAnchorBlockId || hasHighlightedTarget) {
-        scrollAnchorRef.current?.refreshObservedBlocks();
-      } else {
-        scrollAnchorRef.current?.notifyContentMutated(true);
-      }
-    };
     const sig = computeBlocksSignature(lectureId, blocks);
     const hasHighlightedTarget = Boolean(
       highlightedBlockId && blocks.some((b) => b.id === highlightedBlockId),
@@ -679,8 +674,9 @@ export function LivingEditor({
         return;
       }
       blocksSignatureRef.current = sig;
-      if (modeRef.current === 'live' && !isCapturingRef.current) {
-        replaceLiveContent();
+      if (modeRef.current === 'live') {
+        pendingHydrateSyncRef.current = true;
+        applyPendingHydrateSyncRef.current?.(editor);
       } else {
         pendingHydrateSyncRef.current = true;
         if (restoreAnchorBlockId || hasHighlightedTarget) {
@@ -694,8 +690,9 @@ export function LivingEditor({
     if (pendingPatch || sig === blocksSignatureRef.current) return;
     blocksSignatureRef.current = sig;
     appliedPatchRevisionsRef.current.clear();
-    if (modeRef.current === 'live' && !isCapturingRef.current) {
-      replaceLiveContent();
+    if (modeRef.current === 'live') {
+      pendingHydrateSyncRef.current = true;
+      applyPendingHydrateSyncRef.current?.(editor);
     } else {
       pendingHydrateSyncRef.current = true;
     }

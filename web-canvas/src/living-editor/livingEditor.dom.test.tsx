@@ -403,6 +403,55 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(fixture.editor.view.dom.getAttribute('contenteditable')).toBe('true');
   });
 
+  it('applies HydrateState while capture remains active in Read mode', () => {
+    const block = makeBlock({ id: 'capture-live-hydrate', contentMd: 'Before pause' });
+    const fixture = mountCaptureEditor([block]);
+    const hydratedBlock = makeBlock({
+      ...block,
+      contentMd: 'After pause',
+      revision: block.revision + 1,
+    });
+
+    renderCaptureEditor(
+      'live',
+      true,
+      2,
+      [hydratedBlock],
+      fixture.onEditBlock,
+      fixture.onLockBlock,
+    );
+
+    expect(fixture.editor.state.doc.textContent).toContain('After pause');
+    expect(fixture.editor.state.doc.textContent).not.toContain('Before pause');
+  });
+
+  it('accepts a newer host revision for a user-locked block', () => {
+    const block = makeBlock({
+      id: 'assistant-update',
+      contentMd: 'Old user-locked content',
+      status: 'user_locked',
+      revision: 1,
+    });
+    const fixture = mountCaptureEditor([block]);
+    const hostUpdate = makeBlock({
+      ...block,
+      contentMd: 'Newer restored content',
+      revision: 2,
+    });
+
+    renderCaptureEditor(
+      'live',
+      true,
+      2,
+      [hostUpdate],
+      fixture.onEditBlock,
+      fixture.onLockBlock,
+    );
+
+    expect(fixture.editor.state.doc.textContent).toContain('Newer restored content');
+    expect(fixture.editor.state.doc.textContent).not.toContain('Old user-locked content');
+  });
+
   it('keeps capture edits through HydrateState and locks the edited block before syncing', async () => {
     const block = makeBlock({ id: 'capture-hydrate', contentMd: 'Typed during capture' });
     const serverBlock = makeBlock({ id: 'server-b2', contentMd: 'Before hydrate' });
@@ -447,7 +496,6 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     });
 
     const hydratedBlocks = [makeBlock({ ...block, contentMd: 'Hydrated server text' })];
-    renderCaptureEditor('edit', true, 2, hydratedBlocks, onEditBlock, onLockBlock);
     renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
     expect(editor.state.doc.textContent).toContain('Xin chao Viet');
 
