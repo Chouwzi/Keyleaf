@@ -1104,7 +1104,34 @@ impl StorageSyncEngine {
             LIMIT ?2
             "#,
         )?;
-        let rows = stmt.query_map(params![match_query, clamped_limit], |row| {
+        Self::query_search_hits(&mut stmt, params![match_query, clamped_limit])
+    }
+
+    pub fn search_task_blocks(&self, limit: usize) -> Result<Vec<SearchHit>, StorageError> {
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT nb.id, nb.lecture_id, l.course_id, l.title, c.title, nb.block_type,
+                   nb.content_md, nb.audio_start_ms, 0
+            FROM note_blocks nb
+            INNER JOIN lectures l ON l.id = nb.lecture_id
+            INNER JOIN courses c ON c.id = l.course_id
+            WHERE nb.status != 'retracted'
+              AND nb.block_type IN ('paragraph', 'bullet', 'callout')
+              AND (nb.content_md LIKE '%[ ]%' OR nb.content_md LIKE '%[x]%'
+                   OR nb.content_md LIKE '%&#91;_&#93;%')
+            ORDER BY nb.updated_at DESC, nb.id
+            LIMIT ?1
+            "#,
+        )?;
+        Self::query_search_hits(&mut stmt, params![limit])
+    }
+
+    fn query_search_hits(
+        stmt: &mut rusqlite::Statement<'_>,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<SearchHit>, StorageError> {
+        let rows = stmt.query_map(params, |row| {
             let block_type_str: String = row.get(5)?;
             let block_type = BlockType::from_db_str(&block_type_str).map_err(|err| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -1126,11 +1153,7 @@ impl StorageSyncEngine {
                 rank: row.get(8)?,
             })
         })?;
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
-        }
-        Ok(hits)
+        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
     }
 
     // ========================================================================

@@ -365,9 +365,15 @@ class RoomNotebookRepository(
 
     override suspend fun searchBlocks(query: String): List<SearchHit> {
         val ftsQuery = Fts5QueryBuilder.buildMatchQuery(query) ?: return emptyList()
+        return querySearchHits(FTS5_SEARCH_SQL, ftsQuery)
+    }
+
+    override suspend fun searchTaskBlocks(): List<SearchHit> = querySearchHits(TASK_SEARCH_SQL)
+
+    private suspend fun querySearchHits(sql: String, query: String? = null): List<SearchHit> {
         return database.useReaderConnection { connection ->
-            connection.usePrepared(FTS5_SEARCH_SQL) { stmt ->
-                stmt.bindText(1, ftsQuery)
+            connection.usePrepared(sql) { stmt ->
+                if (query != null) stmt.bindText(1, query)
                 val hits = mutableListOf<SearchHit>()
                 while (stmt.step()) {
                     val blockId = stmt.getText(0)
@@ -408,6 +414,18 @@ class RoomNotebookRepository(
 
     companion object {
         private const val MAX_CHUNK_RETRIES = 3
+        private const val TASK_SEARCH_SQL = """
+            SELECT b.id, b.lecture_id, l.course_id, l.title, c.title, b.type,
+                   b.content_md, b.audio_start_ms, 0
+            FROM blocks b
+            INNER JOIN lectures l ON l.id = b.lecture_id
+            INNER JOIN courses c ON c.id = l.course_id
+            WHERE b.status != 'retracted' AND b.type IN ('paragraph', 'bullet', 'callout')
+              AND (b.content_md LIKE '%[ ]%' OR b.content_md LIKE '%[x]%'
+                   OR b.content_md LIKE '%&#91;_&#93;%')
+            ORDER BY b.updated_at DESC, b.id
+            LIMIT 200
+        """
 
         private val FTS5_SEARCH_SQL = """
             SELECT b.id, b.lecture_id, l.course_id, l.title AS lecture_title, c.title AS course_title,

@@ -401,6 +401,11 @@ export class InMemoryHostLink implements HostLink {
         return;
       }
 
+      case 'notebook.searchTasks': {
+        this.replyOk(frame.intentId, { hits: this.store.searchTasks() });
+        return;
+      }
+
       case 'notebook.exportMarkdown': {
         this.lastExportIntentId = frame.intentId;
         const markdown = this.store.exportMarkdown(frame.payload.lectureId);

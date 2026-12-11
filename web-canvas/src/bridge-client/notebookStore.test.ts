@@ -203,7 +203,7 @@ describe('NotebookStore', () => {
     const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
     const course = store.saveCourse({ title: 'Vật lý đại cương', colorHex: '#4338CA' });
     const lecture = store.createLecture(course.id, 'Định luật Faraday');
-    const [k1, k2] = FractionalIndex.generateEvenKeys(2);
+    const [k1, k2, k3] = FractionalIndex.generateEvenKeys(3);
     store.applyBlockDeltas(lecture.id, [
       {
         type: 'insert',
@@ -228,6 +228,17 @@ describe('NotebookStore', () => {
           audioStartMs: 24_000,
         }),
       },
+      {
+        type: 'insert',
+        afterBlockId: 'v2',
+        block: makeBlock({
+          id: 'v3',
+          lectureId: lecture.id,
+          sortKey: k3,
+          type: 'paragraph',
+          contentMd: 'Review: $x+y$\n- [ ] Finish practice problems',
+        }),
+      },
     ]);
 
     const hits = store.search('dien tu');
@@ -238,6 +249,14 @@ describe('NotebookStore', () => {
     const hits2 = store.search('ĐỊNH LUẬT');
     expect(hits2.length).toBe(1);
     expect(hits2[0]?.blockId).toBe('v1');
+
+    const queryBeforeTaskSearch = store.getDocumentProjection();
+    const taskHits = store.searchTasks();
+    const queryAfterTaskSearch = store.getDocumentProjection();
+    expect(taskHits.map((hit) => hit.blockId)).toEqual(['v3']);
+    expect(taskHits[0]?.snippet).toBe('Review: $x+y$\n- [ ] Finish practice problems');
+    expect(queryAfterTaskSearch.searchQuery).toBe(queryBeforeTaskSearch.searchQuery);
+    expect(queryAfterTaskSearch.searchHits).toEqual(queryBeforeTaskSearch.searchHits);
 
     const markdown = store.exportMarkdown(lecture.id);
     expect(markdown).toContain('## Định luật cảm ứng điện từ');

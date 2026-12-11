@@ -16,6 +16,34 @@ class Fts5SearchIntegrationTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun taskSearchReturnsFullMarkdownFromEditableNoteBlocks() = runTest {
+        val db = NotebookDatabase.openInMemory()
+        try {
+            val repo = RoomNotebookRepository(db)
+            val course = repo.createCourse("Study", "#2563EB", "")
+            val lecture = repo.createLecture(course.id, "Lecture", "/data/lecture.ogg")
+            val markdown = "Introduction " + "text ".repeat(50) + "\n- [ ] Review notes\n- [X] Set deadline"
+            fun append(id: String, type: BlockType, content: String) =
+                SanitizedBlockMutation.AppendBlock(id, type, content, audioStartMs = 0L, audioEndMs = 0L)
+            val result = repo.commitLivePatchBatch(
+                lecture.id,
+                listOf(
+                    append("task", BlockType.PARAGRAPH, markdown),
+                    append("code", BlockType.CODE, "- [ ] Example"),
+                    append("retracted", BlockType.PARAGRAPH, "- [ ] Removed"),
+                    SanitizedBlockMutation.RetractBlock(targetBlockId = "retracted"),
+                ),
+                "",
+            )
+            val hit = repo.searchTaskBlocks().single()
+            assertEquals(result.idMappings.getValue("task"), hit.blockId)
+            assertEquals(markdown, hit.snippet)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun searchesVietnameseAccentedAndUnaccentedIncludingDStrokeWithBm25Ranking() = runTest {
         val db = NotebookDatabase.openInMemory()
         try {

@@ -364,6 +364,7 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             IntentOp::NotebookCreateBlock(p) => self.handle_notebook_create_block(intent_id, p),
             IntentOp::NotebookDeleteBlock(p) => self.handle_notebook_delete_block(intent_id, p),
             IntentOp::NotebookSearch(p) => self.handle_notebook_search(intent_id, &p.query),
+            IntentOp::NotebookSearchTasks(_) => self.handle_notebook_search_tasks(intent_id),
             IntentOp::NotebookExportMarkdown(p) => {
                 self.handle_notebook_export_markdown(intent_id, &p.lecture_id, p.mode)
             }
@@ -1130,6 +1131,11 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             IntentReply::ok(intent_id, Some(json!({ "query": query, "hits": hits }))),
             vec![patch],
         )
+    }
+
+    fn handle_notebook_search_tasks(&self, intent_id: String) -> (IntentReply, Vec<StatePatch>) {
+        let hits = self.storage.search_task_blocks(200).unwrap_or_default();
+        (IntentReply::ok(intent_id, Some(json!({ "hits": hits }))), Vec::new())
     }
 
     fn handle_notebook_export_markdown(

@@ -26,13 +26,33 @@ import {
   type VaultStatus,
   type WriteOnlySecrets,
 } from './hostLink';
-import type { AppSettings } from './types';
+import { TASK_BLOCK_TYPES, type AppSettings } from './types';
 
 export const NOTEBOOK_SCHEMA_VERSION = 2;
 
 const VALID_STYLES: ReadonlySet<string> = new Set(['auto', 'study', 'meeting', 'concise', 'custom']);
 const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
 const VALID_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
+
+function toSearchHit(
+  lecture: Lecture,
+  course: Course | undefined,
+  block: NoteBlock | undefined,
+  snippet: string,
+  rank: number,
+): SearchHit {
+  return {
+    blockId: block?.id ?? lecture.id,
+    lectureId: lecture.id,
+    lectureTitle: lecture.title,
+    courseId: lecture.courseId,
+    courseTitle: course?.title ?? 'Course',
+    blockType: block?.type ?? 'h1',
+    snippet,
+    audioStartMs: block?.audioStartMs ?? 0,
+    rank,
+  };
+}
 
 export interface NotebookStoredSecrets {
   apiKey: string;
@@ -996,38 +1016,35 @@ export class NotebookStore {
       for (const block of blocks) {
         if (foldVietnameseText(decodeMarkdownText(block.contentMd)).includes(q)) {
           matchedBlockInLecture = true;
-          hits.push({
-            blockId: block.id,
-            lectureId: lec.id,
-            lectureTitle: lec.title,
-            courseId: lec.courseId,
-            courseTitle: course?.title ?? 'Course',
-            blockType: block.type,
-            snippet: buildSearchSnippet(block.contentMd),
-            audioStartMs: block.audioStartMs,
-            rank: hits.length + 1,
-          });
+          hits.push(toSearchHit(lec, course, block, buildSearchSnippet(block.contentMd), hits.length + 1));
         }
       }
 
       if (titleMatched && !matchedBlockInLecture) {
-        hits.push({
-          blockId: blocks[0]?.id ?? lec.id,
-          lectureId: lec.id,
-          lectureTitle: lec.title,
-          courseId: lec.courseId,
-          courseTitle: course?.title ?? 'Course',
-          blockType: blocks[0]?.type ?? 'h1',
-          snippet: buildSearchSnippet(blocks[0]?.contentMd ?? escapeMarkdownText(lec.title)),
-          audioStartMs: blocks[0]?.audioStartMs ?? 0,
-          rank: hits.length + 1,
-        });
+        const snippet = buildSearchSnippet(blocks[0]?.contentMd ?? escapeMarkdownText(lec.title));
+        hits.push(toSearchHit(lec, course, blocks[0], snippet, hits.length + 1));
       }
     }
 
     const bounded = hits.slice(0, 40);
     this.searchHits = bounded;
     return bounded;
+  }
+
+  searchTasks(): SearchHit[] {
+    const candidates: Array<{ block: NoteBlock; lecture: Lecture; course: Course | undefined }> = [];
+    for (const lecture of this.state.lectures) {
+      const course = this.state.courses.find((candidate) => candidate.id === lecture.courseId);
+      for (const block of this.getActiveBlocks(lecture.id)) {
+        if (TASK_BLOCK_TYPES.has(block.type) && /\[[ xX]\]|&#91;[ xX]&#93;/.test(block.contentMd)) {
+          candidates.push({ block, lecture, course });
+        }
+      }
+    }
+    return candidates
+      .sort((a, b) => b.block.updatedAt - a.block.updatedAt || a.block.id.localeCompare(b.block.id))
+      .slice(0, 200)
+      .map(({ block, lecture, course }) => toSearchHit(lecture, course, block, block.contentMd, 0));
   }
 
   exportMarkdown(lectureId: string): string | null {

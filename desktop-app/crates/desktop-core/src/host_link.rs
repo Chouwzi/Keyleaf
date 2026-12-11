@@ -1692,6 +1692,10 @@ pub struct SearchPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchTasksPayload {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportMarkdownPayload {
     pub lecture_id: String,
     pub mode: ExportMode,
@@ -1805,6 +1809,7 @@ pub enum IntentOp {
     NotebookCreateBlock(CreateBlockPayload),
     NotebookDeleteBlock(DeleteBlockPayload),
     NotebookSearch(SearchPayload),
+    NotebookSearchTasks(SearchTasksPayload),
     NotebookExportMarkdown(ExportMarkdownPayload),
     NotebookSaveAnchor(SaveAnchorPayload),
     NotebookRunAssistant(RunAssistantPayload),
@@ -1840,6 +1845,7 @@ impl IntentOp {
             | Self::NotebookCreateBlock(_)
             | Self::NotebookDeleteBlock(_)
             | Self::NotebookSearch(_)
+            | Self::NotebookSearchTasks(_)
             | Self::NotebookExportMarkdown(_)
             | Self::NotebookSaveAnchor(_)
             | Self::NotebookRunAssistant(_) => HostDomain::Notebook,
@@ -1872,6 +1878,7 @@ impl IntentOp {
             Self::NotebookCreateBlock(_) => "notebook.createBlock",
             Self::NotebookDeleteBlock(_) => "notebook.deleteBlock",
             Self::NotebookSearch(_) => "notebook.search",
+            Self::NotebookSearchTasks(_) => "notebook.searchTasks",
             Self::NotebookExportMarkdown(_) => "notebook.exportMarkdown",
             Self::NotebookSaveAnchor(_) => "notebook.saveAnchor",
             Self::NotebookRunAssistant(_) => "notebook.runAssistant",
@@ -1896,6 +1903,7 @@ impl IntentOp {
         match self {
             Self::NotebookReady(_)
             | Self::NotebookSearch(_)
+            | Self::NotebookSearchTasks(_)
             | Self::CaptureRequestPermissions(_)
             | Self::PlaybackTogglePlayPause(_)
             | Self::VaultSetTheme(_)
@@ -1960,6 +1968,7 @@ impl IntentOp {
             Self::NotebookCreateBlock(p) => serde_json::to_value(p),
             Self::NotebookDeleteBlock(p) => serde_json::to_value(p),
             Self::NotebookSearch(p) => serde_json::to_value(p),
+            Self::NotebookSearchTasks(p) => serde_json::to_value(p),
             Self::NotebookExportMarkdown(p) => serde_json::to_value(p),
             Self::NotebookSaveAnchor(p) => serde_json::to_value(p),
             Self::NotebookRunAssistant(p) => serde_json::to_value(p),
@@ -2091,6 +2100,9 @@ impl<'de> Deserialize<'de> for IntentRequest {
                 serde_json::from_value(raw.payload).map_err(serde::de::Error::custom)?,
             ),
             (HostDomain::Notebook, "notebook.search") => IntentOp::NotebookSearch(
+                serde_json::from_value(raw.payload).map_err(serde::de::Error::custom)?,
+            ),
+            (HostDomain::Notebook, "notebook.searchTasks") => IntentOp::NotebookSearchTasks(
                 serde_json::from_value(raw.payload).map_err(serde::de::Error::custom)?,
             ),
             (HostDomain::Notebook, "notebook.exportMarkdown") => IntentOp::NotebookExportMarkdown(

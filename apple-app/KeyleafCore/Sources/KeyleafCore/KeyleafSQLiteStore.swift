@@ -972,36 +972,63 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
             try bindText(db, stmt, index: 1, value: matchQuery)
             try bindInt64(db, stmt, index: 2, value: clampedLimit)
 
-            var hits: [SearchHit] = []
-            while true {
-                let rc = sqlite3_step(stmt)
-                if rc == SQLITE_ROW {
-                    let typeRaw = readText(stmt, col: 5) ?? ""
-                    guard let blockType = BlockType(rawValue: typeRaw) else {
-                        throw SQLiteStoreError.validation("invalid BlockType '\(typeRaw)'")
-                    }
-                    let audioStart = max(0, sqlite3_column_int64(stmt, 7))
-                    hits.append(
-                        SearchHit(
-                            blockId: readText(stmt, col: 0) ?? "",
-                            lectureId: readText(stmt, col: 1) ?? "",
-                            courseId: readText(stmt, col: 2) ?? "",
-                            lectureTitle: readText(stmt, col: 3) ?? "",
-                            courseTitle: readText(stmt, col: 4) ?? "",
-                            blockType: blockType,
-                            snippet: readText(stmt, col: 6) ?? "",
-                            audioStartMs: UInt64(audioStart),
-                            rank: sqlite3_column_double(stmt, 8)
-                        )
-                    )
-                } else if rc == SQLITE_DONE {
-                    break
-                } else {
-                    throw lastError(db, code: rc)
-                }
-            }
-            return hits
+            return try readSearchHits(db, stmt: stmt)
         }
+    }
+
+    public func searchTaskBlocks(limit: Int = 200) throws -> [SearchHit] {
+        let clampedLimit = Int64(min(max(limit, 1), 200))
+        return try withDB { db in
+            let sql = """
+            SELECT nb.id, nb.lecture_id, l.course_id, l.title, c.title, nb.block_type,
+                   nb.content_md, nb.audio_start_ms, 0
+            FROM note_blocks nb
+            INNER JOIN lectures l ON l.id = nb.lecture_id
+            INNER JOIN courses c ON c.id = l.course_id
+            WHERE nb.status != 'retracted'
+              AND nb.block_type IN ('paragraph', 'bullet', 'callout')
+              AND (nb.content_md LIKE '%[ ]%' OR nb.content_md LIKE '%[x]%'
+                   OR nb.content_md LIKE '%&#91;_&#93;%')
+            ORDER BY nb.updated_at DESC, nb.id
+            LIMIT ?1;
+            """
+            let stmt = try prepare(db, sql: sql)
+            defer { sqlite3_finalize(stmt) }
+            try bindInt64(db, stmt, index: 1, value: clampedLimit)
+            return try readSearchHits(db, stmt: stmt)
+        }
+    }
+
+    private func readSearchHits(_ db: OpaquePointer, stmt: OpaquePointer) throws -> [SearchHit] {
+        var hits: [SearchHit] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                let typeRaw = readText(stmt, col: 5) ?? ""
+                guard let blockType = BlockType(rawValue: typeRaw) else {
+                    throw SQLiteStoreError.validation("invalid BlockType '\(typeRaw)'")
+                }
+                let audioStart = max(0, sqlite3_column_int64(stmt, 7))
+                hits.append(
+                    SearchHit(
+                        blockId: readText(stmt, col: 0) ?? "",
+                        lectureId: readText(stmt, col: 1) ?? "",
+                        courseId: readText(stmt, col: 2) ?? "",
+                        lectureTitle: readText(stmt, col: 3) ?? "",
+                        courseTitle: readText(stmt, col: 4) ?? "",
+                        blockType: blockType,
+                        snippet: readText(stmt, col: 6) ?? "",
+                        audioStartMs: UInt64(audioStart),
+                        rank: sqlite3_column_double(stmt, 8)
+                    )
+                )
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                throw lastError(db, code: rc)
+            }
+        }
+        return hits
     }
 
     // ========================================================================
