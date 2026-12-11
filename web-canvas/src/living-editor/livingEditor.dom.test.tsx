@@ -71,6 +71,48 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     ] as unknown as DOMRectList);
   });
 
+  it('dismisses the slash menu and sends insertions through the notebook callback', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const onCreateBlock = vi.fn();
+    act(() => root!.render(
+      <LivingEditor
+        lectureId="lec_1"
+        revision={1}
+        blocks={[makeBlock({ contentMd: '' })]}
+        mode="edit"
+        theme="light"
+        activePlaybackMs={null}
+        highlightedBlockId={null}
+        onSeekAudio={vi.fn()}
+        onCreateBlock={onCreateBlock}
+      />,
+    ));
+    const editorBody = container.querySelector('.tiptap')!;
+    const openMenu = () => act(() => {
+      editorBody.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    });
+    openMenu();
+    const heading = container.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+    act(() => heading.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    openMenu();
+    act(() => document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    openMenu();
+    const task = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      .find((button) => button.textContent === 'Task')!;
+    act(() => task.click());
+    expect(onCreateBlock).toHaveBeenCalledWith({
+      lectureId: 'lec_1',
+      afterBlockId: 'b1',
+      type: 'paragraph',
+      contentMd: '- [ ] Task — Owner: [name] — Due: [date]',
+    });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+  });
+
   it('hydrates only HTTP and HTTPS link marks in saved Markdown', () => {
     container = document.createElement('div');
     document.body.appendChild(container);

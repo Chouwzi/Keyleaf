@@ -1,7 +1,7 @@
 import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { EditorContent, useEditor } from '@tiptap/react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import type { AppTheme, BlockDelta, BlockType, NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
@@ -227,6 +227,7 @@ export function LivingEditor({
   onAnchorRestored,
   onSeekAudio,
   onEditBlock,
+  onCreateBlock,
   onLockBlock,
   onSaveAnchor,
   onPatchConsumed,
@@ -239,6 +240,14 @@ export function LivingEditor({
 
   const [isPinned, setIsPinned] = useState(true);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
+  const slashMenuOpenRef = useRef(false);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
+  const setSlashMenuVisible = useCallback((open: boolean) => {
+    slashMenuOpenRef.current = open;
+    setSlashMenuOpen(open);
+  }, []);
+  const canCreateBlockRef = useRef(false);
+  canCreateBlockRef.current = Boolean(lectureId && onCreateBlock);
   const lectureIdRef = useRef(lectureId);
   lectureIdRef.current = lectureId;
 
@@ -340,12 +349,14 @@ export function LivingEditor({
     editable: mode === 'edit',
     editorProps: {
       handleKeyDown: (view, event) => {
-        if (event.key === '/' && view.state.selection.empty && view.state.selection.$from.parent.textContent.length === 0) {
-          setSlashMenuOpen(true);
+        if (!view.editable) return false;
+        if (event.key === '/' && !event.isComposing && canCreateBlockRef.current &&
+          view.state.selection.empty && view.state.selection.$from.parent.textContent.length === 0) {
+          setSlashMenuVisible(true);
           event.preventDefault();
           return true;
-        } else if (slashMenuOpen && event.key === 'Escape') {
-          setSlashMenuOpen(false);
+        } else if (slashMenuOpenRef.current && event.key === 'Escape') {
+          setSlashMenuVisible(false);
           return true;
         }
         return false;
@@ -381,6 +392,17 @@ export function LivingEditor({
 
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
+
+  useEffect(() => setSlashMenuVisible(false), [lectureId, mode, setSlashMenuVisible]);
+
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const handleOutsidePointer = (event: PointerEvent) => {
+      if (!slashMenuRef.current?.contains(event.target as Node)) setSlashMenuVisible(false);
+    };
+    document.addEventListener('pointerdown', handleOutsidePointer, true);
+    return () => document.removeEventListener('pointerdown', handleOutsidePointer, true);
+  }, [slashMenuOpen, setSlashMenuVisible]);
 
   // Track active Vietnamese Telex/VNI IME composition window and flush deferred AI patches right after compositionend
   useEffect(() => {
@@ -1179,7 +1201,14 @@ export function LivingEditor({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {slashMenuOpen && editor?.isEditable ? (
-        <div role="menu" aria-label="Insert block" onKeyDown={(event) => {
+        <div ref={slashMenuRef} role="menu" aria-label="Insert block" onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            setSlashMenuVisible(false);
+            editor.commands.focus();
+            return;
+          }
           if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
           event.preventDefault();
           const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
@@ -1188,20 +1217,23 @@ export function LivingEditor({
           items[next]?.focus();
         }} className="absolute left-4 top-16 z-50 grid gap-1 rounded-xl border p-2 shadow-lg" style={{ background: 'var(--bg-rail)', borderColor: 'var(--border-hairline)' }}>
           {[
-            { label: 'Heading', node: { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Heading' }] } },
-            { label: 'Highlight box', node: { type: 'callout', attrs: { calloutKind: 'note' }, content: [{ type: 'text', text: 'Note' }] } },
-            { label: 'Table', node: { type: 'tableBlock', attrs: { markdown: '| Column | Column |\\n| --- | --- |\\n|  |  |' } } },
-            { label: 'Formula', node: { type: 'mathBlock', attrs: { latex: '' } } },
-            { label: 'Code', node: { type: 'codeBlock' } },
-            { label: 'Chart', node: { type: 'visualBlock', attrs: { kind: 'chart', source: '{"chartType":"bar","series":[]}' } } },
-          ].map(({ label, node }, index) => <button key={label} autoFocus={index === 0} type="button" role="menuitem" className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
-            editor.chain().focus().insertContent(node).run();
-            setSlashMenuOpen(false);
+            { label: 'Heading', type: 'h2' as const, contentMd: 'Heading' },
+            { label: 'Highlight box', type: 'callout' as const, contentMd: 'Note', calloutKind: 'note' as const },
+            { label: 'Table', type: 'paragraph' as const, contentMd: '| Column | Column |\n| --- | --- |\n|  |  |' },
+            { label: 'Formula', type: 'math' as const, contentMd: '' },
+            { label: 'Code', type: 'code' as const, contentMd: '', codeLang: 'plaintext' },
+            { label: 'Chart', type: 'code' as const, contentMd: '{"chartType":"bar","labels":["A","B"],"series":[{"name":"Series 1","values":[1,2]}]}', codeLang: 'chart' },
+            { label: 'Task', type: 'paragraph' as const, contentMd: '- [ ] Task — Owner: [name] — Due: [date]' },
+          ].map(({ label, ...input }, index) => <button key={label} autoFocus={index === 0} type="button" role="menuitem" className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
+            if (!lectureId || !onCreateBlock) return;
+            onCreateBlock({
+              lectureId,
+              afterBlockId: resolveSelectionBlockId(editor),
+              ...input,
+            });
+            setSlashMenuVisible(false);
+            editor.commands.focus();
           }}>{label}</button>)}
-          <button type="button" role="menuitem" className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]" onClick={() => {
-            editor.chain().focus().insertContent({ type: 'paragraph', content: [{ type: 'text', text: '- [ ] Task — Owner: [name] — Due: [date]' }] }).run();
-            setSlashMenuOpen(false);
-          }}>Task</button>
         </div>
       ) : null}
       {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}

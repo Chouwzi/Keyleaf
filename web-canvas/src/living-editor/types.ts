@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import type { PlaybackTelemetryPayload } from '../bridge-client/hostLink';
+import type { IntentPayloadForOp, PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import type { EditorAttachmentHandle, EditorProjectionSink } from '../bridge-client/projectionCore';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
 
@@ -31,6 +31,7 @@ export interface LivingEditorProps {
     contentMd: string;
     codeLang?: string | null;
   }) => void;
+  onCreateBlock?: (input: IntentPayloadForOp<'notebook.createBlock'>) => void;
   onLockBlock?: (lectureId: string, blockId: string) => void;
   onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
   onPatchConsumed?: (revision: number) => void;
