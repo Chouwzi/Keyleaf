@@ -225,6 +225,180 @@ fn build_wav_header(data_bytes: u32) -> [u8; WAV_HEADER_BYTES] {
     header
 }
 
+fn validate_wav_header(header: &[u8; WAV_HEADER_BYTES]) -> Result<(u32, u32), AudioIoError> {
+    let expected_block_align: u16 = WAV_CHANNELS * (WAV_BITS_PER_SAMPLE / 8);
+    let valid = &header[0..4] == b"RIFF"
+        && &header[8..12] == b"WAVE"
+        && &header[12..16] == b"fmt "
+        && u32::from_le_bytes([header[16], header[17], header[18], header[19]]) == 16
+        && u16::from_le_bytes([header[20], header[21]]) == 1
+        && u16::from_le_bytes([header[22], header[23]]) == WAV_CHANNELS
+        && u32::from_le_bytes([header[24], header[25], header[26], header[27]])
+            == WAV_SAMPLE_RATE_HZ
+        && u32::from_le_bytes([header[28], header[29], header[30], header[31]]) == WAV_BYTE_RATE
+        && u16::from_le_bytes([header[32], header[33]]) == expected_block_align
+        && u16::from_le_bytes([header[34], header[35]]) == WAV_BITS_PER_SAMPLE
+        && &header[36..40] == b"data";
+
+    if !valid {
+        return Err(AudioIoError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing file is not a valid 16 kHz mono PCM16 WAV",
+        )));
+    }
+
+    let header_riff_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let header_data_bytes = u32::from_le_bytes([header[40], header[41], header[42], header[43]]);
+    Ok((header_riff_size, header_data_bytes))
+}
+
+#[cfg(unix)]
+fn is_single_link_matching_inode(opened: (u64, u64, u64), post_dev_ino: (u64, u64)) -> bool {
+    let (nlink, opened_dev, opened_ino) = opened;
+    nlink == 1 && (opened_dev, opened_ino) == post_dev_ino
+}
+
+fn open_file_nofollow(path: &Path, create_new: bool, write: bool) -> Result<File, AudioIoError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if write {
+        opts.write(true);
+    }
+    if create_new {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if create_new {
+            opts.mode(0o600);
+        }
+        if let Some(flags) = unix_nofollow_flag() {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_FLAG_OPEN_REPARSE_POINT` (0x0020_0000): opens any symlink/reparse point itself
+        // instead of following it so post-open metadata verification rejects TOCTOU swaps.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path).map_err(AudioIoError::Io)
+}
+
+fn verify_contained_regular_file(
+    canonical_dir: &Path,
+    candidate: &Path,
+    file: &File,
+) -> Result<(PathBuf, fs::Metadata), AudioIoError> {
+    let opened_meta = file.metadata()?;
+    if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.file_type().is_file() {
+        return Err(AudioIoError::PathContainmentViolation);
+    }
+
+    let post_meta = fs::symlink_metadata(candidate)?;
+    if is_symlink_or_reparse_point(&post_meta) || !post_meta.file_type().is_file() {
+        return Err(AudioIoError::PathContainmentViolation);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !is_single_link_matching_inode(
+            (opened_meta.nlink(), opened_meta.dev(), opened_meta.ino()),
+            (post_meta.dev(), post_meta.ino()),
+        ) {
+            return Err(AudioIoError::PathContainmentViolation);
+        }
+    }
+
+    let canonical_file = fs::canonicalize(candidate)?;
+    if canonical_file.parent() != Some(canonical_dir) || !canonical_file.starts_with(canonical_dir)
+    {
+        return Err(AudioIoError::PathContainmentViolation);
+    }
+
+    Ok((canonical_file, opened_meta))
+}
+
+fn write_wav_header_sizes(file: &mut File, data_bytes: u32) -> Result<(), AudioIoError> {
+    let riff_size = data_bytes
+        .checked_add(36)
+        .ok_or(AudioIoError::MaxSizeExceeded {
+            max_bytes: MAX_WAV_DATA_BYTES,
+        })?;
+    let end_pos = (WAV_HEADER_BYTES as u64) + u64::from(data_bytes);
+    let write_result: io::Result<()> = (|| {
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&riff_size.to_le_bytes())?;
+        file.seek(SeekFrom::Start(40))?;
+        file.write_all(&data_bytes.to_le_bytes())?;
+        file.seek(SeekFrom::Start(end_pos))?;
+        file.flush()?;
+        file.sync_data()
+    })();
+    if let Err(err) = write_result {
+        let _ = file.seek(SeekFrom::Start(end_pos));
+        return Err(AudioIoError::Io(err));
+    }
+    Ok(())
+}
+
+fn recover_existing_wav_header(file: &mut File, max_data_bytes: u32) -> Result<u32, AudioIoError> {
+    let file_len = file.metadata()?.len();
+    if file_len < WAV_HEADER_BYTES as u64 {
+        return Err(AudioIoError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing WAV file is shorter than 44-byte header",
+        )));
+    }
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; WAV_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    let (header_riff_size, header_data_bytes) = validate_wav_header(&header)?;
+    if header_data_bytes.checked_add(36) != Some(header_riff_size) {
+        return Err(AudioIoError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing WAV contains non-canonical RIFF chunks",
+        )));
+    }
+
+    let raw_payload_u64 = file_len - (WAV_HEADER_BYTES as u64);
+    let aligned_payload_u64 = raw_payload_u64 & !1;
+    if aligned_payload_u64 > u64::from(max_data_bytes) {
+        return Err(AudioIoError::MaxSizeExceeded {
+            max_bytes: max_data_bytes,
+        });
+    }
+
+    let recovered_data_bytes = aligned_payload_u64 as u32;
+    let expected_riff_size =
+        recovered_data_bytes
+            .checked_add(36)
+            .ok_or(AudioIoError::MaxSizeExceeded {
+                max_bytes: max_data_bytes,
+            })?;
+    let end_pos = (WAV_HEADER_BYTES as u64) + u64::from(recovered_data_bytes);
+
+    let needs_truncate = raw_payload_u64 != aligned_payload_u64;
+    let needs_header_update =
+        header_data_bytes != recovered_data_bytes || header_riff_size != expected_riff_size;
+
+    if needs_truncate {
+        file.set_len(end_pos)?;
+    }
+    if needs_truncate || needs_header_update {
+        write_wav_header_sizes(file, recovered_data_bytes)?;
+    } else {
+        file.seek(SeekFrom::Start(end_pos))?;
+    }
+
+    Ok(recovered_data_bytes)
+}
+
 fn f32_to_pcm16(sample: f32) -> i16 {
     if !sample.is_finite() {
         return 0;
@@ -284,6 +458,116 @@ impl WavFileRecorder {
         Self::create_with_max_data_bytes(audio_dir, filename, MAX_WAV_DATA_BYTES)
     }
 
+    /// Recovers and returns the duration in milliseconds of an existing canonical 16 kHz mono
+    /// PCM16 `.wav` file without creating a new file when none exists yet.
+    ///
+    /// Repairs unsynced RIFF headers or odd trailing bytes from crash-interrupted writes so the
+    /// finalized file remains playable even when finished directly from Idle.
+    pub fn recover_existing_duration_ms(
+        audio_dir: &Path,
+        filename: &str,
+    ) -> Result<Option<u64>, AudioIoError> {
+        Self::recover_existing_duration_ms_with_max_data_bytes(
+            audio_dir,
+            filename,
+            MAX_WAV_DATA_BYTES,
+        )
+    }
+
+    pub fn recover_existing_duration_ms_with_max_data_bytes(
+        audio_dir: &Path,
+        filename: &str,
+        max_data_bytes: u32,
+    ) -> Result<Option<u64>, AudioIoError> {
+        validate_safe_audio_filename(filename, &["wav"])?;
+        let canonical_dir = validate_and_canonicalize_dir(audio_dir)?;
+        let candidate = canonical_dir.join(filename);
+        let effective_max = max_data_bytes.min(MAX_WAV_DATA_BYTES);
+
+        let existing_meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(AudioIoError::Io(err)),
+        };
+
+        if is_symlink_or_reparse_point(&existing_meta) || !existing_meta.file_type().is_file() {
+            return Err(AudioIoError::PathContainmentViolation);
+        }
+
+        let mut file = open_file_nofollow(&candidate, false, true)?;
+        let _ = verify_contained_regular_file(&canonical_dir, &candidate, &file)?;
+        let recovered_data_bytes = recover_existing_wav_header(&mut file, effective_max)?;
+        let samples = u64::from(recovered_data_bytes) / 2;
+        Ok(Some((samples * 1_000) / u64::from(WAV_SAMPLE_RATE_HZ)))
+    }
+
+    /// Opens an existing canonical 16 kHz mono PCM16 `.wav` file in crash-safe append mode,
+    /// or creates a brand-new `.wav` file when it does not exist yet.
+    pub fn open_or_create(audio_dir: &Path, filename: &str) -> Result<Self, AudioIoError> {
+        Self::open_or_create_with_max_data_bytes(audio_dir, filename, MAX_WAV_DATA_BYTES)
+    }
+
+    fn from_opened_file(
+        file: File,
+        path: PathBuf,
+        filename: &str,
+        data_bytes: u32,
+        max_data_bytes: u32,
+        sync_count: u64,
+    ) -> Self {
+        Self {
+            file,
+            path,
+            filename: filename.to_string(),
+            data_bytes,
+            max_data_bytes,
+            unsynced_bytes: 0,
+            last_sync: Instant::now(),
+            sync_count,
+            finalized: false,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Opens an existing `.wav` file in crash-safe append mode (recovering unsynced headers and
+    /// any odd trailing byte from torn writes) or creates a new `.wav` file, enforcing a combined
+    /// payload ceiling (`<= MAX_WAV_DATA_BYTES`).
+    pub fn open_or_create_with_max_data_bytes(
+        audio_dir: &Path,
+        filename: &str,
+        max_data_bytes: u32,
+    ) -> Result<Self, AudioIoError> {
+        validate_safe_audio_filename(filename, &["wav"])?;
+        let canonical_dir = validate_and_canonicalize_dir(audio_dir)?;
+        let candidate = canonical_dir.join(filename);
+        let effective_max = max_data_bytes.min(MAX_WAV_DATA_BYTES);
+
+        let existing_meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Self::create_with_max_data_bytes(audio_dir, filename, max_data_bytes);
+            }
+            Err(err) => return Err(AudioIoError::Io(err)),
+        };
+
+        if is_symlink_or_reparse_point(&existing_meta) || !existing_meta.file_type().is_file() {
+            return Err(AudioIoError::PathContainmentViolation);
+        }
+
+        let mut file = open_file_nofollow(&candidate, false, true)?;
+        let (canonical_file, _) = verify_contained_regular_file(&canonical_dir, &candidate, &file)?;
+        let recovered_data_bytes = recover_existing_wav_header(&mut file, effective_max)?;
+
+        Ok(Self::from_opened_file(
+            file,
+            canonical_file,
+            filename,
+            recovered_data_bytes,
+            effective_max,
+            0,
+        ))
+    }
+
     /// Creates a brand-new `.wav` file with a custom payload ceiling (`<= MAX_WAV_DATA_BYTES`).
     pub fn create_with_max_data_bytes(
         audio_dir: &Path,
@@ -304,46 +588,22 @@ impl WavFileRecorder {
             )));
         }
 
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            if let Some(flags) = unix_nofollow_flag() {
-                opts.custom_flags(flags);
-            }
-        }
-
-        let mut file = opts.open(&candidate)?;
-        let created_meta = fs::symlink_metadata(&candidate)?;
-        if is_symlink_or_reparse_point(&created_meta) || !created_meta.file_type().is_file() {
-            return Err(AudioIoError::PathContainmentViolation);
-        }
-        let canonical_file = fs::canonicalize(&candidate)?;
-        if canonical_file.parent() != Some(canonical_dir.as_path())
-            || !canonical_file.starts_with(&canonical_dir)
-        {
-            return Err(AudioIoError::PathContainmentViolation);
-        }
+        let mut file = open_file_nofollow(&candidate, true, true)?;
+        let (canonical_file, _) = verify_contained_regular_file(&canonical_dir, &candidate, &file)?;
 
         let header = build_wav_header(0);
         file.write_all(&header)?;
         file.flush()?;
         file.sync_data()?;
 
-        Ok(Self {
+        Ok(Self::from_opened_file(
             file,
-            path: canonical_file,
-            filename: filename.to_string(),
-            data_bytes: 0,
-            max_data_bytes: max_data_bytes.min(MAX_WAV_DATA_BYTES),
-            unsynced_bytes: 0,
-            last_sync: Instant::now(),
-            sync_count: 1,
-            finalized: false,
-            scratch: Vec::new(),
-        })
+            canonical_file,
+            filename,
+            0,
+            max_data_bytes.min(MAX_WAV_DATA_BYTES),
+            1,
+        ))
     }
 
     pub fn path(&self) -> &Path {
@@ -452,26 +712,12 @@ impl WavFileRecorder {
     /// Updates RIFF/data lengths in the WAV header and calls `File::sync_data()`.
     /// Restores the write cursor to the end of valid audio data even on partial I/O failure.
     pub fn flush_and_sync(&mut self) -> Result<(), AudioIoError> {
-        let riff_size = self
-            .data_bytes
-            .checked_add(36)
-            .ok_or(AudioIoError::MaxSizeExceeded {
+        if self.data_bytes.checked_add(36).is_none() {
+            return Err(AudioIoError::MaxSizeExceeded {
                 max_bytes: self.max_data_bytes,
-            })?;
-        let end_pos = (WAV_HEADER_BYTES as u64) + u64::from(self.data_bytes);
-        let write_result: io::Result<()> = (|| {
-            self.file.seek(SeekFrom::Start(4))?;
-            self.file.write_all(&riff_size.to_le_bytes())?;
-            self.file.seek(SeekFrom::Start(40))?;
-            self.file.write_all(&self.data_bytes.to_le_bytes())?;
-            self.file.seek(SeekFrom::Start(end_pos))?;
-            self.file.flush()?;
-            self.file.sync_data()
-        })();
-        if let Err(err) = write_result {
-            let _ = self.file.seek(SeekFrom::Start(end_pos));
-            return Err(AudioIoError::Io(err));
+            });
         }
+        write_wav_header_sizes(&mut self.file, self.data_bytes)?;
         self.unsynced_bytes = 0;
         self.last_sync = Instant::now();
         self.sync_count = self.sync_count.saturating_add(1);
@@ -1005,20 +1251,9 @@ fn handle_client_connection(mut stream: TcpStream, shared: &ServerShared) {
         return;
     }
 
-    let Ok(canonical_file) = fs::canonicalize(&candidate) else {
-        let _ = write_simple_status(&mut stream, "403 Forbidden", None);
-        return;
-    };
-    if canonical_file.parent() != Some(shared.canonical_audio_dir.as_path())
-        || !canonical_file.starts_with(&shared.canonical_audio_dir)
-    {
-        let _ = write_simple_status(&mut stream, "403 Forbidden", None);
-        return;
-    }
-
     let mut file = match open_regular_file_nofollow(&candidate) {
         Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+        Err(AudioIoError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
             let _ = write_simple_status(&mut stream, "404 Not Found", None);
             return;
         }
@@ -1028,14 +1263,12 @@ fn handle_client_connection(mut stream: TcpStream, shared: &ServerShared) {
         }
     };
 
-    let Ok(opened_meta) = file.metadata() else {
+    let Ok((_, opened_meta)) =
+        verify_contained_regular_file(&shared.canonical_audio_dir, &candidate, &file)
+    else {
         let _ = write_simple_status(&mut stream, "403 Forbidden", None);
         return;
     };
-    if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.file_type().is_file() {
-        let _ = write_simple_status(&mut stream, "403 Forbidden", None);
-        return;
-    }
 
     let file_len = opened_meta.len();
     if file_len > shared.max_file_bytes {
@@ -1144,25 +1377,8 @@ const fn unix_nofollow_flag() -> Option<i32> {
     }
 }
 
-fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(flags) = unix_nofollow_flag() {
-            opts.custom_flags(flags);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // `FILE_FLAG_OPEN_REPARSE_POINT` (0x0020_0000): opens any symlink/reparse point itself
-        // instead of following it so the post-open `file.metadata()` check rejects TOCTOU swaps.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    opts.open(path)
+fn open_regular_file_nofollow(path: &Path) -> Result<File, AudioIoError> {
+    open_file_nofollow(path, false, false)
 }
 
 fn stream_file_bytes(
@@ -1648,5 +1864,329 @@ mod tests {
         assert!(!constant_time_eq(b"abcdef", b"abcde"));
         assert!(!constant_time_eq(b"abcdef", b"abcdefg"));
         assert!(!constant_time_eq(b"abcdef", b""));
+    }
+
+    #[test]
+    fn wav_recorder_open_or_create_creates_new_and_appends_to_finalized_wav() {
+        let dir = TempDirGuard::new("wav_append");
+
+        // Missing file -> creates new WAV
+        let mut rec1 = WavFileRecorder::open_or_create(&dir.path, "lecture_resume.wav")
+            .expect("create when missing");
+        assert_eq!(rec1.data_bytes(), 0);
+        let part1: [i16; 4] = [100, -200, 300, -400];
+        rec1.append_pcm16_samples(&part1).expect("append part 1");
+        let summary1 = rec1.finalize().expect("finalize part 1");
+        assert_eq!(summary1.data_bytes, 8);
+        assert_eq!(summary1.sample_count, 4);
+        assert_eq!(summary1.total_bytes, 52);
+
+        // Existing finalized WAV -> opens in append mode preserving prior samples
+        let mut rec2 = WavFileRecorder::open_or_create(&dir.path, "lecture_resume.wav")
+            .expect("reopen finalized wav");
+        assert_eq!(rec2.data_bytes(), 8);
+        let part2: [i16; 3] = [500, -600, 700];
+        rec2.append_pcm16_samples(&part2).expect("append part 2");
+        let summary2 = rec2.finalize().expect("finalize part 2");
+        assert_eq!(summary2.data_bytes, 14);
+        assert_eq!(summary2.sample_count, 7);
+        assert_eq!(summary2.total_bytes, 58);
+
+        let bytes = fs::read(&summary2.path).expect("read combined wav");
+        assert_eq!(bytes.len(), WAV_HEADER_BYTES + 14);
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 14 + 36);
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 14);
+
+        let decoded: Vec<i16> = bytes[WAV_HEADER_BYTES..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        assert_eq!(decoded, vec![100, -200, 300, -400, 500, -600, 700]);
+    }
+
+    #[test]
+    fn wav_recorder_open_or_create_recovers_unsynced_and_odd_byte_truncated_wav() {
+        let dir = TempDirGuard::new("wav_recover");
+        let wav_path = dir.path.join("crashed.wav");
+
+        // Simulate crash before header update with 6 valid PCM16 samples (12 bytes) + 1 stray odd byte
+        let mut raw = build_wav_header(0).to_vec();
+        let prior_samples: [i16; 6] = [11, -22, 33, -44, 55, -66];
+        for s in prior_samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        raw.push(0xAA); // stray incomplete half-sample byte from torn write
+        fs::write(&wav_path, &raw).expect("write crashed wav");
+
+        let mut rec =
+            WavFileRecorder::open_or_create(&dir.path, "crashed.wav").expect("recover crashed wav");
+        assert_eq!(rec.data_bytes(), 12);
+        rec.append_pcm16_samples(&[77, -88])
+            .expect("append after recovery");
+        let summary = rec.finalize().expect("finalize recovered");
+        assert_eq!(summary.data_bytes, 16);
+        assert_eq!(summary.sample_count, 8);
+        assert_eq!(summary.total_bytes, 60);
+
+        let bytes = fs::read(&wav_path).expect("read recovered wav");
+        assert_eq!(bytes.len(), 60);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 16 + 36);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 16);
+        let decoded: Vec<i16> = bytes[WAV_HEADER_BYTES..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        assert_eq!(decoded, vec![11, -22, 33, -44, 55, -66, 77, -88]);
+
+        // Also recover when header claims MORE bytes than file length (truncated file)
+        let trunc_path = dir.path.join("truncated.wav");
+        let mut trunc = build_wav_header(1_000).to_vec();
+        for s in [1_i16, 2, 3] {
+            trunc.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&trunc_path, &trunc).expect("write truncated wav");
+
+        let mut rec_trunc = WavFileRecorder::open_or_create(&dir.path, "truncated.wav")
+            .expect("recover truncated wav");
+        assert_eq!(rec_trunc.data_bytes(), 6);
+        rec_trunc.append_pcm16_samples(&[4]).expect("append");
+        let sum_trunc = rec_trunc.finalize().expect("finalize");
+        assert_eq!(sum_trunc.data_bytes, 8);
+        assert_eq!(sum_trunc.sample_count, 4);
+    }
+
+    #[test]
+    fn wav_recorder_open_or_create_rejects_symlinks_traversal_and_corrupted_headers() {
+        let dir = TempDirGuard::new("wav_open_sec");
+
+        for bad_name in ["../escape.wav", "sub/a.wav", "CON.wav", "a.ogg", ""] {
+            assert!(
+                matches!(
+                    WavFileRecorder::open_or_create(&dir.path, bad_name),
+                    Err(AudioIoError::InvalidFilename)
+                ),
+                "expected InvalidFilename for '{bad_name}'"
+            );
+        }
+
+        // Directory masquerading as .wav -> PathContainmentViolation
+        fs::create_dir_all(dir.path.join("dir_as.wav")).expect("mkdir");
+        assert!(matches!(
+            WavFileRecorder::open_or_create(&dir.path, "dir_as.wav"),
+            Err(AudioIoError::PathContainmentViolation)
+        ));
+
+        // Truncated below 44 bytes -> InvalidData
+        fs::write(dir.path.join("short.wav"), b"RIFF1234").expect("write short");
+        match WavFileRecorder::open_or_create(&dir.path, "short.wav") {
+            Err(AudioIoError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData for short file, got {other:?}"),
+        }
+
+        // Non-WAV garbage -> InvalidData
+        fs::write(dir.path.join("garbage.wav"), vec![0xFFu8; 64]).expect("write garbage");
+        match WavFileRecorder::open_or_create(&dir.path, "garbage.wav") {
+            Err(AudioIoError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData for garbage, got {other:?}"),
+        }
+
+        // Wrong format fields (wrong sample rate, stereo, float32 format, bad data tag) -> InvalidData
+        let mut wrong_rate = build_wav_header(0);
+        wrong_rate[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        fs::write(dir.path.join("wrong_rate.wav"), wrong_rate).expect("write wrong_rate");
+        assert!(matches!(
+            WavFileRecorder::open_or_create(&dir.path, "wrong_rate.wav"),
+            Err(AudioIoError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let mut wrong_channels = build_wav_header(0);
+        wrong_channels[22..24].copy_from_slice(&2u16.to_le_bytes());
+        fs::write(dir.path.join("wrong_ch.wav"), wrong_channels).expect("write wrong_ch");
+        assert!(matches!(
+            WavFileRecorder::open_or_create(&dir.path, "wrong_ch.wav"),
+            Err(AudioIoError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let mut wrong_fmt = build_wav_header(0);
+        wrong_fmt[20..22].copy_from_slice(&3u16.to_le_bytes());
+        fs::write(dir.path.join("wrong_fmt.wav"), wrong_fmt).expect("write wrong_fmt");
+        assert!(matches!(
+            WavFileRecorder::open_or_create(&dir.path, "wrong_fmt.wav"),
+            Err(AudioIoError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let mut wrong_data_tag = build_wav_header(0);
+        wrong_data_tag[36..40].copy_from_slice(b"LIST");
+        fs::write(dir.path.join("wrong_tag.wav"), wrong_data_tag).expect("write wrong_tag");
+        assert!(matches!(
+            WavFileRecorder::open_or_create(&dir.path, "wrong_tag.wav"),
+            Err(AudioIoError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // Symlink rejected when OS permits creating symlinks
+        let outside = TempDirGuard::new("wav_open_sym_outside");
+        let target = outside.path.join("outside.wav");
+        fs::write(&target, build_wav_header(0)).expect("write outside wav");
+        let link = dir.path.join("sym_open.wav");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&target, &link);
+        if link_res.is_ok() {
+            assert!(matches!(
+                WavFileRecorder::open_or_create(&dir.path, "sym_open.wav"),
+                Err(AudioIoError::PathContainmentViolation)
+            ));
+        }
+    }
+
+    #[test]
+    fn wav_recorder_open_or_create_enforces_combined_max_data_bytes() {
+        let dir = TempDirGuard::new("wav_open_cap");
+
+        let mut rec1 =
+            WavFileRecorder::open_or_create_with_max_data_bytes(&dir.path, "cap.wav", 12)
+                .expect("create capped");
+        rec1.append_pcm16_samples(&[1, 2, 3, 4]).expect("append 8B");
+        let _ = rec1.finalize().expect("finalize");
+
+        // Reopen with cap 12: 4 more bytes fit, next 2 bytes exceed cap
+        let mut rec2 =
+            WavFileRecorder::open_or_create_with_max_data_bytes(&dir.path, "cap.wav", 12)
+                .expect("reopen capped");
+        assert_eq!(rec2.data_bytes(), 8);
+        rec2.append_pcm16_samples(&[5, 6]).expect("fit 12B total");
+        assert!(matches!(
+            rec2.append_pcm16_samples(&[7]),
+            Err(AudioIoError::MaxSizeExceeded { max_bytes: 12 })
+        ));
+        let sum2 = rec2.finalize().expect("finalize");
+        assert_eq!(sum2.data_bytes, 12);
+
+        // Existing 12B WAV opened with smaller cap (8B) fails closed immediately
+        assert!(matches!(
+            WavFileRecorder::open_or_create_with_max_data_bytes(&dir.path, "cap.wav", 8),
+            Err(AudioIoError::MaxSizeExceeded { max_bytes: 8 })
+        ));
+    }
+
+    #[test]
+    fn wav_recorder_open_or_create_rejects_trailing_list_riff_chunk_fail_closed() {
+        let dir = TempDirGuard::new("wav_list_chunk");
+        let wav_path = dir.path.join("with_list.wav");
+
+        // Multi-chunk WAV: 8 bytes PCM data + 20-byte trailing LIST/INFO metadata chunk
+        let list_chunk = b"LIST\x0c\x00\x00\x00INFOINAM\x04\x00\x00\x00test";
+        assert_eq!(list_chunk.len(), 24);
+        let mut raw = build_wav_header(8).to_vec();
+        let combined_riff_size = 36u32 + 8 + (list_chunk.len() as u32);
+        raw[4..8].copy_from_slice(&combined_riff_size.to_le_bytes());
+        for s in [10_i16, -20, 30, -40] {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        raw.extend_from_slice(list_chunk);
+        fs::write(&wav_path, &raw).expect("write multi-chunk wav");
+
+        match WavFileRecorder::open_or_create(&dir.path, "with_list.wav") {
+            Err(AudioIoError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData for trailing LIST chunk, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&wav_path).expect("read original"),
+            raw,
+            "rejected multi-chunk WAV must remain untouched on disk"
+        );
+    }
+
+    #[test]
+    fn wav_recorder_recover_existing_duration_ms_handles_missing_torn_and_unsafe_paths() {
+        let dir = TempDirGuard::new("wav_recover_dur");
+
+        // Missing file returns Ok(None) WITHOUT creating any file on disk
+        assert_eq!(
+            WavFileRecorder::recover_existing_duration_ms(&dir.path, "missing.wav")
+                .expect("missing ok"),
+            None
+        );
+        assert!(!dir.path.join("missing.wav").exists());
+
+        // Existing WAV with torn header (size=0) + odd trailing byte is repaired and reports exact duration
+        let mut rec = WavFileRecorder::create(&dir.path, "torn.wav").expect("create");
+        rec.append_pcm16_samples(&vec![100_i16; 16_000])
+            .expect("write 1s");
+        let wav_path = rec.finalize().expect("finalize").path;
+        let mut raw = fs::read(&wav_path).expect("read");
+        raw[4..8].copy_from_slice(&36u32.to_le_bytes());
+        raw[40..44].copy_from_slice(&0u32.to_le_bytes());
+        raw.push(0xAA);
+        fs::write(&wav_path, raw).expect("corrupt header");
+
+        let recovered = WavFileRecorder::recover_existing_duration_ms(&dir.path, "torn.wav")
+            .expect("recover torn wav");
+        assert_eq!(recovered, Some(1_000));
+        let repaired = fs::read(&wav_path).expect("read repaired");
+        assert_eq!(repaired.len(), 44 + 32_000);
+        assert_eq!(&repaired[40..44], &32_000u32.to_le_bytes());
+
+        // Path traversal fails closed
+        assert!(WavFileRecorder::recover_existing_duration_ms(&dir.path, "../escape.wav").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wav_recorder_open_or_create_and_server_reject_hardlinked_wav_target() {
+        // Pure Unix hardlink + TOCTOU (dev, ino) containment predicate always runs on all Unixes
+        assert!(is_single_link_matching_inode((1, 42, 100), (42, 100)));
+        assert!(!is_single_link_matching_inode((2, 42, 100), (42, 100)));
+        assert!(!is_single_link_matching_inode((0, 42, 100), (42, 100)));
+        assert!(!is_single_link_matching_inode((1, 42, 100), (42, 101)));
+        assert!(!is_single_link_matching_inode((1, 42, 100), (43, 100)));
+
+        let dir = TempDirGuard::new("wav_hardlink");
+        let outside = TempDirGuard::new("wav_hardlink_outside");
+        let target = outside.path.join("outside_target.wav");
+
+        let mut raw = build_wav_header(8).to_vec();
+        for s in [1_i16, 2, 3, 4] {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&target, &raw).expect("write outside wav");
+
+        let hardlink = dir.path.join("hardlinked.wav");
+        if let Err(err) = fs::hard_link(&target, &hardlink) {
+            assert!(
+                cfg!(target_os = "android") && err.kind() == io::ErrorKind::PermissionDenied,
+                "unexpected hard_link failure on Unix: {err}"
+            );
+            return;
+        }
+
+        assert!(matches!(
+            WavFileRecorder::open_or_create(&dir.path, "hardlinked.wav"),
+            Err(AudioIoError::PathContainmentViolation)
+        ));
+        assert_eq!(
+            fs::read(&target).expect("read target"),
+            raw,
+            "hardlinked target outside audio_dir must remain untouched"
+        );
+
+        let server = LoopbackAudioServer::start(&dir.path).expect("start server");
+        let req_path = server.path_for_file("hardlinked.wav").expect("path");
+        let host = format!("127.0.0.1:{}", server.port());
+        let (h, b) = send_raw_http(
+            server.addr(),
+            &format!("GET {req_path} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        assert!(h.starts_with("HTTP/1.1 403 Forbidden\r\n"), "got: {h}");
+        assert!(b.is_empty());
+        server.shutdown();
     }
 }

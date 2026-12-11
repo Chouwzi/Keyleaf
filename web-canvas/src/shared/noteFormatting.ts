@@ -1,4 +1,4 @@
-import { buildWordDocument, type WordSection } from './wordDocument';
+import { buildWordDocument, type WordListItem, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
 import { decodeMarkdownText } from './markdownText';
 
@@ -2028,6 +2028,76 @@ export function formatLecturePrintableHtml(
   ].join('\n');
 }
 
+function collectWordListItems(
+  tree: ParsedListTree,
+  depth: number,
+  out: WordListItem[],
+  nextOrderedSubKey: () => string,
+  listKey?: string,
+  start?: number,
+): void {
+  const ordered = tree.kind === 'numbered';
+  for (const item of tree.items) {
+    const cleanText = stripInlineFormatting(item.text).trim();
+    if (cleanText) {
+      out.push({
+        text: cleanText,
+        level: depth,
+        ordered,
+        ...(listKey ? { listKey } : {}),
+        ...(start !== undefined && start > 1 ? { start } : {}),
+      });
+    }
+    for (const child of item.children) {
+      if (child.kind === 'numbered') {
+        const childStart =
+          child.explicitStart !== null && child.explicitStart > 1 ? child.explicitStart : 1;
+        collectWordListItems(
+          child,
+          depth + 1,
+          out,
+          nextOrderedSubKey,
+          nextOrderedSubKey(),
+          childStart,
+        );
+      } else {
+        collectWordListItems(child, depth + 1, out, nextOrderedSubKey);
+      }
+    }
+  }
+}
+
+function buildDocxListSection(
+  raw: string,
+  ordered: boolean,
+  prevWasNumbered: boolean,
+  runningNumber: number,
+  nextOrderedSubKey: () => string,
+): {
+  section: Extract<WordSection, { kind: 'list' }>;
+  nextRunningNumber: number;
+  hasTopLevel: boolean;
+} | null {
+  const tree = parseMarkdownListTree(raw, ordered ? 'numbered' : 'bullet');
+  const start = ordered
+    ? resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart)
+    : 1;
+  const items: WordListItem[] = [];
+  collectWordListItems(tree, 0, items, nextOrderedSubKey);
+  if (items.length === 0) return null;
+  const topLevelCount = items.reduce((count, item) => count + (item.level === 0 ? 1 : 0), 0);
+  return {
+    section: {
+      kind: 'list',
+      ordered,
+      ...(ordered && start > 1 ? { start } : {}),
+      items,
+    },
+    nextRunningNumber: start + topLevelCount,
+    hasTopLevel: topLevelCount > 0,
+  };
+}
+
 export function formatLectureDocx(
   lecture: Lecture,
   blocks: readonly NoteBlock[],
@@ -2036,12 +2106,20 @@ export function formatLectureDocx(
   const opts = resolveExportOptions(options);
   const sections: WordSection[] = [{ kind: 'heading', level: 1, text: lecture.title }];
   const moments: NoteBlock[] = [];
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+  let subListSeq = 0;
+  const nextOrderedSubKey = () => `ol:${++subListSeq}`;
 
   for (const block of blocks) {
     if (block.status === 'retracted' || (block.type === 'callout' && !opts.includeCallouts)) continue;
     if (block.type === 'audio_bookmark') {
       if (opts.includeAudioMoments) moments.push(block);
       continue;
+    }
+    if (block.type !== 'numbered') {
+      prevWasNumbered = false;
+      runningNumber = 1;
     }
     if (block.type === 'divider') continue;
 
@@ -2053,19 +2131,22 @@ export function formatLectureDocx(
       case 'h2':
       case 'h3': {
         const level = block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3;
-        const heading = text.replace(/^\s*#{1,6}\s+/, '').trim();
-        sections.push({ kind: 'heading', level, text: timestamp ? `${heading} · ${timestamp}` : heading });
+        const heading = stripInlineFormatting(stripLeadingHeadingHashes(raw));
+        const headingText = [heading, timestamp].filter(Boolean).join(' · ');
+        if (headingText) sections.push({ kind: 'heading', level, text: headingText });
         break;
       }
       case 'bullet':
       case 'numbered': {
-        const items = raw.split(/\r?\n/).map((line) => ({
-          text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '')).trim(),
-          level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
-        })).filter((item) => item.text);
-        if (items.length === 0) break;
+        const ordered = block.type === 'numbered';
+        const built = buildDocxListSection(raw, ordered, prevWasNumbered, runningNumber, nextOrderedSubKey);
+        if (!built) break;
         if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
-        sections.push({ kind: 'list', ordered: block.type === 'numbered', items });
+        sections.push(built.section);
+        if (ordered && built.hasTopLevel) {
+          runningNumber = built.nextRunningNumber;
+          prevWasNumbered = true;
+        }
         break;
       }
       case 'math': {
