@@ -29,6 +29,8 @@ class Fts5SearchIntegrationTest {
                 lecture.id,
                 listOf(
                     append("task", BlockType.PARAGRAPH, markdown),
+                    append("false-positive-numeric", BlockType.PARAGRAPH, "Escaped marker &#91;1&#93; is not a task"),
+                    append("false-positive-letter", BlockType.PARAGRAPH, "Escaped marker &#91;a&#93; is not a task"),
                     append("code", BlockType.CODE, "- [ ] Example"),
                     append("retracted", BlockType.PARAGRAPH, "- [ ] Removed"),
                     SanitizedBlockMutation.RetractBlock(targetBlockId = "retracted"),

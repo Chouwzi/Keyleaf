@@ -1143,7 +1143,9 @@ impl StorageSyncEngine {
             WHERE nb.status != 'retracted'
               AND nb.block_type IN ('paragraph', 'bullet', 'callout')
               AND (nb.content_md LIKE '%[ ]%' OR nb.content_md LIKE '%[x]%'
-                   OR nb.content_md LIKE '%&#91;_&#93;%')
+                   OR nb.content_md LIKE '%&#91; &#93;%'
+                   OR nb.content_md LIKE '%&#91;x&#93;%'
+                   OR nb.content_md LIKE '%&#91;X&#93;%')
             ORDER BY nb.updated_at DESC, nb.id
             LIMIT ?1
             "#,
@@ -1600,6 +1602,48 @@ mod tests {
             .search_blocks("dinh ly", 20)
             .expect("post delete search");
         assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn search_task_blocks_filters_exact_markers_types_and_retracted_rows() {
+        let mut engine = StorageSyncEngine::open_in_memory().expect("open in memory");
+        seed_course_and_lecture(&mut engine);
+        let full_markdown = "Intro &#91; &#93; review\n- [X] Finish review";
+        for (block_id, block_type, content) in [
+            ("b_task", BlockType::Paragraph, full_markdown),
+            ("b_escaped", BlockType::Bullet, "Review &#91;x&#93; escaped task"),
+            ("b_false_numeric", BlockType::Paragraph, "Literal &#91;1&#93; is not a task"),
+            ("b_false_letter", BlockType::Paragraph, "Literal &#91;a&#93; is not a task"),
+            ("b_code", BlockType::Code, "- [ ] Code example"),
+            ("b_removed", BlockType::Paragraph, "- [ ] Removed task"),
+        ] {
+            engine
+                .create_block_local(
+                    "l_1",
+                    block_id.to_string(),
+                    None,
+                    block_type,
+                    content.to_string(),
+                    None,
+                    None,
+                    0,
+                    0,
+                    1_700_000_200_000,
+                )
+                .expect("create test block");
+        }
+        engine
+            .delete_block_local("l_1", "b_removed", 1_700_000_300_000)
+            .expect("retract task block");
+
+        let hits = engine.search_task_blocks(200).expect("search task blocks");
+        let mut block_ids = hits.iter().map(|hit| hit.block_id.as_str()).collect::<Vec<_>>();
+        block_ids.sort_unstable();
+        assert_eq!(block_ids, vec!["b_escaped", "b_task"]);
+        assert_eq!(
+            hits.iter().find(|hit| hit.block_id == "b_task").unwrap().snippet,
+            full_markdown
+        );
     }
 
     #[test]

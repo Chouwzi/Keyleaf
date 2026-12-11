@@ -70,6 +70,38 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         XCTAssertEqual(try store.searchBlocks(rawQuery: "dinh ly").count, 0)
     }
 
+    func testSearchTaskBlocksFiltersExactMarkersTypesAndRetractedRows() throws {
+        let store = try KeyleafSQLiteStore.openInMemory()
+        try seedCourseAndLecture(store)
+        let fullMarkdown = "Intro &#91; &#93; review\n- [X] Finish review"
+        for (blockId, type, content) in [
+            ("task", BlockType.paragraph, fullMarkdown),
+            ("escaped-task", BlockType.bullet, "Review &#91;x&#93; escaped task"),
+            ("false-numeric", BlockType.paragraph, "Literal &#91;1&#93; is not a task"),
+            ("false-letter", BlockType.paragraph, "Literal &#91;a&#93; is not a task"),
+            ("code-task", BlockType.code, "- [ ] Code example"),
+            ("removed-task", BlockType.paragraph, "- [ ] Removed task"),
+        ] {
+            _ = try store.createBlockLocal(
+                lectureId: "l_1",
+                blockId: blockId,
+                afterBlockId: nil,
+                blockType: type,
+                contentMd: content,
+                codeLang: nil,
+                calloutKind: nil,
+                audioStartMs: 0,
+                audioEndMs: 0,
+                nowMs: 1_700_000_200_000
+            )
+        }
+        _ = try store.deleteBlockLocal(lectureId: "l_1", blockId: "removed-task", nowMs: 1_700_000_300_000)
+
+        let hits = try store.searchTaskBlocks()
+        XCTAssertEqual(Set(hits.map(\.blockId)), Set(["task", "escaped-task"]))
+        XCTAssertEqual(hits.first(where: { $0.blockId == "task" })?.snippet, fullMarkdown)
+    }
+
     func testReconcileRemotePreservesUserLockedRejectsCrossLectureAndInvalidSortKeys() throws {
         let store = try KeyleafSQLiteStore.openInMemory()
         try seedCourseAndLecture(store)

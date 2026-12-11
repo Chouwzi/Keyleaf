@@ -421,8 +421,10 @@ class RoomNotebookRepository(
             INNER JOIN lectures l ON l.id = b.lecture_id
             INNER JOIN courses c ON c.id = l.course_id
             WHERE b.status != 'retracted' AND b.type IN ('paragraph', 'bullet', 'callout')
-              AND (b.content_md LIKE '%[ ]%' OR b.content_md LIKE '%[x]%'
-                   OR b.content_md LIKE '%&#91;_&#93;%')
+                AND (b.content_md LIKE '%[ ]%' OR b.content_md LIKE '%[x]%'
+                     OR b.content_md LIKE '%&#91; &#93;%'
+                     OR b.content_md LIKE '%&#91;x&#93;%'
+                     OR b.content_md LIKE '%&#91;X&#93;%')
             ORDER BY b.updated_at DESC, b.id
             LIMIT 200
         """

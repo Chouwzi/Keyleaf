@@ -988,7 +988,9 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
             WHERE nb.status != 'retracted'
               AND nb.block_type IN ('paragraph', 'bullet', 'callout')
               AND (nb.content_md LIKE '%[ ]%' OR nb.content_md LIKE '%[x]%'
-                   OR nb.content_md LIKE '%&#91;_&#93;%')
+                   OR nb.content_md LIKE '%&#91; &#93;%'
+                   OR nb.content_md LIKE '%&#91;x&#93;%'
+                   OR nb.content_md LIKE '%&#91;X&#93;%')
             ORDER BY nb.updated_at DESC, nb.id
             LIMIT ?1;
             """
