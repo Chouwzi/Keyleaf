@@ -60,6 +60,20 @@ function docHasBlocks(doc: ProseMirrorNode): boolean {
   return false;
 }
 
+function getFirstDocSortKey(doc: ProseMirrorNode): string {
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    if (
+      child.attrs.blockId &&
+      typeof child.attrs.sortKey === 'string' &&
+      child.attrs.sortKey.length > 0
+    ) {
+      return child.attrs.sortKey;
+    }
+  }
+  return '';
+}
+
 function isNodeUserLocked(doc: ProseMirrorNode, blockId: string): boolean {
   const range = findBlockRange(doc, blockId);
   return range?.node.attrs.status === 'user_locked';
@@ -798,12 +812,18 @@ export function LivingEditor({
 
       switch (delta.type) {
         case 'insert': {
+          const firstSortKey = getFirstDocSortKey(targetEditor.state.doc);
+          const shouldPrepend =
+            delta.afterBlockId == null &&
+            Boolean(firstSortKey) &&
+            Boolean(delta.block.sortKey) &&
+            delta.block.sortKey < firstSortKey;
           if (engine) {
             const deferredEntry: DeferredInsertEntry = {
               block: delta.block,
               blockId: delta.block.id,
               afterBlockId: delta.afterBlockId,
-              prependIfNull: false,
+              prependIfNull: shouldPrepend,
             };
             pendingDeferredInsertsRef.current.set(delta.block.id, deferredEntry);
             engine.animateInsert(delta.block.id, () => {
@@ -822,7 +842,7 @@ export function LivingEditor({
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
-            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId);
+            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId, shouldPrepend);
             insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
               prependIfNull: resolved.prependIfNull,
             });

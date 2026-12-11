@@ -4,10 +4,13 @@ import {
   normalizeUuid,
   readLimitedBytes,
   USER_ERROR_MESSAGES,
+  type AudioObjectRecord,
   type R2BucketLike,
   type R2GetOptions,
+  type R2ListOptions,
   type R2ObjectBodyLike,
   type R2ObjectLike,
+  type R2ObjectsLike,
   type R2PutOptions,
 } from './types';
 
@@ -32,6 +35,14 @@ export interface ParsedByteRange {
 
 export interface AudioUploadOptions {
   maxBytes?: number;
+  durationMs?: number;
+  nowMs?: number;
+  onUploaded?: (record: AudioObjectRecord) => Promise<void>;
+  checkStorageQuota?: (incomingBytes: number, existingR2Bytes: number) => Promise<void>;
+}
+
+export interface AudioDeleteOptions {
+  onDeleted?: (userId: string, lectureId: string) => Promise<void>;
 }
 
 export interface AudioUploadMetadata {
@@ -78,6 +89,17 @@ export function buildTenantAudioKey(userId: string, rawLectureId: string): strin
   const uid = normalizeUuid(userId);
   const lectureId = validateLectureIdSegment(rawLectureId);
   return `audio/${uid}/${lectureId}.ogg`;
+}
+
+/**
+ * Validates a canonical R2 audio object key (`audio/<uuid>/<lectureId>.ogg`).
+ */
+export function isValidCanonicalAudioKey(r2Key: string): boolean {
+  const match =
+    /^audio\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.ogg$/.exec(
+      r2Key,
+    );
+  return match !== null;
 }
 
 /**
@@ -151,7 +173,6 @@ export function parseSingleByteRange(
   }
 
   if (startRaw === '') {
-    // Suffix byte range: bytes=-<suffixLength>
     const suffix = Number.parseInt(endRaw, 10);
     if (!Number.isSafeInteger(suffix) || suffix <= 0) {
       return null;
@@ -190,13 +211,21 @@ function validateUploadContentType(contentTypeHeader: string | null): void {
   }
 }
 
+function requireR2Bucket(bucket: R2BucketLike | undefined): R2BucketLike {
+  if (!bucket) {
+    throw new CloudApiError(503, 'STORAGE_UNAVAILABLE');
+  }
+  return bucket;
+}
+
 export async function handleR2AudioUpload(
   request: Request,
-  bucket: R2BucketLike,
+  bucket: R2BucketLike | undefined,
   userId: string,
   rawLectureId: string,
   options: AudioUploadOptions = {},
 ): Promise<Response> {
+  const activeBucket = requireR2Bucket(bucket);
   const uid = normalizeUuid(userId);
   const lectureId = validateLectureIdSegment(rawLectureId);
   const key = buildTenantAudioKey(uid, lectureId);
@@ -210,9 +239,14 @@ export async function handleR2AudioUpload(
     throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
   }
 
+  const existingHead = await activeBucket.head(key);
+  if (options.checkStorageQuota) {
+    await options.checkStorageQuota(bytes.byteLength, existingHead?.size ?? 0);
+  }
+
   const sha256Hex = await computeSha256Hex(bytes);
 
-  await bucket.put(key, bytes, {
+  await activeBucket.put(key, bytes, {
     httpMetadata: {
       contentType: 'audio/ogg',
       cacheControl: 'private, no-store',
@@ -224,6 +258,27 @@ export async function handleR2AudioUpload(
       hasOpusHead: magic.hasOpusHead ? '1' : '0',
     },
   });
+
+  const nowMs = options.nowMs ?? Date.now();
+  if (options.onUploaded) {
+    try {
+      await options.onUploaded({
+        userId: uid,
+        lectureId,
+        r2Key: key,
+        sizeBytes: bytes.byteLength,
+        sha256Hex,
+        durationMs: Math.max(0, Math.floor(options.durationMs ?? 0)),
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+    } catch (err) {
+      if (!existingHead) {
+        await activeBucket.delete(key).catch(() => undefined);
+      }
+      throw err;
+    }
+  }
 
   const metadata: AudioUploadMetadata = {
     lectureId,
@@ -245,15 +300,16 @@ export async function handleR2AudioUpload(
 
 export async function handleR2AudioDownload(
   request: Request,
-  bucket: R2BucketLike,
+  bucket: R2BucketLike | undefined,
   userId: string,
   rawLectureId: string,
 ): Promise<Response> {
+  const activeBucket = requireR2Bucket(bucket);
   const uid = normalizeUuid(userId);
   const lectureId = validateLectureIdSegment(rawLectureId);
   const key = buildTenantAudioKey(uid, lectureId);
 
-  const head = await bucket.head(key);
+  const head = await activeBucket.head(key);
   if (!head) {
     throw new CloudApiError(404, 'AUDIO_NOT_FOUND');
   }
@@ -282,7 +338,7 @@ export async function handleR2AudioDownload(
       );
     }
 
-    const partial = await bucket.get(key, {
+    const partial = await activeBucket.get(key, {
       range: { offset: parsedRange.start, length: parsedRange.length },
     });
     if (!partial) {
@@ -303,7 +359,7 @@ export async function handleR2AudioDownload(
     });
   }
 
-  const full = await bucket.get(key);
+  const full = await activeBucket.get(key);
   if (!full) {
     throw new CloudApiError(404, 'AUDIO_NOT_FOUND');
   }
@@ -321,9 +377,82 @@ export async function handleR2AudioDownload(
   });
 }
 
+export async function handleR2AudioDelete(
+  bucket: R2BucketLike | undefined,
+  userId: string,
+  rawLectureId: string,
+  options: AudioDeleteOptions = {},
+): Promise<Response> {
+  const activeBucket = requireR2Bucket(bucket);
+  const uid = normalizeUuid(userId);
+  const lectureId = validateLectureIdSegment(rawLectureId);
+  const key = buildTenantAudioKey(uid, lectureId);
+
+  const head = await activeBucket.head(key);
+  if (!head) {
+    throw new CloudApiError(404, 'AUDIO_NOT_FOUND');
+  }
+
+  await activeBucket.delete(key);
+  if (options.onDeleted) {
+    await options.onDeleted(uid, lectureId);
+  }
+
+  return new Response(
+    JSON.stringify({
+      deleted: true,
+      lectureId,
+      r2Key: key,
+      freedBytes: head.size,
+    }),
+    {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    },
+  );
+}
+
+/**
+ * Lists all audio objects currently stored in R2 (paginated) for admin orphan detection.
+ */
+export async function listAllR2AudioKeys(
+  bucket: R2BucketLike | undefined,
+  prefix: string = 'audio/',
+  maxObjects: number = 5000,
+): Promise<Map<string, { size: number; uploadedAt: number }>> {
+  const out = new Map<string, { size: number; uploadedAt: number }>();
+  if (!bucket || typeof bucket.list !== 'function') {
+    return out;
+  }
+  let cursor: string | undefined;
+  while (out.size < maxObjects) {
+    const page = await bucket.list({
+      prefix,
+      limit: Math.min(1000, maxObjects - out.size),
+      cursor,
+    });
+    for (const obj of page.objects) {
+      out.set(obj.key, {
+        size: obj.size,
+        uploadedAt: obj.uploaded ? obj.uploaded.getTime() : Date.now(),
+      });
+    }
+    if (!page.truncated || !page.cursor) {
+      break;
+    }
+    cursor = page.cursor;
+  }
+  return out;
+}
+
 interface StoredR2Entry {
   bytes: Uint8Array;
   etag: string;
+  uploaded: Date;
   httpMetadata?: R2PutOptions['httpMetadata'];
   customMetadata?: Record<string, string>;
 }
@@ -377,6 +506,11 @@ function bytesToReadableStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
  */
 export class InMemoryR2Bucket implements R2BucketLike {
   private readonly store = new Map<string, StoredR2Entry>();
+  private readonly clock: () => number;
+
+  constructor(clock: () => number = () => Date.now()) {
+    this.clock = clock;
+  }
 
   async put(
     key: string,
@@ -386,9 +520,11 @@ export class InMemoryR2Bucket implements R2BucketLike {
     const bytes = await toBytes(value);
     const sha = await computeSha256Hex(bytes);
     const etag = `"${sha.slice(0, 32)}"`;
+    const uploaded = new Date(this.clock());
     this.store.set(key, {
       bytes,
       etag,
+      uploaded,
       httpMetadata: options?.httpMetadata,
       customMetadata: options?.customMetadata ? { ...options.customMetadata } : undefined,
     });
@@ -396,6 +532,7 @@ export class InMemoryR2Bucket implements R2BucketLike {
       key,
       size: bytes.byteLength,
       etag,
+      uploaded,
       httpMetadata: options?.httpMetadata,
       customMetadata: options?.customMetadata ? { ...options.customMetadata } : undefined,
     };
@@ -408,6 +545,7 @@ export class InMemoryR2Bucket implements R2BucketLike {
       key,
       size: entry.bytes.byteLength,
       etag: entry.etag,
+      uploaded: entry.uploaded,
       httpMetadata: entry.httpMetadata,
       customMetadata: entry.customMetadata ? { ...entry.customMetadata } : undefined,
     };
@@ -425,7 +563,10 @@ export class InMemoryR2Bucket implements R2BucketLike {
         slice = entry.bytes.subarray(start);
       } else {
         const start = offset ?? 0;
-        const end = length !== undefined ? Math.min(entry.bytes.byteLength, start + length) : entry.bytes.byteLength;
+        const end =
+          length !== undefined
+            ? Math.min(entry.bytes.byteLength, start + length)
+            : entry.bytes.byteLength;
         slice = entry.bytes.subarray(start, end);
       }
     }
@@ -437,6 +578,7 @@ export class InMemoryR2Bucket implements R2BucketLike {
       key,
       size: entry.bytes.byteLength,
       etag: entry.etag,
+      uploaded: entry.uploaded,
       httpMetadata: entry.httpMetadata,
       customMetadata: entry.customMetadata ? { ...entry.customMetadata } : undefined,
       body: bytesToReadableStream(copied),
@@ -450,7 +592,35 @@ export class InMemoryR2Bucket implements R2BucketLike {
     this.store.delete(key);
   }
 
+  async list(options?: R2ListOptions): Promise<R2ObjectsLike> {
+    const prefix = options?.prefix ?? '';
+    const limit = Math.max(1, Math.min(1000, options?.limit ?? 1000));
+    const keys = [...this.store.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .sort((a, b) => a.localeCompare(b));
+    const startIdx = options?.cursor ? Math.max(0, Number.parseInt(options.cursor, 10) || 0) : 0;
+    const slice = keys.slice(startIdx, startIdx + limit);
+    const objects: R2ObjectLike[] = slice.map((k) => {
+      const entry = this.store.get(k)!;
+      return {
+        key: k,
+        size: entry.bytes.byteLength,
+        etag: entry.etag,
+        uploaded: entry.uploaded,
+        httpMetadata: entry.httpMetadata,
+        customMetadata: entry.customMetadata ? { ...entry.customMetadata } : undefined,
+      };
+    });
+    const nextIdx = startIdx + slice.length;
+    const truncated = nextIdx < keys.length;
+    return {
+      objects,
+      truncated,
+      cursor: truncated ? String(nextIdx) : undefined,
+    };
+  }
+
   listKeys(): string[] {
-    return [...this.store.keys()].sort();
+    return [...this.store.keys()].sort((a, b) => a.localeCompare(b));
   }
 }
