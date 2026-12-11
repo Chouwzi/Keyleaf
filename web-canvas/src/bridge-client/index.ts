@@ -303,9 +303,11 @@ export {
 } from './live-browser/acousticFeed';
 export {
   getQaStreamState,
+  planStudyRecapBlocks,
   subscribeQaStream,
   type QaStreamPhase,
   type QaStreamState,
+  type StudyRecapPlan,
 } from './live-browser/pcTutorChat';
 export type {
   AudioCaptureMode,

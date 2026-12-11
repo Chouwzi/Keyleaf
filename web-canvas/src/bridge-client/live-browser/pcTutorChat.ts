@@ -175,7 +175,7 @@ const STUDY_RECAP_USER_INSTRUCTION = [
   '- Giải thích ngắn 2-3 câu cho từng đoạn đánh dấu "Chưa hiểu" (kèm mốc [MM:SS] để nghe lại);',
   '- Các ý giảng viên nhấn mạnh hoặc nhắc lặp lại, dễ ra thi, tách khỏi chuyện ngoài lề;',
   '- 2-3 câu hỏi cụ thể để sinh viên hỏi lại giảng viên hoặc trợ giảng.',
-  'Giữ nguyên chính tả thuật ngữ chuyên ngành và từ tiếng Anh đã được cung cấp. Trả về JSON với các ops insert_after (after_id là khối cuối cùng trong ghi chú).',
+  'Giữ nguyên chính tả thuật ngữ chuyên ngành và từ tiếng Anh đã được cung cấp. Trả về JSON với các ops insert_after theo đúng thứ tự mục từ trên xuống dưới (after_id là khối cuối cùng trong ghi chú, hoặc khối cuối của phần ôn tập cũ khi tạo lại).',
 ].join('\n');
 
 export function formatCitationTimestamp(ms: number): string {
@@ -482,35 +482,56 @@ export function parseTutorResponseWithOps(rawAnswerMd: string): ParsedTutorTurnP
 }
 
 /**
- * The blocks a recap turn is allowed to write to: the last active block (the
- * insert anchor) and any existing recap section with everything under it.
- * Everything else in the note stays off-limits for that turn.
+ * What a recap turn may write. The two sets are deliberately separate: the
+ * anchor set also contains the ordinary last block (which the previous recap
+ * is chained behind), while the retract set contains only the old recap. An
+ * op that retracts or edits a block is therefore never able to catch the
+ * lecture's own last block just because it happens to be the insert anchor.
  */
-function studyRecapWritableIds(blocks: readonly NoteBlock[]): ReadonlySet<string> {
-  const allowed = new Set<string>();
+export interface StudyRecapWritePlan {
+  /** Existing blocks callable `update_block` / `retract_block` / `append_lines`. */
+  writableBlockIds: ReadonlySet<string>;
+  /** Blocks a new recap may be inserted after (`after_id`). */
+  insertAnchorIds: ReadonlySet<string>;
+}
+
+/** The write plan for one recap turn; empty `writableBlockIds` means "no old recap yet". */
+export function studyRecapWritePlan(blocks: readonly NoteBlock[]): StudyRecapWritePlan {
+  const writable = new Set<string>();
+  const anchors = new Set<string>();
   const active = blocks.filter((b) => b.status !== 'retracted');
+  // The recap is appended after the last content block; that block is an
+  // anchor only, never a rewrite target.
   const last = active[active.length - 1];
-  if (last) allowed.add(last.id);
+  if (last) anchors.add(last.id);
 
   const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
   let insideRecap = false;
+  // The block a rebuild inserts behind: whatever came right before the old
+  // recap. Without it a rebuild could not put the new recap back in place.
+  let precedingId: string | null = null;
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
-    const isHeading = b.type === 'h1' || b.type === 'h2' || b.type === 'h3';
-    if (isHeading) {
+    const isTopHeading = b.type === 'h1' || b.type === 'h2';
+    if (isTopHeading || b.type === 'h3') {
       const text = stripInlineFormatting(b.contentMd).toLowerCase();
-      if ((b.type === 'h1' || b.type === 'h2') && text.includes(rootTitle)) {
+      if (isTopHeading && text.includes(rootTitle)) {
         insideRecap = true;
-        allowed.add(b.id);
+        if (precedingId) anchors.add(precedingId);
+        anchors.add(b.id);
+        writable.add(b.id);
         continue;
       }
-      if (insideRecap && (b.type === 'h1' || b.type === 'h2')) {
-        insideRecap = false;
-      }
+      if (insideRecap && isTopHeading) insideRecap = false;
     }
-    if (insideRecap) allowed.add(b.id);
+    if (insideRecap) {
+      anchors.add(b.id);
+      writable.add(b.id);
+    } else {
+      precedingId = b.id;
+    }
   }
-  return allowed;
+  return { writableBlockIds: writable, insertAnchorIds: anchors };
 }
 
 function applyExplicitAskOps(
@@ -519,16 +540,30 @@ function applyExplicitAskOps(
   nextRevision: number,
   rawOps: RawTutorOp[],
   readOnlyVisualIds?: ReadonlySet<string>,
-  options?: { allowUserLocked?: boolean; writableBlockIds?: ReadonlySet<string> },
+  options?: {
+    allowUserLocked?: boolean;
+    writableBlockIds?: ReadonlySet<string>;
+    insertAnchorIds?: ReadonlySet<string>;
+  },
 ): { blocks: NoteBlock[]; changedCount: number } {
   const normalizedOps = normalizeTutorOpIds(rawOps).filter((op) => {
     // A recap turn may only touch the blocks it owns (the old recap and its own
     // insert anchor). Without this, a prompt injection in the notes or a wrong
     // target id could retract a user-locked block elsewhere in the note.
     const writable = options?.writableBlockIds;
-    if (writable && writable.size > 0) {
-      const target = op.op === 'insert_after' ? (op.afterId ?? op.targetId) : op.targetId;
-      if (!target || !writable.has(target)) return false;
+    const anchors = options?.insertAnchorIds;
+    if (writable || anchors) {
+      if (op.op === 'insert_after' || op.op === 'append_block') {
+        const after = op.op === 'insert_after' ? (op.afterId ?? op.targetId) : undefined;
+        // An insert is allowed after the last note block or after the recap we
+        // are replacing. `append_block` needs no anchor at all.
+        if (op.op === 'insert_after' && (!after || !(anchors?.has(after) ?? false))) return false;
+      } else {
+        // Retract / update / append_lines: only the recap's own blocks. When
+        // there is no old recap the set is empty and every one of these ops is
+        // refused, which is exactly the "nothing to rebuild" case.
+        if (!op.targetId || !(writable?.has(op.targetId) ?? false)) return false;
+      }
     }
     if (!readOnlyVisualIds || readOnlyVisualIds.size === 0) return true;
     if (
@@ -638,6 +673,17 @@ function applyExplicitAskOps(
         if (visualKind && !isValidVisualContent(visualKind, op.replacement.contentMd)) {
           return false;
         }
+      }
+      // `sanitizeAiOps` can rewrite block ids (short ids, trailing brackets);
+      // re-check the scope against the ids it actually produced so a rename
+      // cannot smuggle an edit into a block outside the recap.
+      if (options?.writableBlockIds || options?.insertAnchorIds) {
+        if (op.kind === 'insert_after') {
+          const anchor = op.afterBlockId;
+          return Boolean(anchor && options?.insertAnchorIds?.has(anchor));
+        }
+        if (op.kind === 'append') return true;
+        return Boolean(op.targetBlockId && options?.writableBlockIds?.has(op.targetBlockId));
       }
       return true;
     });
@@ -815,8 +861,8 @@ export async function runLiveLectureQaTurn(params: {
         ]);
         // A recap turn is a narrow, self-contained edit: it may retract the old
         // recap and insert after its last block, never touch anything else.
-        const recapScope = isStudyRecapRequest(cleanQuestion)
-          ? studyRecapWritableIds(workingBlocks)
+        const recapPlan = isStudyRecapRequest(cleanQuestion)
+          ? studyRecapWritePlan(workingBlocks)
           : null;
         const applied = applyExplicitAskOps(
           params.lectureId,
@@ -824,8 +870,12 @@ export async function runLiveLectureQaTurn(params: {
           nextRev++,
           parsed.ops,
           readOnlyIds,
-          recapScope
-            ? { allowUserLocked: false, writableBlockIds: recapScope }
+          recapPlan
+            ? {
+                allowUserLocked: false,
+                writableBlockIds: recapPlan.writableBlockIds,
+                insertAnchorIds: recapPlan.insertAnchorIds,
+              }
             : undefined,
         );
         workingBlocks = applied.blocks;
@@ -971,6 +1021,71 @@ export function undoLiveLectureQaEdit(params: {
 }
 
 /**
+ * The recap as plain block specs, plus the ids of the old recap that must be
+ * retracted first. Kept separate from `buildMockStudyRecapBlocks` so a host
+ * that cannot write blocks through the assistant (Desktop, Android) can still
+ * apply the recap through its ordinary block intents.
+ */
+export interface StudyRecapPlan {
+  retractIds: string[];
+  blocks: { type: NoteBlock['type']; contentMd: string }[];
+}
+
+export function planStudyRecapBlocks(
+  blocks: readonly NoteBlock[],
+  lectureTitle: string,
+): StudyRecapPlan {
+  const recap = parseStudyRecapFromBlocks(blocks);
+
+  // Retract an existing recap first: its root heading and everything after it
+  // up to the next h1/h2, so the note never holds two recaps.
+  const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
+  const retractIds: string[] = [];
+  let insideOldRecap = false;
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if ((b.type === 'h1' || b.type === 'h2') && stripInlineFormatting(b.contentMd).toLowerCase().includes(rootTitle)) {
+      insideOldRecap = true;
+      retractIds.push(b.id);
+      continue;
+    }
+    if (insideOldRecap && (b.type === 'h1' || b.type === 'h2')) insideOldRecap = false;
+    if (insideOldRecap) retractIds.push(b.id);
+  }
+
+  const made: StudyRecapPlan['blocks'] = [];
+  const push = (type: NoteBlock['type'], contentMd: string) => made.push({ type, contentMd });
+
+  push('h2', `## ${STUDY_RECAP_SECTION_TITLES.root}`);
+  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.missed}`);
+  const missed = recap.bookmarks.filter((m) => m.needsReview).slice(0, 3);
+  if (missed.length === 0) {
+    push('bullet', '- Chưa có đoạn nào được đánh dấu "chưa hiểu" trong buổi này.');
+  }
+  for (const mark of missed) {
+    push(
+      'bullet',
+      `- [${formatCitationTimestamp(mark.audioStartMs)}] ${mark.label} — nên xem lại đoạn này; mở lại đúng phút đó và đọc chậm phần định nghĩa trước khi làm bài tập.`,
+    );
+  }
+  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.exam}`);
+  const examHints = blocks
+    .filter((b) => b.status !== 'retracted' && b.calloutKind === 'exam_tip')
+    .slice(0, 3);
+  if (examHints.length === 0) {
+    push('bullet', '- Chưa ghi nhận ý nào được giảng viên nhấn mạnh.');
+  }
+  for (const hint of examHints) {
+    const firstLine = stripInlineFormatting(hint.contentMd).split('\n')[0]!.slice(0, 160);
+    push('bullet', `- [${formatCitationTimestamp(hint.audioStartMs)}] ${firstLine}`);
+  }
+  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.questions}`);
+  push('numbered', `1. Thầy/cô có thể giải thích lại phần khó nhất của buổi "${lectureTitle}" không ạ?`);
+  push('numbered', '2. Phần nào trong bài hôm nay sẽ có trong bài kiểm tra tới?');
+  return { retractIds, blocks: made };
+}
+
+/**
  * Builds the recap blocks a mock/demo host inserts, from the same inputs the
  * real model gets: the note's timestamps and the marks the student dropped. An
  * existing recap is retracted first, so a rebuild replaces instead of piling up.
@@ -982,7 +1097,7 @@ function buildMockStudyRecapBlocks(
   lectureTitle: string,
 ): NoteBlock[] {
   const now = Date.now();
-  const recap = parseStudyRecapFromBlocks(blocks);
+  const { blocks: specs } = planStudyRecapBlocks(blocks, lectureTitle);
 
   // Retract an existing recap first: its root heading and everything after it
   // up to the next h1/h2, so the note never holds two recaps.
@@ -1025,32 +1140,7 @@ function buildMockStudyRecapBlocks(
     });
   };
 
-  push('h2', `## ${STUDY_RECAP_SECTION_TITLES.root}`);
-  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.missed}`);
-  const missed = recap.bookmarks.filter((m) => m.needsReview).slice(0, 3);
-  if (missed.length === 0) {
-    push('bullet', '- Chưa có đoạn nào được đánh dấu "chưa hiểu" trong buổi này.');
-  }
-  for (const mark of missed) {
-    push(
-      'bullet',
-      `- [${formatCitationTimestamp(mark.audioStartMs)}] ${mark.label} — nên xem lại đoạn này; mở lại đúng phút đó và đọc chậm phần định nghĩa trước khi làm bài tập.`,
-    );
-  }
-  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.exam}`);
-  const examHints = blocks
-    .filter((b) => b.status !== 'retracted' && b.calloutKind === 'exam_tip')
-    .slice(0, 3);
-  if (examHints.length === 0) {
-    push('bullet', '- Chưa ghi nhận ý nào được giảng viên nhấn mạnh.');
-  }
-  for (const hint of examHints) {
-    const firstLine = stripInlineFormatting(hint.contentMd).split('\n')[0]!.slice(0, 160);
-    push('bullet', `- [${formatCitationTimestamp(hint.audioStartMs)}] ${firstLine}`);
-  }
-  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.questions}`);
-  push('numbered', `1. Thầy/cô có thể giải thích lại phần khó nhất của buổi "${lectureTitle}" không ạ?`);
-  push('numbered', '2. Phần nào trong bài hôm nay sẽ có trong bài kiểm tra tới?');
+  for (const spec of specs) push(spec.type, spec.contentMd);
   return [...base, ...made];
 }
 
