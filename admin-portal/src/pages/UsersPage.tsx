@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAdmin } from '../api/AdminContext';
+import { isAbortError } from '../api/adminApiClient';
 import type {
   AdminUserRecord,
   UserDetailResponse,
+  UserQuotas,
   UserRole,
   UsersListResponse,
   UserStatus,
 } from '../api/types';
+import { PaginationBar } from '../components/PaginationBar';
 import { AreaLineChart } from '../components/charts/AreaLineChart';
 import {
   Badge,
@@ -30,6 +33,34 @@ import {
   formatTimestamp,
   shortId,
 } from '../utils/format';
+import { useDebouncedValue } from '../utils/hooks';
+
+function parseQuotaFields(
+  reqRaw: string,
+  unitRaw: string,
+  storageGbRaw: string,
+): { ok: true; quotas: UserQuotas } | { ok: false; error: string } {
+  const req = Number(reqRaw);
+  const units = Number(unitRaw);
+  const storageGb = Number(storageGbRaw);
+  if (!Number.isInteger(req) || req < 1) {
+    return { ok: false, error: 'Monthly Requests must be a whole number of at least 1.' };
+  }
+  if (!Number.isInteger(units) || units < 1000) {
+    return { ok: false, error: 'Monthly AI Units must be a whole number of at least 1,000.' };
+  }
+  if (!Number.isFinite(storageGb) || storageGb <= 0) {
+    return { ok: false, error: 'Storage Cap (GB) must be greater than zero.' };
+  }
+  return {
+    ok: true,
+    quotas: {
+      monthlyRequestLimit: req,
+      monthlyTokenLimit: units,
+      r2StorageLimitBytes: Math.round(storageGb * 1024 ** 3),
+    },
+  };
+}
 
 export function UsersPage() {
   const { client, adminUser, refreshNonce } = useAdmin();
@@ -38,6 +69,7 @@ export function UsersPage() {
   const [data, setData] = useState<UsersListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [modeFilter, setModeFilter] = useState('all');
@@ -48,6 +80,7 @@ export function UsersPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [newEmail, setNewEmail] = useState('');
   const [newName, setNewName] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('user');
   const [newReqLimit, setNewReqLimit] = useState('2000');
   const [newUnitLimit, setNewUnitLimit] = useState('4000000');
@@ -88,42 +121,61 @@ export function UsersPage() {
   const [purgeAudio, setPurgeAudio] = useState(true);
   const [deleting, setDeleting] = useState(false);
 
-  const loadUsers = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await client.listUsers({
-        search: search.trim() || undefined,
-        role: roleFilter === 'all' ? undefined : roleFilter,
-        status: statusFilter === 'all' ? undefined : statusFilter,
-        mode: modeFilter === 'all' ? undefined : modeFilter,
-        sort: sortBy,
-        page,
-        pageSize: 20,
-      });
-      setData(res);
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Could not load users',
-        description: err instanceof Error ? err.message : 'Unexpected server error.',
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [client, modeFilter, page, pushToast, roleFilter, search, sortBy, statusFilter]);
+  const usersReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
+
+  const loadUsers = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++usersReqIdRef.current;
+      setLoading(true);
+      try {
+        const res = await client.listUsers(
+          {
+            search: debouncedSearch.trim() || undefined,
+            role: roleFilter === 'all' ? undefined : roleFilter,
+            status: statusFilter === 'all' ? undefined : statusFilter,
+            mode: modeFilter === 'all' ? undefined : modeFilter,
+            sort: sortBy,
+            page,
+            pageSize: 20,
+          },
+          signal,
+        );
+        if (reqId !== usersReqIdRef.current || signal?.aborted) return;
+        setData(res);
+      } catch (err) {
+        if (reqId !== usersReqIdRef.current || signal?.aborted || isAbortError(err)) return;
+        pushToast({
+          kind: 'error',
+          title: 'Could not load users',
+          description: err instanceof Error ? err.message : 'Unexpected server error.',
+        });
+      } finally {
+        if (reqId === usersReqIdRef.current && !signal?.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [client, debouncedSearch, modeFilter, page, pushToast, roleFilter, sortBy, statusFilter],
+  );
 
   useEffect(() => {
-    void loadUsers();
+    const controller = new AbortController();
+    void loadUsers(controller.signal);
+    return () => controller.abort();
   }, [loadUsers, refreshNonce]);
 
   const openInspector = async (userId: string) => {
+    const reqId = ++detailReqIdRef.current;
     setInspectingId(userId);
     setLoadingDetail(true);
     setDetail(null);
     try {
       const res = await client.getUserDetail(userId);
+      if (reqId !== detailReqIdRef.current) return;
       setDetail(res);
     } catch (err) {
+      if (reqId !== detailReqIdRef.current) return;
       pushToast({
         kind: 'error',
         title: 'Unable to load account details',
@@ -131,7 +183,9 @@ export function UsersPage() {
       });
       setInspectingId(null);
     } finally {
-      setLoadingDetail(false);
+      if (reqId === detailReqIdRef.current) {
+        setLoadingDetail(false);
+      }
     }
   };
 
@@ -150,30 +204,40 @@ export function UsersPage() {
   const handleAddUser = async (event: FormEvent) => {
     event.preventDefault();
     setAddError(null);
-    if (!newEmail.trim() || !newEmail.includes('@')) {
+    const trimmedEmail = newEmail.trim();
+    if (!trimmedEmail || !trimmedEmail.includes('@')) {
       setAddError('Enter a valid email address.');
+      return;
+    }
+    if (newPassword.length > 0 && newPassword.length < 8) {
+      setAddError('Initial password must be at least 8 characters.');
+      return;
+    }
+    const parsedQuotas = parseQuotaFields(newReqLimit, newUnitLimit, newStorageGb);
+    if (!parsedQuotas.ok) {
+      setAddError(parsedQuotas.error);
       return;
     }
     setAdding(true);
     try {
       await client.createUser({
-        email: newEmail.trim(),
+        email: trimmedEmail,
         displayName: newName.trim() || undefined,
+        password: newPassword || undefined,
         role: newRole,
-        quotas: {
-          monthlyRequestLimit: Math.max(1, Number(newReqLimit) || 2000),
-          monthlyTokenLimit: Math.max(1000, Number(newUnitLimit) || 4000000),
-          r2StorageLimitBytes: Math.round((Number(newStorageGb) || 5) * 1024 ** 3),
-        },
+        quotas: parsedQuotas.quotas,
       });
       pushToast({
         kind: 'success',
         title: 'User account created',
-        description: `${newEmail.trim()} can now sign in.`,
+        description: newPassword
+          ? `${trimmedEmail} can now sign in with their initial password.`
+          : `${trimmedEmail} was provisioned for external sign-in.`,
       });
       setAddOpen(false);
       setNewEmail('');
       setNewName('');
+      setNewPassword('');
       await loadUsers();
     } catch (err) {
       setAddError(err instanceof Error ? err.message : 'Unable to create user.');
@@ -182,24 +246,31 @@ export function UsersPage() {
     }
   };
 
+  const isEditingSelf = Boolean(
+    editTarget && editTarget.id.toLowerCase() === (adminUser?.userId ?? '').toLowerCase(),
+  );
+
   const handleSaveEdit = async (event: FormEvent) => {
     event.preventDefault();
     if (!editTarget) return;
     setEditError(null);
+    const parsedQuotas = parseQuotaFields(editReqLimit, editUnitLimit, editStorageGb);
+    if (!parsedQuotas.ok) {
+      setEditError(parsedQuotas.error);
+      return;
+    }
     setSavingEdit(true);
     try {
       const res = await client.updateUser(editTarget.id, {
         displayName: editName.trim(),
-        role: editRole,
-        status: editStatus,
-        suspendedReason: editStatus === 'suspended' ? editReason.trim() || null : null,
-        quotas: {
-          monthlyRequestLimit: Math.max(1, Number(editReqLimit) || editTarget.quotas.monthlyRequestLimit),
-          monthlyTokenLimit: Math.max(1000, Number(editUnitLimit) || editTarget.quotas.monthlyTokenLimit),
-          r2StorageLimitBytes: Math.round(
-            (Number(editStorageGb) || editTarget.quotas.r2StorageLimitBytes / 1024 ** 3) * 1024 ** 3,
-          ),
-        },
+        ...(isEditingSelf
+          ? {}
+          : {
+              role: editRole,
+              status: editStatus,
+              suspendedReason: editStatus === 'suspended' ? editReason.trim() || null : null,
+            }),
+        quotas: parsedQuotas.quotas,
       });
       pushToast({
         kind: 'success',
@@ -622,35 +693,11 @@ export function UsersPage() {
           </tbody>
         </table>
 
-        {data && data.pagination.totalPages > 1 ? (
-          <div
-            className="flex items-center justify-between px-4 py-2.5 text-[12.5px]"
-            style={{ borderTop: '1px solid var(--border-hairline)', color: 'var(--text-secondary)' }}
-          >
-            <span className="font-mono tabular-nums">
-              Page {data.pagination.page} of {data.pagination.totalPages} ({data.pagination.total}{' '}
-              accounts)
-            </span>
-            <div className="flex items-center gap-1">
-              <CustomButton
-                variant="outline"
-                visualSize="xs"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-              >
-                Previous
-              </CustomButton>
-              <CustomButton
-                variant="outline"
-                visualSize="xs"
-                disabled={page >= data.pagination.totalPages}
-                onClick={() => setPage((p) => p + 1)}
-              >
-                Next
-              </CustomButton>
-            </div>
-          </div>
-        ) : null}
+        <PaginationBar
+          pagination={data?.pagination}
+          itemLabel="accounts"
+          onPageChange={setPage}
+        />
       </div>
 
       {/* User Inspector Slide-Over Drawer */}
@@ -833,7 +880,7 @@ export function UsersPage() {
           </>
         }
       >
-        <form id="add-user-form" onSubmit={handleAddUser} className="flex flex-col gap-3.5">
+        <form id="add-user-form" noValidate onSubmit={handleAddUser} className="flex flex-col gap-3.5">
           <CustomInput
             id="add-user-email"
             label="Email Address"
@@ -848,6 +895,16 @@ export function UsersPage() {
             placeholder="Full name"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
+          />
+          <CustomInput
+            id="add-user-password"
+            label="Initial Password (Optional)"
+            autoComplete="new-password"
+            revealToggle
+            placeholder="At least 8 characters for password sign-in"
+            helperText="Leave blank only for accounts that sign in through external identity."
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
           />
           <CustomSelect
             id="add-user-role"
@@ -922,7 +979,7 @@ export function UsersPage() {
           </>
         }
       >
-        <form id="edit-user-form" onSubmit={handleSaveEdit} className="flex flex-col gap-3.5">
+        <form id="edit-user-form" noValidate onSubmit={handleSaveEdit} className="flex flex-col gap-3.5">
           <CustomInput
             id="edit-user-name"
             label="Display Name"
@@ -933,6 +990,7 @@ export function UsersPage() {
             <CustomSelect
               id="edit-user-role"
               label="Role"
+              disabled={isEditingSelf}
               value={editRole}
               onChange={(v) => setEditRole(v as UserRole)}
               options={[
@@ -943,6 +1001,7 @@ export function UsersPage() {
             <CustomSelect
               id="edit-user-status"
               label="Status"
+              disabled={isEditingSelf}
               value={editStatus}
               onChange={(v) => setEditStatus(v as UserStatus)}
               options={[
@@ -951,6 +1010,11 @@ export function UsersPage() {
               ]}
             />
           </div>
+          {isEditingSelf ? (
+            <p className="m-0 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+              You cannot change your own administrator role or account status.
+            </p>
+          ) : null}
           {editStatus === 'suspended' ? (
             <CustomInput
               id="edit-user-reason"

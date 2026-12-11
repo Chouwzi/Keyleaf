@@ -1,5 +1,6 @@
 import { forwardRef, type TextareaHTMLAttributes } from 'react';
 import { cn } from './cn';
+import { FieldWrapper } from './FieldWrapper';
 
 export interface CustomTextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   id: string;
@@ -10,20 +11,9 @@ export interface CustomTextareaProps extends TextareaHTMLAttributes<HTMLTextArea
 }
 
 export const CustomTextarea = forwardRef<HTMLTextAreaElement, CustomTextareaProps>(
-  ({ id, label, helperText, error, monospace = false, className, rows = 3, ...props }, ref) => {
-    const helperId = helperText ? `${id}-helper` : undefined;
-    const errorId = error ? `${id}-error` : undefined;
-    const describedBy = [helperId, errorId].filter(Boolean).join(' ') || undefined;
-
-    return (
-      <div className="flex w-full flex-col gap-1.5">
-        <label
-          htmlFor={id}
-          className="text-[13px] font-medium leading-[1.35]"
-          style={{ color: 'var(--text-primary)' }}
-        >
-          {label}
-        </label>
+  ({ id, label, helperText, error, monospace = false, className, rows = 3, ...props }, ref) => (
+    <FieldWrapper id={id} label={label} helperText={helperText} error={error}>
+      {(describedBy) => (
         <textarea
           ref={ref}
           id={id}
@@ -42,24 +32,9 @@ export const CustomTextarea = forwardRef<HTMLTextAreaElement, CustomTextareaProp
           }}
           {...props}
         />
-        {helperText ? (
-          <p id={helperId} className="m-0 text-[12px] leading-[1.4]" style={{ color: 'var(--text-secondary)' }}>
-            {helperText}
-          </p>
-        ) : null}
-        {error ? (
-          <p
-            id={errorId}
-            role="alert"
-            className="m-0 text-[12px] font-medium leading-[1.4]"
-            style={{ color: 'var(--danger-text)' }}
-          >
-            {error}
-          </p>
-        ) : null}
-      </div>
-    );
-  },
+      )}
+    </FieldWrapper>
+  ),
 );
 
 CustomTextarea.displayName = 'CustomTextarea';

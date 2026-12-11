@@ -43,20 +43,19 @@ export function HorizontalBarChart({
         const pct = Math.max(2, (item.value / maxVal) * 100);
         const isHovered = hoveredId === item.id;
         return (
-          <button
-            key={item.id}
-            type="button"
-            role="listitem"
-            onClick={() => onSelectItem?.(item.id)}
-            onMouseEnter={() => setHoveredId(item.id)}
-            onMouseLeave={() => setHoveredId(null)}
-            onFocus={() => setHoveredId(item.id)}
-            onBlur={() => setHoveredId(null)}
-            className="flex min-h-[44px] w-full cursor-pointer flex-col justify-center gap-1.5 rounded-[8px] border-0 px-2.5 py-2 text-left transition-colors duration-150"
-            style={{
-              backgroundColor: isHovered ? 'var(--bg-subtle)' : 'transparent',
-            }}
-          >
+          <div key={item.id} role="listitem">
+            <button
+              type="button"
+              onClick={() => onSelectItem?.(item.id)}
+              onMouseEnter={() => setHoveredId(item.id)}
+              onMouseLeave={() => setHoveredId(null)}
+              onFocus={() => setHoveredId(item.id)}
+              onBlur={() => setHoveredId(null)}
+              className="flex min-h-[44px] w-full cursor-pointer flex-col justify-center gap-1.5 rounded-[8px] border-0 px-2.5 py-2 text-left transition-colors duration-150"
+              style={{
+                backgroundColor: isHovered ? 'var(--bg-subtle)' : 'transparent',
+              }}
+            >
             <div className="flex items-baseline justify-between gap-3">
               <div className="flex min-w-0 items-center gap-2">
                 <span
@@ -104,7 +103,8 @@ export function HorizontalBarChart({
                 fillOpacity={isHovered ? 1 : 0.86}
               />
             </svg>
-          </button>
+            </button>
+          </div>
         );
       })}
     </div>

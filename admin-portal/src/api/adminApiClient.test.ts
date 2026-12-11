@@ -422,7 +422,7 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
       targetId: 'gemini-flash-lite-latest',
       outcome: 'success',
       summary: 'Updated model.',
-      sourceIp: '1.2.3.4',
+      sourceIp: 'edge-test-01',
       beforeState: { priority: 10 },
       afterState: { priority: 5 },
       createdAt: epochMs,
@@ -471,5 +471,91 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
       message: 'Reassign the default model before removing this entry.',
     });
     expect(new AdminApiError(403, 'ADMIN_FORBIDDEN', 'Denied').status).toBe(403);
+  });
+
+  it('sanitizes untrusted alert routes and malformed course color hex values', () => {
+    const ov = normalizeOverviewResponse(
+      {
+        recentAlerts: [
+          { id: '1', severity: 'warning', title: 'Bad route', detail: 'd', route: '/users?nearQuota=true' },
+          { id: '2', severity: 'danger', title: 'External', detail: 'd', route: 'https://evil.example/x' },
+          { id: '3', severity: 'info', title: 'Trailing', detail: 'd', route: '/models///' },
+        ],
+      },
+      '30d',
+    );
+    expect(ov.recentAlerts.map((a) => a.route)).toEqual(['/', '/', '/models']);
+
+    const badCourse = normalizeAdminCourse({
+      id: 'c1',
+      title: 'T',
+      colorHex: 'red;position:fixed',
+    });
+    expect(badCourse.colorHex).toBe('#2563eb');
+  });
+
+  it('rejects cleartext remote baseUrl, refreshes once on 401, and invokes onUnauthorized when refresh fails', async () => {
+    expect(
+      () =>
+        new AdminApiClient({
+          baseUrl: 'http://api.keyleaf.dev',
+          getAuthCredential: () => 'tok',
+        }),
+    ).toThrow();
+
+    let token = 'expired-jwt';
+    let meCalls = 0;
+    const refreshSpy = vi.fn(async () => {
+      token = 'fresh-jwt';
+      return token;
+    });
+    const unauthSpy = vi.fn();
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      meCalls += 1;
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth === 'Bearer expired-jwt') {
+        return new Response(JSON.stringify({ error: { code: 'AUTH_REQUIRED', userMessage: 'Expired' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          userId: 'u1',
+          email: 'admin@keyleaf.dev',
+          displayName: 'Admin',
+          role: 'admin',
+          serviceVersion: '1.5.0',
+          environment: 'test',
+          serverTime: Date.now(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new AdminApiClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthCredential: () => token,
+      fetchImpl: fetchSpy,
+      onRefreshSession: refreshSpy,
+      onUnauthorized: unauthSpy,
+    });
+
+    const me = await client.getMe();
+    expect(me.email).toBe('admin@keyleaf.dev');
+    expect(meCalls).toBe(2);
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(unauthSpy).not.toHaveBeenCalled();
+
+    // When refresh fails, onUnauthorized is called
+    const failingClient = new AdminApiClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthCredential: () => 'dead-jwt',
+      fetchImpl: mockFetchReturning({ error: { code: 'AUTH_REQUIRED', userMessage: 'Expired' } }, 401),
+      onRefreshSession: async () => null,
+      onUnauthorized: unauthSpy,
+    });
+    await expect(failingClient.getMe()).rejects.toMatchObject({ status: 401 });
+    expect(unauthSpy).toHaveBeenCalledTimes(1);
   });
 });

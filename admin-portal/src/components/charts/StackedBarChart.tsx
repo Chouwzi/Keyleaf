@@ -1,5 +1,6 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useState } from 'react';
 import { formatNumber, formatShortDate } from '../../utils/format';
+import { ChartKeyboardScrubber } from './ChartKeyboardScrubber';
 
 export interface StackedSeriesDef {
   id: string;
@@ -54,27 +55,17 @@ export function StackedBarChart({
   const labelStep = Math.max(1, Math.ceil(points.length / 6));
   const activeIdx = hoverIdx !== null && hoverIdx < points.length ? hoverIdx : null;
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'ArrowRight') {
-      event.preventDefault();
-      setHoverIdx((prev) => (prev === null ? 0 : Math.min(points.length - 1, prev + 1)));
-    } else if (event.key === 'ArrowLeft') {
-      event.preventDefault();
-      setHoverIdx((prev) => (prev === null ? points.length - 1 : Math.max(0, prev - 1)));
-    } else if (event.key === 'Escape') {
-      setHoverIdx(null);
-    }
-  };
-
   return (
     <div
       className="select-none"
-      tabIndex={0}
-      role="group"
-      aria-label={`${ariaLabel}. Use left and right arrow keys to inspect daily bars.`}
-      onKeyDown={handleKeyDown}
       onMouseLeave={() => setHoverIdx(null)}
     >
+      <ChartKeyboardScrubber
+        ariaLabel={`${ariaLabel}. Use left and right arrow keys to inspect daily bars.`}
+        count={points.length}
+        buttonText="Inspect daily bars with arrow keys"
+        onSelectIndex={setHoverIdx}
+      />
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-3.5">
           {series.map((s) => (

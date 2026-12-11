@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAdmin } from '../api/AdminContext';
-import { AdminApiError } from '../api/adminApiClient';
+import { AdminApiError, isAbortError } from '../api/adminApiClient';
 import {
   isValidModelIdentifier,
   type AdminModelRecord,
@@ -25,6 +25,7 @@ import {
   useToast,
 } from '../ui';
 import { formatCompactNumber, formatUsd } from '../utils/format';
+import { useDebouncedValue } from '../utils/hooks';
 
 const PROVIDER_LABELS: Record<ModelProvider, string> = {
   gemini: 'Google Gemini',
@@ -105,9 +106,11 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
   const [data, setData] = useState<ModelsListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [statusFilter, setStatusFilter] = useState<'all' | 'true' | 'false'>('all');
   const [providerFilter, setProviderFilter] = useState('all');
   const [tierFilter, setTierFilter] = useState('all');
+  const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
 
   // Create / Edit modal state
   const [formOpen, setFormOpen] = useState(false);
@@ -131,30 +134,45 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
   const [deleteTarget, setDeleteTarget] = useState<AdminModelRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const loadModels = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await client.listModels({
-        search: search.trim() || undefined,
-        enabled: statusFilter === 'all' ? undefined : statusFilter,
-        provider: providerFilter === 'all' ? undefined : providerFilter,
-        tier: tierFilter === 'all' ? undefined : tierFilter,
-      });
-      setData(res);
-      onDefaultsChanged?.(res.defaultFastModelId);
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Could not load AI models',
-        description: err instanceof Error ? err.message : 'Unexpected server error.',
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [client, onDefaultsChanged, providerFilter, pushToast, search, statusFilter, tierFilter]);
+  const modelsReqIdRef = useRef(0);
+
+  const loadModels = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++modelsReqIdRef.current;
+      setLoading(true);
+      try {
+        const res = await client.listModels(
+          {
+            search: debouncedSearch.trim() || undefined,
+            enabled: statusFilter === 'all' ? undefined : statusFilter,
+            provider: providerFilter === 'all' ? undefined : providerFilter,
+            tier: tierFilter === 'all' ? undefined : tierFilter,
+          },
+          signal,
+        );
+        if (reqId !== modelsReqIdRef.current || signal?.aborted) return;
+        setData(res);
+        onDefaultsChanged?.(res.defaultFastModelId);
+      } catch (err) {
+        if (reqId !== modelsReqIdRef.current || signal?.aborted || isAbortError(err)) return;
+        pushToast({
+          kind: 'error',
+          title: 'Could not load AI models',
+          description: err instanceof Error ? err.message : 'Unexpected server error.',
+        });
+      } finally {
+        if (reqId === modelsReqIdRef.current && !signal?.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [client, debouncedSearch, onDefaultsChanged, providerFilter, pushToast, statusFilter, tierFilter],
+  );
 
   useEffect(() => {
-    void loadModels();
+    const controller = new AbortController();
+    void loadModels(controller.signal);
+    return () => controller.abort();
   }, [loadModels, refreshNonce]);
 
   const openCreate = () => {
@@ -192,14 +210,21 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
     const inputCostPer1mUsd = Number(form.inputCostPer1mUsd);
     const outputCostPer1mUsd = Number(form.outputCostPer1mUsd);
 
+    if (!Number.isInteger(priority) || priority < 0 || priority > 10000) {
+      setFormError('Priority must be a whole number between 0 and 10,000.');
+      return;
+    }
+    if (!Number.isInteger(maxContextTokens) || maxContextTokens < 1024) {
+      setFormError('Input Capacity must be a whole number of at least 1,024.');
+      return;
+    }
     if (
-      !Number.isFinite(priority) ||
       !Number.isFinite(inputCostPer1mUsd) ||
       !Number.isFinite(outputCostPer1mUsd) ||
       inputCostPer1mUsd < 0 ||
       outputCostPer1mUsd < 0
     ) {
-      setFormError('Enter valid non-negative numbers for priority and pricing.');
+      setFormError('Enter valid non-negative numbers for pricing.');
       return;
     }
 
@@ -260,6 +285,8 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
   };
 
   const handleToggleEnabled = async (model: AdminModelRecord, nextEnabled: boolean) => {
+    if (togglingModelId === model.id) return;
+    setTogglingModelId(model.id);
     try {
       await client.updateModel(model.id, { enabled: nextEnabled });
       pushToast({
@@ -277,6 +304,8 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             ? err.message
             : 'Reassign active defaults before disabling this model.',
       });
+    } finally {
+      setTogglingModelId((prev) => (prev === model.id ? null : prev));
     }
   };
 
@@ -345,6 +374,13 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
   };
 
   const items = data?.items ?? [];
+  const isEditingDefault = Boolean(
+    editingModel &&
+      (editingModel.id === data?.defaultFastModelId ||
+        editingModel.id === data?.defaultDeepModelId ||
+        editingModel.isDefaultFast ||
+        editingModel.isDefaultDeep),
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -569,7 +605,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
                         label={`Enable ${model.displayName}`}
                         hideLabel
                         checked={model.enabled}
-                        disabled={isAnyDefault && model.enabled}
+                        disabled={(isAnyDefault && model.enabled) || togglingModelId === model.id}
                         onCheckedChange={(checked) => {
                           void handleToggleEnabled(model, checked);
                         }}
@@ -660,7 +696,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
           </>
         }
       >
-        <form id="model-editor-form" onSubmit={handleSaveModel} className="flex flex-col gap-3.5">
+        <form id="model-editor-form" noValidate onSubmit={handleSaveModel} className="flex flex-col gap-3.5">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <CustomInput
               id="model-form-id"
@@ -759,8 +795,13 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
           >
             <CustomSwitch
               label="Enabled in public catalog"
-              description="Visible to authenticated and guest Keyleaf clients."
+              description={
+                isEditingDefault
+                  ? 'Active default models must stay enabled until another default is assigned.'
+                  : 'Visible to authenticated and guest Keyleaf clients.'
+              }
               checked={form.enabled}
+              disabled={isEditingDefault && form.enabled}
               onCheckedChange={(checked) => setForm((f) => ({ ...f, enabled: checked }))}
             />
             <CustomSwitch

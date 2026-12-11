@@ -1,5 +1,6 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useState } from 'react';
 import { formatShortDate } from '../../utils/format';
+import { ChartKeyboardScrubber } from './ChartKeyboardScrubber';
 
 export interface AreaSeriesConfig {
   id: string;
@@ -75,27 +76,17 @@ export function AreaLineChart({
   const labelStep = Math.max(1, Math.ceil(count / 6));
   const activeIdx = hoverIdx !== null && hoverIdx < count ? hoverIdx : null;
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'ArrowRight') {
-      event.preventDefault();
-      setHoverIdx((prev) => (prev === null ? 0 : Math.min(count - 1, prev + 1)));
-    } else if (event.key === 'ArrowLeft') {
-      event.preventDefault();
-      setHoverIdx((prev) => (prev === null ? count - 1 : Math.max(0, prev - 1)));
-    } else if (event.key === 'Escape') {
-      setHoverIdx(null);
-    }
-  };
-
   return (
     <div
       className="relative select-none"
-      tabIndex={0}
-      role="group"
-      aria-label={`${ariaLabel}. Use left and right arrow keys to inspect daily points.`}
-      onKeyDown={handleKeyDown}
       onMouseLeave={() => setHoverIdx(null)}
     >
+      <ChartKeyboardScrubber
+        ariaLabel={`${ariaLabel}. Use left and right arrow keys to inspect daily points.`}
+        count={count}
+        buttonText="Inspect daily points with arrow keys"
+        onSelectIndex={setHoverIdx}
+      />
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-4">
           {series.map((s) => (

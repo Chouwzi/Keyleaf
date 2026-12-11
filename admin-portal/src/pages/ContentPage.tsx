@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAdmin } from '../api/AdminContext';
+import { isAbortError } from '../api/adminApiClient';
 import type {
   AdminAudioRow,
   AdminCourseRow,
@@ -7,7 +8,9 @@ import type {
   AudioListResponse,
   LectureStatus,
   OrphanCleanupResponse,
+  PaginationMeta,
 } from '../api/types';
+import { AdminTable, type AdminTableColumn } from '../components/AdminTable';
 import {
   Badge,
   CustomAlertDialog,
@@ -26,8 +29,37 @@ import {
   formatNumber,
   formatTimestamp,
 } from '../utils/format';
+import { useDebouncedValue } from '../utils/hooks';
 
 type ContentTab = 'courses' | 'lectures' | 'audio';
+
+const COURSE_COLUMNS: readonly AdminTableColumn[] = [
+  { key: 'course', label: 'Course' },
+  { key: 'owner', label: 'Owner' },
+  { key: 'lectures', label: 'Lectures' },
+  { key: 'blocks', label: 'Blocks' },
+  { key: 'audio', label: 'Audio Size' },
+  { key: 'updated', label: 'Updated' },
+  { key: 'actions', label: 'Actions', className: 'text-right' },
+];
+
+const LECTURE_COLUMNS: readonly AdminTableColumn[] = [
+  { key: 'lecture', label: 'Lecture & Course' },
+  { key: 'owner', label: 'Owner' },
+  { key: 'status', label: 'Status & Duration' },
+  { key: 'order', label: 'Order Health' },
+  { key: 'audio', label: 'Audio' },
+  { key: 'actions', label: 'Actions', className: 'text-right' },
+];
+
+const AUDIO_COLUMNS: readonly AdminTableColumn[] = [
+  { key: 'key', label: 'Storage Key' },
+  { key: 'lecture', label: 'Linked Lecture' },
+  { key: 'owner', label: 'Owner' },
+  { key: 'size', label: 'Size' },
+  { key: 'state', label: 'State' },
+  { key: 'actions', label: 'Actions', className: 'text-right' },
+];
 
 export function ContentPage() {
   const { client, refreshNonce } = useAdmin();
@@ -37,15 +69,21 @@ export function ContentPage() {
 
   // Courses state
   const [courses, setCourses] = useState<AdminCourseRow[]>([]);
+  const [coursesPagination, setCoursesPagination] = useState<PaginationMeta | null>(null);
   const [coursesSearch, setCoursesSearch] = useState('');
+  const debouncedCoursesSearch = useDebouncedValue(coursesSearch, 250);
   const [includeDeletedCourses, setIncludeDeletedCourses] = useState(false);
+  const [coursesPage, setCoursesPage] = useState(1);
   const [deleteCourseTarget, setDeleteCourseTarget] = useState<AdminCourseRow | null>(null);
 
   // Lectures state
   const [lectures, setLectures] = useState<AdminLectureRow[]>([]);
+  const [lecturesPagination, setLecturesPagination] = useState<PaginationMeta | null>(null);
   const [lecturesSearch, setLecturesSearch] = useState('');
+  const debouncedLecturesSearch = useDebouncedValue(lecturesSearch, 250);
   const [lectureStatusFilter, setLectureStatusFilter] = useState<'all' | LectureStatus>('all');
   const [needsRebalanceOnly, setNeedsRebalanceOnly] = useState(false);
+  const [lecturesPage, setLecturesPage] = useState(1);
   const [rebalancingId, setRebalancingId] = useState<string | null>(null);
   const [deleteLectureTarget, setDeleteLectureTarget] = useState<{
     lecture: AdminLectureRow;
@@ -55,7 +93,9 @@ export function ContentPage() {
   // Audio state
   const [audioData, setAudioData] = useState<AudioListResponse | null>(null);
   const [audioSearch, setAudioSearch] = useState('');
+  const debouncedAudioSearch = useDebouncedValue(audioSearch, 250);
   const [orphansOnly, setOrphansOnly] = useState(false);
+  const [audioPage, setAudioPage] = useState(1);
   const [deleteAudioTarget, setDeleteAudioTarget] = useState<AdminAudioRow | null>(null);
 
   // Orphan cleanup modal
@@ -66,58 +106,111 @@ export function ContentPage() {
 
   const [busyAction, setBusyAction] = useState(false);
 
-  const loadCourses = useCallback(async () => {
-    try {
-      const res = await client.listCourses({
-        search: coursesSearch.trim() || undefined,
-        includeDeleted: includeDeletedCourses,
-      });
-      setCourses(res.items);
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Could not load courses',
-        description: err instanceof Error ? err.message : 'Please retry.',
-      });
-    }
-  }, [client, coursesSearch, includeDeletedCourses, pushToast]);
+  const coursesReqIdRef = useRef(0);
+  const lecturesReqIdRef = useRef(0);
+  const audioReqIdRef = useRef(0);
 
-  const loadLectures = useCallback(async () => {
-    try {
-      const res = await client.listLectures({
-        search: lecturesSearch.trim() || undefined,
-        status: lectureStatusFilter === 'all' ? undefined : lectureStatusFilter,
-        needsRebalance: needsRebalanceOnly || undefined,
-      });
-      setLectures(res.items);
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Could not load lectures',
-        description: err instanceof Error ? err.message : 'Please retry.',
-      });
-    }
-  }, [client, lectureStatusFilter, lecturesSearch, needsRebalanceOnly, pushToast]);
+  const loadCourses = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++coursesReqIdRef.current;
+      try {
+        const res = await client.listCourses(
+          {
+            search: debouncedCoursesSearch.trim() || undefined,
+            includeDeleted: includeDeletedCourses,
+            page: coursesPage,
+            pageSize: 25,
+          },
+          signal,
+        );
+        if (reqId !== coursesReqIdRef.current || signal?.aborted) return;
+        setCourses(res.items);
+        setCoursesPagination(res.pagination);
+      } catch (err) {
+        if (reqId !== coursesReqIdRef.current || signal?.aborted || isAbortError(err)) return;
+        pushToast({
+          kind: 'error',
+          title: 'Could not load courses',
+          description: err instanceof Error ? err.message : 'Please retry.',
+        });
+      }
+    },
+    [client, coursesPage, debouncedCoursesSearch, includeDeletedCourses, pushToast],
+  );
 
-  const loadAudio = useCallback(async () => {
-    try {
-      const res = await client.listAudio({
-        search: audioSearch.trim() || undefined,
-        orphansOnly: orphansOnly || undefined,
-      });
-      setAudioData(res);
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Could not load audio storage',
-        description: err instanceof Error ? err.message : 'Please retry.',
-      });
-    }
-  }, [audioSearch, client, orphansOnly, pushToast]);
+  const loadLectures = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++lecturesReqIdRef.current;
+      try {
+        const res = await client.listLectures(
+          {
+            search: debouncedLecturesSearch.trim() || undefined,
+            status: lectureStatusFilter === 'all' ? undefined : lectureStatusFilter,
+            needsRebalance: needsRebalanceOnly || undefined,
+            page: lecturesPage,
+            pageSize: 25,
+          },
+          signal,
+        );
+        if (reqId !== lecturesReqIdRef.current || signal?.aborted) return;
+        setLectures(res.items);
+        setLecturesPagination(res.pagination);
+      } catch (err) {
+        if (reqId !== lecturesReqIdRef.current || signal?.aborted || isAbortError(err)) return;
+        pushToast({
+          kind: 'error',
+          title: 'Could not load lectures',
+          description: err instanceof Error ? err.message : 'Please retry.',
+        });
+      }
+    },
+    [client, debouncedLecturesSearch, lectureStatusFilter, lecturesPage, needsRebalanceOnly, pushToast],
+  );
+
+  const loadAudio = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++audioReqIdRef.current;
+      try {
+        const res = await client.listAudio(
+          {
+            search: debouncedAudioSearch.trim() || undefined,
+            orphansOnly: orphansOnly || undefined,
+            page: audioPage,
+            pageSize: 25,
+          },
+          signal,
+        );
+        if (reqId !== audioReqIdRef.current || signal?.aborted) return;
+        setAudioData(res);
+      } catch (err) {
+        if (reqId !== audioReqIdRef.current || signal?.aborted || isAbortError(err)) return;
+        pushToast({
+          kind: 'error',
+          title: 'Could not load audio storage',
+          description: err instanceof Error ? err.message : 'Please retry.',
+        });
+      }
+    },
+    [audioPage, client, debouncedAudioSearch, orphansOnly, pushToast],
+  );
 
   useEffect(() => {
-    void Promise.all([loadCourses(), loadLectures(), loadAudio()]);
-  }, [loadAudio, loadCourses, loadLectures, refreshNonce]);
+    const controller = new AbortController();
+    void loadCourses(controller.signal);
+    return () => controller.abort();
+  }, [loadCourses, refreshNonce]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadLectures(controller.signal);
+    return () => controller.abort();
+  }, [loadLectures, refreshNonce]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadAudio(controller.signal);
+    return () => controller.abort();
+  }, [loadAudio, refreshNonce]);
 
   const handleConfirmDeleteCourse = async () => {
     if (!deleteCourseTarget) return;
@@ -268,8 +361,8 @@ export function ContentPage() {
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'courses', label: 'Courses', badge: courses.length },
-            { value: 'lectures', label: 'Lectures', badge: lectures.length },
+            { value: 'courses', label: 'Courses', badge: coursesPagination?.total ?? courses.length },
+            { value: 'lectures', label: 'Lectures', badge: lecturesPagination?.total ?? lectures.length },
             {
               value: 'audio',
               label: 'Audio Storage',
@@ -310,106 +403,88 @@ export function ContentPage() {
                 leadingIcon="search"
                 placeholder="Search course title or owner email..."
                 value={coursesSearch}
-                onChange={(e) => setCoursesSearch(e.target.value)}
+                onChange={(e) => {
+                  setCoursesSearch(e.target.value);
+                  setCoursesPage(1);
+                }}
               />
             </div>
             <CustomSwitch
               label="Include deleted courses"
               checked={includeDeletedCourses}
-              onCheckedChange={setIncludeDeletedCourses}
+              onCheckedChange={(checked) => {
+                setIncludeDeletedCourses(checked);
+                setCoursesPage(1);
+              }}
             />
           </div>
 
-          <div
-            className="overflow-x-auto rounded-[10px]"
-            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          <AdminTable
+            minWidthClass="min-w-[780px]"
+            columns={COURSE_COLUMNS}
+            isEmpty={courses.length === 0}
+            emptyMessage="No courses found."
+            pagination={coursesPagination}
+            itemLabel="courses"
+            onPageChange={setCoursesPage}
           >
-            <table className="w-full min-w-[780px] border-collapse text-left text-[13px]">
-              <thead>
-                <tr
-                  style={{
-                    backgroundColor: 'var(--bg-sidebar)',
-                    borderBottom: '1px solid var(--border-hairline)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <th className="px-4 py-3 font-medium">Course</th>
-                  <th className="px-3 py-3 font-medium">Owner</th>
-                  <th className="px-3 py-3 font-medium">Lectures</th>
-                  <th className="px-3 py-3 font-medium">Blocks</th>
-                  <th className="px-3 py-3 font-medium">Audio Size</th>
-                  <th className="px-3 py-3 font-medium">Updated</th>
-                  <th className="px-4 py-3 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {courses.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                      No courses found.
-                    </td>
-                  </tr>
-                ) : (
-                  courses.map((course) => (
-                    <tr
-                      key={`${course.userId}:${course.id}`}
-                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
-                    >
-                      <td className="px-4 py-3.5">
-                        <div className="flex items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="size-2.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: course.colorHex }}
-                          />
-                          <div>
-                            <div className="flex items-center gap-2 font-medium">
-                              <span>{course.title}</span>
-                              {course.deletedAt !== null ? <Badge tone="danger">Deleted</Badge> : null}
-                            </div>
-                            <div
-                              className="font-mono text-[11.5px] tabular-nums"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              {course.id}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-3 py-3.5" style={{ color: 'var(--text-secondary)' }}>
-                        {course.ownerEmail}
-                      </td>
-                      <td className="px-3 py-3.5 font-mono tabular-nums">
-                        {formatNumber(course.lectureCount)}
-                      </td>
-                      <td className="px-3 py-3.5 font-mono tabular-nums">
-                        {formatNumber(course.blockCount)}
-                      </td>
-                      <td className="px-3 py-3.5 font-mono tabular-nums">
-                        {formatBytes(course.audioBytes)}
-                      </td>
-                      <td
-                        className="px-3 py-3.5 font-mono text-[12px] tabular-nums"
-                        style={{ color: 'var(--text-secondary)' }}
+            {courses.map((course) => (
+              <tr
+                key={`${course.userId}:${course.id}`}
+                style={{ borderBottom: '1px solid var(--border-hairline)' }}
+              >
+                <td className="px-4 py-3.5">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      aria-hidden="true"
+                      className="size-2.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: course.colorHex }}
+                    />
+                    <div>
+                      <div className="flex items-center gap-2 font-medium">
+                        <span>{course.title}</span>
+                        {course.deletedAt !== null ? <Badge tone="danger">Deleted</Badge> : null}
+                      </div>
+                      <div
+                        className="font-mono text-[11.5px] tabular-nums"
+                        style={{ color: 'var(--text-muted)' }}
                       >
-                        {formatTimestamp(course.updatedAt)}
-                      </td>
-                      <td className="px-4 py-3.5 text-right">
-                        <CustomButton
-                          variant="danger-soft"
-                          visualSize="xs"
-                          onClick={() => setDeleteCourseTarget(course)}
-                        >
-                          <Icon name="trash" size={13} />
-                          <span>Delete</span>
-                        </CustomButton>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                        {course.id}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+                <td className="px-3 py-3.5" style={{ color: 'var(--text-secondary)' }}>
+                  {course.ownerEmail}
+                </td>
+                <td className="px-3 py-3.5 font-mono tabular-nums">
+                  {formatNumber(course.lectureCount)}
+                </td>
+                <td className="px-3 py-3.5 font-mono tabular-nums">
+                  {formatNumber(course.blockCount)}
+                </td>
+                <td className="px-3 py-3.5 font-mono tabular-nums">
+                  {formatBytes(course.audioBytes)}
+                </td>
+                <td
+                  className="px-3 py-3.5 font-mono text-[12px] tabular-nums"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {formatTimestamp(course.updatedAt)}
+                </td>
+                <td className="px-4 py-3.5 text-right">
+                  <CustomButton
+                    variant="danger-soft"
+                    visualSize="xs"
+                    onClick={() => setDeleteCourseTarget(course)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>Delete</span>
+                  </CustomButton>
+                </td>
+              </tr>
+            ))}
+          </AdminTable>
         </div>
       ) : null}
 
@@ -426,14 +501,20 @@ export function ContentPage() {
                   leadingIcon="search"
                   placeholder="Search lecture, course, or owner..."
                   value={lecturesSearch}
-                  onChange={(e) => setLecturesSearch(e.target.value)}
+                  onChange={(e) => {
+                    setLecturesSearch(e.target.value);
+                    setLecturesPage(1);
+                  }}
                 />
               </div>
               <CustomSelect
                 id="lectures-status-filter"
                 ariaLabel="Filter by lecture status"
                 value={lectureStatusFilter}
-                onChange={(v) => setLectureStatusFilter(v as 'all' | LectureStatus)}
+                onChange={(v) => {
+                  setLectureStatusFilter(v as 'all' | LectureStatus);
+                  setLecturesPage(1);
+                }}
                 options={[
                   { value: 'all', label: 'All statuses' },
                   { value: 'RECORDING', label: 'Recording' },
@@ -446,156 +527,136 @@ export function ContentPage() {
             <CustomSwitch
               label="Needs rebalance only"
               checked={needsRebalanceOnly}
-              onCheckedChange={setNeedsRebalanceOnly}
+              onCheckedChange={(checked) => {
+                setNeedsRebalanceOnly(checked);
+                setLecturesPage(1);
+              }}
             />
           </div>
 
-          <div
-            className="overflow-x-auto rounded-[10px]"
-            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          <AdminTable
+            minWidthClass="min-w-[940px]"
+            columns={LECTURE_COLUMNS}
+            isEmpty={lectures.length === 0}
+            emptyMessage="No lectures match the active filters."
+            pagination={lecturesPagination}
+            itemLabel="lectures"
+            onPageChange={setLecturesPage}
           >
-            <table className="w-full min-w-[940px] border-collapse text-left text-[13px]">
-              <thead>
-                <tr
-                  style={{
-                    backgroundColor: 'var(--bg-sidebar)',
-                    borderBottom: '1px solid var(--border-hairline)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <th className="px-4 py-3 font-medium">Lecture & Course</th>
-                  <th className="px-3 py-3 font-medium">Owner</th>
-                  <th className="px-3 py-3 font-medium">Status & Duration</th>
-                  <th className="px-3 py-3 font-medium">Order Health</th>
-                  <th className="px-3 py-3 font-medium">Audio</th>
-                  <th className="px-4 py-3 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {lectures.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                      No lectures match the active filters.
-                    </td>
-                  </tr>
-                ) : (
-                  lectures.map((lec) => (
-                    <tr
-                      key={`${lec.userId}:${lec.id}`}
-                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
+            {lectures.map((lec) => (
+              <tr
+                key={`${lec.userId}:${lec.id}`}
+                style={{ borderBottom: '1px solid var(--border-hairline)' }}
+              >
+                <td className="px-4 py-3.5 align-top">
+                  <div className="font-medium">{lec.title}</div>
+                  <div className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                    {lec.courseTitle}
+                  </div>
+                  <div
+                    className="mt-0.5 font-mono text-[11px] tabular-nums"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {lec.blockCount} blocks ({lec.lockedBlockCount} edited by user)
+                  </div>
+                </td>
+
+                <td className="px-3 py-3.5 align-top" style={{ color: 'var(--text-secondary)' }}>
+                  {lec.ownerEmail}
+                </td>
+
+                <td className="px-3 py-3.5 align-top">
+                  <div className="flex flex-col items-start gap-1">
+                    <Badge
+                      tone={
+                        lec.status === 'RECORDING'
+                          ? 'accent'
+                          : lec.status === 'COMPLETED'
+                            ? 'success'
+                            : 'warning'
+                      }
+                      dot
                     >
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="font-medium">{lec.title}</div>
-                        <div className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                          {lec.courseTitle}
-                        </div>
-                        <div
-                          className="mt-0.5 font-mono text-[11px] tabular-nums"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {lec.blockCount} blocks ({lec.lockedBlockCount} edited by user)
-                        </div>
-                      </td>
+                      {lec.status === 'RECORDING'
+                        ? 'Recording'
+                        : lec.status === 'COMPLETED'
+                          ? 'Completed'
+                          : 'Paused'}
+                    </Badge>
+                    <span
+                      className="font-mono text-[12px] tabular-nums"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {formatDurationMs(lec.durationMs)}
+                    </span>
+                  </div>
+                </td>
 
-                      <td className="px-3 py-3.5 align-top" style={{ color: 'var(--text-secondary)' }}>
-                        {lec.ownerEmail}
-                      </td>
+                <td className="px-3 py-3.5 align-top">
+                  <div className="flex flex-col items-start gap-1">
+                    {lec.needsRebalance ? (
+                      <Badge tone="warning" dot>
+                        Needs rebalance
+                      </Badge>
+                    ) : (
+                      <Badge tone="success">Balanced</Badge>
+                    )}
+                    <span
+                      className="font-mono text-[11.5px] tabular-nums"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Epoch {lec.rebalanceEpoch} · max key {lec.maxSortKeyLength}
+                    </span>
+                  </div>
+                </td>
 
-                      <td className="px-3 py-3.5 align-top">
-                        <div className="flex flex-col items-start gap-1">
-                          <Badge
-                            tone={
-                              lec.status === 'RECORDING'
-                                ? 'accent'
-                                : lec.status === 'COMPLETED'
-                                  ? 'success'
-                                  : 'warning'
-                            }
-                            dot
-                          >
-                            {lec.status === 'RECORDING'
-                              ? 'Recording'
-                              : lec.status === 'COMPLETED'
-                                ? 'Completed'
-                                : 'Paused'}
-                          </Badge>
-                          <span
-                            className="font-mono text-[12px] tabular-nums"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {formatDurationMs(lec.durationMs)}
-                          </span>
-                        </div>
-                      </td>
+                <td className="px-3 py-3.5 align-top font-mono text-[12px] tabular-nums">
+                  {lec.audioObject ? (
+                    <span>{formatBytes(lec.audioObject.sizeBytes)}</span>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)' }}>None</span>
+                  )}
+                </td>
 
-                      <td className="px-3 py-3.5 align-top">
-                        <div className="flex flex-col items-start gap-1">
-                          {lec.needsRebalance ? (
-                            <Badge tone="warning" dot>
-                              Needs rebalance
-                            </Badge>
-                          ) : (
-                            <Badge tone="success">Balanced</Badge>
-                          )}
-                          <span
-                            className="font-mono text-[11.5px] tabular-nums"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            Epoch {lec.rebalanceEpoch} · max key {lec.maxSortKeyLength}
-                          </span>
-                        </div>
-                      </td>
-
-                      <td className="px-3 py-3.5 align-top font-mono text-[12px] tabular-nums">
-                        {lec.audioObject ? (
-                          <span>{formatBytes(lec.audioObject.sizeBytes)}</span>
-                        ) : (
-                          <span style={{ color: 'var(--text-muted)' }}>None</span>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="flex flex-wrap items-center justify-end gap-1">
-                          <CustomButton
-                            variant={lec.needsRebalance ? 'primary' : 'outline'}
-                            visualSize="xs"
-                            loading={rebalancingId === lec.id}
-                            onClick={() => {
-                              void handleRebalance(lec);
-                            }}
-                          >
-                            <Icon name="rotate-ccw" size={13} />
-                            <span>Rebalance Order</span>
-                          </CustomButton>
-                          {lec.audioObject ? (
-                            <CustomButton
-                              variant="ghost"
-                              visualSize="xs"
-                              onClick={() =>
-                                setDeleteLectureTarget({ lecture: lec, audioOnly: true })
-                              }
-                            >
-                              Delete Audio
-                            </CustomButton>
-                          ) : null}
-                          <CustomButton
-                            variant="icon"
-                            visualSize="xs"
-                            aria-label={`Delete lecture ${lec.title}`}
-                            onClick={() =>
-                              setDeleteLectureTarget({ lecture: lec, audioOnly: false })
-                            }
-                          >
-                            <Icon name="trash" size={14} />
-                          </CustomButton>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                <td className="px-4 py-3.5 align-top">
+                  <div className="flex flex-wrap items-center justify-end gap-1">
+                    <CustomButton
+                      variant={lec.needsRebalance ? 'primary' : 'outline'}
+                      visualSize="xs"
+                      loading={rebalancingId === lec.id}
+                      onClick={() => {
+                        void handleRebalance(lec);
+                      }}
+                    >
+                      <Icon name="rotate-ccw" size={13} />
+                      <span>Rebalance Order</span>
+                    </CustomButton>
+                    {lec.audioObject ? (
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
+                        onClick={() =>
+                          setDeleteLectureTarget({ lecture: lec, audioOnly: true })
+                        }
+                      >
+                        Delete Audio
+                      </CustomButton>
+                    ) : null}
+                    <CustomButton
+                      variant="icon"
+                      visualSize="xs"
+                      aria-label={`Delete lecture ${lec.title}`}
+                      onClick={() =>
+                        setDeleteLectureTarget({ lecture: lec, audioOnly: false })
+                      }
+                    >
+                      <Icon name="trash" size={14} />
+                    </CustomButton>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </AdminTable>
         </div>
       ) : null}
 
@@ -649,97 +710,80 @@ export function ContentPage() {
                 leadingIcon="search"
                 placeholder="Search storage key, lecture, or owner..."
                 value={audioSearch}
-                onChange={(e) => setAudioSearch(e.target.value)}
+                onChange={(e) => {
+                  setAudioSearch(e.target.value);
+                  setAudioPage(1);
+                }}
               />
             </div>
             <CustomSwitch
               label="Orphan objects only"
               checked={orphansOnly}
-              onCheckedChange={setOrphansOnly}
+              onCheckedChange={(checked) => {
+                setOrphansOnly(checked);
+                setAudioPage(1);
+              }}
             />
           </div>
 
-          <div
-            className="overflow-x-auto rounded-[10px]"
-            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          <AdminTable
+            minWidthClass="min-w-[820px]"
+            columns={AUDIO_COLUMNS}
+            isEmpty={(audioData?.items ?? []).length === 0}
+            emptyMessage="No audio objects match the current filter."
+            pagination={audioData?.pagination}
+            itemLabel="audio objects"
+            onPageChange={setAudioPage}
           >
-            <table className="w-full min-w-[820px] border-collapse text-left text-[13px]">
-              <thead>
-                <tr
-                  style={{
-                    backgroundColor: 'var(--bg-sidebar)',
-                    borderBottom: '1px solid var(--border-hairline)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <th className="px-4 py-3 font-medium">Storage Key</th>
-                  <th className="px-3 py-3 font-medium">Linked Lecture</th>
-                  <th className="px-3 py-3 font-medium">Owner</th>
-                  <th className="px-3 py-3 font-medium">Size</th>
-                  <th className="px-3 py-3 font-medium">State</th>
-                  <th className="px-4 py-3 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(audioData?.items ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                      No audio objects match the current filter.
-                    </td>
-                  </tr>
-                ) : (
-                  (audioData?.items ?? []).map((obj) => (
-                    <tr
-                      key={obj.r2Key}
-                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
-                    >
-                      <td className="px-4 py-3.5 font-mono text-[12px] tabular-nums">
-                        {obj.r2Key}
-                      </td>
-                      <td className="px-3 py-3.5">
-                        {obj.lectureTitle ? (
-                          <span>{obj.lectureTitle}</span>
-                        ) : (
-                          <span style={{ color: 'var(--text-muted)' }}>Unlinked recording</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3.5" style={{ color: 'var(--text-secondary)' }}>
-                        {obj.ownerEmail ?? 'Unknown'}
-                      </td>
-                      <td className="px-3 py-3.5 font-mono tabular-nums">
-                        {formatBytes(obj.sizeBytes)}
-                      </td>
-                      <td className="px-3 py-3.5">
-                        {obj.state === 'orphan_r2' ? (
-                          <Badge tone="warning" dot>
-                            Orphan
-                          </Badge>
-                        ) : obj.state === 'missing_blob' ? (
-                          <Badge tone="danger" dot>
-                            Missing
-                          </Badge>
-                        ) : (
-                          <Badge tone="success" dot>
-                            Linked
-                          </Badge>
-                        )}
-                      </td>
-                      <td className="px-4 py-3.5 text-right">
-                        <CustomButton
-                          variant="danger-soft"
-                          visualSize="xs"
-                          onClick={() => setDeleteAudioTarget(obj)}
-                        >
-                          <Icon name="trash" size={13} />
-                          <span>Delete File</span>
-                        </CustomButton>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+            {(audioData?.items ?? []).map((obj) => (
+              <tr
+                key={obj.r2Key}
+                style={{ borderBottom: '1px solid var(--border-hairline)' }}
+              >
+                <td className="px-4 py-3.5 font-mono text-[12px] tabular-nums">
+                  {obj.r2Key}
+                </td>
+                <td className="px-3 py-3.5">
+                  {obj.lectureTitle ? (
+                    <span>{obj.lectureTitle}</span>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)' }}>Unlinked recording</span>
+                  )}
+                </td>
+                <td className="px-3 py-3.5" style={{ color: 'var(--text-secondary)' }}>
+                  {obj.ownerEmail ?? 'Unknown'}
+                </td>
+                <td className="px-3 py-3.5 font-mono tabular-nums">
+                  {formatBytes(obj.sizeBytes)}
+                </td>
+                <td className="px-3 py-3.5">
+                  {obj.state === 'orphan_r2' ? (
+                    <Badge tone="warning" dot>
+                      Orphan
+                    </Badge>
+                  ) : obj.state === 'missing_blob' ? (
+                    <Badge tone="danger" dot>
+                      Missing
+                    </Badge>
+                  ) : (
+                    <Badge tone="success" dot>
+                      Linked
+                    </Badge>
+                  )}
+                </td>
+                <td className="px-4 py-3.5 text-right">
+                  <CustomButton
+                    variant="danger-soft"
+                    visualSize="xs"
+                    onClick={() => setDeleteAudioTarget(obj)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>Delete File</span>
+                  </CustomButton>
+                </td>
+              </tr>
+            ))}
+          </AdminTable>
         </div>
       ) : null}
 

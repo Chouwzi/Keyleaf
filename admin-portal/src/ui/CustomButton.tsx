@@ -18,67 +18,29 @@ export interface CustomButtonProps extends ButtonHTMLAttributes<HTMLButtonElemen
   loading?: boolean;
 }
 
-const VARIANT_STYLES: Record<CustomButtonVariant, CSSProperties> = {
-  primary: {
-    backgroundColor: 'var(--accent)',
-    color: 'var(--on-accent)',
-    border: '1px solid transparent',
-  },
-  secondary: {
-    backgroundColor: 'var(--bg-subtle)',
-    color: 'var(--text-primary)',
-    border: '1px solid var(--border-hairline)',
-  },
-  outline: {
-    backgroundColor: 'var(--bg-canvas)',
-    color: 'var(--text-primary)',
-    border: '1px solid var(--border-hairline)',
-  },
-  ghost: {
-    backgroundColor: 'transparent',
-    color: 'var(--text-secondary)',
-    border: '1px solid transparent',
-  },
-  danger: {
-    backgroundColor: 'var(--danger)',
-    color: 'var(--on-accent)',
-    border: '1px solid transparent',
-  },
-  'danger-soft': {
-    backgroundColor: 'var(--danger-soft)',
-    color: 'var(--danger-text)',
-    border: '1px solid transparent',
-  },
-  icon: {
-    backgroundColor: 'transparent',
-    color: 'var(--text-secondary)',
-    border: '1px solid transparent',
-  },
+type VariantTuple = readonly [bg: string, fg: string, border: string, hover: string];
+
+const VARIANT_TABLE: Record<CustomButtonVariant, VariantTuple> = {
+  primary: ['var(--accent)', 'var(--on-accent)', 'transparent', 'group-hover:bg-[var(--accent-hover)]'],
+  secondary: ['var(--bg-subtle)', 'var(--text-primary)', 'var(--border-hairline)', 'group-hover:bg-[var(--border-hairline)]'],
+  outline: ['var(--bg-canvas)', 'var(--text-primary)', 'var(--border-hairline)', 'group-hover:bg-[var(--bg-subtle)]'],
+  ghost: ['transparent', 'var(--text-secondary)', 'transparent', 'group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]'],
+  danger: ['var(--danger)', 'var(--on-accent)', 'transparent', 'group-hover:opacity-90'],
+  'danger-soft': ['var(--danger-soft)', 'var(--danger-text)', 'transparent', 'group-hover:opacity-85'],
+  icon: ['transparent', 'var(--text-secondary)', 'transparent', 'group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]'],
 };
 
-const HOVER_CLASSES: Record<CustomButtonVariant, string> = {
-  primary: 'group-hover:bg-[var(--accent-hover)]',
-  secondary: 'group-hover:bg-[var(--border-hairline)]',
-  outline: 'group-hover:bg-[var(--bg-subtle)]',
-  ghost: 'group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]',
-  danger: 'group-hover:opacity-90',
-  'danger-soft': 'group-hover:opacity-85',
-  icon: 'group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]',
+const SIZE_SPECS: Record<CustomButtonVisualSize, readonly [textCls: string, iconCls: string]> = {
+  xs: ['h-[28px] rounded-[7px] px-2.5 text-[12px] gap-1.5', 'size-[28px] rounded-[7px] p-0'],
+  sm: ['h-[32px] rounded-[8px] px-3 text-[12.5px] gap-1.5', 'size-[32px] rounded-[8px] p-0'],
+  md: ['h-[36px] rounded-[8px] px-3.5 text-[13px] gap-2', 'size-[36px] rounded-[8px] p-0'],
+  lg: ['h-[40px] rounded-[9px] px-4 text-[13.5px] gap-2', 'size-[40px] rounded-[9px] p-0'],
 };
 
-const VISUAL_SIZE_CLASS: Record<CustomButtonVisualSize, string> = {
-  xs: 'h-[28px] rounded-[7px] px-2.5 text-[12px] gap-1.5',
-  sm: 'h-[32px] rounded-[8px] px-3 text-[12.5px] gap-1.5',
-  md: 'h-[36px] rounded-[8px] px-3.5 text-[13px] gap-2',
-  lg: 'h-[40px] rounded-[9px] px-4 text-[13.5px] gap-2',
-};
-
-const ICON_SIZE_CLASS: Record<CustomButtonVisualSize, string> = {
-  xs: 'size-[28px] rounded-[7px] p-0',
-  sm: 'size-[32px] rounded-[8px] p-0',
-  md: 'size-[36px] rounded-[8px] p-0',
-  lg: 'size-[40px] rounded-[9px] p-0',
-};
+function resolveSurfaceStyle(variant: CustomButtonVariant, extra?: CSSProperties): CSSProperties {
+  const [backgroundColor, color, borderColor] = VARIANT_TABLE[variant];
+  return { backgroundColor, color, border: `1px solid ${borderColor}`, ...extra };
+}
 
 export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
   (
@@ -95,14 +57,14 @@ export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
     },
     ref,
   ) => {
-    const isDisabled = disabled || loading;
-    const isIcon = variant === 'icon';
+    const [, , , hoverClass] = VARIANT_TABLE[variant];
+    const [textCls, iconCls] = SIZE_SPECS[visualSize];
 
     return (
       <button
         ref={ref}
         type={type}
-        disabled={isDisabled}
+        disabled={disabled || loading}
         aria-busy={loading ? 'true' : undefined}
         className={cn(
           'group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none',
@@ -114,14 +76,11 @@ export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
         <span
           className={cn(
             'inline-flex items-center justify-center font-medium whitespace-nowrap transition-[background-color,color,opacity,transform] duration-150 ease-out group-active:scale-[0.98] group-disabled:active:scale-100',
-            isIcon ? ICON_SIZE_CLASS[visualSize] : VISUAL_SIZE_CLASS[visualSize],
+            variant === 'icon' ? iconCls : textCls,
             className?.includes('w-full') && 'w-full',
-            HOVER_CLASSES[variant],
+            hoverClass,
           )}
-          style={{
-            ...VARIANT_STYLES[variant],
-            ...style,
-          }}
+          style={resolveSurfaceStyle(variant, style)}
         >
           {children}
         </span>

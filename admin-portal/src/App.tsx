@@ -3,6 +3,7 @@ import { AdminProvider, useAdmin, type AdminSessionMode } from './api/AdminConte
 import type { AdminDataSource } from './api/adminApiClient';
 import type { AdminRoutePath } from './api/types';
 import { AdminShell } from './components/AdminShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ContentPage } from './pages/ContentPage';
 import { LoginPage } from './pages/LoginPage';
 import { ModelsPage } from './pages/ModelsPage';
@@ -16,6 +17,7 @@ export interface AppProps {
   initialMode?: AdminSessionMode;
   initialRoute?: AdminRoutePath;
   dataSourceOverride?: AdminDataSource;
+  fetchImpl?: typeof fetch;
 }
 
 function AdminPortalContent({ initialRoute }: Readonly<{ initialRoute?: AdminRoutePath }>) {
@@ -28,29 +30,37 @@ function AdminPortalContent({ initialRoute }: Readonly<{ initialRoute?: AdminRou
   }
 
   return (
-    <AdminShell
-      route={route}
-      onNavigate={navigate}
-      activeDefaultModel={activeDefaultModel}
-    >
-      {route === '/' ? (
-        <OverviewPage onNavigate={navigate} onDefaultsLoaded={setActiveDefaultModel} />
-      ) : null}
-      {route === '/models' ? <ModelsPage onDefaultsChanged={setActiveDefaultModel} /> : null}
-      {route === '/users' ? <UsersPage /> : null}
-      {route === '/content' ? <ContentPage /> : null}
-      {route === '/system' ? <SystemPage /> : null}
-    </AdminShell>
+    <ErrorBoundary onReset={() => navigate('/')}>
+      <AdminShell
+        route={route}
+        onNavigate={navigate}
+        activeDefaultModel={activeDefaultModel}
+      >
+        {route === '/' ? (
+          <OverviewPage onNavigate={navigate} onDefaultsLoaded={setActiveDefaultModel} />
+        ) : null}
+        {route === '/models' ? <ModelsPage onDefaultsChanged={setActiveDefaultModel} /> : null}
+        {route === '/users' ? <UsersPage /> : null}
+        {route === '/content' ? <ContentPage /> : null}
+        {route === '/system' ? <SystemPage /> : null}
+      </AdminShell>
+    </ErrorBoundary>
   );
 }
 
-export function App({ initialMode, initialRoute, dataSourceOverride }: AppProps) {
+export function App({ initialMode, initialRoute, dataSourceOverride, fetchImpl }: AppProps) {
   return (
-    <ToastProvider>
-      <AdminProvider initialMode={initialMode} dataSourceOverride={dataSourceOverride}>
-        <AdminPortalContent initialRoute={initialRoute} />
-        <ToastViewport />
-      </AdminProvider>
-    </ToastProvider>
+    <ErrorBoundary>
+      <ToastProvider>
+        <AdminProvider
+          initialMode={initialMode}
+          dataSourceOverride={dataSourceOverride}
+          fetchImpl={fetchImpl}
+        >
+          <AdminPortalContent initialRoute={initialRoute} />
+          <ToastViewport />
+        </AdminProvider>
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

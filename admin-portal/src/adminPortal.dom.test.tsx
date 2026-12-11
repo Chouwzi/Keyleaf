@@ -1,58 +1,26 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { App } from './App';
 import type { AdminRoutePath } from './api/types';
-
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-let container: HTMLElement | null = null;
-let root: Root | null = null;
-
-async function flush(): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
-    await act(async () => {
-      await Promise.resolve();
-    });
-  }
-}
+import {
+  findButtonByText,
+  flushMicrotasks,
+  mountTestPortal,
+  unmountTestPortal,
+} from './testHelpers';
 
 async function mountPortal(
   mode: 'signed_out' | 'preview' = 'preview',
   route: AdminRoutePath = '/',
 ): Promise<HTMLElement> {
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  root = createRoot(container);
-  await act(async () => {
-    root!.render(<App initialMode={mode} initialRoute={route} />);
-  });
-  await flush();
-  return container;
+  return mountTestPortal({ initialMode: mode, initialRoute: route });
 }
 
-function findButton(rootEl: ParentNode, textMatch: RegExp): HTMLButtonElement {
-  const buttons = Array.from(rootEl.querySelectorAll<HTMLButtonElement>('button'));
-  const found = buttons.find((b) => textMatch.test(b.textContent ?? ''));
-  if (!found) {
-    throw new Error(`Button matching ${String(textMatch)} not found`);
-  }
-  return found;
-}
+const flush = flushMicrotasks;
+const findButton = findButtonByText;
 
 afterEach(() => {
-  if (root) {
-    act(() => {
-      root!.unmount();
-    });
-    root = null;
-  }
-  if (container) {
-    container.remove();
-    container = null;
-  }
-  document.body.innerHTML = '';
+  unmountTestPortal();
 });
 
 describe('Keyleaf Admin Portal pages and CRUD flows', () => {

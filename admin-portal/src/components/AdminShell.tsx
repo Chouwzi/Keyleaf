@@ -60,7 +60,7 @@ export function AdminShell({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const meta = ROUTE_TITLES[route];
+  const meta = ROUTE_TITLES[route] ?? ROUTE_TITLES['/'];
 
   const handleSelectNav = (path: AdminRoutePath) => {
     onNavigate(path);
@@ -176,13 +176,18 @@ export function AdminShell({
       {mobileNavOpen ? (
         <div
           className="fixed inset-0 flex lg:hidden"
-          style={{ zIndex: 'var(--z-drawer)', backgroundColor: 'var(--scrim)' }}
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setMobileNavOpen(false);
-          }}
+          style={{ zIndex: 'var(--z-drawer)' }}
         >
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Dismiss navigation menu"
+            onClick={() => setMobileNavOpen(false)}
+            className="fixed inset-0 cursor-default border-0 p-0"
+            style={{ backgroundColor: 'var(--scrim)' }}
+          />
           <div
-            className="flex h-full w-[264px] flex-col"
+            className="relative z-10 flex h-full w-[264px] flex-col"
             style={{
               backgroundColor: 'var(--bg-sidebar)',
               borderRight: '1px solid var(--border-hairline)',

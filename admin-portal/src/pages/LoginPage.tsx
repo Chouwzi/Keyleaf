@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useAdmin } from '../api/AdminContext';
 import { AdminApiError } from '../api/adminApiClient';
+import { AdminValidationError } from '../utils/url';
 import {
   CustomButton,
   CustomInput,
@@ -24,6 +25,11 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    setCustomServerAddress(apiBase);
+    setShowServerOverride(Boolean(apiBase));
+  }, [apiBase]);
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setErrorMessage(null);
@@ -44,7 +50,7 @@ export function LoginPage() {
         await signInWithCredential(sessionCredential.trim(), serverAddr);
       }
     } catch (err) {
-      if (err instanceof AdminApiError) {
+      if (err instanceof AdminApiError || err instanceof AdminValidationError) {
         setErrorMessage(err.message);
       } else {
         setErrorMessage('Could not verify administrator sign-in. Try again or open Preview Mode.');
@@ -113,7 +119,7 @@ export function LoginPage() {
             className="mb-4"
           />
 
-          <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
+          <form noValidate onSubmit={handleSubmit} className="flex flex-col gap-3.5">
             {authTab === 'password' ? (
               <>
                 <CustomInput
@@ -140,6 +146,8 @@ export function LoginPage() {
                 id="login-session-key"
                 label="Admin Session Credential"
                 placeholder="Paste signed session credential"
+                autoComplete="off"
+                spellCheck={false}
                 revealToggle
                 monospace
                 helperText="Verified immediately against your Keyleaf server."

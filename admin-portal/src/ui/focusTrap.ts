@@ -1,71 +1,106 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-  '[role="combobox"]:not([disabled])',
-  '[role="switch"]:not([disabled])',
-].join(', ');
+const TABBABLE_NODES =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [role="combobox"]:not([disabled]), [role="switch"]:not([disabled])';
 
-export function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-  return nodes.filter((el) => {
-    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-      return false;
-    }
-    return el.getClientRects().length > 0 || el.offsetParent !== null || el === document.activeElement;
-  });
+function isVisibleTabbable(node: HTMLElement): boolean {
+  if (node.hasAttribute('disabled') || node.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  return node === document.activeElement || node.offsetParent !== null || node.getClientRects().length > 0;
 }
 
-export function trapTabKey(event: KeyboardEvent, container: HTMLElement): void {
-  if (event.key !== 'Tab') return;
-  const focusables = getFocusableElements(container);
-  if (focusables.length === 0) {
-    event.preventDefault();
-    container.focus();
-    return;
-  }
-  const first = focusables[0]!;
-  const last = focusables[focusables.length - 1]!;
-  const active = document.activeElement as HTMLElement | null;
-
-  if (event.shiftKey) {
-    if (!active || active === first || !container.contains(active)) {
-      event.preventDefault();
-      last.focus();
-    }
-  } else if (!active || active === last || !container.contains(active)) {
-    event.preventDefault();
-    first.focus();
-  }
+export function listTabbableNodes(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(TABBABLE_NODES)).filter(isVisibleTabbable);
 }
 
-export function useFocusRestore(isOpen: boolean): void {
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+function isTopOverlay(panel: HTMLElement | null): boolean {
+  if (!panel) return false;
+  const openLayers = document.querySelectorAll('[role="alertdialog"], [role="dialog"][aria-modal="true"]');
+  return openLayers.length === 0 || openLayers[openLayers.length - 1] === panel;
+}
+
+export interface OverlayKeyboardOptions {
+  open: boolean;
+  panelRef: RefObject<HTMLElement | null>;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  respectFloating?: boolean;
+  onDismiss: () => void;
+}
+
+/**
+ * Manages initial focus, focus restoration on close, Escape dismissal for the topmost modal,
+ * and Tab-key containment within an overlay panel.
+ */
+export function useOverlayFocus({
+  open,
+  panelRef,
+  initialFocusRef,
+  respectFloating = true,
+  onDismiss,
+}: OverlayKeyboardOptions): void {
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      const active = document.activeElement;
-      previousFocusRef.current =
-        active instanceof HTMLElement &&
-        active !== document.body &&
-        active !== document.documentElement
-          ? active
-          : null;
-      return () => {
-        const target = previousFocusRef.current;
-        previousFocusRef.current = null;
-        if (target && target.isConnected) {
-          requestAnimationFrame(() => {
-            if (target.isConnected) target.focus();
-          });
-        }
-      };
+    if (!open) {
+      openerRef.current = null;
+      return;
     }
-    previousFocusRef.current = null;
-    return undefined;
-  }, [isOpen]);
+
+    const active = document.activeElement;
+    openerRef.current =
+      active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+        ? active
+        : null;
+
+    const panel = panelRef.current;
+    if (panel) {
+      const initialTarget = initialFocusRef?.current ?? listTabbableNodes(panel)[0] ?? panel;
+      initialTarget.focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const currentPanel = panelRef.current;
+      if (!currentPanel || !isTopOverlay(currentPanel)) return;
+
+      if (event.key === 'Escape') {
+        if (respectFloating && document.querySelector('[data-kl-floating="true"], [role="listbox"]')) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        onDismiss();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+      const items = listTabbableNodes(currentPanel);
+      if (items.length === 0) {
+        event.preventDefault();
+        currentPanel.focus();
+        return;
+      }
+
+      const activeNode = document.activeElement as HTMLElement | null;
+      const inside = Boolean(activeNode && currentPanel.contains(activeNode));
+      const boundary = event.shiftKey ? items[0] : items[items.length - 1];
+      const wrapTarget = event.shiftKey ? items[items.length - 1] : items[0];
+      if (!inside || activeNode === boundary) {
+        event.preventDefault();
+        wrapTarget?.focus();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      const returnNode = openerRef.current;
+      openerRef.current = null;
+      if (returnNode?.isConnected) {
+        requestAnimationFrame(() => {
+          if (returnNode.isConnected) returnNode.focus();
+        });
+      }
+    };
+  }, [initialFocusRef, onDismiss, open, panelRef, respectFloating]);
 }

@@ -1,3 +1,5 @@
+import { normalizeRoute } from '../router';
+import { normalizeHexColor, validateAdminApiBase } from '../utils/url';
 import type {
   AdminAudioRow,
   AdminAuditLogRow,
@@ -47,6 +49,12 @@ export interface AdminApiClientOptions {
   baseUrl?: string;
   getAuthCredential: () => string | null;
   fetchImpl?: typeof fetch;
+  onRefreshSession?: () => Promise<string | null>;
+  onUnauthorized?: () => void;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return Boolean(err instanceof Error && err.name === 'AbortError');
 }
 
 function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
@@ -62,7 +70,7 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
 
 function normalizeBaseUrl(raw?: string): string {
   if (!raw) return '';
-  return raw.trim().replace(/\/+$/, '');
+  return validateAdminApiBase(raw);
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -232,7 +240,7 @@ export function normalizeOverviewResponse(
           severity,
           title: String(row.title ?? ''),
           detail: String(row.detail ?? ''),
-          route: (row.route as OverviewResponse['recentAlerts'][number]['route']) ?? '/',
+          route: normalizeRoute(String(row.route ?? '/')),
           metricLabel: typeof row.metricLabel === 'string' ? row.metricLabel : undefined,
         };
       })
@@ -374,7 +382,7 @@ export function normalizeAdminCourse(raw: Record<string, unknown>): AdminCourseR
     userId: String(raw.userId ?? ''),
     ownerEmail: String(raw.ownerEmail ?? ''),
     title: String(raw.title ?? ''),
-    colorHex: String(raw.colorHex ?? '#2563eb'),
+    colorHex: normalizeHexColor(raw.colorHex),
     lectureCount: toNumber(raw.lectureCount),
     blockCount: toNumber(raw.blockCount),
     audioBytes: toNumber(raw.audioBytes),
@@ -546,12 +554,15 @@ export interface AdminDataSource {
   getMe(): Promise<AdminMeResponse>;
   getOverview(range: AdminRange): Promise<OverviewResponse>;
 
-  listModels(filters?: {
-    provider?: string;
-    enabled?: string;
-    tier?: string;
-    search?: string;
-  }): Promise<ModelsListResponse>;
+  listModels(
+    filters?: {
+      provider?: string;
+      enabled?: string;
+      tier?: string;
+      search?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ModelsListResponse>;
   createModel(input: CreateModelInput): Promise<{ model: AdminModelRecord }>;
   updateModel(modelId: string, patch: UpdateModelInput): Promise<{ model: AdminModelRecord }>;
   setDefaultModel(
@@ -561,16 +572,19 @@ export interface AdminDataSource {
   testModel(modelId: string, prompt?: string): Promise<ModelTestResult>;
   deleteModel(modelId: string): Promise<{ deleted: true; id: string }>;
 
-  listUsers(filters?: {
-    search?: string;
-    role?: string;
-    status?: string;
-    mode?: string;
-    sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
-    order?: 'asc' | 'desc';
-    page?: number;
-    pageSize?: number;
-  }): Promise<UsersListResponse>;
+  listUsers(
+    filters?: {
+      search?: string;
+      role?: string;
+      status?: string;
+      mode?: string;
+      sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
+      order?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<UsersListResponse>;
   getUserDetail(userId: string): Promise<UserDetailResponse>;
   createUser(input: CreateUserInput): Promise<{ user: AdminUserRecord }>;
   updateUser(userId: string, patch: UpdateUserInput): Promise<{ user: AdminUserRecord }>;
@@ -584,13 +598,16 @@ export interface AdminDataSource {
     purgeAudio: boolean,
   ): Promise<{ deleted: true; userId: string; purgedAudioObjects: number }>;
 
-  listCourses(filters?: {
-    userId?: string;
-    search?: string;
-    includeDeleted?: boolean;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }>;
+  listCourses(
+    filters?: {
+      userId?: string;
+      search?: string;
+      includeDeleted?: boolean;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }>;
   deleteCourse(
     userId: string,
     courseId: string,
@@ -601,16 +618,19 @@ export interface AdminDataSource {
     freedBytes: number;
   }>;
 
-  listLectures(filters?: {
-    userId?: string;
-    courseId?: string;
-    status?: LectureStatus;
-    hasAudio?: boolean;
-    needsRebalance?: boolean;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }>;
+  listLectures(
+    filters?: {
+      userId?: string;
+      courseId?: string;
+      status?: LectureStatus;
+      hasAudio?: boolean;
+      needsRebalance?: boolean;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }>;
   rebalanceLecture(
     userId: string,
     lectureId: string,
@@ -627,13 +647,16 @@ export interface AdminDataSource {
     audioOnly: boolean,
   ): Promise<{ deleted: true; audioOnly: boolean; freedBytes: number }>;
 
-  listAudio(filters?: {
-    orphansOnly?: boolean;
-    userId?: string;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<AudioListResponse>;
+  listAudio(
+    filters?: {
+      orphansOnly?: boolean;
+      userId?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<AudioListResponse>;
   cleanupOrphanAudio(dryRun: boolean, r2Keys?: string[]): Promise<OrphanCleanupResponse>;
   deleteAudioObject(r2Key: string): Promise<{ deleted: true; r2Key: string; freedBytes: number }>;
 
@@ -641,33 +664,54 @@ export interface AdminDataSource {
   updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }>;
   runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult>;
 
-  listAuditLogs(filters?: {
-    action?: string;
-    actorId?: string;
-    targetType?: string;
-    outcome?: string;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }>;
-  listErrorLogs(filters?: {
-    code?: string;
-    route?: string;
-    severity?: ErrorSeverity;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }>;
+  listAuditLogs(
+    filters?: {
+      action?: string;
+      actorId?: string;
+      targetType?: string;
+      outcome?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }>;
+  listErrorLogs(
+    filters?: {
+      code?: string;
+      route?: string;
+      severity?: ErrorSeverity;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }>;
 }
 
 export class AdminApiClient implements AdminDataSource {
   private readonly baseUrl: string;
   private readonly getAuthCredential: () => string | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly onRefreshSession?: () => Promise<string | null>;
+  private readonly onUnauthorized?: () => void;
+  private pendingRefresh: Promise<string | null> | null = null;
 
   constructor(options: AdminApiClientOptions) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
     this.getAuthCredential = options.getAuthCredential;
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
+    this.onRefreshSession = options.onRefreshSession;
+    this.onUnauthorized = options.onUnauthorized;
+  }
+
+  private async tryRefreshOnce(): Promise<string | null> {
+    if (!this.onRefreshSession) return null;
+    if (!this.pendingRefresh) {
+      this.pendingRefresh = this.onRefreshSession().finally(() => {
+        this.pendingRefresh = null;
+      });
+    }
+    return this.pendingRefresh;
   }
 
   private async request<T>(
@@ -675,6 +719,8 @@ export class AdminApiClient implements AdminDataSource {
     path: string,
     body?: unknown,
     requireAuth = true,
+    signal?: AbortSignal,
+    allowRefreshRetry = true,
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -695,13 +741,24 @@ export class AdminApiClient implements AdminDataSource {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal,
       });
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw err;
+      }
       throw new AdminApiError(
         0,
         'NETWORK_UNREACHABLE',
         'Could not reach the Keyleaf server. Check the server address or try Preview Mode.',
       );
+    }
+
+    if (response.status === 401 && requireAuth && allowRefreshRetry && !path.startsWith('/v1/auth/')) {
+      const refreshed = await this.tryRefreshOnce();
+      if (refreshed) {
+        return this.request<T>(method, path, body, requireAuth, signal, false);
+      }
     }
 
     let parsed: unknown = null;
@@ -715,6 +772,9 @@ export class AdminApiClient implements AdminDataSource {
     }
 
     if (!response.ok) {
+      if (response.status === 401 && requireAuth && !path.startsWith('/v1/auth/')) {
+        this.onUnauthorized?.();
+      }
       const errEnvelope = (
         parsed as { error?: { code?: string; userMessage?: string; message?: string } } | null
       )?.error;
@@ -755,6 +815,41 @@ export class AdminApiClient implements AdminDataSource {
     };
   }
 
+  async refreshSession(refreshToken: string): Promise<LoginResponse> {
+    const res = await this.request<Record<string, unknown>>(
+      'POST',
+      '/v1/auth/refresh',
+      { refreshToken },
+      false,
+      undefined,
+      false,
+    );
+    const accessToken = String(res.accessToken ?? res.token ?? '');
+    if (!accessToken) {
+      throw new AdminApiError(
+        401,
+        'AUTH_REQUIRED',
+        'Sign-in session expired or not recognized.',
+      );
+    }
+    return {
+      accessToken,
+      refreshToken: typeof res.refreshToken === 'string' ? res.refreshToken : undefined,
+      user: res.user as LoginResponse['user'],
+    };
+  }
+
+  async logout(refreshToken?: string): Promise<void> {
+    await this.request<unknown>(
+      'POST',
+      '/v1/auth/logout',
+      refreshToken ? { refreshToken } : {},
+      true,
+      undefined,
+      false,
+    );
+  }
+
   getMe(): Promise<AdminMeResponse> {
     return this.request<AdminMeResponse>('GET', '/v1/admin/me');
   }
@@ -767,12 +862,15 @@ export class AdminApiClient implements AdminDataSource {
     return normalizeOverviewResponse(raw, range);
   }
 
-  listModels(filters?: {
-    provider?: string;
-    enabled?: string;
-    tier?: string;
-    search?: string;
-  }): Promise<ModelsListResponse> {
+  listModels(
+    filters?: {
+      provider?: string;
+      enabled?: string;
+      tier?: string;
+      search?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ModelsListResponse> {
     return this.request<ModelsListResponse>(
       'GET',
       `/v1/admin/models${buildQuery({
@@ -781,6 +879,9 @@ export class AdminApiClient implements AdminDataSource {
         tier: filters?.tier,
         search: filters?.search,
       })}`,
+      undefined,
+      true,
+      signal,
     );
   }
 
@@ -818,21 +919,24 @@ export class AdminApiClient implements AdminDataSource {
     return this.request('DELETE', `/v1/admin/models/${encodeURIComponent(modelId)}`);
   }
 
-  async listUsers(filters?: {
-    search?: string;
-    role?: string;
-    status?: string;
-    mode?: string;
-    sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
-    order?: 'asc' | 'desc';
-    page?: number;
-    pageSize?: number;
-  }): Promise<UsersListResponse> {
+  async listUsers(
+    filters?: {
+      search?: string;
+      role?: string;
+      status?: string;
+      mode?: string;
+      sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
+      order?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<UsersListResponse> {
     const raw = await this.request<{
       items: Record<string, unknown>[];
       pagination: PaginationMeta;
       summary: UsersListResponse['summary'];
-    }>('GET', `/v1/admin/users${buildQuery(filters ?? {})}`);
+    }>('GET', `/v1/admin/users${buildQuery(filters ?? {})}`, undefined, true, signal);
     return {
       items: (raw.items ?? []).map(normalizeAdminUser),
       pagination: raw.pagination,
@@ -912,17 +1016,20 @@ export class AdminApiClient implements AdminDataSource {
     );
   }
 
-  async listCourses(filters?: {
-    userId?: string;
-    search?: string;
-    includeDeleted?: boolean;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }> {
+  async listCourses(
+    filters?: {
+      userId?: string;
+      search?: string;
+      includeDeleted?: boolean;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }> {
     const raw = await this.request<{
       items: Record<string, unknown>[];
       pagination: PaginationMeta;
-    }>('GET', `/v1/admin/content/courses${buildQuery(filters ?? {})}`);
+    }>('GET', `/v1/admin/content/courses${buildQuery(filters ?? {})}`, undefined, true, signal);
     return {
       items: (raw.items ?? []).map(normalizeAdminCourse),
       pagination: raw.pagination,
@@ -944,20 +1051,23 @@ export class AdminApiClient implements AdminDataSource {
     );
   }
 
-  async listLectures(filters?: {
-    userId?: string;
-    courseId?: string;
-    status?: LectureStatus;
-    hasAudio?: boolean;
-    needsRebalance?: boolean;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+  async listLectures(
+    filters?: {
+      userId?: string;
+      courseId?: string;
+      status?: LectureStatus;
+      hasAudio?: boolean;
+      needsRebalance?: boolean;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
     const raw = await this.request<{
       items: Record<string, unknown>[];
       pagination: PaginationMeta;
-    }>('GET', `/v1/admin/content/lectures${buildQuery(filters ?? {})}`);
+    }>('GET', `/v1/admin/content/lectures${buildQuery(filters ?? {})}`, undefined, true, signal);
     return {
       items: (raw.items ?? []).map(normalizeAdminLecture),
       pagination: raw.pagination,
@@ -992,18 +1102,21 @@ export class AdminApiClient implements AdminDataSource {
     );
   }
 
-  async listAudio(filters?: {
-    orphansOnly?: boolean;
-    userId?: string;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<AudioListResponse> {
+  async listAudio(
+    filters?: {
+      orphansOnly?: boolean;
+      userId?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<AudioListResponse> {
     const raw = await this.request<{
       items: Record<string, unknown>[];
       summary: AudioListResponse['summary'];
       pagination: PaginationMeta;
-    }>('GET', `/v1/admin/content/audio${buildQuery(filters ?? {})}`);
+    }>('GET', `/v1/admin/content/audio${buildQuery(filters ?? {})}`, undefined, true, signal);
     return {
       items: (raw.items ?? []).map(normalizeAdminAudio),
       summary: raw.summary,
@@ -1045,36 +1158,42 @@ export class AdminApiClient implements AdminDataSource {
     );
   }
 
-  async listAuditLogs(filters?: {
-    action?: string;
-    actorId?: string;
-    targetType?: string;
-    outcome?: string;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }> {
+  async listAuditLogs(
+    filters?: {
+      action?: string;
+      actorId?: string;
+      targetType?: string;
+      outcome?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }> {
     const raw = await this.request<{
       items: Record<string, unknown>[];
       pagination: PaginationMeta;
-    }>('GET', `/v1/admin/audit-logs${buildQuery(filters ?? {})}`);
+    }>('GET', `/v1/admin/audit-logs${buildQuery(filters ?? {})}`, undefined, true, signal);
     return {
       items: (raw.items ?? []).map(normalizeAuditLogRow),
       pagination: raw.pagination,
     };
   }
 
-  async listErrorLogs(filters?: {
-    code?: string;
-    route?: string;
-    severity?: ErrorSeverity;
-    page?: number;
-    pageSize?: number;
-  }): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
+  async listErrorLogs(
+    filters?: {
+      code?: string;
+      route?: string;
+      severity?: ErrorSeverity;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
     const raw = await this.request<{
       items: Record<string, unknown>[];
       pagination: PaginationMeta;
-    }>('GET', `/v1/admin/errors${buildQuery(filters ?? {})}`);
+    }>('GET', `/v1/admin/errors${buildQuery(filters ?? {})}`, undefined, true, signal);
     return {
       items: (raw.items ?? []).map(normalizeErrorLogRow),
       pagination: raw.pagination,

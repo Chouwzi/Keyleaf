@@ -270,6 +270,7 @@ export interface UserDetailResponse {
 export interface CreateUserInput {
   email: string;
   displayName?: string;
+  password?: string;
   role?: UserRole;
   quotas?: Partial<UserQuotas>;
 }

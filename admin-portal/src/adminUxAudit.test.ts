@@ -2,13 +2,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { act, createElement } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { App, type AppProps } from './App';
 import type { AdminRoutePath } from './api/types';
-
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { flushMicrotasks, mountTestPortal, unmountTestPortal } from './testHelpers';
 
 interface UxRulesFile {
   bannedJargon: Array<{ term: string; source: string; flags: string }>;
@@ -33,46 +30,14 @@ function collectSourceFiles(dir: string): string[] {
   return results;
 }
 
-let container: HTMLElement | null = null;
-let root: Root | null = null;
-
-async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
-    await act(async () => {
-      await Promise.resolve();
-    });
-  }
-}
-
-function unmountApp(): void {
-  if (root) {
-    act(() => {
-      root!.unmount();
-    });
-    root = null;
-  }
-  if (container) {
-    container.remove();
-    container = null;
-  }
-  document.body.innerHTML = '';
-}
-
 async function mountApp(
   mode: 'signed_out' | 'preview',
   route: AdminRoutePath = '/',
 ): Promise<HTMLElement> {
-  unmountApp();
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  root = createRoot(container);
-  const props: AppProps = { initialMode: mode, initialRoute: route };
-  await act(async () => {
-    root!.render(createElement(App, props));
-  });
-  await flushMicrotasks();
-  return container;
+  return mountTestPortal({ initialMode: mode, initialRoute: route });
 }
+
+const unmountApp = unmountTestPortal;
 
 afterEach(() => {
   unmountApp();
@@ -114,6 +79,16 @@ describe('admin-portal mechanical UX invariants', () => {
 
     const tokensCss = fs.readFileSync(path.join(SRC_ROOT, 'styles/tokens.css'), 'utf8');
     expect(tokensCss).toContain('@media (prefers-reduced-motion: reduce)');
+
+    const headersPath = path.resolve(SRC_ROOT, '../public/_headers');
+    expect(fs.existsSync(headersPath), 'admin-portal/public/_headers must exist').toBe(true);
+    const headersText = fs.readFileSync(headersPath, 'utf8');
+    expect(headersText).toContain('X-Frame-Options: DENY');
+    expect(headersText).toContain('X-Content-Type-Options: nosniff');
+    expect(headersText).toContain('Referrer-Policy: no-referrer');
+    expect(headersText).toContain("Content-Security-Policy: default-src 'self'");
+    expect(headersText).toContain("frame-ancestors 'none'");
+    expect(headersText).toContain("script-src 'self'");
   });
 
   it('Login screen and every authenticated page render zero banned jargon and zero emojis', async () => {
