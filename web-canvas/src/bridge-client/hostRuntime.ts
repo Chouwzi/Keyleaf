@@ -499,7 +499,15 @@ export function useDocumentFacet(): DocumentFacet {
         runtime.submit('notebook.exportMarkdown', { lectureId, mode }),
       saveAnchor: (lectureId: string, blockId: string | null) =>
         runtime.submit('notebook.saveAnchor', { lectureId, blockId }),
-      runAssistant: (payload: RunAssistantPayload) => runtime.submit('notebook.runAssistant', payload),
+      runAssistant: (payload: RunAssistantPayload) => {
+        if (payload.action === 'polish' || payload.action === 'rebuild') {
+          return runtime.submit('notebook.runAssistant', payload, { timeoutMs: 180_000 });
+        }
+        if (payload.action === 'ask') {
+          return runtime.submit('notebook.runAssistant', payload, { timeoutMs: 95_000 });
+        }
+        return runtime.submit('notebook.runAssistant', payload);
+      },
       markBlockLocallyLocked: (lectureId: string, blockId: string) =>
         runtime.markBlockLocallyLocked(lectureId, blockId),
       createBlankLecture: (courseId: string, title?: string) =>
