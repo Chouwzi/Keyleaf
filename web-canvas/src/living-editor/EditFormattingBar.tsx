@@ -2,6 +2,11 @@ import type { Editor } from '@tiptap/core';
 import { useEffect, useReducer, useRef, useState, type MouseEvent } from 'react';
 import { CustomButton, Icon, Popover } from '../ui-primitives';
 import {
+  canIndentListSelection,
+  canOutdentListSelection,
+  countListItemAncestorsAt,
+} from './extensions/blockSchema';
+import {
   HIGHLIGHT_COLORS,
   isHighlightColor,
   type HighlightColor,
@@ -9,6 +14,10 @@ import {
 
 export interface EditFormattingBarProps {
   editor: Editor | null;
+}
+
+export function countListItemAncestors(editor: Editor): number {
+  return countListItemAncestorsAt(editor.state.selection.$from);
 }
 
 const HIGHLIGHT_LABELS: Record<HighlightColor, string> = {
@@ -47,6 +56,9 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
   const activeHighlightColor: HighlightColor = isHighlightColor(activeHighlightAttr)
     ? activeHighlightAttr
     : selectedColor;
+
+  const canIndent = canIndentListSelection(editor);
+  const canOutdent = canOutdentListSelection(editor);
 
   const preventFocusLoss = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
@@ -155,6 +167,68 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
           onClick={() => setPickerOpen((prev) => !prev)}
         >
           <Icon name="chevron-down" size={14} />
+        </CustomButton>
+
+        <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+
+        <CustomButton
+          variant="icon"
+          aria-label="Decrease indent"
+          title="Decrease indent"
+          disabled={!canOutdent}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => {
+            if (!canOutdent) return;
+            editor.chain().focus().liftListItem('listItem').run();
+          }}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="7 8 3 12 7 16" />
+            <line x1="21" y1="6" x2="11" y2="6" />
+            <line x1="21" y1="12" x2="11" y2="12" />
+            <line x1="21" y1="18" x2="11" y2="18" />
+          </svg>
+        </CustomButton>
+
+        <CustomButton
+          variant="icon"
+          aria-label="Increase indent"
+          title="Increase indent"
+          disabled={!canIndent}
+          className="vn-edit-toolbar-btn"
+          onMouseDown={preventFocusLoss}
+          onClick={() => {
+            if (!canIndent) return;
+            editor.chain().focus().sinkListItem('listItem').run();
+          }}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="3 8 7 12 3 16" />
+            <line x1="21" y1="6" x2="11" y2="6" />
+            <line x1="21" y1="12" x2="11" y2="12" />
+            <line x1="21" y1="18" x2="11" y2="18" />
+          </svg>
         </CustomButton>
       </div>
 

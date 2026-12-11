@@ -120,3 +120,66 @@ it('keeps spoken brace markers and short timestamps as visible SRT text', () => 
   expect(formatTranscriptSubtitles(cues, 'vtt')).toContain('{\\an8} {b}');
   expect(srt).toContain('00:01:00 → 00:01:02');
 });
+
+it('DR4-L2: aligns DOCX headings, Unicode bullets, mixed nested lists, and continuous numbered blocks while escaping XML', () => {
+  const blocks = [
+    block('h2', '## Line One\nLine Two & <tag>'),
+    block('h3', '###   '),
+    block('bullet', '• Unicode parent\n  1. Nested step A\n  2. Nested step B'),
+    block('numbered', '1. First step\n  - Nested bullet <x>\n2. Second step'),
+    block('numbered', '1. Third step\n2. Fourth step'),
+    block('divider', ''),
+    block('numbered', '1. Restarted after divider'),
+  ];
+  const bytes = formatLectureDocx(lecture, blocks, { includeTimestamps: false });
+  const { parts } = readWordParts(bytes);
+  const document = parts.get('word/document.xml')!;
+  const numbering = parts.get('word/numbering.xml')!;
+
+  // Multiline heading flattened & XML-escaped; bare '###   ' omitted without leaking literal hashes
+  expect(document).toContain('Line One Line Two &amp; &lt;tag&gt;</w:t>');
+  expect(document).not.toContain('###');
+  expect(document).not.toContain('##');
+
+  // Unicode bullet marker stripped cleanly
+  expect(document).toContain('>Unicode parent</w:t>');
+  expect(document).not.toContain('• Unicode parent');
+
+  // Mixed nested lists use separate bullet (abstractNumId=0) and ordered (abstractNumId=1) numIds
+  expect(document).toContain('>Nested step A</w:t>');
+  expect(document).toContain('>Nested bullet &lt;x&gt;</w:t>');
+  const numMap = new Map(
+    [...numbering.matchAll(/<w:num w:numId="(\d+)"><w:abstractNumId w:val="(\d+)"\/>(.*?)<\/w:num>/g)].map(
+      (m) => [m[1]!, { abstractId: m[2]!, override: m[3]! }],
+    ),
+  );
+  const findItemNum = (label: string) => {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = document.match(
+      new RegExp(`<w:ilvl w:val="(\\d+)"/><w:numId w:val="(\\d+)"/></w:numPr></w:pPr><w:r><w:t xml:space="preserve">${escaped}</w:t>`),
+    );
+    expect(m, `missing Word list item for ${label}`).not.toBeNull();
+    return { ilvl: Number(m![1]), numId: m![2]!, meta: numMap.get(m![2]!)! };
+  };
+
+  const unicodeParent = findItemNum('Unicode parent');
+  const nestedStepA = findItemNum('Nested step A');
+  const firstStep = findItemNum('First step');
+  const nestedBullet = findItemNum('Nested bullet &lt;x&gt;');
+  const secondStep = findItemNum('Second step');
+  const thirdStep = findItemNum('Third step');
+  const restartedStep = findItemNum('Restarted after divider');
+
+  expect(unicodeParent).toMatchObject({ ilvl: 0, meta: { abstractId: '0' } });
+  expect(nestedStepA).toMatchObject({ ilvl: 1, meta: { abstractId: '1' } });
+  expect(firstStep).toMatchObject({ ilvl: 0, meta: { abstractId: '1' } });
+  expect(nestedBullet).toMatchObject({ ilvl: 1, meta: { abstractId: '0' } });
+  // Second step shares the same ordered numId as First step so Word continues 1 -> 2 across nested bullets
+  expect(secondStep.numId).toBe(firstStep.numId);
+  // Consecutive numbered block continues at 3 via OOXML startOverride
+  expect(thirdStep.meta.abstractId).toBe('1');
+  expect(thirdStep.meta.override).toContain('<w:startOverride w:val="3"/>');
+  // Divider resets numbering back to 1 (no startOverride)
+  expect(restartedStep.meta.abstractId).toBe('1');
+  expect(restartedStep.meta.override).toBe('');
+});

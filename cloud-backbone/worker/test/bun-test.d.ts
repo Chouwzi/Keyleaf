@@ -39,3 +39,25 @@ declare namespace Bun {
   }
   function file(path: string | URL): BunFile;
 }
+
+declare module 'bun:sqlite' {
+  export interface SqliteChanges {
+    changes: number;
+    lastInsertRowid: number | bigint;
+  }
+
+  export interface SqliteStatement {
+    all(...params: unknown[]): Record<string, unknown>[];
+    get(...params: unknown[]): Record<string, unknown> | null;
+    run(...params: unknown[]): SqliteChanges;
+  }
+
+  export class Database {
+    constructor(filename?: string, options?: { strict?: boolean; readonly?: boolean; create?: boolean });
+    exec(sql: string): void;
+    run(sql: string, ...params: unknown[]): SqliteChanges;
+    query(sql: string): SqliteStatement;
+    transaction<T extends (...args: never[]) => unknown>(fn: T): T;
+    close(): void;
+  }
+}

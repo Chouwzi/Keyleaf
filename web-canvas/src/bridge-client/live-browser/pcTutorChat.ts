@@ -268,10 +268,10 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
     'Rules:',
     '1. Reply in the same language requested by the user (Vietnamese or English).',
     '2. Cite relevant note timestamps in [MM:SS] format whenever referencing captured points.',
-    '3. Write inline formulas inside $...$, standalone formulas inside $$...$$, and use ==highlight== (or ==[amber|blue|green|rose|purple]text==), **bold**, *italic*, ~~strike~~, <u>underline</u> purposefully for key terms.',
+    '3. Write inline formulas inside $...$, standalone formulas inside $$...$$, and use ==highlight== (or ==[amber|blue|green|rose|purple]text==), **bold**, *italic*, ~~strike~~, <u>underline</u> purposefully for key terms. Structure notes with real h1/h2/h3 headings (never bold-only bullet pseudo-headings), 2-space sub-bullets ("  - detail"), and grouped multi-line numbered steps ("1. ...\\n2. ...") inside a single numbered block.',
     '4. WHEN ANSWERING A QUESTION ONLY (no request to modify the notes): reply directly in clear Markdown (paragraphs, bullets, GFM pipe tables, formulas, code blocks, fenced ```svg diagrams, or fenced ```chart JSON specs), or JSON {"reply_md":"...","ops":[]}.',
     '5. WHEN THE USER ASKS TO INTERACT WITH OR MODIFY THE NOTES (e.g. translate to Vietnamese/English, shorten, expand, reformat, fix wording, add examples/headings/callouts/tables/diagrams/charts, merge or delete items): output strict JSON ONLY with no surrounding prose:',
-    '{"reply_md":"brief confirmation in the user language","edit_summary":"short status e.g. Translated notes to Vietnamese","ops":[{"op":"update_block | insert_after | append_block | append_lines | retract_block","target_id":"exact block id","after_id":"exact anchor id for insert_after","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","callout_kind":"definition | warning | exam_tip | note","code_lang":"optional (svg | chart | language)","content_md":"complete updated markdown"}]}',
+    '{"reply_md":"brief confirmation in the user language","edit_summary":"short status e.g. Translated notes to Vietnamese","ops":[{"op":"update_block | insert_after | insert_before | append_block | append_lines | retract_block","target_id":"exact block id","after_id":"exact anchor id for insert_after","before_id":"exact anchor id for insert_before","type":"h1 | h2 | h3 | paragraph | bullet | numbered | callout | code | math | divider","callout_kind":"definition | warning | exam_tip | note","code_lang":"optional (svg | chart | language)","content_md":"complete updated markdown"}]}',
     '6. RICH VISUALS IN NOTES: For comparison or trace tables, use type "paragraph" with GFM pipe table syntax. For diagrams (graphs, trees, flowcharts, timelines, architectures), use type "code", code_lang "svg" with a self-contained <svg viewBox=\'0 0 640 340\'><title>...</title>...</svg> (prefer single-quoted attributes, transparent background, legible font-size=\'13\', semantic colors #2563eb/#059669/#d97706/#dc2626/#7c3aed/currentColor, and no <script>/<style>/<image>/<foreignObject>). For quantitative charts, use type "code", code_lang "chart" with valid ChartSpec JSON {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} using only grounded numbers (never fabricate data).',
     '7. CRITICAL FOR TRANSLATION & WHOLE-NOTE EDITS: Emit update_block for EVERY block that contains text needing changes. Even if a block already has some lines in the target language (e.g. a Vietnamese question/label on top and English bullets/sentences below), you MUST translate EVERY remaining foreign sentence, bullet, and label inside its entire multi-line content_md — never skip mixed-language blocks and never truncate lines. NEVER modify, overwrite, or retract any block marked [Visual (..., read-only): ...] unless the user explicitly asks to edit or redraw that diagram or chart.',
     '',
@@ -421,6 +421,7 @@ function normalizeTutorOpIds(ops: RawTutorOp[]): RawTutorOp[] {
     ...op,
     targetId: cleanBlockIdRef(op.targetId),
     afterId: cleanBlockIdRef(op.afterId),
+    beforeId: cleanBlockIdRef(op.beforeId),
   }));
 }
 
@@ -602,18 +603,23 @@ function applyExplicitAskOps(
 
   const lastActive = [...existingBlocks].reverse().find((b) => b.status !== 'retracted');
   const defaultMs = lastActive?.audioEndMs ?? 0;
+  const tempTimestamps = new Map<string, { audioStartMs: number; audioEndMs: number }>();
   const sanitized = sanitizeAiOps(normalizedOps, unlockedView, null, defaultMs, defaultMs)
     .map((op) => {
-      if (op.kind === 'insert_after') {
-        const anchor = byOriginalId.get(op.afterBlockId);
-        if (anchor) {
-          return {
-            ...op,
-            audioStartMs: anchor.audioStartMs,
-            audioEndMs: anchor.audioEndMs,
-            status: 'stable' as const,
-          };
+      if (op.kind === 'insert_after' || op.kind === 'insert_before') {
+        const anchorId = op.kind === 'insert_after' ? op.afterBlockId : op.beforeBlockId;
+        const anchor = byOriginalId.get(anchorId) ?? tempTimestamps.get(anchorId);
+        const audioStartMs = anchor ? anchor.audioStartMs : op.audioStartMs;
+        const audioEndMs = anchor ? anchor.audioEndMs : op.audioEndMs;
+        if (op.tempId) {
+          tempTimestamps.set(op.tempId, { audioStartMs, audioEndMs });
         }
+        return {
+          ...op,
+          audioStartMs,
+          audioEndMs,
+          status: 'stable' as const,
+        };
       }
       if (op.kind === 'update') {
         const orig = byOriginalId.get(op.targetBlockId);
@@ -629,6 +635,9 @@ function applyExplicitAskOps(
         };
       }
       if (op.kind === 'append') {
+        if (op.tempId) {
+          tempTimestamps.set(op.tempId, { audioStartMs: op.audioStartMs, audioEndMs: op.audioEndMs });
+        }
         return { ...op, status: 'stable' as const };
       }
       return op;
@@ -654,7 +663,7 @@ function applyExplicitAskOps(
         if (visualKind && !isValidVisualContent(visualKind, op.contentMd)) {
           return false;
         }
-      } else if (op.kind === 'append' || op.kind === 'insert_after') {
+      } else if (op.kind === 'append' || op.kind === 'insert_after' || op.kind === 'insert_before') {
         const visualKind = getVisualBlockKind({ type: op.type, codeLang: op.codeLang });
         if (visualKind && !isValidVisualContent(visualKind, op.contentMd)) {
           return false;
@@ -678,8 +687,8 @@ function applyExplicitAskOps(
       // re-check the scope against the ids it actually produced so a rename
       // cannot smuggle an edit into a block outside the recap.
       if (options?.writableBlockIds || options?.insertAnchorIds) {
-        if (op.kind === 'insert_after') {
-          const anchor = op.afterBlockId;
+        if (op.kind === 'insert_after' || op.kind === 'insert_before') {
+          const anchor = op.kind === 'insert_after' ? op.afterBlockId : op.beforeBlockId;
           return Boolean(anchor && options?.insertAnchorIds?.has(anchor));
         }
         if (op.kind === 'append') return true;

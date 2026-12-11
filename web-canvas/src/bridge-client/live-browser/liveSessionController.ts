@@ -1,4 +1,4 @@
-import type { NoteCapturePreferences } from '../../shared/noteFormatting';
+import { stripHeadingMarkdown, type NoteCapturePreferences } from '../../shared/noteFormatting';
 import { validateImportedAudioFile } from '../audioImportValidation';
 import type { HostErrorCode } from '../hostLink';
 import type { NotebookStore } from '../notebookStore';
@@ -753,13 +753,27 @@ export class LiveSessionController {
 
   private cancelConsolidationIfTargeting(lectureId: string, includeRebuild = false): void {
     this.bumpLectureConsolidationToken(lectureId);
+    if (
+      includeRebuild &&
+      this.consolidationKind === 'rebuild' &&
+      this.consolidationLectureId === lectureId
+    ) {
+      // Retain rebuild lock until executeRebuildFromAudio() unwinds so no concurrent
+      // rebuild/capture overlaps on the shared cancelable sleeper or synthesis pipeline.
+      this.consolidationCancelToken += 1;
+      this.pendingChunksOverride = null;
+      if (this.refinementLectureId === lectureId && this.refinementPhase !== 'idle') {
+        this.setRefinementStatus(null, 'idle', '', 0);
+      }
+      this.delegate.onCapturePendingChange(this.getPendingChunks());
+      this.sleeper.wake();
+      return;
+    }
+
     const isCancelableKind =
-      this.consolidationKind === 'master_review' ||
-      this.consolidationKind === 'pass2' ||
-      (includeRebuild && this.consolidationKind === 'rebuild');
+      this.consolidationKind === 'master_review' || this.consolidationKind === 'pass2';
 
     if (isCancelableKind && this.consolidationLectureId === lectureId) {
-      const wasRebuild = this.consolidationKind === 'rebuild';
       this.consolidationCancelToken += 1;
       this.consolidating = false;
       this.consolidationKind = 'none';
@@ -768,9 +782,6 @@ export class LiveSessionController {
       this.pendingChunksOverride = null;
       this.setRefinementStatus(null, 'idle', '', 0);
       this.delegate.onCapturePendingChange(this.getPendingChunks());
-      if (wasRebuild) {
-        this.sleeper.wake();
-      }
       return;
     }
 
@@ -817,10 +828,21 @@ export class LiveSessionController {
 
     const epoch = this.captureStateEpoch;
     const session = this.activeSession;
+    const repauseIfStillPaused = () => {
+      if (
+        !this.disposed &&
+        this.activeSession === session &&
+        this.recordingLectureId === lectureId &&
+        this.captureState === 'PAUSED'
+      ) {
+        session.pause();
+      }
+    };
     this.captureTransitionInFlight = true;
     try {
       await session.resume();
     } catch {
+      repauseIfStillPaused();
       return {
         ok: false,
         code: 'PERMISSION_DENIED',
@@ -836,6 +858,7 @@ export class LiveSessionController {
       this.recordingLectureId !== lectureId ||
       this.activeSession !== session
     ) {
+      repauseIfStillPaused();
       return {
         ok: false,
         code: 'CONFLICT',
@@ -1082,6 +1105,7 @@ export class LiveSessionController {
       await session.start();
       startSettled = true;
       if (micErrorMessage !== null) {
+        void session.stop().catch(() => undefined);
         return { ok: false, code: 'PERMISSION_DENIED', userMessage: micErrorMessage };
       }
       const currentCaptureState = this.getCaptureState();
@@ -1109,6 +1133,7 @@ export class LiveSessionController {
       startSettled = true;
       const msg = micErrorMessage ?? 'Allow microphone access to start recording.';
       rollbackFailedStart(false);
+      void session.stop().catch(() => undefined);
       return { ok: false, code: 'PERMISSION_DENIED', userMessage: msg };
     }
   }
@@ -1442,6 +1467,12 @@ export class LiveSessionController {
     const lectureId = lecture.id;
     const lecToken = this.getLectureConsolidationToken(lectureId);
     const { promise: activePromise, resolve: resolveConsolidation } = createDeferredVoid();
+    const isCancelled = () =>
+      this.disposed ||
+      this.activeConsolidation !== activePromise ||
+      this.getLectureConsolidationToken(lectureId) !== lecToken ||
+      !this.store.getLectures().some((l) => l.id === lectureId);
+
     this.consolidating = true;
     this.consolidationKind = 'rebuild';
     this.consolidationLectureId = lectureId;
@@ -1510,6 +1541,7 @@ export class LiveSessionController {
 
       let committedOps = 0;
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
+      let reviewFailed = false;
       const summary = await this.synthesis.rebuildFromSpeechChunks({
         lectureId,
         lectureTitle: lecture.title,
@@ -1520,17 +1552,19 @@ export class LiveSessionController {
         speechChunks: decoded.chunks,
         getCurrentBlocks: () => this.store.getBlocks(lectureId),
         commitOps: (ops) => {
+          if (this.activeConsolidation !== activePromise || isCancelled()) return;
           committedOps += this.commitSanitizedOps(lectureId, ops);
         },
         onPendingChunksChange: (pendingChunks) => {
+          if (this.activeConsolidation !== activePromise || isCancelled()) return;
           this.pendingChunksOverride = pendingChunks;
           this.delegate.onCapturePendingChange(pendingChunks);
         },
+        onReviewError: () => {
+          reviewFailed = true;
+        },
         sleep: (ms) => this.sleeper.sleep(ms),
-        isCancelled: () =>
-          this.disposed ||
-          this.getLectureConsolidationToken(lectureId) !== lecToken ||
-          !this.store.getLectures().some((l) => l.id === lectureId),
+        isCancelled,
       });
 
       if (this.disposed) {
@@ -1573,7 +1607,13 @@ export class LiveSessionController {
         };
       }
 
-      return { ok: true, message: 'Notes rebuilt from audio.', emitToast: true };
+      return {
+        ok: true,
+        message: reviewFailed
+          ? 'Notes rebuilt from audio, but final organization could not finish.'
+          : 'Notes rebuilt from audio.',
+        emitToast: true,
+      };
     } finally {
       if (this.activeConsolidation === activePromise) {
         this.consolidating = false;
@@ -1883,13 +1923,7 @@ export class LiveSessionController {
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
     if (!lecture || !/^Session \d+$/i.test(lecture.title.trim())) return;
     const headingMd = inferHeadingTitleCandidate(existing, ops);
-    const cleanTitle =
-      headingMd
-        ?.replace(/\$\$?([^$]+)\$\$?/g, '$1')
-        .replace(/[*_`~#]+/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 72) ?? '';
+    const cleanTitle = headingMd ? stripHeadingMarkdown(headingMd).slice(0, 72).trim() : '';
     if (cleanTitle.length >= 3) {
       this.store.updateLecture(lectureId, { title: cleanTitle });
       this.delegate.onLectureListChanged();
