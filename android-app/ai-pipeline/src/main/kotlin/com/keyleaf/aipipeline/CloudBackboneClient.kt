@@ -51,7 +51,10 @@ enum class CloudErrorCode {
     NOT_FOUND,
     SYNC_ITEM_LOCKED,
     SYNC_STALE_CHANGE,
+    MODEL_NOT_ALLOWED,
+    QUOTA_EXCEEDED,
     RATE_LIMITED,
+    USER_SUSPENDED,
     SYNTHESIS_UNAVAILABLE,
     SYNTHESIS_AUDIO_UNSUPPORTED,
     RESPONSE_TOO_LARGE,
@@ -325,6 +328,80 @@ data class HostedSynthesisResponse(
 )
 
 @Serializable
+data class CloudServerModel(
+    val id: String,
+    val displayName: String,
+    val provider: String = "gemini",
+    val tier: String = "fast",
+    val roles: List<String> = emptyList(),
+    val supportsAudio: Boolean = true,
+    val supportsNativeOgg: Boolean = true,
+    val supportsStreaming: Boolean = true,
+    val priority: Int = 100,
+    val description: String? = null,
+    val isDefaultFast: Boolean = false,
+    val isDefaultDeep: Boolean = false,
+)
+
+@Serializable
+data class CloudModelCatalog(
+    val catalogVersion: Int = 1,
+    val updatedAt: Long = 0L,
+    val defaultFastModel: String = CloudBackboneClient.DEFAULT_MODEL_ID,
+    val defaultDeepModel: String = CloudBackboneClient.DEFAULT_MODEL_ID,
+    val models: List<CloudServerModel> = emptyList(),
+    val authenticated: Boolean? = null,
+    val serverModeAvailable: Boolean? = null,
+    val byokAllowed: Boolean? = null,
+)
+
+@Serializable
+data class CloudHealthResult(
+    val ok: Boolean,
+    val service: String = "",
+    val version: String = "",
+    val latencyMs: Long = 0L,
+)
+
+@Serializable
+private data class CloudServerModelWire(
+    val id: String = "",
+    val displayName: String = "",
+    val provider: String = "gemini",
+    val tier: String = "fast",
+    val roles: List<String> = emptyList(),
+    val supportsAudio: Boolean = true,
+    val supportsNativeOgg: Boolean = true,
+    val supportsStreaming: Boolean = true,
+    val priority: Int = 100,
+    val description: String? = null,
+    val isDefaultFast: Boolean = false,
+    val isDefaultDeep: Boolean = false,
+    val enabled: Boolean = true,
+)
+
+@Serializable
+private data class CloudModelCatalogWire(
+    val catalogVersion: Int = 1,
+    val updatedAt: Long = 0L,
+    val defaultFastModel: String? = null,
+    val defaultFastModelId: String? = null,
+    val defaultDeepModel: String? = null,
+    val defaultDeepModelId: String? = null,
+    val models: List<CloudServerModelWire> = emptyList(),
+    val authenticated: Boolean? = null,
+    val serverModeAvailable: Boolean? = null,
+    val byokAllowed: Boolean? = null,
+)
+
+@Serializable
+private data class CloudHealthWire(
+    val ok: Boolean = false,
+    val service: String = "",
+    val version: String = "",
+)
+
+@Serializable
 private data class PushOpsEnvelope(
     val ops: List<CloudSyncOpInput>,
 )
@@ -398,6 +475,53 @@ class CloudBackboneClient(
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+    }
+
+    suspend fun checkHealth(): CloudHealthResult {
+        val startNs = System.nanoTime()
+        val url = buildEndpointUrl("v1", "health")
+        val result = executeOptionalAuth(
+            url = url,
+            method = "GET",
+            requestBody = null,
+            attachAuthIfPresent = false,
+            maxResponseBytes = minOf(config.maxResponseBytes, MAX_HEALTH_RESPONSE_BYTES),
+        )
+        val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        if (result.code != 200) {
+            throw mapHttpError(result.code, result.body)
+        }
+        val wire = runCatching {
+            json.decodeFromString<CloudHealthWire>(result.body)
+        }.getOrElse {
+            throw CloudBackboneException(CloudErrorCode.INTERNAL_ERROR, USER_MSG_INTERNAL_ERROR, result.code)
+        }
+        return CloudHealthResult(
+            ok = wire.ok,
+            service = wire.service,
+            version = wire.version,
+            latencyMs = latencyMs,
+        )
+    }
+
+    suspend fun listServerModels(): CloudModelCatalog {
+        val url = buildEndpointUrl("v1", "models")
+        val result = executeOptionalAuth(
+            url = url,
+            method = "GET",
+            requestBody = null,
+            attachAuthIfPresent = true,
+            maxResponseBytes = minOf(config.maxResponseBytes, MAX_MODEL_CATALOG_RESPONSE_BYTES),
+        )
+        if (result.code != 200) {
+            throw mapHttpError(result.code, result.body)
+        }
+        val wire = runCatching {
+            json.decodeFromString<CloudModelCatalogWire>(result.body)
+        }.getOrElse {
+            throw CloudBackboneException(CloudErrorCode.INTERNAL_ERROR, USER_MSG_INTERNAL_ERROR, result.code)
+        }
+        return sanitizeModelCatalog(wire)
     }
 
     suspend fun pushOps(ops: List<CloudSyncOpInput>): CloudPushOpsResponse {
@@ -630,6 +754,50 @@ class CloudBackboneClient(
         )
     }
 
+    private suspend fun executeOptionalAuth(
+        url: HttpUrl,
+        method: String = "GET",
+        requestBody: RequestBody? = null,
+        attachAuthIfPresent: Boolean = true,
+        maxResponseBytes: Int = config.maxResponseBytes,
+    ): HttpWireResult {
+        val optionalToken = if (attachAuthIfPresent) resolveOptionalAccessToken() else null
+        val requestBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+        if (optionalToken != null) {
+            requestBuilder.header("Authorization", "Bearer $optionalToken")
+        }
+
+        when (method) {
+            "GET" -> requestBuilder.get()
+            "POST" -> requestBuilder.post(requestBody ?: ByteArray(0).toRequestBody(JSON_MEDIA_TYPE))
+            "PUT" -> requestBuilder.put(requestBody ?: ByteArray(0).toRequestBody(OGG_MEDIA_TYPE))
+            else -> error("Unsupported HTTP method: $method")
+        }
+
+        val call = client.newCall(requestBuilder.build())
+        val response = try {
+            awaitCall(call, maxResponseBytes)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: CloudBackboneException) {
+            throw e
+        } catch (t: Throwable) {
+            throw mapThrowableToSafeException(t)
+        }
+
+        if (response.code in 300..399) {
+            throw CloudBackboneException(
+                errorCode = CloudErrorCode.REDIRECT_BLOCKED,
+                userMessage = USER_MSG_SECURE_CONNECTION_REQUIRED,
+                httpStatus = response.code,
+            )
+        }
+
+        return response
+    }
+
     private suspend fun executeAuthorized(
         url: HttpUrl,
         method: String,
@@ -732,6 +900,20 @@ class CloudBackboneClient(
         return out.toByteArray().decodeToString()
     }
 
+    private fun resolveOptionalAccessToken(): String? {
+        val raw = runCatching { config.accessTokenProvider() }.getOrElse {
+            throw CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED)
+        }
+        val token = raw.trim()
+        if (token.isEmpty()) {
+            return null
+        }
+        if (token.any { ch -> ch.code !in 0x21..0x7E }) {
+            throw CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED)
+        }
+        return token
+    }
+
     private fun resolveValidatedAccessToken(): String {
         val raw = runCatching { config.accessTokenProvider() }.getOrElse {
             throw CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED)
@@ -776,12 +958,115 @@ class CloudBackboneClient(
         }
     }
 
+    private fun sanitizeModelCatalog(wire: CloudModelCatalogWire): CloudModelCatalog {
+        val seenIds = HashSet<String>()
+        val validModels = ArrayList<CloudServerModel>()
+        for (entry in wire.models) {
+            if (!entry.enabled) continue
+            val id = entry.id.trim()
+            val displayName = entry.displayName.trim()
+            if (!MODEL_ID_REGEX.matches(id) || displayName.isEmpty() || !seenIds.add(id)) {
+                continue
+            }
+            val normalizedTier = when (entry.tier.trim().lowercase(Locale.ROOT)) {
+                "fast", "balanced", "deep" -> entry.tier.trim().lowercase(Locale.ROOT)
+                else -> "fast"
+            }
+            val normalizedRoles = entry.roles
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it == "fast" || it == "deep" }
+                .distinct()
+                .ifEmpty {
+                    buildList {
+                        if (entry.supportsAudio || normalizedTier == "fast" || entry.isDefaultFast) {
+                            add("fast")
+                        }
+                        add("deep")
+                    }
+                }
+            validModels.add(
+                CloudServerModel(
+                    id = id,
+                    displayName = displayName,
+                    provider = entry.provider.trim().lowercase(Locale.ROOT).ifEmpty { "gemini" },
+                    tier = normalizedTier,
+                    roles = normalizedRoles,
+                    supportsAudio = entry.supportsAudio,
+                    supportsNativeOgg = entry.supportsNativeOgg,
+                    supportsStreaming = entry.supportsStreaming,
+                    priority = entry.priority,
+                    description = entry.description?.trim()?.takeIf { it.isNotEmpty() },
+                    isDefaultFast = entry.isDefaultFast,
+                    isDefaultDeep = entry.isDefaultDeep,
+                ),
+            )
+        }
+
+        val sorted = validModels.sortedWith(compareBy<CloudServerModel>({ it.priority }, { it.id }))
+        val rawDefaultFast = (wire.defaultFastModel ?: wire.defaultFastModelId)?.trim().orEmpty()
+        val rawDefaultDeep = (wire.defaultDeepModel ?: wire.defaultDeepModelId)?.trim().orEmpty()
+
+        val fallbackFast = sorted.firstOrNull { it.isDefaultFast }?.id
+            ?: sorted.firstOrNull { "fast" in it.roles && it.supportsAudio }?.id
+            ?: sorted.firstOrNull()?.id
+            ?: DEFAULT_MODEL_ID
+        val fallbackDeep = sorted.firstOrNull { it.isDefaultDeep }?.id
+            ?: sorted.firstOrNull { "deep" in it.roles }?.id
+            ?: sorted.firstOrNull()?.id
+            ?: DEFAULT_MODEL_ID
+
+        val resolvedFast = if (
+            rawDefaultFast.isNotEmpty() &&
+            MODEL_ID_REGEX.matches(rawDefaultFast) &&
+            (sorted.isEmpty() || rawDefaultFast in seenIds)
+        ) {
+            rawDefaultFast
+        } else {
+            fallbackFast
+        }
+        val resolvedDeep = if (
+            rawDefaultDeep.isNotEmpty() &&
+            MODEL_ID_REGEX.matches(rawDefaultDeep) &&
+            (sorted.isEmpty() || rawDefaultDeep in seenIds)
+        ) {
+            rawDefaultDeep
+        } else {
+            fallbackDeep
+        }
+
+        val markedModels = sorted.map { model ->
+            model.copy(
+                isDefaultFast = model.isDefaultFast || model.id == resolvedFast,
+                isDefaultDeep = model.isDefaultDeep || model.id == resolvedDeep,
+            )
+        }
+
+        return CloudModelCatalog(
+            catalogVersion = wire.catalogVersion.coerceAtLeast(1),
+            updatedAt = wire.updatedAt.coerceAtLeast(0L),
+            defaultFastModel = resolvedFast,
+            defaultDeepModel = resolvedDeep,
+            models = markedModels,
+            authenticated = wire.authenticated,
+            serverModeAvailable = wire.serverModeAvailable,
+            byokAllowed = wire.byokAllowed,
+        )
+    }
+
     private fun mapHttpError(statusCode: Int, responseBody: String): CloudBackboneException {
         val serverCode = parseServerErrorCode(responseBody)
         return when (serverCode) {
             "AUTH_REQUIRED" -> CloudBackboneException(CloudErrorCode.AUTH_REQUIRED, USER_MSG_AUTH_REQUIRED, statusCode)
+            "USER_SUSPENDED" ->
+                CloudBackboneException(CloudErrorCode.USER_SUSPENDED, USER_MSG_USER_SUSPENDED, statusCode)
             "FORBIDDEN", "ORIGIN_NOT_ALLOWED" ->
                 CloudBackboneException(CloudErrorCode.FORBIDDEN, USER_MSG_FORBIDDEN, statusCode)
+            "MODEL_NOT_FOUND", "MODEL_DISABLED", "MODEL_NOT_AVAILABLE", "MODEL_NOT_ALLOWED" ->
+                CloudBackboneException(CloudErrorCode.MODEL_NOT_ALLOWED, USER_MSG_MODEL_NOT_ALLOWED, statusCode)
+            "QUOTA_EXCEEDED" ->
+                CloudBackboneException(CloudErrorCode.QUOTA_EXCEEDED, USER_MSG_QUOTA_EXCEEDED, statusCode)
+            "RATE_LIMITED" ->
+                CloudBackboneException(CloudErrorCode.RATE_LIMITED, USER_MSG_RATE_LIMITED, statusCode)
             "INVALID_LECTURE_ID" ->
                 CloudBackboneException(CloudErrorCode.INVALID_LECTURE_ID, USER_MSG_INVALID_LECTURE_ID, statusCode)
             "INVALID_AUDIO_FORMAT" ->
@@ -930,10 +1215,13 @@ class CloudBackboneClient(
     }
 
     companion object {
+        const val DEFAULT_MODEL_ID: String = "gemini-flash-lite-latest"
         const val MIN_OGG_PAGE_HEADER_BYTES: Int = 28
         const val MAX_PUSH_BATCH_SIZE: Int = 100
         const val DEFAULT_PULL_LIMIT: Int = 100
         const val MAX_PULL_LIMIT: Int = 500
+        const val MAX_MODEL_CATALOG_RESPONSE_BYTES: Int = 256 * 1024
+        private const val MAX_HEALTH_RESPONSE_BYTES: Int = 64 * 1024
         private const val MAX_URL_LENGTH: Int = 2048
         private const val MAX_CLIENT_OP_ID_LENGTH: Int = 128
         private const val MAX_SYNTHESIS_REQUEST_BYTES: Int = 8 * 1024 * 1024
@@ -944,16 +1232,20 @@ class CloudBackboneClient(
         private val JSON_MEDIA_TYPE: MediaType = "application/json; charset=utf-8".toMediaType()
         private val OGG_MEDIA_TYPE: MediaType = "audio/ogg".toMediaType()
         private val ENTITY_ID_REGEX: Regex = Regex("""^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$""")
+        private val MODEL_ID_REGEX: Regex = Regex("""^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$""")
         private val OGG_MAGIC: ByteArray = byteArrayOf(0x4F, 0x67, 0x67, 0x53) // "OggS"
         private val STRICT_LOOPBACK_HOSTS: Set<String> = setOf("127.0.0.1", "localhost", "::1")
 
         // Plain-language, jargon-free, emoji-free user messages verified against contracts/lexicon/ux-rules.json
         const val USER_MSG_AUTH_REQUIRED = "Please sign in again to continue."
         const val USER_MSG_FORBIDDEN = "You do not have access to this lecture."
+        const val USER_MSG_USER_SUSPENDED = "This account is currently paused. Contact support for help."
         const val USER_MSG_INVALID_REQUEST = "The request could not be processed. Please try again."
         const val USER_MSG_QUESTION_REQUIRED = "Enter a question to continue."
         const val USER_MSG_BODY_TOO_LARGE = "The request is too large to process."
         const val USER_MSG_NOT_FOUND = "The requested item was not found."
+        const val USER_MSG_MODEL_NOT_ALLOWED = "Selected note mode was not found on the server."
+        const val USER_MSG_QUOTA_EXCEEDED = "Usage limit reached for this note mode. Switch modes or try again later."
         const val USER_MSG_INVALID_LECTURE_ID = "This lecture identifier is not valid."
         const val USER_MSG_INVALID_AUDIO_FORMAT = "This recording file could not be read. Please record again."
         const val USER_MSG_AUDIO_TOO_LARGE = "This recording is too large to upload."

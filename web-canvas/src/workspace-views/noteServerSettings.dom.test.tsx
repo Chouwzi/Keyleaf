@@ -1,0 +1,330 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_AI_MODEL,
+  loadStoredServiceMode,
+  type AppSettings,
+  type CloudModelCatalog,
+  type HostCapabilities,
+} from '../bridge-client';
+import { ToastProvider } from '../ui-primitives';
+import { SettingsDialog } from './SettingsDialog';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeMemoryStorage(): Storage {
+  const backing = new Map<string, string>();
+  return {
+    get length() {
+      return backing.size;
+    },
+    clear: () => backing.clear(),
+    getItem: (key: string) => backing.get(key) ?? null,
+    key: (index: number) => Array.from(backing.keys())[index] ?? null,
+    removeItem: (key: string) => {
+      backing.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      backing.set(key, value);
+    },
+  };
+}
+
+const SAMPLE_CATALOG: CloudModelCatalog = {
+  catalogVersion: 1,
+  updatedAt: 1765450000000,
+  defaultFastModel: DEFAULT_AI_MODEL,
+  defaultDeepModel: 'gemini-2.5-flash',
+  models: [
+    {
+      id: DEFAULT_AI_MODEL,
+      displayName: 'Gemini Flash Lite',
+      provider: 'gemini',
+      tier: 'fast',
+      roles: ['fast', 'deep'],
+      supportsAudio: true,
+      supportsNativeOgg: true,
+      supportsStreaming: true,
+      priority: 10,
+      isDefaultFast: true,
+      isDefaultDeep: false,
+    },
+    {
+      id: 'gemini-2.5-flash',
+      displayName: 'Gemini 2.5 Flash',
+      provider: 'gemini',
+      tier: 'balanced',
+      roles: ['fast', 'deep'],
+      supportsAudio: true,
+      supportsNativeOgg: true,
+      supportsStreaming: true,
+      priority: 20,
+      isDefaultFast: false,
+      isDefaultDeep: true,
+    },
+  ],
+};
+
+const BASE_SETTINGS: AppSettings = {
+  baseUrl: '',
+  apiKey: '',
+  liveModel: DEFAULT_AI_MODEL,
+  consolidatorModel: DEFAULT_AI_MODEL,
+  cfAccessClientId: '',
+  cfAccessClientSecret: '',
+  theme: 'light',
+  hasApiKey: false,
+  hasCfAccess: false,
+  vaultStatus: 'ok',
+};
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+afterEach(() => {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  if (container) {
+    container.remove();
+    container = null;
+  }
+  document.body.innerHTML = '';
+  vi.restoreAllMocks();
+});
+
+function mountSettings(props: {
+  settings?: AppSettings;
+  capabilities?: HostCapabilities;
+  storage?: Storage;
+  fetchHostedCatalog?: () => Promise<CloudModelCatalog>;
+  probePersonalModels?: (
+    settings: Pick<AppSettings, 'baseUrl' | 'apiKey' | 'cfAccessClientId' | 'cfAccessClientSecret'>,
+  ) => Promise<{ ok: boolean; models: Array<{ id: string; displayName: string }>; error?: string }>;
+  onSave?: (settings: AppSettings) => void;
+  onTestConnection?: (settings: AppSettings) => void;
+  onOpenAccount?: () => void;
+}) {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const onSave = props.onSave ?? vi.fn();
+  const onTestConnection = props.onTestConnection ?? vi.fn();
+
+  act(() => {
+    root!.render(
+      <ToastProvider>
+        <SettingsDialog
+          open
+          settings={props.settings ?? BASE_SETTINGS}
+          capabilities={props.capabilities}
+          serviceModeStorage={props.storage}
+          fetchHostedCatalog={props.fetchHostedCatalog}
+          probePersonalModels={props.probePersonalModels}
+          theme="light"
+          permissions={{
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          }}
+          testConnectionResult={null}
+          onClose={vi.fn()}
+          onSave={onSave}
+          onTestConnection={onTestConnection}
+          onSetTheme={vi.fn()}
+          onRequestPermission={vi.fn()}
+          onOpenAccount={props.onOpenAccount}
+        />
+      </ToastProvider>,
+    );
+  });
+
+  return {
+    dialog: document.body.querySelector('[role="dialog"]') as HTMLElement,
+    onSave,
+    onTestConnection,
+  };
+}
+
+describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYOK)', () => {
+  it('defaults to Personal Service with all legacy DOM IDs and zero network fetches when cloudSync is false', () => {
+    const fetchHostedCatalog = vi.fn(async () => SAMPLE_CATALOG);
+    const { dialog } = mountSettings({
+      capabilities: { cloudSync: false, byokMode: true, assistantAvailable: true },
+      fetchHostedCatalog,
+    });
+
+    expect(dialog.querySelector('#settings-server-address')).not.toBeNull();
+    expect(dialog.querySelector('#settings-access-key')).not.toBeNull();
+    expect(dialog.querySelector('#settings-fast-mode')).not.toBeNull();
+    expect(dialog.querySelector('#settings-deep-mode')).not.toBeNull();
+    expect(dialog.textContent).toContain('Private Access');
+    expect(dialog.textContent).toContain('Test Connection');
+    expect(dialog.querySelector('[aria-label="Note service mode"]')).toBeNull();
+    expect(fetchHostedCatalog).not.toHaveBeenCalled();
+  });
+
+  it('loads hosted server models, self-heals unavailable mode, hides personal Access Key, and switches non-destructively to Personal Service', async () => {
+    const storage = makeMemoryStorage();
+    const fetchHostedCatalog = vi.fn(async () => SAMPLE_CATALOG);
+    const onSave = vi.fn();
+    const onOpenAccount = vi.fn();
+
+    const { dialog } = mountSettings({
+      settings: {
+        ...BASE_SETTINGS,
+        liveModel: 'retired-model-v0',
+        consolidatorModel: 'retired-deep-v0',
+      },
+      capabilities: { cloudSync: true, byokMode: true, assistantAvailable: true },
+      storage,
+      fetchHostedCatalog,
+      onSave,
+      onOpenAccount,
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchHostedCatalog).toHaveBeenCalledTimes(1);
+    expect(dialog.textContent).toContain('Gemini Flash Lite (Default)');
+
+    // Hosted panel hides personal server address & access key, shows guest sign-in prompt and self-heal notice
+    expect(dialog.querySelector('[data-testid="note-server-hosted-panel"]')).not.toBeNull();
+    expect(dialog.querySelector('#settings-server-address')).toBeNull();
+    expect(dialog.querySelector('#settings-access-key')).toBeNull();
+    expect(dialog.textContent).toContain('Sign in to start live notes with Keyleaf Server.');
+    expect(dialog.textContent).toContain(
+      'Your previous mode was unavailable and was switched to the server default.',
+    );
+
+    // Selecting Fast Note Mode via CustomSelect uses zero native <select> elements
+    expect(dialog.querySelectorAll('select')).toHaveLength(0);
+    const fastTrigger = dialog.querySelector('#settings-fast-mode') as HTMLButtonElement;
+    expect(fastTrigger.getAttribute('role')).toBe('combobox');
+    act(() => {
+      fastTrigger.click();
+    });
+    const optionBtn = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Gemini 2.5 Flash'),
+    ) as HTMLButtonElement;
+    expect(optionBtn).toBeDefined();
+    act(() => {
+      optionBtn.click();
+    });
+
+    // Switch to Personal Service (Free) and verify persistence + personal inputs appear
+    const personalRadio = Array.from(
+      dialog.querySelectorAll('[aria-label="Note service mode"] [role="radio"]'),
+    ).find((b) => b.textContent?.includes('Personal Service')) as HTMLButtonElement;
+    expect(personalRadio).toBeDefined();
+    act(() => {
+      personalRadio.click();
+    });
+
+    expect(loadStoredServiceMode(storage)).toBe('personal');
+    expect(dialog.querySelector('#settings-server-address')).not.toBeNull();
+    expect(dialog.querySelector('#settings-access-key')).not.toBeNull();
+
+    // Save passes the chosen model without losing values
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save',
+    ) as HTMLButtonElement;
+    act(() => {
+      saveBtn.click();
+    });
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        liveModel: 'gemini-2.5-flash',
+        consolidatorModel: 'gemini-2.5-flash',
+      }),
+    );
+  });
+
+  it('probes Personal Service /models on user click and still allows typing a custom mode name', async () => {
+    const probePersonalModels = vi.fn(async () => ({
+      ok: true,
+      models: [
+        { id: DEFAULT_AI_MODEL, displayName: DEFAULT_AI_MODEL },
+        { id: 'gpt-4o-mini', displayName: 'gpt-4o-mini' },
+      ],
+    }));
+
+    const { dialog } = mountSettings({
+      settings: {
+        ...BASE_SETTINGS,
+        baseUrl: 'https://my-gateway.example/v1',
+        apiKey: 'sk-personal',
+      },
+      capabilities: { cloudSync: false, byokMode: true, assistantAvailable: true },
+      probePersonalModels,
+    });
+
+    const checkBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Check available modes'),
+    ) as HTMLButtonElement;
+    expect(checkBtn).toBeDefined();
+    expect(checkBtn.disabled).toBe(false);
+
+    await act(async () => {
+      checkBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(probePersonalModels).toHaveBeenCalledTimes(1);
+    expect(dialog.textContent).toContain('Loaded 2 modes from your server.');
+
+    // CustomSelect is now shown for Fast Note Mode; choosing "Custom mode name" reveals direct CustomInput
+    const fastSelect = dialog.querySelector('#settings-fast-mode') as HTMLButtonElement;
+    expect(fastSelect.getAttribute('role')).toBe('combobox');
+    act(() => {
+      fastSelect.click();
+    });
+    const customOption = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Custom mode name'),
+    ) as HTMLButtonElement;
+    act(() => {
+      customOption.click();
+    });
+
+    const customInput = dialog.querySelector('#settings-fast-mode') as HTMLInputElement;
+    expect(customInput.tagName).toBe('INPUT');
+  });
+
+  it('keeps direct model text input usable when personal /models probe fails', async () => {
+    const probePersonalModels = vi.fn(async () => ({
+      ok: false,
+      models: [],
+      error: 'Could not load mode list. Enter a mode name directly.',
+    }));
+
+    const { dialog } = mountSettings({
+      settings: {
+        ...BASE_SETTINGS,
+        baseUrl: 'https://blocked.example/v1',
+      },
+      capabilities: { cloudSync: false, byokMode: true, assistantAvailable: true },
+      probePersonalModels,
+    });
+
+    const checkBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Check available modes'),
+    ) as HTMLButtonElement;
+
+    await act(async () => {
+      checkBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(dialog.textContent).toContain('Could not load mode list. Enter a mode name directly.');
+    const fastInput = dialog.querySelector('#settings-fast-mode') as HTMLInputElement;
+    expect(fastInput.tagName).toBe('INPUT');
+  });
+});

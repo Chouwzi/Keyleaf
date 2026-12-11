@@ -29,6 +29,13 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^No clear speech detected in the saved recording\.$/,
   /^Audio saved locally\.$/,
   /^Audio file unavailable\.$/,
+  /^Please sign in again to continue\.$/,
+  /^The note service is temporarily unavailable\. Please try again shortly\.$/,
+  /^The note service is busy right now\. Please try again shortly\.$/,
+  /^This account is currently paused\. Contact support for help\.$/,
+  /^Could not reach the cloud service\. Check your connection and try again\.$/,
+  /^Could not load server modes\. Please try again\.$/,
+  /^Could not load mode list\. Enter a mode name directly\.$/,
 ];
 
 export function sanitizePlainError(

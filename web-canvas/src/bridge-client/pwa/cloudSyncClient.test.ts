@@ -9,6 +9,7 @@ import {
   CloudSyncError,
   DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES,
   isValidOggSBlob,
+  isValidWavBlob,
   validateCloudBaseUrl,
   type CloudSyncOpInput,
 } from './cloudSyncClient';
@@ -608,5 +609,280 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
       });
     }
     expect(neverFetch).not.toHaveBeenCalled();
+  });
+
+  it('fetches /v1/health unauthenticated and /v1/models with optional auth, sanitizing invalid models and supporting default*ModelId aliases', async () => {
+    const calls: Array<{ url: string; auth: string | null; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        auth: (init?.headers as Headers | undefined)?.get('Authorization') ?? null,
+        credentials: init?.credentials,
+        cache: init?.cache,
+        redirect: init?.redirect,
+      });
+      if (url.endsWith('/v1/health')) {
+        return new Response(
+          JSON.stringify({ ok: true, service: 'keyleaf-cloud-backbone', version: '1.5.0' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/models')) {
+        return new Response(
+          JSON.stringify({
+            catalogVersion: 3,
+            updatedAt: 1765450000000,
+            defaultFastModelId: 'gemini-flash-lite-latest',
+            defaultDeepModelId: 'gemini-2.5-pro',
+            serverModeAvailable: true,
+            byokAllowed: true,
+            models: [
+              {
+                id: 'gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                provider: 'gemini',
+                tier: 'deep',
+                roles: ['deep'],
+                supportsAudio: false,
+                supportsNativeOgg: false,
+                supportsStreaming: true,
+                priority: 20,
+              },
+              {
+                id: 'gemini-flash-lite-latest',
+                displayName: 'Gemini Flash Lite',
+                provider: 'gemini',
+                tier: 'fast',
+                roles: ['fast', 'deep'],
+                supportsAudio: true,
+                supportsNativeOgg: true,
+                supportsStreaming: true,
+                priority: 10,
+              },
+              {
+                id: '../bad-model',
+                displayName: 'Invalid',
+                provider: 'gemini',
+                tier: 'fast',
+                priority: 1,
+              },
+              {
+                id: 'disabled-model',
+                displayName: 'Disabled Model',
+                provider: 'gemini',
+                tier: 'fast',
+                enabled: false,
+                priority: 2,
+              },
+              {
+                id: 'blank-name',
+                displayName: '   ',
+                provider: 'gemini',
+                tier: 'fast',
+                priority: 3,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1. Unauthenticated health + unauthenticated model catalog
+    const anonClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      fetchFn: fetchMock,
+    });
+    const health = await anonClient.checkHealth();
+    expect(health.ok).toBe(true);
+    expect(health.service).toBe('keyleaf-cloud-backbone');
+    expect(health.version).toBe('1.5.0');
+    expect(health.latencyMs).toBeGreaterThanOrEqual(0);
+
+    const catalog = await anonClient.listServerModels();
+    expect(catalog.catalogVersion).toBe(3);
+    expect(catalog.defaultFastModel).toBe('gemini-flash-lite-latest');
+    expect(catalog.defaultDeepModel).toBe('gemini-2.5-pro');
+    expect(catalog.serverModeAvailable).toBe(true);
+    expect(catalog.byokAllowed).toBe(true);
+    expect(catalog.models.map((m) => m.id)).toEqual(['gemini-flash-lite-latest', 'gemini-2.5-pro']);
+    expect(catalog.models[0]!.isDefaultFast).toBe(true);
+    expect(catalog.models[1]!.isDefaultDeep).toBe(true);
+
+    // 2. Authenticated model catalog sends Bearer header; cookie mode sends credentials: include
+    const authClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-catalog-token',
+      fetchFn: fetchMock,
+    });
+    await authClient.listServerModels();
+
+    const cookieClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      useCookieAuth: true,
+      fetchFn: fetchMock,
+    });
+    await cookieClient.listServerModels();
+
+    expect(calls[0]).toMatchObject({
+      url: 'https://cloud.keyleaf.app/v1/health',
+      auth: null,
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+    });
+    expect(calls[1]).toMatchObject({
+      url: 'https://cloud.keyleaf.app/v1/models',
+      auth: null,
+      credentials: 'omit',
+    });
+    expect(calls[2]).toMatchObject({
+      url: 'https://cloud.keyleaf.app/v1/models',
+      auth: 'Bearer jwt-catalog-token',
+      credentials: 'omit',
+    });
+    expect(calls[3]).toMatchObject({
+      url: 'https://cloud.keyleaf.app/v1/models',
+      auth: null,
+      credentials: 'include',
+    });
+
+    // 3. Rejects oversized /v1/models catalog (> 256 KiB)
+    const hugeFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ models: [{ id: 'm', displayName: 'x'.repeat(300 * 1024) }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+    const hugeClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      fetchFn: hugeFetch,
+    });
+    await expect(hugeClient.listServerModels()).rejects.toMatchObject({
+      status: 413,
+      reason: 'INTERNAL_ERROR',
+    });
+  });
+
+  it('validates optional audioWavBytes on runSynthesis and maps MODEL_NOT_AVAILABLE, MODEL_DISABLED, RATE_LIMITED, QUOTA_EXCEEDED, and USER_SUSPENDED cleanly', async () => {
+    const validWav = new Uint8Array(64);
+    validWav.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    validWav.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+    expect(isValidWavBlob(validWav)).toBe(true);
+    expect(isValidWavBlob(new Uint8Array(20))).toBe(false);
+    expect(isValidWavBlob(makeValidOggBytes())).toBe(false);
+
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const responses: Response[] = [
+      new Response(
+        JSON.stringify({
+          action: 'chunk_synthesis',
+          lectureId: 'lec_wav',
+          provider: 'gemini',
+          model: 'gemini-flash-lite-latest',
+          audioDeliveryMode: 'wav_passthrough',
+          verbatimTranscript: 'WAV chunk heard',
+          answerMd: null,
+          citations: [],
+          mutations: [],
+          skippedLockedBlockIds: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+      new Response(JSON.stringify({ error: { code: 'MODEL_NOT_AVAILABLE' } }), { status: 404 }),
+      new Response(JSON.stringify({ error: { code: 'MODEL_DISABLED' } }), { status: 400 }),
+      new Response(JSON.stringify({ error: { code: 'RATE_LIMITED' } }), { status: 429 }),
+      new Response(JSON.stringify({ error: { code: 'QUOTA_EXCEEDED' } }), { status: 429 }),
+      new Response(JSON.stringify({ error: { code: 'USER_SUSPENDED' } }), { status: 403 }),
+    ];
+    let idx = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return responses[idx++]!;
+    }) as unknown as typeof fetch;
+
+    const client = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-token',
+      fetchFn: fetchMock,
+    });
+
+    // Rejects invalid WAV or dual OGG+WAV before network
+    await expect(
+      client.runSynthesis('chunk_synthesis', {
+        lectureId: 'lec_wav',
+        audioWavBytes: new Uint8Array(64),
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, reason: 'INVALID_AUDIO' });
+    await expect(
+      client.runSynthesis('chunk_synthesis', {
+        lectureId: 'lec_wav',
+        audioOggBytes: makeValidOggBytes(),
+        audioWavBytes: validWav,
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, reason: 'INVALID_INPUT' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Valid WAV succeeds and sends audioWavBase64
+    const wavRes = await client.runSynthesis('chunk_synthesis', {
+      lectureId: 'lec_wav',
+      model: 'gemini-flash-lite-latest',
+      audioWavBytes: validWav,
+      existingBlocks: [],
+    });
+    expect(wavRes.audioDeliveryMode).toBe('wav_passthrough');
+    expect(typeof seenBodies[0]!['audioWavBase64']).toBe('string');
+    expect(seenBodies[0]!['audioOggBase64']).toBeUndefined();
+
+    // Domain error mappings
+    const expectedErrors: Array<{
+      reason: string;
+      hostErrorCode: string;
+      message: string;
+    }> = [
+      {
+        reason: 'MODEL_NOT_ALLOWED',
+        hostErrorCode: 'NOT_FOUND',
+        message: CLOUD_SYNC_USER_MESSAGES.MODEL_NOT_ALLOWED,
+      },
+      {
+        reason: 'MODEL_NOT_ALLOWED',
+        hostErrorCode: 'NOT_FOUND',
+        message: CLOUD_SYNC_USER_MESSAGES.MODEL_NOT_ALLOWED,
+      },
+      {
+        reason: 'RATE_LIMITED',
+        hostErrorCode: 'NETWORK_ERROR',
+        message: CLOUD_SYNC_USER_MESSAGES.RATE_LIMITED,
+      },
+      {
+        reason: 'QUOTA_EXCEEDED',
+        hostErrorCode: 'NETWORK_ERROR',
+        message: CLOUD_SYNC_USER_MESSAGES.QUOTA_EXCEEDED,
+      },
+      {
+        reason: 'USER_SUSPENDED',
+        hostErrorCode: 'PERMISSION_DENIED',
+        message: CLOUD_SYNC_USER_MESSAGES.USER_SUSPENDED,
+      },
+    ];
+
+    for (const expected of expectedErrors) {
+      try {
+        await client.runSynthesis('polish', { lectureId: 'lec_wav', existingBlocks: [] });
+        expect.unreachable(`Expected error ${expected.reason}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CloudSyncError);
+        const syncErr = err as CloudSyncError;
+        expect(syncErr.reason).toBe(expected.reason);
+        expect(syncErr.hostErrorCode).toBe(expected.hostErrorCode);
+        expect(syncErr.userMessage).toBe(expected.message);
+        assertCleanUserMessage(syncErr.userMessage);
+      }
+    }
   });
 });

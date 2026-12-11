@@ -2,14 +2,16 @@ import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from 'r
 import type {
   AppSettings,
   AppTheme,
+  CloudModelCatalog,
+  HostCapabilities,
   PermissionKind,
   PermissionStatus,
+  ProbePersonalModelsResult,
   TestConnectionResultPayload,
-} from '../bridge-client/types';
+} from '../bridge-client';
 import {
   CustomButton,
   CustomDialog,
-  CustomInput,
   CustomSelect,
   CustomSlider,
   CustomSwitch,
@@ -19,7 +21,7 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
-import { sanitizePlainError } from './plainErrors';
+import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import {
   type CapturePace,
   DEFAULT_STUDIO_PREFERENCES,
@@ -33,6 +35,7 @@ import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 export type SettingsDialogProps = Readonly<{
   open: boolean;
   settings: AppSettings;
+  capabilities?: HostCapabilities;
   theme: AppTheme;
   permissions: PermissionStatus;
   studioPreferences?: StudioPreferences;
@@ -46,11 +49,19 @@ export type SettingsDialogProps = Readonly<{
   onRequestPermission: (kind: PermissionKind) => void;
   onOpenAccount?: () => void;
   onSignOut?: () => void;
+  cloudBaseUrl?: string | null;
+  serviceModeStorage?: Storage | null;
+  fetchHostedCatalog?: (signal?: AbortSignal) => Promise<CloudModelCatalog>;
+  probePersonalModels?: (
+    settings: Pick<AppSettings, 'baseUrl' | 'apiKey' | 'cfAccessClientId' | 'cfAccessClientSecret'>,
+    signal?: AbortSignal,
+  ) => Promise<ProbePersonalModelsResult>;
 }>;
 
 export function SettingsDialog({
   open,
   settings,
+  capabilities,
   theme,
   permissions,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
@@ -64,11 +75,14 @@ export function SettingsDialog({
   onRequestPermission,
   onOpenAccount,
   onSignOut,
+  cloudBaseUrl,
+  serviceModeStorage,
+  fetchHostedCatalog,
+  probePersonalModels,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
   const [settingsForm, setSettingsForm] = useState<AppSettings>(settings);
   const [prefsForm, setPrefsForm] = useState<StudioPreferences>(studioPreferences);
-  const [privateOpen, setPrivateOpen] = useState(false);
   const [testing, setTesting] = useState(false);
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
@@ -201,14 +215,6 @@ export function SettingsDialog({
       description: 'Switched back to local workspace mode.',
     });
   };
-
-  const connectionStatusText = testing
-    ? 'Checking...'
-    : testConnectionResult
-      ? testConnectionResult.ok
-        ? `Connected (${(testConnectionResult.latencyMs / 1000).toFixed(1)}s)`
-        : sanitizePlainError(testConnectionResult.error)
-      : null;
 
   return (
     <CustomDialog
@@ -472,232 +478,31 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Note Server (Mounted in DOM for E2E & direct scroll access) */}
-        <section className="flex flex-col gap-3.5">
-          <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            Note Server
-          </h3>
-
-          {isVaultCorrupted ? (
-            <div
-              role="alert"
-              className="flex flex-col gap-2.5 rounded-lg p-3.5"
-              style={{
-                backgroundColor: 'var(--bg-rail)',
-                border: '1px solid var(--danger-text)',
-              }}
-            >
-              <div className="flex flex-col gap-1">
-                <span className="text-[14px] font-semibold" style={{ color: 'var(--danger-text)' }}>
-                  Could not unlock saved keys
-                </span>
-                <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                  Enter a new access key or reset saved keys to continue.
-                </span>
-              </div>
-              <div>
-                <CustomButton variant="secondary" visualSize="sm" onClick={handleResetSavedKeys}>
-                  Reset saved keys
-                </CustomButton>
-              </div>
-            </div>
-          ) : null}
-
-          <CustomInput
-            id="settings-server-address"
-            label="Server Address"
-            placeholder="http://127.0.0.1:8045/v1"
-            monospace
-            value={settingsForm.baseUrl}
-            onChange={(e) => setSettingsForm((prev) => ({ ...prev, baseUrl: e.target.value }))}
-          />
-
-          <div className="flex flex-col gap-1.5">
-            <CustomInput
-              id="settings-access-key"
-              label="Access Key"
-              type="password"
-              revealToggle
-              monospace
-              placeholder={
-                hasSavedApiKey && !clearApiKey ? 'Saved securely on this device' : undefined
-              }
-              helperText={
-                hasSavedApiKey
-                  ? clearApiKey
-                    ? 'Will be removed when you save'
-                    : 'Leave blank to keep saved key'
-                  : undefined
-              }
-              value={settingsForm.apiKey}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                if (nextVal.length > 0 && clearApiKey) {
-                  setClearApiKey(false);
-                }
-                setSettingsForm((prev) => ({ ...prev, apiKey: nextVal }));
-              }}
-            />
-            {hasSavedApiKey && settingsForm.apiKey.length === 0 ? (
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className="text-[12px] font-medium"
-                  style={{
-                    color: clearApiKey ? 'var(--danger-text)' : 'var(--success-text)',
-                  }}
-                >
-                  {clearApiKey ? 'Marked for removal' : 'Saved securely on this device'}
-                </span>
-                <CustomButton
-                  variant="ghost"
-                  visualSize="xs"
-                  aria-label={clearApiKey ? 'Keep saved access key' : 'Clear saved access key'}
-                  onClick={() => setClearApiKey((prev) => !prev)}
-                >
-                  {clearApiKey ? 'Keep' : 'Clear'}
-                </CustomButton>
-              </div>
-            ) : null}
-          </div>
-
-          <CustomInput
-            id="settings-fast-mode"
-            label="Fast Note Mode"
-            helperText="Used for real-time notes during class"
-            monospace
-            value={settingsForm.liveModel}
-            onChange={(e) => setSettingsForm((prev) => ({ ...prev, liveModel: e.target.value }))}
-          />
-
-          <CustomInput
-            id="settings-deep-mode"
-            label="Deep Summary Mode"
-            helperText="Used to clean up notes during pauses"
-            monospace
-            value={settingsForm.consolidatorModel}
-            onChange={(e) =>
-              setSettingsForm((prev) => ({ ...prev, consolidatorModel: e.target.value }))
-            }
-          />
-
-          <div
-            className="rounded-lg"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            <button
-              type="button"
-              aria-expanded={privateOpen}
-              aria-controls="settings-private-access-panel"
-              onClick={() => setPrivateOpen((prev) => !prev)}
-              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 text-left text-[13.5px] font-medium"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              <span>Private Access</span>
-              <Icon name={privateOpen ? 'chevron-down' : 'chevron-right'} size={16} />
-            </button>
-
-            {privateOpen ? (
-              <div
-                id="settings-private-access-panel"
-                className="flex flex-col gap-3 px-3.5 pb-3.5 pt-1"
-              >
-                <CustomInput
-                  id="settings-service-id"
-                  label="Service ID"
-                  monospace
-                  value={settingsForm.cfAccessClientId}
-                  onChange={(e) =>
-                    setSettingsForm((prev) => ({ ...prev, cfAccessClientId: e.target.value }))
-                  }
-                />
-                <div className="flex flex-col gap-1.5">
-                  <CustomInput
-                    id="settings-service-secret"
-                    label="Service Secret"
-                    type="password"
-                    revealToggle
-                    monospace
-                    placeholder={
-                      hasSavedCfSecret && !clearCfAccessSecret
-                        ? 'Saved securely on this device'
-                        : undefined
-                    }
-                    helperText={
-                      hasSavedCfSecret
-                        ? clearCfAccessSecret
-                          ? 'Will be removed when you save'
-                          : 'Leave blank to keep saved secret'
-                        : undefined
-                    }
-                    value={settingsForm.cfAccessClientSecret}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      if (nextVal.length > 0 && clearCfAccessSecret) {
-                        setClearCfAccessSecret(false);
-                      }
-                      setSettingsForm((prev) => ({ ...prev, cfAccessClientSecret: nextVal }));
-                    }}
-                  />
-                  {hasSavedCfSecret && settingsForm.cfAccessClientSecret.length === 0 ? (
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="text-[12px] font-medium"
-                        style={{
-                          color: clearCfAccessSecret
-                            ? 'var(--danger-text)'
-                            : 'var(--success-text)',
-                        }}
-                      >
-                        {clearCfAccessSecret
-                          ? 'Marked for removal'
-                          : 'Saved securely on this device'}
-                      </span>
-                      <CustomButton
-                        variant="ghost"
-                        visualSize="xs"
-                        aria-label={
-                          clearCfAccessSecret
-                            ? 'Keep saved service secret'
-                            : 'Clear saved service secret'
-                        }
-                        onClick={() => setClearCfAccessSecret((prev) => !prev)}
-                      >
-                        {clearCfAccessSecret ? 'Keep' : 'Clear'}
-                      </CustomButton>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <CustomButton variant="secondary" visualSize="sm" loading={testing} onClick={handleTest}>
-              Test Connection
-            </CustomButton>
-            {connectionStatusText ? (
-              <span
-                role="status"
-                aria-live="polite"
-                className="text-[13px] font-medium"
-                style={{
-                  color: testing
-                    ? 'var(--text-secondary)'
-                    : testConnectionResult?.ok
-                      ? 'var(--success-text)'
-                      : 'var(--danger-text)',
-                }}
-              >
-                {connectionStatusText}
-              </span>
-            ) : null}
-          </div>
-        </section>
+        <NoteServerSettingsSection
+          open={open}
+          settingsForm={settingsForm}
+          capabilities={capabilities}
+          userProfile={userProfile}
+          isVaultCorrupted={isVaultCorrupted}
+          hasSavedApiKey={hasSavedApiKey}
+          hasSavedCfSecret={hasSavedCfSecret}
+          clearApiKey={clearApiKey}
+          clearCfAccessSecret={clearCfAccessSecret}
+          testing={testing}
+          testConnectionResult={testConnectionResult}
+          onChangeSettings={setSettingsForm}
+          onToggleClearApiKey={() => setClearApiKey((prev) => !prev)}
+          onClearApiKeyFlag={() => setClearApiKey(false)}
+          onToggleClearCfSecret={() => setClearCfAccessSecret((prev) => !prev)}
+          onClearCfSecretFlag={() => setClearCfAccessSecret(false)}
+          onResetSavedKeys={handleResetSavedKeys}
+          onTestConnection={handleTest}
+          onOpenAccount={onOpenAccount ? handleAccountAction : undefined}
+          cloudBaseUrl={cloudBaseUrl}
+          serviceModeStorage={serviceModeStorage}
+          fetchHostedCatalog={fetchHostedCatalog}
+          probePersonalModels={probePersonalModels}
+        />
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 

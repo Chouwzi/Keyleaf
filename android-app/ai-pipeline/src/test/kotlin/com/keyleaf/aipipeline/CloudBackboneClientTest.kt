@@ -672,10 +672,13 @@ class CloudBackboneClientTest {
         val allUserMessages = listOf(
             CloudBackboneClient.USER_MSG_AUTH_REQUIRED,
             CloudBackboneClient.USER_MSG_FORBIDDEN,
+            CloudBackboneClient.USER_MSG_USER_SUSPENDED,
             CloudBackboneClient.USER_MSG_INVALID_REQUEST,
             CloudBackboneClient.USER_MSG_QUESTION_REQUIRED,
             CloudBackboneClient.USER_MSG_BODY_TOO_LARGE,
             CloudBackboneClient.USER_MSG_NOT_FOUND,
+            CloudBackboneClient.USER_MSG_MODEL_NOT_ALLOWED,
+            CloudBackboneClient.USER_MSG_QUOTA_EXCEEDED,
             CloudBackboneClient.USER_MSG_INVALID_LECTURE_ID,
             CloudBackboneClient.USER_MSG_INVALID_AUDIO_FORMAT,
             CloudBackboneClient.USER_MSG_AUDIO_TOO_LARGE,
@@ -778,6 +781,135 @@ class CloudBackboneClientTest {
         }
         assertEquals(CloudErrorCode.RESPONSE_TOO_LARGE, ex.errorCode)
         assertPlainLanguageZeroJargon(ex.userMessage)
+    }
+
+    @Test
+    fun checkHealthAndListServerModelsSupportOptionalAuthAndSanitizeCatalog() = runTest {
+        val seenAuthByPath = CopyOnWriteArrayList<Pair<String, String?>>()
+
+        val srv = startServer { req ->
+            seenAuthByPath.add(req.path to req.headers["authorization"])
+            when (req.path) {
+                "/v1/health" -> jsonResp(
+                    200,
+                    """{"ok":true,"service":"keyleaf-cloud-backbone","version":"1.5.0"}""",
+                )
+                "/v1/models" -> jsonResp(
+                    200,
+                    """
+                    {
+                      "catalogVersion": 2,
+                      "updatedAt": 1765450000000,
+                      "defaultFastModelId": "gemini-flash-lite-latest",
+                      "defaultDeepModelId": "gemini-2.5-pro",
+                      "serverModeAvailable": true,
+                      "byokAllowed": true,
+                      "models": [
+                        {
+                          "id": "gemini-2.5-pro",
+                          "displayName": "Gemini 2.5 Pro",
+                          "provider": "gemini",
+                          "tier": "deep",
+                          "roles": ["deep"],
+                          "supportsAudio": false,
+                          "supportsNativeOgg": false,
+                          "supportsStreaming": true,
+                          "priority": 20
+                        },
+                        {
+                          "id": "gemini-flash-lite-latest",
+                          "displayName": "Gemini Flash Lite",
+                          "provider": "gemini",
+                          "tier": "fast",
+                          "roles": ["fast", "deep"],
+                          "supportsAudio": true,
+                          "supportsNativeOgg": true,
+                          "supportsStreaming": true,
+                          "priority": 10
+                        },
+                        {
+                          "id": "../invalid-model",
+                          "displayName": "Bad",
+                          "priority": 1
+                        },
+                        {
+                          "id": "disabled-model",
+                          "displayName": "Disabled",
+                          "enabled": false,
+                          "priority": 2
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                else -> jsonResp(404, """{"error":{"code":"NOT_FOUND"}}""")
+            }
+        }
+
+        // 1. Blank token -> unauthenticated health + unauthenticated GET /v1/models
+        val anonClient = createLoopbackClient(srv.port, token = "")
+        val health = anonClient.checkHealth()
+        assertTrue(health.ok)
+        assertEquals("keyleaf-cloud-backbone", health.service)
+        assertEquals("1.5.0", health.version)
+        assertTrue(health.latencyMs >= 0L)
+
+        val catalog = anonClient.listServerModels()
+        assertEquals(2, catalog.catalogVersion)
+        assertEquals("gemini-flash-lite-latest", catalog.defaultFastModel)
+        assertEquals("gemini-2.5-pro", catalog.defaultDeepModel)
+        assertEquals(true, catalog.serverModeAvailable)
+        assertEquals(true, catalog.byokAllowed)
+        assertEquals(listOf("gemini-flash-lite-latest", "gemini-2.5-pro"), catalog.models.map { it.id })
+        assertTrue(catalog.models[0].isDefaultFast)
+        assertTrue(catalog.models[1].isDefaultDeep)
+
+        // 2. Non-blank token -> Bearer sent on /v1/models, NEVER sent on /v1/health
+        val authClient = createLoopbackClient(srv.port, token = "jwt-android-catalog")
+        authClient.checkHealth()
+        authClient.listServerModels()
+
+        assertEquals(
+            listOf(
+                "/v1/health" to null,
+                "/v1/models" to null,
+                "/v1/health" to null,
+                "/v1/models" to "Bearer jwt-android-catalog",
+            ),
+            seenAuthByPath,
+        )
+    }
+
+    @Test
+    fun mapsModelNotAvailableDisabledQuotaRateLimitAndSuspendedErrorsCleanly() = runTest {
+        val nextError = AtomicInteger(0)
+        val cases = listOf(
+            Triple(404, "MODEL_NOT_AVAILABLE", CloudErrorCode.MODEL_NOT_ALLOWED),
+            Triple(400, "MODEL_DISABLED", CloudErrorCode.MODEL_NOT_ALLOWED),
+            Triple(404, "MODEL_NOT_FOUND", CloudErrorCode.MODEL_NOT_ALLOWED),
+            Triple(429, "QUOTA_EXCEEDED", CloudErrorCode.QUOTA_EXCEEDED),
+            Triple(429, "RATE_LIMITED", CloudErrorCode.RATE_LIMITED),
+            Triple(403, "USER_SUSPENDED", CloudErrorCode.USER_SUSPENDED),
+        )
+
+        val srv = startServer { _ ->
+            val (status, code, _) = cases[nextError.getAndIncrement()]
+            jsonResp(status, """{"error":{"code":"$code"}}""")
+        }
+
+        val client = createLoopbackClient(srv.port, token = "jwt-err-check")
+        for ((expectedStatus, _, expectedCode) in cases) {
+            val ex = assertFailsWith<CloudBackboneException> {
+                client.runHostedAssistant(
+                    HostedSynthesisAction.POLISH,
+                    "lec_err_map",
+                    HostedAssistantRequest(model = "retired-mode"),
+                )
+            }
+            assertEquals(expectedCode, ex.errorCode)
+            assertEquals(expectedStatus, ex.httpStatus)
+            assertPlainLanguageZeroJargon(ex.userMessage)
+        }
     }
 
     private fun createLoopbackClient(

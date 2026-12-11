@@ -1964,6 +1964,7 @@ function WorkspaceShellInner() {
       <SettingsDialog
         open={settingsOpen}
         settings={redactedSettings}
+        capabilities={capabilities}
         theme={vault.state.theme}
         permissions={capture.state.permissions}
         studioPreferences={preferences}
