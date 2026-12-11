@@ -476,7 +476,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(onEditBlock).toHaveBeenCalled();
     expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-hydrate');
     expect(
-      container.querySelector('[data-block-id="capture-hydrate"]')?.getAttribute('data-block-status'),
+      container?.querySelector('[data-block-id="capture-hydrate"]')?.getAttribute('data-block-status'),
     ).toBe('user_locked');
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
 
