@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 import KeyleafCore
 
@@ -329,5 +330,98 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         )
         XCTAssertTrue(try store.hasOutboxOp("op_1"))
         XCTAssertEqual(try store.listPendingOutbox().count, 1)
+    }
+
+    private func seedLegacyEndpointDatabase(
+        at url: URL,
+        theme: String,
+        baseUrl: String,
+        liveModel: String,
+        consolidatorModel: String
+    ) {
+        var rawDB: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        XCTAssertEqual(sqlite3_open_v2(url.path, &rawDB, flags, nil), SQLITE_OK)
+        defer {
+            if let rawDB { sqlite3_close(rawDB) }
+        }
+        let ddl = """
+        CREATE TABLE endpoint_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')),
+            base_url TEXT NOT NULL,
+            live_model TEXT NOT NULL,
+            consolidator_model TEXT NOT NULL,
+            cf_access_client_id TEXT NOT NULL
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(rawDB, ddl, nil, nil, nil), SQLITE_OK)
+
+        let insertSQL = """
+        INSERT INTO endpoint_config (
+            id, theme, base_url, live_model, consolidator_model, cf_access_client_id
+        ) VALUES (1, ?1, ?2, ?3, ?4, '');
+        """
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(rawDB, insertSQL, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (idx, value) in [theme, baseUrl, liveModel, consolidatorModel].enumerated() {
+            XCTAssertEqual(
+                sqlite3_bind_text(stmt, Int32(idx + 1), value, -1, transient),
+                SQLITE_OK
+            )
+        }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+    }
+
+    func testUpgradeBackfillsBlankUntouchedEndpointConfigWithoutOverwritingCustomValues() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyleaf-sqlite-upgrade-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Pre-existing untouched DB (blank endpoint + blank models) upgrades to default model while keeping theme
+        let untouchedURL = tempDir.appendingPathComponent("untouched.sqlite3", isDirectory: false)
+        seedLegacyEndpointDatabase(
+            at: untouchedURL,
+            theme: "dark",
+            baseUrl: "",
+            liveModel: "",
+            consolidatorModel: ""
+        )
+        let upgradedStore = try KeyleafSQLiteStore.open(url: untouchedURL)
+        let (upgradedTheme, upgradedEndpoint) = try upgradedStore.getThemeAndEndpoint()
+        XCTAssertEqual(upgradedTheme, .dark)
+        XCTAssertEqual(upgradedEndpoint, .defaultValue)
+
+        // 2. Pre-existing DB with user-configured baseUrl is NOT overwritten
+        let customBaseURL = tempDir.appendingPathComponent("custom-base.sqlite3", isDirectory: false)
+        seedLegacyEndpointDatabase(
+            at: customBaseURL,
+            theme: "light",
+            baseUrl: "https://api.example/v1",
+            liveModel: "",
+            consolidatorModel: ""
+        )
+        let customBaseStore = try KeyleafSQLiteStore.open(url: customBaseURL)
+        let (_, customBaseEndpoint) = try customBaseStore.getThemeAndEndpoint()
+        XCTAssertEqual(customBaseEndpoint.baseUrl, "https://api.example/v1")
+        XCTAssertEqual(customBaseEndpoint.liveModel, "")
+        XCTAssertEqual(customBaseEndpoint.consolidatorModel, "")
+
+        // 3. Pre-existing DB with custom liveModel is NOT overwritten
+        let customModelURL = tempDir.appendingPathComponent("custom-model.sqlite3", isDirectory: false)
+        seedLegacyEndpointDatabase(
+            at: customModelURL,
+            theme: "light",
+            baseUrl: "",
+            liveModel: "custom-live-v1",
+            consolidatorModel: ""
+        )
+        let customModelStore = try KeyleafSQLiteStore.open(url: customModelURL)
+        let (_, customModelEndpoint) = try customModelStore.getThemeAndEndpoint()
+        XCTAssertEqual(customModelEndpoint.liveModel, "custom-live-v1")
+        XCTAssertEqual(customModelEndpoint.consolidatorModel, "")
     }
 }

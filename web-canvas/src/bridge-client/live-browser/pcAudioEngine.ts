@@ -10,6 +10,7 @@ import {
   DEFAULT_MIC_SENSITIVITY,
   downsampleTo16kHz,
   encodePcm16Wav,
+  extractPcm16Mono16kWavData,
   normalizeSpeechSamples,
   type SegmentedAudioChunk,
   slicePcmIntoOverlappingSpeechChunks,
@@ -25,7 +26,14 @@ import {
   type InstantSpeechPreviewHandle,
   startInstantSpeechPreview,
 } from './pcAudioWorklet';
-import { loadPcAudioBlob } from './pcStorage';
+import {
+  decodeAudioBlobToMono16k,
+  type LectureAudioSegment,
+  loadLectureAudioSegments,
+  mixAudioBufferToMono,
+  readBlobArrayBuffer,
+  stitchAudioSegmentsToWav,
+} from './sessionAudioStore';
 
 export {
   analyzeSpeechFrame,
@@ -33,12 +41,14 @@ export {
   ClassroomVadClassifier,
   computeMicSensitivityThresholdScale,
   computeRmsDb,
+  decodeAudioBlobToMono16k,
   DEFAULT_MIC_SENSITIVITY,
   downsampleTo16kHz,
   encodePcm16Wav,
   normalizeSpeechSamples,
   slicePcmIntoOverlappingSpeechChunks,
   VadChunkSegmenter,
+  type LectureAudioSegment,
   type SegmentedAudioChunk,
   type SpeechFrameFeatures,
   type StudioVoiceGraph,
@@ -58,44 +68,15 @@ export interface CoalescableWavChunk {
   retries: number;
 }
 
-function readAscii(bytes: Uint8Array, offset: number, len: number): string {
-  let out = '';
-  for (let i = 0; i < len; i += 1) {
-    out += String.fromCharCode(bytes[offset + i]!);
-  }
-  return out;
-}
-
 function decodePcm16Mono16kWav(wavBytes: Uint8Array): Int16Array | null {
-  if (wavBytes.byteLength <= 44) return null;
-  if (readAscii(wavBytes, 0, 4) !== 'RIFF' || readAscii(wavBytes, 8, 4) !== 'WAVE') return null;
-  if (readAscii(wavBytes, 12, 4) !== 'fmt ' || readAscii(wavBytes, 36, 4) !== 'data') return null;
+  const payload = extractPcm16Mono16kWavData(wavBytes);
+  if (!payload) return null;
 
-  const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
-  const fmtChunkSize = view.getUint32(16, true);
-  const audioFormat = view.getUint16(20, true);
-  const numChannels = view.getUint16(22, true);
-  const sampleRate = view.getUint32(24, true);
-  const bitsPerSample = view.getUint16(34, true);
-  if (
-    fmtChunkSize !== 16 ||
-    audioFormat !== 1 ||
-    numChannels !== 1 ||
-    sampleRate !== 16_000 ||
-    bitsPerSample !== 16
-  ) {
-    return null;
-  }
-
-  const dataByteLen = view.getUint32(40, true);
-  if (dataByteLen < 2 || dataByteLen % 2 !== 0 || 44 + dataByteLen > wavBytes.byteLength) {
-    return null;
-  }
-
-  const sampleCount = dataByteLen / 2;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const sampleCount = payload.byteLength / 2;
   const pcm = new Int16Array(sampleCount);
   for (let i = 0; i < sampleCount; i += 1) {
-    pcm[i] = view.getInt16(44 + i * 2, true);
+    pcm[i] = view.getInt16(i * 2, true);
   }
   return pcm;
 }
@@ -165,39 +146,6 @@ export function coalesceQueuedWavChunks<T extends CoalescableWavChunk>(
   };
 }
 
-export async function decodeAudioBlobToMono16k(blob: Blob): Promise<Float32Array | null> {
-  if (typeof window === 'undefined') return null;
-  const Ctor =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctor) return null;
-
-  const ctx = new Ctor();
-  try {
-    const arrayBuf = await blob.arrayBuffer();
-    const audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
-    const ch0 = audioBuf.getChannelData(0);
-    const mono = new Float32Array(ch0.length);
-    if (audioBuf.numberOfChannels > 1) {
-      const ch1 = audioBuf.getChannelData(1);
-      for (let i = 0; i < mono.length; i += 1) {
-        mono[i] = (ch0[i]! + ch1[i]!) * 0.5;
-      }
-    } else {
-      mono.set(ch0);
-    }
-    return downsampleTo16kHz(mono, audioBuf.sampleRate);
-  } catch {
-    return null;
-  } finally {
-    try {
-      await ctx.close();
-    } catch {
-      // Ignore
-    }
-  }
-}
-
 export type DecodedSavedAudioResult =
   | { ok: true; chunks: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> }
   | { ok: false; reason: 'too_short' | 'no_speech' };
@@ -210,6 +158,46 @@ export async function decodeSavedAudioToSpeechChunks(
     return { ok: false, reason: 'too_short' };
   }
   const chunks = slicePcmIntoOverlappingSpeechChunks(samples16k, 16_000);
+  if (chunks.length === 0) {
+    return { ok: false, reason: 'no_speech' };
+  }
+  return { ok: true, chunks };
+}
+
+export async function decodeSavedAudioSegmentsToSpeechChunks(
+  segments: readonly LectureAudioSegment[],
+): Promise<DecodedSavedAudioResult> {
+  const chunks: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> = [];
+  let totalDecodedSamples = 0;
+  let cumulativeMs = 0;
+
+  for (const seg of segments) {
+    const samples16k = await decodeAudioBlobToMono16k(seg.blob);
+    if (!samples16k || samples16k.length === 0) {
+      const fallbackMs =
+        typeof seg.durationMs === 'number' && Number.isFinite(seg.durationMs)
+          ? Math.max(0, Math.round(seg.durationMs))
+          : 0;
+      cumulativeMs += fallbackMs;
+      continue;
+    }
+
+    totalDecodedSamples += samples16k.length;
+    const segDurationMs = Math.round((samples16k.length / 16_000) * 1000);
+    const segChunks = slicePcmIntoOverlappingSpeechChunks(samples16k, 16_000);
+    for (const chunk of segChunks) {
+      chunks.push({
+        wavBytes: chunk.wavBytes,
+        startMs: chunk.startMs + cumulativeMs,
+        endMs: chunk.endMs + cumulativeMs,
+      });
+    }
+    cumulativeMs += segDurationMs;
+  }
+
+  if (totalDecodedSamples < 8000) {
+    return { ok: false, reason: 'too_short' };
+  }
   if (chunks.length === 0) {
     return { ok: false, reason: 'no_speech' };
   }
@@ -230,11 +218,13 @@ export interface BrowserAudioSessionCallbacks {
   enableDenoise?: boolean;
   isDenoiseEnabled?: () => boolean;
   useBrowserSpeechPreview?: boolean;
+  initialElapsedMs?: number;
   onLevel: (rmsDb: number, elapsedMs: number) => void;
   onSpeechChunk: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
   onIdleSilence: (silenceDurationMs: number) => void;
   onMicError: (message: string) => void;
   onInterimSpeech?: (text: string) => void;
+  onAudioCheckpoint?: (blob: Blob, segmentElapsedMs: number, totalElapsedMs: number) => void;
 }
 
 export interface BrowserAudioSession {
@@ -259,9 +249,16 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   let speechPreview: InstantSpeechPreviewHandle | null = null;
   let mediaRecorder: MediaRecorder | null = null;
   const recordedBlobs: Blob[] = [];
+  let chunksSinceCheckpoint = 0;
   let recorderMime = 'audio/webm';
   let paused = false;
+  let stopped = false;
   let lastLevelEmitMs = 0;
+
+  const baseOffsetMs =
+    typeof callbacks.initialElapsedMs === 'number' && Number.isFinite(callbacks.initialElapsedMs)
+      ? Math.max(0, Math.round(callbacks.initialElapsedMs))
+      : 0;
 
   const stopManagedStreams = () => {
     for (const activeStream of managedStreams) {
@@ -274,6 +271,39 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
       }
     }
     managedStreams.length = 0;
+  };
+
+  const teardownGraphAndStreams = async (): Promise<void> => {
+    setActiveAcousticAnalyser(null);
+    try {
+      analyserNode?.disconnect();
+      analyserNode = null;
+      captureHandle?.disconnect();
+      captureHandle = null;
+      voiceGraph?.disconnectAll();
+      voiceGraph = null;
+      for (const node of sourceNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          /* ignore */
+        }
+      }
+      sourceNodes.length = 0;
+    } catch {
+      // Ignore disconnect errors
+    }
+    stopManagedStreams();
+    fallbackRecordStream = null;
+    const ctxToClose = audioCtx;
+    audioCtx = null;
+    if (ctxToClose) {
+      try {
+        await ctxToClose.close();
+      } catch {
+        // Ignore
+      }
+    }
   };
 
   const resolveDenoiseEnabled = (): boolean => {
@@ -295,6 +325,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   const segmenter = new VadChunkSegmenter({
     sampleRate: 16_000,
     cadence,
+    initialElapsedMs: baseOffsetMs,
     getMicSensitivity: resolveMicSensitivity,
     onChunk: ({ samples, startMs, endMs }) => {
       const wavBytes = encodePcm16Wav(
@@ -305,6 +336,20 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     },
     onIdleSilence: (ms) => callbacks.onIdleSilence(ms),
   });
+
+  const emitAudioCheckpoint = (): void => {
+    if (!callbacks.onAudioCheckpoint || recordedBlobs.length === 0) return;
+    const snapshot = new Blob(recordedBlobs, {
+      type: mediaRecorder?.mimeType || recorderMime || 'audio/webm',
+    });
+    const totalElapsedMs = segmenter.getElapsedMs();
+    const segmentElapsedMs = Math.max(0, totalElapsedMs - baseOffsetMs);
+    try {
+      callbacks.onAudioCheckpoint(snapshot, segmentElapsedMs, totalElapsedMs);
+    } catch {
+      // Ignore checkpoint listener errors so audio capture continues smoothly
+    }
+  };
 
   const pickSupportedMime = (): string => {
     if (typeof MediaRecorder === 'undefined') return '';
@@ -395,12 +440,21 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         }
       }
 
+      if (stopped) {
+        await teardownGraphAndStreams();
+        return;
+      }
+
       const AudioContextCtor =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioCtx = new AudioContextCtor();
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
+      }
+      if (stopped) {
+        await teardownGraphAndStreams();
+        return;
       }
 
       let inputGraphNode: AudioNode;
@@ -446,11 +500,13 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         analyserNode.fftSize = 128;
         analyserNode.smoothingTimeConstant = 0.74;
         voiceGraph.outputNode.connect(analyserNode);
-        setActiveAcousticAnalyser(analyserNode);
+        if (!paused && !stopped) {
+          setActiveAcousticAnalyser(analyserNode);
+        }
       }
 
       captureHandle = await attachAudioCaptureNode(audioCtx, voiceGraph.outputNode, (frame16k) => {
-        if (paused) return;
+        if (paused || stopped) return;
         segmenter.pushFrame(frame16k);
         const now = Date.now();
         if (now - lastLevelEmitMs >= 180) {
@@ -458,6 +514,14 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           callbacks.onLevel(computeRmsDb(frame16k), segmenter.getElapsedMs());
         }
       });
+      if (stopped) {
+        await teardownGraphAndStreams();
+        return;
+      }
+      if (paused) {
+        captureHandle.setPaused(true);
+        setActiveAcousticAnalyser(null);
+      }
 
       if (callbacks.useBrowserSpeechPreview !== false && callbacks.onInterimSpeech) {
         const sharedTrack =
@@ -470,10 +534,14 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           captureMode: mode,
           sharedTrack,
           onInterimSpeech: callbacks.onInterimSpeech,
+          initiallyPaused: paused,
         });
+        if (paused) {
+          speechPreview.pause();
+        }
       }
 
-      if (typeof MediaRecorder !== 'undefined') {
+      if (!stopped && typeof MediaRecorder !== 'undefined') {
         try {
           recorderMime = pickSupportedMime();
           const recordTargetStream = voiceGraph.processedStream ?? fallbackRecordStream;
@@ -484,9 +552,21 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
             mediaRecorder.ondataavailable = (ev) => {
               if (ev.data && ev.data.size > 0) {
                 recordedBlobs.push(ev.data);
+                chunksSinceCheckpoint += 1;
+                if (chunksSinceCheckpoint >= 5) {
+                  chunksSinceCheckpoint = 0;
+                  emitAudioCheckpoint();
+                }
               }
             };
             mediaRecorder.start(1000);
+            if (paused && mediaRecorder.state === 'recording') {
+              try {
+                mediaRecorder.pause();
+              } catch {
+                /* ignore */
+              }
+            }
           }
         } catch {
           mediaRecorder = null;
@@ -508,6 +588,10 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           /* ignore */
         }
       }
+      if (recordedBlobs.length > 0 && callbacks.onAudioCheckpoint) {
+        chunksSinceCheckpoint = 0;
+        emitAudioCheckpoint();
+      }
     },
 
     async resume(): Promise<void> {
@@ -526,13 +610,14 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     },
 
     async stop(): Promise<Blob | null> {
+      stopped = true;
+      paused = true;
       speechPreview?.stop();
       speechPreview = null;
       if (captureHandle) {
         captureHandle.setPaused(true);
         await captureHandle.flush();
       }
-      paused = true;
       segmenter.flushRemaining();
 
       let archiveBlob: Blob | null = null;
@@ -553,33 +638,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         });
       }
 
-      setActiveAcousticAnalyser(null);
-      try {
-        analyserNode?.disconnect();
-        captureHandle?.disconnect();
-        captureHandle = null;
-        voiceGraph?.disconnectAll();
-        for (const node of sourceNodes) {
-          try {
-            node.disconnect();
-          } catch {
-            /* ignore */
-          }
-        }
-        sourceNodes.length = 0;
-      } catch {
-        // Ignore disconnect errors
-      }
-      stopManagedStreams();
-      fallbackRecordStream = null;
-      if (audioCtx) {
-        try {
-          await audioCtx.close();
-        } catch {
-          // Ignore
-        }
-      }
-      audioCtx = null;
+      await teardownGraphAndStreams();
       return archiveBlob;
     },
   };
@@ -588,6 +647,29 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
 // ---------------------------------------------------------------------------
 // 3. Browser Lecture Audio Playback Controller
 // ---------------------------------------------------------------------------
+
+function resolvePlaybackAudioContextCtor(): typeof AudioContext | undefined {
+  if (typeof window !== 'undefined') {
+    const winCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (winCtor) return winCtor;
+  }
+  return typeof AudioContext !== 'undefined' ? AudioContext : undefined;
+}
+
+async function closeAudioContextAsync(ctx: AudioContext): Promise<void> {
+  try {
+    await ctx.close();
+  } catch {
+    // Ignore audio context close errors during teardown
+  }
+}
+
+function closeAudioContextQuietly(ctx: AudioContext | null): void {
+  if (!ctx) return;
+  void closeAudioContextAsync(ctx);
+}
 
 export class PcAudioPlayerController {
   private audioEl: HTMLAudioElement | null = null;
@@ -646,37 +728,15 @@ export class PcAudioPlayerController {
 
   async seek(lectureId: string, positionMs: number, fallbackDurationMs: number): Promise<void> {
     const seq = ++this.opSeq;
-    const ready = await this.ensureMediaLoaded(lectureId, fallbackDurationMs);
+    const ready = await this.ensureMediaLoaded(lectureId, fallbackDurationMs, seq);
     if (!ready || seq !== this.opSeq) return;
 
     if (this.decodedBuffer && this.playbackCtx) {
-      await this.startBufferPlaybackAt(lectureId, positionMs);
+      await this.startBufferPlaybackAt(lectureId, positionMs, seq);
       return;
     }
 
-    const el = this.audioEl;
-    if (!el) return;
-    const safeSec = Math.max(0, positionMs / 1000);
-    el.currentTime = safeSec;
-    if (this.playbackCtx?.state === 'suspended') {
-      await this.playbackCtx.resume().catch(() => undefined);
-    }
-    await el.play().catch(() => undefined);
-    if (!el.paused && this.playbackAnalyser) {
-      setActiveAcousticAnalyser(this.playbackAnalyser);
-    }
-    this.state = {
-      ...this.state,
-      lectureId,
-      positionMs: Math.round(safeSec * 1000),
-      durationMs:
-        Number.isFinite(el.duration) && el.duration > 0
-          ? Math.round(el.duration * 1000)
-          : this.state.durationMs,
-      isPlaying: !el.paused,
-    };
-    this.startProgressLoop();
-    this.onProgress(this.state);
+    await this.seekHtmlAudioElement(lectureId, positionMs, seq);
   }
 
   async togglePlayPause(
@@ -693,40 +753,92 @@ export class PcAudioPlayerController {
     const targetId = lectureId || this.state.lectureId || fallbackLectureId;
     if (!targetId) return;
     const seq = ++this.opSeq;
-    const ready = await this.ensureMediaLoaded(targetId, fallbackDurationMs);
+    const ready = await this.ensureMediaLoaded(targetId, fallbackDurationMs, seq);
     if (!ready || seq !== this.opSeq) return;
 
     if (this.decodedBuffer && this.playbackCtx) {
-      if (this.state.isPlaying) {
-        const pausedAt = this.computeBufferPositionMs();
-        this.stopBufferSource();
-        this.bufferOffsetMs = pausedAt;
-        setActiveAcousticAnalyser(null);
-        this.state = {
-          ...this.state,
-          lectureId: targetId,
-          positionMs: pausedAt,
-          isPlaying: false,
-        };
-        this.onProgress(this.state);
-      } else {
-        const resumeMs =
-          this.bufferOffsetMs >= this.state.durationMs - 150 ? 0 : this.bufferOffsetMs;
-        await this.startBufferPlaybackAt(targetId, resumeMs);
-      }
+      await this.toggleBufferPlayPause(targetId, seq);
       return;
     }
 
+    await this.toggleHtmlAudioPlayPause(targetId, seq);
+  }
+
+  cleanup(): void {
+    this.opSeq += 1;
+    this.releaseMediaResources();
+  }
+
+  private async playHtmlAudioElement(
+    el: HTMLAudioElement,
+    expectedSeq: number,
+  ): Promise<boolean> {
+    if (this.playbackCtx?.state === 'suspended') {
+      await this.playbackCtx.resume().catch(() => undefined);
+    }
+    if (expectedSeq !== this.opSeq || this.audioEl !== el) return false;
+    await el.play().catch(() => undefined);
+    if (expectedSeq !== this.opSeq || this.audioEl !== el) {
+      if (!el.paused) el.pause();
+      return false;
+    }
+    if (!el.paused && this.playbackAnalyser) {
+      setActiveAcousticAnalyser(this.playbackAnalyser);
+    }
+    return true;
+  }
+
+  private async seekHtmlAudioElement(
+    lectureId: string,
+    positionMs: number,
+    expectedSeq: number,
+  ): Promise<void> {
+    const el = this.audioEl;
+    if (!el) return;
+    const safeSec = Math.max(0, positionMs / 1000);
+    el.currentTime = safeSec;
+    const active = await this.playHtmlAudioElement(el, expectedSeq);
+    if (!active) return;
+    this.state = {
+      ...this.state,
+      lectureId,
+      positionMs: Math.round(safeSec * 1000),
+      durationMs:
+        Number.isFinite(el.duration) && el.duration > 0
+          ? Math.round(el.duration * 1000)
+          : this.state.durationMs,
+      isPlaying: !el.paused,
+    };
+    this.startProgressLoop();
+    this.onProgress(this.state);
+  }
+
+  private async toggleBufferPlayPause(targetId: string, expectedSeq: number): Promise<void> {
+    if (this.state.isPlaying) {
+      const pausedAt = this.computeBufferPositionMs();
+      this.stopBufferSource();
+      this.bufferOffsetMs = pausedAt;
+      setActiveAcousticAnalyser(null);
+      this.state = {
+        ...this.state,
+        lectureId: targetId,
+        positionMs: pausedAt,
+        isPlaying: false,
+      };
+      this.onProgress(this.state);
+      return;
+    }
+    const resumeMs =
+      this.bufferOffsetMs >= this.state.durationMs - 150 ? 0 : this.bufferOffsetMs;
+    await this.startBufferPlaybackAt(targetId, resumeMs, expectedSeq);
+  }
+
+  private async toggleHtmlAudioPlayPause(targetId: string, expectedSeq: number): Promise<void> {
     const el = this.audioEl;
     if (!el) return;
     if (el.paused) {
-      if (this.playbackCtx?.state === 'suspended') {
-        await this.playbackCtx.resume().catch(() => undefined);
-      }
-      await el.play().catch(() => undefined);
-      if (!el.paused && this.playbackAnalyser) {
-        setActiveAcousticAnalyser(this.playbackAnalyser);
-      }
+      const active = await this.playHtmlAudioElement(el, expectedSeq);
+      if (!active) return;
       this.startProgressLoop();
     } else {
       el.pause();
@@ -734,11 +846,6 @@ export class PcAudioPlayerController {
     }
     this.state = { ...this.state, lectureId: targetId, isPlaying: !el.paused };
     this.onProgress(this.state);
-  }
-
-  cleanup(): void {
-    this.opSeq += 1;
-    this.releaseMediaResources();
   }
 
   private releaseMediaResources(): void {
@@ -751,11 +858,7 @@ export class PcAudioPlayerController {
       this.playbackTimer = null;
     }
     if (this.playbackCtx) {
-      try {
-        void this.playbackCtx.close();
-      } catch {
-        // Ignore
-      }
+      closeAudioContextQuietly(this.playbackCtx);
       this.playbackCtx = null;
       this.playbackAnalyser = null;
     }
@@ -801,12 +904,18 @@ export class PcAudioPlayerController {
     return Math.min(totalMs, Math.round(this.bufferOffsetMs + elapsedSec * 1000 * this.state.speed));
   }
 
-  private async startBufferPlaybackAt(lectureId: string, requestedMs: number): Promise<void> {
+  private async startBufferPlaybackAt(
+    lectureId: string,
+    requestedMs: number,
+    expectedSeq: number,
+  ): Promise<void> {
     if (!this.decodedBuffer || !this.playbackCtx) return;
     this.stopBufferSource();
     if (this.playbackCtx.state === 'suspended') {
       await this.playbackCtx.resume().catch(() => undefined);
     }
+    if (expectedSeq !== this.opSeq || !this.playbackCtx || !this.decodedBuffer) return;
+
     const totalMs = Math.max(1, Math.round(this.decodedBuffer.duration * 1000));
     const clampedMs = Math.min(Math.max(0, Math.round(requestedMs)), Math.max(0, totalMs - 10));
     const gen = this.bufferGen;
@@ -844,88 +953,197 @@ export class PcAudioPlayerController {
     this.onProgress(this.state);
   }
 
-  private async ensureMediaLoaded(
-    lectureId: string,
-    fallbackDurationMs: number,
-  ): Promise<boolean> {
-    if (this.state.lectureId === lectureId && (this.decodedBuffer || this.audioEl)) {
-      return true;
+  private async decodeSingleSegment(
+    ctx: AudioContext,
+    blob: Blob,
+    expectedSeq: number,
+  ): Promise<AudioBuffer | null> {
+    const rawBuf = await readBlobArrayBuffer(blob);
+    if (expectedSeq !== this.opSeq) return null;
+    const copyBuf =
+      rawBuf && typeof (rawBuf as ArrayBuffer).slice === 'function'
+        ? rawBuf.slice(0)
+        : new ArrayBuffer(0);
+    const decoded = await ctx.decodeAudioData(copyBuf);
+    if (expectedSeq !== this.opSeq) return null;
+    return decoded && decoded.duration > 0 ? decoded : null;
+  }
+
+  private async decodeSegmentToMono16k(
+    ctx: AudioContext,
+    blob: Blob,
+    expectedSeq: number,
+  ): Promise<Float32Array | null> {
+    try {
+      const decoded = await this.decodeSingleSegment(ctx, blob, expectedSeq);
+      if (!decoded || typeof decoded.getChannelData !== 'function') return null;
+      const mono = mixAudioBufferToMono(decoded);
+      return downsampleTo16kHz(mono, decoded.sampleRate || 16_000);
+    } catch {
+      // Skip undecodable segment and keep remaining segments playable
+      return null;
     }
-    this.releaseMediaResources();
-    const blob = await loadPcAudioBlob(lectureId);
-    if (!blob) return false;
+  }
 
-    const Ctor =
-      (typeof window !== 'undefined'
-        ? window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-        : undefined) ??
-      (typeof AudioContext !== 'undefined' ? AudioContext : undefined);
+  private async assembleMultiSegmentBuffer(
+    ctx: AudioContext,
+    segments: readonly LectureAudioSegment[],
+    expectedSeq: number,
+  ): Promise<AudioBuffer | null> {
+    if (typeof ctx.createBuffer !== 'function') return null;
 
-    if (Ctor) {
-      try {
-        const ctx = new Ctor();
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 128;
-        analyser.smoothingTimeConstant = 0.74;
-        analyser.connect(ctx.destination);
-        this.playbackCtx = ctx;
-        this.playbackAnalyser = analyser;
-
-        if (typeof ctx.decodeAudioData === 'function' && typeof ctx.createBufferSource === 'function') {
-          const rawBuf =
-            typeof blob.arrayBuffer === 'function'
-              ? await blob.arrayBuffer()
-              : await new Response(blob).arrayBuffer();
-          const copyBuf =
-            rawBuf && typeof (rawBuf as ArrayBuffer).slice === 'function'
-              ? rawBuf.slice(0)
-              : new ArrayBuffer(0);
-          const decoded = await ctx.decodeAudioData(copyBuf);
-          if (decoded && decoded.duration > 0) {
-            this.decodedBuffer = decoded;
-            const totalMs = Math.max(1000, Math.round(decoded.duration * 1000));
-            this.state = {
-              lectureId,
-              positionMs: 0,
-              durationMs: totalMs,
-              isPlaying: false,
-              speed: this.state.speed,
-            };
-            return true;
-          }
-        }
-      } catch {
-        // Fall through to HTMLAudioElement fallback
+    const normalizedChunks: Float32Array[] = [];
+    let totalSamples = 0;
+    for (const seg of segments) {
+      if (expectedSeq !== this.opSeq) return null;
+      const mono16k = await this.decodeSegmentToMono16k(ctx, seg.blob, expectedSeq);
+      if (expectedSeq !== this.opSeq) return null;
+      if (mono16k && mono16k.length > 0) {
+        normalizedChunks.push(mono16k);
+        totalSamples += mono16k.length;
       }
     }
 
+    if (expectedSeq !== this.opSeq || totalSamples === 0) return null;
+    const stitched = ctx.createBuffer(1, totalSamples, 16_000);
+    const out = stitched.getChannelData(0);
+    let offset = 0;
+    for (const chunk of normalizedChunks) {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return stitched.duration > 0 ? stitched : null;
+  }
+
+  private async decodeSegmentsToAudioBuffer(
+    ctx: AudioContext,
+    segments: readonly LectureAudioSegment[],
+    expectedSeq: number,
+  ): Promise<AudioBuffer | null> {
+    if (typeof ctx.decodeAudioData !== 'function' || typeof ctx.createBufferSource !== 'function') {
+      return null;
+    }
+    if (segments.length === 1) {
+      return this.decodeSingleSegment(ctx, segments[0]!.blob, expectedSeq);
+    }
+    return this.assembleMultiSegmentBuffer(ctx, segments, expectedSeq);
+  }
+
+  private async tryLoadWebAudioBuffer(
+    lectureId: string,
+    segments: readonly LectureAudioSegment[],
+    expectedSeq: number,
+  ): Promise<boolean> {
+    const Ctor = resolvePlaybackAudioContextCtor();
+    if (!Ctor) return false;
+
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new Ctor();
+      const decoded = await this.decodeSegmentsToAudioBuffer(ctx, segments, expectedSeq);
+      if (!decoded || expectedSeq !== this.opSeq) {
+        closeAudioContextQuietly(ctx);
+        return false;
+      }
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.74;
+      analyser.connect(ctx.destination);
+
+      this.playbackCtx = ctx;
+      this.playbackAnalyser = analyser;
+      this.decodedBuffer = decoded;
+      const totalMs = Math.max(1000, Math.round(decoded.duration * 1000));
+      this.state = {
+        lectureId,
+        positionMs: 0,
+        durationMs: totalMs,
+        isPlaying: false,
+        speed: this.state.speed,
+      };
+      return true;
+    } catch {
+      closeAudioContextQuietly(ctx);
+      return false;
+    }
+  }
+
+  private attachHtmlAudioAnalyser(el: HTMLAudioElement): void {
+    const Ctor = resolvePlaybackAudioContextCtor();
+    if (!Ctor) return;
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new Ctor();
+      if (typeof ctx.createMediaElementSource !== 'function') {
+        closeAudioContextQuietly(ctx);
+        return;
+      }
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.74;
+      analyser.connect(ctx.destination);
+      const mediaSrc = ctx.createMediaElementSource(el);
+      mediaSrc.connect(analyser);
+      this.playbackCtx = ctx;
+      this.playbackAnalyser = analyser;
+    } catch {
+      closeAudioContextQuietly(ctx);
+    }
+  }
+
+  private async tryLoadHtmlAudioFallback(
+    lectureId: string,
+    segments: readonly LectureAudioSegment[],
+    fallbackDurationMs: number,
+    expectedSeq: number,
+  ): Promise<boolean> {
     if (typeof Audio === 'undefined') return false;
-    this.audioObjectUrl = URL.createObjectURL(blob);
-    const el = new Audio(this.audioObjectUrl);
+    const fallbackBlob =
+      segments.length === 1
+        ? segments[0]!.blob
+        : await stitchAudioSegmentsToWav(segments, decodeAudioBlobToMono16k);
+    if (expectedSeq !== this.opSeq || !fallbackBlob) return false;
+
+    const objectUrl = URL.createObjectURL(fallbackBlob);
+    this.audioObjectUrl = objectUrl;
+    const el = new Audio(objectUrl);
     el.playbackRate = this.state.speed;
     el.onended = () => {
       setActiveAcousticAnalyser(null);
       this.state = { ...this.state, isPlaying: false };
       this.onProgress(this.state);
     };
-    if (this.playbackCtx && this.playbackAnalyser) {
-      try {
-        const mediaSrc = this.playbackCtx.createMediaElementSource(el);
-        mediaSrc.connect(this.playbackAnalyser);
-      } catch {
-        // Ignore
-      }
-    }
+    this.attachHtmlAudioAnalyser(el);
     this.audioEl = el;
+    const segmentsDurationMs = segments.reduce((acc, seg) => acc + seg.durationMs, 0);
     this.state = {
       lectureId,
       positionMs: 0,
-      durationMs: fallbackDurationMs || 60_000,
+      durationMs: fallbackDurationMs || segmentsDurationMs || 60_000,
       isPlaying: false,
       speed: this.state.speed,
     };
     return true;
+  }
+
+  private async ensureMediaLoaded(
+    lectureId: string,
+    fallbackDurationMs: number,
+    expectedSeq: number,
+  ): Promise<boolean> {
+    if (this.state.lectureId === lectureId && (this.decodedBuffer || this.audioEl)) {
+      return expectedSeq === this.opSeq;
+    }
+    this.releaseMediaResources();
+    const segments = await loadLectureAudioSegments(lectureId);
+    if (expectedSeq !== this.opSeq || segments.length === 0) return false;
+
+    if (await this.tryLoadWebAudioBuffer(lectureId, segments, expectedSeq)) {
+      return true;
+    }
+    if (expectedSeq !== this.opSeq) return false;
+
+    return this.tryLoadHtmlAudioFallback(lectureId, segments, fallbackDurationMs, expectedSeq);
   }
 
   private startProgressLoop(): void {

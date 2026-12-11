@@ -28,6 +28,11 @@ import {
   type StudioPreferences,
 } from '../types';
 import type { QaTurn } from '../transport';
+import {
+  deleteLectureAudio,
+  loadCombinedLectureAudioBlob,
+  replaceLectureAudioBlob,
+} from './sessionAudioStore';
 
 export { betweenSortKey, foldVietnameseText, nextFractionalSortKey };
 
@@ -40,14 +45,12 @@ export const PC_NOTEBOOK_SCHEMA_VERSION = NOTEBOOK_SCHEMA_VERSION;
 const STORAGE_KEY = PC_NOTEBOOK_STORAGE_KEY;
 export const STUDIO_PREFS_STORAGE_KEY = 'keyleaf_studio_preferences_v1';
 export const LEGACY_STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
-const AUDIO_DB_NAME = 'keyleaf_pc_audio';
-const LEGACY_AUDIO_DB_NAME = 'voicenote_pc_audio';
-const AUDIO_STORE_NAME = 'lecture_audio';
 const DEFAULT_MIC_SENSITIVITY = 75;
 
 export interface StudioCapturePreferences extends NoteCapturePreferences {
   micSensitivity: number;
   noiseSuppression: boolean;
+  saveLocalAudioBackup?: boolean;
 }
 
 function resolveSafeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
@@ -109,6 +112,7 @@ export function readStoredStudioCapturePreferences(
   const notePrefs = readStoredNotePreferences(target);
   let noiseSuppression = true;
   let micSensitivity = DEFAULT_MIC_SENSITIVITY;
+  let saveLocalAudioBackup = DEFAULT_STUDIO_PREFERENCES.saveLocalAudioBackup;
   if (target) {
     try {
       const raw = readRawStudioPreferences(target);
@@ -116,18 +120,23 @@ export function readStoredStudioCapturePreferences(
         const parsed = JSON.parse(raw) as {
           noiseSuppression?: unknown;
           micSensitivity?: unknown;
+          saveLocalAudioBackup?: unknown;
         };
         noiseSuppression = parsed.noiseSuppression !== false;
         if (typeof parsed.micSensitivity === 'number' && Number.isFinite(parsed.micSensitivity)) {
           micSensitivity = Math.min(100, Math.max(0, Math.round(parsed.micSensitivity)));
         }
+        if (typeof parsed.saveLocalAudioBackup === 'boolean') {
+          saveLocalAudioBackup = parsed.saveLocalAudioBackup;
+        }
       }
     } catch {
       noiseSuppression = true;
       micSensitivity = DEFAULT_MIC_SENSITIVITY;
+      saveLocalAudioBackup = DEFAULT_STUDIO_PREFERENCES.saveLocalAudioBackup;
     }
   }
-  return { ...notePrefs, micSensitivity, noiseSuppression };
+  return { ...notePrefs, micSensitivity, noiseSuppression, saveLocalAudioBackup };
 }
 
 const IS_DEV_OR_TEST_BUILD =
@@ -474,142 +483,14 @@ export class PcNotebookStore extends NotebookStore {
   }
 }
 
-function openAudioDatabase(
-  dbName: string = AUDIO_DB_NAME,
-  createStore = true,
-): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = createStore ? indexedDB.open(dbName, 1) : indexedDB.open(dbName);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (createStore && !db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
-          db.createObjectStore(AUDIO_STORE_NAME);
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        if (!createStore && !db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
-          db.close();
-          resolve(null);
-          return;
-        }
-        resolve(db);
-      };
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-async function openLegacyAudioDatabaseIfPresent(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return null;
-  if (typeof indexedDB.databases === 'function') {
-    try {
-      const dbs = await indexedDB.databases();
-      if (!dbs.some((entry) => entry.name === LEGACY_AUDIO_DB_NAME)) {
-        return null;
-      }
-    } catch {
-      // Fall through to open check when databases() is unavailable/restricted
-    }
-  }
-  return openAudioDatabase(LEGACY_AUDIO_DB_NAME, false);
-}
-
-function readAudioBlobFromDb(db: IDBDatabase, lectureId: string): Promise<Blob | null> {
-  return new Promise<Blob | null>((resolve) => {
-    try {
-      const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
-      const req = tx.objectStore(AUDIO_STORE_NAME).get(lectureId);
-      req.onsuccess = () => {
-        db.close();
-        resolve(req.result instanceof Blob ? req.result : null);
-      };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
-    } catch {
-      db.close();
-      resolve(null);
-    }
-  });
-}
-
-function deleteAudioBlobFromDb(db: IDBDatabase, lectureId: string): Promise<void> {
-  return new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-      tx.objectStore(AUDIO_STORE_NAME).delete(lectureId);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
-  });
-}
-
-const memoryAudioBlobs = new Map<string, Blob>();
-
 export async function savePcAudioBlob(lectureId: string, blob: Blob): Promise<void> {
-  memoryAudioBlobs.set(lectureId, blob);
-  const db = await openAudioDatabase();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-    tx.objectStore(AUDIO_STORE_NAME).put(blob, lectureId);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      resolve();
-    };
-  });
+  await replaceLectureAudioBlob(lectureId, blob);
 }
 
 export async function loadPcAudioBlob(lectureId: string): Promise<Blob | null> {
-  const db = await openAudioDatabase();
-  if (db) {
-    const primary = await readAudioBlobFromDb(db, lectureId);
-    if (primary) return primary;
-  }
-  const inMemory = memoryAudioBlobs.get(lectureId);
-  if (inMemory) return inMemory;
-
-  const legacyDb = await openLegacyAudioDatabaseIfPresent();
-  if (!legacyDb) return null;
-  const legacyBlob = await readAudioBlobFromDb(legacyDb, lectureId);
-  if (legacyBlob) {
-    await savePcAudioBlob(lectureId, legacyBlob);
-    const cleanupDb = await openLegacyAudioDatabaseIfPresent();
-    if (cleanupDb) {
-      await deleteAudioBlobFromDb(cleanupDb, lectureId);
-    }
-    return legacyBlob;
-  }
-  return null;
+  return loadCombinedLectureAudioBlob(lectureId);
 }
 
 export async function deletePcAudioBlob(lectureId: string): Promise<void> {
-  memoryAudioBlobs.delete(lectureId);
-  const db = await openAudioDatabase();
-  if (db) {
-    await deleteAudioBlobFromDb(db, lectureId);
-  }
-  const legacyDb = await openLegacyAudioDatabaseIfPresent();
-  if (legacyDb) {
-    await deleteAudioBlobFromDb(legacyDb, lectureId);
-  }
+  await deleteLectureAudio(lectureId);
 }
