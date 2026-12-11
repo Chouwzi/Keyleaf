@@ -15,13 +15,19 @@ import {
   type BlockStatus,
   type BlockType,
   type CalloutKind,
+  type CourseRecord,
   type NoteBlockRecord,
+  type StudioPreferences,
 } from './types';
 
 export type SyncActor = 'user' | 'ai_synthesis' | 'system_rebalance';
 export type ClientSyncActor = 'user' | 'ai_synthesis';
 
 export type SyncOpKind =
+  | 'upsert_course'
+  | 'delete_course'
+  | 'upsert_lecture'
+  | 'delete_lecture'
   | 'insert_block'
   | 'update_block'
   | 'retract_block'
@@ -29,6 +35,7 @@ export type SyncOpKind =
   | 'delete_block'
   | 'user_edit_block'
   | 'unlock_block'
+  | 'update_preferences'
   | 'rebalance_lecture_keys';
 
 export type SyncOutcome = 'APPLIED' | 'DUPLICATE' | 'CONFLICT' | 'NOT_FOUND' | 'INVALID';
@@ -64,12 +71,28 @@ export interface SyncOpPayload {
   calloutKind?: CalloutKind | null;
   audioStartMs?: number;
   audioEndMs?: number;
-  status?: BlockStatus;
+  status?: BlockStatus | 'RECORDING' | 'PAUSED' | 'COMPLETED';
   supersededBy?: string | null;
   updatedAt?: number;
   replacement?: ReplacementBlockPayload;
   keyMap?: Record<string, string>;
   rebalanceEpoch?: number;
+  title?: string;
+  colorHex?: string;
+  glossaryHint?: string;
+  courseId?: string;
+  startedAt?: number;
+  endedAt?: number | null;
+  durationMs?: number;
+  audioPath?: string;
+  summaryStyle?: StudioPreferences['summaryStyle'];
+  customSummaryPrompt?: string;
+  finalReviewDepth?: StudioPreferences['finalReviewDepth'];
+  capturePace?: StudioPreferences['capturePace'];
+  micSensitivity?: number;
+  noiseSuppression?: boolean;
+  autoRecordMeetings?: boolean;
+  saveLocalAudioBackup?: boolean;
 }
 
 export interface SyncOpInput {
@@ -87,7 +110,7 @@ export interface SyncOpRecord {
   userId: string;
   clientOpId: string;
   lectureId: string;
-  entityType: 'note_block' | 'rebalance';
+  entityType: 'course' | 'lecture' | 'note_block' | 'studio_preferences' | 'rebalance';
   entityId: string;
   opKind: SyncOpKind;
   actor: SyncActor;
@@ -126,6 +149,12 @@ export interface LectureRecord {
   userId: string;
   courseId: string;
   title: string;
+  status?: 'RECORDING' | 'PAUSED' | 'COMPLETED';
+  startedAt?: number;
+  endedAt?: number | null;
+  durationMs?: number;
+  audioPath?: string;
+  updatedAt?: number;
   rebalanceEpoch: number;
   deletedAt: number | null;
 }
@@ -140,7 +169,7 @@ export interface SyncStorageBackend {
 
 const MAX_PUSH_BATCH_SIZE = 100;
 const MAX_PULL_LIMIT = 500;
-const RESERVED_REBALANCE_OP_PREFIX = 'rebalance:';
+export const RESERVED_REBALANCE_OP_PREFIX = 'rebalance:';
 
 interface BlockFieldBag {
   type?: unknown;
@@ -154,7 +183,7 @@ interface BlockFieldBag {
   updatedAt?: unknown;
 }
 
-function validateOptionalBlockFields(payload: BlockFieldBag): SyncConflictReason | null {
+export function validateOptionalBlockFields(payload: BlockFieldBag): SyncConflictReason | null {
   if (
     payload.type !== undefined &&
     (typeof payload.type !== 'string' || !VALID_BLOCK_TYPES.has(payload.type as BlockType))
@@ -226,8 +255,10 @@ function validateOptionalBlockFields(payload: BlockFieldBag): SyncConflictReason
   return null;
 }
 
+const VALID_LECTURE_STATUSES: ReadonlySet<string> = new Set(['RECORDING', 'PAUSED', 'COMPLETED']);
+
 /**
- * In-memory StorageBackend mirroring SQL migrations 0001 + 0002 semantics exactly:
+ * In-memory StorageBackend mirroring SQL migrations 0001 + 0002 + 0003 semantics exactly:
  *   - Strict tenant scoping on every lookup and mutation
  *   - Idempotent (userId, clientOpId) deduplication
  *   - Single-source user_locked CAS rejecting AI mutations without modifying rows
@@ -235,8 +266,10 @@ function validateOptionalBlockFields(payload: BlockFieldBag): SyncConflictReason
  *   - Server-only rebalanceLecture bumping rebalanceEpoch and logging RebalanceLectureKeys
  */
 export class InMemorySyncStorageBackend implements SyncStorageBackend {
+  private readonly courses = new Map<string, CourseRecord>();
   private readonly lectures = new Map<string, LectureRecord>();
   private readonly blocks = new Map<string, NoteBlockRecord>();
+  private readonly preferences = new Map<string, StudioPreferences>();
   private readonly ops: SyncOpRecord[] = [];
   private readonly opByUserAndClientId = new Map<string, SyncOpRecord>();
   private nextSeq = 1;
@@ -250,27 +283,160 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
     return `${userId}:${id}`;
   }
 
+  seedCourse(record: {
+    userId: string;
+    id: string;
+    title?: string;
+    colorHex?: string;
+    glossaryHint?: string;
+  }): CourseRecord {
+    const uid = normalizeUuid(record.userId);
+    if (!isValidEntityId(record.id)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const now = this.clock();
+    const course: CourseRecord = {
+      id: record.id,
+      userId: uid,
+      title: record.title ?? 'General Course',
+      colorHex: record.colorHex ?? '#2563EB',
+      glossaryHint: record.glossaryHint ?? '',
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    };
+    this.courses.set(this.tenantKey(uid, course.id), course);
+    return { ...course };
+  }
+
   seedLecture(record: {
     userId: string;
     id: string;
     courseId?: string;
     title?: string;
+    status?: 'RECORDING' | 'PAUSED' | 'COMPLETED';
+    durationMs?: number;
     rebalanceEpoch?: number;
   }): LectureRecord {
     const uid = normalizeUuid(record.userId);
     if (!isValidEntityId(record.id)) {
       throw new CloudApiError(400, 'INVALID_LECTURE_ID');
     }
+    const courseId = record.courseId ?? 'course-default';
+    const courseKey = this.tenantKey(uid, courseId);
+    const now = this.clock();
+    if (!this.courses.has(courseKey)) {
+      this.courses.set(courseKey, {
+        id: courseId,
+        userId: uid,
+        title: courseId === 'course-default' ? 'General Course' : courseId,
+        colorHex: '#2563EB',
+        glossaryHint: '',
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      });
+    }
     const lecture: LectureRecord = {
       id: record.id,
       userId: uid,
-      courseId: record.courseId ?? 'course-default',
+      courseId,
       title: record.title ?? 'Untitled Lecture',
+      status: record.status ?? 'RECORDING',
+      startedAt: now,
+      endedAt: record.status === 'COMPLETED' ? now : null,
+      durationMs: record.durationMs ?? 0,
+      audioPath: '',
+      updatedAt: now,
       rebalanceEpoch: record.rebalanceEpoch ?? 0,
       deletedAt: null,
     };
     this.lectures.set(this.tenantKey(uid, lecture.id), lecture);
     return { ...lecture };
+  }
+
+  // Admin / inspection helpers (used by InMemoryAdminStore)
+  listAllCourses(includeDeleted: boolean = false): CourseRecord[] {
+    const out: CourseRecord[] = [];
+    for (const c of this.courses.values()) {
+      if (!includeDeleted && c.deletedAt !== null) continue;
+      out.push({ ...c });
+    }
+    return out;
+  }
+
+  listAllLectures(includeDeleted: boolean = false): LectureRecord[] {
+    const out: LectureRecord[] = [];
+    for (const l of this.lectures.values()) {
+      if (!includeDeleted && l.deletedAt !== null) continue;
+      out.push({ ...l });
+    }
+    return out;
+  }
+
+  listAllBlocks(): NoteBlockRecord[] {
+    return [...this.blocks.values()].map((b) => ({ ...b }));
+  }
+
+  listAllOps(): SyncOpRecord[] {
+    return [...this.ops];
+  }
+
+  deleteCourseHard(userId: string, courseId: string): { deletedLectureIds: string[] } {
+    const uid = normalizeUuid(userId);
+    const key = this.tenantKey(uid, courseId);
+    if (!this.courses.has(key)) {
+      throw new CloudApiError(404, 'NOT_FOUND');
+    }
+    this.courses.delete(key);
+    const deletedLectureIds: string[] = [];
+    for (const [lKey, l] of this.lectures.entries()) {
+      if (l.userId === uid && l.courseId === courseId) {
+        deletedLectureIds.push(l.id);
+        this.lectures.delete(lKey);
+      }
+    }
+    const deletedSet = new Set(deletedLectureIds);
+    for (const [bKey, b] of this.blocks.entries()) {
+      if (b.userId === uid && deletedSet.has(b.lectureId)) {
+        this.blocks.delete(bKey);
+      }
+    }
+    return { deletedLectureIds };
+  }
+
+  deleteLectureHard(userId: string, lectureId: string): boolean {
+    const uid = normalizeUuid(userId);
+    const key = this.tenantKey(uid, lectureId);
+    if (!this.lectures.has(key)) {
+      return false;
+    }
+    this.lectures.delete(key);
+    for (const [bKey, b] of this.blocks.entries()) {
+      if (b.userId === uid && b.lectureId === lectureId) {
+        this.blocks.delete(bKey);
+      }
+    }
+    return true;
+  }
+
+  deleteUserData(userId: string): { deletedLectureIds: string[] } {
+    const uid = normalizeUuid(userId);
+    const deletedLectureIds: string[] = [];
+    for (const [k, c] of this.courses.entries()) {
+      if (c.userId === uid) this.courses.delete(k);
+    }
+    for (const [k, l] of this.lectures.entries()) {
+      if (l.userId === uid) {
+        deletedLectureIds.push(l.id);
+        this.lectures.delete(k);
+      }
+    }
+    for (const [k, b] of this.blocks.entries()) {
+      if (b.userId === uid) this.blocks.delete(k);
+    }
+    this.preferences.delete(uid);
+    return { deletedLectureIds };
   }
 
   async getLecture(userId: string, lectureId: string): Promise<LectureRecord | null> {
@@ -317,6 +483,172 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       };
     }
 
+    const nowMs = this.clock();
+
+    // Entity ops: courses, lectures, studio_preferences
+    if (
+      op.opKind === 'upsert_course' ||
+      op.opKind === 'delete_course' ||
+      op.opKind === 'upsert_lecture' ||
+      op.opKind === 'delete_lecture' ||
+      op.opKind === 'update_preferences'
+    ) {
+      if (op.actor !== 'user') {
+        return {
+          clientOpId: op.clientOpId,
+          outcome: 'CONFLICT',
+          serverSeq: null,
+          revision: null,
+          conflictReason: 'USER_ACTOR_REQUIRED',
+          needsRebalance: false,
+        };
+      }
+      let entityType: SyncOpRecord['entityType'] = 'course';
+      let lectureId = op.lectureId;
+      if (op.opKind === 'upsert_course') {
+        entityType = 'course';
+        const title =
+          typeof op.payload.title === 'string' && op.payload.title.trim().length > 0
+            ? op.payload.title.trim().slice(0, 200)
+            : 'Untitled Course';
+        const colorHex =
+          typeof op.payload.colorHex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(op.payload.colorHex)
+            ? op.payload.colorHex
+            : '#2563EB';
+        const glossaryHint =
+          typeof op.payload.glossaryHint === 'string' ? op.payload.glossaryHint.slice(0, 4000) : '';
+        const existing = this.courses.get(this.tenantKey(userId, op.entityId));
+        this.courses.set(this.tenantKey(userId, op.entityId), {
+          id: op.entityId,
+          userId,
+          title,
+          colorHex,
+          glossaryHint,
+          createdAt: existing?.createdAt ?? nowMs,
+          updatedAt: nowMs,
+          deletedAt: null,
+        });
+      } else if (op.opKind === 'delete_course') {
+        entityType = 'course';
+        const existing = this.courses.get(this.tenantKey(userId, op.entityId));
+        if (existing) {
+          existing.deletedAt = nowMs;
+          existing.updatedAt = nowMs;
+        }
+      } else if (op.opKind === 'upsert_lecture') {
+        entityType = 'lecture';
+        lectureId = op.entityId;
+        const courseId =
+          typeof op.payload.courseId === 'string' && isValidEntityId(op.payload.courseId)
+            ? op.payload.courseId
+            : 'course-default';
+        if (!this.courses.has(this.tenantKey(userId, courseId))) {
+          this.seedCourse({ userId, id: courseId });
+        }
+        const existing = this.lectures.get(this.tenantKey(userId, op.entityId));
+        const status =
+          typeof op.payload.status === 'string' && VALID_LECTURE_STATUSES.has(op.payload.status)
+            ? (op.payload.status as 'RECORDING' | 'PAUSED' | 'COMPLETED')
+            : (existing?.status ?? 'RECORDING');
+        this.lectures.set(this.tenantKey(userId, op.entityId), {
+          id: op.entityId,
+          userId,
+          courseId,
+          title:
+            typeof op.payload.title === 'string' && op.payload.title.trim().length > 0
+              ? op.payload.title.trim().slice(0, 300)
+              : (existing?.title ?? 'Untitled Lecture'),
+          status,
+          startedAt: existing?.startedAt ?? op.payload.startedAt ?? nowMs,
+          endedAt: op.payload.endedAt !== undefined ? op.payload.endedAt : (existing?.endedAt ?? null),
+          durationMs:
+            typeof op.payload.durationMs === 'number' && op.payload.durationMs >= 0
+              ? Math.floor(op.payload.durationMs)
+              : (existing?.durationMs ?? 0),
+          audioPath:
+            typeof op.payload.audioPath === 'string'
+              ? op.payload.audioPath.slice(0, 512)
+              : (existing?.audioPath ?? ''),
+          rebalanceEpoch: existing?.rebalanceEpoch ?? 0,
+          updatedAt: nowMs,
+          deletedAt: null,
+        });
+      } else if (op.opKind === 'delete_lecture') {
+        entityType = 'lecture';
+        lectureId = op.entityId;
+        const existing = this.lectures.get(this.tenantKey(userId, op.entityId));
+        if (existing) {
+          existing.deletedAt = nowMs;
+          existing.updatedAt = nowMs;
+        }
+      } else {
+        entityType = 'studio_preferences';
+        const prev = this.preferences.get(userId) ?? {
+          summaryStyle: 'auto',
+          customSummaryPrompt: '',
+          finalReviewDepth: 'standard',
+          capturePace: 'balanced',
+          micSensitivity: 50,
+          noiseSuppression: true,
+          autoRecordMeetings: false,
+          saveLocalAudioBackup: true,
+        };
+        this.preferences.set(userId, {
+          summaryStyle: op.payload.summaryStyle ?? prev.summaryStyle,
+          customSummaryPrompt:
+            typeof op.payload.customSummaryPrompt === 'string'
+              ? op.payload.customSummaryPrompt.slice(0, 600)
+              : prev.customSummaryPrompt,
+          finalReviewDepth: op.payload.finalReviewDepth ?? prev.finalReviewDepth,
+          capturePace: op.payload.capturePace ?? prev.capturePace,
+          micSensitivity:
+            typeof op.payload.micSensitivity === 'number'
+              ? Math.max(0, Math.min(100, Math.floor(op.payload.micSensitivity)))
+              : prev.micSensitivity,
+          noiseSuppression:
+            typeof op.payload.noiseSuppression === 'boolean'
+              ? op.payload.noiseSuppression
+              : prev.noiseSuppression,
+          autoRecordMeetings:
+            typeof op.payload.autoRecordMeetings === 'boolean'
+              ? op.payload.autoRecordMeetings
+              : prev.autoRecordMeetings,
+          saveLocalAudioBackup:
+            typeof op.payload.saveLocalAudioBackup === 'boolean'
+              ? op.payload.saveLocalAudioBackup
+              : prev.saveLocalAudioBackup,
+        });
+      }
+
+      const seq = this.nextSeq;
+      this.nextSeq += 1;
+      const opRecord: SyncOpRecord = {
+        serverSeq: seq,
+        userId,
+        clientOpId: op.clientOpId,
+        lectureId,
+        entityType,
+        entityId: op.entityId,
+        opKind: op.opKind,
+        actor: op.actor,
+        baseRevision: null,
+        resultingRevision: null,
+        rebalanceEpoch: null,
+        payload: op.payload,
+        createdAt: nowMs,
+      };
+      this.ops.push(opRecord);
+      this.opByUserAndClientId.set(opDedupKey, opRecord);
+      return {
+        clientOpId: op.clientOpId,
+        outcome: 'APPLIED',
+        serverSeq: seq,
+        revision: null,
+        conflictReason: null,
+        needsRebalance: false,
+      };
+    }
+
     const lecture = this.lectures.get(this.tenantKey(userId, op.lectureId));
     if (!lecture || lecture.deletedAt !== null) {
       return {
@@ -341,7 +673,6 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       };
     }
 
-    const nowMs = this.clock();
     const updatedAt =
       typeof op.payload.updatedAt === 'number' &&
       Number.isFinite(op.payload.updatedAt) &&
@@ -378,7 +709,9 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
         };
       }
 
-      let status: BlockStatus = op.payload.status ?? (op.actor === 'user' ? 'user_locked' : 'draft');
+      let status: BlockStatus =
+        (op.payload.status as BlockStatus | undefined) ??
+        (op.actor === 'user' ? 'user_locked' : 'draft');
       if (op.actor === 'ai_synthesis' && status === 'user_locked') {
         status = 'draft';
       }
@@ -504,7 +837,7 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
         });
         triggerRebalance = nextSortKey.length > SERVER_REBALANCE_THRESHOLD;
       } else {
-        let nextStatus = op.payload.status ?? existing.status;
+        let nextStatus = (op.payload.status as BlockStatus | undefined) ?? existing.status;
         if (op.actor === 'ai_synthesis' && nextStatus === 'user_locked') {
           nextStatus = existing.status;
         }
@@ -747,6 +1080,7 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
 
     const nextEpoch = lecture.rebalanceEpoch + 1;
     lecture.rebalanceEpoch = nextEpoch;
+    lecture.updatedAt = nowMs;
 
     const seq = this.nextSeq;
     this.nextSeq += 1;
@@ -784,6 +1118,10 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
 }
 
 const VALID_CLIENT_OP_KINDS: ReadonlySet<string> = new Set([
+  'upsert_course',
+  'delete_course',
+  'upsert_lecture',
+  'delete_lecture',
   'insert_block',
   'update_block',
   'retract_block',
@@ -791,6 +1129,13 @@ const VALID_CLIENT_OP_KINDS: ReadonlySet<string> = new Set([
   'delete_block',
   'user_edit_block',
   'unlock_block',
+  'update_preferences',
+]);
+
+const ENTITY_ONLY_OP_KINDS: ReadonlySet<string> = new Set([
+  'upsert_course',
+  'delete_course',
+  'update_preferences',
 ]);
 
 export class OpLogSyncEngine {
@@ -798,6 +1143,10 @@ export class OpLogSyncEngine {
 
   constructor(backend: SyncStorageBackend) {
     this.backend = backend;
+  }
+
+  getBackend(): SyncStorageBackend {
+    return this.backend;
   }
 
   async pushOps(
@@ -813,6 +1162,11 @@ export class OpLogSyncEngine {
     const rebalanceSet = new Set<string>();
 
     for (const op of ops) {
+      const lectureOptional = op && typeof op === 'object' && ENTITY_ONLY_OP_KINDS.has(op.opKind);
+      const lectureValid = lectureOptional
+        ? op.lectureId === '' || op.lectureId === undefined || isValidEntityId(op.lectureId)
+        : isValidEntityId(op?.lectureId);
+
       if (
         !op ||
         typeof op !== 'object' ||
@@ -820,7 +1174,7 @@ export class OpLogSyncEngine {
         op.clientOpId.length < 1 ||
         op.clientOpId.length > 128 ||
         op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX) ||
-        !isValidEntityId(op.lectureId) ||
+        !lectureValid ||
         !isValidEntityId(op.entityId) ||
         !VALID_CLIENT_OP_KINDS.has(op.opKind) ||
         (op.actor !== 'user' && op.actor !== 'ai_synthesis') ||
@@ -839,10 +1193,15 @@ export class OpLogSyncEngine {
         throw new CloudApiError(400, 'INVALID_REQUEST');
       }
 
-      const result = await this.backend.applyOp(uid, op);
+      const normalizedOp: SyncOpInput = {
+        ...op,
+        lectureId: op.lectureId ?? '',
+      };
+
+      const result = await this.backend.applyOp(uid, normalizedOp);
       results.push(result);
-      if (result.needsRebalance) {
-        rebalanceSet.add(op.lectureId);
+      if (result.needsRebalance && normalizedOp.lectureId) {
+        rebalanceSet.add(normalizedOp.lectureId);
       }
     }
 

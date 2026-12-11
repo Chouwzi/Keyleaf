@@ -1,17 +1,39 @@
+import { handleAdminRequest, type AdminActor } from './adminRoutes';
+import { InMemoryAdminStore, type ControlPlaneStore } from './adminStore';
 import {
+  constantTimeEqual,
   createJwksFetcher,
   extractBearerToken,
+  generateEs256KeyPair,
+  hashPasswordPbkdf2,
+  importEs256SigningKey,
   JwtAuthError,
+  peekUnverifiedJwtIssuer,
+  signEs256Jwt,
+  verifyPasswordPbkdf2,
   verifySupabaseJwt,
+  type Es256SigningKeyBundle,
   type JwksDocument,
   type JwtVerificationConfig,
+  type VerifiedSupabaseClaims,
 } from './auth';
+import { D1AdminStore, D1SyncStorageBackend } from './d1Storage';
 import {
-  formatSynthesisSse,
+  buildPublicModelCatalogResponse,
+  estimateUsageCostUsd,
+  resolveSynthesisModelFromCatalog,
+} from './modelCatalog';
+import {
   NoteSynthesisModule,
   type SynthesisAction,
   type SynthesisRequestInput,
+  type SynthesisResult,
 } from './noteSynthesis';
+import {
+  createRequestId,
+  logStructuredRequest,
+  recordSanitizedError,
+} from './observability';
 import {
   InMemorySyncStorageBackend,
   OpLogSyncEngine,
@@ -19,21 +41,38 @@ import {
 } from './opLogSync';
 import {
   DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
+  handleR2AudioDelete,
   handleR2AudioDownload,
   handleR2AudioUpload,
 } from './r2Audio';
 import {
+  enforceAudioStorageQuota,
+  enforceMonthlySynthesisQuota,
+  enforceRateLimit,
+  extractClientIp,
+} from './rateLimit';
+import { SupabasePostgrestStorageBackend } from './supabaseStorage';
+import {
   CLOUD_BACKBONE_VERSION,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  isValidEmail,
+  normalizeEmail,
   parseCsvAllowlist,
   readLimitedBytes,
   USER_ERROR_MESSAGES,
+  validateCorsOriginEntry,
+  type ExecutionContextLike,
+  type StoredUserRecord,
   type WorkerEnv,
 } from './types';
 
 const DEFAULT_MAX_JSON_BODY_BYTES = 1_048_576; // 1 MiB
 const DEFAULT_MAX_SYNTHESIS_BODY_BYTES = 8_388_608; // 8 MiB
+const DEFAULT_LOCAL_AUTH_ISSUER = 'https://auth.keyleaf.local/v1/auth';
+const ACCESS_TOKEN_TTL_SECONDS = 3600; // 1 hour
+const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
+const BOOTSTRAP_ADMIN_UUID = '00000000-0000-4000-8000-000000000001';
 
 const SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<SynthesisAction>([
   'chunk_synthesis',
@@ -44,10 +83,12 @@ const SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<SynthesisAction>([
 
 export interface CloudBackboneDependencies {
   syncEngine?: OpLogSyncEngine;
+  adminStore?: ControlPlaneStore;
   synthesisModule?: NoteSynthesisModule;
   jwksResolver?: () => Promise<JwksDocument>;
   clock?: () => number;
   fetchFn?: typeof fetch;
+  logSink?: (line: string) => void;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -56,24 +97,19 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function parseAllowedOrigins(env: WorkerEnv): ReadonlySet<string> {
-  const entries = parseCsvAllowlist(env.ALLOWED_ORIGINS, []);
+function parseAllowedOrigins(
+  env: WorkerEnv,
+  dynamicOrigins?: readonly string[],
+): ReadonlySet<string> {
+  const entries = [
+    ...parseCsvAllowlist(env.ALLOWED_ORIGINS, []),
+    ...(dynamicOrigins ?? []),
+  ];
   const normalized = new Set<string>();
   for (const entry of entries) {
-    if (entry === '*') {
-      // Never allow wildcard CORS on authenticated APIs.
-      continue;
-    }
-    try {
-      const url = new URL(entry);
-      const isHttps = url.protocol === 'https:';
-      const isLoopbackHttp =
-        url.protocol === 'http:' && (url.hostname === '127.0.0.1' || url.hostname === 'localhost');
-      if ((isHttps || isLoopbackHttp) && url.origin !== 'null') {
-        normalized.add(url.origin);
-      }
-    } catch {
-      // Ignore malformed origin config entries fail-closed.
+    const valid = validateCorsOriginEntry(entry);
+    if (valid) {
+      normalized.add(valid);
     }
   }
   return normalized;
@@ -82,21 +118,26 @@ function parseAllowedOrigins(env: WorkerEnv): ReadonlySet<string> {
 function applySecurityAndCorsHeaders(
   response: Response,
   allowedOrigin: string | null,
+  requestId: string,
 ): Response {
   const headers = new Headers(response.headers);
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('X-Request-Id', requestId);
   if (!headers.has('Cache-Control')) {
     headers.set('Cache-Control', 'no-store');
   }
   if (allowedOrigin) {
     headers.set('Access-Control-Allow-Origin', allowedOrigin);
     headers.set('Vary', 'Origin');
-    headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range, Accept');
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    headers.set(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, Range, Accept, X-Admin-Bootstrap-Secret',
+    );
     headers.set(
       'Access-Control-Expose-Headers',
-      'Content-Range, Accept-Ranges, Content-Length, ETag',
+      'Content-Range, Accept-Ranges, Content-Length, ETag, Retry-After, X-Request-Id',
     );
   }
   return new Response(response.body, {
@@ -106,7 +147,11 @@ function applySecurityAndCorsHeaders(
   });
 }
 
-function jsonResponse(body: unknown, status: number = 200, extraHeaders?: Record<string, string>): Response {
+function jsonResponse(
+  body: unknown,
+  status: number = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -135,7 +180,29 @@ async function readJsonBody(request: Request, maxBytes: number): Promise<Record<
   return parsed as Record<string, unknown>;
 }
 
-function resolveJwtConfig(
+function getLocalAuthIssuer(env: WorkerEnv): string {
+  const configured = env.AUTH_JWT_ISSUER?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  return DEFAULT_LOCAL_AUTH_ISSUER;
+}
+
+function hasSupabaseJwtConfigured(
+  env: WorkerEnv,
+  deps: CloudBackboneDependencies,
+): boolean {
+  if (deps.jwksResolver) return true;
+  if (env.SUPABASE_JWKS_JSON && env.SUPABASE_JWKS_JSON.trim().length > 0) return true;
+  const issuer = env.SUPABASE_ISSUER?.trim() ?? '';
+  const jwksUrl = env.SUPABASE_JWKS_URL?.trim() ?? '';
+  if (!issuer || !jwksUrl) return false;
+  // Ignore unconfigured placeholder URLs in wrangler.jsonc unless fetchFn is explicitly mocked in tests.
+  if (issuer.includes('project-ref.supabase.co') && !deps.fetchFn) return false;
+  return true;
+}
+
+function resolveSupabaseJwtConfig(
   env: WorkerEnv,
   deps: CloudBackboneDependencies,
   jwksFetcherCache: Map<string, () => Promise<JwksDocument>>,
@@ -205,21 +272,375 @@ function getRawPathname(requestUrl: string): string {
   return requestUrl.slice(pathStart, end);
 }
 
+function isConfiguredAdminIdentity(
+  env: WorkerEnv,
+  userId: string,
+  email?: string,
+): boolean {
+  const adminIds = new Set(
+    parseCsvAllowlist(env.ADMIN_USER_IDS, []).map((id) => id.toLowerCase()),
+  );
+  if (adminIds.has(userId.toLowerCase())) return true;
+
+  const adminEmails = new Set(
+    parseCsvAllowlist(env.ADMIN_EMAILS, []).map((e) => normalizeEmail(e)),
+  );
+  const bootstrapEmail = env.ADMIN_BOOTSTRAP_EMAIL?.trim();
+  if (bootstrapEmail) {
+    adminEmails.add(normalizeEmail(bootstrapEmail));
+  }
+  if (email && adminEmails.has(normalizeEmail(email))) return true;
+  return false;
+}
+
+function isAdminFromVerifiedClaims(claims: VerifiedSupabaseClaims): boolean {
+  const appMeta = claims.raw['app_metadata'];
+  if (appMeta && typeof appMeta === 'object' && !Array.isArray(appMeta)) {
+    return (appMeta as Record<string, unknown>)['role'] === 'admin';
+  }
+  return false;
+}
+
+function scheduleBackground(ctx: ExecutionContextLike | undefined, work: Promise<unknown>): void {
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(work.catch(() => undefined));
+  } else {
+    void work.catch(() => undefined);
+  }
+}
+
 /**
- * Creates a Cloudflare Worker fetch handler wiring zero-trust JWT auth,
- * strict CORS allowlist, streaming body caps, Op-Log Sync, R2 Audio, and NoteSynthesisModule.
+ * Creates a Cloudflare Worker fetch handler wiring:
+ * - Zero-trust asymmetric JWT auth (Supabase JWKS ES256/RS256 + Worker-native ES256 P-256)
+ * - Strict CORS allowlist (`GET, POST, PUT, PATCH, DELETE, OPTIONS`, never `*`)
+ * - Real persistence (D1, Supabase PostgREST, or InMemory fallback)
+ * - Issue #78 Model Catalog (`GET /v1/models` + allowlist enforcement in `/v1/synthesis/:action`)
+ * - Full Admin Control-Plane REST API (`/v1/admin/*`) with strict RBAC & 5W audit logs
+ * - Sliding-window rate limiting, monthly/storage quotas, WAV+OGG streaming synthesis, R2 CRUD, and structured observability
  */
 export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) {
-  const defaultSyncEngine =
-    deps.syncEngine ?? new OpLogSyncEngine(new InMemorySyncStorageBackend(deps.clock));
+  const clock = deps.clock ?? (() => Date.now());
+  const defaultInMemorySync = new InMemorySyncStorageBackend(clock);
+  const defaultSyncEngine = deps.syncEngine ?? new OpLogSyncEngine(defaultInMemorySync);
+  const fallbackInMemorySync = defaultSyncEngine.getBackend() instanceof InMemorySyncStorageBackend
+    ? (defaultSyncEngine.getBackend() as InMemorySyncStorageBackend)
+    : defaultInMemorySync;
+  let fallbackInMemoryAdmin: ControlPlaneStore | null = deps.adminStore ?? null;
+
+  function getFallbackInMemoryAdmin(env: WorkerEnv): ControlPlaneStore {
+    if (!fallbackInMemoryAdmin) {
+      fallbackInMemoryAdmin = new InMemoryAdminStore({
+        syncBackend: fallbackInMemorySync,
+        env,
+        clock,
+      });
+    }
+    return fallbackInMemoryAdmin;
+  }
+
   const jwksFetcherCache = new Map<string, () => Promise<JwksDocument>>();
+  let cachedLocalSigningKey: Promise<Es256SigningKeyBundle> | null = null;
+  let cachedPrivateJwkSource: string | undefined;
+
+  async function getLocalEs256Key(env: WorkerEnv): Promise<Es256SigningKeyBundle> {
+    const rawPrivate = env.AUTH_JWT_PRIVATE_JWK?.trim();
+    if (cachedLocalSigningKey && cachedPrivateJwkSource === rawPrivate) {
+      return cachedLocalSigningKey;
+    }
+    cachedPrivateJwkSource = rawPrivate;
+    cachedLocalSigningKey = rawPrivate
+      ? importEs256SigningKey(rawPrivate)
+      : generateEs256KeyPair();
+    return cachedLocalSigningKey;
+  }
+
+  function resolveStores(
+    env: WorkerEnv,
+    userBearerToken?: string,
+  ): { syncEngine: OpLogSyncEngine; adminStore: ControlPlaneStore } {
+    if (deps.syncEngine && deps.adminStore) {
+      return { syncEngine: deps.syncEngine, adminStore: deps.adminStore };
+    }
+
+    const adminStore: ControlPlaneStore =
+      deps.adminStore ??
+      (env.DB ? new D1AdminStore(env.DB, { env, clock }) : getFallbackInMemoryAdmin(env));
+
+    if (deps.syncEngine) {
+      return { syncEngine: deps.syncEngine, adminStore };
+    }
+
+    const supaUrl = env.SUPABASE_URL?.trim();
+    const supaAnon = env.SUPABASE_ANON_KEY?.trim();
+    if (supaUrl && supaAnon && !supaUrl.includes('project-ref.supabase.co')) {
+      const supaBackend = new SupabasePostgrestStorageBackend({
+        supabaseUrl: supaUrl,
+        anonKey: supaAnon,
+        serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
+        userBearerToken,
+        fetchFn: deps.fetchFn,
+      });
+      return { syncEngine: new OpLogSyncEngine(supaBackend), adminStore };
+    }
+
+    if (env.DB) {
+      return { syncEngine: new OpLogSyncEngine(new D1SyncStorageBackend(env.DB, clock)), adminStore };
+    }
+
+    return { syncEngine: defaultSyncEngine, adminStore };
+  }
+
+  async function issueAuthSession(
+    user: StoredUserRecord,
+    env: WorkerEnv,
+  ): Promise<{
+    accessToken: string;
+    refreshToken: string;
+    expiresAt: number;
+    tokenType: 'Bearer';
+    user: {
+      id: string;
+      email: string;
+      displayName: string;
+      role: string;
+      status: string;
+    };
+  }> {
+    const keyBundle = await getLocalEs256Key(env);
+    const nowSec = Math.floor(clock() / 1000);
+    const issuer = getLocalAuthIssuer(env);
+    const audience = env.SUPABASE_AUDIENCE?.trim() || 'authenticated';
+    const accessExp = nowSec + ACCESS_TOKEN_TTL_SECONDS;
+    const refreshExp = nowSec + REFRESH_TOKEN_TTL_SECONDS;
+
+    const accessToken = await signEs256Jwt(
+      {
+        iss: issuer,
+        aud: audience,
+        sub: user.id,
+        email: user.email,
+        role: 'authenticated',
+        app_metadata: { role: user.role },
+        token_use: 'access',
+        iat: nowSec,
+        exp: accessExp,
+      },
+      keyBundle,
+    );
+
+    const refreshToken = await signEs256Jwt(
+      {
+        iss: issuer,
+        aud: audience,
+        sub: user.id,
+        email: user.email,
+        role: 'authenticated',
+        token_use: 'refresh',
+        iat: nowSec,
+        exp: refreshExp,
+      },
+      keyBundle,
+    );
+
+    return {
+      accessToken,
+      refreshToken,
+      expiresAt: accessExp * 1000,
+      tokenType: 'Bearer',
+      user: {
+        id: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        role: user.role,
+        status: user.status,
+      },
+    };
+  }
+
+  async function verifyBearerClaims(
+    bearerToken: string,
+    env: WorkerEnv,
+    expectedTokenUse: 'access' | 'refresh' = 'access',
+  ): Promise<VerifiedSupabaseClaims> {
+    const localIssuer = getLocalAuthIssuer(env);
+    const unverifiedIss = peekUnverifiedJwtIssuer(bearerToken);
+    const audience = env.SUPABASE_AUDIENCE?.trim() || 'authenticated';
+
+    const verifyLocal = async (): Promise<VerifiedSupabaseClaims> => {
+      const keyBundle = await getLocalEs256Key(env);
+      const claims = await verifySupabaseJwt(
+        bearerToken,
+        {
+          issuer: localIssuer,
+          audience,
+          jwks: { keys: [keyBundle.publicJwk] },
+          allowedAlgorithms: ['ES256'],
+        },
+        clock,
+      );
+      const tokenUse = claims.raw['token_use'];
+      if (expectedTokenUse === 'refresh' && tokenUse !== 'refresh') {
+        throw new JwtAuthError('INVALID_CLAIMS');
+      }
+      if (expectedTokenUse === 'access' && tokenUse === 'refresh') {
+        throw new JwtAuthError('INVALID_CLAIMS');
+      }
+      return claims;
+    };
+
+    if (expectedTokenUse === 'refresh') {
+      return verifyLocal();
+    }
+
+    const supaConfigured = hasSupabaseJwtConfigured(env, deps);
+
+    // If unverified iss matches our Worker-native issuer, verify directly against local ES256 key.
+    if (unverifiedIss === localIssuer) {
+      return verifyLocal();
+    }
+
+    if (supaConfigured) {
+      const supaConfig = resolveSupabaseJwtConfig(env, deps, jwksFetcherCache);
+      return verifySupabaseJwt(bearerToken, supaConfig, clock);
+    }
+
+    return verifyLocal();
+  }
+
+  async function resolveAdminActor(
+    request: Request,
+    env: WorkerEnv,
+    adminStore: ControlPlaneStore,
+    clientIp: string,
+  ): Promise<AdminActor> {
+    // Optional explicit bootstrap secret ONLY for `/v1/admin/*` when provisioned via Cloudflare secret.
+    const bootstrapSecret = env.ADMIN_BOOTSTRAP_SECRET?.trim() ?? '';
+    const suppliedBootstrap = request.headers.get('x-admin-bootstrap-secret')?.trim() ?? '';
+    if (bootstrapSecret.length >= 16 && suppliedBootstrap.length > 0) {
+      if (!constantTimeEqual(suppliedBootstrap, bootstrapSecret)) {
+        throw new JwtAuthError('INVALID_SIGNATURE');
+      }
+      const bootEmail = env.ADMIN_BOOTSTRAP_EMAIL?.trim() || 'admin@keyleaf.local';
+      const user = await adminStore.ensureExternalUser({
+        id: BOOTSTRAP_ADMIN_UUID,
+        email: bootEmail,
+        role: 'admin',
+      });
+      return {
+        userId: user.id,
+        email: user.email,
+        displayName: user.displayName || 'Bootstrap Admin',
+        sourceIp: clientIp,
+      };
+    }
+
+    const bearer = extractBearerToken(request.headers.get('authorization'));
+    const claims = await verifyBearerClaims(bearer, env, 'access');
+    const existing = await adminStore.getStoredUserById(claims.sub);
+
+    if (existing?.status === 'suspended') {
+      throw new CloudApiError(403, 'USER_SUSPENDED');
+    }
+
+    const isLocalToken = claims.iss.replace(/\/+$/, '') === getLocalAuthIssuer(env);
+    // For self-registered Worker-native tokens, require DB-authoritative role === 'admin'
+    // (preventing unverified email squatting against ADMIN_EMAILS).
+    const isAdmin = isLocalToken
+      ? existing?.role === 'admin'
+      : existing?.role === 'admin' ||
+        isAdminFromVerifiedClaims(claims) ||
+        isConfiguredAdminIdentity(env, claims.sub, claims.email ?? existing?.email);
+
+    if (!isAdmin) {
+      throw new CloudApiError(403, 'ADMIN_FORBIDDEN');
+    }
+
+    const hydrated =
+      existing ??
+      (await adminStore.ensureExternalUser({
+        id: claims.sub,
+        email: claims.email,
+        role: 'admin',
+      }));
+
+    return {
+      userId: hydrated.id,
+      email: hydrated.email,
+      displayName: hydrated.displayName || hydrated.email.split('@')[0] || 'Admin',
+      sourceIp: clientIp,
+    };
+  }
 
   return {
-    async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-      const allowedOrigins = parseAllowedOrigins(env);
+    async fetch(
+      request: Request,
+      env: WorkerEnv,
+      ctx?: ExecutionContextLike,
+    ): Promise<Response> {
+      const startedAt = clock();
+      const requestId = createRequestId();
+      const rawPath = getRawPathname(request.url);
+      const clientIp = extractClientIp(request);
+
+      // Delegate non-API static asset requests directly to Cloudflare Workers Static Assets when bound.
+      if (!rawPath.startsWith('/v1/') && rawPath !== '/v1' && env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+
+      const initialStores = resolveStores(env);
+      const sysConfig = await initialStores.adminStore.getSystemConfig();
+      const dynamicCorsOrigins =
+        sysConfig.updatedBy !== null ? sysConfig.corsAllowedOrigins : undefined;
+      const allowedOrigins = parseAllowedOrigins(env, dynamicCorsOrigins);
       const requestOrigin = request.headers.get('origin');
       const matchedOrigin =
         requestOrigin !== null && allowedOrigins.has(requestOrigin) ? requestOrigin : null;
+
+      let logUserId: string | null = null;
+      let logAction: string | null = null;
+      let logModel: string | null = null;
+
+      const finalize = (
+        response: Response,
+        errorCode: string | null = null,
+        errorSummary?: string,
+      ): Response => {
+        const durationMs = Math.max(0, clock() - startedAt);
+        const secured = applySecurityAndCorsHeaders(response, matchedOrigin, requestId);
+        logStructuredRequest(
+          {
+            requestId,
+            method: request.method,
+            route: rawPath,
+            status: secured.status,
+            durationMs,
+            userId: logUserId,
+            action: logAction,
+            model: logModel,
+            errorCode,
+            timestampMs: clock(),
+          },
+          deps.logSink,
+        );
+        if (secured.status >= 400 && errorCode) {
+          scheduleBackground(
+            ctx,
+            recordSanitizedError(initialStores.adminStore, {
+              requestId,
+              route: rawPath,
+              method: request.method,
+              statusCode: secured.status,
+              errorCode,
+              userId: logUserId,
+              modelId: logModel,
+              latencyMs: durationMs,
+              summary: errorSummary ?? USER_ERROR_MESSAGES[errorCode as keyof typeof USER_ERROR_MESSAGES] ?? errorCode,
+              createdAt: clock(),
+            }),
+          );
+        }
+        return secured;
+      };
 
       if (request.method === 'OPTIONS') {
         if (requestOrigin !== null && !matchedOrigin) {
@@ -234,9 +655,10 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
               403,
             ),
             null,
+            requestId,
           );
         }
-        return applySecurityAndCorsHeaders(new Response(null, { status: 204 }), matchedOrigin);
+        return applySecurityAndCorsHeaders(new Response(null, { status: 204 }), matchedOrigin, requestId);
       }
 
       if (requestOrigin !== null && !matchedOrigin) {
@@ -251,56 +673,377 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             403,
           ),
           null,
+          requestId,
         );
       }
 
       try {
-        const rawPath = getRawPathname(request.url);
         const url = new URL(request.url);
+        const maxJsonBytes = parsePositiveInt(
+          env.MAX_JSON_BODY_BYTES,
+          sysConfig.uploadCaps.maxJsonBodyBytes || DEFAULT_MAX_JSON_BODY_BYTES,
+        );
+        const maxSynthesisBytes = parsePositiveInt(
+          env.MAX_SYNTHESIS_BODY_BYTES,
+          sysConfig.uploadCaps.maxSynthesisBodyBytes || DEFAULT_MAX_SYNTHESIS_BODY_BYTES,
+        );
+        const maxAudioBytes = parsePositiveInt(
+          env.MAX_AUDIO_UPLOAD_BYTES,
+          sysConfig.uploadCaps.maxAudioUploadBytes || DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
+        );
 
+        // -------------------------------------------------------------------
+        // Public Route 1: GET /v1/health
+        // -------------------------------------------------------------------
         if (rawPath === '/v1/health') {
           if (request.method !== 'GET') {
             throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
           }
-          return applySecurityAndCorsHeaders(
+          return finalize(
             jsonResponse({
               ok: true,
               service: 'keyleaf-cloud-backbone',
               version: CLOUD_BACKBONE_VERSION,
+              environment: env.ENVIRONMENT?.trim() || 'production',
             }),
-            matchedOrigin,
           );
         }
 
-        // All non-health /v1/* routes require a cryptographically verified Supabase JWT.
-        const jwtConfig = resolveJwtConfig(env, deps, jwksFetcherCache);
-        const bearer = extractBearerToken(request.headers.get('authorization'));
-        const claims = await verifySupabaseJwt(bearer, jwtConfig, deps.clock);
-        const userId = claims.sub;
+        // -------------------------------------------------------------------
+        // Public Route 2: GET /v1/auth/.well-known/jwks.json
+        // -------------------------------------------------------------------
+        if (rawPath === '/v1/auth/.well-known/jwks.json') {
+          if (request.method !== 'GET') {
+            throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          }
+          const keyBundle = await getLocalEs256Key(env);
+          return finalize(
+            jsonResponse(
+              { keys: [keyBundle.publicJwk] },
+              200,
+              { 'Cache-Control': 'public, max-age=300' },
+            ),
+          );
+        }
 
-        const maxJsonBytes = parsePositiveInt(
-          env.MAX_JSON_BODY_BYTES,
-          DEFAULT_MAX_JSON_BODY_BYTES,
-        );
-        const maxSynthesisBytes = parsePositiveInt(
-          env.MAX_SYNTHESIS_BODY_BYTES,
-          DEFAULT_MAX_SYNTHESIS_BODY_BYTES,
-        );
-        const maxAudioBytes = parsePositiveInt(
-          env.MAX_AUDIO_UPLOAD_BYTES,
-          DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
-        );
+        // -------------------------------------------------------------------
+        // Public Route 3: GET /v1/models (Auth-Aware Model Catalog — Issue #78)
+        // -------------------------------------------------------------------
+        if (rawPath === '/v1/models') {
+          if (request.method !== 'GET') {
+            throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          }
+          await enforceRateLimit({
+            group: 'public',
+            clientIp,
+            store: initialStores.adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+
+          let authenticated = false;
+          let userQuota:
+            | {
+                monthlyRequestLimit: number;
+                monthlyRequestsUsed: number;
+                monthlyTokenLimit: number;
+                monthlyTokensUsed: number;
+                r2StorageLimitBytes: number;
+                r2StorageUsedBytes: number;
+              }
+            | undefined;
+
+          const authHeader = request.headers.get('authorization');
+          if (authHeader !== null && authHeader.trim().length > 0) {
+            // Present Authorization header MUST validate cleanly (fail closed on expired/invalid tokens).
+            const bearer = extractBearerToken(authHeader);
+            const claims = await verifyBearerClaims(bearer, env, 'access');
+            authenticated = true;
+            logUserId = claims.sub;
+            const user = await initialStores.adminStore.getStoredUserById(claims.sub);
+            if (user) {
+              if (user.status === 'suspended') {
+                throw new CloudApiError(403, 'USER_SUSPENDED');
+              }
+              const storageUsed = await initialStores.adminStore.getUserAudioStorageBytes(user.id);
+              userQuota = {
+                monthlyRequestLimit: user.monthlyRequestLimit,
+                monthlyRequestsUsed: user.monthlyRequestsUsed,
+                monthlyTokenLimit: user.monthlyTokenLimit,
+                monthlyTokensUsed: user.monthlyTokensUsed,
+                r2StorageLimitBytes: user.r2StorageLimitBytes,
+                r2StorageUsedBytes: storageUsed,
+              };
+            }
+          }
+
+          const models = await initialStores.adminStore.listModels();
+          const catalog = buildPublicModelCatalogResponse(models, {
+            authenticated,
+            serverModeAvailable:
+              sysConfig.features.hostedSynthesisEnabled && !sysConfig.features.maintenanceMode,
+            byokAllowed: sysConfig.features.byokAllowed,
+            userQuota,
+          });
+          return finalize(jsonResponse(catalog, 200));
+        }
+
+        // -------------------------------------------------------------------
+        // Worker-Native Auth Routes (`/v1/auth/register|login|refresh|me`)
+        // -------------------------------------------------------------------
+        if (rawPath === '/v1/auth/register') {
+          if (request.method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          await enforceRateLimit({
+            group: 'auth',
+            clientIp,
+            store: initialStores.adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+          if (!sysConfig.features.registrationEnabled) {
+            throw new CloudApiError(403, 'FORBIDDEN');
+          }
+          const body = await readJsonBody(request, maxJsonBytes);
+          if (!isValidEmail(body['email']) || typeof body['password'] !== 'string') {
+            throw new CloudApiError(400, 'INVALID_REQUEST');
+          }
+          const email = normalizeEmail(body['email']);
+          // Prevent self-registration squatting on reserved admin bootstrap/allowlist emails.
+          if (isConfiguredAdminIdentity(env, '', email)) {
+            throw new CloudApiError(403, 'FORBIDDEN');
+          }
+          const displayName =
+            typeof body['displayName'] === 'string'
+              ? body['displayName'].trim().slice(0, 120)
+              : undefined;
+          const passwordHash = await hashPasswordPbkdf2(body['password']);
+          const user = await initialStores.adminStore.createUser({
+            email,
+            displayName,
+            passwordHash,
+            role: 'user',
+          });
+          logUserId = user.id;
+          const session = await issueAuthSession(user, env);
+          return finalize(jsonResponse(session, 201));
+        }
+
+        if (rawPath === '/v1/auth/login') {
+          if (request.method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          await enforceRateLimit({
+            group: 'auth',
+            clientIp,
+            store: initialStores.adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+          const body = await readJsonBody(request, maxJsonBytes);
+          if (!isValidEmail(body['email']) || typeof body['password'] !== 'string') {
+            throw new CloudApiError(400, 'INVALID_REQUEST');
+          }
+          const email = normalizeEmail(body['email']);
+          const password = body['password'];
+          let user = await initialStores.adminStore.getStoredUserByEmail(email);
+
+          // Bootstrap initial admin seamlessly when ADMIN_BOOTSTRAP_EMAIL + ADMIN_BOOTSTRAP_PASSWORD match.
+          const bootEmail = env.ADMIN_BOOTSTRAP_EMAIL?.trim()
+            ? normalizeEmail(env.ADMIN_BOOTSTRAP_EMAIL)
+            : '';
+          const bootPassword = env.ADMIN_BOOTSTRAP_PASSWORD ?? '';
+          if (!user && bootEmail && bootPassword.length >= 8 && email === bootEmail) {
+            if (!constantTimeEqual(password, bootPassword)) {
+              throw new CloudApiError(401, 'INVALID_CREDENTIALS');
+            }
+            const passwordHash = await hashPasswordPbkdf2(password);
+            user = await initialStores.adminStore.createUser({
+              email,
+              displayName: 'Administrator',
+              passwordHash,
+              role: 'admin',
+            });
+          } else {
+            if (!user) {
+              throw new CloudApiError(401, 'INVALID_CREDENTIALS');
+            }
+            const passwordOk = await verifyPasswordPbkdf2(password, user.passwordHash);
+            if (!passwordOk) {
+              throw new CloudApiError(401, 'INVALID_CREDENTIALS');
+            }
+          }
+
+          if (user.status === 'suspended') {
+            throw new CloudApiError(403, 'USER_SUSPENDED');
+          }
+          logUserId = user.id;
+          const session = await issueAuthSession(user, env);
+          return finalize(jsonResponse(session, 200));
+        }
+
+        if (rawPath === '/v1/auth/refresh') {
+          if (request.method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          await enforceRateLimit({
+            group: 'auth',
+            clientIp,
+            store: initialStores.adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+          const body = await readJsonBody(request, maxJsonBytes);
+          if (typeof body['refreshToken'] !== 'string' || !body['refreshToken'].trim()) {
+            throw new CloudApiError(401, 'AUTH_REQUIRED');
+          }
+          const claims = await verifyBearerClaims(body['refreshToken'].trim(), env, 'refresh');
+          const user = await initialStores.adminStore.getStoredUserById(claims.sub);
+          if (!user) {
+            throw new CloudApiError(401, 'AUTH_REQUIRED');
+          }
+          if (user.status === 'suspended') {
+            throw new CloudApiError(403, 'USER_SUSPENDED');
+          }
+          logUserId = user.id;
+          const session = await issueAuthSession(user, env);
+          return finalize(jsonResponse(session, 200));
+        }
+
+        if (rawPath === '/v1/auth/me') {
+          if (request.method !== 'GET') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          const bearer = extractBearerToken(request.headers.get('authorization'));
+          const claims = await verifyBearerClaims(bearer, env, 'access');
+          logUserId = claims.sub;
+          const isLocalToken = claims.iss.replace(/\/+$/, '') === getLocalAuthIssuer(env);
+          const roleFromIdentity = isLocalToken
+            ? 'user'
+            : isAdminFromVerifiedClaims(claims) ||
+                isConfiguredAdminIdentity(env, claims.sub, claims.email)
+              ? 'admin'
+              : 'user';
+          const user = await initialStores.adminStore.ensureExternalUser({
+            id: claims.sub,
+            email: claims.email,
+            role: roleFromIdentity,
+          });
+          if (user.status === 'suspended') {
+            throw new CloudApiError(403, 'USER_SUSPENDED');
+          }
+          const adminView = await initialStores.adminStore.getAdminUserById(user.id);
+          return finalize(
+            jsonResponse({
+              userId: user.id,
+              email: user.email,
+              displayName: user.displayName,
+              role: user.role,
+              status: user.status,
+              accessMode: user.accessMode,
+              quotas: adminView?.quotas,
+              usage: adminView?.usage,
+            }),
+          );
+        }
+
+        // -------------------------------------------------------------------
+        // Admin Control-Plane Routes (`/v1/admin/*` — Strict Admin RBAC)
+        // -------------------------------------------------------------------
+        if (rawPath === '/v1/admin' || rawPath.startsWith('/v1/admin/')) {
+          const actor = await resolveAdminActor(request, env, initialStores.adminStore, clientIp);
+          logUserId = actor.userId;
+          await enforceRateLimit({
+            group: 'admin',
+            userId: actor.userId,
+            clientIp,
+            store: initialStores.adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+
+          const allowedUpstreamHosts =
+            sysConfig.updatedBy !== null
+              ? sysConfig.allowedUpstreamHosts
+              : parseCsvAllowlist(env.ALLOWED_UPSTREAM_HOSTS, DEFAULT_ALLOWED_UPSTREAM_HOSTS);
+          const synthesisModule =
+            deps.synthesisModule ??
+            new NoteSynthesisModule({
+              allowedUpstreamHosts,
+              geminiApiKey: env.GEMINI_API_KEY,
+              openaiApiKey: env.OPENAI_API_KEY,
+              fetchFn: deps.fetchFn,
+              clock,
+            });
+
+          const res = await handleAdminRequest({
+            request,
+            rawPath,
+            url,
+            env,
+            actor,
+            store: initialStores.adminStore,
+            syncEngine: initialStores.syncEngine,
+            synthesisModule,
+            bucket: env.R2_AUDIO,
+            readJsonBody: () => readJsonBody(request, maxJsonBytes),
+            clock,
+          });
+          return finalize(res);
+        }
+
+        // -------------------------------------------------------------------
+        // Authenticated Tenant Routes (`/v1/sync/*`, `/v1/audio/*`, `/v1/synthesis/*`)
+        // -------------------------------------------------------------------
+        const bearer = extractBearerToken(request.headers.get('authorization'));
+        const claims = await verifyBearerClaims(bearer, env, 'access');
+        const userId = claims.sub;
+        logUserId = userId;
+
+        const { syncEngine, adminStore } = resolveStores(env, bearer);
+
+        const existingUser = await adminStore.getStoredUserById(userId);
+        if (existingUser?.status === 'suspended') {
+          throw new CloudApiError(403, 'USER_SUSPENDED');
+        }
+        if (sysConfig.features.maintenanceMode && existingUser?.role !== 'admin') {
+          throw new CloudApiError(503, 'SERVICE_MAINTENANCE');
+        }
 
         // Route 1: /v1/sync/ops
         if (rawPath === '/v1/sync/ops') {
+          await enforceRateLimit({
+            group: 'sync',
+            userId,
+            clientIp,
+            store: adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+
           if (request.method === 'POST') {
             const body = await readJsonBody(request, maxJsonBytes);
             const ops = body['ops'];
             if (!Array.isArray(ops)) {
               throw new CloudApiError(400, 'INVALID_REQUEST');
             }
-            const pushResult = await defaultSyncEngine.pushOps(userId, ops as SyncOpInput[]);
-            return applySecurityAndCorsHeaders(jsonResponse(pushResult, 200), matchedOrigin);
+            const pushResult = await syncEngine.pushOps(userId, ops as SyncOpInput[]);
+            scheduleBackground(
+              ctx,
+              adminStore.recordUsageEvent({
+                userId,
+                action: 'sync',
+                provider: 'internal',
+                modelId: 'sync',
+                clientMode: 'hosted',
+                statusCode: 200,
+                latencyMs: clock() - startedAt,
+                inputTokens: 0,
+                outputTokens: 0,
+                estimatedCostUsd: 0,
+                createdAt: clock(),
+              }),
+            );
+            return finalize(jsonResponse(pushResult, 200));
           }
 
           if (request.method === 'GET') {
@@ -309,12 +1052,12 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             if (!/^\d+$/.test(afterSeqRaw) || !/^\d+$/.test(limitRaw)) {
               throw new CloudApiError(400, 'INVALID_REQUEST');
             }
-            const pullResult = await defaultSyncEngine.pullOps(
+            const pullResult = await syncEngine.pullOps(
               userId,
               Number.parseInt(afterSeqRaw, 10),
               Number.parseInt(limitRaw, 10),
             );
-            return applySecurityAndCorsHeaders(jsonResponse(pullResult, 200), matchedOrigin);
+            return finalize(jsonResponse(pullResult, 200));
           }
 
           throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
@@ -325,26 +1068,80 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           if (request.method !== 'POST') {
             throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
           }
+          await enforceRateLimit({
+            group: 'sync',
+            userId,
+            clientIp,
+            store: adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
           const body = await readJsonBody(request, maxJsonBytes);
           if (typeof body['lectureId'] !== 'string') {
             throw new CloudApiError(400, 'INVALID_LECTURE_ID');
           }
-          const rebalanced = await defaultSyncEngine.rebalanceLecture(userId, body['lectureId']);
-          return applySecurityAndCorsHeaders(jsonResponse(rebalanced, 200), matchedOrigin);
+          const rebalanced = await syncEngine.rebalanceLecture(userId, body['lectureId']);
+          return finalize(jsonResponse(rebalanced, 200));
         }
 
         // Route 3: /v1/audio/:lectureId (raw path checked so %2f / .. cannot sneak past routing)
         if (rawPath.startsWith('/v1/audio/')) {
           const rawLectureSegment = rawPath.slice('/v1/audio/'.length);
           if (request.method === 'PUT') {
+            await enforceRateLimit({
+              group: 'audio',
+              userId,
+              clientIp,
+              store: adminStore,
+              rateLimits: sysConfig.rateLimits,
+              cfRateLimiter: env.RATE_LIMITER,
+              nowMs: clock(),
+            });
+            const durationMsHeader = request.headers.get('x-keyleaf-duration-ms');
+            const durationMs =
+              durationMsHeader && /^\d+$/.test(durationMsHeader.trim())
+                ? Number.parseInt(durationMsHeader.trim(), 10)
+                : 0;
             const uploadRes = await handleR2AudioUpload(
               request,
               env.R2_AUDIO,
               userId,
               rawLectureSegment,
-              { maxBytes: maxAudioBytes },
+              {
+                maxBytes: maxAudioBytes,
+                durationMs,
+                nowMs: clock(),
+                checkStorageQuota: async (incomingBytes) => {
+                  if (existingUser) {
+                    const used = await adminStore.getUserAudioStorageBytes(userId);
+                    enforceAudioStorageQuota(existingUser, used, incomingBytes);
+                  }
+                },
+                onUploaded: async (record) => {
+                  await adminStore.upsertAudioObject(record);
+                  scheduleBackground(
+                    ctx,
+                    adminStore.recordUsageEvent({
+                      userId,
+                      lectureId: record.lectureId,
+                      action: 'audio_upload',
+                      provider: 'r2',
+                      modelId: 'audio',
+                      clientMode: 'hosted',
+                      statusCode: 201,
+                      latencyMs: clock() - startedAt,
+                      inputTokens: 0,
+                      outputTokens: 0,
+                      estimatedCostUsd: 0,
+                      audioBytes: record.sizeBytes,
+                      createdAt: clock(),
+                    }),
+                  );
+                },
+              },
             );
-            return applySecurityAndCorsHeaders(uploadRes, matchedOrigin);
+            return finalize(uploadRes);
           }
           if (request.method === 'GET') {
             const downloadRes = await handleR2AudioDownload(
@@ -353,7 +1150,20 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
               userId,
               rawLectureSegment,
             );
-            return applySecurityAndCorsHeaders(downloadRes, matchedOrigin);
+            return finalize(downloadRes);
+          }
+          if (request.method === 'DELETE') {
+            const deleteRes = await handleR2AudioDelete(
+              env.R2_AUDIO,
+              userId,
+              rawLectureSegment,
+              {
+                onDeleted: async (uid, lectureId) => {
+                  await adminStore.deleteAudioObject(uid, lectureId);
+                },
+              },
+            );
+            return finalize(deleteRes);
           }
           throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
         }
@@ -367,25 +1177,32 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           if (!SYNTHESIS_ACTIONS.has(action)) {
             throw new CloudApiError(404, 'NOT_FOUND');
           }
+          logAction = action;
+
+          if (!sysConfig.features.hostedSynthesisEnabled) {
+            throw new CloudApiError(400, 'MODEL_NOT_AVAILABLE');
+          }
+
+          await enforceRateLimit({
+            group: 'synthesis',
+            userId,
+            clientIp,
+            store: adminStore,
+            rateLimits: sysConfig.rateLimits,
+            cfRateLimiter: env.RATE_LIMITER,
+            nowMs: clock(),
+          });
+
+          if (existingUser) {
+            enforceMonthlySynthesisQuota(existingUser);
+          }
+
           const body = await readJsonBody(request, maxSynthesisBytes);
 
           // Never accept arbitrary client-controlled upstream URLs on the public HTTP route.
           if (body['upstreamUrl'] !== undefined) {
             throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
           }
-
-          const allowedUpstreamHosts = parseCsvAllowlist(
-            env.ALLOWED_UPSTREAM_HOSTS,
-            DEFAULT_ALLOWED_UPSTREAM_HOSTS,
-          );
-          const synthesisModule =
-            deps.synthesisModule ??
-            new NoteSynthesisModule({
-              allowedUpstreamHosts,
-              geminiApiKey: env.GEMINI_API_KEY,
-              openaiApiKey: env.OPENAI_API_KEY,
-              fetchFn: deps.fetchFn,
-            });
 
           if (body['existingBlocks'] !== undefined && !Array.isArray(body['existingBlocks'])) {
             throw new CloudApiError(400, 'INVALID_REQUEST');
@@ -399,12 +1216,43 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             throw new CloudApiError(400, 'INVALID_REQUEST');
           }
 
+          const hasAudio =
+            (typeof body['audioOggBase64'] === 'string' && body['audioOggBase64'].length > 0) ||
+            (typeof body['audioWavBase64'] === 'string' && body['audioWavBase64'].length > 0);
+
+          // Issue #78: Enforce server model catalog allowlist and derive authoritative provider.
+          const catalogModels = await adminStore.listModels();
+          const resolvedModel = resolveSynthesisModelFromCatalog(
+            catalogModels,
+            action as SynthesisAction,
+            typeof body['model'] === 'string' ? body['model'] : undefined,
+            body['provider'] as SynthesisRequestInput['provider'],
+            hasAudio,
+          );
+          logModel = resolvedModel.id;
+
+          const allowedUpstreamHosts =
+            sysConfig.updatedBy !== null
+              ? sysConfig.allowedUpstreamHosts
+              : parseCsvAllowlist(env.ALLOWED_UPSTREAM_HOSTS, DEFAULT_ALLOWED_UPSTREAM_HOSTS);
+
+          const synthesisModule =
+            deps.synthesisModule ??
+            new NoteSynthesisModule({
+              allowedUpstreamHosts,
+              geminiApiKey: env.GEMINI_API_KEY,
+              openaiApiKey: env.OPENAI_API_KEY,
+              fetchFn: deps.fetchFn,
+              clock,
+            });
+
           const synthesisInput: SynthesisRequestInput = {
             action: action as SynthesisAction,
             lectureId: typeof body['lectureId'] === 'string' ? body['lectureId'] : '',
-            provider: body['provider'] as SynthesisRequestInput['provider'],
-            model: body['model'] as string | undefined,
+            provider: resolvedModel.provider,
+            model: resolvedModel.id,
             audioOggBase64: body['audioOggBase64'] as string | undefined,
+            audioWavBase64: body['audioWavBase64'] as string | undefined,
             transcriptHint: body['transcriptHint'] as string | undefined,
             fullTranscript: body['fullTranscript'] as string | undefined,
             question: body['question'] as string | undefined,
@@ -416,29 +1264,53 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
                 : (body['existingBlocks'] as SynthesisRequestInput['existingBlocks']),
           };
 
-          const result = await synthesisModule.synthesize(synthesisInput);
+          const recordSynthesisAccounting = async (result: SynthesisResult) => {
+            const inputTokens = result.usage?.inputTokens ?? 0;
+            const outputTokens = result.usage?.outputTokens ?? 0;
+            const totalTokens = result.usage?.totalTokens ?? inputTokens + outputTokens;
+            const costUsd = estimateUsageCostUsd(resolvedModel, inputTokens, outputTokens);
+            const nowMs = clock();
+            await Promise.all([
+              adminStore.recordUsageEvent({
+                userId,
+                lectureId: result.lectureId,
+                action: result.action,
+                provider: result.provider,
+                modelId: result.model,
+                clientMode: 'hosted',
+                statusCode: 200,
+                latencyMs: result.usage?.latencyMs ?? Math.max(0, nowMs - startedAt),
+                inputTokens,
+                outputTokens,
+                estimatedCostUsd: costUsd,
+                audioBytes: result.usage?.audioBytes ?? 0,
+                createdAt: nowMs,
+              }),
+              adminStore.recordUserUsage(userId, {
+                requests: 1,
+                tokens: totalTokens,
+                nowMs,
+              }),
+            ]);
+          };
 
           const accept = request.headers.get('accept') ?? '';
           if (accept.includes('text/event-stream')) {
-            return applySecurityAndCorsHeaders(
-              new Response(formatSynthesisSse(result), {
-                status: 200,
-                headers: {
-                  'Content-Type': 'text/event-stream; charset=utf-8',
-                  'Cache-Control': 'no-store',
-                },
-              }),
-              matchedOrigin,
-            );
+            const streamRes = await synthesisModule.synthesizeStream(synthesisInput, (res) => {
+              scheduleBackground(ctx, recordSynthesisAccounting(res));
+            });
+            return finalize(streamRes);
           }
 
-          return applySecurityAndCorsHeaders(jsonResponse(result, 200), matchedOrigin);
+          const result = await synthesisModule.synthesize(synthesisInput);
+          scheduleBackground(ctx, recordSynthesisAccounting(result));
+          return finalize(jsonResponse(result, 200));
         }
 
         throw new CloudApiError(404, 'NOT_FOUND');
       } catch (err) {
         if (err instanceof JwtAuthError) {
-          return applySecurityAndCorsHeaders(
+          return finalize(
             jsonResponse(
               {
                 error: {
@@ -449,11 +1321,16 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
               401,
               { 'WWW-Authenticate': 'Bearer' },
             ),
-            matchedOrigin,
+            err.code,
+            err.reason,
           );
         }
         if (err instanceof CloudApiError) {
-          return applySecurityAndCorsHeaders(
+          const extraHeaders: Record<string, string> = {};
+          if (err.retryAfterSeconds !== undefined) {
+            extraHeaders['Retry-After'] = String(err.retryAfterSeconds);
+          }
+          return finalize(
             jsonResponse(
               {
                 error: {
@@ -462,11 +1339,13 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
                 },
               },
               err.status,
+              extraHeaders,
             ),
-            matchedOrigin,
+            err.code,
+            err.userMessage,
           );
         }
-        return applySecurityAndCorsHeaders(
+        return finalize(
           jsonResponse(
             {
               error: {
@@ -476,7 +1355,8 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             },
             500,
           ),
-          matchedOrigin,
+          'INTERNAL_ERROR',
+          'Unhandled server error',
         );
       }
     },

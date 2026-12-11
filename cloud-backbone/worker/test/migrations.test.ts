@@ -154,5 +154,116 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
         expect(pattern.regex.test(content)).toBe(false);
       }
     }
+    expect(wrangler).toContain('"observability"');
+    expect(wrangler).toContain('"DEFAULT_FAST_MODEL": "gemini-flash-lite-latest"');
+    expect(wrangler).toContain('"DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest"');
+  });
+
+  test('0003_admin_models_users_quotas_audit.sql enforces ENABLE + FORCE RLS, 4 policies per table, SECURITY INVOKER only, and gemini-flash-lite-latest seed', async () => {
+    const rawSql = await readRelativeText(
+      '../../supabase/migrations/0003_admin_models_users_quotas_audit.sql',
+    );
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    const expectedTables = [
+      'ai_models',
+      'user_profiles',
+      'usage_events',
+      'system_config',
+      'admin_audit_logs',
+      'server_error_logs',
+      'rate_limit_buckets',
+    ];
+    const tableMatches = [...sql.matchAll(/CREATE\s+TABLE\s+public\.([a-z0-9_]+)/gi)];
+    const createdTables = tableMatches.map((m) => m[1]!.toLowerCase());
+    expect(createdTables.sort()).toEqual([...expectedTables].sort());
+
+    for (const table of createdTables) {
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+      for (const op of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+        expect(sql).toMatch(
+          new RegExp(`CREATE\\s+POLICY\\s+[a-z0-9_]+\\s+ON\\s+public\\.${table}[\\s\\S]{0,160}?FOR\\s+${op}\\s+TO\\s+authenticated`, 'i'),
+        );
+      }
+    }
+
+    // Zero SECURITY DEFINER functions; all functions MUST use SECURITY INVOKER + explicit search_path
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+    const fnCount = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION/gi)].length;
+    const invokerCount = [...sql.matchAll(/SECURITY\s+INVOKER/gi)].length;
+    const searchPathCount = [...sql.matchAll(/SET\s+search_path\s*=\s*pg_catalog,\s*public/gi)].length;
+    expect(fnCount).toBe(2);
+    expect(invokerCount).toBe(fnCount);
+    expect(searchPathCount).toBe(fnCount);
+
+    expect(sql).toContain("'gemini-flash-lite-latest'");
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.admin_audit_logs/i);
+  });
+
+  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 13 tables, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
+    const rawSql = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+
+    const expectedD1Tables = [
+      'users',
+      'courses',
+      'lectures',
+      'note_blocks',
+      'sync_ops',
+      'audio_objects',
+      'studio_preferences',
+      'ai_models',
+      'usage_events',
+      'system_config',
+      'admin_audit_logs',
+      'server_error_logs',
+      'rate_limit_buckets',
+    ];
+    for (const table of expectedD1Tables) {
+      expect(sql).toMatch(new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${table}\\b`, 'i'));
+    }
+    expect(sql).toContain("'gemini-flash-lite-latest'");
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const db = await SqliteD1TestDatabase.createMigrated();
+    try {
+      const defModel = await db
+        .prepare(`SELECT id, enabled, is_default_fast, is_default_deep FROM ai_models WHERE id = ?`)
+        .bind('gemini-flash-lite-latest')
+        .first<Record<string, unknown>>();
+      expect(defModel).toEqual({
+        id: 'gemini-flash-lite-latest',
+        enabled: 1,
+        is_default_fast: 1,
+        is_default_deep: 1,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test('wrangler.live.jsonc configures Free-tier D1 + Workers Static Assets without Paid cpu_ms or required R2', async () => {
+    const live = await readRelativeText('../wrangler.live.jsonc');
+    expect(live).toContain('"workers_dev": true');
+    expect(live).toContain('"directory": "../../admin-portal/dist"');
+    expect(live).toContain('"binding": "ASSETS"');
+    expect(live).toContain('"not_found_handling": "single-page-application"');
+    expect(live).toContain('"/v1/*"');
+    expect(live).toContain('"d1_databases"');
+    expect(live).toContain('"observability"');
+    expect(live).not.toContain('"cpu_ms": 30000');
+    expect(live).not.toContain('"R2_AUDIO"');
+    for (const pattern of SECRET_PATTERNS) {
+      expect(pattern.regex.test(live)).toBe(false);
+    }
   });
 });
