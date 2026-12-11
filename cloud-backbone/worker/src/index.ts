@@ -7,6 +7,7 @@ import {
   type JwtVerificationConfig,
 } from './auth';
 import {
+  DEFAULT_GEMINI_MODEL,
   formatSynthesisSse,
   NoteSynthesisModule,
   type SynthesisAction,
@@ -26,6 +27,7 @@ import {
   CLOUD_BACKBONE_VERSION,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  isValidModelId,
   parseCsvAllowlist,
   readLimitedBytes,
   USER_ERROR_MESSAGES,
@@ -54,6 +56,11 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw.trim(), 10);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function resolveDefaultGeminiModel(raw: string | undefined): string {
+  const trimmed = raw?.trim();
+  return trimmed && isValidModelId(trimmed) ? trimmed : DEFAULT_GEMINI_MODEL;
 }
 
 function parseAllowedOrigins(env: WorkerEnv): ReadonlySet<string> {
@@ -384,6 +391,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
               allowedUpstreamHosts,
               geminiApiKey: env.GEMINI_API_KEY,
               openaiApiKey: env.OPENAI_API_KEY,
+              defaultGeminiModel: resolveDefaultGeminiModel(env.DEFAULT_GEMINI_MODEL),
               fetchFn: deps.fetchFn,
             });
 

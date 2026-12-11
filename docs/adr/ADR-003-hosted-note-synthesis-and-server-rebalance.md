@@ -14,12 +14,14 @@ Auditing the repository revealed two severe cross-platform locality and correctn
 ## Decision
 
 1. **One Deep Hosted `NoteSynthesisModule` (Cloudflare Workers Paid, 30s CPU — Phase 1B):**
-   - In hosted mode (default across all 5 target surfaces), consolidate `ContextBuilder + Prompt + JsonRepairParser + AntiFlickerGatekeeper + LectureQa + Polish/Rebuild` into **one deep module** on the Cloudflare Worker AI Gateway, streaming validated `SanitizedBlockMutation[]` + verbatim transcript over SSE.
+   - Keyleaf's target product architecture is **Client-Server** with hosted `NoteSynthesisModule` as the default zero-setup path across all 5 surfaces, defaulting to **`gemini-flash-lite-latest`** across both hosted server (`cloud-backbone/worker/src/noteSynthesis.ts`) and optional BYOK clients.
+   - Consolidate `ContextBuilder + Prompt + JsonRepairParser + AntiFlickerGatekeeper + LectureQa + Polish/Rebuild` into **one deep module** on the Cloudflare Worker AI Gateway, streaming validated `SanitizedBlockMutation[]` + verbatim transcript over SSE.
    - All 5 clients record, store, and upload canonical **RFC 7845 Ogg/Opus** (`16 kHz mono`, `22 kbps VBR`, `20 ms`, `DTX=0`). The Worker routes `audio/ogg` natively to Gemini and OpenAI `/v1/audio/transcriptions`, performing WASM Opus->WAV decoding only when targeting strict OpenAI Chat Completions `input_audio`.
 2. **Thin Deterministic Client Commit Layer:**
    - Every client executes **only** deterministic `PatchApplier` CAS (enforcing live local `user_locked` + `revision` invariants at SQLite commit time so in-flight AI chunks never overwrite concurrent user edits) and base-62 `FractionalIndex` (`0-9A-Za-z`, `MID_CHAR='V'`), verified across languages by planned Phase 1B conformance fixtures under contracts/conformance (current v1/v2 golden fixtures live in `contracts/golden-vectors/`).
-3. **Pragmatic BYOK Boundary (No 5-Copy Trap):**
-   - Android retains its existing tested Kotlin `android-app/ai-pipeline/` strictly behind an isolated BYOK adapter; Web uses its deepened TS synthesis module (`web-canvas/src/bridge-client/live-browser/pcAiPipeline.ts`, ADR-001) for local dev/BYOK.
+3. **Permanent Optional Free BYOK Boundary (No 5-Copy Trap):**
+   - Users who prefer not to use or pay for the hosted Keyleaf server can always attach their own personal AI API key and endpoint directly in Settings (`byokMode`, also defaulting to `gemini-flash-lite-latest`) to use Keyleaf without server fees.
+   - Android retains its existing tested Kotlin `android-app/ai-pipeline/` strictly behind an isolated BYOK adapter; Web uses its deepened TS synthesis module (`web-canvas/src/bridge-client/live-browser/pcAiPipeline.ts`, ADR-001) for local/BYOK mode.
    - Windows (Rust), macOS (Rust), and iOS (Swift) **do NOT port** legacy regex/LaTeX repair heuristics — BYOK on those platforms uses strict structured-output JSON schema (`response_format: json_schema`) or an opt-in zero-logging stateless Worker pass-through.
 4. **Server-Only `FractionalIndex.rebalance()`:**
    - Forbid local offline full-lecture `rebalance()` across all clients once sync activates. Web `web-canvas/src/shared/fractionalIndex.ts` already enforces the `128`-character local headroom; Android (`android-app/notebook-store/src/main/kotlin/com/keyleaf/store/logic/FractionalIndex.kt` and `android-app/notebook-store/src/main/kotlin/com/keyleaf/store/logic/PatchApplier.kt`) migrates from `32` to `128` and removes local rebalance in Phase 1B.

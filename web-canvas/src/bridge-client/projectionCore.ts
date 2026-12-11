@@ -22,6 +22,7 @@ import {
   type VaultDeltaPatch,
   type VaultProjection,
 } from './hostLink';
+import { DEFAULT_CONSOLIDATOR_MODEL, DEFAULT_LIVE_MODEL } from './types';
 
 export interface HostNotice {
   id: string;
@@ -125,8 +126,8 @@ export const INITIAL_VAULT_PROJECTION: VaultProjection = {
   theme: 'light',
   endpoint: {
     baseUrl: '',
-    liveModel: 'gemini-4-hydrogen-low',
-    consolidatorModel: 'gemini-4-hydrogen-medium',
+    liveModel: DEFAULT_LIVE_MODEL,
+    consolidatorModel: DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: '',
   },
   hasApiKey: false,

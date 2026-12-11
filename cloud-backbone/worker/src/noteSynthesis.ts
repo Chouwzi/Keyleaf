@@ -137,7 +137,7 @@ export interface NoteSynthesisModuleConfig {
   oggToWavTranscoder?: OggToWavTranscoder;
 }
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
 const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
 

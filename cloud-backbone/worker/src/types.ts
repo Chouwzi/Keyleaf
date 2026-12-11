@@ -135,6 +135,7 @@ export interface WorkerEnv {
   MAX_SYNTHESIS_BODY_BYTES?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
+  DEFAULT_GEMINI_MODEL?: string;
 }
 
 /**
