@@ -1025,7 +1025,7 @@ function renderAskTabPanel(params: Readonly<{
   queuedQuestion: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
   blocks: readonly NoteBlock[];
-  onBuildStudyRecap?: (lectureId: string) => void;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
   studyRecapBuilding?: boolean;
 }>): ReactNode {
   const {
