@@ -167,7 +167,8 @@ export const PWA_SQLITE_SCHEMA_STATEMENTS: readonly string[] = Object.freeze([
     end_ms INTEGER NOT NULL CHECK (end_ms >= start_ms),
     speaker TEXT,
     text TEXT NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('live_audio', 'meet_caption'))
+    source TEXT NOT NULL CHECK (source IN ('live_audio', 'meet_caption')),
+    line_id TEXT
   );`,
   `CREATE INDEX IF NOT EXISTS idx_transcript_segments_lecture_start
     ON transcript_segments(lecture_id, start_ms ASC, id ASC);`,
@@ -807,6 +808,22 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     for (const stmt of PWA_SQLITE_SCHEMA_STATEMENTS) {
       await driver.exec(stmt);
     }
+    // CREATE TABLE IF NOT EXISTS leaves an older table untouched, so a database
+    // created before caption ids were stored needs the column added.
+    await this.ensureTranscriptLineIdColumn(driver);
+  }
+
+  private async ensureTranscriptLineIdColumn(driver: WebSqliteDriver): Promise<void> {
+    try {
+      const columns = await driver.query('PRAGMA table_info(transcript_segments)');
+      const hasLineId = columns.some((row) => toStringVal(row['name']) === 'line_id');
+      if (!hasLineId) {
+        await driver.exec('ALTER TABLE transcript_segments ADD COLUMN line_id TEXT');
+      }
+    } catch {
+      // A driver without PRAGMA support still works with the fresh schema; an
+      // older table then simply keeps storing lines without a caption id.
+    }
   }
 
   private async hydrateCacheFromDriver(defaults: NotebookPersistenceDefaults): Promise<void> {
@@ -887,7 +904,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     }
 
     const transcriptRows = await driver.query(
-      'SELECT id, lecture_id, start_ms, end_ms, speaker, text, source FROM transcript_segments ORDER BY lecture_id ASC, start_ms ASC, id ASC',
+      'SELECT id, lecture_id, start_ms, end_ms, speaker, text, source, line_id FROM transcript_segments ORDER BY lecture_id ASC, start_ms ASC, id ASC',
     );
     const rawTranscriptsByLecture: TranscriptSegmentsByLecture = {};
     for (const r of transcriptRows) {
@@ -901,6 +918,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
         speaker: toNullableStringVal(r['speaker']),
         text: toStringVal(r['text']),
         source: toStringVal(r['source'], 'live_audio') === 'meet_caption' ? 'meet_caption' : 'live_audio',
+        lineId: toNullableStringVal(r['line_id']),
       });
     }
     const transcriptsByLecture = normalizeTranscriptsByLecture(rawTranscriptsByLecture);
@@ -1162,15 +1180,16 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       for (const transcript of lines) {
         operations.push(
           buildParameterizedQuery(
-            `INSERT INTO transcript_segments (id, lecture_id, start_ms, end_ms, speaker, text, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            `INSERT INTO transcript_segments (id, lecture_id, start_ms, end_ms, speaker, text, source, line_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                lecture_id = excluded.lecture_id,
                start_ms = excluded.start_ms,
                end_ms = excluded.end_ms,
                speaker = excluded.speaker,
                text = excluded.text,
-               source = excluded.source`,
+               source = excluded.source,
+               line_id = excluded.line_id`,
             [
               transcript.id,
               lectureId,
@@ -1179,6 +1198,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
               transcript.speaker,
               transcript.text,
               transcript.source,
+              transcript.lineId ?? null,
             ],
           ),
         );

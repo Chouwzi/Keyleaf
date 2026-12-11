@@ -214,6 +214,10 @@ export function normalizeTranscriptSegment(raw: unknown): NotebookTranscriptSegm
   const id = typeof src.id === 'string' && src.id.trim().length > 0 ? src.id.trim() : null;
   if (!id) return null;
   const source = src.source === 'meet_caption' ? 'meet_caption' : 'live_audio';
+  const lineId =
+    typeof src.lineId === 'string' && src.lineId.trim().length > 0
+      ? src.lineId.trim().slice(0, 80)
+      : null;
   return {
     id,
     startMs,
@@ -221,6 +225,7 @@ export function normalizeTranscriptSegment(raw: unknown): NotebookTranscriptSegm
     speaker,
     text: text.slice(0, MAX_TRANSCRIPT_SEGMENT_CHARS),
     source,
+    ...(lineId ? { lineId } : {}),
   };
 }
 
@@ -736,6 +741,11 @@ export class NotebookStore {
    * Appends one verbatim transcript line and persists it immediately so a page
    * reload never loses speech that was already heard.
    *
+   * A live caption is re-sent every few hundred milliseconds as the sentence
+   * grows; `lineId` identifies that caption, so a re-send rewrites the stored
+   * line in place instead of filling the transcript (and its 4 000-line cap)
+   * with near-copies and pushing out the start of the session.
+   *
    * Returns the stored line, or null when the input was empty, a duplicate of the
    * previous line, or the lecture is unknown.
    */
@@ -747,6 +757,7 @@ export class NotebookStore {
       speaker?: string | null;
       text: string;
       source?: NotebookTranscriptSegment['source'];
+      lineId?: string | null;
     },
   ): NotebookTranscriptSegment | null {
     if (!this.state.lectures.some((l) => l.id === lectureId)) return null;
@@ -762,6 +773,33 @@ export class NotebookStore {
       typeof input.speaker === 'string' && input.speaker.trim().length > 0
         ? input.speaker.replace(/\s+/g, ' ').trim().slice(0, 80)
         : null;
+    const lineId =
+      typeof input.lineId === 'string' && input.lineId.trim().length > 0
+        ? input.lineId.trim().slice(0, 80)
+        : null;
+
+    // Same caption, later version of the sentence: keep the earlier moment (that
+    // is when the speaker started) and write the longer text in place.
+    if (lineId) {
+      const existingIndex = lines.findIndex((line) => line.lineId === lineId);
+      if (existingIndex >= 0) {
+        const existing = lines[existingIndex]!;
+        const nextText = text.slice(0, MAX_TRANSCRIPT_SEGMENT_CHARS);
+        if (existing.text === nextText && existing.speaker === speaker) return null;
+        const updated: NotebookTranscriptSegment = {
+          ...existing,
+          speaker,
+          text: nextText,
+          endMs: Math.max(existing.startMs, endMs),
+          ...(lineId ? { lineId } : {}),
+        };
+        lines[existingIndex] = updated;
+        this.state.transcriptsByLecture[lectureId] = lines;
+        this.persistSnapshot();
+        this.notifyTranscriptsChanged();
+        return updated;
+      }
+    }
 
     const previous = lines[lines.length - 1];
     if (previous) {
@@ -778,6 +816,7 @@ export class NotebookStore {
       speaker,
       text: text.slice(0, MAX_TRANSCRIPT_SEGMENT_CHARS),
       source,
+      ...(lineId ? { lineId } : {}),
     };
     lines.push(segment);
     if (lines.length > MAX_TRANSCRIPT_SEGMENTS_PER_LECTURE) {

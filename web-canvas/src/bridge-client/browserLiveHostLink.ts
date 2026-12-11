@@ -721,13 +721,15 @@ export class BrowserLiveHostLink implements HostLink {
         lineId: parsed.lineId,
       });
       // Persist the verbatim line against the recording offset so it survives a
-      // reload and can be tapped to replay that exact moment.
+      // reload and can be tapped to replay that exact moment. `lineId` is what
+      // makes a re-sent caption rewrite its line instead of adding a near-copy.
       this.store.appendTranscriptSegment(this.recordingLectureId, {
         startMs: this.elapsedMs,
         endMs: this.elapsedMs,
         speaker: parsed.speaker,
         text: parsed.text,
         source: 'meet_caption',
+        lineId: parsed.lineId,
       });
     }
   };
