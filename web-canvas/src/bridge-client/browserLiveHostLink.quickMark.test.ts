@@ -44,3 +44,36 @@ it('timestamps browser quick marks at the active recording position', async () =
   expect(created.ok).toBe(true);
   expect(store.getBlocks(lectureId!).at(-1)).toMatchObject({ audioStartMs: 42_000, audioEndMs: 42_000 });
 });
+
+it('preserves quick mark timestamps while paused and after resume, then stops stamping when capture ends', async () => {
+  const course = store.getCourses()[0]!;
+  const started = await runtime.submit('capture.start', { courseId: course.id });
+  expect(started.ok).toBe(true);
+  const lectureId = runtime.read().capture.lectureId!;
+
+  const createQuickMark = (contentMd: string) =>
+    runtime.submit('notebook.createBlock', {
+      lectureId,
+      afterBlockId: null,
+      type: 'callout',
+      calloutKind: 'note',
+      contentMd,
+    });
+
+  callbacks.onLevel(-20, 42_000);
+  await runtime.submit('capture.pause', { lectureId });
+  const pausedMark = await createQuickMark('Paused marker');
+  expect(pausedMark.ok).toBe(true);
+  expect(store.getBlocks(lectureId).at(-1)).toMatchObject({ audioStartMs: 42_000, audioEndMs: 42_000 });
+
+  await runtime.submit('capture.resume', { lectureId });
+  callbacks.onLevel(-20, 51_000);
+  const resumedMark = await createQuickMark('Resumed marker');
+  expect(resumedMark.ok).toBe(true);
+  expect(store.getBlocks(lectureId).at(-1)).toMatchObject({ audioStartMs: 51_000, audioEndMs: 51_000 });
+
+  await runtime.submit('capture.stop', { lectureId });
+  const stoppedMark = await createQuickMark('Stopped marker');
+  expect(stoppedMark.ok).toBe(true);
+  expect(store.getBlocks(lectureId).at(-1)).toMatchObject({ audioStartMs: 0, audioEndMs: 0 });
+});

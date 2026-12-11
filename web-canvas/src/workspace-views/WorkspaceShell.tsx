@@ -1235,28 +1235,31 @@ function WorkspaceShellInner() {
     isWide && (activeLecture !== null || doc.state.courses.length > 0);
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
   const handleQuickMark = useCallback(async (kind: QuickMarkKind) => {
-    const lectureId = capture.state.lectureId;
-    if (!lectureId) return;
+    const current = runtime.read();
+    const lectureId = current.capture.lectureId;
+    if (!lectureId || !['RECORDING', 'PAUSED'].includes(current.capture.captureState)) return;
     const labels = {
       'key-point': 'Key Point',
       'need-review': 'Need Review',
       'exam-hint': 'Exam Hint',
       'follow-up': 'Follow-Up',
     };
-    const wasViewingOtherLecture = Boolean(doc.state.activeLectureId && doc.state.activeLectureId !== lectureId);
-    const reply = await doc.createBlock({
+    const wasViewingOtherLecture = current.document.activeLectureId !== lectureId;
+    const captureTelemetry = runtime.getLatestTelemetry('capture');
+    const elapsedMs = captureTelemetry?.lectureId === lectureId ? captureTelemetry.elapsedMs : 0;
+    const reply = await runtime.submit('notebook.createBlock', {
       lectureId,
       afterBlockId: null,
       type: 'callout',
       calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
-      contentMd: `${labels[kind]} · ${formatTimestampMs(runtime.getLatestTelemetry('capture')?.elapsedMs ?? 0)}`,
+      contentMd: `${labels[kind]} · ${formatTimestampMs(elapsedMs)}`,
     });
     if (!reply.ok) {
       pushToast({ kind: 'error', title: 'Could not add marker to the recording' });
     } else if (wasViewingOtherLecture) {
       pushToast({ kind: 'info', title: 'Marker added to the recording. Current notes stay open.' });
     }
-  }, [capture.state.lectureId, doc, pushToast, runtime]);
+  }, [pushToast, runtime]);
 
   useEffect(() => {
     if (activeView !== 'lecture') return;
