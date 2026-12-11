@@ -1,0 +1,1728 @@
+import { AdminApiError, type AdminDataSource } from './adminApiClient';
+import type {
+  AdminAudioRow,
+  AdminAuditLogRow,
+  AdminCourseRow,
+  AdminErrorLogRow,
+  AdminLectureRow,
+  AdminMeResponse,
+  AdminModelRecord,
+  AdminRange,
+  AdminSystemConfig,
+  AdminUserRecord,
+  AudioListResponse,
+  CreateModelInput,
+  CreateUserInput,
+  LoginResponse,
+  ModelsListResponse,
+  ModelTestResult,
+  OrphanCleanupResponse,
+  OverviewResponse,
+  PaginationMeta,
+  ProviderHealthCheckResult,
+  SystemConfigPatch,
+  UpdateModelInput,
+  UpdateUserInput,
+  UserDetailResponse,
+  UsersListResponse,
+} from './types';
+
+function paginate<T>(items: T[], page = 1, pageSize = 25): { items: T[]; pagination: PaginationMeta } {
+  const safeSize = Math.max(1, Math.min(100, pageSize));
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / safeSize));
+  const safePage = Math.max(1, Math.min(totalPages, page));
+  const start = (safePage - 1) * safeSize;
+  return {
+    items: items.slice(start, start + safeSize),
+    pagination: { page: safePage, pageSize: safeSize, total, totalPages },
+  };
+}
+
+function buildDateRange(days: number): string[] {
+  const dates: string[] = [];
+  const base = new Date('2026-12-11T00:00:00Z');
+  for (let i = days - 1; i >= 0; i -= 1) {
+    const d = new Date(base.getTime() - i * 86_400_000);
+    dates.push(d.toISOString().slice(0, 10));
+  }
+  return dates;
+}
+
+export class SampleAdminDataStore implements AdminDataSource {
+  private readonly currentAdminId = 'usr_admin_chouwzi';
+  private defaultFastModelId = 'gemini-flash-lite-latest';
+  private defaultDeepModelId = 'gemini-flash-lite-latest';
+  private models: AdminModelRecord[];
+  private users: AdminUserRecord[];
+  private courses: AdminCourseRow[];
+  private lectures: AdminLectureRow[];
+  private audioObjects: AdminAudioRow[];
+  private config: AdminSystemConfig;
+  private auditLogs: AdminAuditLogRow[];
+  private errorLogs: AdminErrorLogRow[];
+
+  constructor() {
+    this.models = [
+      {
+        id: 'gemini-flash-lite-latest',
+        displayName: 'Gemini Flash Lite (Latest)',
+        provider: 'gemini',
+        tier: 'fast',
+        enabled: true,
+        supportsAudio: true,
+        supportsNativeOgg: true,
+        supportsStreaming: true,
+        priority: 10,
+        maxContextTokens: 1_000_000,
+        inputCostPer1mUsd: 0.075,
+        outputCostPer1mUsd: 0.3,
+        description: 'Default low-cost bilingual lecture synthesis and deep summary mode.',
+        requests30d: 48_920,
+        estimatedCost30dUsd: 34.18,
+        updatedAt: '2026-12-10T14:22:00Z',
+      },
+      {
+        id: 'gemini-2.5-flash',
+        displayName: 'Gemini 2.5 Flash',
+        provider: 'gemini',
+        tier: 'balanced',
+        enabled: true,
+        supportsAudio: true,
+        supportsNativeOgg: true,
+        supportsStreaming: true,
+        priority: 20,
+        maxContextTokens: 1_000_000,
+        inputCostPer1mUsd: 0.3,
+        outputCostPer1mUsd: 2.5,
+        description: 'Higher reasoning depth for technical math derivations and bilingual study guides.',
+        requests30d: 14_310,
+        estimatedCost30dUsd: 48.62,
+        updatedAt: '2026-12-09T09:15:00Z',
+      },
+      {
+        id: 'gemini-2.5-pro',
+        displayName: 'Gemini 2.5 Pro',
+        provider: 'gemini',
+        tier: 'deep',
+        enabled: true,
+        supportsAudio: true,
+        supportsNativeOgg: true,
+        supportsStreaming: true,
+        priority: 30,
+        maxContextTokens: 2_000_000,
+        inputCostPer1mUsd: 1.25,
+        outputCostPer1mUsd: 10.0,
+        description: 'Maximum precision post-lecture polish for graduate courses and proofs.',
+        requests30d: 3_140,
+        estimatedCost30dUsd: 29.45,
+        updatedAt: '2026-12-05T11:40:00Z',
+      },
+      {
+        id: 'gpt-4o-mini-transcribe',
+        displayName: 'GPT-4o Mini Transcribe',
+        provider: 'openai_transcriptions',
+        tier: 'fast',
+        enabled: true,
+        supportsAudio: true,
+        supportsNativeOgg: false,
+        supportsStreaming: true,
+        priority: 40,
+        maxContextTokens: 128_000,
+        inputCostPer1mUsd: 0.15,
+        outputCostPer1mUsd: 0.6,
+        description: 'OpenAI speech capture fallback for mixed English and Vietnamese lectures.',
+        requests30d: 5_480,
+        estimatedCost30dUsd: 12.14,
+        updatedAt: '2026-12-03T16:05:00Z',
+      },
+      {
+        id: 'gpt-4o-audio-preview',
+        displayName: 'GPT-4o Audio Studio',
+        provider: 'openai_audio_chat',
+        tier: 'deep',
+        enabled: false,
+        supportsAudio: true,
+        supportsNativeOgg: false,
+        supportsStreaming: false,
+        priority: 50,
+        maxContextTokens: 128_000,
+        inputCostPer1mUsd: 2.5,
+        outputCostPer1mUsd: 10.0,
+        description: 'Disabled high-cost audio reasoning model reserved for faculty testing.',
+        requests30d: 420,
+        estimatedCost30dUsd: 7.9,
+        updatedAt: '2026-11-28T08:00:00Z',
+      },
+    ];
+
+    this.users = [
+      {
+        userId: this.currentAdminId,
+        email: 'admin@keyleaf.dev',
+        displayName: 'Chouwzi (Operator)',
+        role: 'admin',
+        status: 'active',
+        accessMode: 'hosted',
+        quotas: {
+          monthlyRequestLimit: 25_000,
+          monthlyTokenLimit: 40_000_000,
+          r2StorageLimitBytes: 20 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 3_420,
+          monthlyTokensUsed: 5_180_000,
+          r2StorageBytesUsed: 2.4 * 1024 ** 3,
+          coursesCount: 8,
+          lecturesCount: 46,
+        },
+        lastActiveAt: '2026-12-11T12:45:00Z',
+        createdAt: '2026-06-15T08:00:00Z',
+      },
+      {
+        userId: 'usr_minh_nguyen',
+        email: 'minh.nguyen@hcmut.edu.vn',
+        displayName: 'Nguyen Hoang Minh',
+        role: 'user',
+        status: 'active',
+        accessMode: 'hosted',
+        quotas: {
+          monthlyRequestLimit: 2_000,
+          monthlyTokenLimit: 4_000_000,
+          r2StorageLimitBytes: 5 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 1_880,
+          monthlyTokensUsed: 3_710_000,
+          r2StorageBytesUsed: 4.15 * 1024 ** 3,
+          coursesCount: 6,
+          lecturesCount: 38,
+        },
+        lastActiveAt: '2026-12-11T12:12:00Z',
+        createdAt: '2026-08-22T10:15:00Z',
+      },
+      {
+        userId: 'usr_linh_tran',
+        email: 'linh.tran@uit.edu.vn',
+        displayName: 'Tran Khanh Linh',
+        role: 'user',
+        status: 'active',
+        accessMode: 'hybrid',
+        quotas: {
+          monthlyRequestLimit: 2_000,
+          monthlyTokenLimit: 4_000_000,
+          r2StorageLimitBytes: 5 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 1_640,
+          monthlyTokensUsed: 3_190_000,
+          r2StorageBytesUsed: 2.8 * 1024 ** 3,
+          coursesCount: 5,
+          lecturesCount: 29,
+        },
+        lastActiveAt: '2026-12-11T11:30:00Z',
+        createdAt: '2026-09-01T07:40:00Z',
+      },
+      {
+        userId: 'usr_bao_le',
+        email: 'bao.le@keyleaf.dev',
+        displayName: 'Le Quoc Bao',
+        role: 'admin',
+        status: 'active',
+        accessMode: 'hybrid',
+        quotas: {
+          monthlyRequestLimit: 10_000,
+          monthlyTokenLimit: 20_000_000,
+          r2StorageLimitBytes: 10 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 2_190,
+          monthlyTokensUsed: 3_420_000,
+          r2StorageBytesUsed: 1.9 * 1024 ** 3,
+          coursesCount: 4,
+          lecturesCount: 21,
+        },
+        lastActiveAt: '2026-12-11T10:08:00Z',
+        createdAt: '2026-07-04T11:20:00Z',
+      },
+      {
+        userId: 'usr_thien_pham',
+        email: 'thien.pham@hust.edu.vn',
+        displayName: 'Pham Duc Thien',
+        role: 'user',
+        status: 'active',
+        accessMode: 'byok',
+        quotas: {
+          monthlyRequestLimit: 2_000,
+          monthlyTokenLimit: 4_000_000,
+          r2StorageLimitBytes: 5 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 120,
+          monthlyTokensUsed: 240_000,
+          r2StorageBytesUsed: 0.62 * 1024 ** 3,
+          coursesCount: 4,
+          lecturesCount: 19,
+        },
+        lastActiveAt: '2026-12-10T21:40:00Z',
+        createdAt: '2026-09-14T13:00:00Z',
+      },
+      {
+        userId: 'usr_hannah_vu',
+        email: 'hannah.vu@stanford.edu',
+        displayName: 'Hannah Vu',
+        role: 'user',
+        status: 'active',
+        accessMode: 'hosted',
+        quotas: {
+          monthlyRequestLimit: 2_000,
+          monthlyTokenLimit: 4_000_000,
+          r2StorageLimitBytes: 5 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 1_940,
+          monthlyTokensUsed: 3_880_000,
+          r2StorageBytesUsed: 4.55 * 1024 ** 3,
+          coursesCount: 7,
+          lecturesCount: 42,
+        },
+        lastActiveAt: '2026-12-11T09:50:00Z',
+        createdAt: '2026-08-11T16:30:00Z',
+      },
+      {
+        userId: 'usr_david_chen',
+        email: 'david.chen@mit.edu',
+        displayName: 'David Chen',
+        role: 'user',
+        status: 'suspended',
+        suspendedReason: 'Automated burst traffic exceeded acceptable lecture capture cadence.',
+        accessMode: 'hosted',
+        quotas: {
+          monthlyRequestLimit: 2_000,
+          monthlyTokenLimit: 4_000_000,
+          r2StorageLimitBytes: 5 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 2_000,
+          monthlyTokensUsed: 4_000_000,
+          r2StorageBytesUsed: 1.15 * 1024 ** 3,
+          coursesCount: 2,
+          lecturesCount: 9,
+        },
+        lastActiveAt: '2026-12-08T15:11:00Z',
+        createdAt: '2026-10-03T19:45:00Z',
+      },
+      {
+        userId: 'usr_vy_doan',
+        email: 'vy.doan@vnu.edu.vn',
+        displayName: 'Doan Tuong Vy',
+        role: 'user',
+        status: 'active',
+        accessMode: 'byok',
+        quotas: {
+          monthlyRequestLimit: 2_000,
+          monthlyTokenLimit: 4_000_000,
+          r2StorageLimitBytes: 5 * 1024 ** 3,
+        },
+        usage: {
+          monthlyRequestsUsed: 410,
+          monthlyTokensUsed: 810_000,
+          r2StorageBytesUsed: 0.94 * 1024 ** 3,
+          coursesCount: 3,
+          lecturesCount: 14,
+        },
+        lastActiveAt: '2026-12-11T08:15:00Z',
+        createdAt: '2026-10-18T06:20:00Z',
+      },
+    ];
+
+    this.courses = [
+      {
+        courseId: 'crs_cs229',
+        userId: 'usr_hannah_vu',
+        ownerEmail: 'hannah.vu@stanford.edu',
+        title: 'CS229 Machine Learning',
+        colorHex: '#2563eb',
+        lectureCount: 18,
+        blockCount: 1_420,
+        audioBytes: 1.62 * 1024 ** 3,
+        deleted: false,
+        updatedAt: '2026-12-11T09:42:00Z',
+      },
+      {
+        courseId: 'crs_dsa_hcmut',
+        userId: 'usr_minh_nguyen',
+        ownerEmail: 'minh.nguyen@hcmut.edu.vn',
+        title: 'CO2003 Data Structures & Algorithms',
+        colorHex: '#0d9488',
+        lectureCount: 14,
+        blockCount: 1_088,
+        audioBytes: 1.38 * 1024 ** 3,
+        deleted: false,
+        updatedAt: '2026-12-11T12:10:00Z',
+      },
+      {
+        courseId: 'crs_os_uit',
+        userId: 'usr_linh_tran',
+        ownerEmail: 'linh.tran@uit.edu.vn',
+        title: 'IT007 Operating Systems',
+        colorHex: '#7c3aed',
+        lectureCount: 12,
+        blockCount: 890,
+        audioBytes: 980 * 1024 ** 2,
+        deleted: false,
+        updatedAt: '2026-12-11T11:22:00Z',
+      },
+      {
+        courseId: 'crs_calc3',
+        userId: 'usr_thien_pham',
+        ownerEmail: 'thien.pham@hust.edu.vn',
+        title: 'MI1131 Multivariable Calculus',
+        colorHex: '#d97706',
+        lectureCount: 11,
+        blockCount: 745,
+        audioBytes: 620 * 1024 ** 2,
+        deleted: false,
+        updatedAt: '2026-12-10T21:35:00Z',
+      },
+      {
+        courseId: 'crs_archived_01',
+        userId: 'usr_david_chen',
+        ownerEmail: 'david.chen@mit.edu',
+        title: '6.824 Distributed Systems (Old Term)',
+        colorHex: '#64748b',
+        lectureCount: 6,
+        blockCount: 310,
+        audioBytes: 410 * 1024 ** 2,
+        deleted: true,
+        updatedAt: '2026-11-29T18:00:00Z',
+      },
+    ];
+
+    this.lectures = [
+      {
+        lectureId: 'lec_backprop_12',
+        courseId: 'crs_cs229',
+        courseTitle: 'CS229 Machine Learning',
+        userId: 'usr_hannah_vu',
+        ownerEmail: 'hannah.vu@stanford.edu',
+        title: 'Lecture 12: Backpropagation & Regularization',
+        status: 'completed',
+        durationSec: 4_860,
+        blockCount: 142,
+        lockedBlockCount: 19,
+        rebalanceEpoch: 2,
+        maxSortKeyLength: 56,
+        needsRebalance: true,
+        audioObject: {
+          r2Key: 'audio/usr_hannah_vu/lec_backprop_12.audio',
+          sizeBytes: 94_200_000,
+        },
+        updatedAt: '2026-12-11T09:42:00Z',
+      },
+      {
+        lectureId: 'lec_avl_trees_09',
+        courseId: 'crs_dsa_hcmut',
+        courseTitle: 'CO2003 Data Structures & Algorithms',
+        userId: 'usr_minh_nguyen',
+        ownerEmail: 'minh.nguyen@hcmut.edu.vn',
+        title: 'Week 9: AVL Rotations and Red-Black Balancing',
+        status: 'completed',
+        durationSec: 5_210,
+        blockCount: 168,
+        lockedBlockCount: 24,
+        rebalanceEpoch: 1,
+        maxSortKeyLength: 52,
+        needsRebalance: true,
+        audioObject: {
+          r2Key: 'audio/usr_minh_nguyen/lec_avl_trees_09.audio',
+          sizeBytes: 108_400_000,
+        },
+        updatedAt: '2026-12-11T12:10:00Z',
+      },
+      {
+        lectureId: 'lec_vm_paging_07',
+        courseId: 'crs_os_uit',
+        courseTitle: 'IT007 Operating Systems',
+        userId: 'usr_linh_tran',
+        ownerEmail: 'linh.tran@uit.edu.vn',
+        title: 'Virtual Memory & Multi-Level Page Tables',
+        status: 'recording',
+        durationSec: 2_315,
+        blockCount: 74,
+        lockedBlockCount: 6,
+        rebalanceEpoch: 1,
+        maxSortKeyLength: 18,
+        needsRebalance: false,
+        audioObject: {
+          r2Key: 'audio/usr_linh_tran/lec_vm_paging_07.audio',
+          sizeBytes: 44_900_000,
+        },
+        updatedAt: '2026-12-11T11:30:00Z',
+      },
+      {
+        lectureId: 'lec_stokes_theorem',
+        courseId: 'crs_calc3',
+        courseTitle: 'MI1131 Multivariable Calculus',
+        userId: 'usr_thien_pham',
+        ownerEmail: 'thien.pham@hust.edu.vn',
+        title: 'Vector Fields, Divergence and Stokes Theorem',
+        status: 'completed',
+        durationSec: 3_780,
+        blockCount: 98,
+        lockedBlockCount: 14,
+        rebalanceEpoch: 3,
+        maxSortKeyLength: 14,
+        needsRebalance: false,
+        audioObject: {
+          r2Key: 'audio/usr_thien_pham/lec_stokes_theorem.audio',
+          sizeBytes: 72_100_000,
+        },
+        updatedAt: '2026-12-10T21:35:00Z',
+      },
+      {
+        lectureId: 'lec_raft_consensus',
+        courseId: 'crs_archived_01',
+        courseTitle: '6.824 Distributed Systems (Old Term)',
+        userId: 'usr_david_chen',
+        ownerEmail: 'david.chen@mit.edu',
+        title: 'Raft Leader Election & Log Replication',
+        status: 'archived',
+        durationSec: 4_120,
+        blockCount: 83,
+        lockedBlockCount: 0,
+        rebalanceEpoch: 1,
+        maxSortKeyLength: 12,
+        needsRebalance: false,
+        audioObject: null,
+        updatedAt: '2026-11-29T18:00:00Z',
+      },
+    ];
+
+    this.audioObjects = [
+      {
+        r2Key: 'audio/usr_hannah_vu/lec_backprop_12.audio',
+        userId: 'usr_hannah_vu',
+        ownerEmail: 'hannah.vu@stanford.edu',
+        lectureId: 'lec_backprop_12',
+        lectureTitle: 'Lecture 12: Backpropagation & Regularization',
+        sizeBytes: 94_200_000,
+        isOrphan: false,
+        missingBlob: false,
+        uploadedAt: '2026-12-11T09:42:00Z',
+      },
+      {
+        r2Key: 'audio/usr_minh_nguyen/lec_avl_trees_09.audio',
+        userId: 'usr_minh_nguyen',
+        ownerEmail: 'minh.nguyen@hcmut.edu.vn',
+        lectureId: 'lec_avl_trees_09',
+        lectureTitle: 'Week 9: AVL Rotations and Red-Black Balancing',
+        sizeBytes: 108_400_000,
+        isOrphan: false,
+        missingBlob: false,
+        uploadedAt: '2026-12-11T12:10:00Z',
+      },
+      {
+        r2Key: 'audio/usr_linh_tran/lec_vm_paging_07.audio',
+        userId: 'usr_linh_tran',
+        ownerEmail: 'linh.tran@uit.edu.vn',
+        lectureId: 'lec_vm_paging_07',
+        lectureTitle: 'Virtual Memory & Multi-Level Page Tables',
+        sizeBytes: 44_900_000,
+        isOrphan: false,
+        missingBlob: false,
+        uploadedAt: '2026-12-11T11:30:00Z',
+      },
+      {
+        r2Key: 'audio/usr_david_chen/lec_deleted_01.audio',
+        userId: 'usr_david_chen',
+        ownerEmail: 'david.chen@mit.edu',
+        lectureId: null,
+        lectureTitle: null,
+        sizeBytes: 136_800_000,
+        isOrphan: true,
+        missingBlob: false,
+        uploadedAt: '2026-11-24T13:18:00Z',
+      },
+      {
+        r2Key: 'audio/usr_minh_nguyen/lec_cancelled_test.audio',
+        userId: 'usr_minh_nguyen',
+        ownerEmail: 'minh.nguyen@hcmut.edu.vn',
+        lectureId: null,
+        lectureTitle: null,
+        sizeBytes: 82_500_000,
+        isOrphan: true,
+        missingBlob: false,
+        uploadedAt: '2026-11-30T07:05:00Z',
+      },
+      {
+        r2Key: 'audio/usr_hannah_vu/lec_aborted_upload_03.audio',
+        userId: 'usr_hannah_vu',
+        ownerEmail: 'hannah.vu@stanford.edu',
+        lectureId: null,
+        lectureTitle: null,
+        sizeBytes: 64_100_000,
+        isOrphan: true,
+        missingBlob: false,
+        uploadedAt: '2026-12-02T19:40:00Z',
+      },
+    ];
+
+    this.config = {
+      corsAllowedOrigins: [
+        'https://app.keyleaf.dev',
+        'https://admin.keyleaf.dev',
+        'http://127.0.0.1:5173',
+      ],
+      allowedUpstreamHosts: [
+        'generativelanguage.googleapis.com',
+        'api.openai.com',
+      ],
+      rateLimits: {
+        synthesisPerMinute: 24,
+        synthesisPerDay: 800,
+        syncOpsPerMinute: 120,
+        audioUploadsPerHour: 20,
+        globalRequestsPerMinute: 600,
+      },
+      defaultUserQuotas: {
+        monthlyRequestLimit: 2_000,
+        monthlyTokenLimit: 4_000_000,
+        r2StorageLimitBytes: 5 * 1024 ** 3,
+      },
+      uploadCaps: {
+        maxAudioUploadMb: 250,
+        maxSynthesisAudioMb: 5,
+        maxSyncBatchSize: 100,
+      },
+      features: {
+        hostedModeEnabled: true,
+        freePersonalModeEnabled: true,
+        maintenanceMode: false,
+        maintenanceNotice: '',
+      },
+      providers: [
+        {
+          id: 'gemini',
+          name: 'Google Gemini',
+          upstreamHost: 'generativelanguage.googleapis.com',
+          secretConfigured: true,
+          secretHint: 'AIza...7K9p',
+          status: 'healthy',
+          lastResponseMs: 312,
+          lastCheckedAt: '2026-12-11T12:30:00Z',
+        },
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          upstreamHost: 'api.openai.com',
+          secretConfigured: true,
+          secretHint: 'sk-p...94Qx',
+          status: 'healthy',
+          lastResponseMs: 428,
+          lastCheckedAt: '2026-12-11T12:30:00Z',
+        },
+      ],
+      updatedAt: '2026-12-11T10:15:00Z',
+    };
+
+    this.auditLogs = [
+      {
+        id: 'aud_01',
+        timestamp: '2026-12-11T11:48:00Z',
+        actorId: this.currentAdminId,
+        actorEmail: 'admin@keyleaf.dev',
+        action: 'model.set_default',
+        targetType: 'model',
+        targetId: 'gemini-flash-lite-latest',
+        outcome: 'success',
+        summary: 'Set gemini-flash-lite-latest as default Fast and Deep model.',
+        sourceIp: '203.162.4.19',
+        beforeState: { defaultFastModelId: 'gemini-2.5-flash', defaultDeepModelId: 'gemini-2.5-flash' },
+        afterState: {
+          defaultFastModelId: 'gemini-flash-lite-latest',
+          defaultDeepModelId: 'gemini-flash-lite-latest',
+        },
+      },
+      {
+        id: 'aud_02',
+        timestamp: '2026-12-11T10:15:00Z',
+        actorId: 'usr_bao_le',
+        actorEmail: 'bao.le@keyleaf.dev',
+        action: 'system.config_update',
+        targetType: 'system',
+        targetId: 'global',
+        outcome: 'success',
+        summary: 'Raised sync ops rate limit from 90 to 120 per minute.',
+        sourceIp: '118.70.128.44',
+        beforeState: { syncOpsPerMinute: 90, freePersonalModeEnabled: true },
+        afterState: { syncOpsPerMinute: 120, freePersonalModeEnabled: true },
+      },
+      {
+        id: 'aud_03',
+        timestamp: '2026-12-10T18:22:00Z',
+        actorId: this.currentAdminId,
+        actorEmail: 'admin@keyleaf.dev',
+        action: 'user.suspend',
+        targetType: 'user',
+        targetId: 'usr_david_chen',
+        outcome: 'success',
+        summary: 'Paused david.chen@mit.edu after automated burst traffic alert.',
+        sourceIp: '203.162.4.19',
+        beforeState: { status: 'active' },
+        afterState: {
+          status: 'suspended',
+          suspendedReason: 'Automated burst traffic exceeded acceptable lecture capture cadence.',
+        },
+      },
+      {
+        id: 'aud_04',
+        timestamp: '2026-12-10T09:05:00Z',
+        actorId: 'usr_bao_le',
+        actorEmail: 'bao.le@keyleaf.dev',
+        action: 'model.delete',
+        targetType: 'model',
+        targetId: 'gemini-flash-lite-latest',
+        outcome: 'denied',
+        summary: 'Blocked attempt to remove active default model.',
+        sourceIp: '118.70.128.44',
+        beforeState: { enabled: true, isDefault: true },
+        afterState: null,
+      },
+    ];
+
+    this.errorLogs = [
+      {
+        id: 'err_01',
+        requestId: 'req_9f4b2c1a',
+        timestamp: '2026-12-11T12:34:12Z',
+        route: '/v1/synthesis/live',
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+        severity: 'warning',
+        modelId: 'gemini-flash-lite-latest',
+        userId: 'usr_minh_nguyen',
+        responseMs: 18,
+        summary: 'Per-minute synthesis request cap reached for user.',
+      },
+      {
+        id: 'err_02',
+        requestId: 'req_8e1a9d40',
+        timestamp: '2026-12-11T11:51:04Z',
+        route: '/v1/synthesis/polish',
+        statusCode: 429,
+        code: 'QUOTA_EXCEEDED',
+        severity: 'warning',
+        modelId: 'gemini-2.5-flash',
+        userId: 'usr_hannah_vu',
+        responseMs: 22,
+        summary: 'Monthly usage allocation exceeded threshold.',
+      },
+      {
+        id: 'err_03',
+        requestId: 'req_7c3d551e',
+        timestamp: '2026-12-11T10:19:45Z',
+        route: '/v1/synthesis/live',
+        statusCode: 503,
+        code: 'SYNTHESIS_UNAVAILABLE',
+        severity: 'error',
+        modelId: 'gpt-4o-mini-transcribe',
+        userId: 'usr_linh_tran',
+        responseMs: 4_820,
+        summary: 'Upstream provider returned temporary overload status.',
+      },
+      {
+        id: 'err_04',
+        requestId: 'req_6b01ef29',
+        timestamp: '2026-12-11T08:44:31Z',
+        route: '/v1/admin/models',
+        statusCode: 403,
+        code: 'ADMIN_FORBIDDEN',
+        severity: 'info',
+        modelId: null,
+        userId: 'usr_thien_pham',
+        responseMs: 9,
+        summary: 'Standard account attempted to open an administrator route.',
+      },
+    ];
+  }
+
+  private appendAudit(
+    action: string,
+    targetType: string,
+    targetId: string,
+    summary: string,
+    beforeState: Record<string, unknown> | null,
+    afterState: Record<string, unknown> | null,
+    outcome: 'success' | 'denied' | 'error' = 'success',
+  ): void {
+    this.auditLogs.unshift({
+      id: `aud_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      timestamp: new Date().toISOString(),
+      actorId: this.currentAdminId,
+      actorEmail: 'admin@keyleaf.dev',
+      action,
+      targetType,
+      targetId,
+      outcome,
+      summary,
+      sourceIp: '127.0.0.1',
+      beforeState,
+      afterState,
+    });
+  }
+
+  async login(email: string): Promise<LoginResponse> {
+    return {
+      accessToken: 'preview-session-credential',
+      user: {
+        userId: this.currentAdminId,
+        email: email || 'admin@keyleaf.dev',
+        displayName: 'Chouwzi (Preview)',
+        role: 'admin',
+      },
+    };
+  }
+
+  async getMe(): Promise<AdminMeResponse> {
+    return {
+      userId: this.currentAdminId,
+      email: 'admin@keyleaf.dev',
+      displayName: 'Chouwzi (Operator)',
+      role: 'admin',
+      serviceVersion: '1.5.0',
+      environment: 'preview',
+      serverTime: new Date().toISOString(),
+    };
+  }
+
+  async getOverview(range: AdminRange): Promise<OverviewResponse> {
+    const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
+    const dates = buildDateRange(days);
+    const scale = range === '7d' ? 0.28 : range === '30d' ? 1 : 2.7;
+
+    const dailyUsage = dates.map((date, index) => {
+      const wave = Math.sin((index + 1) * 0.55) * 0.14 + Math.cos(index * 0.28) * 0.08;
+      const growth = 0.85 + (index / Math.max(1, days - 1)) * 0.3;
+      const activeUsers = Math.round(145 * growth * (1 + wave));
+      const lecturesRecorded = Math.round(68 * growth * (1 + wave * 1.1));
+      const aiRequests = Math.round(2_380 * growth * (1 + wave * 1.15));
+      return {
+        date,
+        activeUsers,
+        lecturesRecorded,
+        aiRequests,
+        audioMinutes: lecturesRecorded * 48,
+        syncOps: aiRequests * 3,
+      };
+    });
+
+    let runningBytes = 14.2 * 1024 ** 3;
+    const storageGrowth = dates.map((date, index) => {
+      const addedBytes = Math.round((240 + ((index * 37) % 180)) * 1024 ** 2);
+      runningBytes += addedBytes;
+      return {
+        date,
+        totalBytes: runningBytes,
+        addedBytes,
+        objectCount: 410 + index * 14,
+      };
+    });
+
+    const errorTimeline = dates.map((date, index) => ({
+      date,
+      rateLimited: 6 + ((index * 5) % 14),
+      authErrors: 2 + ((index * 3) % 6),
+      serverErrors: index % 4 === 0 ? 3 : 1,
+      clientErrors: 3 + ((index * 2) % 7),
+    }));
+
+    const usageByModel = this.models.map((m) => ({
+      modelId: m.id,
+      displayName: m.displayName,
+      provider: m.provider,
+      requests: Math.round((m.requests30d ?? 600) * scale),
+      tokens: Math.round((m.requests30d ?? 600) * scale * 1_680),
+      estimatedCostUsd: Number(((m.estimatedCost30dUsd ?? 1.2) * scale).toFixed(2)),
+    }));
+
+    const totalRequests = usageByModel.reduce((acc, m) => acc + m.requests, 0);
+    const totalCost = usageByModel.reduce((acc, m) => acc + m.estimatedCostUsd, 0);
+    const totalTokens = usageByModel.reduce((acc, m) => acc + m.tokens, 0);
+    const totalLectures = dailyUsage.reduce((acc, d) => acc + d.lecturesRecorded, 0);
+    const totalRateLimited = errorTimeline.reduce((acc, d) => acc + d.rateLimited, 0);
+    const totalErrors = errorTimeline.reduce(
+      (acc, d) => acc + d.rateLimited + d.authErrors + d.serverErrors + d.clientErrors,
+      0,
+    );
+    const orphanCount = this.audioObjects.filter((a) => a.isOrphan).length;
+    const nearQuotaUsers = this.users.filter(
+      (u) => u.usage.monthlyRequestsUsed / Math.max(1, u.quotas.monthlyRequestLimit) >= 0.85,
+    ).length;
+    const rebalanceCount = this.lectures.filter((l) => l.needsRebalance).length;
+
+    const hostedUsers = this.users.filter((u) => u.accessMode === 'hosted').length * 36;
+    const byokUsers = this.users.filter((u) => u.accessMode === 'byok').length * 36;
+    const hybridUsers = this.users.filter((u) => u.accessMode === 'hybrid').length * 36;
+
+    const recentAlerts: OverviewResponse['recentAlerts'] = [];
+    if (nearQuotaUsers > 0) {
+      recentAlerts.push({
+        id: 'alert_quota',
+        severity: 'warning',
+        title: `${nearQuotaUsers} accounts above 85% monthly quota`,
+        detail: 'Review high-volume hosted learners to adjust allocations or reset usage.',
+        route: '/users',
+        metricLabel: `${nearQuotaUsers} accounts`,
+      });
+    }
+    if (orphanCount > 0) {
+      const orphanBytes = this.audioObjects
+        .filter((a) => a.isOrphan)
+        .reduce((acc, a) => acc + a.sizeBytes, 0);
+      recentAlerts.push({
+        id: 'alert_orphans',
+        severity: 'warning',
+        title: `${orphanCount} unreferenced audio files in storage`,
+        detail: `Reclaim ${(orphanBytes / 1024 ** 2).toFixed(0)} MB using dry-run orphan cleanup.`,
+        route: '/content',
+        metricLabel: `${orphanCount} files`,
+      });
+    }
+    if (rebalanceCount > 0) {
+      recentAlerts.push({
+        id: 'alert_rebalance',
+        severity: 'info',
+        title: `${rebalanceCount} lectures ready for order rebalance`,
+        detail: 'Long block sort keys detected; 1-click server rebalance keeps editing fast.',
+        route: '/content',
+        metricLabel: `${rebalanceCount} lectures`,
+      });
+    }
+    const disabledDefault = this.models.find(
+      (m) => (m.id === this.defaultFastModelId || m.id === this.defaultDeepModelId) && !m.enabled,
+    );
+    if (disabledDefault) {
+      recentAlerts.push({
+        id: 'alert_default_disabled',
+        severity: 'critical',
+        title: `Default model ${disabledDefault.id} is disabled`,
+        detail: 'Reassign or re-enable the default model immediately.',
+        route: '/models',
+      });
+    }
+
+    return {
+      range,
+      generatedAt: new Date().toISOString(),
+      kpis: {
+        activeUsers: Math.round(218 * (range === '7d' ? 0.88 : range === '30d' ? 1 : 1.24)),
+        totalUsers: 342,
+        activeUsersDeltaPct: range === '7d' ? 6.4 : range === '30d' ? 14.2 : 28.5,
+        lecturesRecorded: totalLectures,
+        lecturesDeltaPct: range === '7d' ? 8.1 : range === '30d' ? 18.6 : 34.0,
+        aiRequests: totalRequests,
+        aiRequestsDeltaPct: range === '7d' ? 5.2 : range === '30d' ? 12.9 : 24.4,
+        estimatedAiCostUsd: Number(totalCost.toFixed(2)),
+        estimatedCostDeltaPct: -11.4,
+        totalTokens,
+        r2StorageBytes: storageGrowth[storageGrowth.length - 1]?.totalBytes ?? 18 * 1024 ** 3,
+        r2ObjectCount: this.audioObjects.length + 512,
+        orphanAudioCount: orphanCount,
+        storageDeltaPct: 9.3,
+        errorRatePct: Number(((totalErrors / Math.max(1, totalRequests)) * 100).toFixed(2)),
+        errorRateDeltaPct: -0.4,
+        p95ResponseMs: 640,
+        rateLimitedCount: totalRateLimited,
+      },
+      activeDefaults: {
+        fastModelId: this.defaultFastModelId,
+        deepModelId: this.defaultDeepModelId,
+        enabledModelCount: this.models.filter((m) => m.enabled).length,
+        providerStatus: this.config.providers.map((p) => ({
+          provider: p.id,
+          ok: p.status === 'healthy',
+          configured: p.secretConfigured,
+          status: p.status,
+        })),
+      },
+      series: {
+        dailyUsage,
+        usageByModel,
+        storageGrowth,
+        errorBreakdown: {
+          timeline: errorTimeline,
+          byCode: [
+            { code: 'RATE_LIMITED', label: 'Rate Limited (429)', count: totalRateLimited },
+            {
+              code: 'CLIENT_ERROR',
+              label: 'Invalid Request (4xx)',
+              count: errorTimeline.reduce((a, b) => a + b.clientErrors, 0),
+            },
+            {
+              code: 'AUTH_DENIED',
+              label: 'Sign-in Denied',
+              count: errorTimeline.reduce((a, b) => a + b.authErrors, 0),
+            },
+            {
+              code: 'SERVER_ERROR',
+              label: 'Service Error (5xx)',
+              count: errorTimeline.reduce((a, b) => a + b.serverErrors, 0),
+            },
+          ],
+        },
+        modeShare: {
+          hostedUsers,
+          byokUsers,
+          hybridUsers,
+          hostedRequests: totalRequests,
+          byokReportedSessions: Math.round(totalLectures * 0.42),
+          trend: dates.slice(-7).map((date, idx) => ({
+            date,
+            hosted: 68 + idx,
+            byok: 32 - idx,
+          })),
+        },
+      },
+      recentAlerts,
+    };
+  }
+
+  async listModels(filters?: {
+    provider?: string;
+    enabled?: string;
+    tier?: string;
+    search?: string;
+  }): Promise<ModelsListResponse> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const items = this.models
+      .filter((m) => {
+        if (filters?.provider && filters.provider !== 'all' && m.provider !== filters.provider) return false;
+        if (filters?.tier && filters.tier !== 'all' && m.tier !== filters.tier) return false;
+        if (filters?.enabled === 'true' && !m.enabled) return false;
+        if (filters?.enabled === 'false' && m.enabled) return false;
+        if (q && !m.id.toLowerCase().includes(q) && !m.displayName.toLowerCase().includes(q)) return false;
+        return true;
+      })
+      .sort((a, b) => a.priority - b.priority)
+      .map((m) => ({
+        ...m,
+        isDefaultFast: m.id === this.defaultFastModelId,
+        isDefaultDeep: m.id === this.defaultDeepModelId,
+      }));
+
+    return {
+      items,
+      defaultFastModelId: this.defaultFastModelId,
+      defaultDeepModelId: this.defaultDeepModelId,
+      total: items.length,
+    };
+  }
+
+  async createModel(input: CreateModelInput): Promise<{ model: AdminModelRecord }> {
+    const trimmedId = input.id.trim();
+    if (this.models.some((m) => m.id === trimmedId)) {
+      throw new AdminApiError(409, 'MODEL_DUPLICATE', 'A model with this identifier already exists.');
+    }
+    const created: AdminModelRecord = {
+      id: trimmedId,
+      displayName: input.displayName.trim(),
+      provider: input.provider,
+      tier: input.tier,
+      enabled: input.enabled,
+      supportsAudio: input.supportsAudio,
+      supportsNativeOgg: input.supportsNativeOgg,
+      supportsStreaming: input.supportsStreaming,
+      priority: input.priority,
+      maxContextTokens: input.maxContextTokens ?? 256_000,
+      inputCostPer1mUsd: input.inputCostPer1mUsd,
+      outputCostPer1mUsd: input.outputCostPer1mUsd,
+      description: input.description.trim(),
+      requests30d: 0,
+      estimatedCost30dUsd: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    this.models.push(created);
+    if (input.setAsDefaultFast && created.enabled) this.defaultFastModelId = created.id;
+    if (input.setAsDefaultDeep && created.enabled) this.defaultDeepModelId = created.id;
+    this.appendAudit('model.create', 'model', created.id, `Added model ${created.displayName}.`, null, {
+      id: created.id,
+      provider: created.provider,
+      tier: created.tier,
+      enabled: created.enabled,
+    });
+    return { model: created };
+  }
+
+  async updateModel(modelId: string, patch: UpdateModelInput): Promise<{ model: AdminModelRecord }> {
+    const target = this.models.find((m) => m.id === modelId);
+    if (!target) {
+      throw new AdminApiError(404, 'MODEL_NOT_FOUND', 'The selected note model was not found.');
+    }
+    const isDefault = modelId === this.defaultFastModelId || modelId === this.defaultDeepModelId;
+    if (patch.enabled === false && isDefault) {
+      throw new AdminApiError(
+        409,
+        'MODEL_IN_USE',
+        'Reassign the default model before disabling this entry.',
+      );
+    }
+    const before = { displayName: target.displayName, enabled: target.enabled, tier: target.tier };
+    Object.assign(target, patch, { updatedAt: new Date().toISOString() });
+    this.appendAudit(
+      'model.update',
+      'model',
+      modelId,
+      `Updated configuration for ${target.displayName}.`,
+      before,
+      { displayName: target.displayName, enabled: target.enabled, tier: target.tier },
+    );
+    return { model: { ...target } };
+  }
+
+  async setDefaultModel(
+    modelId: string,
+    slot: 'fast' | 'deep' | 'both',
+  ): Promise<{ defaultFastModelId: string; defaultDeepModelId: string; model: AdminModelRecord }> {
+    const target = this.models.find((m) => m.id === modelId);
+    if (!target) {
+      throw new AdminApiError(404, 'MODEL_NOT_FOUND', 'The selected note model was not found.');
+    }
+    if (!target.enabled) {
+      throw new AdminApiError(409, 'MODEL_DISABLED', 'Enable this model before setting it as default.');
+    }
+    const before = {
+      defaultFastModelId: this.defaultFastModelId,
+      defaultDeepModelId: this.defaultDeepModelId,
+    };
+    if (slot === 'fast' || slot === 'both') this.defaultFastModelId = target.id;
+    if (slot === 'deep' || slot === 'both') this.defaultDeepModelId = target.id;
+    this.appendAudit(
+      'model.set_default',
+      'model',
+      target.id,
+      `Assigned ${target.id} as default for ${slot}.`,
+      before,
+      {
+        defaultFastModelId: this.defaultFastModelId,
+        defaultDeepModelId: this.defaultDeepModelId,
+      },
+    );
+    return {
+      defaultFastModelId: this.defaultFastModelId,
+      defaultDeepModelId: this.defaultDeepModelId,
+      model: { ...target },
+    };
+  }
+
+  async testModel(modelId: string): Promise<ModelTestResult> {
+    const target = this.models.find((m) => m.id === modelId);
+    if (!target) {
+      throw new AdminApiError(404, 'MODEL_NOT_FOUND', 'The selected note model was not found.');
+    }
+    const baseMs = target.tier === 'fast' ? 285 : target.tier === 'balanced' ? 460 : 790;
+    const ok = target.enabled;
+    return {
+      modelId: target.id,
+      ok,
+      responseMs: baseMs,
+      providerStatus: ok ? '200 OK' : 'Disabled in catalog',
+      checkedAt: new Date().toISOString(),
+      summary: ok
+        ? `Model ${target.displayName} responded cleanly in ${baseMs} ms with valid structured notes.`
+        : 'Model is currently disabled in the catalog. Enable it before serving traffic.',
+      sampleTokens: ok ? 148 : 0,
+    };
+  }
+
+  async deleteModel(modelId: string): Promise<{ deleted: true; id: string }> {
+    const index = this.models.findIndex((m) => m.id === modelId);
+    if (index === -1) {
+      throw new AdminApiError(404, 'MODEL_NOT_FOUND', 'The selected note model was not found.');
+    }
+    if (modelId === this.defaultFastModelId || modelId === this.defaultDeepModelId) {
+      throw new AdminApiError(
+        409,
+        'MODEL_IN_USE',
+        'Reassign the default model before removing this entry.',
+      );
+    }
+    const enabledCount = this.models.filter((m) => m.enabled).length;
+    if (this.models[index]?.enabled && enabledCount <= 1) {
+      throw new AdminApiError(
+        409,
+        'MODEL_IN_USE',
+        'At least one enabled model must remain in the catalog.',
+      );
+    }
+    const [removed] = this.models.splice(index, 1);
+    this.appendAudit(
+      'model.delete',
+      'model',
+      modelId,
+      `Removed model ${removed?.displayName ?? modelId}.`,
+      { id: modelId, provider: removed?.provider },
+      null,
+    );
+    return { deleted: true, id: modelId };
+  }
+
+  async listUsers(filters?: {
+    search?: string;
+    role?: string;
+    status?: string;
+    mode?: string;
+    sort?: string;
+    order?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<UsersListResponse> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const filtered = this.users.filter((u) => {
+      if (filters?.role && filters.role !== 'all' && u.role !== filters.role) return false;
+      if (filters?.status && filters.status !== 'all' && u.status !== filters.status) return false;
+      if (filters?.mode && filters.mode !== 'all' && u.accessMode !== filters.mode) return false;
+      if (
+        q &&
+        !u.email.toLowerCase().includes(q) &&
+        !u.displayName.toLowerCase().includes(q) &&
+        !u.userId.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const sortBy = filters?.sort ?? 'lastActive';
+    filtered.sort((a, b) => {
+      if (sortBy === 'requests') {
+        return b.usage.monthlyRequestsUsed - a.usage.monthlyRequestsUsed;
+      }
+      if (sortBy === 'storage') {
+        return b.usage.r2StorageBytesUsed - a.usage.r2StorageBytesUsed;
+      }
+      return (b.lastActiveAt ?? '').localeCompare(a.lastActiveAt ?? '');
+    });
+
+    const paged = paginate(filtered, filters?.page ?? 1, filters?.pageSize ?? 25);
+    const nearQuotaCount = this.users.filter(
+      (u) => u.usage.monthlyRequestsUsed / Math.max(1, u.quotas.monthlyRequestLimit) >= 0.8,
+    ).length;
+
+    return {
+      items: paged.items,
+      pagination: paged.pagination,
+      summary: {
+        totalUsers: this.users.length,
+        activeUsers: this.users.filter((u) => u.status === 'active').length,
+        suspendedUsers: this.users.filter((u) => u.status === 'suspended').length,
+        adminUsers: this.users.filter((u) => u.role === 'admin').length,
+        nearQuotaCount,
+      },
+    };
+  }
+
+  async getUserDetail(userId: string): Promise<UserDetailResponse> {
+    const user = this.users.find((u) => u.userId === userId);
+    if (!user) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    const dates = buildDateRange(30);
+    const dailyBase = Math.max(4, Math.round(user.usage.monthlyRequestsUsed / 30));
+    const dailyUsage30d = dates.map((date, idx) => {
+      const requests = Math.max(1, Math.round(dailyBase * (0.65 + ((idx * 17) % 10) * 0.08)));
+      return { date, requests, tokens: requests * 1_850 };
+    });
+    const recentLectures = this.lectures
+      .filter((l) => l.userId === userId)
+      .map((l) => ({
+        lectureId: l.lectureId,
+        courseTitle: l.courseTitle,
+        title: l.title,
+        status: l.status,
+        durationSec: l.durationSec,
+        updatedAt: l.updatedAt,
+      }));
+    return { user: { ...user }, dailyUsage30d, recentLectures };
+  }
+
+  async createUser(input: CreateUserInput): Promise<{ user: AdminUserRecord }> {
+    const email = input.email.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      throw new AdminApiError(400, 'CONFIG_INVALID', 'Enter a valid email address.');
+    }
+    if (this.users.some((u) => u.email.toLowerCase() === email)) {
+      throw new AdminApiError(409, 'USER_DUPLICATE', 'An account with this email already exists.');
+    }
+    const created: AdminUserRecord = {
+      userId: `usr_${Date.now().toString(36)}`,
+      email,
+      displayName: input.displayName?.trim() || email.split('@')[0] || 'New User',
+      role: input.role ?? 'user',
+      status: 'active',
+      accessMode: 'hosted',
+      quotas: {
+        monthlyRequestLimit:
+          input.quotas?.monthlyRequestLimit ?? this.config.defaultUserQuotas.monthlyRequestLimit,
+        monthlyTokenLimit:
+          input.quotas?.monthlyTokenLimit ?? this.config.defaultUserQuotas.monthlyTokenLimit,
+        r2StorageLimitBytes:
+          input.quotas?.r2StorageLimitBytes ?? this.config.defaultUserQuotas.r2StorageLimitBytes,
+      },
+      usage: {
+        monthlyRequestsUsed: 0,
+        monthlyTokensUsed: 0,
+        r2StorageBytesUsed: 0,
+        coursesCount: 0,
+        lecturesCount: 0,
+      },
+      lastActiveAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    this.users.unshift(created);
+    this.appendAudit('user.create', 'user', created.userId, `Created account ${created.email}.`, null, {
+      email: created.email,
+      role: created.role,
+    });
+    return { user: created };
+  }
+
+  async updateUser(userId: string, patch: UpdateUserInput): Promise<{ user: AdminUserRecord }> {
+    const target = this.users.find((u) => u.userId === userId);
+    if (!target) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    if (userId === this.currentAdminId && (patch.status === 'suspended' || patch.role === 'user')) {
+      throw new AdminApiError(
+        400,
+        'SELF_ACTION_BLOCKED',
+        'You cannot suspend or demote your own administrator account.',
+      );
+    }
+    const before = {
+      displayName: target.displayName,
+      role: target.role,
+      status: target.status,
+      quotas: { ...target.quotas },
+    };
+    if (patch.displayName !== undefined) target.displayName = patch.displayName.trim();
+    if (patch.role !== undefined) target.role = patch.role;
+    if (patch.status !== undefined) target.status = patch.status;
+    if (patch.suspendedReason !== undefined) target.suspendedReason = patch.suspendedReason;
+    if (patch.quotas) {
+      target.quotas = { ...target.quotas, ...patch.quotas };
+    }
+    this.appendAudit(
+      'user.update',
+      'user',
+      userId,
+      `Updated account settings for ${target.email}.`,
+      before,
+      {
+        displayName: target.displayName,
+        role: target.role,
+        status: target.status,
+        quotas: { ...target.quotas },
+      },
+    );
+    return { user: { ...target } };
+  }
+
+  async resetUserQuota(
+    userId: string,
+    scope: 'requests' | 'tokens' | 'all',
+    reason?: string,
+  ): Promise<{ user: AdminUserRecord; resetAt: string }> {
+    const target = this.users.find((u) => u.userId === userId);
+    if (!target) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    const before = {
+      monthlyRequestsUsed: target.usage.monthlyRequestsUsed,
+      monthlyTokensUsed: target.usage.monthlyTokensUsed,
+    };
+    if (scope === 'requests' || scope === 'all') target.usage.monthlyRequestsUsed = 0;
+    if (scope === 'tokens' || scope === 'all') target.usage.monthlyTokensUsed = 0;
+    const resetAt = new Date().toISOString();
+    this.appendAudit(
+      'user.reset_quota',
+      'user',
+      userId,
+      `Reset ${scope} usage counters for ${target.email}${reason ? ` (${reason})` : ''}.`,
+      before,
+      {
+        monthlyRequestsUsed: target.usage.monthlyRequestsUsed,
+        monthlyTokensUsed: target.usage.monthlyTokensUsed,
+      },
+    );
+    return { user: { ...target }, resetAt };
+  }
+
+  async deleteUser(
+    userId: string,
+    purgeAudio: boolean,
+  ): Promise<{ deleted: true; userId: string; purgedAudioObjects: number }> {
+    if (userId === this.currentAdminId) {
+      throw new AdminApiError(
+        400,
+        'SELF_ACTION_BLOCKED',
+        'You cannot suspend or demote your own administrator account.',
+      );
+    }
+    const idx = this.users.findIndex((u) => u.userId === userId);
+    if (idx === -1) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    const [removed] = this.users.splice(idx, 1);
+    let purgedAudioObjects = 0;
+    if (purgeAudio) {
+      const beforeLen = this.audioObjects.length;
+      this.audioObjects = this.audioObjects.filter((a) => a.userId !== userId);
+      purgedAudioObjects = beforeLen - this.audioObjects.length;
+    }
+    this.courses = this.courses.filter((c) => c.userId !== userId);
+    this.lectures = this.lectures.filter((l) => l.userId !== userId);
+    this.appendAudit(
+      'user.delete',
+      'user',
+      userId,
+      `Deleted account ${removed?.email ?? userId}${purgeAudio ? ` and removed ${purgedAudioObjects} audio files` : ''}.`,
+      { email: removed?.email },
+      null,
+    );
+    return { deleted: true, userId, purgedAudioObjects };
+  }
+
+  async listCourses(filters?: {
+    userId?: string;
+    search?: string;
+    includeDeleted?: boolean;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const rows = this.courses.filter((c) => {
+      if (!filters?.includeDeleted && c.deleted) return false;
+      if (filters?.userId && c.userId !== filters.userId) return false;
+      if (
+        q &&
+        !c.title.toLowerCase().includes(q) &&
+        !c.ownerEmail.toLowerCase().includes(q) &&
+        !c.courseId.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
+  }
+
+  async deleteCourse(
+    userId: string,
+    courseId: string,
+  ): Promise<{ deleted: true; deletedLectures: number; deletedAudioObjects: number; freedBytes: number }> {
+    const course = this.courses.find((c) => c.userId === userId && c.courseId === courseId);
+    this.courses = this.courses.filter((c) => !(c.userId === userId && c.courseId === courseId));
+    const removedLectures = this.lectures.filter(
+      (l) => l.userId === userId && l.courseId === courseId,
+    );
+    const removedLectureIds = new Set(removedLectures.map((l) => l.lectureId));
+    this.lectures = this.lectures.filter((l) => !(l.userId === userId && l.courseId === courseId));
+    const removedAudio = this.audioObjects.filter(
+      (a) => a.lectureId && removedLectureIds.has(a.lectureId),
+    );
+    const freedBytes = removedAudio.reduce((acc, a) => acc + a.sizeBytes, 0);
+    this.audioObjects = this.audioObjects.filter(
+      (a) => !(a.lectureId && removedLectureIds.has(a.lectureId)),
+    );
+    this.appendAudit(
+      'content.course_delete',
+      'course',
+      courseId,
+      `Deleted course ${course?.title ?? courseId} and ${removedLectures.length} lectures.`,
+      { title: course?.title, lectures: removedLectures.length },
+      null,
+    );
+    return {
+      deleted: true,
+      deletedLectures: removedLectures.length,
+      deletedAudioObjects: removedAudio.length,
+      freedBytes,
+    };
+  }
+
+  async listLectures(filters?: {
+    userId?: string;
+    courseId?: string;
+    status?: string;
+    hasAudio?: boolean;
+    needsRebalance?: boolean;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const rows = this.lectures.filter((l) => {
+      if (filters?.userId && l.userId !== filters.userId) return false;
+      if (filters?.courseId && l.courseId !== filters.courseId) return false;
+      if (filters?.status && filters.status !== 'all' && l.status !== filters.status) return false;
+      if (filters?.needsRebalance && !l.needsRebalance) return false;
+      if (filters?.hasAudio && !l.audioObject) return false;
+      if (
+        q &&
+        !l.title.toLowerCase().includes(q) &&
+        !l.courseTitle.toLowerCase().includes(q) &&
+        !l.ownerEmail.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
+  }
+
+  async rebalanceLecture(
+    userId: string,
+    lectureId: string,
+  ): Promise<{ lectureId: string; userId: string; rebalanceEpoch: number; serverSeq: number; updatedCount: number }> {
+    const lecture = this.lectures.find((l) => l.userId === userId && l.lectureId === lectureId);
+    if (!lecture) {
+      throw new AdminApiError(404, 'LECTURE_NOT_FOUND', 'Lecture was not found.');
+    }
+    const prevEpoch = lecture.rebalanceEpoch;
+    lecture.rebalanceEpoch += 1;
+    lecture.maxSortKeyLength = 8;
+    lecture.needsRebalance = false;
+    lecture.updatedAt = new Date().toISOString();
+    this.appendAudit(
+      'content.lecture_rebalance',
+      'lecture',
+      lectureId,
+      `Rebalanced ${lecture.blockCount} blocks in ${lecture.title}.`,
+      { rebalanceEpoch: prevEpoch, needsRebalance: true },
+      { rebalanceEpoch: lecture.rebalanceEpoch, needsRebalance: false },
+    );
+    return {
+      lectureId,
+      userId,
+      rebalanceEpoch: lecture.rebalanceEpoch,
+      serverSeq: lecture.rebalanceEpoch * 100 + lecture.blockCount,
+      updatedCount: lecture.blockCount,
+    };
+  }
+
+  async deleteLecture(
+    userId: string,
+    lectureId: string,
+    audioOnly: boolean,
+  ): Promise<{ deleted: true; audioOnly: boolean; freedBytes: number }> {
+    const lecture = this.lectures.find((l) => l.userId === userId && l.lectureId === lectureId);
+    const freedBytes = lecture?.audioObject?.sizeBytes ?? 0;
+    if (lecture?.audioObject) {
+      const key = lecture.audioObject.r2Key;
+      this.audioObjects = this.audioObjects.filter((a) => a.r2Key !== key);
+      lecture.audioObject = null;
+    }
+    if (!audioOnly) {
+      this.lectures = this.lectures.filter((l) => !(l.userId === userId && l.lectureId === lectureId));
+    }
+    this.appendAudit(
+      audioOnly ? 'content.lecture_audio_delete' : 'content.lecture_delete',
+      'lecture',
+      lectureId,
+      audioOnly
+        ? `Removed audio recording for ${lecture?.title ?? lectureId}.`
+        : `Deleted lecture ${lecture?.title ?? lectureId}.`,
+      { title: lecture?.title, freedBytes },
+      null,
+    );
+    return { deleted: true, audioOnly, freedBytes };
+  }
+
+  async listAudio(filters?: {
+    orphansOnly?: boolean;
+    userId?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<AudioListResponse> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const rows = this.audioObjects.filter((a) => {
+      if (filters?.orphansOnly && !a.isOrphan) return false;
+      if (filters?.userId && a.userId !== filters.userId) return false;
+      if (
+        q &&
+        !a.r2Key.toLowerCase().includes(q) &&
+        !(a.ownerEmail ?? '').toLowerCase().includes(q) &&
+        !(a.lectureTitle ?? '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const paged = paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
+    const orphans = this.audioObjects.filter((a) => a.isOrphan);
+    return {
+      items: paged.items,
+      pagination: paged.pagination,
+      summary: {
+        totalObjects: this.audioObjects.length,
+        totalBytes: this.audioObjects.reduce((acc, a) => acc + a.sizeBytes, 0),
+        orphanR2Count: orphans.length,
+        orphanR2Bytes: orphans.reduce((acc, a) => acc + a.sizeBytes, 0),
+        missingBlobCount: this.audioObjects.filter((a) => a.missingBlob).length,
+      },
+    };
+  }
+
+  async cleanupOrphanAudio(dryRun: boolean, r2Keys?: string[]): Promise<OrphanCleanupResponse> {
+    const candidates = this.audioObjects.filter(
+      (a) => a.isOrphan && (!r2Keys || r2Keys.includes(a.r2Key)),
+    );
+    const matchedKeys = candidates.map((c) => c.r2Key);
+    const freedBytes = candidates.reduce((acc, c) => acc + c.sizeBytes, 0);
+    if (!dryRun && matchedKeys.length > 0) {
+      const keySet = new Set(matchedKeys);
+      this.audioObjects = this.audioObjects.filter((a) => !keySet.has(a.r2Key));
+      this.appendAudit(
+        'content.audio_cleanup',
+        'storage',
+        'audio-bucket',
+        `Cleaned ${matchedKeys.length} unreferenced audio objects.`,
+        { orphanCount: matchedKeys.length },
+        { orphanCount: 0, freedBytes },
+      );
+    }
+    return {
+      dryRun,
+      scannedCount: this.audioObjects.length + (dryRun ? 0 : matchedKeys.length),
+      matchedKeys,
+      deletedCount: dryRun ? 0 : matchedKeys.length,
+      freedBytes,
+    };
+  }
+
+  async deleteAudioObject(r2Key: string): Promise<{ deleted: true; r2Key: string; freedBytes: number }> {
+    const target = this.audioObjects.find((a) => a.r2Key === r2Key);
+    const freedBytes = target?.sizeBytes ?? 0;
+    this.audioObjects = this.audioObjects.filter((a) => a.r2Key !== r2Key);
+    for (const lec of this.lectures) {
+      if (lec.audioObject?.r2Key === r2Key) lec.audioObject = null;
+    }
+    this.appendAudit(
+      'content.audio_delete',
+      'audio',
+      r2Key,
+      `Deleted audio object ${r2Key}.`,
+      { r2Key, sizeBytes: freedBytes },
+      null,
+    );
+    return { deleted: true, r2Key, freedBytes };
+  }
+
+  async getSystemConfig(): Promise<AdminSystemConfig> {
+    return structuredClone(this.config);
+  }
+
+  async updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }> {
+    if (patch.corsAllowedOrigins?.some((o) => o.trim() === '*')) {
+      throw new AdminApiError(
+        400,
+        'CONFIG_INVALID',
+        'Wildcard origins are not allowed. Specify explicit HTTPS or localhost web addresses.',
+      );
+    }
+    const before = {
+      rateLimits: { ...this.config.rateLimits },
+      features: { ...this.config.features },
+    };
+    this.config = {
+      ...this.config,
+      ...patch,
+      rateLimits: patch.rateLimits ? { ...this.config.rateLimits, ...patch.rateLimits } : this.config.rateLimits,
+      defaultUserQuotas: patch.defaultUserQuotas
+        ? { ...this.config.defaultUserQuotas, ...patch.defaultUserQuotas }
+        : this.config.defaultUserQuotas,
+      uploadCaps: patch.uploadCaps ? { ...this.config.uploadCaps, ...patch.uploadCaps } : this.config.uploadCaps,
+      features: patch.features ? { ...this.config.features, ...patch.features } : this.config.features,
+      updatedAt: new Date().toISOString(),
+    };
+    this.appendAudit(
+      'system.config_update',
+      'system',
+      'global',
+      'Updated global rate limits, quotas, and service toggles.',
+      before,
+      {
+        rateLimits: { ...this.config.rateLimits },
+        features: { ...this.config.features },
+      },
+    );
+    return { config: structuredClone(this.config) };
+  }
+
+  async runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
+    const provider = this.config.providers.find((p) => p.id === providerId);
+    const responseMs = providerId === 'gemini' ? 274 : 392;
+    const checkedAt = new Date().toISOString();
+    if (provider) {
+      provider.status = provider.secretConfigured ? 'healthy' : 'unconfigured';
+      provider.lastResponseMs = responseMs;
+      provider.lastCheckedAt = checkedAt;
+    }
+    return {
+      provider: providerId,
+      ok: Boolean(provider?.secretConfigured),
+      status: provider?.secretConfigured ? 'Healthy' : 'Not configured',
+      responseMs,
+      checkedAt,
+      summary: provider?.secretConfigured
+        ? `${provider.name} responded normally in ${responseMs} ms.`
+        : 'Provider secret is not configured in server environment.',
+    };
+  }
+
+  async listAuditLogs(filters?: {
+    action?: string;
+    actorId?: string;
+    targetType?: string;
+    outcome?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const rows = this.auditLogs.filter((row) => {
+      if (filters?.action && filters.action !== 'all' && !row.action.startsWith(filters.action)) return false;
+      if (filters?.targetType && filters.targetType !== 'all' && row.targetType !== filters.targetType) return false;
+      if (filters?.outcome && filters.outcome !== 'all' && row.outcome !== filters.outcome) return false;
+      if (
+        q &&
+        !row.summary.toLowerCase().includes(q) &&
+        !row.actorEmail.toLowerCase().includes(q) &&
+        !row.targetId.toLowerCase().includes(q) &&
+        !row.action.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
+  }
+
+  async listErrorLogs(filters?: {
+    code?: string;
+    route?: string;
+    severity?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
+    const rows = this.errorLogs.filter((row) => {
+      if (filters?.code && filters.code !== 'all' && row.code !== filters.code) return false;
+      if (filters?.severity && filters.severity !== 'all' && row.severity !== filters.severity) return false;
+      if (filters?.route && !row.route.toLowerCase().includes(filters.route.toLowerCase())) return false;
+      return true;
+    });
+    return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
+  }
+}
