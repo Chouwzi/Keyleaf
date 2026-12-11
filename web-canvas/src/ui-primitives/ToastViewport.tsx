@@ -11,6 +11,7 @@ import {
 
 export type ToastViewportProps = Readonly<{
   isCompact?: boolean;
+  compactPlacement?: 'top' | 'bottom';
   className?: string;
 }>;
 
@@ -89,7 +90,7 @@ function ToastIconBadge({ toast }: Readonly<{ toast: ToastItem }>) {
   );
 }
 
-export function ToastViewport({ isCompact, className }: ToastViewportProps) {
+export function ToastViewport({ isCompact, compactPlacement = 'top', className }: ToastViewportProps) {
   const { toasts, dismissToast } = useToast();
   const { pauseToast, resumeToast } = useToastTimerControl();
 
@@ -97,7 +98,10 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
 
   const positionClass =
     isCompact === true
-      ? 'inset-x-3.5 top-[64px] mx-auto max-w-[362px] gap-2'
+      ? cn(
+          'inset-x-3.5 mx-auto max-w-[362px] gap-2',
+          compactPlacement === 'bottom' ? 'bottom-[max(16px,env(safe-area-inset-bottom))]' : 'top-[64px]',
+        )
       : isCompact === false
         ? 'bottom-6 right-6 w-full max-w-[356px] gap-2.5'
         : 'inset-x-3.5 top-[64px] mx-auto max-w-[362px] gap-2 min-[960px]:inset-x-auto min-[960px]:top-auto min-[960px]:bottom-6 min-[960px]:right-6 min-[960px]:mx-0 min-[960px]:w-full min-[960px]:max-w-[356px] min-[960px]:gap-2.5';
