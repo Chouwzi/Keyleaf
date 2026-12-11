@@ -549,7 +549,11 @@ describe('3. pcAudioDsp — VadChunkSegmenter initialElapsedMs timeline offset',
 describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-segment playback', () => {
   function installFakeBrowserCaptureGlobals(options: {
     getUserMedia?: ReturnType<typeof vi.fn>;
+    getDisplayMedia?: ReturnType<typeof vi.fn>;
     withSpeechRecognition?: boolean;
+    audioCtxState?: AudioContextState;
+    audioCtxResume?: ReturnType<typeof vi.fn>;
+    createMediaStreamSource?: ReturnType<typeof vi.fn>;
   } = {}) {
     let recorderInstance: {
       state: string;
@@ -564,6 +568,11 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     let speechInstance: {
       start: ReturnType<typeof vi.fn>;
       stop: ReturnType<typeof vi.fn>;
+    } | null = null;
+    let audioCtxInstance: {
+      state: AudioContextState;
+      resume: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
     } | null = null;
     let processFrameCb: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null = null;
 
@@ -607,12 +616,13 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     }
 
     class FakeCaptureAudioContext {
-      state = 'running';
+      state: AudioContextState = options.audioCtxState ?? 'running';
       sampleRate = 16_000;
       destination = {};
-      resume = vi.fn().mockResolvedValue(undefined);
+      resume = options.audioCtxResume ?? vi.fn().mockResolvedValue(undefined);
       close = vi.fn().mockResolvedValue(undefined);
-      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createMediaStreamSource =
+        options.createMediaStreamSource ?? vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
       createBiquadFilter = vi.fn(() => ({
         type: 'highpass',
         frequency: { value: 0 },
@@ -650,6 +660,9 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
         };
         return node;
       });
+      constructor() {
+        audioCtxInstance = this;
+      }
     }
 
     const defaultTrackStop = vi.fn();
@@ -663,7 +676,10 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
     vi.stubGlobal('navigator', {
       webdriver: false,
-      mediaDevices: { getUserMedia },
+      mediaDevices: {
+        getUserMedia,
+        ...(options.getDisplayMedia ? { getDisplayMedia: options.getDisplayMedia } : {}),
+      },
     });
     vi.stubGlobal('window', {
       AudioContext: FakeCaptureAudioContext,
@@ -676,6 +692,7 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     return {
       getRecorder: () => recorderInstance,
       getSpeech: () => speechInstance,
+      getAudioCtx: () => audioCtxInstance,
       getProcessFrame: () => processFrameCb,
       defaultTrackStop,
     };
@@ -804,6 +821,122 @@ describe('4. pcAudioEngine — checkpoints, multi-segment rebuild, and multi-seg
     expect(trackStopB).toHaveBeenCalled();
     expect(envStop.getRecorder()).toBeNull();
     expect(envStop.getSpeech()).toBeNull();
+  });
+
+  it('keeps MediaRecorder and speech preview paused when pause() or stop() races with resume() awaiting AudioContext.resume()', async () => {
+    let resolveAudioResume!: () => void;
+    const audioCtxResume = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAudioResume = resolve;
+        }),
+    );
+    const env = installFakeBrowserCaptureGlobals({
+      withSpeechRecognition: true,
+      audioCtxResume,
+    });
+
+    const session = createRealBrowserAudioSession({
+      useBrowserSpeechPreview: true,
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onInterimSpeech: vi.fn(),
+      onMicError: vi.fn(),
+    });
+
+    await session.start();
+    const recorder = env.getRecorder()!;
+    const speech = env.getSpeech()!;
+    const audioCtx = env.getAudioCtx()!;
+    expect(recorder.state).toBe('recording');
+    expect(speech.start).toHaveBeenCalledTimes(1);
+
+    session.pause();
+    expect(recorder.state).toBe('paused');
+    audioCtx.state = 'suspended';
+
+    // Begin resume(), which suspends on audioCtx.resume()
+    const resumePromise = session.resume();
+    expect(audioCtxResume).toHaveBeenCalledTimes(1);
+    expect(recorder.resume).not.toHaveBeenCalled();
+    expect(speech.start).toHaveBeenCalledTimes(1);
+
+    // Pause arrives while audioCtx.resume() is still pending
+    session.pause();
+    resolveAudioResume();
+    await resumePromise;
+
+    // MediaRecorder and speech preview MUST remain paused (never silently recording)
+    expect(recorder.state).toBe('paused');
+    expect(recorder.resume).not.toHaveBeenCalled();
+    expect(speech.start).toHaveBeenCalledTimes(1);
+
+    // Idempotent pause() still forces an active MediaRecorder back to paused even if already paused
+    recorder.state = 'recording';
+    session.pause();
+    expect(recorder.state).toBe('paused');
+
+    // Calling resume() after stop() is a strict no-op
+    await session.stop();
+    await session.resume();
+    expect(recorder.resume).not.toHaveBeenCalled();
+    expect(audioCtxResume).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops acquired mic and display media tracks and closes AudioContext when start() throws during graph setup', async () => {
+    const micTrackStop = vi.fn();
+    const envMic = installFakeBrowserCaptureGlobals({
+      getUserMedia: vi.fn().mockResolvedValue({
+        getTracks: () => [{ stop: micTrackStop, readyState: 'live' }],
+        getAudioTracks: () => [{ stop: micTrackStop, readyState: 'live' }],
+      }),
+      createMediaStreamSource: vi.fn(() => {
+        throw new Error('Audio graph init failed');
+      }),
+    });
+
+    const micSession = createRealBrowserAudioSession({
+      captureMode: 'mic',
+      useBrowserSpeechPreview: false,
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError: vi.fn(),
+    });
+
+    await expect(micSession.start()).rejects.toThrow('Audio graph init failed');
+    expect(micTrackStop).toHaveBeenCalledTimes(1);
+    expect(envMic.getAudioCtx()?.close).toHaveBeenCalledTimes(1);
+
+    const tabTrackStop = vi.fn();
+    const meetingMicTrackStop = vi.fn();
+    const envMeeting = installFakeBrowserCaptureGlobals({
+      audioCtxState: 'suspended',
+      audioCtxResume: vi.fn().mockRejectedValue(new Error('AudioContext resume blocked')),
+      getDisplayMedia: vi.fn().mockResolvedValue({
+        getTracks: () => [{ stop: tabTrackStop, readyState: 'live' }],
+        getAudioTracks: () => [{ stop: tabTrackStop, readyState: 'live' }],
+      }),
+      getUserMedia: vi.fn().mockResolvedValue({
+        getTracks: () => [{ stop: meetingMicTrackStop, readyState: 'live' }],
+        getAudioTracks: () => [{ stop: meetingMicTrackStop, readyState: 'live' }],
+      }),
+    });
+
+    const meetingSession = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      useBrowserSpeechPreview: false,
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError: vi.fn(),
+    });
+
+    await expect(meetingSession.start()).rejects.toThrow('AudioContext resume blocked');
+    expect(tabTrackStop).toHaveBeenCalledTimes(1);
+    expect(meetingMicTrackStop).toHaveBeenCalledTimes(1);
+    expect(envMeeting.getAudioCtx()?.close).toHaveBeenCalledTimes(1);
   });
 
   it('decodes multi-segment audio into offset speech chunks and preserves drift-free timing across failed segments', async () => {

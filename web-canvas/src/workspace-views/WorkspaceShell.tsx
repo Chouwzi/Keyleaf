@@ -834,6 +834,9 @@ function WorkspaceShellInner() {
             });
             return;
           }
+          if (runtime.read().capture.captureState !== 'RECORDING') {
+            return;
+          }
           pushToast({
             id: 'recording-status',
             kind: 'info',

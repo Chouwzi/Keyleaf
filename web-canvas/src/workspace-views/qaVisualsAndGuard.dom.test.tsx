@@ -174,6 +174,124 @@ describe('pcTutorChat — rich answer segment & inline parsing', () => {
     expect(inlines).toContainEqual({ kind: 'code', value: 'code' });
     expect(inlines).toContainEqual({ kind: 'math', tex: 'x^2', display: false });
   });
+
+  it('enforces O(n) inline math currency guards, bold-with-asterisk, and linear ReDoS timing (<20ms) in parseFormattedInlines', () => {
+    // Bold with single * and guarded italic
+    expect(parseFormattedInlines('Use **A* Search** for 2 * x * y')).toEqual([
+      { kind: 'text', value: 'Use ' },
+      { kind: 'strong', value: 'A* Search' },
+      { kind: 'text', value: ' for 2 * x * y' },
+    ]);
+
+    // Currency ranges must NOT parse as math
+    for (const currency of ['$5 đến $10', '$5-$10', '5$–10$']) {
+      const tokens = parseFormattedInlines(currency);
+      expect(tokens.some((t) => t.kind === 'math'), currency).toBe(false);
+    }
+
+    // Currency followed by valid inline math parses ONLY the math span
+    expect(parseFormattedInlines('Giá $5 ($x$)')).toContainEqual({
+      kind: 'math',
+      tex: 'x',
+      display: false,
+    });
+    expect(parseFormattedInlines('Giá ($5) + ($x$)')).toContainEqual({
+      kind: 'math',
+      tex: 'x',
+      display: false,
+    });
+
+    // Valid numeric-leading & escaped-backslash math spans DO parse
+    for (const [src, tex] of [
+      ['$5(x+1)$', '5(x+1)'],
+      ['$100 (x)$', '100 (x)'],
+      ['$5 m/s$', '5 m/s'],
+      ['$a\\\\$', 'a\\\\'],
+      ['\\(O(\\log n)\\)', 'O(\\log n)'],
+    ] as const) {
+      expect(parseFormattedInlines(src), src).toEqual([{ kind: 'math', tex, display: false }]);
+    }
+
+    // Strict O(n) linear ReDoS timing on pathological inputs (< 20ms)
+    const stress = `${'\\(a'.repeat(5_000)}${'$5 '.repeat(5_000)}${'**a '.repeat(5_000)}${'*b '.repeat(5_000)}`;
+    const t0 = performance.now();
+    const out = parseFormattedInlines(stress);
+    const elapsed = performance.now() - t0;
+    expect(out.length).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(20);
+  });
+
+  it('parses and renders nested mixed Q&A lists, ol.start, #### headings, • bullets, and --- dividers without splitting <ol>', () => {
+    const answer = [
+      '#### Step-by-Step Plan',
+      '3. First numbered step',
+      '  - Indented bullet detail',
+      '    - Deeper detail',
+      '4. Second numbered step',
+      '  1. Nested sub-step A',
+      '  2. Nested sub-step B',
+      '---',
+      '• Unicode bullet top',
+      '  - Nested under unicode bullet',
+    ].join('\n');
+
+    const segments = parseFormattedAnswerSegments(answer);
+    expect(segments[0]).toMatchObject({ kind: 'heading', level: 3, rawText: 'Step-by-Step Plan' });
+    expect(segments[1]?.kind).toBe('numbered');
+    if (segments[1]?.kind === 'numbered') {
+      expect(segments[1].rawItems).toEqual(['First numbered step', 'Second numbered step']);
+      expect(segments[1].items).toHaveLength(2);
+      expect(segments[1].tree?.explicitStart).toBe(3);
+      expect(segments[1].tree?.items[0]!.children[0]!.kind).toBe('bullet');
+      expect(segments[1].tree?.items[0]!.children[0]!.items[0]!.children[0]!.items[0]!.text).toBe(
+        'Deeper detail',
+      );
+      expect(segments[1].tree?.items[1]!.children[0]!.kind).toBe('numbered');
+    }
+    expect(segments[2]).toEqual({ kind: 'divider' });
+    expect(segments[3]?.kind).toBe('bullets');
+    if (segments[3]?.kind === 'bullets') {
+      expect(segments[3].rawItems).toEqual(['Unicode bullet top']);
+      expect(segments[3].tree?.items[0]!.children[0]!.items[0]!.text).toBe(
+        'Nested under unicode bullet',
+      );
+    }
+
+    const turns: QaTurn[] = [
+      { id: 'u1', lectureId: 'lec_vis', role: 'user', contentMd: 'Outline steps', createdAt: 1 },
+      { id: 'a1', lectureId: 'lec_vis', role: 'assistant', contentMd: answer, createdAt: 2 },
+    ];
+    const el = mountPanel({ turns });
+
+    expect(el.querySelector('h4')?.textContent).toBe('Step-by-Step Plan');
+    expect(el.querySelector('hr')).not.toBeNull();
+
+    // Top-level <ol> is NOT split by indented sub-bullets and respects start="3"
+    const topOl = el.querySelector('div[data-lecture-content="true"] > ol') as HTMLOListElement | null;
+    expect(topOl).not.toBeNull();
+    expect(topOl!.getAttribute('start')).toBe('3');
+    expect(topOl!.style.listStyleType).toBe('decimal');
+
+    const topLis = Array.from(topOl!.children).filter((n) => n.tagName === 'LI');
+    expect(topLis).toHaveLength(2);
+
+    const nestedUl = topLis[0]!.querySelector('ul') as HTMLUListElement | null;
+    expect(nestedUl).not.toBeNull();
+    expect(nestedUl!.style.listStyleType).toBe('circle');
+    const deeperUl = nestedUl!.querySelector('ul') as HTMLUListElement | null;
+    expect(deeperUl).not.toBeNull();
+    expect(deeperUl!.style.listStyleType).toBe('square');
+
+    const nestedOl = topLis[1]!.querySelector('ol') as HTMLOListElement | null;
+    expect(nestedOl).not.toBeNull();
+    expect(nestedOl!.style.listStyleType).toBe('lower-alpha');
+    expect(nestedOl!.querySelectorAll('li')).toHaveLength(2);
+
+    const topUl = el.querySelector('div[data-lecture-content="true"] > ul') as HTMLUListElement | null;
+    expect(topUl).not.toBeNull();
+    expect(topUl!.style.listStyleType).toBe('disc');
+    expect(topUl!.querySelector('ul')?.style.listStyleType).toBe('circle');
+  });
 });
 
 describe('LectureAssistantPanel — rich visuals, tables, inline formatting & starter button', () => {
