@@ -248,11 +248,15 @@ function firstSentence(text: string, maxChars: number): string {
 
 function definitionSubject(block: NoteBlock): string | null {
   const plain = toPlainLine(block.contentMd);
-  const match = plain.match(/^(.{3,90}?)\s+(?:is|are|là|la)\s+(.+)$/i);
-  if (!match) return null;
-  const subject = match[1]!.trim();
-  if (!subject || subject.split(' ').length > 10) return null;
-  return subject;
+  if (!plain) return null;
+  // Split on the copula instead of matching `(.{3,90}?)\s+(is|are|là)\s+(.+)`:
+  // that lazy quantifier scanned the whole line again for every start position,
+  // which is quadratic on a long line with no copula.
+  const copula = /(?:\s)(?:is|are|là|la)(?:\s)/i.exec(plain);
+  if (!copula) return null;
+  const subject = plain.slice(0, copula.index).trim();
+  if (!subject || subject.length > 90 || subject.split(' ').length > 10) return null;
+  return subject.length >= 3 ? subject : null;
 }
 
 /**
@@ -546,6 +550,19 @@ function escapeAnkiField(value: string): string {
 }
 
 /**
+ * Trims leading and trailing dashes without `^-+|-+$`: two anchored repeats over
+ * the same character class made the analyser flag quadratic backtracking, and a
+ * single scan says the same thing.
+ */
+function stripTagEdges(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value[start] === '-') start += 1;
+  while (end > start && value[end - 1] === '-') end -= 1;
+  return value.slice(start, end);
+}
+
+/**
  * Produces Anki's plain-text import format: tab separated and HTML disabled,
  * so the text appears exactly as written. The timestamp closes the back field
  * as plain text rather than an HTML break, which `#html:false` would print
@@ -555,10 +572,11 @@ export function toAnkiText(
   cards: readonly StudyCard[],
   lectureTitle: string,
 ): string {
-  const courseTag = escapeAnkiField(lectureTitle)
-    .toLowerCase()
-    .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-')
-    .replace(/^-+|-+$/g, '') || 'keyleaf';
+  const courseTag = stripTagEdges(
+    escapeAnkiField(lectureTitle)
+      .toLowerCase()
+      .replace(/[^a-z0-9\u00C0-\u024f]+/gi, '-'),
+  ) || 'keyleaf';
   const lines = ['#separator:tab', '#html:false', '#tags column:3'];
   for (const card of cards) {
     const timestamp = formatStudyTimestamp(card.startMs);

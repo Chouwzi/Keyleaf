@@ -349,6 +349,18 @@ describe('toAnkiText', () => {
     expect(cards[0]!.tags).toEqual(['concept']);
     expect(row).not.toContain('\r');
   });
+
+  it('trims edge dashes from the course tag and falls back when nothing is left', () => {
+    const cards = buildStudyCardsFromSeeds('lec_5', [
+      { front: 'F', back: 'B', startMs: 1_000, tag: 'concept' },
+    ]);
+    const tagOf = (title: string) =>
+      toAnkiText(cards, title).trimEnd().split('\n').slice(3)[0]!.split('\t')[2]!.split(' ')[0];
+    // A title that is all punctuation must not produce an empty tag.
+    expect(tagOf('!!!')).toBe('keyleaf');
+    expect(tagOf('  Giai tich 1  ')).toBe('giai-tich-1');
+    expect(tagOf('---Toán---')).toBe('toán');
+  });
 });
 
 describe('formatting helpers', () => {

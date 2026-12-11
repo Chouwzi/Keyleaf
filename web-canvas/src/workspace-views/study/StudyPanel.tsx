@@ -659,6 +659,10 @@ export function StudyPanel({
         <div
           role="tablist"
           aria-label="Study view"
+          // Roving tabindex: focus lives on the tabs themselves. A tabIndex on
+          // the list keeps it programmatically focusable, which the ARIA role
+          // requires, without adding a second tab stop.
+          tabIndex={-1}
           className="mt-1.5 flex gap-1 rounded-[9px] p-0.5"
           style={{ backgroundColor: 'var(--bg-subtle)' }}
           onKeyDown={handleTabKeyDown}
