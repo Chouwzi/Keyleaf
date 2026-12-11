@@ -1482,7 +1482,7 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       editor.destroy();
       editorHost.remove();
     };
-    return { selectRange, button, cleanup };
+    return { editor, findTextPos, selectRange, button, cleanup };
   };
 
   it('DR-08: EditFormattingBar disables Increase indent when multi-item selection spans an intermediate depth-6 nested subtree', () => {
@@ -1665,6 +1665,53 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
       // Both Child B and Child C are at depth 2 with no depth-6 children; enclosing Parent must NOT disable outdent or indent!
       expect(fixture.button('Decrease indent').disabled).toBe(false);
       expect(fixture.button('Increase indent').disabled).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('DR3-05: Tab and Shift-Tab keyboard shortcuts enforce the same depth guards as EditFormattingBar', () => {
+    const fixture = mountListIndentFixture('b_kbd_guard', [
+      '- Top A',
+      '- Top B',
+      '  - Nested 2',
+      '    - Nested 3',
+      '      - Nested 4',
+      '        - Nested 5',
+      '          - Nested 6A',
+      '          - Nested 6B',
+    ]);
+    const dispatchKey = (key: string, shiftKey = false) => {
+      act(() => {
+        fixture.editor.view.dom.dispatchEvent(
+          new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }),
+        );
+      });
+    };
+    try {
+      // 1. Shift-Tab at depth 1 of a multi-item list must NOT split out an orphan paragraph without blockId
+      act(() => {
+        fixture.editor.commands.setTextSelection(fixture.findTextPos('Top B'));
+      });
+      expect(countListItemAncestors(fixture.editor)).toBe(1);
+      dispatchKey('Tab', true);
+      expect(fixture.editor.state.doc.childCount).toBe(1);
+      expect(fixture.editor.state.doc.child(0).attrs.blockId).toBe('b_kbd_guard');
+      expect(countListItemAncestors(fixture.editor)).toBe(1);
+
+      // 2. Tab at depth 6 (second sibling) must NOT sink past MAX_LIST_NESTING_DEPTH (6)
+      act(() => {
+        fixture.editor.commands.setTextSelection(fixture.findTextPos('Nested 6B'));
+      });
+      expect(countListItemAncestors(fixture.editor)).toBe(6);
+      dispatchKey('Tab', false);
+      expect(countListItemAncestors(fixture.editor)).toBe(6);
+
+      // 3. Shift-Tab at depth 6 outdents to depth 5, and Tab back indents to depth 6
+      dispatchKey('Tab', true);
+      expect(countListItemAncestors(fixture.editor)).toBe(5);
+      dispatchKey('Tab', false);
+      expect(countListItemAncestors(fixture.editor)).toBe(6);
     } finally {
       fixture.cleanup();
     }

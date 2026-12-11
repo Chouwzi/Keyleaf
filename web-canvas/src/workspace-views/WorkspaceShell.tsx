@@ -66,6 +66,8 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { useHostNoticeToasts } from './useHostNoticeToasts';
+import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
@@ -301,6 +303,7 @@ function WorkspaceShellInner() {
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
+  const startingCaptureRef = useRef(false);
 
   const {
     restoreAnchorBlockId,
@@ -458,6 +461,13 @@ function WorkspaceShellInner() {
     }
     prevSilencedRef.current = silenced;
   }, [capture.state.isSilenced, pushToast]);
+
+  useHostNoticeToasts({
+    notices: doc.notices,
+    dismissNotice: doc.dismissNotice,
+    pushToast,
+    onOpenSettings: () => setSettingsOpen(true),
+  });
 
   const activeCourse = useMemo(
     () => doc.state.courses.find((c) => c.id === doc.state.activeCourseId) ?? null,
@@ -738,46 +748,93 @@ function WorkspaceShellInner() {
     [doc],
   );
 
-  const handlePolishLecture = useCallback(
-    async (lectureId: string): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action: 'polish', lectureId });
-      if (!reply.ok) return false;
+  const runBooleanAssistantAction = useCallback(
+    async (
+      action: 'polish' | 'rebuild',
+      lectureId: string,
+      errorTitle: string,
+      errorFallback: string,
+    ): Promise<boolean> => {
+      const reply = await doc.runAssistant({ action, lectureId });
+      if (!reply.ok) {
+        pushToast({
+          kind: 'error',
+          title: errorTitle,
+          description: sanitizePlainError(reply.error?.userMessage, errorFallback),
+        });
+        return false;
+      }
       const data = reply.data as { updated?: boolean } | undefined;
       return data?.updated ?? true;
     },
-    [doc],
+    [doc, pushToast],
+  );
+
+  const handlePolishLecture = useCallback(
+    (lectureId: string): Promise<boolean> =>
+      runBooleanAssistantAction(
+        'polish',
+        lectureId,
+        'Could not polish notes',
+        'Could not polish notes right now.',
+      ),
+    [runBooleanAssistantAction],
   );
 
   const handleRebuildFromAudio = useCallback(
-    async (lectureId: string): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action: 'rebuild', lectureId });
-      if (!reply.ok) return false;
-      const data = reply.data as { updated?: boolean } | undefined;
-      return data?.updated ?? true;
-    },
-    [doc],
+    (lectureId: string): Promise<boolean> =>
+      runBooleanAssistantAction(
+        'rebuild',
+        lectureId,
+        'Could not rebuild notes',
+        'Could not rebuild notes right now.',
+      ),
+    [runBooleanAssistantAction],
   );
 
   const handleStartLecture = useCallback(
-    (courseId: string) => {
+    (courseId: string, sourceId = capture.state.activeSourceId) => {
+      if (startingCaptureRef.current || runtime.read().capture.captureState !== 'IDLE') return;
+      startingCaptureRef.current = true;
       if (isCompact) {
         setSidebarOpen(false);
       }
       setEditorMode('live');
       setActiveView('lecture');
-      void capture.start({ courseId, sourceId: capture.state.activeSourceId });
-      const targetCourse = runtime.read().document.courses.find((c) => c.id === courseId);
-      pushToast({
-        id: 'recording-status',
-        kind: 'info',
-        icon: 'recording',
-        title: 'Recording started',
-        description: targetCourse?.title,
-        livePulse: true,
+      const id = 'recording-status';
+      void capture.start({ courseId, sourceId }).then((reply) => {
+        if (!reply.ok) {
+          pushToast({
+            id,
+            kind: 'error',
+            title: 'Recording could not start',
+            description: reply.error.userMessage,
+          });
+          return;
+        }
+        const targetCourse = runtime.read().document.courses.find((course) => course.id === courseId);
+        pushToast({
+          id,
+          kind: 'info',
+          icon: 'recording',
+          title: 'Recording started',
+          description: targetCourse?.title,
+          livePulse: true,
+        });
+      }).finally(() => {
+        startingCaptureRef.current = false;
       });
     },
     [capture, isCompact, pushToast, runtime],
   );
+
+  useMeetingRecordingPrompt({
+    enabled: preferences.autoRecordMeetings,
+    ready: capture.state.captureState === 'IDLE',
+    courseId: activeCourse?.id ?? doc.state.courses[0]?.id ?? null,
+    sourceId: capture.state.captureSources.find((source) => source.kind === 'meeting')?.id,
+    onRecord: handleStartLecture,
+  });
 
   const handleStopLectureWithFeedback = useCallback(
     (lectureId: string) => {
@@ -788,7 +845,7 @@ function WorkspaceShellInner() {
         id: 'recording-status',
         kind: 'success',
         icon: 'check',
-        title: 'Recording saved',
+        title: 'Recording ended',
         description: target?.title,
       });
     },

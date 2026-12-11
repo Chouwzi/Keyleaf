@@ -1,8 +1,11 @@
 import type { Editor } from '@tiptap/core';
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { useEffect, useReducer, useRef, useState, type MouseEvent } from 'react';
-import { MAX_LIST_NESTING_DEPTH } from '../shared/noteFormatting';
 import { CustomButton, Icon, Popover } from '../ui-primitives';
+import {
+  canIndentListSelection,
+  canOutdentListSelection,
+  countListItemAncestorsAt,
+} from './extensions/blockSchema';
 import {
   HIGHLIGHT_COLORS,
   isHighlightColor,
@@ -15,45 +18,6 @@ import {
 
 export interface EditFormattingBarProps {
   editor: Editor | null;
-}
-
-function countListItemAncestorsAt(
-  resolvedPos: Editor['state']['selection']['$from'],
-): number {
-  let count = 0;
-  for (let d = resolvedPos.depth; d >= 1; d -= 1) {
-    if (resolvedPos.node(d).type.name === 'listItem') {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function findEnclosingListItem(
-  resolvedPos: Editor['state']['selection']['$from'],
-): ProseMirrorNode | null {
-  for (let d = resolvedPos.depth; d >= 1; d -= 1) {
-    const node = resolvedPos.node(d);
-    if (node.type.name === 'listItem') {
-      return node;
-    }
-  }
-  return null;
-}
-
-function maxNestedListDepthInSubtree(listItemNode: ProseMirrorNode): number {
-  let maxExtra = 0;
-  listItemNode.forEach((child) => {
-    if (child.type.name === 'bulletList' || child.type.name === 'orderedList') {
-      child.forEach((li) => {
-        const sub = 1 + maxNestedListDepthInSubtree(li);
-        if (sub > maxExtra) {
-          maxExtra = sub;
-        }
-      });
-    }
-  });
-  return maxExtra;
 }
 
 export function countListItemAncestors(editor: Editor): number {
@@ -106,39 +70,8 @@ export function EditFormattingBar({ editor }: EditFormattingBarProps) {
     ? activeHighlightAttr
     : selectedColor;
 
-  const { $from, $to, empty } = editor.state.selection;
-  const fromListDepth = countListItemAncestors(editor);
-  const toListDepth = empty ? fromListDepth : countListItemAncestorsAt($to);
-  let minListDepth = Math.min(fromListDepth, toListDepth);
-  const fromItem = fromListDepth > 0 ? findEnclosingListItem($from) : null;
-  const toItem = empty ? fromItem : toListDepth > 0 ? findEnclosingListItem($to) : null;
-  let effectiveMaxDepth = Math.max(
-    fromListDepth + (fromItem ? maxNestedListDepthInSubtree(fromItem) : 0),
-    toListDepth + (toItem ? maxNestedListDepthInSubtree(toItem) : 0),
-  );
-  if (!empty) {
-    editor.state.doc.nodesBetween($from.pos, $to.pos, (node, pos) => {
-      if (node.type.name === 'listItem') {
-        // Skip strictly enclosing ancestor listItems that wrap the entire selection (only evaluate selected/crossed items).
-        if (pos < $from.pos && pos + node.nodeSize > $to.pos) {
-          return;
-        }
-        const itemDepth = countListItemAncestorsAt(editor.state.doc.resolve(pos + 1));
-        if (itemDepth > 0) {
-          if (minListDepth > 0 && itemDepth < minListDepth) {
-            minListDepth = itemDepth;
-          }
-          const subtreeMax = itemDepth + maxNestedListDepthInSubtree(node);
-          if (subtreeMax > effectiveMaxDepth) {
-            effectiveMaxDepth = subtreeMax;
-          }
-        }
-      }
-    });
-  }
-  const canIndent =
-    editor.can().sinkListItem('listItem') && effectiveMaxDepth < MAX_LIST_NESTING_DEPTH;
-  const canOutdent = minListDepth >= 2 && editor.can().liftListItem('listItem');
+  const canIndent = canIndentListSelection(editor);
+  const canOutdent = canOutdentListSelection(editor);
 
   const preventFocusLoss = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();

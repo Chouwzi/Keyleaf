@@ -1,3 +1,4 @@
+import { buildWordDocument, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
 import { decodeMarkdownText } from './markdownText';
 
@@ -994,6 +995,8 @@ export const MAX_LIST_NESTING_DEPTH = 6;
 const MAX_ORDERED_LIST_START = 1_000_000;
 const LIST_ORDERED_MARKER_RE = /^(\d+)[.)][ \t]/;
 const LIST_BULLET_MARKER_RE = /^[-*•][ \t]/;
+const LIST_ORDERED_LINE_RE = /^(\d+)[.)](?:[ \t]|$)/;
+const LIST_BULLET_LINE_RE = /^[-*•](?:[ \t]|$)/;
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 const MARKDOWN_LINK_SAFE_RE =
   /\[([^[\]\n]+)\]\(([^()\s\n]+(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g;
@@ -1018,7 +1021,7 @@ function parseListLineMarker(trimmed: string): {
   num: number | null;
   text: string;
 } {
-  const orderedMatch = LIST_ORDERED_MARKER_RE.exec(trimmed);
+  const orderedMatch = LIST_ORDERED_LINE_RE.exec(trimmed);
   if (orderedMatch) {
     const num = Number(orderedMatch[1]);
     if (Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START) {
@@ -1029,7 +1032,7 @@ function parseListLineMarker(trimmed: string): {
       };
     }
   }
-  const bulletMatch = LIST_BULLET_MARKER_RE.exec(trimmed);
+  const bulletMatch = LIST_BULLET_LINE_RE.exec(trimmed);
   if (bulletMatch) {
     return {
       kind: 'bullet',
@@ -1161,7 +1164,7 @@ export function resolveOrderedListStart(
 }
 
 const COLORED_HIGHLIGHT_EXPORT_RE =
-  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
+  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
 
 function normalizeHighlightsForExport(text: string): string {
   return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
@@ -1584,7 +1587,7 @@ export function formatLectureMarkdown(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      const inner = stripDisplayMath(b.contentMd);
       lines.push('$$', inner, '$$', '');
       continue;
     }
@@ -1717,6 +1720,13 @@ function escapeHtml(text: string | null | undefined): string {
     .replaceAll("'", '&#39;');
 }
 
+function stripDisplayMath(source: string): string {
+  const text = source.trim();
+  const start = text.startsWith('$$') ? 2 : 0;
+  const end = text.endsWith('$$') ? text.length - 2 : text.length;
+  return text.slice(start, end).trim();
+}
+
 export function formatLectureExport(
   lecture: Lecture | undefined,
   blocks: readonly NoteBlock[],
@@ -1754,7 +1764,7 @@ export function formatLectureExport(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '');
+      const inner = stripDisplayMath(b.contentMd);
       if (tsChip) lines.push(tsChip);
       lines.push('$$', inner, '$$', '');
       continue;
@@ -1861,7 +1871,7 @@ export function formatLecturePlainText(
       continue;
     }
     if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+      const inner = stripDisplayMath(b.contentMd);
       lines.push(`${tsPrefix}${inner}`, '');
       continue;
     }
@@ -1943,7 +1953,7 @@ export function formatLecturePrintableHtml(
         `<div class="block">${tsHtml}<div class="code-box">${langLabel}<pre><code>${escapeHtml(b.contentMd)}</code></pre></div></div>`,
       );
     } else if (b.type === 'math') {
-      const inner = b.contentMd.replace(/^\$\$\s*|\s*\$\$$/g, '').trim();
+      const inner = stripDisplayMath(b.contentMd);
       bodyParts.push(
         `<div class="block">${tsHtml}<div class="math-box"><code>${escapeHtml(inner)}</code></div></div>`,
       );
@@ -2016,6 +2026,140 @@ export function formatLecturePrintableHtml(
     `<body>${bodyParts.join('\n')}</body>`,
     '</html>',
   ].join('\n');
+}
+
+export function formatLectureDocx(
+  lecture: Lecture,
+  blocks: readonly NoteBlock[],
+  options?: Partial<LectureExportOptions>,
+): Uint8Array<ArrayBuffer> {
+  const opts = resolveExportOptions(options);
+  const sections: WordSection[] = [{ kind: 'heading', level: 1, text: lecture.title }];
+  const moments: NoteBlock[] = [];
+
+  for (const block of blocks) {
+    if (block.status === 'retracted' || (block.type === 'callout' && !opts.includeCallouts)) continue;
+    if (block.type === 'audio_bookmark') {
+      if (opts.includeAudioMoments) moments.push(block);
+      continue;
+    }
+    if (block.type === 'divider') continue;
+
+    const timestamp = opts.includeTimestamps ? formatExportTimestampMs(block.audioStartMs) : '';
+    const raw = block.contentMd;
+    const text = stripInlineFormatting(raw);
+    switch (block.type) {
+      case 'h1':
+      case 'h2':
+      case 'h3': {
+        const level = block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3;
+        const heading = text.replace(/^\s*#{1,6}\s+/, '').trim();
+        sections.push({ kind: 'heading', level, text: timestamp ? `${heading} · ${timestamp}` : heading });
+        break;
+      }
+      case 'bullet':
+      case 'numbered': {
+        const items = raw.split(/\r?\n/).map((line) => ({
+          text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '')).trim(),
+          level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
+        })).filter((item) => item.text);
+        if (items.length === 0) break;
+        if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+        sections.push({ kind: 'list', ordered: block.type === 'numbered', items });
+        break;
+      }
+      case 'math': {
+        const expression = stripDisplayMath(raw);
+        if (expression) sections.push({ kind: 'paragraph', text: [timestamp, expression].filter(Boolean).join('  ') });
+        break;
+      }
+      case 'code': {
+        if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+        const visual = getVisualBlockKind(block);
+        if (visual) {
+          const title = extractVisualTitle(visual, raw) ?? (visual === 'svg' ? 'Diagram' : 'Chart');
+          sections.push({ kind: 'paragraph', text: title });
+        } else {
+          const language = block.codeLang?.trim();
+          if (language) sections.push({ kind: 'paragraph', text: language });
+          sections.push({ kind: 'paragraph', text: raw });
+        }
+        break;
+      }
+      case 'callout':
+        sections.push({ kind: 'paragraph', text: [timestamp, `${resolveCalloutLabel(block.calloutKind)} — ${text}`].filter(Boolean).join('  ') });
+        break;
+      case 'paragraph': {
+        const table = parseMarkdownTable(raw);
+        if (table) {
+          if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
+          sections.push({ kind: 'table', rows: [table.headers, ...table.rows].map((row) => row.map(stripInlineFormatting)) });
+        } else {
+          sections.push({ kind: 'paragraph', text: [timestamp, text].filter(Boolean).join('  ') });
+        }
+        break;
+      }
+      default:
+        sections.push({ kind: 'paragraph', text: [timestamp, raw].filter(Boolean).join('  ') });
+    }
+  }
+
+  if (moments.length) {
+    sections.push({ kind: 'heading', level: 2, text: 'Saved Audio Moments' }, {
+      kind: 'list', ordered: false,
+      items: moments.map((block) => ({ level: 0, text: `${formatExportTimestampMs(block.audioStartMs)}  ${stripInlineFormatting(block.contentMd).trim() || 'Saved audio moment'}` })),
+    });
+  }
+  return buildWordDocument(sections);
+}
+
+export interface TranscriptCue {
+  startMs: number;
+  endMs: number;
+  speaker?: string;
+  text: string;
+}
+
+function normalizeSubtitleText(text: string): string {
+  return text.replace(EXPORT_CONTROL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeSubtitleCue(cue: TranscriptCue) {
+  const start = Math.floor(cue.startMs);
+  const end = Math.floor(cue.endMs);
+  const text = normalizeSubtitleText(cue.text);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || !text) return null;
+  return { start, end, text };
+}
+
+export function hasExportableTranscriptCues(cues: readonly TranscriptCue[]): boolean {
+  return cues.some((cue) => normalizeSubtitleCue(cue) !== null);
+}
+
+export function formatTranscriptSubtitles(cues: readonly TranscriptCue[], format: 'vtt' | 'srt'): string | null {
+  const unit = format === 'vtt' ? '.' : ',';
+  const timestamp = (ms: number) => {
+    const fields = [Math.floor(ms / 3_600_000), Math.floor(ms / 60_000) % 60, Math.floor(ms / 1000) % 60];
+    return fields.map((value) => String(value).padStart(2, '0')).join(':') + unit + String(ms % 1000).padStart(3, '0');
+  };
+  const entries = cues.flatMap((cue) => {
+    const normalized = normalizeSubtitleCue(cue);
+    if (!normalized) return [];
+    const speaker = normalizeSubtitleText(cue.speaker ?? '');
+    const text = speaker ? `${speaker}: ${normalized.text}` : normalized.text;
+    const payload = format === 'vtt'
+      ? text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      // ASS-based renderers consume ASCII braces even with a word joiner inside.
+      : text.replace(/<(?=[^<>]*>)/g, '<\u2060').replaceAll('{', '｛').replaceAll('}', '｝')
+        .replace(/^(\d+:\d{2}:\d{2}(?:[,.]\d+)?\s*)-->/, '$1→');
+    return [{ ...normalized, text: payload }];
+  }).sort((a, b) => a.start - b.start || a.end - b.end);
+  if (!entries.length) return null;
+  const lines = entries.map(({ start, end, text }, index) => {
+    const timing = `${timestamp(start)} --> ${timestamp(end)}\n${text}`;
+    return format === 'srt' ? `${index + 1}\n${timing}` : timing;
+  });
+  return (format === 'vtt' ? 'WEBVTT\n\n' : '') + lines.join('\n\n') + '\n';
 }
 
 export async function exportPcLectureMarkdown(

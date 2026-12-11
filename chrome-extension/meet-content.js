@@ -2,25 +2,7 @@
   'use strict';
 
   const ROOT_ID = 'vn-meet-companion-root';
-  const POS_STORAGE_KEY = 'keyleaf_meet_pill_pos_v1';
-  const LEGACY_POS_STORAGE_KEY = 'voicenote_meet_pill_pos_v1';
   const SVG_NS = 'http://www.w3.org/2000/svg';
-
-  async function readStorageWithLegacyFallback(storageArea, primaryKey, legacyKey) {
-    if (!storageArea || typeof storageArea.get !== 'function') {
-      return { value: undefined, migratedFromLegacy: false };
-    }
-    const primaryRes = await Promise.resolve(storageArea.get(primaryKey));
-    if (primaryRes && primaryRes[primaryKey] !== undefined && primaryRes[primaryKey] !== null) {
-      return { value: primaryRes[primaryKey], migratedFromLegacy: false };
-    }
-    const legacyRes = await Promise.resolve(storageArea.get(legacyKey));
-    if (legacyRes && legacyRes[legacyKey] !== undefined && legacyRes[legacyKey] !== null) {
-      return { value: legacyRes[legacyKey], migratedFromLegacy: true };
-    }
-    return { value: undefined, migratedFromLegacy: false };
-  }
-
   const MEET_CODE_REGEX = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:[/?#]|$)/i;
   const CAPTION_REGION_SELECTORS = [
     '[role="region"][aria-label*="caption" i]',
@@ -45,6 +27,19 @@
     '.iTTPOb',
     '.ygicle',
   ];
+
+  const LEAVE_CALL_SELECTOR = ['Leave call', 'Leave meeting', 'Rời khỏi cuộc gọi', '通話から退出'].flatMap((label) => [
+    `button[aria-label*="${label}" i]`, `button[data-tooltip*="${label}" i]`,
+  ]).join(', ');
+
+  function hasJoinedCall(doc, captionEvidence) {
+    if (captionEvidence) return true;
+    const controls = doc.querySelectorAll(LEAVE_CALL_SELECTOR);
+    if (Array.from(controls).some((button) => button.getClientRects().length)) return true;
+    const icons = doc.querySelectorAll('button i, button .google-symbols, button .material-icons');
+    return Array.from(icons).some((icon) => icon.textContent.trim() === 'call_end' &&
+      icon.closest('button')?.getClientRects().length);
+  }
 
   function normalizeWhitespace(value) {
     if (typeof value !== 'string') return '';
@@ -271,7 +266,9 @@
 
   function startMeetCompanion() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (document.getElementById(ROOT_ID)) return;
+    if (globalThis.__KeyleafMeetMounted) return;
+    globalThis.__KeyleafMeetMounted = true;
+    document.getElementById(ROOT_ID)?.remove();
 
     const chromeApi = globalThis.chrome;
     const turnIdMap = new WeakMap();
@@ -280,6 +277,8 @@
 
     let panelOpenedInSession = false;
     let captionsActive = false;
+    let captionEvidence = false;
+    let joinedCall = false;
     let minimized = false;
     let posTop = 16;
     let posRight = 16;
@@ -375,38 +374,15 @@
     }
 
     function savePosition() {
-      if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
-        try {
-          const p = chromeApi.storage.local.set({
-            [POS_STORAGE_KEY]: { top: posTop, right: posRight },
-          });
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        } catch {
-          // Ignore storage error.
-        }
-      }
+      sendRuntimeMessage({ type: 'SET_MEET_PILL_POSITION', position: { top: posTop, right: posRight } });
     }
 
-    if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
-      try {
-        void readStorageWithLegacyFallback(
-          chromeApi.storage.local,
-          POS_STORAGE_KEY,
-          LEGACY_POS_STORAGE_KEY,
-        )
-          .then(({ value: saved, migratedFromLegacy }) => {
-            if (saved && typeof saved.top === 'number' && typeof saved.right === 'number') {
-              applyPosition(saved.top, saved.right);
-              if (migratedFromLegacy) {
-                savePosition();
-              }
-            }
-          })
-          .catch(() => {});
-      } catch {
-        // Ignore storage error.
+    sendRuntimeMessage({ type: 'GET_MEET_PILL_POSITION' }, (response) => {
+      const saved = response?.position;
+      if (Number.isFinite(saved?.top) && Number.isFinite(saved?.right)) {
+        applyPosition(saved.top, saved.right);
       }
-    }
+    });
 
     function renderSubstatus(tempMessage) {
       if (tempMessage) {
@@ -459,6 +435,7 @@
       sendRuntimeMessage(
         {
           type: 'OPEN_SIDE_PANEL',
+          inCall: hasJoinedCall(document, captionsActive && captionEvidence),
           callCode,
           callTitle,
         },
@@ -563,10 +540,11 @@
       }
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
+      joinedCall = active && hasJoinedCall(document, captionsActive && captionEvidence);
       sendRuntimeMessage(
         {
           type: 'MEET_CALL_STATUS',
-          inCall: active,
+          inCall: joinedCall,
           captionsEnabled: captionsActive,
           callCode,
           callTitle,
@@ -586,9 +564,14 @@
       if (root.hidden) return;
       const result = extractCaptionTurnsFromRoot(document, turnIdMap, nextIdCounter);
       const nextActive = result.regionsFound;
-      if (nextActive !== captionsActive) {
+      const captionsChanged = nextActive !== captionsActive;
+      captionEvidence = nextActive && (captionEvidence || result.turns.length > 0);
+      if (captionsChanged) {
         captionsActive = nextActive;
         renderSubstatus();
+      }
+      if (captionsChanged || joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
+        syncSessionVisibility();
       }
       if (result.turns.length === 0) return;
 
@@ -646,13 +629,23 @@
     setInterval(() => {
       if (window.location.href !== lastHref) {
         lastHref = window.location.href;
+        captionsActive = false;
+        captionEvidence = false;
         syncSessionVisibility();
       } else if (root.hidden && isActiveMeetSession(window.location, document)) {
+        syncSessionVisibility();
+      } else if (!root.hidden && joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
         syncSessionVisibility();
       }
     }, 1200);
 
     window.addEventListener('popstate', syncSessionVisibility);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSessionVisibility(); });
+    chromeApi?.runtime?.onMessage?.addListener((message, sender) => {
+      if (message?.type === 'REFRESH_MEET_CALL_STATUS' && sender.id === chromeApi.runtime.id && !sender.tab) {
+        syncSessionVisibility();
+      }
+    });
     applyPosition(posTop, posRight);
     syncSessionVisibility();
     scanCaptionsNow();
@@ -660,12 +653,10 @@
 
   if (typeof globalThis !== 'undefined') {
     globalThis.__KeyleafMeetContentInternals = {
-      POS_STORAGE_KEY,
-      LEGACY_POS_STORAGE_KEY,
       extractMeetCallCode,
+    hasJoinedCall,
       isActiveMeetSession,
       extractCaptionTurnsFromRoot,
-      readStorageWithLegacyFallback,
     };
     if (!globalThis.__KeyleafDisableAutoMount && typeof document !== 'undefined') {
       startMeetCompanion();

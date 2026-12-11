@@ -299,8 +299,8 @@ export function SettingsDialog({
           <CustomSwitch
             id="settings-auto-record-meetings"
             size="sm"
-            label="Auto-record online meetings"
-            description="Start capture when joining a call"
+            label="Offer to record online meetings"
+            description="Show a Record button when you join a call"
             checked={prefsForm.autoRecordMeetings}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, autoRecordMeetings: checked }))
@@ -311,7 +311,7 @@ export function SettingsDialog({
             id="settings-save-local-backup"
             size="sm"
             label="Save local audio backup"
-            description="Keep offline copy on this device"
+            description="Keep new recordings on this device after processing"
             checked={prefsForm.saveLocalAudioBackup}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, saveLocalAudioBackup: checked }))

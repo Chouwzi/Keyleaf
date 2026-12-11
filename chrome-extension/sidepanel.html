@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Keyleaf for Google Meet</title>
+    <title>Keyleaf for Meetings</title>
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
@@ -25,7 +25,7 @@
           </svg>
           <div class="vn-sp-brand-copy">
             <span class="vn-sp-title">Keyleaf</span>
-            <span id="vn-call-badge" class="vn-sp-badge">Google Meet</span>
+            <span id="vn-call-badge" class="vn-sp-badge">Meeting companion</span>
           </div>
         </div>
 
@@ -80,21 +80,47 @@
             type="button"
             id="vn-open-tab-btn"
             class="vn-sp-secondary-btn vn-sp-compact-btn"
-            aria-label="Open Keyleaf in a browser tab"
+            aria-label="Open Keyleaf in a browser tab" title="Open the workspace in a browser tab to print a PDF"
           >
             Open in Tab
           </button>
         </div>
       </header>
 
-      <main class="vn-sp-stage">
+      <details class="vn-sp-preferences">
+        <summary>Workspace settings</summary>
+        <form id="vn-workspace-settings" hidden>
+          <label for="vn-workspace-url">Keyleaf web address</label>
+          <input id="vn-workspace-url" type="url" maxlength="2048" inputmode="url" autocomplete="off" spellcheck="false" />
+          <div class="vn-sp-settings-actions">
+            <button type="submit" class="vn-sp-secondary-btn">Save Address</button>
+            <button type="button" id="vn-captions-only-btn" class="vn-sp-secondary-btn" aria-pressed="false">Captions Only</button>
+          </div>
+          <p id="vn-workspace-feedback" role="status"></p>
+        </form>
+      </details>
+
+      <p id="vn-workspace-origin" class="vn-sp-workspace-origin" hidden></p>
+      <p id="vn-workspace-connection" class="vn-sp-workspace-origin" role="status" hidden>Keyleaf is still trying to connect. Live captions stay in this panel while you wait.</p>
+      <main class="vn-sp-stage" id="vn-workspace-stage">
         <iframe
           id="vn-workspace-frame"
           class="vn-sp-frame"
           title="Keyleaf workspace"
-          allow="microphone; display-capture; clipboard-write"
+          referrerpolicy="no-referrer"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"
           hidden
         ></iframe>
+
+        <section id="vn-workspace-approval" class="vn-sp-offline" aria-label="Confirm workspace address" hidden>
+          <div class="vn-sp-offline-card">
+            <h1 class="vn-sp-offline-title">Confirm this workspace</h1>
+            <p id="vn-approval-origin" class="vn-sp-approval-origin"></p>
+            <p id="vn-approval-address" class="vn-sp-approval-address"></p>
+            <p class="vn-sp-offline-body">Only continue if you recognize this address. This workspace will receive live captions and can ask for recording access.</p>
+            <button type="button" id="vn-approve-workspace" class="vn-sp-primary-btn" aria-describedby="vn-approval-origin vn-approval-address">Trust This Address</button>
+          </div>
+        </section>
 
         <section
           id="vn-offline-card"
@@ -111,30 +137,10 @@
               </svg>
             </div>
 
-            <h1 class="vn-sp-offline-title">Start Keyleaf on your computer</h1>
+            <h1 class="vn-sp-offline-title">Connect your Keyleaf workspace</h1>
             <p id="vn-offline-desc" class="vn-sp-offline-body">
-              Run the local Keyleaf workspace on port 5173, then reconnect below.
+              Connecting to Keyleaf on this computer.
             </p>
-
-            <ol class="vn-sp-steps">
-              <li>
-                <span>Start the local web workspace in your Keyleaf project folder:</span>
-                <div class="vn-sp-cmd-row">
-                  <code id="vn-dev-cmd" class="vn-sp-cmd" data-lecture-content="true">bun run --cwd web-canvas dev</code>
-                  <button
-                    type="button"
-                    id="vn-copy-cmd-btn"
-                    class="vn-sp-secondary-btn vn-sp-compact-btn"
-                    aria-label="Copy startup command"
-                  >
-                    Copy
-                  </button>
-                </div>
-              </li>
-              <li>
-                <span>When the local app is ready, this side panel connects automatically and selects Online meeting audio.</span>
-              </li>
-            </ol>
 
             <div class="vn-sp-offline-actions">
               <button
@@ -159,7 +165,7 @@
       <section
         id="vn-captions-drawer"
         class="vn-sp-captions"
-        aria-label="Live captions from Google Meet"
+        aria-label="Live meeting captions"
         hidden
       >
         <div class="vn-sp-captions-bar">
@@ -189,12 +195,13 @@
 
         <div id="vn-captions-list" class="vn-sp-captions-list" role="log" aria-live="polite">
           <p id="vn-captions-empty" class="vn-sp-captions-empty">
-            Turn on captions in Google Meet to stream speaker lines here alongside your notes.
+            Turn on captions in your meeting to see speaker lines here.
           </p>
         </div>
       </section>
     </div>
 
+    <script src="workspace-config.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>
