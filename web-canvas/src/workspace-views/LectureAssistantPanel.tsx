@@ -6,6 +6,7 @@ import { renderKatexSafe, RichInlineText } from '../living-editor';
 import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
 import {
+  buildMeetingDigest,
   extractVisualTitle,
   formatMeetingChatRecap,
   formatMeetingClientEmail,
@@ -393,6 +394,9 @@ function FormattedAnswerBody({
 /**
  * One-tap copies of a finished session. Each button builds its text from the
  * notes at the moment it is pressed, so it always reflects the latest edits.
+ * The copies only make sense for a meeting note — on a lecture they would
+ * hand the reader an empty client email — so the whole block is gated on the
+ * digest actually finding meeting content.
  */
 function MeetingQuickCopies({
   lecture,
@@ -411,6 +415,17 @@ function MeetingQuickCopies({
     [],
   );
 
+  // A "Copied" badge must not follow the reader into the next session.
+  useEffect(() => {
+    setCopiedKind(null);
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, [lecture?.id]);
+
+  const isMeeting = useMemo(() => buildMeetingDigest(blocks).isMeeting, [blocks]);
+
   const copies = useMemo(
     () => [
       { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, blocks) },
@@ -419,8 +434,6 @@ function MeetingQuickCopies({
     ],
     [lecture, blocks],
   );
-
-  const hasNotes = blocks.some((block) => block.status !== 'retracted');
 
   const handleCopy = (kind: string, build: () => string) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
@@ -440,7 +453,7 @@ function MeetingQuickCopies({
       });
   };
 
-  if (!hasNotes) return null;
+  if (!isMeeting) return null;
 
   return (
     <div className="flex flex-col gap-1" data-testid="meeting-quick-copies">
@@ -451,10 +464,11 @@ function MeetingQuickCopies({
         <CustomButton
           key={copy.kind}
           variant="ghost"
-          size="sm"
+          visualSize="sm"
+          className="w-full"
           aria-label={copy.label}
           onClick={() => handleCopy(copy.kind, copy.build)}
-          pillClassName="justify-start"
+          pillClassName="w-full justify-start text-left"
         >
           <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
           <span>{copiedKind === copy.kind ? 'Copied' : copy.label}</span>
@@ -613,8 +627,6 @@ export function LectureAssistantPanel({
                 </CustomButton>
               ))}
             </div>
-
-            <MeetingQuickCopies lecture={lecture} blocks={blocks} />
           </div>
         ) : (
           <>
@@ -752,6 +764,10 @@ export function LectureAssistantPanel({
           </>
         )}
       </div>
+
+      {/* Outside the scroll area: the copies stay reachable after the reader
+          has scrolled through the whole transcript. */}
+      <MeetingQuickCopies lecture={lecture} blocks={blocks} />
 
       {errorText ? (
         <p

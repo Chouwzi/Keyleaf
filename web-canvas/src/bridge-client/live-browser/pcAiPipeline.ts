@@ -109,7 +109,20 @@ export const MEETING_OUTCOME_SECTIONS = [
   '  1. "Đã chốt" (decided): only what the room actually agreed on. Quote the decision plainly.',
   '  2. "Việc cần làm" (to do): each item needs an owner and a due date. If either was not said, do not invent it; put the item under "Cần làm rõ thêm" instead.',
   '  3. "Cần làm rõ thêm" (needs clarification): hedges such as "để sau xem lại", "chắc là", "ai đó làm", or anything nobody has accepted yet.',
+  '  Write each of the three headings as a plain "h2" block whose content_md is just the heading text — no leading "##" and no other words on that line.',
 ].join('\n');
+
+/**
+ * The one rule that keeps a hedge out of the settled section. It is shared by
+ * the live and the consolidation passes: if only the live pass knew it, the
+ * end-of-session cleanup could promote an "ai đó làm" line into "Đã chốt".
+ */
+const MEETING_HEDGE_RULE =
+  'Put a decision under "Đã chốt" only when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.';
+
+function meetingRuleFor(prefs?: Partial<NoteCapturePreferences>): string {
+  return prefs?.summaryStyle === 'meeting' ? MEETING_HEDGE_RULE : '';
+}
 
 /**
  * The group-discussion template: options weighed side by side, the rejected
@@ -132,8 +145,8 @@ export function buildLiveSystemPrompt(
   const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
   // Only a meeting note separates settled work from open questions; other
   // styles keep the shared rules unchanged.
-  const meetingRule = isMeeting
-    ? '\n6. Meeting: Put a decision only under "Đã chốt" when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.'
+  const meetingRule = meetingRuleFor(prefs)
+    ? `\n6. Meeting: ${MEETING_HEDGE_RULE}`
     : '';
 
   return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).
@@ -160,6 +173,10 @@ export function buildConsolidationSystemPrompt(
   const styleBlock = buildStyleDirective(prefs);
   const discussionBlock =
     prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
+  // The cleanup pass must honour the same three sections as the live pass.
+  const meetingRule = meetingRuleFor(prefs)
+    ? `\n7. MEETING: ${MEETING_HEDGE_RULE} Keep the three headings as plain "h2" blocks without "##".`
+    : '';
 
   return `Consolidate live notes into publication-grade Notion notes with Zero-Omission fidelity and retroactive error correction.
 ${styleBlock}${discussionBlock}
@@ -176,7 +193,7 @@ RULES:
    - SVG ("type":"code","code_lang":"svg"): Only when a concept truly needs a diagram (graph, tree, flowchart, timeline, architecture, state machine). Emit standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', semantic colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
    - Charts ("type":"code","code_lang":"chart"): Only from spoken numbers. Strict JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter).
 5. BILINGUAL: Keep English technical terms ("machine learning", "code", "API") in exact English — NEVER phonetically transliterate into Vietnamese; keep native Vietnamese consistent ("vectơ").
-6. Promote cleaned blocks to "target_status":"stable".
+6. Promote cleaned blocks to "target_status":"stable".${meetingRule}
 
 JSON ONLY: {"ops":[{"op":"update_block|retract_block|append_lines|insert_after","target_id":"<id from draft_blocks>","after_id":"<anchor id for insert_after>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"cleaned markdown","target_status":"stable"}]}${hint}`;
 }

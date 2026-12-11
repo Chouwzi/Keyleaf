@@ -1850,11 +1850,39 @@ export interface MeetingDigest {
   isMeeting: boolean;
 }
 
-const DIGEST_HEADING_RE = new RegExp(
-  `^#{1,3}\\s*(?:\\[[^\\]]+\\]\\s*)?(${MEETING_DIGEST_HEADINGS.join('|')})\\s*(?:\\[[^\\]]+\\])?\\s*$`,
-);
+// A digest heading is written as a heading block, so the leading `#` is already
+// implied by the block type and must not be required — the model often stores
+// just "Đã chốt" in an h2 block.
+function digestHeadingKey(raw: string): MeetingDigestHeading | null {
+  // Bracketed timestamps/labels are dropped by a linear scan rather than a
+  // regex: `\[[^\]]*\]` is flagged as super-linear backtracking by the analyzer.
+  const stripped = stripInlineFormatting(raw).replace(/^#{1,6}\s*/, '');
+  let withoutBrackets = '';
+  let insideBracket = false;
+  for (const ch of stripped) {
+    if (ch === '[') {
+      insideBracket = true;
+    } else if (ch === ']') {
+      insideBracket = false;
+      withoutBrackets += ' ';
+    } else if (!insideBracket) {
+      withoutBrackets += ch;
+    }
+  }
+  const normalized = withoutBrackets.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!normalized) return null;
+  return MEETING_DIGEST_HEADINGS.find((heading) => heading.toLowerCase() === normalized) ?? null;
+}
 
-const TIMESTAMP_PREFIX_RE = /^\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*/;
+const INLINE_TIMESTAMP_RE = /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g;
+
+/** Block types that carry prose. Anything else is a mark, a rule, or code. */
+const DIGEST_TEXT_BLOCK_TYPES: ReadonlySet<NoteBlock['type']> = new Set<NoteBlock['type']>([
+  'paragraph',
+  'bullet',
+  'numbered',
+  'callout',
+]);
 
 function digestTimestampMs(raw: string): number {
   const parts = raw.split(':').map((v) => Number.parseInt(v, 10));
@@ -1864,10 +1892,29 @@ function digestTimestampMs(raw: string): number {
   return 0;
 }
 
+/**
+ * Splits a line into its text and its moment. The timestamp is usually a prefix
+ * but the model sometimes writes it mid-line or at the end, so any bracketed
+ * [MM:SS] counts and every one is removed from the text — otherwise a line
+ * would render as "[06:30] gửi báo giá [00:00]".
+ */
+export function splitDigestLine(line: string): { text: string; startMs: number | null } {
+  let startMs: number | null = null;
+  for (const match of line.matchAll(INLINE_TIMESTAMP_RE)) {
+    if (startMs === null) startMs = digestTimestampMs(match[1]!);
+  }
+  const text = line.replace(INLINE_TIMESTAMP_RE, ' ').replace(/\s+/g, ' ').trim();
+  return { text, startMs };
+}
+
+// Strip only a real list marker. A blanket `[-*\d.]+` would eat the number in a
+// line like "3.5 triệu" or "2026 kế hoạch", silently corrupting the digest text.
+const LIST_MARKER_RE = /^\s*(?:[-*•]\s+|\d+[.)]\s+)/;
+
 function bodyLines(block: NoteBlock): string[] {
   return stripInlineFormatting(block.contentMd)
     .split('\n')
-    .map((line) => line.replace(/^\s*[-*\d.]+\s*/, '').trim())
+    .map((line) => line.replace(LIST_MARKER_RE, '').trim())
     .filter((line) => line.length > 0);
 }
 
@@ -1875,6 +1922,11 @@ function bodyLines(block: NoteBlock): string[] {
  * Splits a meeting note into its three fixed sections, keeping the moment each
  * line was said. Lines before the first heading fall under "Cần làm rõ thêm",
  * because an untagged statement cannot be counted as settled.
+ *
+ * A heading that is not one of the three closes the section outright, and prose
+ * under it is dropped rather than attributed: an agenda or a discussion is not
+ * an open question, and letting it fall into the fallback bucket would push it
+ * into the client email.
  */
 export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
   const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
@@ -1883,7 +1935,13 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
     'Cần làm rõ thêm': [],
   };
   const discussionRows: string[][] = [];
-  let current: MeetingDigestHeading | null = null;
+  // null = no heading seen yet (ungrouped preamble), 'closed' = under an
+  // unrelated heading whose prose must not be attributed to any section.
+  let current: MeetingDigestHeading | 'closed' | null = null;
+  // A heading only opens a section; the section counts as real once a prose
+  // line lands in it. Tracking that per heading keeps `isMeeting` tied to
+  // actual meeting content instead of a stray line in the fallback bucket.
+  const filledFromHeading = new Set<MeetingDigestHeading>();
 
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
@@ -1896,31 +1954,31 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
       continue;
     }
 
-    const headingText = block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
-      ? stripInlineFormatting(block.contentMd).trim()
-      : '';
-    const matched = headingText ? DIGEST_HEADING_RE.exec(headingText) : null;
-    if (matched) {
-      current = (MEETING_DIGEST_HEADINGS as readonly string[]).includes(matched[1]!)
-        ? (matched[1] as MeetingDigestHeading)
-        : null;
+    const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
+    if (isHeading) {
+      current = digestHeadingKey(block.contentMd) ?? 'closed';
       continue;
     }
 
-    const heading = current ?? 'Cần làm rõ thêm';
+    // Marks, dividers, code and math are not digest prose.
+    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
+    if (current === 'closed') continue;
+
+    const heading: MeetingDigestHeading = current ?? 'Cần làm rõ thêm';
     for (const line of bodyLines(block)) {
-      const ts = TIMESTAMP_PREFIX_RE.exec(line);
+      const { text, startMs } = splitDigestLine(line);
+      if (!text) continue;
       sections[heading].push({
         blockId: block.id,
         heading,
-        text: line.replace(TIMESTAMP_PREFIX_RE, '').trim(),
-        startMs: ts ? digestTimestampMs(ts[1]!) : block.audioStartMs,
+        text,
+        startMs: startMs ?? block.audioStartMs,
       });
+      if (current !== null) filledFromHeading.add(heading);
     }
   }
 
-  const isMeeting = MEETING_DIGEST_HEADINGS.some((heading) => sections[heading].length > 0);
-  return { sections, discussionRows, isMeeting };
+  return { sections, discussionRows, isMeeting: filledFromHeading.size > 0 };
 }
 
 /**
@@ -1971,7 +2029,7 @@ export function formatMeetingClientEmail(
   const lines: string[] = [
     'Kính gửi Anh/Chị,',
     '',
-    `Cảm ơn Anh/Chị đã dành thời gian tham cuộc họp "${title}".`,
+    `Cảm ơn Anh/Chị đã dành thời gian tham gia cuộc họp "${title}".`,
     '',
   ];
   if (decided.length > 0) {
@@ -2026,8 +2084,13 @@ export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): stri
     });
   if (rows.length === 0) return null;
 
-  const table = parseMarkdownTable(
-    [`| ${header.join(' | ')} |`, `| ${header.map(() => '---').join(' | ')} |`, ...rows.map((row) => `| ${row.join(' | ')} |`)].join('\n'),
-  );
-  return table ? tableToMarkdown(table) : null;
+  // Build the table structure directly and let tableToMarkdown escape each cell:
+  // it knows to leave inline code and math spans alone, which a blind `|` replace
+  // would corrupt (e.g. `$|x| = 5$`).
+  const table: ParsedMarkdownTable = {
+    headers: header,
+    alignments: header.map(() => 'left' as const),
+    rows,
+  };
+  return tableToMarkdown(table);
 }
