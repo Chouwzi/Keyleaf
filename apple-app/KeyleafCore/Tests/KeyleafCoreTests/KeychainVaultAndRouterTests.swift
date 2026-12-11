@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 import KeyleafCore
 
@@ -489,5 +490,59 @@ final class KeychainVaultAndRouterTests: XCTestCase {
         }
         XCTAssertTrue(captionTexts.contains("First updated"))
         XCTAssertTrue(captionTexts.contains("Second line"))
+    }
+
+    func testVaultProjectionAndTestEndpointFallBackToDefaultEndpointConfigWhenStorageRowMissing() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyleaf-router-fallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("router.sqlite3", isDirectory: false)
+        let storage = try KeyleafSQLiteStore.open(url: dbURL)
+
+        // Remove the singleton row to force storage.getThemeAndEndpoint() to fail.
+        do {
+            var rawDB: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            defer {
+                if let rawDB { sqlite3_close(rawDB) }
+            }
+            XCTAssertEqual(
+                sqlite3_exec(rawDB, "DELETE FROM endpoint_config WHERE id = 1;", nil, nil, nil),
+                SQLITE_OK
+            )
+        }
+        XCTAssertThrowsError(try storage.getThemeAndEndpoint())
+
+        let vault = KeychainVault(backend: InMemorySecretBackend())
+        _ = try vault.applyPatch(
+            WriteOnlySecrets(
+                apiKey: .overwrite("fallback-probe-key"),
+                cfAccessClientSecret: .preserve
+            )
+        )
+        let router = HostLinkRouter(storage: storage, vault: vault)
+
+        let projection = await router.buildVaultProjection()
+        XCTAssertEqual(projection.theme, .light)
+        XCTAssertEqual(projection.endpoint, .defaultValue)
+        XCTAssertEqual(projection.endpoint.liveModel, EndpointConfig.defaultModel)
+        XCTAssertEqual(projection.endpoint.consolidatorModel, EndpointConfig.defaultModel)
+
+        let (reply, patches) = await router.handleIntent(
+            IntentRequest(
+                intentId: "op_test_fallback_default",
+                op: .vaultTestEndpoint(
+                    VaultTestEndpointPayload(
+                        config: EndpointConfigPatch(baseUrl: "https://notes.example.com/v1")
+                    )
+                )
+            )
+        )
+        XCTAssertTrue(reply.isOk)
+        XCTAssertTrue(patches.isEmpty)
+        XCTAssertEqual(reply.data?["ok"]?.boolValue, true)
+        XCTAssertEqual(reply.data?["model"]?.stringValue, EndpointConfig.defaultModel)
     }
 }

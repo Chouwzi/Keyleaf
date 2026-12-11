@@ -578,3 +578,384 @@ fn wav_recorder_integrates_with_authenticated_loopback_range_server() {
     server.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+type MockWasapiRuntime = DesktopAppRuntime<
+    KeychainSecretStore<InMemoryOsSecretStore>,
+    WindowsWasapiPort<MockWasapiBackend>,
+    RecordingMainWindowEmitter,
+>;
+
+fn open_mock_wasapi_runtime(
+    db_path: &std::path::Path,
+    wasapi: MockWasapiBackend,
+) -> MockWasapiRuntime {
+    let router = HostLinkRouter::new(
+        StorageSyncEngine::open(db_path).expect("sqlite"),
+        CredentialVault::new(KeychainSecretStore::new(InMemoryOsSecretStore::new())),
+        WindowsWasapiPort::new(wasapi),
+    );
+    DesktopAppRuntime::new(router, RecordingMainWindowEmitter::new())
+}
+
+fn dispatch_main_op(runtime: &mut MockWasapiRuntime, intent_id: &str, op: IntentOp) -> Value {
+    let raw = serde_json::to_string(&IntentRequest::new(intent_id, op)).unwrap();
+    let reply = runtime.handle_host_intent(MAIN_WINDOW_LABEL, &raw);
+    match parse_and_validate_frame(&reply).unwrap() {
+        HostLinkFrame::IntentRes(res) => {
+            assert!(res.is_ok(), "intent {intent_id} failed: {reply}");
+            res.data().cloned().unwrap_or(Value::Null)
+        }
+        _ => panic!("expected IntentRes"),
+    }
+}
+
+fn create_course_and_start_lecture(
+    runtime: &mut MockWasapiRuntime,
+    prefix: &str,
+    course_title: &str,
+    lecture_title: &str,
+) -> String {
+    let course_data = dispatch_main_op(
+        runtime,
+        &format!("{prefix}_course"),
+        IntentOp::NotebookSaveCourse(SaveCoursePayload {
+            id: None,
+            title: course_title.to_string(),
+            color_hex: "#2563EB".to_string(),
+            glossary_hint: None,
+        }),
+    );
+    let course_id = course_data["courseId"].as_str().unwrap().to_string();
+    let start_data = dispatch_main_op(
+        runtime,
+        &format!("{prefix}_start"),
+        IntentOp::CaptureStart(CaptureStartPayload {
+            course_id,
+            title: Some(Some(lecture_title.to_string())),
+            source_id: Some(Some("mic_default".to_string())),
+        }),
+    );
+    start_data["lectureId"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn desktop_resume_lecture_appends_wav_and_continues_elapsed_ms_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use desktop_core::TelemetryFrame;
+    use desktop_core::host_link::{LectureIdPayload, LectureStatus};
+
+    let root = std::env::temp_dir().join(format!("keyleaf_int_resume_wav_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let paths = desktop_shell::DesktopDataPaths::from_data_dir(&root).expect("paths");
+    paths.ensure_initialized().expect("init paths");
+
+    let mut wasapi = MockWasapiBackend::new(Vec::new());
+    // Session 1: 1.0s of 48 kHz stereo audio -> 16_000 mono 16 kHz samples (32_000 data bytes)
+    wasapi.push_raw_frame(PcmFrame {
+        samples: vec![0.25; 48_000 * 2],
+        sample_rate_hz: 48_000,
+        channels: 2,
+        timestamp_ms: 1_000,
+    });
+
+    let mut runtime = open_mock_wasapi_runtime(&paths.db_path, wasapi);
+    let lecture_id =
+        create_course_and_start_lecture(&mut runtime, "op_res", "Signals", "Fourier Analysis");
+    let wav_filename = format!("{lecture_id}.wav");
+
+    // Attach WAV recorder for session 1 via open_or_create
+    let rec1 = desktop_shell::WavFileRecorder::open_or_create(&paths.audio_dir, &wav_filename)
+        .expect("create wav session 1");
+    runtime
+        .router_mut()
+        .pcm_input_mut()
+        .set_wav_recorder(Some(rec1));
+
+    let t1 = runtime
+        .poll_and_emit_capture_telemetry()
+        .expect("poll s1")
+        .expect("telemetry s1");
+    match t1 {
+        TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 1_000),
+        _ => panic!("expected capture telemetry"),
+    }
+
+    dispatch_main_op(
+        &mut runtime,
+        "op_res_stop_1",
+        IntentOp::CaptureStop(LectureIdPayload {
+            lecture_id: lecture_id.clone(),
+        }),
+    );
+
+    let sum1 = runtime
+        .router_mut()
+        .pcm_input_mut()
+        .take_wav_recorder()
+        .expect("recorder s1")
+        .finalize()
+        .expect("finalize s1");
+    assert_eq!(sum1.sample_count, 16_000);
+    assert_eq!(sum1.data_bytes, 32_000);
+
+    // Session 2: reopen SAME lecture via capture.resume while Idle and append 0.5s of audio
+    runtime
+        .router_mut()
+        .pcm_input_mut()
+        .backend_mut()
+        .push_raw_frame(PcmFrame {
+            samples: vec![-0.25; 24_000 * 2],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            timestamp_ms: 500,
+        });
+
+    dispatch_main_op(
+        &mut runtime,
+        "op_res_resume",
+        IntentOp::CaptureResume(LectureIdPayload {
+            lecture_id: lecture_id.clone(),
+        }),
+    );
+    assert_eq!(runtime.tray_menu().state, TrayState::Recording);
+
+    let rec2 = desktop_shell::WavFileRecorder::open_or_create(&paths.audio_dir, &wav_filename)
+        .expect("reopen wav session 2");
+    assert_eq!(rec2.data_bytes(), 32_000);
+    runtime
+        .router_mut()
+        .pcm_input_mut()
+        .set_wav_recorder(Some(rec2));
+
+    let t2 = runtime
+        .poll_and_emit_capture_telemetry()
+        .expect("poll s2")
+        .expect("telemetry s2");
+    match t2 {
+        TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 1_500),
+        _ => panic!("expected capture telemetry"),
+    }
+
+    dispatch_main_op(
+        &mut runtime,
+        "op_res_stop_2",
+        IntentOp::CaptureStop(LectureIdPayload {
+            lecture_id: lecture_id.clone(),
+        }),
+    );
+
+    let sum2 = runtime
+        .router_mut()
+        .pcm_input_mut()
+        .take_wav_recorder()
+        .expect("recorder s2")
+        .finalize()
+        .expect("finalize s2");
+    assert_eq!(sum2.sample_count, 24_000);
+    assert_eq!(sum2.data_bytes, 48_000);
+    assert_eq!(sum2.total_bytes, 48_044);
+
+    let (stored, _) = runtime
+        .router()
+        .storage()
+        .get_lecture(&lecture_id)
+        .expect("get lecture")
+        .expect("lecture exists");
+    assert_eq!(stored.status, LectureStatus::Completed);
+    assert_eq!(stored.duration_ms, 1_500);
+    assert!(stored.ended_at.is_some());
+
+    // Combined WAV is cleanly streamable over LoopbackAudioServer
+    let server = desktop_shell::LoopbackAudioServer::start(&paths.audio_dir).expect("start server");
+    let req_path = server.path_for_file(&wav_filename).expect("path");
+    let mut stream = TcpStream::connect(server.addr()).expect("connect");
+    let req = format!(
+        "HEAD {req_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        server.port()
+    );
+    stream.write_all(req.as_bytes()).expect("send");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).expect("read");
+    let headers = std::str::from_utf8(&resp).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Length: 48044\r\n"));
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn desktop_crash_recovery_syncs_wav_duration_floor_on_resume() {
+    use desktop_core::TelemetryFrame;
+    use desktop_core::host_link::{LectureIdPayload, LectureStatus};
+
+    let root = std::env::temp_dir().join(format!("keyleaf_int_crash_floor_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let paths = desktop_shell::DesktopDataPaths::from_data_dir(&root).expect("paths");
+    paths.ensure_initialized().expect("init paths");
+
+    // 1. Seed a session left in RECORDING with stale SQLite duration_ms = 0 and a crashed WAV on disk
+    let lecture_id = {
+        let mut runtime =
+            open_mock_wasapi_runtime(&paths.db_path, MockWasapiBackend::new(Vec::new()));
+        let lid = create_course_and_start_lecture(
+            &mut runtime,
+            "op_crash",
+            "Operating Systems",
+            "Crash Recovery",
+        );
+
+        // Write 2.0s (32_000 samples = 64_000 bytes) to WAV, then corrupt header back to 0 + add 1 stray byte
+        let wav_filename = format!("{lid}.wav");
+        let mut rec =
+            desktop_shell::WavFileRecorder::open_or_create(&paths.audio_dir, &wav_filename)
+                .expect("create wav");
+        rec.append_pcm16_samples(&vec![42_i16; 32_000])
+            .expect("write 2s");
+        let wav_path = rec.finalize().expect("finalize").path;
+        let mut bytes = fs::read(&wav_path).expect("read wav");
+        bytes[4..8].copy_from_slice(&36u32.to_le_bytes());
+        bytes[40..44].copy_from_slice(&0u32.to_le_bytes());
+        bytes.push(0xFF);
+        fs::write(&wav_path, bytes).expect("simulate torn crashed wav");
+        lid
+    };
+
+    // 2. Restart runtime: stale RECORDING row becomes PAUSED automatically
+    let mut wasapi = MockWasapiBackend::new(Vec::new());
+    wasapi.push_raw_frame(PcmFrame {
+        samples: vec![0.25; 24_000 * 2], // 0.5s at 48 kHz stereo -> 8_000 samples at 16 kHz mono
+        sample_rate_hz: 48_000,
+        channels: 2,
+        timestamp_ms: 500,
+    });
+    let mut runtime = open_mock_wasapi_runtime(&paths.db_path, wasapi);
+
+    let (recovered_row, _) = runtime
+        .router()
+        .storage()
+        .get_lecture(&lecture_id)
+        .unwrap()
+        .expect("lecture exists");
+    assert_eq!(recovered_row.status, LectureStatus::Paused);
+    assert_eq!(recovered_row.duration_ms, 0);
+
+    // 3. Resume lecture, reopen crashed WAV via open_or_create, and sync floor (mirroring main.rs)
+    dispatch_main_op(
+        &mut runtime,
+        "op_crash_resume",
+        IntentOp::CaptureResume(LectureIdPayload {
+            lecture_id: lecture_id.clone(),
+        }),
+    );
+
+    let wav_filename = format!("{lecture_id}.wav");
+    let rec2 = desktop_shell::WavFileRecorder::open_or_create(&paths.audio_dir, &wav_filename)
+        .expect("recover wav on resume");
+    assert_eq!(rec2.data_bytes(), 64_000);
+    assert_eq!(rec2.duration_ms(), 2_000);
+
+    let recovered_ms = rec2.duration_ms();
+    runtime.emitter_mut().drain();
+    let raised = {
+        let router_mut = runtime.router_mut();
+        let raised = router_mut.sync_capture_elapsed_floor(&lecture_id, recovered_ms);
+        router_mut.pcm_input_mut().set_wav_recorder(Some(rec2));
+        raised
+    };
+    assert!(raised);
+    runtime
+        .emit_capture_and_notebook_resets()
+        .expect("emit refreshed capture/notebook resets");
+    let emitted = runtime.emitter_mut().drain();
+    assert_eq!(emitted.len(), 3);
+    assert!(emitted.iter().all(|f| f.target_window == MAIN_WINDOW_LABEL));
+    assert!(emitted[1].frame_json.contains("\"durationMs\":2000"));
+    assert!(emitted[2].frame_json.contains("\"elapsedMs\":2000"));
+
+    match runtime.router().build_capture_telemetry() {
+        TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 2_000),
+        _ => panic!("expected capture telemetry"),
+    }
+
+    let t = runtime
+        .poll_and_emit_capture_telemetry()
+        .expect("poll")
+        .expect("telemetry");
+    match t {
+        TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 2_500),
+        _ => panic!("expected capture telemetry"),
+    }
+
+    dispatch_main_op(
+        &mut runtime,
+        "op_crash_stop",
+        IntentOp::CaptureStop(LectureIdPayload {
+            lecture_id: lecture_id.clone(),
+        }),
+    );
+
+    let sum = runtime
+        .router_mut()
+        .pcm_input_mut()
+        .take_wav_recorder()
+        .expect("recorder")
+        .finalize()
+        .expect("finalize");
+    assert_eq!(sum.sample_count, 40_000);
+    assert_eq!(sum.data_bytes, 80_000);
+    assert_eq!(sum.duration_ms, 2_500);
+
+    let (final_row, _) = runtime
+        .router()
+        .storage()
+        .get_lecture(&lecture_id)
+        .unwrap()
+        .expect("final lecture");
+    assert_eq!(final_row.status, LectureStatus::Completed);
+    assert_eq!(final_row.duration_ms, 2_500);
+
+    // 4. Idle Finish after crash: sync on-disk WAV duration before CaptureStop
+    let idle_lid =
+        create_course_and_start_lecture(&mut runtime, "op_idle_c", "Networks", "Idle Finish");
+    let idle_wav = format!("{idle_lid}.wav");
+    let mut idle_rec = desktop_shell::WavFileRecorder::open_or_create(&paths.audio_dir, &idle_wav)
+        .expect("create idle wav");
+    idle_rec
+        .append_pcm16_samples(&vec![24_i16; 24_000])
+        .expect("write 1.5s");
+    let _ = idle_rec.finalize().expect("finalize idle wav");
+    drop(runtime);
+
+    let mut restarted =
+        open_mock_wasapi_runtime(&paths.db_path, MockWasapiBackend::new(Vec::new()));
+    let recovered_idle_ms =
+        desktop_shell::WavFileRecorder::recover_existing_duration_ms(&paths.audio_dir, &idle_wav)
+            .expect("recover idle wav")
+            .expect("wav exists");
+    assert_eq!(recovered_idle_ms, 1_500);
+    assert!(
+        restarted
+            .router_mut()
+            .sync_idle_lecture_duration_floor(&idle_lid, recovered_idle_ms)
+    );
+    dispatch_main_op(
+        &mut restarted,
+        "op_idle_stop",
+        IntentOp::CaptureStop(LectureIdPayload {
+            lecture_id: idle_lid.clone(),
+        }),
+    );
+    let (finished_idle, _) = restarted
+        .router()
+        .storage()
+        .get_lecture(&idle_lid)
+        .unwrap()
+        .expect("finished idle lecture");
+    assert_eq!(finished_idle.status, LectureStatus::Completed);
+    assert_eq!(finished_idle.duration_ms, 1_500);
+
+    let _ = fs::remove_dir_all(&root);
+}
