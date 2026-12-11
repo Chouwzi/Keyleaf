@@ -1,3 +1,4 @@
+import { constantTimeEqual } from './auth';
 import { SERVER_REBALANCE_THRESHOLD } from './fractionalIndex';
 import {
   resolveDefaultModelIds,
@@ -7,6 +8,7 @@ import {
   type PatchModelInput,
 } from './modelCatalog';
 import type { InMemorySyncStorageBackend } from './opLogSync';
+import { needsMonthlyQuotaRollover } from './rateLimit';
 import {
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
@@ -72,7 +74,7 @@ export const DEFAULT_SYSTEM_FEATURES: SystemFeaturesConfig = {
 
 export function createDefaultSystemConfig(nowMs: number = 1765450000000): SystemConfigRecord {
   return {
-    corsAllowedOrigins: ['https://app.keyleaf.dev', 'http://127.0.0.1:5173'],
+    corsAllowedOrigins: ['https://app.keyleaf.dev'],
     allowedUpstreamHosts: [...DEFAULT_ALLOWED_UPSTREAM_HOSTS],
     rateLimits: { ...DEFAULT_RATE_LIMITS },
     defaultUserQuotas: { ...DEFAULT_USER_QUOTAS },
@@ -204,6 +206,31 @@ export interface PatchSystemConfigInput {
   features?: Partial<SystemFeaturesConfig>;
 }
 
+export interface RefreshTokenRecord {
+  jti: string;
+  userId: string;
+  familyId: string;
+  tokenHash: string;
+  expiresAt: number;
+  revokedAt?: number | null;
+  replacedByJti?: string | null;
+  createdAt: number;
+}
+
+export interface RotateRefreshTokenParams {
+  jti: string;
+  userId: string;
+  tokenHash: string;
+  nextJti: string;
+  nextTokenHash: string;
+  nextExpiresAt: number;
+  nowMs: number;
+}
+
+export type RotateRefreshTokenResult =
+  | { ok: true; familyId: string }
+  | { ok: false; reason: 'NOT_FOUND' | 'REUSED' | 'EXPIRED' | 'REVOKED' };
+
 export interface ControlPlaneStore {
   // Models Catalog (Issue #78)
   listModels(): Promise<AdminModelRecord[]>;
@@ -239,10 +266,27 @@ export interface ControlPlaneStore {
     scope: 'requests' | 'tokens' | 'all',
   ): Promise<{ user: AdminUserRecord; resetAt: number }>;
   deleteUser(id: string): Promise<{ deletedLectureIds: string[]; audioKeys: string[] }>;
+  countActiveAdmins(): Promise<number>;
+  rolloverUserQuotaIfDue(userId: string, nowMs: number): Promise<StoredUserRecord | null>;
+  reserveSynthesisRequest(userId: string, nowMs: number): Promise<void>;
+  refundSynthesisRequest(userId: string, nowMs: number): Promise<void>;
   recordUserUsage(
     userId: string,
     delta: { requests: number; tokens: number; nowMs: number },
   ): Promise<void>;
+
+  // Persistent Refresh Token Families (HIGH-05)
+  storeRefreshToken(record: RefreshTokenRecord): Promise<void>;
+  consumeAndRotateRefreshToken(
+    params: RotateRefreshTokenParams,
+  ): Promise<RotateRefreshTokenResult>;
+  revokeRefreshToken(params: {
+    jti?: string;
+    userId: string;
+    familyId?: string;
+    nowMs: number;
+  }): Promise<number>;
+  revokeAllUserRefreshTokens(userId: string, nowMs: number): Promise<number>;
 
   // Content & Audio Metadata
   listCourses(query: ListCoursesQuery): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }>;
@@ -260,6 +304,7 @@ export interface ControlPlaneStore {
     audioOnly: boolean,
   ): Promise<{ audioKey: string | null }>;
   upsertAudioObject(record: AudioObjectRecord): Promise<void>;
+  getAudioObject(userId: string, lectureId: string): Promise<AudioObjectRecord | null>;
   deleteAudioObject(userId: string, lectureId: string): Promise<AudioObjectRecord | null>;
   deleteAudioObjectByKey(r2Key: string): Promise<AudioObjectRecord | null>;
   listAudioObjects(): Promise<AudioObjectRecord[]>;
@@ -294,6 +339,7 @@ export interface ControlPlaneStore {
     windowMs: number,
     nowMs: number,
   ): Promise<{ count: number; windowStartMs: number }>;
+  pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number>;
 }
 
 export function buildPagination(total: number, page: number, pageSize: number): PaginationMeta {
@@ -337,6 +383,56 @@ export function isNearQuota(user: AdminUserRecord): boolean {
   return reqPct >= 0.8 || tokPct >= 0.8 || storPct >= 0.8;
 }
 
+export function filterAndSortAdminUsers(
+  all: readonly AdminUserRecord[],
+  query: ListUsersQuery,
+): ListUsersResult {
+  const summary = {
+    totalUsers: all.length,
+    activeUsers: all.filter((u) => u.status === 'active').length,
+    suspendedUsers: all.filter((u) => u.status === 'suspended').length,
+    adminUsers: all.filter((u) => u.role === 'admin').length,
+    nearQuotaCount: all.filter((u) => isNearQuota(u)).length,
+  };
+
+  const search = query.search?.trim().toLowerCase() ?? '';
+  const filtered = all.filter((u) => {
+    if (query.role && u.role !== query.role) return false;
+    if (query.status && u.status !== query.status) return false;
+    if (query.mode && u.accessMode !== query.mode) return false;
+    if (search) {
+      const hay = `${u.email} ${u.displayName} ${u.id}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  const dir = query.order === 'asc' ? 1 : -1;
+  filtered.sort((a, b) => {
+    switch (query.sort) {
+      case 'email':
+        return dir * a.email.localeCompare(b.email);
+      case 'lastActiveAt':
+        return dir * ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0));
+      case 'requests':
+        return dir * (a.usage.monthlyRequestsUsed - b.usage.monthlyRequestsUsed);
+      case 'tokens':
+        return dir * (a.usage.monthlyTokensUsed - b.usage.monthlyTokensUsed);
+      case 'storage':
+        return dir * (a.usage.r2StorageUsedBytes - b.usage.r2StorageUsedBytes);
+      default:
+        return dir * (a.createdAt - b.createdAt);
+    }
+  });
+
+  const paged = paginateArray(filtered, query.page, query.pageSize);
+  return {
+    items: paged.items,
+    pagination: paged.pagination,
+    summary,
+  };
+}
+
 function formatUtcDayBucket(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
@@ -345,11 +441,87 @@ function formatUtcHourBucket(ms: number): string {
   return `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
 }
 
-function computeDeltaPct(current: number, previous: number): number {
+export function computeDeltaPct(current: number, previous: number): number {
   if (previous <= 0) {
     return current > 0 ? 100 : 0;
   }
   return Math.round(((current - previous) / previous) * 1000) / 10;
+}
+
+export function buildOverviewAlerts(params: {
+  orphanR2Count: number;
+  nearQuotaCount: number;
+  needsRebalanceCount: number;
+  providerStatus: readonly ProviderStatusSummary[];
+}): AdminOverviewAlert[] {
+  const recentAlerts: AdminOverviewAlert[] = [];
+  if (params.orphanR2Count > 0) {
+    recentAlerts.push({
+      id: 'alert-orphan-audio',
+      severity: 'warning',
+      title: `${params.orphanR2Count} unlinked audio file(s) detected`,
+      detail: 'Run an orphan storage scan and cleanup to reclaim cloud audio space.',
+      route: '/content',
+    });
+  }
+  if (params.nearQuotaCount > 0) {
+    recentAlerts.push({
+      id: 'alert-near-quota',
+      severity: 'warning',
+      title: `${params.nearQuotaCount} account(s) near monthly usage limit`,
+      detail: 'Review user quotas or reset monthly allowance if needed.',
+      route: '/users',
+    });
+  }
+  if (params.needsRebalanceCount > 0) {
+    recentAlerts.push({
+      id: 'alert-rebalance',
+      severity: 'info',
+      title: `${params.needsRebalanceCount} lecture(s) ready for order rebalance`,
+      detail: 'Compact deep note ordering keys from the Content view.',
+      route: '/content',
+    });
+  }
+  const unconfiguredProviders = params.providerStatus.filter(
+    (p) => !p.secretConfigured && p.enabledModelCount > 0,
+  );
+  if (unconfiguredProviders.length > 0) {
+    recentAlerts.push({
+      id: 'alert-provider-keys',
+      severity: 'danger',
+      title: `Provider secret missing for ${unconfiguredProviders.map((p) => p.displayName).join(', ')}`,
+      detail: 'Provision the provider secret in Cloudflare Workers before enabling hosted synthesis.',
+      route: '/system',
+    });
+  }
+  return recentAlerts;
+}
+
+export type ModelUsageRow = AdminOverviewResponse['series']['usageByModel'][number];
+
+export function initEnabledModelUsageMap(models: readonly AdminModelRecord[]): Map<string, ModelUsageRow> {
+  const byModelMap = new Map<string, ModelUsageRow>();
+  for (const m of models) {
+    if (m.enabled) {
+      byModelMap.set(m.id, {
+        modelId: m.id,
+        displayName: m.displayName,
+        provider: m.provider,
+        requests: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+      });
+    }
+  }
+  return byModelMap;
+}
+
+export function sortUsageByModel(byModelMap: ReadonlyMap<string, ModelUsageRow>): ModelUsageRow[] {
+  return [...byModelMap.values()].sort(
+    (a, b) => b.requests - a.requests || b.estimatedCostUsd - a.estimatedCostUsd,
+  );
 }
 
 function computeP95(values: readonly number[]): number {
@@ -585,34 +757,7 @@ export function computeOverviewAnalytics(params: {
 
   // Usage by model
   const modelMeta = new Map(models.map((m) => [m.id, m]));
-  const byModelMap = new Map<
-    string,
-    {
-      modelId: string;
-      displayName: string;
-      provider: string;
-      requests: number;
-      inputTokens: number;
-      outputTokens: number;
-      totalTokens: number;
-      estimatedCostUsd: number;
-    }
-  >();
-
-  for (const m of models) {
-    if (m.enabled) {
-      byModelMap.set(m.id, {
-        modelId: m.id,
-        displayName: m.displayName,
-        provider: m.provider,
-        requests: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        estimatedCostUsd: 0,
-      });
-    }
-  }
+  const byModelMap = initEnabledModelUsageMap(models);
 
   for (const ev of currentAiEvents) {
     const existing = byModelMap.get(ev.modelId) ?? {
@@ -634,9 +779,7 @@ export function computeOverviewAnalytics(params: {
     byModelMap.set(ev.modelId, existing);
   }
 
-  const usageByModel = [...byModelMap.values()].sort(
-    (a, b) => b.requests - a.requests || b.estimatedCostUsd - a.estimatedCostUsd,
-  );
+  const usageByModel = sortUsageByModel(byModelMap);
 
   // Mode share
   let hostedUsers = 0;
@@ -659,47 +802,12 @@ export function computeOverviewAnalytics(params: {
   const { defaultFastModelId, defaultDeepModelId } = resolveDefaultModelIds(models);
   const enabledModelCount = models.filter((m) => m.enabled).length;
 
-  // Actionable operational alerts
-  const recentAlerts: AdminOverviewAlert[] = [];
-  if (orphanR2Count > 0) {
-    recentAlerts.push({
-      id: 'alert-orphan-audio',
-      severity: 'warning',
-      title: `${orphanR2Count} unlinked audio file(s) detected`,
-      detail: 'Run an orphan storage scan and cleanup to reclaim cloud audio space.',
-      route: '/content',
-    });
-  }
-  const nearQuotaUsers = users.filter((u) => isNearQuota(u));
-  if (nearQuotaUsers.length > 0) {
-    recentAlerts.push({
-      id: 'alert-near-quota',
-      severity: 'warning',
-      title: `${nearQuotaUsers.length} account(s) near monthly usage limit`,
-      detail: 'Review user quotas or reset monthly allowance if needed.',
-      route: '/users',
-    });
-  }
-  const needsRebalanceLectures = lectures.filter((l) => l.deletedAt === null && l.needsRebalance);
-  if (needsRebalanceLectures.length > 0) {
-    recentAlerts.push({
-      id: 'alert-rebalance',
-      severity: 'info',
-      title: `${needsRebalanceLectures.length} lecture(s) ready for order rebalance`,
-      detail: 'Compact deep note ordering keys from the Content view.',
-      route: '/content',
-    });
-  }
-  const unconfiguredProviders = providerStatus.filter((p) => !p.secretConfigured && p.enabledModelCount > 0);
-  if (unconfiguredProviders.length > 0) {
-    recentAlerts.push({
-      id: 'alert-provider-keys',
-      severity: 'danger',
-      title: `Provider secret missing for ${unconfiguredProviders.map((p) => p.displayName).join(', ')}`,
-      detail: 'Provision the provider secret in Cloudflare Workers before enabling hosted synthesis.',
-      route: '/system',
-    });
-  }
+  const recentAlerts = buildOverviewAlerts({
+    orphanR2Count,
+    nearQuotaCount: users.filter((u) => isNearQuota(u)).length,
+    needsRebalanceCount: lectures.filter((l) => l.deletedAt === null && l.needsRebalance).length,
+    providerStatus,
+  });
 
   return {
     range,
@@ -763,7 +871,11 @@ export class InMemoryAdminStore implements ControlPlaneStore {
   private readonly usageEvents: UsageEventRecord[] = [];
   private readonly auditLogs: AdminAuditLogRow[] = [];
   private readonly errorLogs: ServerErrorLogRow[] = [];
-  private readonly rateBuckets = new Map<string, { windowStartMs: number; count: number }>();
+  private readonly rateBuckets = new Map<
+    string,
+    { windowStartMs: number; count: number; updatedAt: number; expiresAt: number }
+  >();
+  private readonly refreshTokens = new Map<string, RefreshTokenRecord>();
   private systemConfig: SystemConfigRecord;
   private nextUsageId = 1;
   private nextAuditId = 1;
@@ -968,50 +1080,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
 
   async listUsers(query: ListUsersQuery): Promise<ListUsersResult> {
     const all = [...this.users.values()].map((u) => this.toAdminUser(u));
-    const summary = {
-      totalUsers: all.length,
-      activeUsers: all.filter((u) => u.status === 'active').length,
-      suspendedUsers: all.filter((u) => u.status === 'suspended').length,
-      adminUsers: all.filter((u) => u.role === 'admin').length,
-      nearQuotaCount: all.filter((u) => isNearQuota(u)).length,
-    };
-
-    const search = query.search?.trim().toLowerCase() ?? '';
-    let filtered = all.filter((u) => {
-      if (query.role && u.role !== query.role) return false;
-      if (query.status && u.status !== query.status) return false;
-      if (query.mode && u.accessMode !== query.mode) return false;
-      if (search) {
-        const hay = `${u.email} ${u.displayName} ${u.id}`.toLowerCase();
-        if (!hay.includes(search)) return false;
-      }
-      return true;
-    });
-
-    const dir = query.order === 'asc' ? 1 : -1;
-    filtered.sort((a, b) => {
-      switch (query.sort) {
-        case 'email':
-          return dir * a.email.localeCompare(b.email);
-        case 'lastActiveAt':
-          return dir * ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0));
-        case 'requests':
-          return dir * (a.usage.monthlyRequestsUsed - b.usage.monthlyRequestsUsed);
-        case 'tokens':
-          return dir * (a.usage.monthlyTokensUsed - b.usage.monthlyTokensUsed);
-        case 'storage':
-          return dir * (a.usage.r2StorageUsedBytes - b.usage.r2StorageUsedBytes);
-        default:
-          return dir * (a.createdAt - b.createdAt);
-      }
-    });
-
-    const paged = paginateArray(filtered, query.page, query.pageSize);
-    return {
-      items: paged.items,
-      pagination: paged.pagination,
-      summary,
-    };
+    return filterAndSortAdminUsers(all, query);
   }
 
   async getStoredUserById(id: string): Promise<StoredUserRecord | null> {
@@ -1110,10 +1179,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     const uid = input.id.toLowerCase();
     const existing = this.users.get(uid);
     if (existing) {
-      if (input.role === 'admin' && existing.role !== 'admin') {
-        existing.role = 'admin';
-        existing.updatedAt = this.clock();
-      }
+      // Existing DB role is authoritative once hydrated; never override explicit admin demotions.
       return { ...existing };
     }
     const email = input.email ? normalizeEmail(input.email) : `${uid}@keyleaf.local`;
@@ -1183,6 +1249,9 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       throw new CloudApiError(404, 'USER_NOT_FOUND');
     }
     this.users.delete(uid);
+    for (const [jti, tok] of this.refreshTokens.entries()) {
+      if (tok.userId === uid) this.refreshTokens.delete(jti);
+    }
     const deletedLectureIds = this.syncBackend?.deleteUserData(uid).deletedLectureIds ?? [];
     const audioKeys: string[] = [];
     for (const [k, obj] of this.audioObjects.entries()) {
@@ -1192,6 +1261,58 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       }
     }
     return { deletedLectureIds, audioKeys };
+  }
+
+  async countActiveAdmins(): Promise<number> {
+    let count = 0;
+    for (const u of this.users.values()) {
+      if (u.role === 'admin' && u.status === 'active') count += 1;
+    }
+    return count;
+  }
+
+  async rolloverUserQuotaIfDue(userId: string, nowMs: number): Promise<StoredUserRecord | null> {
+    const existing = this.users.get(userId.toLowerCase());
+    if (!existing) return null;
+    if (needsMonthlyQuotaRollover(existing, nowMs)) {
+      existing.monthlyRequestsUsed = 0;
+      existing.monthlyTokensUsed = 0;
+      existing.quotaResetAt = nowMs;
+      existing.updatedAt = nowMs;
+    }
+    return { ...existing };
+  }
+
+  async reserveSynthesisRequest(userId: string, nowMs: number): Promise<void> {
+    const existing = this.users.get(userId.toLowerCase());
+    if (!existing) {
+      throw new CloudApiError(401, 'AUTH_REQUIRED');
+    }
+    if (existing.status === 'suspended') {
+      throw new CloudApiError(403, 'USER_SUSPENDED');
+    }
+    if (needsMonthlyQuotaRollover(existing, nowMs)) {
+      existing.monthlyRequestsUsed = 0;
+      existing.monthlyTokensUsed = 0;
+      existing.quotaResetAt = nowMs;
+    }
+    if (
+      (existing.monthlyRequestLimit >= 0 &&
+        existing.monthlyRequestsUsed >= existing.monthlyRequestLimit) ||
+      (existing.monthlyTokenLimit >= 0 && existing.monthlyTokensUsed >= existing.monthlyTokenLimit)
+    ) {
+      throw new CloudApiError(429, 'QUOTA_EXCEEDED');
+    }
+    existing.monthlyRequestsUsed += 1;
+    existing.lastActiveAt = nowMs;
+    existing.updatedAt = nowMs;
+  }
+
+  async refundSynthesisRequest(userId: string, nowMs: number): Promise<void> {
+    const existing = this.users.get(userId.toLowerCase());
+    if (!existing) return;
+    existing.monthlyRequestsUsed = Math.max(0, existing.monthlyRequestsUsed - 1);
+    existing.updatedAt = nowMs;
   }
 
   async recordUserUsage(
@@ -1204,6 +1325,93 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     existing.monthlyTokensUsed += Math.max(0, Math.floor(delta.tokens));
     existing.lastActiveAt = delta.nowMs;
     existing.updatedAt = delta.nowMs;
+  }
+
+  async storeRefreshToken(record: RefreshTokenRecord): Promise<void> {
+    this.refreshTokens.set(record.jti, {
+      ...record,
+      userId: record.userId.toLowerCase(),
+      revokedAt: record.revokedAt ?? null,
+      replacedByJti: record.replacedByJti ?? null,
+    });
+  }
+
+  async consumeAndRotateRefreshToken(
+    params: RotateRefreshTokenParams,
+  ): Promise<RotateRefreshTokenResult> {
+    const uid = params.userId.toLowerCase();
+    const current = this.refreshTokens.get(params.jti);
+    if (!current || current.userId !== uid || !constantTimeEqual(current.tokenHash, params.tokenHash)) {
+      return { ok: false, reason: 'NOT_FOUND' };
+    }
+    if (current.revokedAt !== null && current.revokedAt !== undefined) {
+      if (current.replacedByJti) {
+        // Reuse detected: revoke the entire token family immediately.
+        for (const tok of this.refreshTokens.values()) {
+          if (tok.familyId === current.familyId && (tok.revokedAt === null || tok.revokedAt === undefined)) {
+            tok.revokedAt = params.nowMs;
+          }
+        }
+        return { ok: false, reason: 'REUSED' };
+      }
+      return { ok: false, reason: 'REVOKED' };
+    }
+    if (current.expiresAt <= params.nowMs) {
+      current.revokedAt = params.nowMs;
+      return { ok: false, reason: 'EXPIRED' };
+    }
+    current.revokedAt = params.nowMs;
+    current.replacedByJti = params.nextJti;
+    this.refreshTokens.set(params.nextJti, {
+      jti: params.nextJti,
+      userId: uid,
+      familyId: current.familyId,
+      tokenHash: params.nextTokenHash,
+      expiresAt: params.nextExpiresAt,
+      revokedAt: null,
+      replacedByJti: null,
+      createdAt: params.nowMs,
+    });
+    return { ok: true, familyId: current.familyId };
+  }
+
+  async revokeRefreshToken(params: {
+    jti?: string;
+    userId: string;
+    familyId?: string;
+    nowMs: number;
+  }): Promise<number> {
+    const uid = params.userId.toLowerCase();
+    let targetFamily = params.familyId;
+    if (!targetFamily && params.jti) {
+      const found = this.refreshTokens.get(params.jti);
+      if (found && found.userId === uid) {
+        targetFamily = found.familyId;
+      }
+    }
+    let count = 0;
+    for (const tok of this.refreshTokens.values()) {
+      if (tok.userId !== uid) continue;
+      if (targetFamily && tok.familyId !== targetFamily) continue;
+      if (!targetFamily && params.jti && tok.jti !== params.jti) continue;
+      if (tok.revokedAt === null || tok.revokedAt === undefined) {
+        tok.revokedAt = params.nowMs;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async revokeAllUserRefreshTokens(userId: string, nowMs: number): Promise<number> {
+    const uid = userId.toLowerCase();
+    let count = 0;
+    for (const tok of this.refreshTokens.values()) {
+      if (tok.userId === uid && (tok.revokedAt === null || tok.revokedAt === undefined)) {
+        tok.revokedAt = nowMs;
+        count += 1;
+      }
+    }
+    return count;
   }
 
   async listCourses(
@@ -1364,6 +1572,11 @@ export class InMemoryAdminStore implements ControlPlaneStore {
 
   async upsertAudioObject(record: AudioObjectRecord): Promise<void> {
     this.audioObjects.set(`${record.userId.toLowerCase()}:${record.lectureId}`, { ...record });
+  }
+
+  async getAudioObject(userId: string, lectureId: string): Promise<AudioObjectRecord | null> {
+    const found = this.audioObjects.get(`${userId.toLowerCase()}:${lectureId}`);
+    return found ? { ...found } : null;
   }
 
   async deleteAudioObject(userId: string, lectureId: string): Promise<AudioObjectRecord | null> {
@@ -1579,14 +1792,35 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     windowMs: number,
     nowMs: number,
   ): Promise<{ count: number; windowStartMs: number }> {
+    if (this.rateBuckets.size > 500) {
+      for (const [k, entry] of this.rateBuckets.entries()) {
+        if (entry.expiresAt <= nowMs) {
+          this.rateBuckets.delete(k);
+        }
+      }
+    }
     const windowStartMs = Math.floor(nowMs / windowMs) * windowMs;
+    const expiresAt = windowStartMs + windowMs;
     const existing = this.rateBuckets.get(bucketKey);
     if (!existing || existing.windowStartMs !== windowStartMs) {
-      this.rateBuckets.set(bucketKey, { windowStartMs, count: 1 });
+      this.rateBuckets.set(bucketKey, { windowStartMs, count: 1, updatedAt: nowMs, expiresAt });
       return { count: 1, windowStartMs };
     }
     existing.count += 1;
+    existing.updatedAt = nowMs;
+    existing.expiresAt = expiresAt;
     return { count: existing.count, windowStartMs };
+  }
+
+  async pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number> {
+    let removed = 0;
+    for (const [k, entry] of this.rateBuckets.entries()) {
+      if (entry.updatedAt < cutoffMs) {
+        this.rateBuckets.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 }
 

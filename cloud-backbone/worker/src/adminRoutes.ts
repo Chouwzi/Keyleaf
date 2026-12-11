@@ -73,9 +73,23 @@ function jsonResponse(body: unknown, status: number = 200): Response {
   });
 }
 
+const STRICT_NON_NEG_INT_REGEX = /^\d+$/;
+const VALID_USER_SORTS: ReadonlySet<NonNullable<ListUsersQuery['sort']>> = new Set([
+  'createdAt',
+  'lastActiveAt',
+  'requests',
+  'tokens',
+  'storage',
+  'email',
+]);
+const ORPHAN_CLEANUP_GRACE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes grace window against in-flight uploads
+
 function parsePaginationParams(url: URL): { page: number; pageSize: number } {
-  const pageRaw = url.searchParams.get('page') ?? '1';
-  const pageSizeRaw = url.searchParams.get('pageSize') ?? '25';
+  const pageRaw = (url.searchParams.get('page') ?? '1').trim();
+  const pageSizeRaw = (url.searchParams.get('pageSize') ?? '25').trim();
+  if (!STRICT_NON_NEG_INT_REGEX.test(pageRaw) || !STRICT_NON_NEG_INT_REGEX.test(pageSizeRaw)) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
   const page = Number.parseInt(pageRaw, 10);
   const pageSize = Number.parseInt(pageSizeRaw, 10);
   if (!Number.isSafeInteger(page) || page < 1) {
@@ -89,7 +103,11 @@ function parsePaginationParams(url: URL): { page: number; pageSize: number } {
 
 function parseOptionalIntParam(raw: string | null): number | undefined {
   if (raw === null || raw.trim() === '') return undefined;
-  const parsed = Number.parseInt(raw.trim(), 10);
+  const trimmed = raw.trim();
+  if (!STRICT_NON_NEG_INT_REGEX.test(trimmed)) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  const parsed = Number.parseInt(trimmed, 10);
   if (!Number.isSafeInteger(parsed) || parsed < 0) {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
@@ -563,6 +581,9 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       if (order && order !== 'asc' && order !== 'desc') {
         throw new CloudApiError(400, 'INVALID_REQUEST');
       }
+      if (sort && !VALID_USER_SORTS.has(sort as NonNullable<ListUsersQuery['sort']>)) {
+        throw new CloudApiError(400, 'INVALID_REQUEST');
+      }
 
       const result = await store.listUsers({
         search,
@@ -654,6 +675,23 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       return jsonResponse(result);
     }
 
+    if (segments.length === 2 && segments[1] === 'revoke-sessions') {
+      if (method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+      const target = await store.getAdminUserById(targetUid);
+      if (!target) throw new CloudApiError(404, 'USER_NOT_FOUND');
+      const revokedCount = await store.revokeAllUserRefreshTokens(targetUid, clock());
+      await audit(ctx, {
+        action: 'user.revoke_sessions',
+        targetType: 'user',
+        targetId: targetUid,
+        outcome: 'success',
+        summary: `Revoked ${revokedCount} active refresh session(s) for ${target.email}.`,
+        beforeState: null,
+        afterState: { revokedCount },
+      });
+      return jsonResponse({ revoked: true, userId: targetUid, revokedCount });
+    }
+
     if (segments.length === 1) {
       if (method === 'GET') {
         const detail = await store.getUserDetail(targetUid);
@@ -724,7 +762,31 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
           }
         }
 
+        // Prevent demoting or suspending the last remaining active administrator.
+        if (
+          before.role === 'admin' &&
+          before.status === 'active' &&
+          (patch.role === 'user' || patch.status === 'suspended')
+        ) {
+          const activeAdmins = await store.countActiveAdmins();
+          if (activeAdmins <= 1) {
+            await audit(ctx, {
+              action: 'user.update',
+              targetType: 'user',
+              targetId: targetUid,
+              outcome: 'denied',
+              summary: 'Blocked attempt to remove or pause the last active administrator.',
+              beforeState: { role: before.role, status: before.status },
+              afterState: { role: patch.role ?? before.role, status: patch.status ?? before.status },
+            });
+            throw new CloudApiError(400, 'LAST_ADMIN_BLOCKED');
+          }
+        }
+
         const updated = await store.updateUser(targetUid, patch);
+        if (patch.status === 'suspended') {
+          await store.revokeAllUserRefreshTokens(targetUid, clock());
+        }
         await audit(ctx, {
           action: 'user.update',
           targetType: 'user',
@@ -758,24 +820,48 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         }
         const before = await store.getAdminUserById(targetUid);
         if (!before) throw new CloudApiError(404, 'USER_NOT_FOUND');
+        if (before.role === 'admin' && before.status === 'active') {
+          const activeAdmins = await store.countActiveAdmins();
+          if (activeAdmins <= 1) {
+            await audit(ctx, {
+              action: 'user.delete',
+              targetType: 'user',
+              targetId: targetUid,
+              outcome: 'denied',
+              summary: 'Blocked attempt to delete the last active administrator.',
+              beforeState: { id: before.id, email: before.email, role: before.role },
+            });
+            throw new CloudApiError(400, 'LAST_ADMIN_BLOCKED');
+          }
+        }
         const purgeAudio = parseOptionalBoolParam(url.searchParams.get('purgeAudio')) ?? false;
         const { audioKeys } = await store.deleteUser(targetUid);
         let purgedAudioObjects = 0;
+        let r2Error: unknown = null;
         if (purgeAudio && bucket) {
-          for (const key of audioKeys) {
-            await bucket.delete(key);
-            purgedAudioObjects += 1;
+          try {
+            for (const key of audioKeys) {
+              await bucket.delete(key);
+              purgedAudioObjects += 1;
+            }
+          } catch (err) {
+            r2Error = err;
           }
         }
         await audit(ctx, {
           action: 'user.delete',
           targetType: 'user',
           targetId: targetUid,
-          outcome: 'success',
-          summary: `Deleted user ${before.email} (purged ${purgedAudioObjects} audio object(s)).`,
+          outcome: r2Error ? 'error' : 'success',
+          summary: r2Error
+            ? `Deleted user ${before.email} from database, but audio cleanup failed after ${purgedAudioObjects}/${audioKeys.length} object(s).`
+            : `Deleted user ${before.email} (purged ${purgedAudioObjects} audio object(s)).`,
           beforeState: { id: before.id, email: before.email, role: before.role },
-          afterState: null,
+          afterState: r2Error ? { purgedAudioObjects, remainingAudioObjects: audioKeys.length - purgedAudioObjects } : null,
         });
+        if (r2Error) {
+          throw r2Error;
+        }
         return jsonResponse({
           deleted: true,
           userId: targetUid,
@@ -815,23 +901,33 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     const { deletedLectures, audioKeys } = await store.deleteCourse(targetUserId, courseId);
     let deletedAudioObjects = 0;
     let freedBytes = 0;
+    let r2Error: unknown = null;
     if (bucket) {
-      for (const r2Key of audioKeys) {
-        const head = await bucket.head(r2Key);
-        if (head) freedBytes += head.size;
-        await bucket.delete(r2Key);
-        deletedAudioObjects += 1;
+      try {
+        for (const r2Key of audioKeys) {
+          const head = await bucket.head(r2Key);
+          if (head) freedBytes += head.size;
+          await bucket.delete(r2Key);
+          deletedAudioObjects += 1;
+        }
+      } catch (err) {
+        r2Error = err;
       }
     }
     await audit(ctx, {
       action: 'content.delete_course',
       targetType: 'course',
       targetId: `${targetUserId.toLowerCase()}:${courseId}`,
-      outcome: 'success',
-      summary: `Deleted course ${courseId} (${deletedLectures} lecture(s), ${deletedAudioObjects} audio file(s)).`,
+      outcome: r2Error ? 'error' : 'success',
+      summary: r2Error
+        ? `Deleted course ${courseId} (${deletedLectures} lecture(s)), but audio cleanup failed after ${deletedAudioObjects}/${audioKeys.length} file(s).`
+        : `Deleted course ${courseId} (${deletedLectures} lecture(s), ${deletedAudioObjects} audio file(s)).`,
       beforeState: { userId: targetUserId.toLowerCase(), courseId },
-      afterState: null,
+      afterState: r2Error ? { deletedAudioObjects, freedBytes } : null,
     });
+    if (r2Error) {
+      throw r2Error;
+    }
     return jsonResponse({
       deleted: true,
       deletedLectures,
@@ -904,22 +1000,32 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       const audioOnly = parseOptionalBoolParam(url.searchParams.get('audioOnly')) ?? false;
       const { audioKey } = await store.deleteLecture(targetUserId, lectureId, audioOnly);
       let freedBytes = 0;
+      let r2Error: unknown = null;
       if (audioKey && bucket) {
-        const head = await bucket.head(audioKey);
-        if (head) freedBytes = head.size;
-        await bucket.delete(audioKey);
+        try {
+          const head = await bucket.head(audioKey);
+          if (head) freedBytes = head.size;
+          await bucket.delete(audioKey);
+        } catch (err) {
+          r2Error = err;
+        }
       }
       await audit(ctx, {
         action: audioOnly ? 'content.delete_lecture_audio' : 'content.delete_lecture',
         targetType: 'lecture',
         targetId: `${targetUserId.toLowerCase()}:${lectureId}`,
-        outcome: 'success',
-        summary: audioOnly
-          ? `Deleted audio for lecture ${lectureId} (${freedBytes} bytes freed).`
-          : `Deleted lecture ${lectureId} (${freedBytes} bytes freed).`,
+        outcome: r2Error ? 'error' : 'success',
+        summary: r2Error
+          ? `Deleted database record for lecture ${lectureId}, but R2 audio removal failed.`
+          : audioOnly
+            ? `Deleted audio for lecture ${lectureId} (${freedBytes} bytes freed).`
+            : `Deleted lecture ${lectureId} (${freedBytes} bytes freed).`,
         beforeState: { userId: targetUserId.toLowerCase(), lectureId, audioOnly },
-        afterState: null,
+        afterState: r2Error ? { audioKey, freedBytes } : null,
       });
+      if (r2Error) {
+        throw r2Error;
+      }
       return jsonResponse({ deleted: true, audioOnly, freedBytes });
     }
 
@@ -991,10 +1097,17 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     ]);
     const dbKeySet = new Set(dbObjects.map((o) => o.r2Key));
 
+    const nowMs = clock();
     const orphanEntries: Array<{ key: string; size: number }> = [];
+    let skippedRecentCount = 0;
     for (const [r2Key, meta] of r2Keys.entries()) {
       if (dbKeySet.has(r2Key)) continue;
       if (requestedKeys && !requestedKeys.includes(r2Key)) continue;
+      // Enforce a 10-minute grace window so in-flight uploads between R2.put and D1 metadata write are never deleted.
+      if (nowMs - meta.uploadedAt < ORPHAN_CLEANUP_GRACE_WINDOW_MS) {
+        skippedRecentCount += 1;
+        continue;
+      }
       orphanEntries.push({ key: r2Key, size: meta.size });
     }
 
@@ -1016,7 +1129,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       summary: dryRun
         ? `Dry-run orphan scan found ${orphanEntries.length} unlinked object(s) (${freedBytes} bytes).`
         : `Removed ${deletedCount} orphan audio object(s), reclaiming ${freedBytes} bytes.`,
-      beforeState: { scannedCount: r2Keys.size, matchedCount: orphanEntries.length },
+      beforeState: { scannedCount: r2Keys.size, matchedCount: orphanEntries.length, skippedRecentCount },
       afterState: { dryRun, deletedCount, freedBytes },
     });
 
@@ -1024,6 +1137,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       dryRun,
       scannedCount: r2Keys.size,
       matchedKeys: orphanEntries.map((e) => e.key),
+      skippedRecentCount,
       deletedCount,
       freedBytes,
     });
@@ -1092,12 +1206,18 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         summary: 'Updated system configuration settings.',
         beforeState: {
           corsAllowedOrigins: before.corsAllowedOrigins,
+          allowedUpstreamHosts: before.allowedUpstreamHosts,
           rateLimits: before.rateLimits,
+          defaultUserQuotas: before.defaultUserQuotas,
+          uploadCaps: before.uploadCaps,
           features: before.features,
         },
         afterState: {
           corsAllowedOrigins: updated.corsAllowedOrigins,
+          allowedUpstreamHosts: updated.allowedUpstreamHosts,
           rateLimits: updated.rateLimits,
+          defaultUserQuotas: updated.defaultUserQuotas,
+          uploadCaps: updated.uploadCaps,
           features: updated.features,
         },
       });

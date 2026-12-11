@@ -12,11 +12,17 @@ import {
   VALID_BLOCK_STATUSES,
   VALID_BLOCK_TYPES,
   VALID_CALLOUT_KINDS,
+  VALID_CAPTURE_PACES,
+  VALID_FINAL_REVIEW_DEPTHS,
+  VALID_SUMMARY_STYLES,
   type BlockStatus,
   type BlockType,
   type CalloutKind,
+  type CapturePace,
   type CourseRecord,
+  type FinalReviewDepth,
   type NoteBlockRecord,
+  type NoteSummaryStyle,
   type StudioPreferences,
 } from './types';
 
@@ -257,6 +263,403 @@ export function validateOptionalBlockFields(payload: BlockFieldBag): SyncConflic
 
 const VALID_LECTURE_STATUSES: ReadonlySet<string> = new Set(['RECORDING', 'PAUSED', 'COMPLETED']);
 
+export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
+  summaryStyle: 'auto',
+  customSummaryPrompt: '',
+  finalReviewDepth: 'standard',
+  capturePace: 'balanced',
+  micSensitivity: 50,
+  noiseSuppression: true,
+  autoRecordMeetings: false,
+  saveLocalAudioBackup: true,
+};
+
+export function isEntitySyncOpKind(opKind: SyncOpInput['opKind']): boolean {
+  return (
+    opKind === 'upsert_course' ||
+    opKind === 'delete_course' ||
+    opKind === 'upsert_lecture' ||
+    opKind === 'delete_lecture' ||
+    opKind === 'update_preferences'
+  );
+}
+
+export function makeSyncResult(
+  clientOpId: string,
+  outcome: SyncOutcome,
+  conflictReason: SyncConflictReason | null = null,
+  revision: number | null = null,
+  serverSeq: number | null = null,
+  needsRebalance: boolean = false,
+): SyncOpResult {
+  return {
+    clientOpId,
+    outcome,
+    serverSeq,
+    revision,
+    conflictReason,
+    needsRebalance,
+  };
+}
+
+export function resolveOpUpdatedAt(payload: SyncOpPayload, nowMs: number): number {
+  return typeof payload.updatedAt === 'number' &&
+    Number.isFinite(payload.updatedAt) &&
+    payload.updatedAt >= 0
+    ? Math.floor(payload.updatedAt)
+    : nowMs;
+}
+
+export function normalizeCourseUpsertPayload(payload: SyncOpPayload): {
+  title: string;
+  colorHex: string;
+  glossaryHint: string;
+} {
+  const title =
+    typeof payload.title === 'string' && payload.title.trim().length > 0
+      ? payload.title.trim().slice(0, 200)
+      : 'Untitled Course';
+  const colorHex =
+    typeof payload.colorHex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(payload.colorHex)
+      ? payload.colorHex
+      : '#2563EB';
+  const glossaryHint =
+    typeof payload.glossaryHint === 'string' ? payload.glossaryHint.slice(0, 4000) : '';
+  return { title, colorHex, glossaryHint };
+}
+
+export function normalizeLectureUpsertPayload(
+  payload: SyncOpPayload,
+  nowMs: number,
+  existing?: LectureRecord,
+): {
+  courseId: string;
+  title: string;
+  status: 'RECORDING' | 'PAUSED' | 'COMPLETED';
+  startedAt: number;
+  endedAt: number | null;
+  durationMs: number;
+  audioPath: string;
+} {
+  const courseId =
+    typeof payload.courseId === 'string' && isValidEntityId(payload.courseId)
+      ? payload.courseId
+      : 'course-default';
+  const title =
+    typeof payload.title === 'string' && payload.title.trim().length > 0
+      ? payload.title.trim().slice(0, 300)
+      : (existing?.title ?? 'Untitled Lecture');
+  const status =
+    typeof payload.status === 'string' && VALID_LECTURE_STATUSES.has(payload.status)
+      ? (payload.status as 'RECORDING' | 'PAUSED' | 'COMPLETED')
+      : (existing?.status ?? 'RECORDING');
+  const startedAt =
+    existing?.startedAt ??
+    (typeof payload.startedAt === 'number' && Number.isFinite(payload.startedAt) && payload.startedAt >= 0
+      ? Math.floor(payload.startedAt)
+      : nowMs);
+  const endedAt =
+    typeof payload.endedAt === 'number' &&
+    Number.isFinite(payload.endedAt) &&
+    payload.endedAt >= startedAt
+      ? Math.floor(payload.endedAt)
+      : payload.endedAt === null
+        ? null
+        : (existing?.endedAt ?? null);
+  const durationMs =
+    typeof payload.durationMs === 'number' &&
+    Number.isFinite(payload.durationMs) &&
+    payload.durationMs >= 0
+      ? Math.floor(payload.durationMs)
+      : (existing?.durationMs ?? 0);
+  const audioPath =
+    typeof payload.audioPath === 'string'
+      ? payload.audioPath.slice(0, 512)
+      : (existing?.audioPath ?? '');
+  return { courseId, title, status, startedAt, endedAt, durationMs, audioPath };
+}
+
+export function normalizePreferencesPayload(
+  payload: SyncOpPayload,
+  prev: StudioPreferences = DEFAULT_STUDIO_PREFERENCES,
+): StudioPreferences {
+  const summaryStyle: NoteSummaryStyle =
+    typeof payload.summaryStyle === 'string' &&
+    VALID_SUMMARY_STYLES.has(payload.summaryStyle as NoteSummaryStyle)
+      ? (payload.summaryStyle as NoteSummaryStyle)
+      : prev.summaryStyle;
+  const finalReviewDepth: FinalReviewDepth =
+    typeof payload.finalReviewDepth === 'string' &&
+    VALID_FINAL_REVIEW_DEPTHS.has(payload.finalReviewDepth as FinalReviewDepth)
+      ? (payload.finalReviewDepth as FinalReviewDepth)
+      : prev.finalReviewDepth;
+  const capturePace: CapturePace =
+    typeof payload.capturePace === 'string' &&
+    VALID_CAPTURE_PACES.has(payload.capturePace as CapturePace)
+      ? (payload.capturePace as CapturePace)
+      : prev.capturePace;
+  const micSensitivity =
+    typeof payload.micSensitivity === 'number' && Number.isFinite(payload.micSensitivity)
+      ? Math.max(0, Math.min(100, Math.floor(payload.micSensitivity)))
+      : prev.micSensitivity;
+  return {
+    summaryStyle,
+    customSummaryPrompt:
+      typeof payload.customSummaryPrompt === 'string'
+        ? payload.customSummaryPrompt.slice(0, 600)
+        : prev.customSummaryPrompt,
+    finalReviewDepth,
+    capturePace,
+    micSensitivity,
+    noiseSuppression:
+      typeof payload.noiseSuppression === 'boolean'
+        ? payload.noiseSuppression
+        : prev.noiseSuppression,
+    autoRecordMeetings:
+      typeof payload.autoRecordMeetings === 'boolean'
+        ? payload.autoRecordMeetings
+        : prev.autoRecordMeetings,
+    saveLocalAudioBackup:
+      typeof payload.saveLocalAudioBackup === 'boolean'
+        ? payload.saveLocalAudioBackup
+        : prev.saveLocalAudioBackup,
+  };
+}
+
+export function validateExistingBlockMutation(
+  op: SyncOpInput,
+  existing: NoteBlockRecord | null,
+): SyncOpResult | null {
+  if (!existing || existing.lectureId !== op.lectureId) {
+    return makeSyncResult(op.clientOpId, 'NOT_FOUND', 'BLOCK_NOT_FOUND');
+  }
+  // Single-source user_locked CAS: AI/synthesis ops NEVER overwrite user_locked blocks.
+  if (op.actor === 'ai_synthesis' && existing.status === 'user_locked') {
+    return makeSyncResult(op.clientOpId, 'CONFLICT', 'USER_LOCKED', existing.revision);
+  }
+  if (op.actor !== 'user' && (op.opKind === 'user_edit_block' || op.opKind === 'unlock_block')) {
+    return makeSyncResult(op.clientOpId, 'CONFLICT', 'USER_ACTOR_REQUIRED', existing.revision);
+  }
+  if (
+    op.baseRevision !== undefined &&
+    op.baseRevision !== null &&
+    existing.revision !== op.baseRevision
+  ) {
+    return makeSyncResult(op.clientOpId, 'CONFLICT', 'REVISION_MISMATCH', existing.revision);
+  }
+  return null;
+}
+
+export function prepareInsertBlock(
+  userId: string,
+  op: SyncOpInput,
+  existing: NoteBlockRecord | null,
+  updatedAt: number,
+): { error: SyncOpResult } | { block: NoteBlockRecord; triggerRebalance: boolean } {
+  const sortKey = op.payload.sortKey;
+  if (typeof sortKey !== 'string' || !isValidKey(sortKey)) {
+    return { error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_SORT_KEY') };
+  }
+  if (existing) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', existing.revision),
+    };
+  }
+  let status: BlockStatus =
+    (op.payload.status as BlockStatus | undefined) ??
+    (op.actor === 'user' ? 'user_locked' : 'draft');
+  if (op.actor === 'ai_synthesis' && status === 'user_locked') {
+    status = 'draft';
+  }
+  const audioStartMs = op.payload.audioStartMs ?? 0;
+  const audioEndMs = op.payload.audioEndMs ?? audioStartMs;
+  return {
+    block: {
+      id: op.entityId,
+      userId,
+      lectureId: op.lectureId,
+      sortKey,
+      type: op.payload.type ?? 'paragraph',
+      contentMd: op.payload.contentMd ?? '',
+      codeLang: op.payload.codeLang ?? null,
+      calloutKind: op.payload.calloutKind ?? null,
+      audioStartMs,
+      audioEndMs,
+      status,
+      supersededBy: null,
+      revision: 1,
+      updatedAt,
+    },
+    triggerRebalance: sortKey.length > SERVER_REBALANCE_THRESHOLD,
+  };
+}
+
+export function computeUpdatedBlockState(
+  op: SyncOpInput,
+  existing: NoteBlockRecord,
+  updatedAt: number,
+): { error: SyncOpResult } | { nextRevision: number; updated: NoteBlockRecord; triggerRebalance: boolean } {
+  const nextSortKey = op.payload.sortKey ?? existing.sortKey;
+  if (!isValidKey(nextSortKey)) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_SORT_KEY', existing.revision),
+    };
+  }
+  const nextRevision = existing.revision + 1;
+  if (op.opKind === 'retract_block') {
+    return {
+      nextRevision,
+      updated: {
+        ...existing,
+        status: 'retracted',
+        supersededBy: op.payload.supersededBy ?? null,
+        revision: nextRevision,
+        updatedAt,
+      },
+      triggerRebalance: false,
+    };
+  }
+  if (op.opKind === 'unlock_block') {
+    return {
+      nextRevision,
+      updated: {
+        ...existing,
+        status: 'stable',
+        revision: nextRevision,
+        updatedAt,
+      },
+      triggerRebalance: false,
+    };
+  }
+  if (op.opKind === 'user_edit_block') {
+    return {
+      nextRevision,
+      updated: {
+        ...existing,
+        type: op.payload.type ?? existing.type,
+        contentMd: op.payload.contentMd ?? existing.contentMd,
+        codeLang: op.payload.codeLang !== undefined ? op.payload.codeLang : existing.codeLang,
+        calloutKind:
+          op.payload.calloutKind !== undefined ? op.payload.calloutKind : existing.calloutKind,
+        sortKey: nextSortKey,
+        status: 'user_locked',
+        revision: nextRevision,
+        updatedAt,
+      },
+      triggerRebalance: nextSortKey.length > SERVER_REBALANCE_THRESHOLD,
+    };
+  }
+  let nextStatus = (op.payload.status as BlockStatus | undefined) ?? existing.status;
+  if (op.actor === 'ai_synthesis' && nextStatus === 'user_locked') {
+    nextStatus = existing.status;
+  }
+  const nextAudioStart = op.payload.audioStartMs ?? existing.audioStartMs;
+  if (op.payload.audioEndMs !== undefined && op.payload.audioEndMs < nextAudioStart) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_PAYLOAD', existing.revision),
+    };
+  }
+  const nextAudioEnd = Math.max(nextAudioStart, op.payload.audioEndMs ?? existing.audioEndMs);
+  return {
+    nextRevision,
+    updated: {
+      ...existing,
+      type: op.payload.type ?? existing.type,
+      contentMd: op.payload.contentMd ?? existing.contentMd,
+      codeLang: op.payload.codeLang !== undefined ? op.payload.codeLang : existing.codeLang,
+      calloutKind:
+        op.payload.calloutKind !== undefined ? op.payload.calloutKind : existing.calloutKind,
+      audioStartMs: nextAudioStart,
+      audioEndMs: nextAudioEnd,
+      sortKey: nextSortKey,
+      status: nextStatus,
+      revision: nextRevision,
+      updatedAt,
+    },
+    triggerRebalance: nextSortKey.length > SERVER_REBALANCE_THRESHOLD,
+  };
+}
+
+export function prepareReplaceBlock(
+  userId: string,
+  op: SyncOpInput,
+  existing: NoteBlockRecord | null,
+  replacementExists: boolean,
+  updatedAt: number,
+):
+  | { error: SyncOpResult }
+  | { nextRevision: number; replacement: NoteBlockRecord; triggerRebalance: boolean } {
+  const casErr = validateExistingBlockMutation(op, existing);
+  if (casErr || !existing) {
+    return { error: casErr ?? makeSyncResult(op.clientOpId, 'NOT_FOUND', 'BLOCK_NOT_FOUND') };
+  }
+  const replacement = op.payload.replacement;
+  if (
+    !replacement ||
+    typeof replacement !== 'object' ||
+    Array.isArray(replacement) ||
+    !isValidEntityId(replacement.id)
+  ) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_REPLACEMENT_ID', existing.revision),
+    };
+  }
+  if (replacementExists) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', existing.revision),
+    };
+  }
+  const replacementSortKey = replacement.sortKey ?? existing.sortKey;
+  if (typeof replacementSortKey !== 'string' || !isValidKey(replacementSortKey)) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_SORT_KEY', existing.revision),
+    };
+  }
+  const replacementFieldErr = validateOptionalBlockFields(replacement);
+  if (replacementFieldErr) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'INVALID', replacementFieldErr, existing.revision),
+    };
+  }
+  const nextAudioStart = replacement.audioStartMs ?? existing.audioStartMs;
+  if (replacement.audioEndMs !== undefined && replacement.audioEndMs < nextAudioStart) {
+    return {
+      error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_PAYLOAD', existing.revision),
+    };
+  }
+  const nextAudioEnd =
+    replacement.audioEndMs !== undefined
+      ? replacement.audioEndMs
+      : Math.max(nextAudioStart, existing.audioEndMs);
+  const replacementStatus: BlockStatus =
+    op.actor === 'ai_synthesis'
+      ? replacement.status && replacement.status !== 'user_locked'
+        ? replacement.status
+        : 'stable'
+      : (replacement.status ?? 'user_locked');
+
+  return {
+    nextRevision: existing.revision + 1,
+    replacement: {
+      id: replacement.id,
+      userId,
+      lectureId: op.lectureId,
+      sortKey: replacementSortKey,
+      type: replacement.type ?? existing.type,
+      contentMd: replacement.contentMd ?? '',
+      codeLang: replacement.codeLang ?? null,
+      calloutKind: replacement.calloutKind ?? null,
+      audioStartMs: nextAudioStart,
+      audioEndMs: nextAudioEnd,
+      status: replacementStatus,
+      supersededBy: null,
+      revision: 1,
+      updatedAt,
+    },
+    triggerRebalance: replacementSortKey.length > SERVER_REBALANCE_THRESHOLD,
+  };
+}
+
 /**
  * In-memory StorageBackend mirroring SQL migrations 0001 + 0002 + 0003 semantics exactly:
  *   - Strict tenant scoping on every lookup and mutation
@@ -460,70 +863,38 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
 
   async applyOp(userId: string, op: SyncOpInput): Promise<SyncOpResult> {
     if (op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX)) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'INVALID',
-        serverSeq: null,
-        revision: null,
-        conflictReason: 'INVALID_PAYLOAD',
-        needsRebalance: false,
-      };
+      return makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_PAYLOAD');
     }
 
     const opDedupKey = this.tenantKey(userId, op.clientOpId);
     const duplicate = this.opByUserAndClientId.get(opDedupKey);
     if (duplicate) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'DUPLICATE',
-        serverSeq: duplicate.serverSeq,
-        revision: duplicate.resultingRevision,
-        conflictReason: null,
-        needsRebalance: false,
-      };
+      return makeSyncResult(
+        op.clientOpId,
+        'DUPLICATE',
+        null,
+        duplicate.resultingRevision,
+        duplicate.serverSeq,
+      );
     }
 
     const nowMs = this.clock();
 
     // Entity ops: courses, lectures, studio_preferences
-    if (
-      op.opKind === 'upsert_course' ||
-      op.opKind === 'delete_course' ||
-      op.opKind === 'upsert_lecture' ||
-      op.opKind === 'delete_lecture' ||
-      op.opKind === 'update_preferences'
-    ) {
+    if (isEntitySyncOpKind(op.opKind)) {
       if (op.actor !== 'user') {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'USER_ACTOR_REQUIRED',
-          needsRebalance: false,
-        };
+        return makeSyncResult(op.clientOpId, 'CONFLICT', 'USER_ACTOR_REQUIRED');
       }
       let entityType: SyncOpRecord['entityType'] = 'course';
       let lectureId = op.lectureId;
       if (op.opKind === 'upsert_course') {
         entityType = 'course';
-        const title =
-          typeof op.payload.title === 'string' && op.payload.title.trim().length > 0
-            ? op.payload.title.trim().slice(0, 200)
-            : 'Untitled Course';
-        const colorHex =
-          typeof op.payload.colorHex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(op.payload.colorHex)
-            ? op.payload.colorHex
-            : '#2563EB';
-        const glossaryHint =
-          typeof op.payload.glossaryHint === 'string' ? op.payload.glossaryHint.slice(0, 4000) : '';
+        const normalized = normalizeCourseUpsertPayload(op.payload);
         const existing = this.courses.get(this.tenantKey(userId, op.entityId));
         this.courses.set(this.tenantKey(userId, op.entityId), {
           id: op.entityId,
           userId,
-          title,
-          colorHex,
-          glossaryHint,
+          ...normalized,
           createdAt: existing?.createdAt ?? nowMs,
           updatedAt: nowMs,
           deletedAt: null,
@@ -538,37 +909,15 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       } else if (op.opKind === 'upsert_lecture') {
         entityType = 'lecture';
         lectureId = op.entityId;
-        const courseId =
-          typeof op.payload.courseId === 'string' && isValidEntityId(op.payload.courseId)
-            ? op.payload.courseId
-            : 'course-default';
-        if (!this.courses.has(this.tenantKey(userId, courseId))) {
-          this.seedCourse({ userId, id: courseId });
-        }
         const existing = this.lectures.get(this.tenantKey(userId, op.entityId));
-        const status =
-          typeof op.payload.status === 'string' && VALID_LECTURE_STATUSES.has(op.payload.status)
-            ? (op.payload.status as 'RECORDING' | 'PAUSED' | 'COMPLETED')
-            : (existing?.status ?? 'RECORDING');
+        const normalized = normalizeLectureUpsertPayload(op.payload, nowMs, existing);
+        if (!this.courses.has(this.tenantKey(userId, normalized.courseId))) {
+          this.seedCourse({ userId, id: normalized.courseId });
+        }
         this.lectures.set(this.tenantKey(userId, op.entityId), {
           id: op.entityId,
           userId,
-          courseId,
-          title:
-            typeof op.payload.title === 'string' && op.payload.title.trim().length > 0
-              ? op.payload.title.trim().slice(0, 300)
-              : (existing?.title ?? 'Untitled Lecture'),
-          status,
-          startedAt: existing?.startedAt ?? op.payload.startedAt ?? nowMs,
-          endedAt: op.payload.endedAt !== undefined ? op.payload.endedAt : (existing?.endedAt ?? null),
-          durationMs:
-            typeof op.payload.durationMs === 'number' && op.payload.durationMs >= 0
-              ? Math.floor(op.payload.durationMs)
-              : (existing?.durationMs ?? 0),
-          audioPath:
-            typeof op.payload.audioPath === 'string'
-              ? op.payload.audioPath.slice(0, 512)
-              : (existing?.audioPath ?? ''),
+          ...normalized,
           rebalanceEpoch: existing?.rebalanceEpoch ?? 0,
           updatedAt: nowMs,
           deletedAt: null,
@@ -583,41 +932,8 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
         }
       } else {
         entityType = 'studio_preferences';
-        const prev = this.preferences.get(userId) ?? {
-          summaryStyle: 'auto',
-          customSummaryPrompt: '',
-          finalReviewDepth: 'standard',
-          capturePace: 'balanced',
-          micSensitivity: 50,
-          noiseSuppression: true,
-          autoRecordMeetings: false,
-          saveLocalAudioBackup: true,
-        };
-        this.preferences.set(userId, {
-          summaryStyle: op.payload.summaryStyle ?? prev.summaryStyle,
-          customSummaryPrompt:
-            typeof op.payload.customSummaryPrompt === 'string'
-              ? op.payload.customSummaryPrompt.slice(0, 600)
-              : prev.customSummaryPrompt,
-          finalReviewDepth: op.payload.finalReviewDepth ?? prev.finalReviewDepth,
-          capturePace: op.payload.capturePace ?? prev.capturePace,
-          micSensitivity:
-            typeof op.payload.micSensitivity === 'number'
-              ? Math.max(0, Math.min(100, Math.floor(op.payload.micSensitivity)))
-              : prev.micSensitivity,
-          noiseSuppression:
-            typeof op.payload.noiseSuppression === 'boolean'
-              ? op.payload.noiseSuppression
-              : prev.noiseSuppression,
-          autoRecordMeetings:
-            typeof op.payload.autoRecordMeetings === 'boolean'
-              ? op.payload.autoRecordMeetings
-              : prev.autoRecordMeetings,
-          saveLocalAudioBackup:
-            typeof op.payload.saveLocalAudioBackup === 'boolean'
-              ? op.payload.saveLocalAudioBackup
-              : prev.saveLocalAudioBackup,
-        });
+        const prev = this.preferences.get(userId) ?? DEFAULT_STUDIO_PREFERENCES;
+        this.preferences.set(userId, normalizePreferencesPayload(op.payload, prev));
       }
 
       const seq = this.nextSeq;
@@ -639,373 +955,62 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       };
       this.ops.push(opRecord);
       this.opByUserAndClientId.set(opDedupKey, opRecord);
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'APPLIED',
-        serverSeq: seq,
-        revision: null,
-        conflictReason: null,
-        needsRebalance: false,
-      };
+      return makeSyncResult(op.clientOpId, 'APPLIED', null, null, seq);
     }
 
     const lecture = this.lectures.get(this.tenantKey(userId, op.lectureId));
     if (!lecture || lecture.deletedAt !== null) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'NOT_FOUND',
-        serverSeq: null,
-        revision: null,
-        conflictReason: 'LECTURE_NOT_FOUND',
-        needsRebalance: false,
-      };
+      return makeSyncResult(op.clientOpId, 'NOT_FOUND', 'LECTURE_NOT_FOUND');
     }
 
     const fieldError = validateOptionalBlockFields(op.payload);
     if (fieldError) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'INVALID',
-        serverSeq: null,
-        revision: null,
-        conflictReason: fieldError,
-        needsRebalance: false,
-      };
+      return makeSyncResult(op.clientOpId, 'INVALID', fieldError);
     }
 
-    const updatedAt =
-      typeof op.payload.updatedAt === 'number' &&
-      Number.isFinite(op.payload.updatedAt) &&
-      op.payload.updatedAt >= 0
-        ? Math.floor(op.payload.updatedAt)
-        : nowMs;
-
+    const updatedAt = resolveOpUpdatedAt(op.payload, nowMs);
     const blockKey = this.tenantKey(userId, op.entityId);
+    const existing = this.blocks.get(blockKey) ?? null;
     let nextRevision = 1;
     let triggerRebalance = false;
 
     if (op.opKind === 'insert_block') {
-      const sortKey = op.payload.sortKey;
-      if (typeof sortKey !== 'string' || !isValidKey(sortKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'INVALID_SORT_KEY',
-          needsRebalance: false,
-        };
-      }
-
-      const existing = this.blocks.get(blockKey);
-      if (existing) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'BLOCK_ALREADY_EXISTS',
-          needsRebalance: false,
-        };
-      }
-
-      let status: BlockStatus =
-        (op.payload.status as BlockStatus | undefined) ??
-        (op.actor === 'user' ? 'user_locked' : 'draft');
-      if (op.actor === 'ai_synthesis' && status === 'user_locked') {
-        status = 'draft';
-      }
-
-      const audioStartMs = op.payload.audioStartMs ?? 0;
-      const audioEndMs = op.payload.audioEndMs ?? audioStartMs;
-
-      const created: NoteBlockRecord = {
-        id: op.entityId,
-        userId,
-        lectureId: op.lectureId,
-        sortKey,
-        type: op.payload.type ?? 'paragraph',
-        contentMd: op.payload.contentMd ?? '',
-        codeLang: op.payload.codeLang ?? null,
-        calloutKind: op.payload.calloutKind ?? null,
-        audioStartMs,
-        audioEndMs,
-        status,
-        supersededBy: null,
-        revision: 1,
-        updatedAt,
-      };
-      this.blocks.set(blockKey, created);
+      const prepared = prepareInsertBlock(userId, op, existing, updatedAt);
+      if ('error' in prepared) return prepared.error;
+      this.blocks.set(blockKey, prepared.block);
       nextRevision = 1;
-      triggerRebalance = sortKey.length > SERVER_REBALANCE_THRESHOLD;
-    } else if (
-      op.opKind === 'update_block' ||
-      op.opKind === 'user_edit_block' ||
-      op.opKind === 'unlock_block' ||
-      op.opKind === 'retract_block' ||
-      op.opKind === 'delete_block'
-    ) {
-      const existing = this.blocks.get(blockKey);
-      if (!existing || existing.lectureId !== op.lectureId) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'NOT_FOUND',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'BLOCK_NOT_FOUND',
-          needsRebalance: false,
-        };
-      }
-
-      // Single-source user_locked CAS: AI/synthesis ops NEVER overwrite user_locked blocks.
-      if (op.actor === 'ai_synthesis' && existing.status === 'user_locked') {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'USER_LOCKED',
-          needsRebalance: false,
-        };
-      }
-
-      if (op.actor !== 'user' && (op.opKind === 'user_edit_block' || op.opKind === 'unlock_block')) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'USER_ACTOR_REQUIRED',
-          needsRebalance: false,
-        };
-      }
-
-      if (op.baseRevision !== undefined && op.baseRevision !== null && existing.revision !== op.baseRevision) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'REVISION_MISMATCH',
-          needsRebalance: false,
-        };
-      }
-
-      const nextSortKey = op.payload.sortKey ?? existing.sortKey;
-      if (!isValidKey(nextSortKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_SORT_KEY',
-          needsRebalance: false,
-        };
-      }
-
-      nextRevision = existing.revision + 1;
-
-      if (op.opKind === 'delete_block') {
-        this.blocks.delete(blockKey);
-      } else if (op.opKind === 'retract_block') {
-        this.blocks.set(blockKey, {
-          ...existing,
-          status: 'retracted',
-          supersededBy: op.payload.supersededBy ?? null,
-          revision: nextRevision,
-          updatedAt,
-        });
-      } else if (op.opKind === 'unlock_block') {
-        this.blocks.set(blockKey, {
-          ...existing,
-          status: 'stable',
-          revision: nextRevision,
-          updatedAt,
-        });
-      } else if (op.opKind === 'user_edit_block') {
-        this.blocks.set(blockKey, {
-          ...existing,
-          type: op.payload.type ?? existing.type,
-          contentMd: op.payload.contentMd ?? existing.contentMd,
-          codeLang: op.payload.codeLang !== undefined ? op.payload.codeLang : existing.codeLang,
-          calloutKind:
-            op.payload.calloutKind !== undefined ? op.payload.calloutKind : existing.calloutKind,
-          sortKey: nextSortKey,
-          status: 'user_locked',
-          revision: nextRevision,
-          updatedAt,
-        });
-        triggerRebalance = nextSortKey.length > SERVER_REBALANCE_THRESHOLD;
-      } else {
-        let nextStatus = (op.payload.status as BlockStatus | undefined) ?? existing.status;
-        if (op.actor === 'ai_synthesis' && nextStatus === 'user_locked') {
-          nextStatus = existing.status;
-        }
-        const nextAudioStart = op.payload.audioStartMs ?? existing.audioStartMs;
-        if (op.payload.audioEndMs !== undefined && op.payload.audioEndMs < nextAudioStart) {
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'INVALID',
-            serverSeq: null,
-            revision: existing.revision,
-            conflictReason: 'INVALID_PAYLOAD',
-            needsRebalance: false,
-          };
-        }
-        const nextAudioEnd = Math.max(nextAudioStart, op.payload.audioEndMs ?? existing.audioEndMs);
-        this.blocks.set(blockKey, {
-          ...existing,
-          type: op.payload.type ?? existing.type,
-          contentMd: op.payload.contentMd ?? existing.contentMd,
-          codeLang: op.payload.codeLang !== undefined ? op.payload.codeLang : existing.codeLang,
-          calloutKind:
-            op.payload.calloutKind !== undefined ? op.payload.calloutKind : existing.calloutKind,
-          audioStartMs: nextAudioStart,
-          audioEndMs: nextAudioEnd,
-          sortKey: nextSortKey,
-          status: nextStatus,
-          revision: nextRevision,
-          updatedAt,
-        });
-        triggerRebalance = nextSortKey.length > SERVER_REBALANCE_THRESHOLD;
-      }
+      triggerRebalance = prepared.triggerRebalance;
     } else if (op.opKind === 'replace_block') {
-      const existing = this.blocks.get(blockKey);
-      if (!existing || existing.lectureId !== op.lectureId) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'NOT_FOUND',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'BLOCK_NOT_FOUND',
-          needsRebalance: false,
-        };
-      }
-
-      if (op.actor === 'ai_synthesis' && existing.status === 'user_locked') {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'USER_LOCKED',
-          needsRebalance: false,
-        };
-      }
-
-      if (op.baseRevision !== undefined && op.baseRevision !== null && existing.revision !== op.baseRevision) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'REVISION_MISMATCH',
-          needsRebalance: false,
-        };
-      }
-
-      const replacement = op.payload.replacement;
-      if (
-        !replacement ||
-        typeof replacement !== 'object' ||
-        Array.isArray(replacement) ||
-        !isValidEntityId(replacement.id)
-      ) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_REPLACEMENT_ID',
-          needsRebalance: false,
-        };
-      }
-
-      const replacementKey = this.tenantKey(userId, replacement.id);
-      if (this.blocks.has(replacementKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'BLOCK_ALREADY_EXISTS',
-          needsRebalance: false,
-        };
-      }
-
-      const replacementSortKey = replacement.sortKey ?? existing.sortKey;
-      if (typeof replacementSortKey !== 'string' || !isValidKey(replacementSortKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_SORT_KEY',
-          needsRebalance: false,
-        };
-      }
-
-      const replacementFieldErr = validateOptionalBlockFields(replacement);
-      if (replacementFieldErr) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: replacementFieldErr,
-          needsRebalance: false,
-        };
-      }
-
-      const nextAudioStart = replacement.audioStartMs ?? existing.audioStartMs;
-      if (replacement.audioEndMs !== undefined && replacement.audioEndMs < nextAudioStart) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_PAYLOAD',
-          needsRebalance: false,
-        };
-      }
-      const nextAudioEnd =
-        replacement.audioEndMs !== undefined
-          ? replacement.audioEndMs
-          : Math.max(nextAudioStart, existing.audioEndMs);
-
-      nextRevision = existing.revision + 1;
+      const repId =
+        op.payload.replacement && typeof op.payload.replacement.id === 'string'
+          ? op.payload.replacement.id
+          : '';
+      const repExists = repId ? this.blocks.has(this.tenantKey(userId, repId)) : false;
+      const prepared = prepareReplaceBlock(userId, op, existing, repExists, updatedAt);
+      if ('error' in prepared) return prepared.error;
+      nextRevision = prepared.nextRevision;
       this.blocks.set(blockKey, {
-        ...existing,
+        ...existing!,
         status: 'retracted',
-        supersededBy: replacement.id,
+        supersededBy: prepared.replacement.id,
         revision: nextRevision,
         updatedAt,
       });
-
-      const replacementStatus: BlockStatus =
-        op.actor === 'ai_synthesis'
-          ? replacement.status && replacement.status !== 'user_locked'
-            ? replacement.status
-            : 'stable'
-          : (replacement.status ?? 'user_locked');
-
-      this.blocks.set(replacementKey, {
-        id: replacement.id,
-        userId,
-        lectureId: op.lectureId,
-        sortKey: replacementSortKey,
-        type: replacement.type ?? existing.type,
-        contentMd: replacement.contentMd ?? '',
-        codeLang: replacement.codeLang ?? null,
-        calloutKind: replacement.calloutKind ?? null,
-        audioStartMs: nextAudioStart,
-        audioEndMs: nextAudioEnd,
-        status: replacementStatus,
-        supersededBy: null,
-        revision: 1,
-        updatedAt,
-      });
-      triggerRebalance = replacementSortKey.length > SERVER_REBALANCE_THRESHOLD;
+      this.blocks.set(this.tenantKey(userId, prepared.replacement.id), prepared.replacement);
+      triggerRebalance = prepared.triggerRebalance;
+    } else {
+      const casErr = validateExistingBlockMutation(op, existing);
+      if (casErr || !existing) return casErr ?? makeSyncResult(op.clientOpId, 'NOT_FOUND', 'BLOCK_NOT_FOUND');
+      if (op.opKind === 'delete_block') {
+        nextRevision = existing.revision + 1;
+        this.blocks.delete(blockKey);
+      } else {
+        const computed = computeUpdatedBlockState(op, existing, updatedAt);
+        if ('error' in computed) return computed.error;
+        nextRevision = computed.nextRevision;
+        this.blocks.set(blockKey, computed.updated);
+        triggerRebalance = computed.triggerRebalance;
+      }
     }
 
     const seq = this.nextSeq;
@@ -1029,15 +1034,7 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
 
     this.ops.push(opRecord);
     this.opByUserAndClientId.set(opDedupKey, opRecord);
-
-    return {
-      clientOpId: op.clientOpId,
-      outcome: 'APPLIED',
-      serverSeq: seq,
-      revision: nextRevision,
-      conflictReason: null,
-      needsRebalance: triggerRebalance,
-    };
+    return makeSyncResult(op.clientOpId, 'APPLIED', null, nextRevision, seq, triggerRebalance);
   }
 
   async pullOps(userId: string, afterSeq: number, limit: number): Promise<PullOpsResult> {

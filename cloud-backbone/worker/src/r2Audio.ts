@@ -38,7 +38,7 @@ export interface AudioUploadOptions {
   durationMs?: number;
   nowMs?: number;
   onUploaded?: (record: AudioObjectRecord) => Promise<void>;
-  checkStorageQuota?: (incomingBytes: number) => Promise<void>;
+  checkStorageQuota?: (incomingBytes: number, existingR2Bytes: number) => Promise<void>;
 }
 
 export interface AudioDeleteOptions {
@@ -239,8 +239,9 @@ export async function handleR2AudioUpload(
     throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
   }
 
+  const existingHead = await activeBucket.head(key);
   if (options.checkStorageQuota) {
-    await options.checkStorageQuota(bytes.byteLength);
+    await options.checkStorageQuota(bytes.byteLength, existingHead?.size ?? 0);
   }
 
   const sha256Hex = await computeSha256Hex(bytes);
@@ -260,16 +261,23 @@ export async function handleR2AudioUpload(
 
   const nowMs = options.nowMs ?? Date.now();
   if (options.onUploaded) {
-    await options.onUploaded({
-      userId: uid,
-      lectureId,
-      r2Key: key,
-      sizeBytes: bytes.byteLength,
-      sha256Hex,
-      durationMs: Math.max(0, Math.floor(options.durationMs ?? 0)),
-      createdAt: nowMs,
-      updatedAt: nowMs,
-    });
+    try {
+      await options.onUploaded({
+        userId: uid,
+        lectureId,
+        r2Key: key,
+        sizeBytes: bytes.byteLength,
+        sha256Hex,
+        durationMs: Math.max(0, Math.floor(options.durationMs ?? 0)),
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+    } catch (err) {
+      if (!existingHead) {
+        await activeBucket.delete(key).catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   const metadata: AudioUploadMetadata = {
@@ -498,6 +506,11 @@ function bytesToReadableStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
  */
 export class InMemoryR2Bucket implements R2BucketLike {
   private readonly store = new Map<string, StoredR2Entry>();
+  private readonly clock: () => number;
+
+  constructor(clock: () => number = () => Date.now()) {
+    this.clock = clock;
+  }
 
   async put(
     key: string,
@@ -507,7 +520,7 @@ export class InMemoryR2Bucket implements R2BucketLike {
     const bytes = await toBytes(value);
     const sha = await computeSha256Hex(bytes);
     const etag = `"${sha.slice(0, 32)}"`;
-    const uploaded = new Date();
+    const uploaded = new Date(this.clock());
     this.store.set(key, {
       bytes,
       etag,
@@ -582,7 +595,9 @@ export class InMemoryR2Bucket implements R2BucketLike {
   async list(options?: R2ListOptions): Promise<R2ObjectsLike> {
     const prefix = options?.prefix ?? '';
     const limit = Math.max(1, Math.min(1000, options?.limit ?? 1000));
-    const keys = [...this.store.keys()].filter((k) => k.startsWith(prefix)).sort();
+    const keys = [...this.store.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .sort((a, b) => a.localeCompare(b));
     const startIdx = options?.cursor ? Math.max(0, Number.parseInt(options.cursor, 10) || 0) : 0;
     const slice = keys.slice(startIdx, startIdx + limit);
     const objects: R2ObjectLike[] = slice.map((k) => {
@@ -606,6 +621,6 @@ export class InMemoryR2Bucket implements R2BucketLike {
   }
 
   listKeys(): string[] {
-    return [...this.store.keys()].sort();
+    return [...this.store.keys()].sort((a, b) => a.localeCompare(b));
   }
 }

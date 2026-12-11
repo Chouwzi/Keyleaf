@@ -8,16 +8,36 @@ import {
 
 export type RateLimitGroup = 'synthesis' | 'sync' | 'audio' | 'auth' | 'admin' | 'public';
 
-export function extractClientIp(request: Request): string {
+export const MONTHLY_QUOTA_PERIOD_MS = 30 * 86_400_000; // 30-day rolling monthly allowance
+
+export function extractClientIp(
+  request: Request,
+  options?: { trustXForwardedFor?: boolean },
+): string {
   const cfIp = request.headers.get('cf-connecting-ip')?.trim();
   if (cfIp && cfIp.length <= 64) {
     return cfIp;
   }
-  const xff = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  if (xff && xff.length <= 64) {
-    return xff;
+  if (options?.trustXForwardedFor === true) {
+    const rawXff = request.headers.get('x-forwarded-for');
+    if (rawXff) {
+      // Take the rightmost proxy-appended hop rather than the client-spoofable leftmost entry.
+      const parts = rawXff
+        .split(',')
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0 && part.length <= 64);
+      const rightmost = parts[parts.length - 1];
+      if (rightmost) {
+        return rightmost;
+      }
+    }
   }
   return 'unknown';
+}
+
+export function needsMonthlyQuotaRollover(user: StoredUserRecord, nowMs: number): boolean {
+  const anchor = user.quotaResetAt > 0 ? user.quotaResetAt : user.createdAt;
+  return anchor > 0 && nowMs >= anchor + MONTHLY_QUOTA_PERIOD_MS;
 }
 
 interface LimitSpec {
@@ -94,36 +114,40 @@ export async function enforceRateLimit(params: {
 
 /**
  * Enforces monthly AI request and token quotas before invoking upstream synthesis providers.
+ * Non-negative limits (including 0) are strictly enforced; only negative limits indicate unlimited.
  */
 export function enforceMonthlySynthesisQuota(user: StoredUserRecord): void {
   if (user.status === 'suspended') {
     throw new CloudApiError(403, 'USER_SUSPENDED');
   }
   if (
-    user.monthlyRequestLimit > 0 &&
+    user.monthlyRequestLimit >= 0 &&
     user.monthlyRequestsUsed >= user.monthlyRequestLimit
   ) {
     throw new CloudApiError(429, 'QUOTA_EXCEEDED');
   }
-  if (user.monthlyTokenLimit > 0 && user.monthlyTokensUsed >= user.monthlyTokenLimit) {
+  if (user.monthlyTokenLimit >= 0 && user.monthlyTokensUsed >= user.monthlyTokenLimit) {
     throw new CloudApiError(429, 'QUOTA_EXCEEDED');
   }
 }
 
 /**
  * Enforces per-user R2 audio storage quota before uploading an audio object.
+ * Subtracts `existingObjectBytes` when overwriting an existing lecture recording.
  */
 export function enforceAudioStorageQuota(
   user: StoredUserRecord,
   currentBytes: number,
   incomingBytes: number,
+  existingObjectBytes: number = 0,
 ): void {
   if (user.status === 'suspended') {
     throw new CloudApiError(403, 'USER_SUSPENDED');
   }
+  const effectiveCurrent = Math.max(0, currentBytes - Math.max(0, existingObjectBytes));
   if (
-    user.r2StorageLimitBytes > 0 &&
-    currentBytes + incomingBytes > user.r2StorageLimitBytes
+    user.r2StorageLimitBytes >= 0 &&
+    effectiveCurrent + incomingBytes > user.r2StorageLimitBytes
   ) {
     throw new CloudApiError(413, 'STORAGE_QUOTA_EXCEEDED');
   }

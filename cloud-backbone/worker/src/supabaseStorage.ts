@@ -102,12 +102,11 @@ export class SupabasePostgrestStorageBackend implements SyncStorageBackend {
   }
 
   private buildHeaders(useServiceRole: boolean = false): Record<string, string> {
-    const authToken = useServiceRole
-      ? this.serviceRoleKey
-      : (this.userBearerToken ?? this.serviceRoleKey);
+    // Fail closed: user-scoped requests MUST carry a verified caller JWT and NEVER fall back to serviceRoleKey.
+    const authToken = useServiceRole ? this.serviceRoleKey : this.userBearerToken;
     const apiKey = useServiceRole ? (this.serviceRoleKey ?? this.anonKey) : this.anonKey;
     if (!apiKey || !authToken) {
-      throw new CloudApiError(500, 'INTERNAL_ERROR');
+      throw new CloudApiError(useServiceRole ? 500 : 401, useServiceRole ? 'INTERNAL_ERROR' : 'AUTH_REQUIRED');
     }
     return {
       apikey: apiKey,

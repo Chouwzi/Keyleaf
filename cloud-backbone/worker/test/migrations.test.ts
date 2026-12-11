@@ -205,16 +205,37 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain("p_payload ? 'micSensitivity'");
     expect(sql).toContain('LEAST(100, GREATEST(0,');
     expect(sql).toContain('mic_sensitivity = EXCLUDED.mic_sensitivity');
+    // CRITICAL-02: authenticated users MUST NOT be able to INSERT into public.user_profiles directly.
+    expect(sql).toMatch(/GRANT\s+SELECT\s+ON\s+public\.user_profiles\s+TO\s+authenticated;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*INSERT[^;]*ON\s+public\.user_profiles\s+TO\s+authenticated/i);
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+user_profiles_insert_denied\s+ON\s+public\.user_profiles[\s\S]{0,160}?WITH\s+CHECK\s*\([\s\S]{0,60}?false\)/i,
+    );
+    // MEDIUM-03: no localhost CORS origins in default system_config seed.
+    expect(sql).not.toContain('127.0.0.1:5173');
+    // MEDIUM-04: safe length truncation, courseId regex + auto-ensure course, and jsonb_typeof boolean guards.
+    expect(sql).toContain("left(btrim(p_payload->>'title'), 200)");
+    expect(sql).toContain("left(btrim(p_payload->>'title'), 300)");
+    expect(sql).toContain("jsonb_typeof(p_payload->'noiseSuppression') = 'boolean'");
+    expect(sql).toContain("jsonb_typeof(p_payload->'autoRecordMeetings') = 'boolean'");
+    expect(sql).toContain("jsonb_typeof(p_payload->'saveLocalAudioBackup') = 'boolean'");
+    // MEDIUM-07: partial unique indexes on default fast & deep models.
+    expect(sql).toContain('idx_ai_models_single_default_fast');
+    expect(sql).toContain('idx_ai_models_single_default_deep');
     expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
     expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.admin_audit_logs/i);
   });
 
-  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 13 tables, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
+  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 14 tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
     const rawSql = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
     const sql = rawSql.replace(/--[^\r\n]*/g, '');
 
     expect(sql).not.toMatch(/\bBEGIN\b/i);
     expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).not.toContain('127.0.0.1:5173');
+    expect(sql).toContain('idx_ai_models_single_default_fast');
+    expect(sql).toContain('idx_ai_models_single_default_deep');
+    expect(sql).toContain('idx_rate_limit_buckets_updated');
 
     const expectedD1Tables = [
       'users',
@@ -230,6 +251,7 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       'admin_audit_logs',
       'server_error_logs',
       'rate_limit_buckets',
+      'refresh_tokens',
     ];
     for (const table of expectedD1Tables) {
       expect(sql).toMatch(new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${table}\\b`, 'i'));
@@ -249,12 +271,24 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
         is_default_fast: 1,
         is_default_deep: 1,
       });
+
+      // MEDIUM-07: Partial unique index prevents two simultaneous default fast models.
+      let uniqueBlocked = false;
+      try {
+        await db
+          .prepare(`UPDATE ai_models SET is_default_fast = 1 WHERE id = ?`)
+          .bind('gemini-2.5-flash')
+          .run();
+      } catch {
+        uniqueBlocked = true;
+      }
+      expect(uniqueBlocked).toBe(true);
     } finally {
       db.close();
     }
   });
 
-  test('wrangler.live.jsonc configures Free-tier D1 + Workers Static Assets without Paid cpu_ms or required R2', async () => {
+  test('wrangler.live.jsonc configures Free-tier D1 + Workers Static Assets without Paid cpu_ms, localhost CORS, or required R2', async () => {
     const live = await readRelativeText('../wrangler.live.jsonc');
     expect(live).toContain('"workers_dev": true');
     expect(live).toContain('"directory": "../../admin-portal/dist"');
@@ -265,6 +299,8 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(live).toContain('"observability"');
     expect(live).not.toContain('"cpu_ms": 30000');
     expect(live).not.toContain('"R2_AUDIO"');
+    expect(live).not.toContain('127.0.0.1:5173');
+    expect(live).not.toContain('localhost:5173');
     for (const pattern of SECRET_PATTERNS) {
       expect(pattern.regex.test(live)).toBe(false);
     }

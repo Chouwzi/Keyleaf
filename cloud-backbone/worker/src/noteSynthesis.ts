@@ -1115,18 +1115,63 @@ export class NoteSynthesisModule {
     const decoder = new TextDecoder();
     const upstreamBody = upstreamResponse.body;
 
+    let cancelled = false;
+    let accountingRecorded = false;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let accumulatedText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+
+    const recordFinalUsage = async (): Promise<SynthesisResult> => {
+      // If the client disconnected before upstream sent usageMetadata, estimate output tokens conservatively.
+      const effectiveOutputTokens =
+        outputTokens > 0
+          ? outputTokens
+          : accumulatedText.length > 0
+            ? Math.max(1, Math.ceil(accumulatedText.length / 4))
+            : 0;
+      const effectiveTotalTokens =
+        totalTokens > 0 ? totalTokens : inputTokens + effectiveOutputTokens;
+
+      const result = this.finalizeResult({
+        input,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode,
+        rawModelText: accumulatedText || '{}',
+        lockedBlockIds: prep.lockedBlockIds,
+        inputTokens,
+        outputTokens: effectiveOutputTokens,
+        totalTokens: effectiveTotalTokens,
+        latencyMs: Math.max(0, this.clock() - startedAt),
+        audioBytes: prep.audioBytes,
+      });
+
+      if (!accountingRecorded) {
+        accountingRecorded = true;
+        if (onComplete) {
+          await onComplete(result);
+        }
+      }
+      return result;
+    };
+
     const stream = new ReadableStream<Uint8Array>({
       start: async (controller) => {
-        const enqueue = (frame: string) => controller.enqueue(encoder.encode(frame));
+        const enqueue = (frame: string) => {
+          if (cancelled) return;
+          try {
+            controller.enqueue(encoder.encode(frame));
+          } catch {
+            cancelled = true;
+          }
+        };
         enqueue(
           `event: status\ndata: ${JSON.stringify({ stage: 'streaming', model: prep.model, provider: prep.provider })}\n\n`,
         );
 
         let buffer = '';
-        let accumulatedText = '';
-        let inputTokens = 0;
-        let outputTokens = 0;
-        let totalTokens = 0;
         let bytesRead = 0;
 
         const processSseLine = (line: string) => {
@@ -1159,14 +1204,15 @@ export class NoteSynthesisModule {
         };
 
         const reader = upstreamBody.getReader();
+        activeReader = reader;
         try {
-          while (true) {
+          while (!cancelled) {
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done || cancelled) break;
             if (!value) continue;
             bytesRead += value.byteLength;
             if (bytesRead > MAX_UPSTREAM_RESPONSE_BYTES) {
-              await reader.cancel();
+              await reader.cancel().catch(() => undefined);
               break;
             }
             buffer += decoder.decode(value, { stream: true });
@@ -1176,36 +1222,43 @@ export class NoteSynthesisModule {
               processSseLine(line);
             }
           }
-          buffer += decoder.decode();
-          if (buffer.trim().length > 0) {
-            for (const line of buffer.split(/\r?\n/)) {
-              processSseLine(line);
+          if (!cancelled) {
+            buffer += decoder.decode();
+            if (buffer.trim().length > 0) {
+              for (const line of buffer.split(/\r?\n/)) {
+                processSseLine(line);
+              }
             }
           }
+        } catch {
+          // Swallow stream interruption after recording accumulated token accounting in finally.
         } finally {
-          reader.releaseLock();
+          if (cancelled) {
+            await reader.cancel().catch(() => undefined);
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Reader may already be released on cancel.
+          }
+          activeReader = null;
+          const result = await recordFinalUsage();
+          if (!cancelled) {
+            enqueue(formatSynthesisSse(result));
+            try {
+              controller.close();
+            } catch {
+              // Controller may already be closed if client disconnected.
+            }
+          }
         }
-
-        const result = this.finalizeResult({
-          input,
-          provider: prep.provider,
-          model: prep.model,
-          audioDeliveryMode,
-          rawModelText: accumulatedText || '{}',
-          lockedBlockIds: prep.lockedBlockIds,
-          inputTokens,
-          outputTokens,
-          totalTokens,
-          latencyMs: Math.max(0, this.clock() - startedAt),
-          audioBytes: prep.audioBytes,
-        });
-
-        if (onComplete) {
-          await onComplete(result);
+      },
+      cancel: async () => {
+        cancelled = true;
+        if (activeReader) {
+          await activeReader.cancel().catch(() => undefined);
         }
-
-        enqueue(formatSynthesisSse(result));
-        controller.close();
+        await recordFinalUsage();
       },
     });
 
@@ -1256,6 +1309,7 @@ export class NoteSynthesisModule {
         });
         const responseMs = Math.max(0, this.clock() - startedAt);
         if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
           return {
             ok: false,
             responseMs,
@@ -1294,43 +1348,17 @@ export class NoteSynthesisModule {
     }
 
     // OpenAI providers
-    if (!this.openaiApiKey || this.openaiApiKey.startsWith('REPLACE_WITH_')) {
-      return {
-        ok: false,
-        responseMs: 0,
-        providerStatus: 0,
-        summary: 'OpenAI provider secret is not configured on this server.',
-      };
-    }
-    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
-    const openaiHosts = ['api.openai.com'].filter((h) => configuredSet.has(h));
-    const url = validateUpstreamUrl(
-      `https://api.openai.com/v1/models/${encodeURIComponent(model)}`,
-      openaiHosts,
-    );
-    try {
-      const res = await this.fetchFn(url.toString(), {
-        method: 'GET',
-        redirect: 'error',
-        headers: { Authorization: `Bearer ${this.openaiApiKey}` },
-      });
-      const responseMs = Math.max(0, this.clock() - startedAt);
-      return {
-        ok: res.ok,
-        responseMs,
-        providerStatus: res.status,
-        summary: res.ok
-          ? `Model ${model} is reachable on OpenAI.`
-          : `OpenAI model check returned status ${res.status}.`,
-      };
-    } catch {
-      return {
-        ok: false,
-        responseMs: Math.max(0, this.clock() - startedAt),
-        providerStatus: 502,
-        summary: 'Could not reach the OpenAI service.',
-      };
-    }
+    return this.probeGetEndpoint({
+      apiKey: this.openaiApiKey,
+      missingKeySummary: 'OpenAI provider secret is not configured on this server.',
+      host: 'api.openai.com',
+      url: `https://api.openai.com/v1/models/${encodeURIComponent(model)}`,
+      headers: { Authorization: `Bearer ${this.openaiApiKey ?? ''}` },
+      okSummary: `Model ${model} is reachable on OpenAI.`,
+      statusSummary: (status) => `OpenAI model check returned status ${status}.`,
+      networkErrorSummary: 'Could not reach the OpenAI service.',
+      startedAt,
+    });
   }
 
   /**
@@ -1338,77 +1366,71 @@ export class NoteSynthesisModule {
    */
   async checkProviderHealth(providerId: 'gemini' | 'openai'): Promise<ProviderProbeResult> {
     const startedAt = this.clock();
-    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
     if (providerId === 'gemini') {
-      if (!this.geminiApiKey || this.geminiApiKey.startsWith('REPLACE_WITH_')) {
-        return {
-          ok: false,
-          responseMs: 0,
-          providerStatus: 0,
-          summary: 'Gemini provider secret is not configured.',
-        };
-      }
-      const hosts = ['generativelanguage.googleapis.com'].filter((h) => configuredSet.has(h));
-      const url = validateUpstreamUrl(
-        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-        hosts,
-      );
-      try {
-        const res = await this.fetchFn(url.toString(), {
-          method: 'GET',
-          redirect: 'error',
-          headers: { 'x-goog-api-key': this.geminiApiKey },
-        });
-        const responseMs = Math.max(0, this.clock() - startedAt);
-        return {
-          ok: res.ok,
-          responseMs,
-          providerStatus: res.status,
-          summary: res.ok
-            ? 'Google Gemini service is healthy and authenticated.'
-            : `Google Gemini returned status ${res.status}.`,
-        };
-      } catch {
-        return {
-          ok: false,
-          responseMs: Math.max(0, this.clock() - startedAt),
-          providerStatus: 502,
-          summary: 'Could not reach Google Gemini service.',
-        };
-      }
+      return this.probeGetEndpoint({
+        apiKey: this.geminiApiKey,
+        missingKeySummary: 'Gemini provider secret is not configured.',
+        host: 'generativelanguage.googleapis.com',
+        url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        headers: { 'x-goog-api-key': this.geminiApiKey ?? '' },
+        okSummary: 'Google Gemini service is healthy and authenticated.',
+        statusSummary: (status) => `Google Gemini returned status ${status}.`,
+        networkErrorSummary: 'Could not reach Google Gemini service.',
+        startedAt,
+      });
     }
+    return this.probeGetEndpoint({
+      apiKey: this.openaiApiKey,
+      missingKeySummary: 'OpenAI provider secret is not configured.',
+      host: 'api.openai.com',
+      url: 'https://api.openai.com/v1/models',
+      headers: { Authorization: `Bearer ${this.openaiApiKey ?? ''}` },
+      okSummary: 'OpenAI service is healthy and authenticated.',
+      statusSummary: (status) => `OpenAI returned status ${status}.`,
+      networkErrorSummary: 'Could not reach OpenAI service.',
+      startedAt,
+    });
+  }
 
-    if (!this.openaiApiKey || this.openaiApiKey.startsWith('REPLACE_WITH_')) {
-      return {
-        ok: false,
-        responseMs: 0,
-        providerStatus: 0,
-        summary: 'OpenAI provider secret is not configured.',
-      };
+  private async probeGetEndpoint(params: {
+    apiKey: string | undefined;
+    missingKeySummary: string;
+    host: string;
+    url: string;
+    headers: Record<string, string>;
+    okSummary: string;
+    statusSummary: (status: number) => string;
+    networkErrorSummary: string;
+    startedAt: number;
+  }): Promise<ProviderProbeResult> {
+    if (!params.apiKey || params.apiKey.startsWith('REPLACE_WITH_')) {
+      return { ok: false, responseMs: 0, providerStatus: 0, summary: params.missingKeySummary };
     }
-    const hosts = ['api.openai.com'].filter((h) => configuredSet.has(h));
-    const url = validateUpstreamUrl('https://api.openai.com/v1/models', hosts);
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    const hosts = [params.host].filter((h) => configuredSet.has(h));
+    const validatedUrl = validateUpstreamUrl(params.url, hosts);
     try {
-      const res = await this.fetchFn(url.toString(), {
+      const res = await this.fetchFn(validatedUrl.toString(), {
         method: 'GET',
         redirect: 'error',
-        headers: { Authorization: `Bearer ${this.openaiApiKey}` },
+        headers: params.headers,
       });
-      const responseMs = Math.max(0, this.clock() - startedAt);
-      return {
-        ok: res.ok,
-        responseMs,
-        providerStatus: res.status,
-        summary: res.ok
-          ? 'OpenAI service is healthy and authenticated.'
-          : `OpenAI returned status ${res.status}.`,
-      };
+      try {
+        return {
+          ok: res.ok,
+          responseMs: Math.max(0, this.clock() - params.startedAt),
+          providerStatus: res.status,
+          summary: res.ok ? params.okSummary : params.statusSummary(res.status),
+        };
+      } finally {
+        await res.body?.cancel().catch(() => undefined);
+      }
     } catch {
       return {
         ok: false,
-        responseMs: Math.max(0, this.clock() - startedAt),
+        responseMs: Math.max(0, this.clock() - params.startedAt),
         providerStatus: 502,
-        summary: 'Could not reach OpenAI service.',
+        summary: params.networkErrorSummary,
       };
     }
   }

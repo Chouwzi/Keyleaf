@@ -35,6 +35,12 @@ CREATE TABLE public.ai_models (
 CREATE INDEX idx_ai_models_enabled_priority
   ON public.ai_models (enabled, priority ASC, id ASC);
 
+CREATE UNIQUE INDEX idx_ai_models_single_default_fast
+  ON public.ai_models (is_default_fast) WHERE is_default_fast = true;
+
+CREATE UNIQUE INDEX idx_ai_models_single_default_deep
+  ON public.ai_models (is_default_deep) WHERE is_default_deep = true;
+
 ALTER TABLE public.ai_models ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ai_models FORCE ROW LEVEL SECURITY;
 
@@ -87,9 +93,11 @@ CREATE POLICY user_profiles_select_own ON public.user_profiles
   FOR SELECT TO authenticated
   USING (auth.uid() = user_id);
 
-CREATE POLICY user_profiles_insert_own ON public.user_profiles
+-- Profiles are provisioned exclusively by trusted backend/service workflows,
+-- preventing self-assigned unlimited quotas, usage forgery, or cross-user email squatting.
+CREATE POLICY user_profiles_insert_denied ON public.user_profiles
   FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() = user_id AND role = 'user' AND status = 'active');
+  WITH CHECK (auth.uid() = user_id AND false);
 
 -- Users cannot self-escalate role, unsuspend, or raise limits via PostgREST.
 CREATE POLICY user_profiles_update_denied ON public.user_profiles
@@ -153,7 +161,7 @@ CREATE POLICY usage_events_delete_denied ON public.usage_events
 -- ---------------------------------------------------------------------------
 CREATE TABLE public.system_config (
   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-  cors_allowed_origins jsonb NOT NULL DEFAULT '["https://app.keyleaf.dev","http://127.0.0.1:5173"]'::jsonb,
+  cors_allowed_origins jsonb NOT NULL DEFAULT '["https://app.keyleaf.dev"]'::jsonb,
   allowed_upstream_hosts jsonb NOT NULL DEFAULT '["generativelanguage.googleapis.com","api.openai.com"]'::jsonb,
   rate_limits jsonb NOT NULL DEFAULT '{"synthesisPerMin":30,"synthesisPerDay":1000,"syncOpsPerMin":120,"audioUploadsPerHour":60,"authPerMin":20,"adminPerMin":120,"globalPerMin":600}'::jsonb,
   default_user_quotas jsonb NOT NULL DEFAULT '{"monthlyRequestLimit":2000,"monthlyTokenLimit":5000000,"r2StorageLimitBytes":1073741824}'::jsonb,
@@ -303,106 +311,11 @@ INSERT INTO public.ai_models (
   supports_streaming, priority, max_context_tokens, input_cost_per_1m_usd, output_cost_per_1m_usd,
   description, is_default_fast, is_default_deep, created_at, updated_at
 ) VALUES
-  (
-    'gemini-flash-lite-latest',
-    'Gemini Flash Lite',
-    'gemini',
-    'fast',
-    '["fast","deep"]'::jsonb,
-    true,
-    true,
-    true,
-    true,
-    10,
-    1048576,
-    0.075,
-    0.30,
-    'Fast everyday lecture note capture and structured summaries.',
-    true,
-    true,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gemini-2.5-flash',
-    'Gemini 2.5 Flash',
-    'gemini',
-    'balanced',
-    '["fast","deep"]'::jsonb,
-    false,
-    true,
-    true,
-    true,
-    20,
-    1048576,
-    0.30,
-    2.50,
-    'Balanced reasoning and rich multi-section lecture synthesis.',
-    false,
-    false,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gemini-2.5-pro',
-    'Gemini 2.5 Pro',
-    'gemini',
-    'deep',
-    '["deep"]'::jsonb,
-    false,
-    true,
-    true,
-    true,
-    30,
-    2097152,
-    1.25,
-    10.00,
-    'Deep academic synthesis for complex technical and math lectures.',
-    false,
-    false,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gpt-4o-transcribe',
-    'GPT-4o Transcribe',
-    'openai_transcriptions',
-    'fast',
-    '["fast"]'::jsonb,
-    false,
-    true,
-    true,
-    false,
-    40,
-    128000,
-    2.50,
-    10.00,
-    'Direct speech transcription via OpenAI audio service.',
-    false,
-    false,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gpt-4o-audio-preview',
-    'GPT-4o Audio',
-    'openai_chat_input_audio',
-    'deep',
-    '["fast","deep"]'::jsonb,
-    false,
-    true,
-    false,
-    true,
-    50,
-    128000,
-    2.50,
-    10.00,
-    'Multimodal audio-to-notes synthesis via OpenAI service.',
-    false,
-    false,
-    1765450000000,
-    1765450000000
-  )
+  ('gemini-flash-lite-latest', 'Gemini Flash Lite', 'gemini', 'fast', '["fast","deep"]'::jsonb, true, true, true, true, 10, 1048576, 0.075, 0.30, 'Fast everyday lecture note capture and structured summaries.', true, true, 1765450000000, 1765450000000),
+  ('gemini-2.5-flash', 'Gemini 2.5 Flash', 'gemini', 'balanced', '["fast","deep"]'::jsonb, false, true, true, true, 20, 1048576, 0.30, 2.50, 'Balanced reasoning and rich multi-section lecture synthesis.', false, false, 1765450000000, 1765450000000),
+  ('gemini-2.5-pro', 'Gemini 2.5 Pro', 'gemini', 'deep', '["deep"]'::jsonb, false, true, true, true, 30, 2097152, 1.25, 10.00, 'Deep academic synthesis for complex technical and math lectures.', false, false, 1765450000000, 1765450000000),
+  ('gpt-4o-transcribe', 'GPT-4o Transcribe', 'openai_transcriptions', 'fast', '["fast"]'::jsonb, false, true, true, false, 40, 128000, 2.50, 10.00, 'Direct speech transcription via OpenAI audio service.', false, false, 1765450000000, 1765450000000),
+  ('gpt-4o-audio-preview', 'GPT-4o Audio', 'openai_chat_input_audio', 'deep', '["fast","deep"]'::jsonb, false, true, false, true, 50, 128000, 2.50, 10.00, 'Multimodal audio-to-notes synthesis via OpenAI service.', false, false, 1765450000000, 1765450000000)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.system_config (id, updated_at)
@@ -450,6 +363,7 @@ DECLARE
   v_now_ms bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
   v_entity_type text;
   v_lecture_id text := NULL;
+  v_course_id text := 'course-default';
   v_mic_sensitivity integer := 50;
 BEGIN
   IF v_uid IS NULL THEN
@@ -498,7 +412,7 @@ BEGIN
     VALUES (
       p_entity_id,
       v_uid,
-      COALESCE(NULLIF(btrim(p_payload->>'title'), ''), 'Untitled Course'),
+      COALESCE(NULLIF(left(btrim(p_payload->>'title'), 200), ''), 'Untitled Course'),
       CASE WHEN (p_payload->>'colorHex') ~ '^#[0-9A-Fa-f]{6}$' THEN p_payload->>'colorHex' ELSE '#2563EB' END,
       COALESCE(left(p_payload->>'glossaryHint', 4000), ''),
       v_now_ms,
@@ -519,12 +433,28 @@ BEGIN
   ELSIF p_op_kind = 'upsert_lecture' THEN
     v_entity_type := 'lecture';
     v_lecture_id := p_entity_id;
+    v_course_id := CASE
+      WHEN (p_payload->>'courseId') ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' THEN p_payload->>'courseId'
+      ELSE 'course-default'
+    END;
+    INSERT INTO public.courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
+    VALUES (
+      v_course_id,
+      v_uid,
+      CASE WHEN v_course_id = 'course-default' THEN 'General Course' ELSE v_course_id END,
+      '#2563EB',
+      '',
+      v_now_ms,
+      v_now_ms,
+      NULL
+    )
+    ON CONFLICT (user_id, id) DO NOTHING;
     INSERT INTO public.lectures (id, user_id, course_id, title, started_at, ended_at, duration_ms, audio_path, status, updated_at, deleted_at)
     VALUES (
       p_entity_id,
       v_uid,
-      COALESCE(p_payload->>'courseId', 'course-default'),
-      COALESCE(NULLIF(btrim(p_payload->>'title'), ''), 'Untitled Lecture'),
+      v_course_id,
+      COALESCE(NULLIF(left(btrim(p_payload->>'title'), 300), ''), 'Untitled Lecture'),
       v_now_ms,
       NULL,
       0,
@@ -560,9 +490,9 @@ BEGIN
       CASE WHEN (p_payload->>'finalReviewDepth') IN ('thorough','standard','off') THEN p_payload->>'finalReviewDepth' ELSE 'standard' END,
       CASE WHEN (p_payload->>'capturePace') IN ('balanced','fast') THEN p_payload->>'capturePace' ELSE 'balanced' END,
       v_mic_sensitivity,
-      COALESCE((p_payload->>'noiseSuppression')::boolean, true),
-      COALESCE((p_payload->>'autoRecordMeetings')::boolean, false),
-      COALESCE((p_payload->>'saveLocalAudioBackup')::boolean, true),
+      CASE WHEN jsonb_typeof(p_payload->'noiseSuppression') = 'boolean' THEN (p_payload->>'noiseSuppression')::boolean ELSE true END,
+      CASE WHEN jsonb_typeof(p_payload->'autoRecordMeetings') = 'boolean' THEN (p_payload->>'autoRecordMeetings')::boolean ELSE false END,
+      CASE WHEN jsonb_typeof(p_payload->'saveLocalAudioBackup') = 'boolean' THEN (p_payload->>'saveLocalAudioBackup')::boolean ELSE true END,
       v_now_ms
     )
     ON CONFLICT (user_id) DO UPDATE
@@ -614,7 +544,7 @@ REVOKE ALL ON
 FROM anon;
 
 GRANT SELECT ON public.ai_models TO authenticated;
-GRANT SELECT, INSERT ON public.user_profiles TO authenticated;
+GRANT SELECT ON public.user_profiles TO authenticated;
 GRANT SELECT ON public.usage_events TO authenticated;
 
 REVOKE ALL ON FUNCTION public.is_current_user_admin() FROM PUBLIC, anon;

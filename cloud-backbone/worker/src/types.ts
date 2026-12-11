@@ -77,6 +77,25 @@ export const VALID_CALLOUT_KINDS: ReadonlySet<CalloutKind> = new Set([
   'note',
 ]);
 
+export const VALID_SUMMARY_STYLES: ReadonlySet<NoteSummaryStyle> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+
+export const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<FinalReviewDepth> = new Set([
+  'thorough',
+  'standard',
+  'off',
+]);
+
+export const VALID_CAPTURE_PACES: ReadonlySet<CapturePace> = new Set([
+  'balanced',
+  'fast',
+]);
+
 // ---------------------------------------------------------------------------
 // Minimal Web-Standard Cloudflare Workers Structural Bindings (Zero npm deps)
 // ---------------------------------------------------------------------------
@@ -210,6 +229,8 @@ export interface WorkerEnv {
   AVAILABLE_MODELS_JSON?: string;
   DEFAULT_FAST_MODEL?: string;
   DEFAULT_DEEP_MODEL?: string;
+  DEFAULT_GEMINI_MODEL?: string;
+  TRUST_X_FORWARDED_FOR?: string;
   ALLOWED_ORIGINS?: string;
   ALLOWED_UPSTREAM_HOSTS?: string;
   MAX_AUDIO_UPLOAD_BYTES?: string;
@@ -659,7 +680,9 @@ export const USER_ERROR_MESSAGES = {
   INVALID_CREDENTIALS: 'The email or password is not valid.',
   CONFIG_INVALID: 'One or more settings values are not valid.',
   SELF_ACTION_BLOCKED: 'You cannot pause, demote, or delete your own administrator account.',
+  LAST_ADMIN_BLOCKED: 'At least one active administrator account must remain.',
   SERVICE_MAINTENANCE: 'The note service is undergoing maintenance. Please try again shortly.',
+  SERVICE_UNAVAILABLE: 'The note service is temporarily unavailable. Please try again shortly.',
   INTERNAL_ERROR: 'Something went wrong. Please try again shortly.',
 } as const;
 
@@ -694,7 +717,15 @@ export const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 export const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
-export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
 
 export function isValidUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_REGEX.test(value);
@@ -720,12 +751,15 @@ export function isValidModelId(value: unknown): value is string {
 }
 
 export function isValidEmail(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.trim().length >= 3 &&
-    value.trim().length <= 320 &&
-    EMAIL_REGEX.test(value.trim())
-  );
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < 3 || trimmed.length > 320 || !EMAIL_REGEX.test(trimmed)) {
+    return false;
+  }
+  const lastDot = trimmed.lastIndexOf('.');
+  return lastDot > 0 && trimmed.length - lastDot - 1 >= 2;
 }
 
 export function normalizeEmail(value: string): string {

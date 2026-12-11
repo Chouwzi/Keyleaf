@@ -2,10 +2,15 @@ import { describe, expect, test } from 'bun:test';
 import { generateEs256KeyPair, signEs256Jwt } from '../src/auth';
 import { createCloudBackboneWorker } from '../src/index';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
-import { InMemoryR2Bucket } from '../src/r2Audio';
+import { handleR2AudioUpload, InMemoryR2Bucket } from '../src/r2Audio';
 import { SupabasePostgrestStorageBackend } from '../src/supabaseStorage';
 import { CloudApiError, type WorkerEnv } from '../src/types';
-import { SqliteD1TestDatabase } from './d1Harness';
+import {
+  buildValidOggOpus,
+  buildValidWavFixture,
+  generateTestEs256PrivateJwkJson,
+  SqliteD1TestDatabase,
+} from './d1Harness';
 
 const FIXED_NOW = 1_796_050_000_000;
 
@@ -15,25 +20,6 @@ function encodeBase64(bytes: Uint8Array): string {
     bin += String.fromCharCode(bytes[i]!);
   }
   return btoa(bin);
-}
-
-function buildValidWavFixture(payloadBytes: number = 64): Uint8Array {
-  const wav = new Uint8Array(44 + payloadBytes);
-  // RIFF....WAVE
-  wav.set([0x52, 0x49, 0x46, 0x46], 0);
-  wav.set([0x57, 0x41, 0x56, 0x45], 8);
-  wav.set([0x66, 0x6d, 0x74, 0x20], 12);
-  wav.set([0x64, 0x61, 0x74, 0x61], 36);
-  return wav;
-}
-
-function buildValidOggOpus(payloadBytes: number = 64): Uint8Array {
-  const bytes = new Uint8Array(28 + 8 + payloadBytes);
-  bytes.set([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02], 0);
-  bytes[26] = 1;
-  bytes[27] = 8 + payloadBytes;
-  bytes.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 28);
-  return bytes;
 }
 
 describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, Quotas, R2 Delete & Supabase Backend', () => {
@@ -68,8 +54,10 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
         )) as typeof fetch,
     });
 
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('models-kid-1');
     const env: WorkerEnv = {
       DB: db,
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
       AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
       ALLOWED_ORIGINS: 'https://app.keyleaf.dev',
       GEMINI_API_KEY: 'secret-never-log-this-value',
@@ -334,9 +322,11 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
         )) as typeof fetch,
     });
 
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('quota-kid-1');
     const envWithR2: WorkerEnv = {
       DB: db,
       R2_AUDIO: bucket,
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
       AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
       ADMIN_BOOTSTRAP_EMAIL: 'ops@keyleaf.dev',
       ADMIN_BOOTSTRAP_PASSWORD: 'OpsPassword!2026',
@@ -565,11 +555,13 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
         )) as typeof fetch,
     });
 
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('ext-local-kid');
     const env: WorkerEnv = {
       DB: db,
       R2_AUDIO: bucket,
       SUPABASE_ISSUER: extIssuer,
       SUPABASE_AUDIENCE: 'authenticated',
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
       AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
       ADMIN_BOOTSTRAP_EMAIL: 'ops@keyleaf.dev',
       ADMIN_BOOTSTRAP_PASSWORD: 'OpsPassword!2026',
@@ -680,6 +672,310 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
         env,
       );
       expect(deletedMe.status).toBe(401);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('DR billing/quota regressions: CRITICAL-02 zero-quota enforcement, HIGH-02 parallel TOCTOU + SSE cancel billing, HIGH-06 Supabase fail-closed, MEDIUM-06 rollover/overwrite/rollback', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    let now = FIXED_NOW;
+    const bucket = new InMemoryR2Bucket(() => now);
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('billing-kid');
+    const pendingBg: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(promise: Promise<unknown>) {
+        pendingBg.push(promise);
+      },
+    };
+
+    const encoder = new TextEncoder();
+    let streamMode = false;
+    let failUpstream = false;
+    const worker = createCloudBackboneWorker({
+      clock: () => now,
+      logSink: () => {},
+      fetchFn: (async () => {
+        if (failUpstream) {
+          return new Response('Upstream outage', { status: 502 });
+        }
+        if (streamMode) {
+          const sse = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"verbatimTranscript":"Partial before disconnect","mutations":[]}' }] } }] })}\n\n`,
+                ),
+              );
+              // Keep stream open so client cancel happens mid-stream!
+            },
+          });
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"verbatimTranscript":"ok","mutations":[]}' }] } }],
+            usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 15, totalTokenCount: 40 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const env: WorkerEnv = {
+      DB: db,
+      R2_AUDIO: bucket,
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+      AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+      ADMIN_BOOTSTRAP_EMAIL: 'billing-admin@keyleaf.dev',
+      ADMIN_BOOTSTRAP_PASSWORD: 'BillingAdmin!2026',
+      GEMINI_API_KEY: 'test-gemini-placeholder',
+    };
+
+    try {
+      const admin = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'billing-admin@keyleaf.dev', password: 'BillingAdmin!2026' }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string };
+
+      const user = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'race-user@keyleaf.dev', password: 'RaceUser!2026' }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string; user: { id: string } };
+
+      // CRITICAL-02: Setting monthlyRequestLimit = 0 and r2StorageLimitBytes = 0 enforces ZERO allowance (never unlimited!).
+      await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/users/${user.user.id}`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${admin.accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quotas: { monthlyRequestLimit: 0, r2StorageLimitBytes: 0 } }),
+        }),
+        env,
+      );
+
+      const zeroQuotaSyn = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${user.accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lectureId: 'lec-z', existingBlocks: [] }),
+        }),
+        env,
+      );
+      expect(zeroQuotaSyn.status).toBe(429);
+
+      const zeroStoragePut = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/audio/lec-z', {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${user.accessToken}`, 'Content-Type': 'audio/ogg' },
+          body: buildValidOggOpus(40) as BodyInit,
+        }),
+        env,
+      );
+      expect(zeroStoragePut.status).toBe(413);
+
+      // HIGH-02: Parallel TOCTOU burst — 5 concurrent requests with monthlyRequestLimit = 1 -> ONLY 1 succeeds!
+      await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/users/${user.user.id}`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${admin.accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quotas: { monthlyRequestLimit: 1 } }),
+        }),
+        env,
+      );
+
+      const burstStatuses = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          worker
+            .fetch(
+              new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${user.accessToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ lectureId: 'lec-burst', existingBlocks: [] }),
+              }),
+              env,
+              ctx,
+            )
+            .then((r) => r.status),
+        ),
+      );
+      await Promise.all(pendingBg.splice(0));
+      expect(burstStatuses.filter((s) => s === 200)).toHaveLength(1);
+      expect(burstStatuses.filter((s) => s === 429)).toHaveLength(4);
+
+      // MEDIUM-06: Monthly quota auto-rollover after 30 days resets usage automatically!
+      now += 31 * 86_400_000;
+      const reLoginUser = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'race-user@keyleaf.dev', password: 'RaceUser!2026' }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string };
+      const reLoginAdmin = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'billing-admin@keyleaf.dev', password: 'BillingAdmin!2026' }),
+          }),
+          env,
+        )
+      ).json()) as { accessToken: string };
+      const freshUserToken = reLoginUser.accessToken;
+      const freshAdminToken = reLoginAdmin.accessToken;
+
+      const rolledMe = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/me', {
+            headers: { Authorization: `Bearer ${freshUserToken}` },
+          }),
+          env,
+        )
+      ).json()) as { usage: { monthlyRequestsUsed: number; monthlyTokensUsed: number } };
+      expect(rolledMe.usage.monthlyRequestsUsed).toBe(0);
+      expect(rolledMe.usage.monthlyTokensUsed).toBe(0);
+
+      // HIGH-02: Pre-token upstream 502 failure refunds the reserved monthly request slot!
+      failUpstream = true;
+      const upstreamFailRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${freshUserToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lectureId: 'lec-refund', existingBlocks: [] }),
+        }),
+        env,
+        ctx,
+      );
+      failUpstream = false;
+      expect(upstreamFailRes.status).toBe(502);
+      const afterRefundMe = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/me', {
+            headers: { Authorization: `Bearer ${freshUserToken}` },
+          }),
+          env,
+        )
+      ).json()) as { usage: { monthlyRequestsUsed: number } };
+      expect(afterRefundMe.usage.monthlyRequestsUsed).toBe(0);
+
+      // HIGH-02: Aborting an SSE stream after receiving delta text STILL accounts request + tokens!
+      streamMode = true;
+      const sseRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${freshUserToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
+          body: JSON.stringify({ lectureId: 'lec-abort', existingBlocks: [] }),
+        }),
+        env,
+        ctx,
+      );
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      await reader.read(); // status frame
+      await reader.read(); // delta frame
+      await reader.cancel(); // abrupt client disconnect before event: done!
+      await Promise.all(pendingBg.splice(0));
+
+      const afterAbortMe = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/me', {
+            headers: { Authorization: `Bearer ${freshUserToken}` },
+          }),
+          env,
+        )
+      ).json()) as { usage: { monthlyRequestsUsed: number; monthlyTokensUsed: number } };
+      expect(afterAbortMe.usage.monthlyRequestsUsed).toBe(1);
+      expect(afterAbortMe.usage.monthlyTokensUsed).toBeGreaterThan(0);
+
+      // MEDIUM-06: Overwriting an existing lecture audio file subtracts replaced bytes (no quota overcount!).
+      const ogg80 = buildValidOggOpus(80);
+      await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/users/${user.user.id}`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${freshAdminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quotas: { r2StorageLimitBytes: ogg80.byteLength + 10 } }),
+        }),
+        env,
+      );
+      const firstUpload = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/audio/lec-overwrite', {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${freshUserToken}`, 'Content-Type': 'audio/ogg' },
+          body: ogg80 as BodyInit,
+        }),
+        env,
+      );
+      expect(firstUpload.status).toBe(201);
+
+      const secondOverwrite = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/audio/lec-overwrite', {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${freshUserToken}`, 'Content-Type': 'audio/ogg' },
+          body: ogg80 as BodyInit,
+        }),
+        env,
+      );
+      expect(secondOverwrite.status).toBe(201);
+
+      // MEDIUM-06: Fresh R2 upload rolls back R2 object if onUploaded metadata write throws!
+      const rollbackBucket = new InMemoryR2Bucket(() => now);
+      await expect(
+        handleR2AudioUpload(
+          new Request('https://api.keyleaf.dev/v1/audio/lec-rb', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'audio/ogg' },
+            body: buildValidOggOpus(32) as BodyInit,
+          }),
+          rollbackBucket,
+          user.user.id,
+          'lec-rb',
+          {
+            onUploaded: async () => {
+              throw new Error('simulated D1 failure');
+            },
+          },
+        ),
+      ).rejects.toThrow('simulated D1 failure');
+      expect(rollbackBucket.listKeys()).toEqual([]);
+
+      // HIGH-06: SupabasePostgrestStorageBackend fails closed when userBearerToken is absent (never falls back to serviceRoleKey!).
+      const noJwtBackend = new SupabasePostgrestStorageBackend({
+        supabaseUrl: 'https://demo-proj.supabase.co',
+        anonKey: 'anon-placeholder',
+        serviceRoleKey: 'service-role-must-not-be-used',
+        fetchFn: (async () => {
+          throw new Error('fetch must not be called without userBearerToken');
+        }) as typeof fetch,
+      });
+      await expect(
+        noJwtBackend.rebalanceLecture('11111111-1111-4111-8111-111111111111', 'lec-1'),
+      ).rejects.toThrow(CloudApiError);
     } finally {
       db.close();
     }

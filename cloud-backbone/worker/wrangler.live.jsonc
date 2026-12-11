@@ -31,7 +31,7 @@
     "AUTH_JWT_ISSUER": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev/v1/auth",
     "SUPABASE_AUDIENCE": "authenticated",
     "ADMIN_BOOTSTRAP_EMAIL": "admin@keyleaf.dev",
-    "ALLOWED_ORIGINS": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev,https://app.keyleaf.dev,http://127.0.0.1:5173,http://localhost:5173",
+    "ALLOWED_ORIGINS": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev,https://app.keyleaf.dev",
     "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
     "MAX_AUDIO_UPLOAD_BYTES": "52428800",
     "MAX_JSON_BODY_BYTES": "1048576",

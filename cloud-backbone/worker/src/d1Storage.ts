@@ -1,8 +1,10 @@
 import {
-  computeOverviewAnalytics,
+  buildOverviewAlerts,
+  buildPagination,
+  computeDeltaPct,
   createDefaultSystemConfig,
-  isNearQuota,
-  paginateArray,
+  initEnabledModelUsageMap,
+  sortUsageByModel,
   type AppendAuditLogInput,
   type AppendErrorLogInput,
   type ControlPlaneStore,
@@ -15,12 +17,12 @@ import {
   type ListUsersResult,
   type PatchSystemConfigInput,
   type PatchUserInput,
+  type RefreshTokenRecord,
+  type RotateRefreshTokenParams,
+  type RotateRefreshTokenResult,
 } from './adminStore';
-import {
-  isValidKey,
-  rebalanceKeys,
-  SERVER_REBALANCE_THRESHOLD,
-} from './fractionalIndex';
+import { constantTimeEqual } from './auth';
+import { rebalanceKeys, SERVER_REBALANCE_THRESHOLD } from './fractionalIndex';
 import {
   resolveDefaultModelIds,
   resolveSeedModelsFromEnv,
@@ -29,7 +31,18 @@ import {
   type PatchModelInput,
 } from './modelCatalog';
 import {
+  computeUpdatedBlockState,
+  DEFAULT_STUDIO_PREFERENCES,
+  isEntitySyncOpKind,
+  makeSyncResult,
+  normalizeCourseUpsertPayload,
+  normalizeLectureUpsertPayload,
+  normalizePreferencesPayload,
+  prepareInsertBlock,
+  prepareReplaceBlock,
   RESERVED_REBALANCE_OP_PREFIX,
+  resolveOpUpdatedAt,
+  validateExistingBlockMutation,
   validateOptionalBlockFields,
   type LectureRecord,
   type PullOpsResult,
@@ -40,9 +53,9 @@ import {
   type SyncOpResult,
   type SyncStorageBackend,
 } from './opLogSync';
+import { needsMonthlyQuotaRollover } from './rateLimit';
 import {
   CloudApiError,
-  isValidEntityId,
   normalizeEmail,
   normalizeUuid,
   type AccessMode,
@@ -74,7 +87,6 @@ import {
   type SystemFeaturesConfig,
   type UploadCapsConfig,
   type UsageEventInput,
-  type UsageEventRecord,
   type UserQuotas,
   type UserRole,
   type UserStatus,
@@ -110,12 +122,94 @@ function asBool(value: unknown): boolean {
   return value === true || value === 1 || value === '1';
 }
 
-const VALID_LECTURE_STATUSES: ReadonlySet<string> = new Set(['RECORDING', 'PAUSED', 'COMPLETED']);
+function isSqliteUniqueError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes('unique constraint') || msg.includes('primary key');
+}
+
+function escapeSqlLike(term: string): string {
+  return `%${term.replace(/[\\%_]/g, '\\$&')}%`;
+}
+
+function mapNoteBlockRow(r: Record<string, unknown>): NoteBlockRecord {
+  return {
+    id: String(r['id']),
+    userId: String(r['user_id']),
+    lectureId: String(r['lecture_id']),
+    sortKey: String(r['sort_key']),
+    type: String(r['type']) as BlockType,
+    contentMd: String(r['content_md'] ?? ''),
+    codeLang: r['code_lang'] === null ? null : String(r['code_lang']),
+    calloutKind: r['callout_kind'] === null ? null : (String(r['callout_kind']) as CalloutKind),
+    audioStartMs: asInt(r['audio_start_ms']),
+    audioEndMs: asInt(r['audio_end_ms']),
+    status: String(r['status']) as BlockStatus,
+    supersededBy: r['superseded_by'] === null ? null : String(r['superseded_by']),
+    revision: asInt(r['revision'], 1),
+    updatedAt: asInt(r['updated_at']),
+  };
+}
+
+function mapAudioObjectRow(r: Record<string, unknown>): AudioObjectRecord {
+  return {
+    userId: String(r['user_id']),
+    lectureId: String(r['lecture_id']),
+    r2Key: String(r['r2_key']),
+    sizeBytes: asInt(r['size_bytes']),
+    sha256Hex: String(r['sha256_hex']),
+    durationMs: asInt(r['duration_ms']),
+    createdAt: asInt(r['created_at']),
+    updatedAt: asInt(r['updated_at']),
+  };
+}
+
+function mapAuditLogRow(r: Record<string, unknown>): AdminAuditLogRow {
+  return {
+    id: asInt(r['id']),
+    actorId: r['actor_id'] === null ? null : String(r['actor_id']),
+    actorEmail: String(r['actor_email'] ?? ''),
+    action: String(r['action']),
+    targetType: String(r['target_type']),
+    targetId: String(r['target_id'] ?? ''),
+    outcome: String(r['outcome']) as AuditOutcome,
+    summary: String(r['summary'] ?? ''),
+    beforeState: safeJsonParse<Record<string, unknown> | null>(r['before_state_json'], null),
+    afterState: safeJsonParse<Record<string, unknown> | null>(r['after_state_json'], null),
+    sourceIp: String(r['source_ip'] ?? ''),
+    createdAt: asInt(r['created_at']),
+  };
+}
+
+function mapErrorLogRow(r: Record<string, unknown>): ServerErrorLogRow {
+  return {
+    id: asInt(r['id']),
+    requestId: String(r['request_id']),
+    route: String(r['route']),
+    method: String(r['method']),
+    statusCode: asInt(r['status_code']),
+    errorCode: String(r['error_code']),
+    severity: String(r['severity']) as ErrorSeverity,
+    userId: r['user_id'] === null ? null : String(r['user_id']),
+    modelId: r['model_id'] === null ? null : String(r['model_id']),
+    latencyMs: asInt(r['latency_ms']),
+    summary: String(r['summary'] ?? ''),
+    createdAt: asInt(r['created_at']),
+  };
+}
+
+const RATE_BUCKET_RETENTION_MS = 48 * 3_600_000; // 48 hours
+const RATE_BUCKET_PRUNE_INTERVAL_OPS = 250;
+const NEAR_QUOTA_SQL_CASE = `CASE WHEN
+  (u.monthly_request_limit > 0 AND u.monthly_requests_used * 10 >= u.monthly_request_limit * 8)
+  OR (u.monthly_token_limit > 0 AND u.monthly_tokens_used * 10 >= u.monthly_token_limit * 8)
+  OR (u.r2_storage_limit_bytes > 0 AND COALESCE(a.storage_bytes, 0) * 10 >= u.r2_storage_limit_bytes * 8)
+THEN 1 ELSE 0 END`;
 
 /**
  * Production Cloudflare D1 (SQLite) implementation of SyncStorageBackend.
- * Mirrors SQL migrations 0001 + 0002 semantics: tenant-scoped queries, idempotent
- * (user_id, client_op_id), user_locked CAS, base-62 sort_key checks, and atomic server rebalance.
+ * Enforces tenant-scoped queries, idempotent (user_id, client_op_id), atomic SQL CAS
+ * (`AND revision = ?` + `AND status <> 'user_locked'` for AI ops), and epoch-guarded server rebalance.
  */
 export class D1SyncStorageBackend implements SyncStorageBackend {
   private readonly db: D1DatabaseLike;
@@ -166,709 +260,426 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
       )
       .bind(uid, lectureId)
       .all<Record<string, unknown>>();
-
-    return res.results.map((r) => ({
-      id: String(r['id']),
-      userId: String(r['user_id']),
-      lectureId: String(r['lecture_id']),
-      sortKey: String(r['sort_key']),
-      type: String(r['type']) as BlockType,
-      contentMd: String(r['content_md'] ?? ''),
-      codeLang: r['code_lang'] === null ? null : String(r['code_lang']),
-      calloutKind: r['callout_kind'] === null ? null : (String(r['callout_kind']) as CalloutKind),
-      audioStartMs: asInt(r['audio_start_ms']),
-      audioEndMs: asInt(r['audio_end_ms']),
-      status: String(r['status']) as BlockStatus,
-      supersededBy: r['superseded_by'] === null ? null : String(r['superseded_by']),
-      revision: asInt(r['revision'], 1),
-      updatedAt: asInt(r['updated_at']),
-    }));
+    return res.results.map(mapNoteBlockRow);
   }
 
-  async applyOp(userId: string, op: SyncOpInput): Promise<SyncOpResult> {
-    const uid = normalizeUuid(userId);
-
-    if (op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX)) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'INVALID',
-        serverSeq: null,
-        revision: null,
-        conflictReason: 'INVALID_PAYLOAD',
-        needsRebalance: false,
-      };
-    }
-
-    // 1. Idempotency lookup
-    const dup = await this.db
-      .prepare(
-        `SELECT server_seq, resulting_revision
-         FROM sync_ops
-         WHERE user_id = ? AND client_op_id = ?`,
-      )
-      .bind(uid, op.clientOpId)
-      .first<Record<string, unknown>>();
-
-    if (dup) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'DUPLICATE',
-        serverSeq: asInt(dup['server_seq']),
-        revision: asNullableInt(dup['resulting_revision']),
-        conflictReason: null,
-        needsRebalance: false,
-      };
-    }
-
-    const nowMs = this.clock();
-
-    // 2. Entity ops (courses, lectures, studio_preferences)
-    if (
-      op.opKind === 'upsert_course' ||
-      op.opKind === 'delete_course' ||
-      op.opKind === 'upsert_lecture' ||
-      op.opKind === 'delete_lecture' ||
-      op.opKind === 'update_preferences'
-    ) {
-      if (op.actor !== 'user') {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'USER_ACTOR_REQUIRED',
-          needsRebalance: false,
-        };
-      }
-
-      const stmts: D1PreparedStatementLike[] = [];
-      let entityType: SyncOpRecord['entityType'] = 'course';
-      let lectureIdForLog: string | null = null;
-
-      if (op.opKind === 'upsert_course') {
-        entityType = 'course';
-        const title =
-          typeof op.payload.title === 'string' && op.payload.title.trim().length > 0
-            ? op.payload.title.trim().slice(0, 200)
-            : 'Untitled Course';
-        const colorHex =
-          typeof op.payload.colorHex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(op.payload.colorHex)
-            ? op.payload.colorHex
-            : '#2563EB';
-        const glossaryHint =
-          typeof op.payload.glossaryHint === 'string' ? op.payload.glossaryHint.slice(0, 4000) : '';
-        stmts.push(
-          this.db
-            .prepare(
-              `INSERT INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-               ON CONFLICT (user_id, id) DO UPDATE SET
-                 title = excluded.title,
-                 color_hex = excluded.color_hex,
-                 glossary_hint = excluded.glossary_hint,
-                 updated_at = excluded.updated_at,
-                 deleted_at = NULL`,
-            )
-            .bind(op.entityId, uid, title, colorHex, glossaryHint, nowMs, nowMs),
-        );
-      } else if (op.opKind === 'delete_course') {
-        entityType = 'course';
-        stmts.push(
-          this.db
-            .prepare(`UPDATE courses SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?`)
-            .bind(nowMs, nowMs, uid, op.entityId),
-        );
-      } else if (op.opKind === 'upsert_lecture') {
-        entityType = 'lecture';
-        lectureIdForLog = op.entityId;
-        const courseId =
-          typeof op.payload.courseId === 'string' && isValidEntityId(op.payload.courseId)
-            ? op.payload.courseId
-            : 'course-default';
-        const title =
-          typeof op.payload.title === 'string' && op.payload.title.trim().length > 0
-            ? op.payload.title.trim().slice(0, 300)
-            : 'Untitled Lecture';
-        const status =
-          typeof op.payload.status === 'string' && VALID_LECTURE_STATUSES.has(op.payload.status)
-            ? op.payload.status
-            : 'RECORDING';
-        const startedAt =
-          typeof op.payload.startedAt === 'number' && op.payload.startedAt >= 0
-            ? Math.floor(op.payload.startedAt)
-            : nowMs;
-        const endedAt =
-          typeof op.payload.endedAt === 'number' && op.payload.endedAt >= startedAt
-            ? Math.floor(op.payload.endedAt)
-            : null;
-        const durationMs =
-          typeof op.payload.durationMs === 'number' && op.payload.durationMs >= 0
-            ? Math.floor(op.payload.durationMs)
-            : 0;
-        const audioPath =
-          typeof op.payload.audioPath === 'string' ? op.payload.audioPath.slice(0, 512) : '';
-
-        // Ensure parent course exists for tenant FK integrity.
-        stmts.push(
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
-               VALUES (?, ?, ?, '#2563EB', '', ?, ?, NULL)`,
-            )
-            .bind(courseId, uid, courseId === 'course-default' ? 'General Course' : courseId, nowMs, nowMs),
-        );
-        stmts.push(
-          this.db
-            .prepare(
-              `INSERT INTO lectures (id, user_id, course_id, title, started_at, ended_at, duration_ms, audio_path, status, rebalance_epoch, updated_at, deleted_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
-               ON CONFLICT (user_id, id) DO UPDATE SET
-                 title = excluded.title,
-                 ended_at = COALESCE(excluded.ended_at, lectures.ended_at),
-                 duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE lectures.duration_ms END,
-                 audio_path = CASE WHEN excluded.audio_path <> '' THEN excluded.audio_path ELSE lectures.audio_path END,
-                 status = excluded.status,
-                 updated_at = excluded.updated_at,
-                 deleted_at = NULL`,
-            )
-            .bind(op.entityId, uid, courseId, title, startedAt, endedAt, durationMs, audioPath, status, nowMs),
-        );
-      } else if (op.opKind === 'delete_lecture') {
-        entityType = 'lecture';
-        lectureIdForLog = op.entityId;
-        stmts.push(
-          this.db
-            .prepare(`UPDATE lectures SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?`)
-            .bind(nowMs, nowMs, uid, op.entityId),
-        );
-      } else {
-        entityType = 'studio_preferences';
-        const style = op.payload.summaryStyle ?? 'auto';
-        const customPrompt =
-          typeof op.payload.customSummaryPrompt === 'string'
-            ? op.payload.customSummaryPrompt.slice(0, 600)
-            : '';
-        const reviewDepth = op.payload.finalReviewDepth ?? 'standard';
-        const pace = op.payload.capturePace ?? 'balanced';
-        const mic =
-          typeof op.payload.micSensitivity === 'number'
-            ? Math.max(0, Math.min(100, Math.floor(op.payload.micSensitivity)))
-            : 50;
-        const noise = op.payload.noiseSuppression === false ? 0 : 1;
-        const autoRec = op.payload.autoRecordMeetings === true ? 1 : 0;
-        const saveBackup = op.payload.saveLocalAudioBackup === false ? 0 : 1;
-
-        stmts.push(
-          this.db
-            .prepare(
-              `INSERT INTO studio_preferences (user_id, summary_style, custom_summary_prompt, final_review_depth, capture_pace, mic_sensitivity, noise_suppression, auto_record_meetings, save_local_audio_backup, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (user_id) DO UPDATE SET
-                 summary_style = excluded.summary_style,
-                 custom_summary_prompt = excluded.custom_summary_prompt,
-                 final_review_depth = excluded.final_review_depth,
-                 capture_pace = excluded.capture_pace,
-                 mic_sensitivity = excluded.mic_sensitivity,
-                 noise_suppression = excluded.noise_suppression,
-                 auto_record_meetings = excluded.auto_record_meetings,
-                 save_local_audio_backup = excluded.save_local_audio_backup,
-                 updated_at = excluded.updated_at`,
-            )
-            .bind(uid, style, customPrompt, reviewDepth, pace, mic, noise, autoRec, saveBackup, nowMs),
-        );
-      }
-
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT INTO sync_ops (user_id, client_op_id, lecture_id, entity_type, entity_id, op_kind, actor, base_revision, resulting_revision, rebalance_epoch, payload_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
-          )
-          .bind(
-            uid,
-            op.clientOpId,
-            lectureIdForLog,
-            entityType,
-            op.entityId,
-            op.opKind,
-            op.actor,
-            JSON.stringify(op.payload),
-            nowMs,
-          ),
-      );
-
-      const batchResults = await this.db.batch(stmts);
-      const insertMeta = batchResults[batchResults.length - 1]?.meta;
-      let serverSeq = asInt(insertMeta?.last_row_id, 0);
-      if (serverSeq <= 0) {
-        const fetched = await this.db
-          .prepare(`SELECT server_seq FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
-          .bind(uid, op.clientOpId)
-          .first<Record<string, unknown>>();
-        serverSeq = asInt(fetched?.['server_seq'], 1);
-      }
-
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'APPLIED',
-        serverSeq,
-        revision: null,
-        conflictReason: null,
-        needsRebalance: false,
-      };
-    }
-
-    // 3. Block ops — verify lecture ownership
-    const lecture = await this.getLecture(uid, op.lectureId);
-    if (!lecture) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'NOT_FOUND',
-        serverSeq: null,
-        revision: null,
-        conflictReason: 'LECTURE_NOT_FOUND',
-        needsRebalance: false,
-      };
-    }
-
-    const fieldError = validateOptionalBlockFields(op.payload);
-    if (fieldError) {
-      return {
-        clientOpId: op.clientOpId,
-        outcome: 'INVALID',
-        serverSeq: null,
-        revision: null,
-        conflictReason: fieldError,
-        needsRebalance: false,
-      };
-    }
-
-    const updatedAt =
-      typeof op.payload.updatedAt === 'number' &&
-      Number.isFinite(op.payload.updatedAt) &&
-      op.payload.updatedAt >= 0
-        ? Math.floor(op.payload.updatedAt)
-        : nowMs;
-
-    const existingRow = await this.db
+  private async getBlockById(uid: string, blockId: string): Promise<NoteBlockRecord | null> {
+    const row = await this.db
       .prepare(
         `SELECT id, user_id, lecture_id, sort_key, type, content_md, code_lang, callout_kind,
                 audio_start_ms, audio_end_ms, status, superseded_by, revision, updated_at
          FROM note_blocks
          WHERE user_id = ? AND id = ?`,
       )
-      .bind(uid, op.entityId)
+      .bind(uid, blockId)
       .first<Record<string, unknown>>();
+    return row ? mapNoteBlockRow(row) : null;
+  }
 
-    const existing: NoteBlockRecord | null = existingRow
-      ? {
-          id: String(existingRow['id']),
-          userId: String(existingRow['user_id']),
-          lectureId: String(existingRow['lecture_id']),
-          sortKey: String(existingRow['sort_key']),
-          type: String(existingRow['type']) as BlockType,
-          contentMd: String(existingRow['content_md'] ?? ''),
-          codeLang: existingRow['code_lang'] === null ? null : String(existingRow['code_lang']),
-          calloutKind:
-            existingRow['callout_kind'] === null
-              ? null
-              : (String(existingRow['callout_kind']) as CalloutKind),
-          audioStartMs: asInt(existingRow['audio_start_ms']),
-          audioEndMs: asInt(existingRow['audio_end_ms']),
-          status: String(existingRow['status']) as BlockStatus,
-          supersededBy:
-            existingRow['superseded_by'] === null ? null : String(existingRow['superseded_by']),
-          revision: asInt(existingRow['revision'], 1),
-          updatedAt: asInt(existingRow['updated_at']),
-        }
-      : null;
+  private async insertSyncOpLog(params: {
+    uid: string;
+    clientOpId: string;
+    lectureId: string | null;
+    entityType: SyncOpRecord['entityType'];
+    entityId: string;
+    opKind: SyncOpRecord['opKind'];
+    actor: SyncOpRecord['actor'];
+    baseRevision: number | null;
+    resultingRevision: number | null;
+    rebalanceEpoch: number | null;
+    payload: unknown;
+    createdAt: number;
+  }): Promise<number> {
+    const res = await this.db
+      .prepare(
+        `INSERT INTO sync_ops (
+          user_id, client_op_id, lecture_id, entity_type, entity_id, op_kind, actor,
+          base_revision, resulting_revision, rebalance_epoch, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        params.uid,
+        params.clientOpId,
+        params.lectureId,
+        params.entityType,
+        params.entityId,
+        params.opKind,
+        params.actor,
+        params.baseRevision,
+        params.resultingRevision,
+        params.rebalanceEpoch,
+        JSON.stringify(params.payload),
+        params.createdAt,
+      )
+      .run();
+
+    const seq = asInt(res.meta?.last_row_id, 0);
+    if (seq > 0) return seq;
+    const fetched = await this.db
+      .prepare(`SELECT server_seq FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
+      .bind(params.uid, params.clientOpId)
+      .first<Record<string, unknown>>();
+    return asInt(fetched?.['server_seq'], 1);
+  }
+
+  private async insertNoteBlockIfAbsent(block: NoteBlockRecord): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `INSERT OR IGNORE INTO note_blocks (
+           id, user_id, lecture_id, sort_key, type, content_md, code_lang, callout_kind,
+           audio_start_ms, audio_end_ms, status, superseded_by, revision, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)`,
+      )
+      .bind(
+        block.id,
+        block.userId,
+        block.lectureId,
+        block.sortKey,
+        block.type,
+        block.contentMd,
+        block.codeLang,
+        block.calloutKind,
+        block.audioStartMs,
+        block.audioEndMs,
+        block.status,
+        block.updatedAt,
+      )
+      .run();
+    return asInt(res.meta?.changes, 0) === 1;
+  }
+
+  private async resolveAtomicCasConflict(uid: string, op: SyncOpInput): Promise<SyncOpResult> {
+    const latest = await this.getBlockById(uid, op.entityId);
+    if (!latest || latest.lectureId !== op.lectureId) {
+      return makeSyncResult(op.clientOpId, 'NOT_FOUND', 'BLOCK_NOT_FOUND');
+    }
+    if (op.actor === 'ai_synthesis' && latest.status === 'user_locked') {
+      return makeSyncResult(op.clientOpId, 'CONFLICT', 'USER_LOCKED', latest.revision);
+    }
+    return makeSyncResult(op.clientOpId, 'CONFLICT', 'REVISION_MISMATCH', latest.revision);
+  }
+
+  private async applyEntityOp(uid: string, op: SyncOpInput, nowMs: number): Promise<SyncOpResult> {
+    if (op.actor !== 'user') {
+      return makeSyncResult(op.clientOpId, 'CONFLICT', 'USER_ACTOR_REQUIRED');
+    }
 
     const stmts: D1PreparedStatementLike[] = [];
-    let nextRevision = 1;
-    let triggerRebalance = false;
+    let entityType: SyncOpRecord['entityType'] = 'course';
+    let lectureIdForLog: string | null = null;
 
-    if (op.opKind === 'insert_block') {
-      const sortKey = op.payload.sortKey;
-      if (typeof sortKey !== 'string' || !isValidKey(sortKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'INVALID_SORT_KEY',
-          needsRebalance: false,
-        };
-      }
-      if (existing) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'BLOCK_ALREADY_EXISTS',
-          needsRebalance: false,
-        };
-      }
-      let status: BlockStatus =
-        (op.payload.status as BlockStatus | undefined) ??
-        (op.actor === 'user' ? 'user_locked' : 'draft');
-      if (op.actor === 'ai_synthesis' && status === 'user_locked') {
-        status = 'draft';
-      }
-      const audioStartMs = op.payload.audioStartMs ?? 0;
-      const audioEndMs = op.payload.audioEndMs ?? audioStartMs;
+    if (op.opKind === 'upsert_course') {
+      entityType = 'course';
+      const normalized = normalizeCourseUpsertPayload(op.payload);
       stmts.push(
         this.db
           .prepare(
-            `INSERT INTO note_blocks (id, user_id, lecture_id, sort_key, type, content_md, code_lang, callout_kind, audio_start_ms, audio_end_ms, status, superseded_by, revision, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)`,
+            `INSERT INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+             ON CONFLICT (user_id, id) DO UPDATE SET
+               title = excluded.title,
+               color_hex = excluded.color_hex,
+               glossary_hint = excluded.glossary_hint,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL`,
+          )
+          .bind(op.entityId, uid, normalized.title, normalized.colorHex, normalized.glossaryHint, nowMs, nowMs),
+      );
+    } else if (op.opKind === 'delete_course') {
+      entityType = 'course';
+      stmts.push(
+        this.db
+          .prepare(`UPDATE courses SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?`)
+          .bind(nowMs, nowMs, uid, op.entityId),
+      );
+    } else if (op.opKind === 'upsert_lecture') {
+      entityType = 'lecture';
+      lectureIdForLog = op.entityId;
+      const existingLec = await this.getLecture(uid, op.entityId);
+      const normalized = normalizeLectureUpsertPayload(op.payload, nowMs, existingLec ?? undefined);
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
+             VALUES (?, ?, ?, '#2563EB', '', ?, ?, NULL)`,
+          )
+          .bind(
+            normalized.courseId,
+            uid,
+            normalized.courseId === 'course-default' ? 'General Course' : normalized.courseId,
+            nowMs,
+            nowMs,
+          ),
+        this.db
+          .prepare(
+            `INSERT INTO lectures (id, user_id, course_id, title, started_at, ended_at, duration_ms, audio_path, status, rebalance_epoch, updated_at, deleted_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
+             ON CONFLICT (user_id, id) DO UPDATE SET
+               title = excluded.title,
+               ended_at = COALESCE(excluded.ended_at, lectures.ended_at),
+               duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE lectures.duration_ms END,
+               audio_path = CASE WHEN excluded.audio_path <> '' THEN excluded.audio_path ELSE lectures.audio_path END,
+               status = excluded.status,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL`,
           )
           .bind(
             op.entityId,
             uid,
-            op.lectureId,
-            sortKey,
-            op.payload.type ?? 'paragraph',
-            op.payload.contentMd ?? '',
-            op.payload.codeLang ?? null,
-            op.payload.calloutKind ?? null,
-            audioStartMs,
-            audioEndMs,
-            status,
-            updatedAt,
+            normalized.courseId,
+            normalized.title,
+            normalized.startedAt,
+            normalized.endedAt,
+            normalized.durationMs,
+            normalized.audioPath,
+            normalized.status,
+            nowMs,
           ),
       );
-      nextRevision = 1;
-      triggerRebalance = sortKey.length > SERVER_REBALANCE_THRESHOLD;
-    } else if (
-      op.opKind === 'update_block' ||
-      op.opKind === 'user_edit_block' ||
-      op.opKind === 'unlock_block' ||
-      op.opKind === 'retract_block' ||
-      op.opKind === 'delete_block'
-    ) {
-      if (!existing || existing.lectureId !== op.lectureId) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'NOT_FOUND',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'BLOCK_NOT_FOUND',
-          needsRebalance: false,
-        };
-      }
-      if (op.actor === 'ai_synthesis' && existing.status === 'user_locked') {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'USER_LOCKED',
-          needsRebalance: false,
-        };
-      }
-      if (op.actor !== 'user' && (op.opKind === 'user_edit_block' || op.opKind === 'unlock_block')) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'USER_ACTOR_REQUIRED',
-          needsRebalance: false,
-        };
-      }
-      if (op.baseRevision !== undefined && op.baseRevision !== null && existing.revision !== op.baseRevision) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'REVISION_MISMATCH',
-          needsRebalance: false,
-        };
-      }
-      const nextSortKey = op.payload.sortKey ?? existing.sortKey;
-      if (!isValidKey(nextSortKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_SORT_KEY',
-          needsRebalance: false,
-        };
-      }
-      nextRevision = existing.revision + 1;
-
-      if (op.opKind === 'delete_block') {
-        stmts.push(
-          this.db
-            .prepare(`DELETE FROM note_blocks WHERE user_id = ? AND lecture_id = ? AND id = ?`)
-            .bind(uid, op.lectureId, op.entityId),
-        );
-      } else if (op.opKind === 'retract_block') {
-        stmts.push(
-          this.db
-            .prepare(
-              `UPDATE note_blocks
-               SET status = 'retracted', superseded_by = ?, revision = ?, updated_at = ?
-               WHERE user_id = ? AND lecture_id = ? AND id = ?`,
-            )
-            .bind(op.payload.supersededBy ?? null, nextRevision, updatedAt, uid, op.lectureId, op.entityId),
-        );
-      } else if (op.opKind === 'unlock_block') {
-        stmts.push(
-          this.db
-            .prepare(
-              `UPDATE note_blocks
-               SET status = 'stable', revision = ?, updated_at = ?
-               WHERE user_id = ? AND lecture_id = ? AND id = ?`,
-            )
-            .bind(nextRevision, updatedAt, uid, op.lectureId, op.entityId),
-        );
-      } else if (op.opKind === 'user_edit_block') {
-        stmts.push(
-          this.db
-            .prepare(
-              `UPDATE note_blocks
-               SET type = ?, content_md = ?, code_lang = ?, callout_kind = ?, sort_key = ?,
-                   status = 'user_locked', revision = ?, updated_at = ?
-               WHERE user_id = ? AND lecture_id = ? AND id = ?`,
-            )
-            .bind(
-              op.payload.type ?? existing.type,
-              op.payload.contentMd ?? existing.contentMd,
-              op.payload.codeLang !== undefined ? op.payload.codeLang : existing.codeLang,
-              op.payload.calloutKind !== undefined ? op.payload.calloutKind : existing.calloutKind,
-              nextSortKey,
-              nextRevision,
-              updatedAt,
-              uid,
-              op.lectureId,
-              op.entityId,
-            ),
-        );
-        triggerRebalance = nextSortKey.length > SERVER_REBALANCE_THRESHOLD;
-      } else {
-        let nextStatus = (op.payload.status as BlockStatus | undefined) ?? existing.status;
-        if (op.actor === 'ai_synthesis' && nextStatus === 'user_locked') {
-          nextStatus = existing.status;
-        }
-        const nextAudioStart = op.payload.audioStartMs ?? existing.audioStartMs;
-        if (op.payload.audioEndMs !== undefined && op.payload.audioEndMs < nextAudioStart) {
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'INVALID',
-            serverSeq: null,
-            revision: existing.revision,
-            conflictReason: 'INVALID_PAYLOAD',
-            needsRebalance: false,
-          };
-        }
-        const nextAudioEnd = Math.max(nextAudioStart, op.payload.audioEndMs ?? existing.audioEndMs);
-        stmts.push(
-          this.db
-            .prepare(
-              `UPDATE note_blocks
-               SET type = ?, content_md = ?, code_lang = ?, callout_kind = ?, audio_start_ms = ?,
-                   audio_end_ms = ?, sort_key = ?, status = ?, revision = ?, updated_at = ?
-               WHERE user_id = ? AND lecture_id = ? AND id = ?`,
-            )
-            .bind(
-              op.payload.type ?? existing.type,
-              op.payload.contentMd ?? existing.contentMd,
-              op.payload.codeLang !== undefined ? op.payload.codeLang : existing.codeLang,
-              op.payload.calloutKind !== undefined ? op.payload.calloutKind : existing.calloutKind,
-              nextAudioStart,
-              nextAudioEnd,
-              nextSortKey,
-              nextStatus,
-              nextRevision,
-              updatedAt,
-              uid,
-              op.lectureId,
-              op.entityId,
-            ),
-        );
-        triggerRebalance = nextSortKey.length > SERVER_REBALANCE_THRESHOLD;
-      }
-    } else if (op.opKind === 'replace_block') {
-      if (!existing || existing.lectureId !== op.lectureId) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'NOT_FOUND',
-          serverSeq: null,
-          revision: null,
-          conflictReason: 'BLOCK_NOT_FOUND',
-          needsRebalance: false,
-        };
-      }
-      if (op.actor === 'ai_synthesis' && existing.status === 'user_locked') {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'USER_LOCKED',
-          needsRebalance: false,
-        };
-      }
-      if (op.baseRevision !== undefined && op.baseRevision !== null && existing.revision !== op.baseRevision) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'REVISION_MISMATCH',
-          needsRebalance: false,
-        };
-      }
-      const replacement = op.payload.replacement;
-      if (
-        !replacement ||
-        typeof replacement !== 'object' ||
-        Array.isArray(replacement) ||
-        !isValidEntityId(replacement.id)
-      ) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_REPLACEMENT_ID',
-          needsRebalance: false,
-        };
-      }
-      const existingRep = await this.db
-        .prepare(`SELECT id FROM note_blocks WHERE user_id = ? AND id = ?`)
-        .bind(uid, replacement.id)
+    } else if (op.opKind === 'delete_lecture') {
+      entityType = 'lecture';
+      lectureIdForLog = op.entityId;
+      stmts.push(
+        this.db
+          .prepare(`UPDATE lectures SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?`)
+          .bind(nowMs, nowMs, uid, op.entityId),
+      );
+    } else {
+      entityType = 'studio_preferences';
+      const existingPrefRow = await this.db
+        .prepare(`SELECT * FROM studio_preferences WHERE user_id = ?`)
+        .bind(uid)
         .first<Record<string, unknown>>();
-      if (existingRep) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'CONFLICT',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'BLOCK_ALREADY_EXISTS',
-          needsRebalance: false,
-        };
-      }
-      const replacementSortKey = replacement.sortKey ?? existing.sortKey;
-      if (typeof replacementSortKey !== 'string' || !isValidKey(replacementSortKey)) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_SORT_KEY',
-          needsRebalance: false,
-        };
-      }
-      const replacementFieldErr = validateOptionalBlockFields(replacement);
-      if (replacementFieldErr) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: replacementFieldErr,
-          needsRebalance: false,
-        };
-      }
-      const nextAudioStart = replacement.audioStartMs ?? existing.audioStartMs;
-      if (replacement.audioEndMs !== undefined && replacement.audioEndMs < nextAudioStart) {
-        return {
-          clientOpId: op.clientOpId,
-          outcome: 'INVALID',
-          serverSeq: null,
-          revision: existing.revision,
-          conflictReason: 'INVALID_PAYLOAD',
-          needsRebalance: false,
-        };
-      }
-      const nextAudioEnd =
-        replacement.audioEndMs !== undefined
-          ? replacement.audioEndMs
-          : Math.max(nextAudioStart, existing.audioEndMs);
-      nextRevision = existing.revision + 1;
-
-      const replacementStatus: BlockStatus =
-        op.actor === 'ai_synthesis'
-          ? replacement.status && replacement.status !== 'user_locked'
-            ? replacement.status
-            : 'stable'
-          : (replacement.status ?? 'user_locked');
+      const prevPref = existingPrefRow
+        ? {
+            summaryStyle: String(existingPrefRow['summary_style']) as typeof DEFAULT_STUDIO_PREFERENCES.summaryStyle,
+            customSummaryPrompt: String(existingPrefRow['custom_summary_prompt'] ?? ''),
+            finalReviewDepth: String(existingPrefRow['final_review_depth']) as typeof DEFAULT_STUDIO_PREFERENCES.finalReviewDepth,
+            capturePace: String(existingPrefRow['capture_pace']) as typeof DEFAULT_STUDIO_PREFERENCES.capturePace,
+            micSensitivity: asInt(existingPrefRow['mic_sensitivity'], 50),
+            noiseSuppression: asBool(existingPrefRow['noise_suppression']),
+            autoRecordMeetings: asBool(existingPrefRow['auto_record_meetings']),
+            saveLocalAudioBackup: asBool(existingPrefRow['save_local_audio_backup']),
+          }
+        : DEFAULT_STUDIO_PREFERENCES;
+      const pref = normalizePreferencesPayload(op.payload, prevPref);
 
       stmts.push(
         this.db
           .prepare(
-            `UPDATE note_blocks
-             SET status = 'retracted', superseded_by = ?, revision = ?, updated_at = ?
-             WHERE user_id = ? AND lecture_id = ? AND id = ?`,
-          )
-          .bind(replacement.id, nextRevision, updatedAt, uid, op.lectureId, op.entityId),
-        this.db
-          .prepare(
-            `INSERT INTO note_blocks (id, user_id, lecture_id, sort_key, type, content_md, code_lang, callout_kind, audio_start_ms, audio_end_ms, status, superseded_by, revision, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)`,
+            `INSERT INTO studio_preferences (user_id, summary_style, custom_summary_prompt, final_review_depth, capture_pace, mic_sensitivity, noise_suppression, auto_record_meetings, save_local_audio_backup, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (user_id) DO UPDATE SET
+               summary_style = excluded.summary_style,
+               custom_summary_prompt = excluded.custom_summary_prompt,
+               final_review_depth = excluded.final_review_depth,
+               capture_pace = excluded.capture_pace,
+               mic_sensitivity = excluded.mic_sensitivity,
+               noise_suppression = excluded.noise_suppression,
+               auto_record_meetings = excluded.auto_record_meetings,
+               save_local_audio_backup = excluded.save_local_audio_backup,
+               updated_at = excluded.updated_at`,
           )
           .bind(
-            replacement.id,
             uid,
-            op.lectureId,
-            replacementSortKey,
-            replacement.type ?? existing.type,
-            replacement.contentMd ?? '',
-            replacement.codeLang ?? null,
-            replacement.calloutKind ?? null,
-            nextAudioStart,
-            nextAudioEnd,
-            replacementStatus,
-            updatedAt,
+            pref.summaryStyle,
+            pref.customSummaryPrompt,
+            pref.finalReviewDepth,
+            pref.capturePace,
+            pref.micSensitivity,
+            pref.noiseSuppression ? 1 : 0,
+            pref.autoRecordMeetings ? 1 : 0,
+            pref.saveLocalAudioBackup ? 1 : 0,
+            nowMs,
           ),
       );
-      triggerRebalance = replacementSortKey.length > SERVER_REBALANCE_THRESHOLD;
     }
 
-    stmts.push(
-      this.db
-        .prepare(
-          `INSERT INTO sync_ops (user_id, client_op_id, lecture_id, entity_type, entity_id, op_kind, actor, base_revision, resulting_revision, rebalance_epoch, payload_json, created_at)
-           VALUES (?, ?, ?, 'note_block', ?, ?, ?, ?, ?, NULL, ?, ?)`,
-        )
-        .bind(
-          uid,
-          op.clientOpId,
-          op.lectureId,
-          op.entityId,
-          op.opKind,
-          op.actor,
-          op.baseRevision ?? null,
-          nextRevision,
-          JSON.stringify(op.payload),
-          nowMs,
-        ),
-    );
-
-    const results = await this.db.batch(stmts);
-    const meta = results[results.length - 1]?.meta;
-    let serverSeq = asInt(meta?.last_row_id, 0);
-    if (serverSeq <= 0) {
-      const inserted = await this.db
-        .prepare(`SELECT server_seq FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
-        .bind(uid, op.clientOpId)
-        .first<Record<string, unknown>>();
-      serverSeq = asInt(inserted?.['server_seq'], 1);
-    }
-
-    return {
+    await this.db.batch(stmts);
+    const serverSeq = await this.insertSyncOpLog({
+      uid,
       clientOpId: op.clientOpId,
-      outcome: 'APPLIED',
-      serverSeq,
-      revision: nextRevision,
-      conflictReason: null,
-      needsRebalance: triggerRebalance,
-    };
+      lectureId: lectureIdForLog,
+      entityType,
+      entityId: op.entityId,
+      opKind: op.opKind,
+      actor: op.actor,
+      baseRevision: null,
+      resultingRevision: null,
+      rebalanceEpoch: null,
+      payload: op.payload,
+      createdAt: nowMs,
+    });
+    return makeSyncResult(op.clientOpId, 'APPLIED', null, null, serverSeq);
+  }
+
+  async applyOp(userId: string, op: SyncOpInput): Promise<SyncOpResult> {
+    const uid = normalizeUuid(userId);
+    if (op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX)) {
+      return makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_PAYLOAD');
+    }
+
+    const dup = await this.db
+      .prepare(`SELECT server_seq, resulting_revision FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
+      .bind(uid, op.clientOpId)
+      .first<Record<string, unknown>>();
+    if (dup) {
+      return makeSyncResult(
+        op.clientOpId,
+        'DUPLICATE',
+        null,
+        asNullableInt(dup['resulting_revision']),
+        asInt(dup['server_seq']),
+      );
+    }
+
+    const nowMs = this.clock();
+    if (isEntitySyncOpKind(op.opKind)) {
+      return this.applyEntityOp(uid, op, nowMs);
+    }
+
+    const lecture = await this.getLecture(uid, op.lectureId);
+    if (!lecture) {
+      return makeSyncResult(op.clientOpId, 'NOT_FOUND', 'LECTURE_NOT_FOUND');
+    }
+
+    const fieldError = validateOptionalBlockFields(op.payload);
+    if (fieldError) {
+      return makeSyncResult(op.clientOpId, 'INVALID', fieldError);
+    }
+
+    const updatedAt = resolveOpUpdatedAt(op.payload, nowMs);
+    const existing = await this.getBlockById(uid, op.entityId);
+    const aiLockGuard = op.actor === 'ai_synthesis' ? ` AND status <> 'user_locked'` : '';
+    let nextRevision = 1;
+    let triggerRebalance = false;
+
+    if (op.opKind === 'insert_block') {
+      const prepared = prepareInsertBlock(uid, op, existing, updatedAt);
+      if ('error' in prepared) return prepared.error;
+      const inserted = await this.insertNoteBlockIfAbsent(prepared.block);
+      if (!inserted) {
+        const latest = await this.getBlockById(uid, op.entityId);
+        return makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', latest?.revision ?? 1);
+      }
+      nextRevision = 1;
+      triggerRebalance = prepared.triggerRebalance;
+    } else if (op.opKind === 'replace_block') {
+      const repId =
+        op.payload.replacement && typeof op.payload.replacement.id === 'string'
+          ? op.payload.replacement.id
+          : '';
+      const existingRep = repId ? await this.getBlockById(uid, repId) : null;
+      const prepared = prepareReplaceBlock(uid, op, existing, existingRep !== null, updatedAt);
+      if ('error' in prepared) return prepared.error;
+      const target = existing!;
+      const rep = prepared.replacement;
+      nextRevision = prepared.nextRevision;
+
+      const retractRes = await this.db
+        .prepare(
+          `UPDATE note_blocks
+           SET status = 'retracted', superseded_by = ?, revision = ?, updated_at = ?
+           WHERE user_id = ? AND lecture_id = ? AND id = ? AND revision = ?${aiLockGuard}`,
+        )
+        .bind(rep.id, nextRevision, updatedAt, uid, op.lectureId, op.entityId, target.revision)
+        .run();
+      if (asInt(retractRes.meta?.changes, 0) !== 1) {
+        return this.resolveAtomicCasConflict(uid, op);
+      }
+
+      const repInserted = await this.insertNoteBlockIfAbsent(rep);
+      if (!repInserted) {
+        // Compensate retraction if concurrent replacement ID raced into note_blocks.
+        await this.db
+          .prepare(
+            `UPDATE note_blocks
+             SET status = ?, superseded_by = ?, revision = ?, updated_at = ?
+             WHERE user_id = ? AND lecture_id = ? AND id = ? AND revision = ?`,
+          )
+          .bind(
+            target.status,
+            target.supersededBy,
+            target.revision,
+            target.updatedAt,
+            uid,
+            op.lectureId,
+            op.entityId,
+            nextRevision,
+          )
+          .run();
+        return makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', target.revision);
+      }
+      triggerRebalance = prepared.triggerRebalance;
+    } else {
+      const casErr = validateExistingBlockMutation(op, existing);
+      if (casErr || !existing) return casErr ?? makeSyncResult(op.clientOpId, 'NOT_FOUND', 'BLOCK_NOT_FOUND');
+
+      if (op.opKind === 'delete_block') {
+        nextRevision = existing.revision + 1;
+        const delRes = await this.db
+          .prepare(
+            `DELETE FROM note_blocks
+             WHERE user_id = ? AND lecture_id = ? AND id = ? AND revision = ?${aiLockGuard}`,
+          )
+          .bind(uid, op.lectureId, op.entityId, existing.revision)
+          .run();
+        if (asInt(delRes.meta?.changes, 0) !== 1) {
+          return this.resolveAtomicCasConflict(uid, op);
+        }
+      } else {
+        const computed = computeUpdatedBlockState(op, existing, updatedAt);
+        if ('error' in computed) return computed.error;
+        const u = computed.updated;
+        nextRevision = computed.nextRevision;
+        triggerRebalance = computed.triggerRebalance;
+
+        const updRes = await this.db
+          .prepare(
+            `UPDATE note_blocks
+             SET type = ?, content_md = ?, code_lang = ?, callout_kind = ?, audio_start_ms = ?,
+                 audio_end_ms = ?, sort_key = ?, status = ?, superseded_by = ?, revision = ?, updated_at = ?
+             WHERE user_id = ? AND lecture_id = ? AND id = ? AND revision = ?${aiLockGuard}`,
+          )
+          .bind(
+            u.type,
+            u.contentMd,
+            u.codeLang,
+            u.calloutKind,
+            u.audioStartMs,
+            u.audioEndMs,
+            u.sortKey,
+            u.status,
+            u.supersededBy,
+            u.revision,
+            u.updatedAt,
+            uid,
+            op.lectureId,
+            op.entityId,
+            existing.revision,
+          )
+          .run();
+        if (asInt(updRes.meta?.changes, 0) !== 1) {
+          return this.resolveAtomicCasConflict(uid, op);
+        }
+      }
+    }
+
+    const serverSeq = await this.insertSyncOpLog({
+      uid,
+      clientOpId: op.clientOpId,
+      lectureId: op.lectureId,
+      entityType: 'note_block',
+      entityId: op.entityId,
+      opKind: op.opKind,
+      actor: op.actor,
+      baseRevision: op.baseRevision ?? null,
+      resultingRevision: nextRevision,
+      rebalanceEpoch: null,
+      payload: op.payload,
+      createdAt: nowMs,
+    });
+    return makeSyncResult(op.clientOpId, 'APPLIED', null, nextRevision, serverSeq, triggerRebalance);
   }
 
   async pullOps(userId: string, afterSeq: number, limit: number): Promise<PullOpsResult> {
@@ -917,8 +728,23 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
     const freshKeys = rebalanceKeys(ordered.length);
     const keyMap: Record<string, string> = {};
     const nowMs = this.clock();
-    const stmts: D1PreparedStatementLike[] = [];
+    const nextEpoch = lecture.rebalanceEpoch + 1;
+    const clientOpId = `rebalance:${lectureId}:${nextEpoch}`;
 
+    // Claim the rebalance epoch atomically before mutating sort keys to prevent concurrent rebalance clobbering.
+    const epochClaim = await this.db
+      .prepare(
+        `UPDATE lectures
+         SET rebalance_epoch = ?, updated_at = ?
+         WHERE user_id = ? AND id = ? AND deleted_at IS NULL AND rebalance_epoch = ?`,
+      )
+      .bind(nextEpoch, nowMs, uid, lectureId, lecture.rebalanceEpoch)
+      .run();
+    if (asInt(epochClaim.meta?.changes, 0) !== 1) {
+      throw new CloudApiError(409, 'SYNC_STALE_CHANGE');
+    }
+
+    const stmts: D1PreparedStatementLike[] = [];
     for (let i = 0; i < ordered.length; i += 1) {
       const block = ordered[i]!;
       const nextKey = freshKeys[i]!;
@@ -932,43 +758,24 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
           .bind(nextKey, nowMs, uid, lectureId, block.id),
       );
     }
-
-    const nextEpoch = lecture.rebalanceEpoch + 1;
-    const clientOpId = `rebalance:${lectureId}:${nextEpoch}`;
-
-    stmts.push(
-      this.db
-        .prepare(
-          `UPDATE lectures SET rebalance_epoch = ?, updated_at = ?
-           WHERE user_id = ? AND id = ?`,
-        )
-        .bind(nextEpoch, nowMs, uid, lectureId),
-      this.db
-        .prepare(
-          `INSERT INTO sync_ops (user_id, client_op_id, lecture_id, entity_type, entity_id, op_kind, actor, base_revision, resulting_revision, rebalance_epoch, payload_json, created_at)
-           VALUES (?, ?, ?, 'rebalance', ?, 'rebalance_lecture_keys', 'system_rebalance', NULL, NULL, ?, ?, ?)`,
-        )
-        .bind(
-          uid,
-          clientOpId,
-          lectureId,
-          lectureId,
-          nextEpoch,
-          JSON.stringify({ lectureId, rebalanceEpoch: nextEpoch, keyMap }),
-          nowMs,
-        ),
-    );
-
-    const results = await this.db.batch(stmts);
-    const lastMeta = results[results.length - 1]?.meta;
-    let serverSeq = asInt(lastMeta?.last_row_id, 0);
-    if (serverSeq <= 0) {
-      const inserted = await this.db
-        .prepare(`SELECT server_seq FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
-        .bind(uid, clientOpId)
-        .first<Record<string, unknown>>();
-      serverSeq = asInt(inserted?.['server_seq'], 1);
+    if (stmts.length > 0) {
+      await this.db.batch(stmts);
     }
+
+    const serverSeq = await this.insertSyncOpLog({
+      uid,
+      clientOpId,
+      lectureId,
+      entityType: 'rebalance',
+      entityId: lectureId,
+      opKind: 'rebalance_lecture_keys',
+      actor: 'system_rebalance',
+      baseRevision: null,
+      resultingRevision: null,
+      rebalanceEpoch: nextEpoch,
+      payload: { lectureId, rebalanceEpoch: nextEpoch, keyMap },
+      createdAt: nowMs,
+    });
 
     return {
       lectureId,
@@ -982,12 +789,14 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
 
 /**
  * Production Cloudflare D1 (SQLite) implementation of ControlPlaneStore.
+ * Pushes filtering, sorting, aggregation, and pagination into SQLite to stay well within Workers CPU/RAM bounds.
  */
 export class D1AdminStore implements ControlPlaneStore {
   private readonly db: D1DatabaseLike;
   private readonly env?: Partial<WorkerEnv>;
   private readonly clock: () => number;
   private seeded = false;
+  private rateLimitOpsSincePrune = 0;
 
   constructor(
     db: D1DatabaseLike,
@@ -1157,10 +966,10 @@ export class D1AdminStore implements ControlPlaneStore {
     const now = this.clock();
     const stmts: D1PreparedStatementLike[] = [];
     if (input.setAsDefaultFast) {
-      stmts.push(this.db.prepare(`UPDATE ai_models SET is_default_fast = 0`));
+      stmts.push(this.db.prepare(`UPDATE ai_models SET is_default_fast = 0 WHERE is_default_fast = 1`));
     }
     if (input.setAsDefaultDeep) {
-      stmts.push(this.db.prepare(`UPDATE ai_models SET is_default_deep = 0`));
+      stmts.push(this.db.prepare(`UPDATE ai_models SET is_default_deep = 0 WHERE is_default_deep = 1`));
     }
     stmts.push(
       this.db
@@ -1192,7 +1001,14 @@ export class D1AdminStore implements ControlPlaneStore {
           now,
         ),
     );
-    await this.db.batch(stmts);
+    try {
+      await this.db.batch(stmts);
+    } catch (err) {
+      if (isSqliteUniqueError(err)) {
+        throw new CloudApiError(409, 'MODEL_DUPLICATE');
+      }
+      throw err;
+    }
     const created = await this.getModel(input.id);
     if (!created) throw new CloudApiError(500, 'INTERNAL_ERROR');
     return created;
@@ -1260,16 +1076,21 @@ export class D1AdminStore implements ControlPlaneStore {
     }
     const now = this.clock();
     const stmts: D1PreparedStatementLike[] = [];
+    // Clear previous defaults BEFORE assigning the new default to satisfy partial unique indexes atomically.
     if (slot === 'fast' || slot === 'both') {
-      stmts.push(this.db.prepare(`UPDATE ai_models SET is_default_fast = CASE WHEN id = ? THEN 1 ELSE 0 END`).bind(id));
+      stmts.push(
+        this.db.prepare(`UPDATE ai_models SET is_default_fast = 0 WHERE is_default_fast = 1 AND id <> ?`).bind(id),
+        this.db.prepare(`UPDATE ai_models SET is_default_fast = 1 WHERE id = ?`).bind(id),
+      );
     }
     if (slot === 'deep' || slot === 'both') {
-      stmts.push(this.db.prepare(`UPDATE ai_models SET is_default_deep = CASE WHEN id = ? THEN 1 ELSE 0 END`).bind(id));
+      stmts.push(
+        this.db.prepare(`UPDATE ai_models SET is_default_deep = 0 WHERE is_default_deep = 1 AND id <> ?`).bind(id),
+        this.db.prepare(`UPDATE ai_models SET is_default_deep = 1 WHERE id = ?`).bind(id),
+      );
     }
     stmts.push(
-      this.db
-        .prepare(`UPDATE ai_models SET enabled = 1, updated_at = ? WHERE id = ?`)
-        .bind(now, id),
+      this.db.prepare(`UPDATE ai_models SET enabled = 1, updated_at = ? WHERE id = ?`).bind(now, id),
     );
     await this.db.batch(stmts);
     const models = await this.listModels();
@@ -1325,22 +1146,31 @@ export class D1AdminStore implements ControlPlaneStore {
   private async hydrateAdminUsers(storedList: StoredUserRecord[]): Promise<AdminUserRecord[]> {
     if (storedList.length === 0) return [];
     const cutoff = this.clock() - 30 * 86_400_000;
+    const useScopedIn = storedList.length <= 100;
+    const ids = storedList.map((u) => u.id);
+    const placeholders = ids.map(() => '?').join(', ');
+    const userFilterClause = useScopedIn ? ` AND user_id IN (${placeholders})` : '';
+    const userOnlyWhere = useScopedIn ? ` WHERE user_id IN (${placeholders})` : '';
+
     const [courseCounts, lectureCounts, storageSums, costSums] = await Promise.all([
       this.db
-        .prepare(`SELECT user_id, COUNT(*) AS cnt FROM courses WHERE deleted_at IS NULL GROUP BY user_id`)
+        .prepare(`SELECT user_id, COUNT(*) AS cnt FROM courses WHERE deleted_at IS NULL${userFilterClause} GROUP BY user_id`)
+        .bind(...(useScopedIn ? ids : []))
         .all<Record<string, unknown>>(),
       this.db
-        .prepare(`SELECT user_id, COUNT(*) AS cnt FROM lectures WHERE deleted_at IS NULL GROUP BY user_id`)
+        .prepare(`SELECT user_id, COUNT(*) AS cnt FROM lectures WHERE deleted_at IS NULL${userFilterClause} GROUP BY user_id`)
+        .bind(...(useScopedIn ? ids : []))
         .all<Record<string, unknown>>(),
       this.db
-        .prepare(`SELECT user_id, COALESCE(SUM(size_bytes), 0) AS total FROM audio_objects GROUP BY user_id`)
+        .prepare(`SELECT user_id, COALESCE(SUM(size_bytes), 0) AS total FROM audio_objects${userOnlyWhere} GROUP BY user_id`)
+        .bind(...(useScopedIn ? ids : []))
         .all<Record<string, unknown>>(),
       this.db
         .prepare(
           `SELECT user_id, COALESCE(SUM(estimated_cost_usd), 0) AS total
-           FROM usage_events WHERE created_at >= ? GROUP BY user_id`,
+           FROM usage_events WHERE created_at >= ?${userFilterClause} GROUP BY user_id`,
         )
-        .bind(cutoff)
+        .bind(cutoff, ...(useScopedIn ? ids : []))
         .all<Record<string, unknown>>(),
     ]);
 
@@ -1385,50 +1215,96 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async listUsers(query: ListUsersQuery): Promise<ListUsersResult> {
-    const all = await this.listAllAdminUsers();
-
-    const summary = {
-      totalUsers: all.length,
-      activeUsers: all.filter((u) => u.status === 'active').length,
-      suspendedUsers: all.filter((u) => u.status === 'suspended').length,
-      adminUsers: all.filter((u) => u.role === 'admin').length,
-      nearQuotaCount: all.filter((u) => isNearQuota(u)).length,
-    };
-
+    const whereParts: string[] = [];
+    const params: unknown[] = [];
+    if (query.role) {
+      whereParts.push(`u.role = ?`);
+      params.push(query.role);
+    }
+    if (query.status) {
+      whereParts.push(`u.status = ?`);
+      params.push(query.status);
+    }
+    if (query.mode) {
+      whereParts.push(`u.access_mode = ?`);
+      params.push(query.mode);
+    }
     const search = query.search?.trim().toLowerCase() ?? '';
-    const filtered = all.filter((u) => {
-      if (query.role && u.role !== query.role) return false;
-      if (query.status && u.status !== query.status) return false;
-      if (query.mode && u.accessMode !== query.mode) return false;
-      if (search && !`${u.email} ${u.displayName} ${u.id}`.toLowerCase().includes(search)) {
-        return false;
-      }
-      return true;
-    });
-
-    const dir = query.order === 'asc' ? 1 : -1;
-    filtered.sort((a, b) => {
+    if (search) {
+      const pattern = escapeSqlLike(search);
+      whereParts.push(`(lower(u.email) LIKE ? ESCAPE '\\' OR lower(u.display_name) LIKE ? ESCAPE '\\' OR lower(u.id) LIKE ? ESCAPE '\\')`);
+      params.push(pattern, pattern, pattern);
+    }
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const orderDir = query.order === 'asc' ? 'ASC' : 'DESC';
+    const orderExpr = (() => {
       switch (query.sort) {
         case 'email':
-          return dir * a.email.localeCompare(b.email);
+          return `lower(u.email) ${orderDir}`;
         case 'lastActiveAt':
-          return dir * ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0));
+          return `COALESCE(u.last_active_at, 0) ${orderDir}`;
         case 'requests':
-          return dir * (a.usage.monthlyRequestsUsed - b.usage.monthlyRequestsUsed);
+          return `u.monthly_requests_used ${orderDir}`;
         case 'tokens':
-          return dir * (a.usage.monthlyTokensUsed - b.usage.monthlyTokensUsed);
+          return `u.monthly_tokens_used ${orderDir}`;
         case 'storage':
-          return dir * (a.usage.r2StorageUsedBytes - b.usage.r2StorageUsedBytes);
+          return `COALESCE(a.storage_bytes, 0) ${orderDir}`;
         default:
-          return dir * (a.createdAt - b.createdAt);
+          return `u.created_at ${orderDir}`;
       }
-    });
+    })();
 
-    const paged = paginateArray(filtered, query.page, query.pageSize);
+    const safePageSize = Math.max(1, Math.min(100, query.pageSize));
+    const safePage = Math.max(1, query.page);
+    const offset = (safePage - 1) * safePageSize;
+
+    const [summaryRow, countRow, pageRows] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS total_users,
+                  COALESCE(SUM(CASE WHEN u.status = 'active' THEN 1 ELSE 0 END), 0) AS active_users,
+                  COALESCE(SUM(CASE WHEN u.status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_users,
+                  COALESCE(SUM(CASE WHEN u.role = 'admin' THEN 1 ELSE 0 END), 0) AS admin_users,
+                  COALESCE(SUM(${NEAR_QUOTA_SQL_CASE}), 0) AS near_quota_count
+           FROM users u
+           LEFT JOIN (
+             SELECT user_id, COALESCE(SUM(size_bytes), 0) AS storage_bytes
+             FROM audio_objects GROUP BY user_id
+           ) a ON a.user_id = u.id`,
+        )
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM users u ${whereSql}`)
+        .bind(...params)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT u.*
+           FROM users u
+           LEFT JOIN (
+             SELECT user_id, COALESCE(SUM(size_bytes), 0) AS storage_bytes
+             FROM audio_objects GROUP BY user_id
+           ) a ON a.user_id = u.id
+           ${whereSql}
+           ORDER BY ${orderExpr}, u.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .bind(...params, safePageSize, offset)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    const items = await this.hydrateAdminUsers(pageRows.results.map((r) => this.mapStoredUser(r)));
+    const total = asInt(countRow?.['cnt'], 0);
     return {
-      items: paged.items,
-      pagination: paged.pagination,
-      summary,
+      items,
+      pagination: buildPagination(total, safePage, safePageSize),
+      summary: {
+        totalUsers: asInt(summaryRow?.['total_users']),
+        activeUsers: asInt(summaryRow?.['active_users']),
+        suspendedUsers: asInt(summaryRow?.['suspended_users']),
+        adminUsers: asInt(summaryRow?.['admin_users']),
+        nearQuotaCount: asInt(summaryRow?.['near_quota_count']),
+      },
     };
   }
 
@@ -1441,8 +1317,9 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async getStoredUserByEmail(email: string): Promise<StoredUserRecord | null> {
+    // Uses the UNIQUE COLLATE NOCASE index on users(email) directly without lower() scan bypass.
     const row = await this.db
-      .prepare(`SELECT * FROM users WHERE lower(email) = lower(?)`)
+      .prepare(`SELECT * FROM users WHERE email = ?`)
       .bind(normalizeEmail(email))
       .first<Record<string, unknown>>();
     return row ? this.mapStoredUser(row) : null;
@@ -1468,9 +1345,13 @@ export class D1AdminStore implements ControlPlaneStore {
     const cutoff = now - 30 * dayMs;
     const eventsRes = await this.db
       .prepare(
-        `SELECT input_tokens, output_tokens, estimated_cost_usd, created_at
+        `SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS bucket,
+                COUNT(*) AS reqs,
+                COALESCE(SUM(input_tokens + output_tokens), 0) AS toks,
+                COALESCE(SUM(estimated_cost_usd), 0) AS cost
          FROM usage_events
-         WHERE user_id = ? AND created_at >= ?`,
+         WHERE user_id = ? AND created_at >= ?
+         GROUP BY bucket`,
       )
       .bind(user.id, cutoff)
       .all<Record<string, unknown>>();
@@ -1482,12 +1363,11 @@ export class D1AdminStore implements ControlPlaneStore {
       dailyMap.set(bucket, { bucket, requests: 0, tokens: 0, costUsd: 0 });
     }
     for (const r of eventsRes.results) {
-      const bucket = new Date(asInt(r['created_at'])).toISOString().slice(0, 10);
-      const entry = dailyMap.get(bucket);
+      const entry = dailyMap.get(String(r['bucket']));
       if (!entry) continue;
-      entry.requests += 1;
-      entry.tokens += asInt(r['input_tokens']) + asInt(r['output_tokens']);
-      entry.costUsd = Math.round((entry.costUsd + asFloat(r['estimated_cost_usd'])) * 10000) / 10000;
+      entry.requests = asInt(r['reqs']);
+      entry.tokens = asInt(r['toks']);
+      entry.costUsd = Math.round(asFloat(r['cost']) * 10000) / 10000;
     }
 
     const recentLectures = (await this.listLectures({ userId: user.id, page: 1, pageSize: 10 })).items;
@@ -1515,30 +1395,37 @@ export class D1AdminStore implements ControlPlaneStore {
     const tokLimit = input.quotas?.monthlyTokenLimit ?? cfg.defaultUserQuotas.monthlyTokenLimit;
     const storLimit = input.quotas?.r2StorageLimitBytes ?? cfg.defaultUserQuotas.r2StorageLimitBytes;
 
-    await this.db
-      .prepare(
-        `INSERT INTO users (
-          id, email, display_name, password_hash, role, status, suspended_reason, access_mode,
-          monthly_request_limit, monthly_token_limit, r2_storage_limit_bytes,
-          monthly_requests_used, monthly_tokens_used, quota_reset_at, last_active_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)`,
-      )
-      .bind(
-        id,
-        email,
-        displayName,
-        input.passwordHash ?? null,
-        role,
-        status,
-        accessMode,
-        reqLimit,
-        tokLimit,
-        storLimit,
-        now,
-        now,
-        now,
-      )
-      .run();
+    try {
+      await this.db
+        .prepare(
+          `INSERT INTO users (
+            id, email, display_name, password_hash, role, status, suspended_reason, access_mode,
+            monthly_request_limit, monthly_token_limit, r2_storage_limit_bytes,
+            monthly_requests_used, monthly_tokens_used, quota_reset_at, last_active_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)`,
+        )
+        .bind(
+          id,
+          email,
+          displayName,
+          input.passwordHash ?? null,
+          role,
+          status,
+          accessMode,
+          reqLimit,
+          tokLimit,
+          storLimit,
+          now,
+          now,
+          now,
+        )
+        .run();
+    } catch (err) {
+      if (isSqliteUniqueError(err)) {
+        throw new CloudApiError(409, 'USER_DUPLICATE');
+      }
+      throw err;
+    }
 
     const created = await this.getStoredUserById(id);
     if (!created) throw new CloudApiError(500, 'INTERNAL_ERROR');
@@ -1553,13 +1440,7 @@ export class D1AdminStore implements ControlPlaneStore {
     const uid = input.id.toLowerCase();
     const existing = await this.getStoredUserById(uid);
     if (existing) {
-      if (input.role === 'admin' && existing.role !== 'admin') {
-        await this.db
-          .prepare(`UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?`)
-          .bind(this.clock(), uid)
-          .run();
-        return { ...existing, role: 'admin' };
-      }
+      // Existing DB role is authoritative once hydrated; never override explicit admin demotions.
       return existing;
     }
     const email = input.email ? normalizeEmail(input.email) : `${uid}@keyleaf.local`;
@@ -1647,6 +1528,7 @@ export class D1AdminStore implements ControlPlaneStore {
     const audioKeys = audioRes.results.map((r) => String(r['r2_key']));
 
     await this.db.batch([
+      this.db.prepare(`DELETE FROM refresh_tokens WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM audio_objects WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM note_blocks WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM sync_ops WHERE user_id = ?`).bind(uid),
@@ -1658,6 +1540,70 @@ export class D1AdminStore implements ControlPlaneStore {
     ]);
 
     return { deletedLectureIds, audioKeys };
+  }
+
+  async countActiveAdmins(): Promise<number> {
+    const row = await this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND status = 'active'`)
+      .first<Record<string, unknown>>();
+    return asInt(row?.['cnt'], 0);
+  }
+
+  async rolloverUserQuotaIfDue(userId: string, nowMs: number): Promise<StoredUserRecord | null> {
+    const uid = userId.toLowerCase();
+    const existing = await this.getStoredUserById(uid);
+    if (!existing) return null;
+    if (needsMonthlyQuotaRollover(existing, nowMs)) {
+      await this.db
+        .prepare(
+          `UPDATE users
+           SET monthly_requests_used = 0, monthly_tokens_used = 0, quota_reset_at = ?, updated_at = ?
+           WHERE id = ? AND quota_reset_at = ?`,
+        )
+        .bind(nowMs, nowMs, uid, existing.quotaResetAt)
+        .run();
+      return this.getStoredUserById(uid);
+    }
+    return existing;
+  }
+
+  async reserveSynthesisRequest(userId: string, nowMs: number): Promise<void> {
+    const uid = userId.toLowerCase();
+    await this.rolloverUserQuotaIfDue(uid, nowMs);
+    const res = await this.db
+      .prepare(
+        `UPDATE users
+         SET monthly_requests_used = monthly_requests_used + 1,
+             last_active_at = ?,
+             updated_at = ?
+         WHERE id = ?
+           AND status = 'active'
+           AND (monthly_request_limit < 0 OR monthly_requests_used < monthly_request_limit)
+           AND (monthly_token_limit < 0 OR monthly_tokens_used < monthly_token_limit)`,
+      )
+      .bind(nowMs, nowMs, uid)
+      .run();
+
+    if (asInt(res.meta?.changes, 0) === 1) {
+      return;
+    }
+
+    const user = await this.getStoredUserById(uid);
+    if (!user) throw new CloudApiError(401, 'AUTH_REQUIRED');
+    if (user.status === 'suspended') throw new CloudApiError(403, 'USER_SUSPENDED');
+    throw new CloudApiError(429, 'QUOTA_EXCEEDED');
+  }
+
+  async refundSynthesisRequest(userId: string, nowMs: number): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE users
+         SET monthly_requests_used = MAX(0, monthly_requests_used - 1),
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(nowMs, userId.toLowerCase())
+      .run();
   }
 
   async recordUserUsage(
@@ -1683,64 +1629,230 @@ export class D1AdminStore implements ControlPlaneStore {
       .run();
   }
 
+  async storeRefreshToken(record: RefreshTokenRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO refresh_tokens (jti, user_id, family_id, token_hash, expires_at, revoked_at, replaced_by_jti, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      )
+      .bind(
+        record.jti,
+        record.userId.toLowerCase(),
+        record.familyId,
+        record.tokenHash,
+        record.expiresAt,
+        record.createdAt,
+      )
+      .run();
+  }
+
+  async consumeAndRotateRefreshToken(
+    params: RotateRefreshTokenParams,
+  ): Promise<RotateRefreshTokenResult> {
+    const uid = params.userId.toLowerCase();
+    const row = await this.db
+      .prepare(
+        `SELECT jti, user_id, family_id, token_hash, expires_at, revoked_at, replaced_by_jti
+         FROM refresh_tokens
+         WHERE jti = ? AND user_id = ?`,
+      )
+      .bind(params.jti, uid)
+      .first<Record<string, unknown>>();
+
+    if (!row || !constantTimeEqual(String(row['token_hash']), params.tokenHash)) {
+      return { ok: false, reason: 'NOT_FOUND' };
+    }
+
+    const familyId = String(row['family_id']);
+    const revokedAt = asNullableInt(row['revoked_at']);
+    const replacedBy = row['replaced_by_jti'] === null ? null : String(row['replaced_by_jti']);
+
+    if (revokedAt !== null) {
+      if (replacedBy) {
+        await this.db
+          .prepare(`UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?`)
+          .bind(params.nowMs, familyId)
+          .run();
+        return { ok: false, reason: 'REUSED' };
+      }
+      return { ok: false, reason: 'REVOKED' };
+    }
+
+    if (asInt(row['expires_at']) <= params.nowMs) {
+      await this.db
+        .prepare(`UPDATE refresh_tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL`)
+        .bind(params.nowMs, params.jti)
+        .run();
+      return { ok: false, reason: 'EXPIRED' };
+    }
+
+    // Atomic single-use CAS: only one concurrent caller can rotate this refresh token.
+    const markRes = await this.db
+      .prepare(
+        `UPDATE refresh_tokens
+         SET revoked_at = ?, replaced_by_jti = ?
+         WHERE jti = ? AND user_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(params.nowMs, params.nextJti, params.jti, uid)
+      .run();
+
+    if (asInt(markRes.meta?.changes, 0) !== 1) {
+      await this.db
+        .prepare(`UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?`)
+        .bind(params.nowMs, familyId)
+        .run();
+      return { ok: false, reason: 'REUSED' };
+    }
+
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO refresh_tokens (jti, user_id, family_id, token_hash, expires_at, revoked_at, replaced_by_jti, created_at)
+           VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)`,
+        )
+        .bind(
+          params.nextJti,
+          uid,
+          familyId,
+          params.nextTokenHash,
+          params.nextExpiresAt,
+          params.nowMs,
+        ),
+      this.db.prepare(`DELETE FROM refresh_tokens WHERE expires_at < ?`).bind(params.nowMs - 86_400_000),
+    ]);
+
+    return { ok: true, familyId };
+  }
+
+  async revokeRefreshToken(params: {
+    jti?: string;
+    userId: string;
+    familyId?: string;
+    nowMs: number;
+  }): Promise<number> {
+    const uid = params.userId.toLowerCase();
+    let targetFamily = params.familyId;
+    if (!targetFamily && params.jti) {
+      const row = await this.db
+        .prepare(`SELECT family_id FROM refresh_tokens WHERE jti = ? AND user_id = ?`)
+        .bind(params.jti, uid)
+        .first<Record<string, unknown>>();
+      if (row) {
+        targetFamily = String(row['family_id']);
+      }
+    }
+    if (targetFamily) {
+      const res = await this.db
+        .prepare(
+          `UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND family_id = ? AND revoked_at IS NULL`,
+        )
+        .bind(params.nowMs, uid, targetFamily)
+        .run();
+      return asInt(res.meta?.changes, 0);
+    }
+    if (params.jti) {
+      const res = await this.db
+        .prepare(
+          `UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND jti = ? AND revoked_at IS NULL`,
+        )
+        .bind(params.nowMs, uid, params.jti)
+        .run();
+      return asInt(res.meta?.changes, 0);
+    }
+    return 0;
+  }
+
+  async revokeAllUserRefreshTokens(userId: string, nowMs: number): Promise<number> {
+    const res = await this.db
+      .prepare(`UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`)
+      .bind(nowMs, userId.toLowerCase())
+      .run();
+    return asInt(res.meta?.changes, 0);
+  }
+
   async listCourses(
     query: ListCoursesQuery,
   ): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }> {
-    const [coursesRes, lecturesRes, blocksRes, audioRes, usersRes] = await Promise.all([
-      this.db.prepare(`SELECT * FROM courses ORDER BY updated_at DESC`).all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT id, user_id, course_id, deleted_at FROM lectures`).all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT user_id, lecture_id FROM note_blocks`).all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT user_id, lecture_id, size_bytes FROM audio_objects`).all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT id, email FROM users`).all<Record<string, unknown>>(),
+    const whereParts: string[] = [];
+    const params: unknown[] = [];
+    if (!query.includeDeleted) {
+      whereParts.push(`c.deleted_at IS NULL`);
+    }
+    if (query.userId) {
+      whereParts.push(`c.user_id = ?`);
+      params.push(query.userId.toLowerCase());
+    }
+    const search = query.search?.trim().toLowerCase() ?? '';
+    if (search) {
+      const pattern = escapeSqlLike(search);
+      whereParts.push(
+        `(lower(c.title) LIKE ? ESCAPE '\\' OR lower(c.id) LIKE ? ESCAPE '\\' OR lower(COALESCE(u.email, c.user_id || '@keyleaf.local')) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(pattern, pattern, pattern);
+    }
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const safePageSize = Math.max(1, Math.min(100, query.pageSize));
+    const safePage = Math.max(1, query.page);
+    const offset = (safePage - 1) * safePageSize;
+
+    const [countRow, pageRes] = await Promise.all([
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM courses c LEFT JOIN users u ON u.id = c.user_id ${whereSql}`)
+        .bind(...params)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT c.id, c.user_id, c.title, c.color_hex, c.created_at, c.updated_at, c.deleted_at,
+                  COALESCE(u.email, c.user_id || '@keyleaf.local') AS owner_email,
+                  COALESCE(ls.lecture_count, 0) AS lecture_count,
+                  COALESCE(bs.block_count, 0) AS block_count,
+                  COALESCE(aus.audio_bytes, 0) AS audio_bytes
+           FROM courses c
+           LEFT JOIN users u ON u.id = c.user_id
+           LEFT JOIN (
+             SELECT user_id, course_id, COUNT(*) AS lecture_count
+             FROM lectures WHERE deleted_at IS NULL GROUP BY user_id, course_id
+           ) ls ON ls.user_id = c.user_id AND ls.course_id = c.id
+           LEFT JOIN (
+             SELECT l.user_id, l.course_id, COUNT(*) AS block_count
+             FROM note_blocks nb
+             INNER JOIN lectures l ON l.user_id = nb.user_id AND l.id = nb.lecture_id
+             WHERE l.deleted_at IS NULL
+             GROUP BY l.user_id, l.course_id
+           ) bs ON bs.user_id = c.user_id AND bs.course_id = c.id
+           LEFT JOIN (
+             SELECT l.user_id, l.course_id, COALESCE(SUM(a.size_bytes), 0) AS audio_bytes
+             FROM audio_objects a
+             INNER JOIN lectures l ON l.user_id = a.user_id AND l.id = a.lecture_id
+             WHERE l.deleted_at IS NULL
+             GROUP BY l.user_id, l.course_id
+           ) aus ON aus.user_id = c.user_id AND aus.course_id = c.id
+           ${whereSql}
+           ORDER BY c.updated_at DESC, c.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .bind(...params, safePageSize, offset)
+        .all<Record<string, unknown>>(),
     ]);
 
-    const emailMap = new Map(usersRes.results.map((r) => [String(r['id']), String(r['email'])]));
-    const search = query.search?.trim().toLowerCase() ?? '';
-    const rows: AdminCourseRow[] = [];
+    const items: AdminCourseRow[] = pageRes.results.map((c) => ({
+      id: String(c['id']),
+      userId: String(c['user_id']),
+      ownerEmail: String(c['owner_email']),
+      title: String(c['title']),
+      colorHex: String(c['color_hex'] ?? '#2563EB'),
+      lectureCount: asInt(c['lecture_count']),
+      blockCount: asInt(c['block_count']),
+      audioBytes: asInt(c['audio_bytes']),
+      createdAt: asInt(c['created_at']),
+      updatedAt: asInt(c['updated_at']),
+      deletedAt: asNullableInt(c['deleted_at']),
+    }));
 
-    for (const c of coursesRes.results) {
-      const deletedAt = asNullableInt(c['deleted_at']);
-      if (!query.includeDeleted && deletedAt !== null) continue;
-      const userId = String(c['user_id']);
-      if (query.userId && userId !== query.userId.toLowerCase()) continue;
-      const courseId = String(c['id']);
-      const title = String(c['title']);
-      const ownerEmail = emailMap.get(userId) ?? `${userId}@keyleaf.local`;
-      if (search && !`${title} ${courseId} ${ownerEmail}`.toLowerCase().includes(search)) continue;
-
-      const lecIds = new Set(
-        lecturesRes.results
-          .filter(
-            (l) =>
-              String(l['user_id']) === userId &&
-              String(l['course_id']) === courseId &&
-              asNullableInt(l['deleted_at']) === null,
-          )
-          .map((l) => String(l['id'])),
-      );
-      const blockCount = blocksRes.results.filter(
-        (b) => String(b['user_id']) === userId && lecIds.has(String(b['lecture_id'])),
-      ).length;
-      const audioBytes = audioRes.results
-        .filter((a) => String(a['user_id']) === userId && lecIds.has(String(a['lecture_id'])))
-        .reduce((sum, a) => sum + asInt(a['size_bytes']), 0);
-
-      rows.push({
-        id: courseId,
-        userId,
-        ownerEmail,
-        title,
-        colorHex: String(c['color_hex'] ?? '#2563EB'),
-        lectureCount: lecIds.size,
-        blockCount,
-        audioBytes,
-        createdAt: asInt(c['created_at']),
-        updatedAt: asInt(c['updated_at']),
-        deletedAt,
-      });
-    }
-
-    return paginateArray(rows, query.page, query.pageSize);
+    return {
+      items,
+      pagination: buildPagination(asInt(countRow?.['cnt'], 0), safePage, safePageSize),
+    };
   }
 
   async deleteCourse(
@@ -1755,141 +1867,193 @@ export class D1AdminStore implements ControlPlaneStore {
     if (!existing) {
       throw new CloudApiError(404, 'NOT_FOUND');
     }
-    const lecs = await this.db
-      .prepare(`SELECT id FROM lectures WHERE user_id = ? AND course_id = ?`)
-      .bind(uid, courseId)
-      .all<Record<string, unknown>>();
-    const lecIds = lecs.results.map((r) => String(r['id']));
-    const audioKeys: string[] = [];
-    const stmts: D1PreparedStatementLike[] = [];
 
-    for (const lecId of lecIds) {
-      const audioRow = await this.db
-        .prepare(`SELECT r2_key FROM audio_objects WHERE user_id = ? AND lecture_id = ?`)
-        .bind(uid, lecId)
-        .first<Record<string, unknown>>();
-      if (audioRow) {
-        audioKeys.push(String(audioRow['r2_key']));
-        stmts.push(
-          this.db
-            .prepare(`DELETE FROM audio_objects WHERE user_id = ? AND lecture_id = ?`)
-            .bind(uid, lecId),
-        );
-      }
-      stmts.push(
-        this.db.prepare(`DELETE FROM note_blocks WHERE user_id = ? AND lecture_id = ?`).bind(uid, lecId),
-      );
-    }
-    stmts.push(
-      this.db.prepare(`DELETE FROM lectures WHERE user_id = ? AND course_id = ?`).bind(uid, courseId),
-      this.db.prepare(`DELETE FROM courses WHERE user_id = ? AND id = ?`).bind(uid, courseId),
-    );
-    await this.db.batch(stmts);
-    return { deletedLectures: lecIds.length, audioKeys };
-  }
-
-  private async loadLectureRows(query: Partial<ListLecturesQuery> = {}): Promise<AdminLectureRow[]> {
-    const [lecturesRes, coursesRes, blocksRes, audioRes, usersRes] = await Promise.all([
+    // Single joined query + set-based deletes (zero N+1 loops).
+    const [lecCountRow, audioRows] = await Promise.all([
       this.db
-        .prepare(`SELECT * FROM lectures WHERE deleted_at IS NULL ORDER BY updated_at DESC`)
-        .all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT id, user_id, title FROM courses`).all<Record<string, unknown>>(),
+        .prepare(`SELECT COUNT(*) AS cnt FROM lectures WHERE user_id = ? AND course_id = ?`)
+        .bind(uid, courseId)
+        .first<Record<string, unknown>>(),
       this.db
-        .prepare(`SELECT user_id, lecture_id, status, sort_key FROM note_blocks`)
+        .prepare(
+          `SELECT a.r2_key
+           FROM audio_objects a
+           INNER JOIN lectures l ON l.user_id = a.user_id AND l.id = a.lecture_id
+           WHERE l.user_id = ? AND l.course_id = ?`,
+        )
+        .bind(uid, courseId)
         .all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT * FROM audio_objects`).all<Record<string, unknown>>(),
-      this.db.prepare(`SELECT id, email FROM users`).all<Record<string, unknown>>(),
     ]);
 
-    const emailMap = new Map(usersRes.results.map((r) => [String(r['id']), String(r['email'])]));
-    const courseMap = new Map(
-      coursesRes.results.map((r) => [`${String(r['user_id'])}:${String(r['id'])}`, String(r['title'])]),
-    );
-    const audioMap = new Map<string, AudioObjectRecord>(
-      audioRes.results.map((r) => [
-        `${String(r['user_id'])}:${String(r['lecture_id'])}`,
-        {
-          userId: String(r['user_id']),
-          lectureId: String(r['lecture_id']),
-          r2Key: String(r['r2_key']),
-          sizeBytes: asInt(r['size_bytes']),
-          sha256Hex: String(r['sha256_hex']),
-          durationMs: asInt(r['duration_ms']),
-          createdAt: asInt(r['created_at']),
-          updatedAt: asInt(r['updated_at']),
-        },
-      ]),
-    );
+    const deletedLectures = asInt(lecCountRow?.['cnt'], 0);
+    const audioKeys = audioRows.results.map((r) => String(r['r2_key']));
 
-    const search = query.search?.trim().toLowerCase() ?? '';
-    const rows: AdminLectureRow[] = [];
-
-    for (const l of lecturesRes.results) {
-      const userId = String(l['user_id']);
-      const lectureId = String(l['id']);
-      const courseId = String(l['course_id']);
-      const status = String(l['status']) as 'RECORDING' | 'PAUSED' | 'COMPLETED';
-      if (query.userId && userId !== query.userId.toLowerCase()) continue;
-      if (query.courseId && courseId !== query.courseId) continue;
-      if (query.status && status !== query.status) continue;
-
-      const audioObj = audioMap.get(`${userId}:${lectureId}`) ?? null;
-      if (query.hasAudio === true && !audioObj) continue;
-      if (query.hasAudio === false && audioObj) continue;
-
-      const lecBlocks = blocksRes.results.filter(
-        (b) => String(b['user_id']) === userId && String(b['lecture_id']) === lectureId,
-      );
-      const lockedBlockCount = lecBlocks.filter((b) => String(b['status']) === 'user_locked').length;
-      const maxSortKeyLength = lecBlocks.reduce(
-        (m, b) => Math.max(m, String(b['sort_key'] ?? '').length),
-        0,
-      );
-      const needsRebalance = maxSortKeyLength > SERVER_REBALANCE_THRESHOLD;
-      if (query.needsRebalance === true && !needsRebalance) continue;
-      if (query.needsRebalance === false && needsRebalance) continue;
-
-      const ownerEmail = emailMap.get(userId) ?? `${userId}@keyleaf.local`;
-      const courseTitle = courseMap.get(`${userId}:${courseId}`) ?? courseId;
-      const title = String(l['title']);
-      if (search && !`${title} ${lectureId} ${courseTitle} ${ownerEmail}`.toLowerCase().includes(search)) {
-        continue;
-      }
-
-      rows.push({
-        id: lectureId,
-        userId,
-        ownerEmail,
-        courseId,
-        courseTitle,
-        title,
-        status,
-        durationMs: asInt(l['duration_ms']),
-        blockCount: lecBlocks.length,
-        lockedBlockCount,
-        rebalanceEpoch: asInt(l['rebalance_epoch']),
-        maxSortKeyLength,
-        needsRebalance,
-        audioObject: audioObj,
-        startedAt: asInt(l['started_at']),
-        endedAt: asNullableInt(l['ended_at']),
-        updatedAt: asInt(l['updated_at']),
-        deletedAt: asNullableInt(l['deleted_at']),
-      });
-    }
-
-    return rows;
+    await this.db.batch([
+      this.db
+        .prepare(
+          `DELETE FROM audio_objects
+           WHERE user_id = ? AND lecture_id IN (SELECT id FROM lectures WHERE user_id = ? AND course_id = ?)`,
+        )
+        .bind(uid, uid, courseId),
+      this.db
+        .prepare(
+          `DELETE FROM note_blocks
+           WHERE user_id = ? AND lecture_id IN (SELECT id FROM lectures WHERE user_id = ? AND course_id = ?)`,
+        )
+        .bind(uid, uid, courseId),
+      this.db.prepare(`DELETE FROM lectures WHERE user_id = ? AND course_id = ?`).bind(uid, courseId),
+      this.db.prepare(`DELETE FROM courses WHERE user_id = ? AND id = ?`).bind(uid, courseId),
+    ]);
+    return { deletedLectures, audioKeys };
   }
 
+  private buildLectureWhere(query: Partial<ListLecturesQuery>): { whereSql: string; params: unknown[] } {
+    const whereParts: string[] = [`l.deleted_at IS NULL`];
+    const params: unknown[] = [];
+    if (query.userId) {
+      whereParts.push(`l.user_id = ?`);
+      params.push(query.userId.toLowerCase());
+    }
+    if (query.courseId) {
+      whereParts.push(`l.course_id = ?`);
+      params.push(query.courseId);
+    }
+    if (query.status) {
+      whereParts.push(`l.status = ?`);
+      params.push(query.status);
+    }
+    if (query.hasAudio === true) {
+      whereParts.push(`a.r2_key IS NOT NULL`);
+    } else if (query.hasAudio === false) {
+      whereParts.push(`a.r2_key IS NULL`);
+    }
+    if (query.needsRebalance === true) {
+      whereParts.push(`COALESCE(bs.max_sort_key_len, 0) > ?`);
+      params.push(SERVER_REBALANCE_THRESHOLD);
+    } else if (query.needsRebalance === false) {
+      whereParts.push(`COALESCE(bs.max_sort_key_len, 0) <= ?`);
+      params.push(SERVER_REBALANCE_THRESHOLD);
+    }
+    const search = query.search?.trim().toLowerCase() ?? '';
+    if (search) {
+      const pattern = escapeSqlLike(search);
+      whereParts.push(
+        `(lower(l.title) LIKE ? ESCAPE '\\' OR lower(l.id) LIKE ? ESCAPE '\\' OR lower(COALESCE(c.title, l.course_id)) LIKE ? ESCAPE '\\' OR lower(COALESCE(u.email, l.user_id || '@keyleaf.local')) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(pattern, pattern, pattern, pattern);
+    }
+    return { whereSql: `WHERE ${whereParts.join(' AND ')}`, params };
+  }
+
+  private mapAdminLectureRow(l: Record<string, unknown>): AdminLectureRow {
+    const maxSortKeyLength = asInt(l['max_sort_key_len']);
+    const audioObj: AudioObjectRecord | null =
+      l['audio_r2_key'] !== null && l['audio_r2_key'] !== undefined
+        ? {
+            userId: String(l['user_id']),
+            lectureId: String(l['id']),
+            r2Key: String(l['audio_r2_key']),
+            sizeBytes: asInt(l['audio_size_bytes']),
+            sha256Hex: String(l['audio_sha256_hex'] ?? ''),
+            durationMs: asInt(l['audio_duration_ms']),
+            createdAt: asInt(l['audio_created_at']),
+            updatedAt: asInt(l['audio_updated_at']),
+          }
+        : null;
+    return {
+      id: String(l['id']),
+      userId: String(l['user_id']),
+      ownerEmail: String(l['owner_email']),
+      courseId: String(l['course_id']),
+      courseTitle: String(l['course_title']),
+      title: String(l['title']),
+      status: String(l['status']) as 'RECORDING' | 'PAUSED' | 'COMPLETED',
+      durationMs: asInt(l['duration_ms']),
+      blockCount: asInt(l['block_count']),
+      lockedBlockCount: asInt(l['locked_block_count']),
+      rebalanceEpoch: asInt(l['rebalance_epoch']),
+      maxSortKeyLength,
+      needsRebalance: maxSortKeyLength > SERVER_REBALANCE_THRESHOLD,
+      audioObject: audioObj,
+      startedAt: asInt(l['started_at']),
+      endedAt: asNullableInt(l['ended_at']),
+      updatedAt: asInt(l['updated_at']),
+      deletedAt: asNullableInt(l['deleted_at']),
+    };
+  }
+
+  private static readonly LECTURE_SELECT_SQL = `
+    SELECT l.id, l.user_id, l.course_id, l.title, l.status, l.duration_ms, l.rebalance_epoch,
+           l.started_at, l.ended_at, l.updated_at, l.deleted_at,
+           COALESCE(u.email, l.user_id || '@keyleaf.local') AS owner_email,
+           COALESCE(c.title, l.course_id) AS course_title,
+           COALESCE(bs.block_count, 0) AS block_count,
+           COALESCE(bs.locked_block_count, 0) AS locked_block_count,
+           COALESCE(bs.max_sort_key_len, 0) AS max_sort_key_len,
+           a.r2_key AS audio_r2_key,
+           a.size_bytes AS audio_size_bytes,
+           a.sha256_hex AS audio_sha256_hex,
+           a.duration_ms AS audio_duration_ms,
+           a.created_at AS audio_created_at,
+           a.updated_at AS audio_updated_at
+  `;
+
+  private static readonly LECTURE_JOIN_SQL = `
+    FROM lectures l
+    LEFT JOIN courses c ON c.user_id = l.user_id AND c.id = l.course_id
+    LEFT JOIN users u ON u.id = l.user_id
+    LEFT JOIN audio_objects a ON a.user_id = l.user_id AND a.lecture_id = l.id
+    LEFT JOIN (
+      SELECT user_id, lecture_id,
+             COUNT(*) AS block_count,
+             COALESCE(SUM(CASE WHEN status = 'user_locked' THEN 1 ELSE 0 END), 0) AS locked_block_count,
+             COALESCE(MAX(length(sort_key)), 0) AS max_sort_key_len
+      FROM note_blocks
+      GROUP BY user_id, lecture_id
+    ) bs ON bs.user_id = l.user_id AND bs.lecture_id = l.id
+  `;
+
   async listAllAdminLectures(): Promise<AdminLectureRow[]> {
-    return this.loadLectureRows();
+    const res = await this.db
+      .prepare(
+        `${D1AdminStore.LECTURE_SELECT_SQL}
+         ${D1AdminStore.LECTURE_JOIN_SQL}
+         WHERE l.deleted_at IS NULL
+         ORDER BY l.updated_at DESC, l.id ASC`,
+      )
+      .all<Record<string, unknown>>();
+    return res.results.map((r) => this.mapAdminLectureRow(r));
   }
 
   async listLectures(
     query: ListLecturesQuery,
   ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
-    const rows = await this.loadLectureRows(query);
-    return paginateArray(rows, query.page, query.pageSize);
+    const { whereSql, params } = this.buildLectureWhere(query);
+    const safePageSize = Math.max(1, Math.min(100, query.pageSize));
+    const safePage = Math.max(1, query.page);
+    const offset = (safePage - 1) * safePageSize;
+
+    const [countRow, pageRes] = await Promise.all([
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt ${D1AdminStore.LECTURE_JOIN_SQL} ${whereSql}`)
+        .bind(...params)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `${D1AdminStore.LECTURE_SELECT_SQL}
+           ${D1AdminStore.LECTURE_JOIN_SQL}
+           ${whereSql}
+           ORDER BY l.updated_at DESC, l.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .bind(...params, safePageSize, offset)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    return {
+      items: pageRes.results.map((r) => this.mapAdminLectureRow(r)),
+      pagination: buildPagination(asInt(countRow?.['cnt'], 0), safePage, safePageSize),
+    };
   }
 
   async deleteLecture(
@@ -1954,6 +2118,14 @@ export class D1AdminStore implements ControlPlaneStore {
       .run();
   }
 
+  async getAudioObject(userId: string, lectureId: string): Promise<AudioObjectRecord | null> {
+    const row = await this.db
+      .prepare(`SELECT * FROM audio_objects WHERE user_id = ? AND lecture_id = ?`)
+      .bind(userId.toLowerCase(), lectureId)
+      .first<Record<string, unknown>>();
+    return row ? mapAudioObjectRow(row) : null;
+  }
+
   async deleteAudioObject(userId: string, lectureId: string): Promise<AudioObjectRecord | null> {
     const uid = userId.toLowerCase();
     const row = await this.db
@@ -1965,16 +2137,7 @@ export class D1AdminStore implements ControlPlaneStore {
       .prepare(`DELETE FROM audio_objects WHERE user_id = ? AND lecture_id = ?`)
       .bind(uid, lectureId)
       .run();
-    return {
-      userId: String(row['user_id']),
-      lectureId: String(row['lecture_id']),
-      r2Key: String(row['r2_key']),
-      sizeBytes: asInt(row['size_bytes']),
-      sha256Hex: String(row['sha256_hex']),
-      durationMs: asInt(row['duration_ms']),
-      createdAt: asInt(row['created_at']),
-      updatedAt: asInt(row['updated_at']),
-    };
+    return mapAudioObjectRow(row);
   }
 
   async deleteAudioObjectByKey(r2Key: string): Promise<AudioObjectRecord | null> {
@@ -1984,32 +2147,14 @@ export class D1AdminStore implements ControlPlaneStore {
       .first<Record<string, unknown>>();
     if (!row) return null;
     await this.db.prepare(`DELETE FROM audio_objects WHERE r2_key = ?`).bind(r2Key).run();
-    return {
-      userId: String(row['user_id']),
-      lectureId: String(row['lecture_id']),
-      r2Key: String(row['r2_key']),
-      sizeBytes: asInt(row['size_bytes']),
-      sha256Hex: String(row['sha256_hex']),
-      durationMs: asInt(row['duration_ms']),
-      createdAt: asInt(row['created_at']),
-      updatedAt: asInt(row['updated_at']),
-    };
+    return mapAudioObjectRow(row);
   }
 
   async listAudioObjects(): Promise<AudioObjectRecord[]> {
     const res = await this.db
       .prepare(`SELECT * FROM audio_objects ORDER BY updated_at DESC`)
       .all<Record<string, unknown>>();
-    return res.results.map((r) => ({
-      userId: String(r['user_id']),
-      lectureId: String(r['lecture_id']),
-      r2Key: String(r['r2_key']),
-      sizeBytes: asInt(r['size_bytes']),
-      sha256Hex: String(r['sha256_hex']),
-      durationMs: asInt(r['duration_ms']),
-      createdAt: asInt(r['created_at']),
-      updatedAt: asInt(r['updated_at']),
-    }));
+    return res.results.map(mapAudioObjectRow);
   }
 
   async getUserAudioStorageBytes(userId: string): Promise<number> {
@@ -2055,69 +2200,376 @@ export class D1AdminStore implements ControlPlaneStore {
   ): Promise<AdminOverviewResponse> {
     await this.ensureSeeded();
     const nowMs = this.clock();
-    const maxWindowMs = (range === '90d' ? 180 : range === '30d' ? 60 : range === '7d' ? 14 : 2) * 86_400_000;
-    const cutoff = nowMs - maxWindowMs;
+    const hourMs = 3_600_000;
+    const dayMs = 86_400_000;
+    const windowMs =
+      range === '24h' ? 24 * hourMs : range === '7d' ? 7 * dayMs : range === '90d' ? 90 * dayMs : 30 * dayMs;
+    const bucketStepMs = range === '24h' ? hourMs : dayMs;
+    const bucketCount = range === '24h' ? 24 : range === '7d' ? 7 : range === '90d' ? 90 : 30;
+    const sqlBucketFmt = range === '24h' ? '%Y-%m-%dT%H:00Z' : '%Y-%m-%d';
+    const formatBucket = (ms: number) =>
+      range === '24h' ? `${new Date(ms).toISOString().slice(0, 13)}:00Z` : new Date(ms).toISOString().slice(0, 10);
 
-    const [models, users, lectures, audioObjects, usageRes, errorsRes] = await Promise.all([
+    const windowStart = nowMs - windowMs;
+    const prevWindowStart = windowStart - windowMs;
+    const aiActionList = `('chunk_synthesis', 'ask', 'polish', 'rebuild')`;
+
+    const [
+      models,
+      userSummaryRow,
+      activeUsersCurrRow,
+      activeUsersPrevRow,
+      lecSummaryRow,
+      rebalanceCountRow,
+      audioTotalRow,
+      audioBaselineRow,
+      audioBucketsRes,
+      usageCurrRow,
+      usagePrevRow,
+      usageBucketsRes,
+      lecBucketsRes,
+      usageByModelRes,
+      errSummaryRow,
+      errBucketsRes,
+      errByCodeRes,
+    ] = await Promise.all([
       this.listModels(),
-      this.listAllAdminUsers(),
-      this.listAllAdminLectures(),
-      this.listAudioObjects(),
       this.db
-        .prepare(`SELECT * FROM usage_events WHERE created_at >= ? ORDER BY created_at ASC`)
-        .bind(cutoff)
+        .prepare(
+          `SELECT COUNT(*) AS total_users,
+                  COALESCE(SUM(CASE WHEN access_mode = 'hosted' THEN 1 ELSE 0 END), 0) AS hosted_users,
+                  COALESCE(SUM(CASE WHEN access_mode = 'byok' THEN 1 ELSE 0 END), 0) AS byok_users,
+                  COALESCE(SUM(CASE WHEN access_mode = 'hybrid' THEN 1 ELSE 0 END), 0) AS hybrid_users,
+                  COALESCE(SUM(${NEAR_QUOTA_SQL_CASE}), 0) AS near_quota_count
+           FROM users u
+           LEFT JOIN (
+             SELECT user_id, COALESCE(SUM(size_bytes), 0) AS storage_bytes
+             FROM audio_objects GROUP BY user_id
+           ) a ON a.user_id = u.id`,
+        )
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM (
+             SELECT user_id FROM usage_events WHERE created_at >= ? AND created_at <= ?
+             UNION
+             SELECT id AS user_id FROM users WHERE last_active_at IS NOT NULL AND last_active_at >= ?
+           )`,
+        )
+        .bind(windowStart, nowMs, windowStart)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT user_id) AS cnt
+           FROM usage_events WHERE created_at >= ? AND created_at < ?`,
+        )
+        .bind(prevWindowStart, windowStart)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN started_at >= ? AND started_at <= ? THEN 1 ELSE 0 END), 0) AS curr_lecs,
+                  COALESCE(SUM(CASE WHEN started_at >= ? AND started_at < ? THEN 1 ELSE 0 END), 0) AS prev_lecs
+           FROM lectures WHERE deleted_at IS NULL`,
+        )
+        .bind(windowStart, nowMs, prevWindowStart, windowStart)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM (
+             SELECT nb.user_id, nb.lecture_id
+             FROM note_blocks nb
+             INNER JOIN lectures l ON l.user_id = nb.user_id AND l.id = nb.lecture_id
+             WHERE l.deleted_at IS NULL
+             GROUP BY nb.user_id, nb.lecture_id
+             HAVING MAX(length(nb.sort_key)) > ?
+           )`,
+        )
+        .bind(SERVER_REBALANCE_THRESHOLD)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM audio_objects`)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes
+           FROM audio_objects WHERE created_at < ?`,
+        )
+        .bind(windowStart)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT strftime('${sqlBucketFmt}', created_at / 1000, 'unixepoch') AS bucket,
+                  COUNT(*) AS added_objects,
+                  COALESCE(SUM(size_bytes), 0) AS added_bytes
+           FROM audio_objects
+           WHERE created_at >= ? AND created_at <= ?
+           GROUP BY bucket`,
+        )
+        .bind(windowStart, nowMs)
         .all<Record<string, unknown>>(),
       this.db
-        .prepare(`SELECT * FROM server_error_logs WHERE created_at >= ? ORDER BY created_at ASC`)
-        .bind(cutoff)
+        .prepare(
+          `SELECT COUNT(*) AS total_events,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN 1 ELSE 0 END), 0) AS ai_requests,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN input_tokens ELSE 0 END), 0) AS input_tokens,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN output_tokens ELSE 0 END), 0) AS output_tokens,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN estimated_cost_usd ELSE 0 END), 0) AS ai_cost,
+                  COALESCE(SUM(CASE WHEN client_mode = 'hosted' AND action IN ${aiActionList} THEN 1 ELSE 0 END), 0) AS hosted_requests,
+                  COALESCE(SUM(CASE WHEN client_mode = 'byok' OR action = 'byok_session' THEN 1 ELSE 0 END), 0) AS byok_sessions
+           FROM usage_events
+           WHERE created_at >= ? AND created_at <= ?`,
+        )
+        .bind(windowStart, nowMs)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN 1 ELSE 0 END), 0) AS ai_requests,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN estimated_cost_usd ELSE 0 END), 0) AS ai_cost
+           FROM usage_events
+           WHERE created_at >= ? AND created_at < ?`,
+        )
+        .bind(prevWindowStart, windowStart)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT strftime('${sqlBucketFmt}', created_at / 1000, 'unixepoch') AS bucket,
+                  COUNT(DISTINCT user_id) AS active_users,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN 1 ELSE 0 END), 0) AS ai_requests,
+                  COALESCE(SUM(CASE WHEN action = 'sync' THEN 1 ELSE 0 END), 0) AS sync_ops,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} AND client_mode <> 'byok' THEN 1 ELSE 0 END), 0) AS hosted_requests,
+                  COALESCE(SUM(CASE WHEN (action IN ${aiActionList} AND client_mode = 'byok') OR action = 'byok_session' THEN 1 ELSE 0 END), 0) AS byok_sessions
+           FROM usage_events
+           WHERE created_at >= ? AND created_at <= ?
+           GROUP BY bucket`,
+        )
+        .bind(windowStart, nowMs)
+        .all<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT strftime('${sqlBucketFmt}', started_at / 1000, 'unixepoch') AS bucket,
+                  COUNT(*) AS lectures_recorded,
+                  COALESCE(SUM(duration_ms), 0) AS duration_ms,
+                  COUNT(DISTINCT user_id) AS lec_users
+           FROM lectures
+           WHERE deleted_at IS NULL AND started_at >= ? AND started_at <= ?
+           GROUP BY bucket`,
+        )
+        .bind(windowStart, nowMs)
+        .all<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT model_id,
+                  MIN(provider) AS provider,
+                  COUNT(*) AS reqs,
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(estimated_cost_usd), 0) AS cost
+           FROM usage_events
+           WHERE created_at >= ? AND created_at <= ? AND action IN ${aiActionList}
+           GROUP BY model_id`,
+        )
+        .bind(windowStart, nowMs)
+        .all<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS total_errors,
+                  COALESCE(SUM(CASE WHEN status_code = 429 OR error_code IN ('RATE_LIMITED', 'QUOTA_EXCEEDED') THEN 1 ELSE 0 END), 0) AS rate_limited
+           FROM server_error_logs
+           WHERE created_at >= ? AND created_at <= ?`,
+        )
+        .bind(windowStart, nowMs)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT strftime('${sqlBucketFmt}', created_at / 1000, 'unixepoch') AS bucket,
+                  COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0) AS rl429,
+                  COALESCE(SUM(CASE WHEN status_code = 401 THEN 1 ELSE 0 END), 0) AS auth401,
+                  COALESCE(SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END), 0) AS s5xx,
+                  COALESCE(SUM(CASE WHEN status_code < 500 AND status_code <> 429 AND status_code <> 401 THEN 1 ELSE 0 END), 0) AS c4xx
+           FROM server_error_logs
+           WHERE created_at >= ? AND created_at <= ?
+           GROUP BY bucket`,
+        )
+        .bind(windowStart, nowMs)
+        .all<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT error_code AS code, COUNT(*) AS cnt
+           FROM server_error_logs
+           WHERE created_at >= ? AND created_at <= ?
+           GROUP BY error_code
+           ORDER BY cnt DESC
+           LIMIT 50`,
+        )
+        .bind(windowStart, nowMs)
         .all<Record<string, unknown>>(),
     ]);
 
-    const usageEvents: UsageEventRecord[] = usageRes.results.map((r) => ({
-      id: asInt(r['id']),
-      userId: String(r['user_id']),
-      lectureId: r['lecture_id'] === null ? null : String(r['lecture_id']),
-      action: String(r['action']) as UsageEventRecord['action'],
-      provider: String(r['provider']),
-      modelId: String(r['model_id']),
-      clientMode: String(r['client_mode']) as 'hosted' | 'byok',
-      statusCode: asInt(r['status_code'], 200),
-      latencyMs: asInt(r['latency_ms']),
-      inputTokens: asInt(r['input_tokens']),
-      outputTokens: asInt(r['output_tokens']),
-      estimatedCostUsd: asFloat(r['estimated_cost_usd']),
-      audioBytes: asInt(r['audio_bytes']),
-      errorCode: r['error_code'] === null ? null : String(r['error_code']),
-      createdAt: asInt(r['created_at']),
-    }));
+    const totalCurrentEvents = asInt(usageCurrRow?.['total_events']);
+    let p95ResponseMs = 0;
+    if (totalCurrentEvents > 0) {
+      const p95Offset = Math.min(totalCurrentEvents - 1, Math.max(0, Math.ceil(totalCurrentEvents * 0.95) - 1));
+      const p95Row = await this.db
+        .prepare(
+          `SELECT latency_ms FROM usage_events
+           WHERE created_at >= ? AND created_at <= ?
+           ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`,
+        )
+        .bind(windowStart, nowMs, p95Offset)
+        .first<Record<string, unknown>>();
+      p95ResponseMs = Math.round(asFloat(p95Row?.['latency_ms']));
+    }
 
-    const errorLogs: ServerErrorLogRow[] = errorsRes.results.map((r) => ({
-      id: asInt(r['id']),
-      requestId: String(r['request_id']),
-      route: String(r['route']),
-      method: String(r['method']),
-      statusCode: asInt(r['status_code']),
-      errorCode: String(r['error_code']),
-      severity: String(r['severity']) as ErrorSeverity,
-      userId: r['user_id'] === null ? null : String(r['user_id']),
-      modelId: r['model_id'] === null ? null : String(r['model_id']),
-      latencyMs: asInt(r['latency_ms']),
-      summary: String(r['summary'] ?? ''),
-      createdAt: asInt(r['created_at']),
-    }));
+    const buckets: string[] = [];
+    const alignedEnd = Math.floor(nowMs / bucketStepMs) * bucketStepMs;
+    for (let i = bucketCount - 1; i >= 0; i -= 1) {
+      buckets.push(formatBucket(alignedEnd - i * bucketStepMs));
+    }
 
-    return computeOverviewAnalytics({
-      range,
-      nowMs,
-      models,
-      users,
-      lectures,
-      audioObjects,
-      usageEvents,
-      errorLogs,
-      providerStatus,
+    const usageBucketMap = new Map(usageBucketsRes.results.map((r) => [String(r['bucket']), r]));
+    const lecBucketMap = new Map(lecBucketsRes.results.map((r) => [String(r['bucket']), r]));
+    const audioBucketMap = new Map(audioBucketsRes.results.map((r) => [String(r['bucket']), r]));
+    const errBucketMap = new Map(errBucketsRes.results.map((r) => [String(r['bucket']), r]));
+
+    const dailyUsage: AdminOverviewResponse['series']['dailyUsage'] = [];
+    const storageGrowth: AdminOverviewResponse['series']['storageGrowth'] = [];
+    const errorTimeline: AdminOverviewResponse['series']['errorBreakdown']['timeline'] = [];
+    const modeTrend: AdminOverviewResponse['series']['modeShare']['trend'] = [];
+
+    let runningBytes = asInt(audioBaselineRow?.['total_bytes']);
+    let runningObjects = asInt(audioBaselineRow?.['cnt']);
+
+    for (const bucket of buckets) {
+      const u = usageBucketMap.get(bucket);
+      const l = lecBucketMap.get(bucket);
+      const a = audioBucketMap.get(bucket);
+      const e = errBucketMap.get(bucket);
+      const addedBytes = asInt(a?.['added_bytes']);
+      const addedObjects = asInt(a?.['added_objects']);
+      runningBytes += addedBytes;
+      runningObjects += addedObjects;
+
+      dailyUsage.push({
+        bucket,
+        activeUsers: Math.max(asInt(u?.['active_users']), asInt(l?.['lec_users'])),
+        lecturesRecorded: asInt(l?.['lectures_recorded']),
+        aiRequests: asInt(u?.['ai_requests']),
+        syncOps: asInt(u?.['sync_ops']),
+        audioMinutes: Math.round((asInt(l?.['duration_ms']) / 60_000) * 10) / 10,
+      });
+      storageGrowth.push({
+        bucket,
+        addedBytes,
+        cumulativeBytes: runningBytes,
+        objectCount: runningObjects,
+      });
+      errorTimeline.push({
+        bucket,
+        rateLimited429: asInt(e?.['rl429']),
+        auth401: asInt(e?.['auth401']),
+        server5xx: asInt(e?.['s5xx']),
+        client4xx: asInt(e?.['c4xx']),
+      });
+      modeTrend.push({
+        bucket,
+        hostedRequests: asInt(u?.['hosted_requests']),
+        byokSessions: asInt(u?.['byok_sessions']),
+      });
+    }
+
+    const modelMeta = new Map(models.map((m) => [m.id, m]));
+    const byModelMap = initEnabledModelUsageMap(models);
+    for (const r of usageByModelRes.results) {
+      const modelId = String(r['model_id']);
+      const inTok = asInt(r['input_tokens']);
+      const outTok = asInt(r['output_tokens']);
+      byModelMap.set(modelId, {
+        modelId,
+        displayName: modelMeta.get(modelId)?.displayName ?? modelId,
+        provider: String(r['provider']),
+        requests: asInt(r['reqs']),
+        inputTokens: inTok,
+        outputTokens: outTok,
+        totalTokens: inTok + outTok,
+        estimatedCostUsd: Math.round(asFloat(r['cost']) * 10000) / 10000,
+      });
+    }
+    const usageByModel = sortUsageByModel(byModelMap);
+
+    const activeUsers = asInt(activeUsersCurrRow?.['cnt']);
+    const prevActiveUsers = asInt(activeUsersPrevRow?.['cnt']);
+    const currLectures = asInt(lecSummaryRow?.['curr_lecs']);
+    const prevLectures = asInt(lecSummaryRow?.['prev_lecs']);
+    const aiRequests = asInt(usageCurrRow?.['ai_requests']);
+    const prevAiRequests = asInt(usagePrevRow?.['ai_requests']);
+    const inputTokens = asInt(usageCurrRow?.['input_tokens']);
+    const outputTokens = asInt(usageCurrRow?.['output_tokens']);
+    const estimatedAiCostUsd = Math.round(asFloat(usageCurrRow?.['ai_cost']) * 10000) / 10000;
+    const prevCostUsd = asFloat(usagePrevRow?.['ai_cost']);
+    const totalErrors = asInt(errSummaryRow?.['total_errors']);
+    const rateLimitedCount = asInt(errSummaryRow?.['rate_limited']);
+    const errorRatePct = Math.round((totalErrors / Math.max(1, totalCurrentEvents + totalErrors)) * 1000) / 10;
+
+    const { defaultFastModelId, defaultDeepModelId } = resolveDefaultModelIds(models);
+    const enabledModelCount = models.filter((m) => m.enabled).length;
+    const recentAlerts = buildOverviewAlerts({
       orphanR2Count,
+      nearQuotaCount: asInt(userSummaryRow?.['near_quota_count']),
+      needsRebalanceCount: asInt(rebalanceCountRow?.['cnt']),
+      providerStatus,
     });
+
+    return {
+      range,
+      generatedAt: nowMs,
+      kpis: {
+        activeUsers,
+        totalUsers: asInt(userSummaryRow?.['total_users']),
+        activeUsersDeltaPct: computeDeltaPct(activeUsers, prevActiveUsers),
+        lecturesRecorded: currLectures,
+        lecturesDeltaPct: computeDeltaPct(currLectures, prevLectures),
+        aiRequests,
+        aiRequestsDeltaPct: computeDeltaPct(aiRequests, prevAiRequests),
+        estimatedAiCostUsd,
+        estimatedCostDeltaPct: computeDeltaPct(estimatedAiCostUsd, prevCostUsd),
+        totalTokens: inputTokens + outputTokens,
+        inputTokens,
+        outputTokens,
+        r2StorageBytes: asInt(audioTotalRow?.['total_bytes']),
+        audioObjectCount: asInt(audioTotalRow?.['cnt']),
+        orphanAudioCount: orphanR2Count,
+        errorRatePct,
+        rateLimitedCount,
+        p95ResponseMs,
+      },
+      activeDefaults: {
+        fastModelId: defaultFastModelId,
+        deepModelId: defaultDeepModelId,
+        enabledModelCount,
+        providerStatus,
+      },
+      series: {
+        dailyUsage,
+        usageByModel,
+        storageGrowth,
+        errorBreakdown: {
+          timeline: errorTimeline,
+          byCode: errByCodeRes.results.map((r) => ({
+            code: String(r['code']),
+            count: asInt(r['cnt']),
+          })),
+        },
+        modeShare: {
+          hostedUsers: asInt(userSummaryRow?.['hosted_users']),
+          byokUsers: asInt(userSummaryRow?.['byok_users']),
+          hybridUsers: asInt(userSummaryRow?.['hybrid_users']),
+          hostedRequests: asInt(usageCurrRow?.['hosted_requests']),
+          byokReportedSessions: asInt(usageCurrRow?.['byok_sessions']),
+          trend: modeTrend,
+        },
+      },
+      recentAlerts,
+    };
   }
 
   async getSystemConfig(): Promise<SystemConfigRecord> {
@@ -2236,43 +2688,62 @@ export class D1AdminStore implements ControlPlaneStore {
   async listAuditLogs(
     query: ListAuditLogsQuery,
   ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }> {
-    const res = await this.db
-      .prepare(`SELECT * FROM admin_audit_logs ORDER BY created_at DESC, id DESC LIMIT 2000`)
-      .all<Record<string, unknown>>();
-    const search = query.search?.trim().toLowerCase() ?? '';
-    const rows: AdminAuditLogRow[] = [];
-    for (const r of res.results) {
-      const row: AdminAuditLogRow = {
-        id: asInt(r['id']),
-        actorId: r['actor_id'] === null ? null : String(r['actor_id']),
-        actorEmail: String(r['actor_email'] ?? ''),
-        action: String(r['action']),
-        targetType: String(r['target_type']),
-        targetId: String(r['target_id'] ?? ''),
-        outcome: String(r['outcome']) as AuditOutcome,
-        summary: String(r['summary'] ?? ''),
-        beforeState: safeJsonParse<Record<string, unknown> | null>(r['before_state_json'], null),
-        afterState: safeJsonParse<Record<string, unknown> | null>(r['after_state_json'], null),
-        sourceIp: String(r['source_ip'] ?? ''),
-        createdAt: asInt(r['created_at']),
-      };
-      if (query.action && row.action !== query.action) continue;
-      if (query.actorId && row.actorId !== query.actorId.toLowerCase()) continue;
-      if (query.targetType && row.targetType !== query.targetType) continue;
-      if (query.outcome && row.outcome !== query.outcome) continue;
-      if (query.from !== undefined && row.createdAt < query.from) continue;
-      if (query.to !== undefined && row.createdAt > query.to) continue;
-      if (
-        search &&
-        !`${row.action} ${row.actorEmail} ${row.targetType} ${row.targetId} ${row.summary}`
-          .toLowerCase()
-          .includes(search)
-      ) {
-        continue;
-      }
-      rows.push(row);
+    const whereParts: string[] = [];
+    const params: unknown[] = [];
+    if (query.action) {
+      whereParts.push(`action = ?`);
+      params.push(query.action);
     }
-    return paginateArray(rows, query.page, query.pageSize);
+    if (query.actorId) {
+      whereParts.push(`actor_id = ?`);
+      params.push(query.actorId.toLowerCase());
+    }
+    if (query.targetType) {
+      whereParts.push(`target_type = ?`);
+      params.push(query.targetType);
+    }
+    if (query.outcome) {
+      whereParts.push(`outcome = ?`);
+      params.push(query.outcome);
+    }
+    if (query.from !== undefined) {
+      whereParts.push(`created_at >= ?`);
+      params.push(query.from);
+    }
+    if (query.to !== undefined) {
+      whereParts.push(`created_at <= ?`);
+      params.push(query.to);
+    }
+    const search = query.search?.trim().toLowerCase() ?? '';
+    if (search) {
+      const pattern = escapeSqlLike(search);
+      whereParts.push(
+        `(lower(action) LIKE ? ESCAPE '\\' OR lower(actor_email) LIKE ? ESCAPE '\\' OR lower(target_type) LIKE ? ESCAPE '\\' OR lower(target_id) LIKE ? ESCAPE '\\' OR lower(summary) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(pattern, pattern, pattern, pattern, pattern);
+    }
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const safePageSize = Math.max(1, Math.min(100, query.pageSize));
+    const safePage = Math.max(1, query.page);
+    const offset = (safePage - 1) * safePageSize;
+
+    const [countRow, pageRes] = await Promise.all([
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM admin_audit_logs ${whereSql}`)
+        .bind(...params)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT * FROM admin_audit_logs ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+        )
+        .bind(...params, safePageSize, offset)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    return {
+      items: pageRes.results.map(mapAuditLogRow),
+      pagination: buildPagination(asInt(countRow?.['cnt'], 0), safePage, safePageSize),
+    };
   }
 
   async appendErrorLog(entry: AppendErrorLogInput): Promise<ServerErrorLogRow> {
@@ -2317,33 +2788,50 @@ export class D1AdminStore implements ControlPlaneStore {
   async listErrorLogs(
     query: ListErrorLogsQuery,
   ): Promise<{ items: ServerErrorLogRow[]; pagination: PaginationMeta }> {
-    const res = await this.db
-      .prepare(`SELECT * FROM server_error_logs ORDER BY created_at DESC, id DESC LIMIT 2000`)
-      .all<Record<string, unknown>>();
-    const rows: ServerErrorLogRow[] = [];
-    for (const r of res.results) {
-      const row: ServerErrorLogRow = {
-        id: asInt(r['id']),
-        requestId: String(r['request_id']),
-        route: String(r['route']),
-        method: String(r['method']),
-        statusCode: asInt(r['status_code']),
-        errorCode: String(r['error_code']),
-        severity: String(r['severity']) as ErrorSeverity,
-        userId: r['user_id'] === null ? null : String(r['user_id']),
-        modelId: r['model_id'] === null ? null : String(r['model_id']),
-        latencyMs: asInt(r['latency_ms']),
-        summary: String(r['summary'] ?? ''),
-        createdAt: asInt(r['created_at']),
-      };
-      if (query.code && row.errorCode !== query.code) continue;
-      if (query.route && !row.route.includes(query.route)) continue;
-      if (query.severity && row.severity !== query.severity) continue;
-      if (query.from !== undefined && row.createdAt < query.from) continue;
-      if (query.to !== undefined && row.createdAt > query.to) continue;
-      rows.push(row);
+    const whereParts: string[] = [];
+    const params: unknown[] = [];
+    if (query.code) {
+      whereParts.push(`error_code = ?`);
+      params.push(query.code);
     }
-    return paginateArray(rows, query.page, query.pageSize);
+    if (query.route) {
+      whereParts.push(`route LIKE ? ESCAPE '\\'`);
+      params.push(escapeSqlLike(query.route));
+    }
+    if (query.severity) {
+      whereParts.push(`severity = ?`);
+      params.push(query.severity);
+    }
+    if (query.from !== undefined) {
+      whereParts.push(`created_at >= ?`);
+      params.push(query.from);
+    }
+    if (query.to !== undefined) {
+      whereParts.push(`created_at <= ?`);
+      params.push(query.to);
+    }
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const safePageSize = Math.max(1, Math.min(100, query.pageSize));
+    const safePage = Math.max(1, query.page);
+    const offset = (safePage - 1) * safePageSize;
+
+    const [countRow, pageRes] = await Promise.all([
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM server_error_logs ${whereSql}`)
+        .bind(...params)
+        .first<Record<string, unknown>>(),
+      this.db
+        .prepare(
+          `SELECT * FROM server_error_logs ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+        )
+        .bind(...params, safePageSize, offset)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    return {
+      items: pageRes.results.map(mapErrorLogRow),
+      pagination: buildPagination(asInt(countRow?.['cnt'], 0), safePage, safePageSize),
+    };
   }
 
   async incrementRateLimitBucket(
@@ -2352,7 +2840,7 @@ export class D1AdminStore implements ControlPlaneStore {
     nowMs: number,
   ): Promise<{ count: number; windowStartMs: number }> {
     const windowStartMs = Math.floor(nowMs / windowMs) * windowMs;
-    await this.db
+    const row = await this.db
       .prepare(
         `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, request_count, updated_at)
          VALUES (?, ?, 1, ?)
@@ -2363,18 +2851,29 @@ export class D1AdminStore implements ControlPlaneStore {
              ELSE 1
            END,
            window_start_ms = excluded.window_start_ms,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at
+         RETURNING request_count, window_start_ms`,
       )
       .bind(bucketKey, windowStartMs, nowMs)
-      .run();
-
-    const row = await this.db
-      .prepare(`SELECT request_count, window_start_ms FROM rate_limit_buckets WHERE bucket_key = ?`)
-      .bind(bucketKey)
       .first<Record<string, unknown>>();
+
+    this.rateLimitOpsSincePrune += 1;
+    if (this.rateLimitOpsSincePrune >= RATE_BUCKET_PRUNE_INTERVAL_OPS) {
+      this.rateLimitOpsSincePrune = 0;
+      await this.pruneExpiredRateLimitBuckets(nowMs - RATE_BUCKET_RETENTION_MS).catch(() => 0);
+    }
+
     return {
       count: asInt(row?.['request_count'], 1),
       windowStartMs: asInt(row?.['window_start_ms'], windowStartMs),
     };
+  }
+
+  async pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number> {
+    const res = await this.db
+      .prepare(`DELETE FROM rate_limit_buckets WHERE updated_at < ?`)
+      .bind(cutoffMs)
+      .run();
+    return asInt(res.meta?.changes, 0);
   }
 }

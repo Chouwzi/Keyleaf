@@ -193,6 +193,8 @@ CREATE TABLE IF NOT EXISTS ai_models (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ai_models_enabled_priority ON ai_models (enabled, priority ASC, id ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_models_single_default_fast ON ai_models (is_default_fast) WHERE is_default_fast = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_models_single_default_deep ON ai_models (is_default_deep) WHERE is_default_deep = 1;
 
 -- ---------------------------------------------------------------------------
 -- 9. Usage Events (Synthesis, Sync & Storage Metering)
@@ -223,7 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_events_user_created ON usage_events (user_i
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS system_config (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  cors_allowed_origins_json TEXT NOT NULL DEFAULT '["https://app.keyleaf.dev","http://127.0.0.1:5173"]',
+  cors_allowed_origins_json TEXT NOT NULL DEFAULT '["https://app.keyleaf.dev"]',
   allowed_upstream_hosts_json TEXT NOT NULL DEFAULT '["generativelanguage.googleapis.com","api.openai.com"]',
   rate_limits_json TEXT NOT NULL DEFAULT '{"synthesisPerMin":30,"synthesisPerDay":1000,"syncOpsPerMin":120,"audioUploadsPerHour":60,"authPerMin":20,"adminPerMin":120,"globalPerMin":600}',
   default_user_quotas_json TEXT NOT NULL DEFAULT '{"monthlyRequestLimit":2000,"monthlyTokenLimit":5000000,"r2StorageLimitBytes":1073741824}',
@@ -285,6 +287,26 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
   updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 );
 
+CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_updated ON rate_limit_buckets (updated_at);
+
+-- ---------------------------------------------------------------------------
+-- 14. Refresh Tokens (Single-Use Rotating Families with Reuse Detection)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  jti TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL,
+  family_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL CHECK (length(token_hash) = 64),
+  expires_at INTEGER NOT NULL CHECK (expires_at >= 0),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= 0),
+  replaced_by_jti TEXT,
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_family ON refresh_tokens (user_id, family_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens (expires_at);
+
 -- ---------------------------------------------------------------------------
 -- Seed Default AI Models (gemini-flash-lite-latest as Default Fast & Deep)
 -- ---------------------------------------------------------------------------
@@ -293,106 +315,11 @@ INSERT OR IGNORE INTO ai_models (
   supports_streaming, priority, max_context_tokens, input_cost_per_1m_usd, output_cost_per_1m_usd,
   description, is_default_fast, is_default_deep, created_at, updated_at
 ) VALUES
-  (
-    'gemini-flash-lite-latest',
-    'Gemini Flash Lite',
-    'gemini',
-    'fast',
-    '["fast","deep"]',
-    1,
-    1,
-    1,
-    1,
-    10,
-    1048576,
-    0.075,
-    0.30,
-    'Fast everyday lecture note capture and structured summaries.',
-    1,
-    1,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gemini-2.5-flash',
-    'Gemini 2.5 Flash',
-    'gemini',
-    'balanced',
-    '["fast","deep"]',
-    0,
-    1,
-    1,
-    1,
-    20,
-    1048576,
-    0.30,
-    2.50,
-    'Balanced reasoning and rich multi-section lecture synthesis.',
-    0,
-    0,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gemini-2.5-pro',
-    'Gemini 2.5 Pro',
-    'gemini',
-    'deep',
-    '["deep"]',
-    0,
-    1,
-    1,
-    1,
-    30,
-    2097152,
-    1.25,
-    10.00,
-    'Deep academic synthesis for complex technical and math lectures.',
-    0,
-    0,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gpt-4o-transcribe',
-    'GPT-4o Transcribe',
-    'openai_transcriptions',
-    'fast',
-    '["fast"]',
-    0,
-    1,
-    1,
-    0,
-    40,
-    128000,
-    2.50,
-    10.00,
-    'Direct speech transcription via OpenAI audio service.',
-    0,
-    0,
-    1765450000000,
-    1765450000000
-  ),
-  (
-    'gpt-4o-audio-preview',
-    'GPT-4o Audio',
-    'openai_chat_input_audio',
-    'deep',
-    '["fast","deep"]',
-    0,
-    1,
-    0,
-    1,
-    50,
-    128000,
-    2.50,
-    10.00,
-    'Multimodal audio-to-notes synthesis via OpenAI service.',
-    0,
-    0,
-    1765450000000,
-    1765450000000
-  );
+  ('gemini-flash-lite-latest', 'Gemini Flash Lite', 'gemini', 'fast', '["fast","deep"]', 1, 1, 1, 1, 10, 1048576, 0.075, 0.30, 'Fast everyday lecture note capture and structured summaries.', 1, 1, 1765450000000, 1765450000000),
+  ('gemini-2.5-flash', 'Gemini 2.5 Flash', 'gemini', 'balanced', '["fast","deep"]', 0, 1, 1, 1, 20, 1048576, 0.30, 2.50, 'Balanced reasoning and rich multi-section lecture synthesis.', 0, 0, 1765450000000, 1765450000000),
+  ('gemini-2.5-pro', 'Gemini 2.5 Pro', 'gemini', 'deep', '["deep"]', 0, 1, 1, 1, 30, 2097152, 1.25, 10.00, 'Deep academic synthesis for complex technical and math lectures.', 0, 0, 1765450000000, 1765450000000),
+  ('gpt-4o-transcribe', 'GPT-4o Transcribe', 'openai_transcriptions', 'fast', '["fast"]', 0, 1, 1, 0, 40, 128000, 2.50, 10.00, 'Direct speech transcription via OpenAI audio service.', 0, 0, 1765450000000, 1765450000000),
+  ('gpt-4o-audio-preview', 'GPT-4o Audio', 'openai_chat_input_audio', 'deep', '["fast","deep"]', 0, 1, 0, 1, 50, 128000, 2.50, 10.00, 'Multimodal audio-to-notes synthesis via OpenAI service.', 0, 0, 1765450000000, 1765450000000);
 
 INSERT OR IGNORE INTO system_config (id, updated_at)
 VALUES (1, 1765450000000);
