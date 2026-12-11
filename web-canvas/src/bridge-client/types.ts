@@ -63,6 +63,10 @@ export interface StudioPreferences {
   saveLocalAudioBackup: boolean;
 }
 
+export const DEFAULT_AI_MODEL = 'gemini-flash-lite-latest';
+export const DEFAULT_LIVE_MODEL = DEFAULT_AI_MODEL;
+export const DEFAULT_CONSOLIDATOR_MODEL = DEFAULT_AI_MODEL;
+
 export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
   summaryStyle: 'auto',
   customSummaryPrompt: '',

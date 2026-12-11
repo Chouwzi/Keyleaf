@@ -676,7 +676,7 @@ public actor HostLinkRouter {
 
     public func buildVaultProjection(health: VaultHealth? = nil) -> VaultProjection {
         let effectiveHealth = health ?? vault.health()
-        let (theme, endpoint) = (try? storage.getThemeAndEndpoint()) ?? (.light, .empty)
+        let (theme, endpoint) = (try? storage.getThemeAndEndpoint()) ?? (.light, .defaultValue)
         let prefs = (try? storage.getPreferences()) ?? .defaultValue
         return vault.project(
             health: effectiveHealth,
@@ -1422,7 +1422,7 @@ public actor HostLinkRouter {
         _ intentId: String,
         payload: VaultTestEndpointPayload
     ) -> (IntentReply, [StatePatch]) {
-        let (_, storedConfig) = (try? storage.getThemeAndEndpoint()) ?? (.light, .empty)
+        let (_, storedConfig) = (try? storage.getThemeAndEndpoint()) ?? (.light, .defaultValue)
         let effectiveConfig = payload.config.map { storedConfig.applying($0) } ?? storedConfig
 
         let resolvedSecrets: ResolvedSecrets

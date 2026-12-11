@@ -188,6 +188,7 @@ pub struct HostLinkRouter<S: SecretStore, P: PcmInputPort> {
     pending_chunks: u32,
     is_silenced: bool,
     capture_elapsed_ms: u64,
+    capture_elapsed_base_ms: u64,
     capture_rms_db: f64,
     capture_speech_active: bool,
     permissions: PermissionStatus,
@@ -197,6 +198,7 @@ pub struct HostLinkRouter<S: SecretStore, P: PcmInputPort> {
 
 impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
     pub fn new(storage: StorageSyncEngine, vault: CredentialVault<S>, pcm_input: P) -> Self {
+        let _ = storage.mark_interrupted_recordings_paused();
         let active_source_id = pcm_input
             .list_sources()
             .into_iter()
@@ -222,6 +224,7 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             pending_chunks: 0,
             is_silenced: false,
             capture_elapsed_ms: 0,
+            capture_elapsed_base_ms: 0,
             capture_rms_db: NOISE_FLOOR_DB,
             capture_speech_active: false,
             permissions: PermissionStatus::default(),
@@ -262,6 +265,70 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
 
     pub fn set_last_abnormal_termination(&mut self, info: Option<AbnormalTerminationInfo>) {
         self.last_abnormal_termination = info;
+    }
+
+    /// Aligns the active capture timeline floor with a crash-recovered local audio file
+    /// duration so resumed telemetry and note timestamps never lag behind audio on disk.
+    ///
+    /// Returns `true` when the active elapsed floor increased and callers should refresh
+    /// downstream capture/notebook projections.
+    pub fn sync_capture_elapsed_floor(&mut self, lecture_id: &str, min_elapsed_ms: u64) -> bool {
+        if self.capture_state == CaptureState::Idle
+            || self.capture_lecture_id.as_deref() != Some(lecture_id)
+            || min_elapsed_ms <= self.capture_elapsed_ms
+        {
+            return false;
+        }
+        self.capture_elapsed_base_ms = self.capture_elapsed_base_ms.max(min_elapsed_ms);
+        self.capture_elapsed_ms = self.capture_elapsed_ms.max(min_elapsed_ms);
+        if let Ok(Some((lecture, _))) = self.storage.get_lecture(lecture_id)
+            && self.capture_elapsed_ms > lecture.duration_ms
+        {
+            let _ = self.storage.update_lecture_status(
+                lecture_id,
+                lecture.status,
+                None,
+                self.capture_elapsed_ms,
+            );
+        }
+        true
+    }
+
+    /// Aligns an idle interrupted lecture's stored `duration_ms` floor with a crash-recovered
+    /// local audio file before finalizing it via `capture.stop`.
+    ///
+    /// Returns `true` when SQLite `duration_ms` was raised.
+    pub fn sync_idle_lecture_duration_floor(
+        &mut self,
+        lecture_id: &str,
+        min_duration_ms: u64,
+    ) -> bool {
+        if self.capture_state != CaptureState::Idle || min_duration_ms == 0 {
+            return false;
+        }
+        let Ok(Some((lecture, _))) = self.storage.get_lecture(lecture_id) else {
+            return false;
+        };
+        if !matches!(
+            lecture.status,
+            LectureStatus::Paused | LectureStatus::Recording
+        ) || min_duration_ms <= lecture.duration_ms
+        {
+            return false;
+        }
+        self.storage
+            .update_lecture_status(
+                lecture_id,
+                lecture.status,
+                lecture.ended_at,
+                min_duration_ms,
+            )
+            .is_ok()
+    }
+
+    /// Builds fresh `CaptureReset` and `NotebookReset` patches advancing both domain generations.
+    pub fn build_capture_and_notebook_reset_patches(&mut self) -> Vec<StatePatch> {
+        vec![self.make_capture_reset(), self.make_notebook_reset()]
     }
 
     pub fn storage(&self) -> &StorageSyncEngine {
@@ -470,7 +537,10 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
                     .get_preferences()
                     .map(|p| p.mic_sensitivity)
                     .unwrap_or(75);
-                self.capture_elapsed_ms = frame.timestamp_ms;
+                self.capture_elapsed_ms = self
+                    .capture_elapsed_base_ms
+                    .saturating_add(frame.timestamp_ms)
+                    .max(self.capture_elapsed_ms);
                 self.capture_rms_db = rms_db;
                 self.capture_speech_active = is_speech_active(rms_db, sensitivity);
                 let telemetry = self.build_capture_telemetry();
@@ -1204,6 +1274,95 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
     // Capture Handlers
     // ========================================================================
 
+    fn start_pcm_for_source(
+        &mut self,
+        intent_id: &str,
+        selected_source: &str,
+    ) -> Result<(), (IntentReply, Vec<StatePatch>)> {
+        let sources = self.pcm_input.list_sources();
+        if !sources.iter().any(|s| s.id == selected_source) {
+            return Err((
+                IntentReply::err(
+                    intent_id.to_string(),
+                    HostErrorCode::ValidationError,
+                    MSG_SOURCE_UNAVAILABLE,
+                ),
+                Vec::new(),
+            ));
+        }
+
+        if !self.permissions.microphone_granted {
+            let patches = vec![self.make_capture_reset()];
+            return Err((
+                IntentReply::err(
+                    intent_id.to_string(),
+                    HostErrorCode::PermissionDenied,
+                    MSG_ALLOW_MICROPHONE,
+                ),
+                patches,
+            ));
+        }
+
+        if let Err(err) = self.pcm_input.start(selected_source) {
+            let (code, msg) = match err {
+                AudioError::PermissionDenied => {
+                    self.permissions.microphone_granted = false;
+                    (HostErrorCode::PermissionDenied, MSG_ALLOW_MICROPHONE)
+                }
+                AudioError::UnknownSource(_) => {
+                    (HostErrorCode::ValidationError, MSG_SOURCE_UNAVAILABLE)
+                }
+                _ => (HostErrorCode::InternalError, MSG_CAPTURE_START_FAILED),
+            };
+            let patches = vec![self.make_capture_reset()];
+            return Err((IntentReply::err(intent_id.to_string(), code, msg), patches));
+        }
+
+        self.active_source_id = selected_source.to_string();
+        Ok(())
+    }
+
+    fn activate_capture_session(
+        &mut self,
+        intent_id: String,
+        lecture: Lecture,
+        elapsed_base_ms: u64,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.upsert_lecture(&lecture).is_err() {
+            let _ = self.pcm_input.stop();
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_CAPTURE_START_FAILED,
+                ),
+                vec![self.make_capture_reset()],
+            );
+        }
+
+        self.playback.stop();
+        let lecture_id = lecture.id;
+        self.active_course_id = Some(lecture.course_id);
+        self.active_lecture_id = Some(lecture_id.clone());
+        self.capture_lecture_id = Some(lecture_id.clone());
+        self.capture_state = CaptureState::Recording;
+        self.is_silenced = false;
+        self.capture_elapsed_base_ms = elapsed_base_ms;
+        self.capture_elapsed_ms = elapsed_base_ms;
+        self.capture_rms_db = NOISE_FLOOR_DB;
+        self.capture_speech_active = false;
+
+        let patches = vec![
+            self.make_playback_reset(),
+            self.make_capture_reset(),
+            self.make_notebook_reset(),
+        ];
+        (
+            IntentReply::ok(intent_id, Some(json!({ "lectureId": lecture_id }))),
+            patches,
+        )
+    }
+
     fn handle_capture_start(
         &mut self,
         intent_id: String,
@@ -1234,7 +1393,6 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             );
         }
 
-        let sources = self.pcm_input.list_sources();
         let selected_source = payload
             .source_id
             .as_ref()
@@ -1243,46 +1401,9 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.active_source_id.clone());
 
-        if !sources.iter().any(|s| s.id == selected_source) {
-            return (
-                IntentReply::err(
-                    intent_id,
-                    HostErrorCode::ValidationError,
-                    MSG_SOURCE_UNAVAILABLE,
-                ),
-                Vec::new(),
-            );
+        if let Err(err_res) = self.start_pcm_for_source(&intent_id, &selected_source) {
+            return err_res;
         }
-
-        if !self.permissions.microphone_granted {
-            let patches = vec![self.make_capture_reset()];
-            return (
-                IntentReply::err(
-                    intent_id,
-                    HostErrorCode::PermissionDenied,
-                    MSG_ALLOW_MICROPHONE,
-                ),
-                patches,
-            );
-        }
-
-        if let Err(err) = self.pcm_input.start(&selected_source) {
-            let (code, msg) = match err {
-                AudioError::PermissionDenied => {
-                    self.permissions.microphone_granted = false;
-                    (HostErrorCode::PermissionDenied, MSG_ALLOW_MICROPHONE)
-                }
-                AudioError::UnknownSource(_) => {
-                    (HostErrorCode::ValidationError, MSG_SOURCE_UNAVAILABLE)
-                }
-                _ => (HostErrorCode::InternalError, MSG_CAPTURE_START_FAILED),
-            };
-            let patches = vec![self.make_capture_reset()];
-            return (IntentReply::err(intent_id, code, msg), patches);
-        }
-
-        self.active_source_id = selected_source;
-        self.playback.stop();
 
         let now = self.now_ms();
         let lecture_id = self.next_entity_id("l");
@@ -1297,7 +1418,7 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
 
         let lecture = Lecture {
             id: lecture_id.clone(),
-            course_id: payload.course_id.clone(),
+            course_id: payload.course_id,
             title,
             started_at: now,
             ended_at: None,
@@ -1305,35 +1426,7 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             audio_path: format!("recordings/{lecture_id}.ogg"),
             status: LectureStatus::Recording,
         };
-        if self.storage.upsert_lecture(&lecture).is_err() {
-            let _ = self.pcm_input.stop();
-            return (
-                IntentReply::err(
-                    intent_id,
-                    HostErrorCode::InternalError,
-                    MSG_CAPTURE_START_FAILED,
-                ),
-                vec![self.make_capture_reset()],
-            );
-        }
-
-        self.active_course_id = Some(payload.course_id);
-        self.active_lecture_id = Some(lecture_id.clone());
-        self.capture_lecture_id = Some(lecture_id.clone());
-        self.capture_state = CaptureState::Recording;
-        self.capture_elapsed_ms = 0;
-        self.capture_rms_db = NOISE_FLOOR_DB;
-        self.capture_speech_active = false;
-
-        let patches = vec![
-            self.make_playback_reset(),
-            self.make_capture_reset(),
-            self.make_notebook_reset(),
-        ];
-        (
-            IntentReply::ok(intent_id, Some(json!({ "lectureId": lecture_id }))),
-            patches,
-        )
+        self.activate_capture_session(intent_id, lecture, 0)
     }
 
     fn handle_capture_pause(
@@ -1365,23 +1458,88 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
         intent_id: String,
         lecture_id: &str,
     ) -> (IntentReply, Vec<StatePatch>) {
-        if self.capture_state != CaptureState::Paused
-            || self.capture_lecture_id.as_deref() != Some(lecture_id)
+        // Case A: Live in-memory unpause of the currently paused capture session.
+        if self.capture_state == CaptureState::Paused
+            && self.capture_lecture_id.as_deref() == Some(lecture_id)
         {
+            self.capture_state = CaptureState::Recording;
+            self.is_silenced = false;
+            let _ = self.storage.update_lecture_status(
+                lecture_id,
+                LectureStatus::Recording,
+                None,
+                self.capture_elapsed_ms,
+            );
+            let patches = vec![self.make_capture_reset(), self.make_notebook_reset()];
             return (
-                IntentReply::err(intent_id, HostErrorCode::Conflict, MSG_NO_ACTIVE_RECORDING),
+                IntentReply::ok(intent_id, Some(json!({ "lectureId": lecture_id }))),
+                patches,
+            );
+        }
+
+        // Case A2: Idempotent resume / silenced-mic recovery for the actively recording session.
+        if self.capture_state == CaptureState::Recording
+            && self.capture_lecture_id.as_deref() == Some(lecture_id)
+        {
+            self.is_silenced = false;
+            let patches = vec![self.make_capture_reset()];
+            return (
+                IntentReply::ok(intent_id, Some(json!({ "lectureId": lecture_id }))),
+                patches,
+            );
+        }
+
+        // Case C: Another recording/finalizing session is already active.
+        if self.capture_state != CaptureState::Idle {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::Conflict,
+                    MSG_RECORDING_IN_PROGRESS,
+                ),
                 Vec::new(),
             );
         }
-        self.capture_state = CaptureState::Recording;
-        let _ = self.storage.update_lecture_status(
-            lecture_id,
-            LectureStatus::Recording,
-            None,
-            self.capture_elapsed_ms,
-        );
-        let patches = vec![self.make_capture_reset(), self.make_notebook_reset()];
-        (IntentReply::ok(intent_id, None), patches)
+
+        // Case B: Reopen / continue an existing lecture while idle.
+        let lecture = match self.storage.get_lecture(lecture_id) {
+            Ok(Some((lecture, _))) => lecture,
+            Ok(None) => {
+                return (
+                    IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_SESSION_NOT_FOUND),
+                    Vec::new(),
+                );
+            }
+            Err(_) => {
+                return (
+                    IntentReply::err(
+                        intent_id,
+                        HostErrorCode::InternalError,
+                        MSG_CAPTURE_START_FAILED,
+                    ),
+                    Vec::new(),
+                );
+            }
+        };
+
+        let selected_source = self.active_source_id.clone();
+        if let Err(err_res) = self.start_pcm_for_source(&intent_id, &selected_source) {
+            return err_res;
+        }
+
+        let audio_path = if lecture.audio_path.trim().is_empty() {
+            format!("recordings/{}.ogg", lecture.id)
+        } else {
+            lecture.audio_path
+        };
+        let elapsed_base_ms = lecture.duration_ms;
+        let resumed_lecture = Lecture {
+            ended_at: None,
+            audio_path,
+            status: LectureStatus::Recording,
+            ..lecture
+        };
+        self.activate_capture_session(intent_id, resumed_lecture, elapsed_base_ms)
     }
 
     fn handle_capture_stop(
@@ -1389,34 +1547,48 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
         intent_id: String,
         lecture_id: &str,
     ) -> (IntentReply, Vec<StatePatch>) {
-        if !self.is_capturing_lecture(lecture_id) {
+        let final_duration_ms = if self.is_capturing_lecture(lecture_id) {
+            if self.pcm_input.stop().is_err() {
+                return (
+                    IntentReply::err(
+                        intent_id,
+                        HostErrorCode::InternalError,
+                        MSG_CAPTURE_STOP_FAILED,
+                    ),
+                    vec![self.make_capture_reset()],
+                );
+            }
+            let elapsed = self.capture_elapsed_ms;
+            self.capture_state = CaptureState::Idle;
+            self.capture_lecture_id = None;
+            self.is_silenced = false;
+            self.capture_elapsed_ms = 0;
+            self.capture_elapsed_base_ms = 0;
+            self.capture_speech_active = false;
+            self.capture_rms_db = NOISE_FLOOR_DB;
+            elapsed
+        } else if self.capture_state == CaptureState::Idle
+            && let Ok(Some((lecture, _))) = self.storage.get_lecture(lecture_id)
+            && matches!(
+                lecture.status,
+                LectureStatus::Paused | LectureStatus::Recording
+            )
+        {
+            lecture.duration_ms
+        } else {
             return (
                 IntentReply::err(intent_id, HostErrorCode::Conflict, MSG_NO_ACTIVE_RECORDING),
                 Vec::new(),
             );
-        }
-        if self.pcm_input.stop().is_err() {
-            return (
-                IntentReply::err(
-                    intent_id,
-                    HostErrorCode::InternalError,
-                    MSG_CAPTURE_STOP_FAILED,
-                ),
-                vec![self.make_capture_reset()],
-            );
-        }
+        };
+
         let now = self.now_ms();
         let _ = self.storage.update_lecture_status(
             lecture_id,
             LectureStatus::Completed,
             Some(now),
-            self.capture_elapsed_ms,
+            final_duration_ms,
         );
-        self.capture_state = CaptureState::Idle;
-        self.capture_lecture_id = None;
-        self.capture_speech_active = false;
-        self.capture_rms_db = NOISE_FLOOR_DB;
-
         let patches = vec![
             self.make_capture_reset(),
             self.make_notebook_reset(),
@@ -1756,6 +1928,7 @@ mod tests {
         sources: Vec<CaptureSourceOption>,
         frames: Vec<PcmFrame>,
         started: bool,
+        next_start_error: Option<AudioError>,
     }
 
     impl PcmInputPort for QueuedPcmPort {
@@ -1764,6 +1937,9 @@ mod tests {
         }
 
         fn start(&mut self, source_id: &str) -> Result<(), AudioError> {
+            if let Some(err) = self.next_start_error.take() {
+                return Err(err);
+            }
             if !self.sources.iter().any(|s| s.id == source_id) {
                 return Err(AudioError::UnknownSource(source_id.to_string()));
             }
@@ -1813,6 +1989,7 @@ mod tests {
                 timestamp_ms: 4_200,
             }],
             started: false,
+            next_start_error: None,
         };
         HostLinkRouter::new(storage, vault, port)
             .with_clock(move || now_clone.fetch_add(1_000, Ordering::SeqCst))
@@ -2277,5 +2454,886 @@ mod tests {
             }
             other => panic!("expected VaultReset, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn capture_resume_reopens_completed_lecture_continues_elapsed_ms_and_persists_combined_duration()
+     {
+        let mut router = make_test_router();
+        // Start with a 12_000 ms frame for session 1
+        router.pcm_input_mut().frames = vec![PcmFrame {
+            samples: vec![0.25; 320],
+            sample_rate_hz: 16_000,
+            channels: 1,
+            timestamp_ms: 12_000,
+        }];
+
+        let (course_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_c_resume",
+            IntentOp::NotebookSaveCourse(SaveCoursePayload {
+                id: None,
+                title: "Compilers".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: None,
+            }),
+        ));
+        let course_id = course_reply.data().unwrap()["courseId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (start_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_start_1",
+            IntentOp::CaptureStart(CaptureStartPayload {
+                course_id: course_id.clone(),
+                title: Some(Some("Parsing".to_string())),
+                source_id: None,
+            }),
+        ));
+        assert!(start_reply.is_ok());
+        let lecture_id = start_reply.data().unwrap()["lectureId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut sink = VecTelemetrySink::new();
+        let t1 = router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll session 1")
+            .expect("frame 1");
+        match t1 {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 12_000),
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // Create a note block and anchor so we verify reopen preserves revision, blocks, and anchor
+        let (blk1_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_blk_s1",
+            IntentOp::NotebookCreateBlock(CreateBlockPayload {
+                lecture_id: lecture_id.clone(),
+                after_block_id: None,
+                block_type: BlockType::Paragraph,
+                content_md: "LL(1) grammars".to_string(),
+                code_lang: None,
+                callout_kind: None,
+            }),
+        ));
+        let blk1_id = blk1_reply.data().unwrap()["blockId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (anchor_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_anchor_s1",
+            IntentOp::NotebookSaveAnchor(crate::host_link::SaveAnchorPayload {
+                lecture_id: lecture_id.clone(),
+                block_id: Some(blk1_id.clone()),
+            }),
+        ));
+        assert!(anchor_reply.is_ok());
+
+        let (stop1_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_1",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(stop1_reply.is_ok());
+
+        let (completed, rev_before) = router
+            .storage()
+            .get_lecture(&lecture_id)
+            .unwrap()
+            .expect("completed lecture");
+        assert_eq!(completed.status, LectureStatus::Completed);
+        assert!(completed.ended_at.is_some());
+        assert_eq!(completed.duration_ms, 12_000);
+        assert_eq!(rev_before, 1);
+
+        // Start playback so we verify resuming capture stops playback cleanly
+        let (pb_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_pb_play",
+            IntentOp::PlaybackTogglePlayPause(crate::host_link::PlaybackTogglePlayPausePayload {
+                lecture_id: Some(Some(lecture_id.clone())),
+            }),
+        ));
+        assert!(pb_reply.is_ok());
+        assert!(router.build_playback_projection().is_playing);
+
+        // Reopen completed lecture via capture.resume while Idle
+        let (reopen_reply, reopen_patches) = router.handle_intent(IntentRequest::new(
+            "op_reopen",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(reopen_reply.is_ok(), "reopen failed: {reopen_reply:?}");
+        assert_eq!(
+            reopen_reply.data().unwrap()["lectureId"].as_str(),
+            Some(lecture_id.as_str())
+        );
+        assert_eq!(reopen_patches.len(), 3);
+        assert_eq!(reopen_patches[0].domain(), HostDomain::Playback);
+        assert_eq!(reopen_patches[1].domain(), HostDomain::Capture);
+        assert_eq!(reopen_patches[2].domain(), HostDomain::Notebook);
+        assert!(!router.build_playback_projection().is_playing);
+        assert!(router.pcm_input().started);
+
+        let (reopened, rev_after) = router
+            .storage()
+            .get_lecture(&lecture_id)
+            .unwrap()
+            .expect("reopened lecture");
+        assert_eq!(reopened.status, LectureStatus::Recording);
+        assert_eq!(reopened.ended_at, None);
+        assert_eq!(reopened.duration_ms, 12_000);
+        assert_eq!(rev_after, rev_before);
+        assert_eq!(
+            router.storage().get_anchor(&lecture_id).unwrap().as_deref(),
+            Some(blk1_id.as_str())
+        );
+        assert_eq!(router.storage().list_blocks(&lecture_id).unwrap().len(), 1);
+
+        // Immediately after reopen, capture telemetry starts at 12_000 ms
+        match router.build_capture_telemetry() {
+            TelemetryFrame::Capture(p) => {
+                assert_eq!(p.capture_state, CaptureState::Recording);
+                assert_eq!(p.lecture_id.as_deref(), Some(lecture_id.as_str()));
+                assert_eq!(p.elapsed_ms, 12_000);
+            }
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // Newly started PcmInputPort timestamps start from 0; router adds onto 12_000 ms
+        router.pcm_input_mut().frames = vec![
+            PcmFrame {
+                samples: vec![0.25; 320],
+                sample_rate_hz: 16_000,
+                channels: 1,
+                timestamp_ms: 2_500,
+            },
+            PcmFrame {
+                samples: vec![0.25; 320],
+                sample_rate_hz: 16_000,
+                channels: 1,
+                timestamp_ms: 5_000,
+            },
+            PcmFrame {
+                samples: vec![0.25; 320],
+                sample_rate_hz: 16_000,
+                channels: 1,
+                timestamp_ms: 8_000,
+            },
+        ];
+
+        match router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll s2 f1")
+            .expect("frame")
+        {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 14_500),
+            _ => panic!("expected capture telemetry"),
+        }
+        match router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll s2 f2")
+            .expect("frame")
+        {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 17_000),
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // New note block created during resumed session stamps continued audio offset (17_000 ms)
+        let (blk2_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_blk_s2",
+            IntentOp::NotebookCreateBlock(CreateBlockPayload {
+                lecture_id: lecture_id.clone(),
+                after_block_id: Some(Some(blk1_id)),
+                block_type: BlockType::Paragraph,
+                content_md: "LR(1) shift-reduce tables".to_string(),
+                code_lang: None,
+                callout_kind: None,
+            }),
+        ));
+        assert!(blk2_reply.is_ok());
+        let blk2_id = blk2_reply.data().unwrap()["blockId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let blk2 = router
+            .storage()
+            .get_block(&blk2_id)
+            .unwrap()
+            .expect("blk2 stored");
+        assert_eq!(blk2.audio_start_ms, 17_000);
+        assert_eq!(blk2.audio_end_ms, 17_000);
+
+        // Live pause + live unpause (Case A) continues advancing cleanly on top of 12_000 base
+        let (pause_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_pause_2",
+            IntentOp::CapturePause(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(pause_reply.is_ok());
+
+        let (unpause_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_unpause_2",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(unpause_reply.is_ok());
+
+        match router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll s2 f3")
+            .expect("frame")
+        {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 20_000),
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // Stop persists combined 20_000 ms duration and new ended_at
+        let (stop2_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_2",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(stop2_reply.is_ok());
+
+        let (final_lec, _) = router
+            .storage()
+            .get_lecture(&lecture_id)
+            .unwrap()
+            .expect("final lecture");
+        assert_eq!(final_lec.status, LectureStatus::Completed);
+        assert!(final_lec.ended_at.is_some());
+        assert_eq!(final_lec.duration_ms, 20_000);
+        assert_eq!(final_lec.course_id, course_id);
+    }
+
+    #[test]
+    fn capture_resume_reopens_reloaded_paused_lecture_after_restart() {
+        let mut router = make_test_router();
+        router
+            .storage_mut()
+            .upsert_course(&Course {
+                id: "c_reload".to_string(),
+                title: "Distributed Systems".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: String::new(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .expect("seed course");
+        router
+            .storage_mut()
+            .upsert_lecture(&Lecture {
+                id: "l_paused_crash".to_string(),
+                course_id: "c_reload".to_string(),
+                title: "Raft Consensus".to_string(),
+                started_at: 1_700_000_100_000,
+                ended_at: None,
+                duration_ms: 18_500,
+                audio_path: "recordings/l_paused_crash.ogg".to_string(),
+                status: LectureStatus::Paused,
+            })
+            .expect("seed paused lecture");
+
+        // Router starts in CaptureState::Idle (simulating app restart)
+        assert_eq!(
+            router.build_capture_projection().capture_state,
+            CaptureState::Idle
+        );
+
+        let (reply, patches) = router.handle_intent(IntentRequest::new(
+            "op_reopen_paused",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: "l_paused_crash".to_string(),
+            }),
+        ));
+        assert!(reply.is_ok());
+        assert_eq!(
+            reply.data().unwrap()["lectureId"].as_str(),
+            Some("l_paused_crash")
+        );
+        assert_eq!(patches.len(), 3);
+        assert_eq!(
+            router.build_capture_projection().capture_state,
+            CaptureState::Recording
+        );
+
+        let (stored, _) = router
+            .storage()
+            .get_lecture("l_paused_crash")
+            .unwrap()
+            .expect("lecture");
+        assert_eq!(stored.status, LectureStatus::Recording);
+        assert_eq!(stored.ended_at, None);
+
+        router.pcm_input_mut().frames = vec![PcmFrame {
+            samples: vec![0.25; 320],
+            sample_rate_hz: 16_000,
+            channels: 1,
+            timestamp_ms: 1_500,
+        }];
+        let mut sink = VecTelemetrySink::new();
+        match router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll")
+            .expect("frame")
+        {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 20_000),
+            _ => panic!("expected capture telemetry"),
+        }
+
+        let (stop_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_reloaded",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: "l_paused_crash".to_string(),
+            }),
+        ));
+        assert!(stop_reply.is_ok());
+        let (finished, _) = router
+            .storage()
+            .get_lecture("l_paused_crash")
+            .unwrap()
+            .expect("lecture");
+        assert_eq!(finished.status, LectureStatus::Completed);
+        assert_eq!(finished.duration_ms, 20_000);
+        assert!(finished.ended_at.is_some());
+    }
+
+    #[test]
+    fn capture_resume_handles_not_found_conflict_and_permission_denied_safely() {
+        let mut router = make_test_router();
+        router.pcm_input_mut().frames = vec![PcmFrame {
+            samples: vec![0.25; 320],
+            sample_rate_hz: 16_000,
+            channels: 1,
+            timestamp_ms: 9_000,
+        }];
+
+        // 1. Unknown lectureId while Idle -> NotFound
+        let (missing_reply, missing_patches) = router.handle_intent(IntentRequest::new(
+            "op_missing_resume",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: "l_does_not_exist".to_string(),
+            }),
+        ));
+        assert_eq!(
+            missing_reply.error().expect("not found").code,
+            HostErrorCode::NotFound
+        );
+        assert_eq!(
+            missing_reply.error().unwrap().user_message,
+            MSG_SESSION_NOT_FOUND
+        );
+        assert!(missing_patches.is_empty());
+
+        // Seed course + lecture A (Completed with 9_000 ms) and start lecture B
+        let (c_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_c_guard",
+            IntentOp::NotebookSaveCourse(SaveCoursePayload {
+                id: None,
+                title: "Networks".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: None,
+            }),
+        ));
+        let course_id = c_reply.data().unwrap()["courseId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (start_a, _) = router.handle_intent(IntentRequest::new(
+            "op_start_a",
+            IntentOp::CaptureStart(CaptureStartPayload {
+                course_id: course_id.clone(),
+                title: Some(Some("Lecture A".to_string())),
+                source_id: None,
+            }),
+        ));
+        let lec_a = start_a.data().unwrap()["lectureId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut sink = VecTelemetrySink::new();
+        let _ = router.poll_capture_telemetry(&mut sink);
+        let (stop_a, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_a",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: lec_a.clone(),
+            }),
+        ));
+        assert!(stop_a.is_ok());
+
+        let (lec_a_snapshot, _) = router.storage().get_lecture(&lec_a).unwrap().unwrap();
+        assert_eq!(lec_a_snapshot.status, LectureStatus::Completed);
+        assert_eq!(lec_a_snapshot.duration_ms, 9_000);
+        assert!(lec_a_snapshot.ended_at.is_some());
+
+        // Start lecture B
+        let (start_b, _) = router.handle_intent(IntentRequest::new(
+            "op_start_b",
+            IntentOp::CaptureStart(CaptureStartPayload {
+                course_id,
+                title: Some(Some("Lecture B".to_string())),
+                source_id: None,
+            }),
+        ));
+        let lec_b = start_b.data().unwrap()["lectureId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Resuming lecture A while lecture B is Recording -> Conflict
+        let (conflict_rec, conflict_rec_patches) = router.handle_intent(IntentRequest::new(
+            "op_conflict_rec",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lec_a.clone(),
+            }),
+        ));
+        assert_eq!(
+            conflict_rec.error().expect("conflict").code,
+            HostErrorCode::Conflict
+        );
+        assert!(conflict_rec_patches.is_empty());
+
+        // 3. Resuming lecture A while lecture B is Paused -> Conflict
+        let (pause_b, _) = router.handle_intent(IntentRequest::new(
+            "op_pause_b",
+            IntentOp::CapturePause(LectureIdPayload {
+                lecture_id: lec_b.clone(),
+            }),
+        ));
+        assert!(pause_b.is_ok());
+        let (conflict_paused, conflict_paused_patches) = router.handle_intent(IntentRequest::new(
+            "op_conflict_paused",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lec_a.clone(),
+            }),
+        ));
+        assert_eq!(
+            conflict_paused.error().expect("conflict").code,
+            HostErrorCode::Conflict
+        );
+        assert!(conflict_paused_patches.is_empty());
+
+        // Stop lecture B -> back to Idle
+        let (stop_b, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_b",
+            IntentOp::CaptureStop(LectureIdPayload { lecture_id: lec_b }),
+        ));
+        assert!(stop_b.is_ok());
+
+        // 4. Resuming lecture A when microphone_granted == false -> PermissionDenied + lecture A untouched!
+        router.set_permissions(PermissionStatus {
+            microphone_granted: false,
+            ..Default::default()
+        });
+        let (perm_reply, perm_patches) = router.handle_intent(IntentRequest::new(
+            "op_perm_denied",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lec_a.clone(),
+            }),
+        ));
+        assert_eq!(
+            perm_reply.error().expect("permission denied").code,
+            HostErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            perm_reply.error().unwrap().user_message,
+            MSG_ALLOW_MICROPHONE
+        );
+        assert_eq!(perm_patches.len(), 1);
+        assert_eq!(perm_patches[0].domain(), HostDomain::Capture);
+        assert_eq!(
+            router.build_capture_projection().capture_state,
+            CaptureState::Idle
+        );
+        assert!(!router.pcm_input().started);
+
+        let (lec_a_after_denied, _) = router.storage().get_lecture(&lec_a).unwrap().unwrap();
+        assert_eq!(lec_a_after_denied.status, LectureStatus::Completed);
+        assert_eq!(lec_a_after_denied.ended_at, lec_a_snapshot.ended_at);
+        assert_eq!(lec_a_after_denied.duration_ms, 9_000);
+
+        // 5. OS-level PermissionDenied from pcm_input.start() clears microphone_granted & leaves lecture untouched
+        router.set_permissions(PermissionStatus::default());
+        router.pcm_input_mut().next_start_error = Some(AudioError::PermissionDenied);
+        let (os_denied_reply, os_denied_patches) = router.handle_intent(IntentRequest::new(
+            "op_os_perm_denied",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lec_a.clone(),
+            }),
+        ));
+        assert_eq!(
+            os_denied_reply.error().expect("os permission denied").code,
+            HostErrorCode::PermissionDenied
+        );
+        assert_eq!(os_denied_patches.len(), 1);
+        assert!(
+            !router
+                .build_capture_projection()
+                .permissions
+                .microphone_granted
+        );
+        let (lec_a_after_os_denied, _) = router.storage().get_lecture(&lec_a).unwrap().unwrap();
+        assert_eq!(lec_a_after_os_denied.status, LectureStatus::Completed);
+        assert_eq!(lec_a_after_os_denied.ended_at, lec_a_snapshot.ended_at);
+
+        // 6. Unavailable active audio source -> ValidationError & leaves lecture untouched
+        router.set_permissions(PermissionStatus::default());
+        router.pcm_input_mut().sources.clear();
+        let (src_err_reply, src_err_patches) = router.handle_intent(IntentRequest::new(
+            "op_src_unavail_resume",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lec_a.clone(),
+            }),
+        ));
+        assert_eq!(
+            src_err_reply.error().expect("source unavailable").code,
+            HostErrorCode::ValidationError
+        );
+        assert_eq!(
+            src_err_reply.error().unwrap().user_message,
+            MSG_SOURCE_UNAVAILABLE
+        );
+        assert!(src_err_patches.is_empty());
+        let (lec_a_after_src_err, _) = router.storage().get_lecture(&lec_a).unwrap().unwrap();
+        assert_eq!(lec_a_after_src_err.status, LectureStatus::Completed);
+        assert_eq!(lec_a_after_src_err.ended_at, lec_a_snapshot.ended_at);
+    }
+
+    #[test]
+    fn capture_resume_clears_silenced_flag_for_active_recording_session() {
+        let mut router = make_test_router();
+        let (c_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_c_silenced",
+            IntentOp::NotebookSaveCourse(SaveCoursePayload {
+                id: None,
+                title: "Acoustics".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: None,
+            }),
+        ));
+        let course_id = c_reply.data().unwrap()["courseId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (start_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_start_silenced",
+            IntentOp::CaptureStart(CaptureStartPayload {
+                course_id,
+                title: Some(Some("Waveforms".to_string())),
+                source_id: None,
+            }),
+        ));
+        let lecture_id = start_reply.data().unwrap()["lectureId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Simulate silenced microphone while actively recording
+        router.is_silenced = true;
+        assert!(router.build_capture_projection().is_silenced);
+
+        let (resume_reply, resume_patches) = router.handle_intent(IntentRequest::new(
+            "op_resume_silenced",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: lecture_id.clone(),
+            }),
+        ));
+        assert!(
+            resume_reply.is_ok(),
+            "silenced-mic recovery resume should succeed: {resume_reply:?}"
+        );
+        assert_eq!(resume_patches.len(), 1);
+        match &resume_patches[0].body {
+            StatePatchBody::CaptureReset(proj) => {
+                assert_eq!(proj.capture_state, CaptureState::Recording);
+                assert_eq!(proj.lecture_id.as_deref(), Some(lecture_id.as_str()));
+                assert!(!proj.is_silenced);
+            }
+            other => panic!("expected CaptureReset, got {other:?}"),
+        }
+        assert!(!router.build_capture_projection().is_silenced);
+
+        // Once unsilenced, resuming a different lecture while recording still returns Conflict
+        let (conflict_reply, conflict_patches) = router.handle_intent(IntentRequest::new(
+            "op_resume_other_while_rec",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: "l_other".to_string(),
+            }),
+        ));
+        assert_eq!(
+            conflict_reply.error().expect("conflict").code,
+            HostErrorCode::Conflict
+        );
+        assert!(conflict_patches.is_empty());
+    }
+
+    #[test]
+    fn startup_converts_stale_recording_row_to_paused_and_idle_stop_finalizes_it() {
+        let mut storage = StorageSyncEngine::open_in_memory().expect("storage");
+        storage
+            .upsert_course(&Course {
+                id: "c_crash".to_string(),
+                title: "Systems".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: String::new(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .expect("seed course");
+        storage
+            .upsert_lecture(&Lecture {
+                id: "l_stale_rec".to_string(),
+                course_id: "c_crash".to_string(),
+                title: "Interrupted Session".to_string(),
+                started_at: 1_700_000_100_000,
+                ended_at: None,
+                duration_ms: 6_200,
+                audio_path: "recordings/l_stale_rec.ogg".to_string(),
+                status: LectureStatus::Recording,
+            })
+            .expect("seed stale recording");
+        storage
+            .upsert_lecture(&Lecture {
+                id: "l_already_done".to_string(),
+                course_id: "c_crash".to_string(),
+                title: "Finished Session".to_string(),
+                started_at: 1_700_000_050_000,
+                ended_at: Some(1_700_000_090_000),
+                duration_ms: 40_000,
+                audio_path: "recordings/l_already_done.ogg".to_string(),
+                status: LectureStatus::Completed,
+            })
+            .expect("seed completed");
+
+        let mut router = HostLinkRouter::new(
+            storage,
+            CredentialVault::new(InMemorySecretStore::new()),
+            NullPcmInputPort::default(),
+        )
+        .with_clock(|| 1_700_000_500_000);
+
+        // Startup converts stale RECORDING row -> PAUSED
+        let (recovered, _) = router
+            .storage()
+            .get_lecture("l_stale_rec")
+            .unwrap()
+            .expect("stale lecture exists");
+        assert_eq!(recovered.status, LectureStatus::Paused);
+        assert_eq!(recovered.ended_at, None);
+        assert_eq!(recovered.duration_ms, 6_200);
+
+        // Idle capture.stop finalizes interrupted PAUSED lecture cleanly
+        let (stop_reply, stop_patches) = router.handle_intent(IntentRequest::new(
+            "op_idle_stop",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: "l_stale_rec".to_string(),
+            }),
+        ));
+        assert!(stop_reply.is_ok(), "idle stop failed: {stop_reply:?}");
+        assert_eq!(stop_patches.len(), 3);
+        assert_eq!(stop_patches[0].domain(), HostDomain::Capture);
+        assert_eq!(stop_patches[1].domain(), HostDomain::Notebook);
+        assert_eq!(stop_patches[2].domain(), HostDomain::Playback);
+
+        let (finalized, _) = router
+            .storage()
+            .get_lecture("l_stale_rec")
+            .unwrap()
+            .expect("finalized lecture");
+        assert_eq!(finalized.status, LectureStatus::Completed);
+        assert_eq!(finalized.ended_at, Some(1_700_000_500_000));
+        assert_eq!(finalized.duration_ms, 6_200);
+
+        // Idle capture.stop on Completed or NotFound preserves Conflict
+        for target in ["l_already_done", "l_missing"] {
+            let (err_reply, err_patches) = router.handle_intent(IntentRequest::new(
+                format!("op_conflict_{target}"),
+                IntentOp::CaptureStop(LectureIdPayload {
+                    lecture_id: target.to_string(),
+                }),
+            ));
+            assert_eq!(
+                err_reply.error().expect("expected conflict").code,
+                HostErrorCode::Conflict
+            );
+            assert!(err_patches.is_empty());
+        }
+    }
+
+    #[test]
+    fn capture_resume_backfills_blank_audio_path_is_idempotent_and_syncs_elapsed_floor() {
+        let mut router = make_test_router();
+        router
+            .storage_mut()
+            .upsert_course(&Course {
+                id: "c_blank".to_string(),
+                title: "Notes".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: String::new(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .expect("seed course");
+        router
+            .storage_mut()
+            .upsert_lecture(&Lecture {
+                id: "l_blank_note".to_string(),
+                course_id: "c_blank".to_string(),
+                title: "Blank Note".to_string(),
+                started_at: 1_700_000_010_000,
+                ended_at: Some(1_700_000_020_000),
+                duration_ms: 0,
+                audio_path: String::new(),
+                status: LectureStatus::Completed,
+            })
+            .expect("seed blank lecture");
+
+        // Reopening blank note backfills audio_path
+        let (reopen_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_reopen_blank",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(reopen_reply.is_ok());
+        assert_eq!(
+            reopen_reply.data().unwrap()["lectureId"].as_str(),
+            Some("l_blank_note")
+        );
+        let (reopened, _) = router
+            .storage()
+            .get_lecture("l_blank_note")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.audio_path, "recordings/l_blank_note.ogg");
+        assert_eq!(reopened.status, LectureStatus::Recording);
+
+        // Idempotent active capture.resume works both when NOT silenced and when silenced
+        let (idem_reply, idem_patches) = router.handle_intent(IntentRequest::new(
+            "op_idem_resume",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(
+            idem_reply.is_ok(),
+            "idempotent resume failed: {idem_reply:?}"
+        );
+        assert_eq!(
+            idem_reply.data().unwrap()["lectureId"].as_str(),
+            Some("l_blank_note")
+        );
+        assert_eq!(idem_patches.len(), 1);
+        assert_eq!(idem_patches[0].domain(), HostDomain::Capture);
+
+        // Live pause + unpause (Case A) returns lectureId
+        let (pause_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_pause_blank",
+            IntentOp::CapturePause(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(pause_reply.is_ok());
+        let (unpause_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_unpause_blank",
+            IntentOp::CaptureResume(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(unpause_reply.is_ok());
+        assert_eq!(
+            unpause_reply.data().unwrap()["lectureId"].as_str(),
+            Some("l_blank_note")
+        );
+
+        // sync_capture_elapsed_floor raises floor + persists duration_ms, ignores lower/other IDs
+        assert!(router.sync_capture_elapsed_floor("l_blank_note", 15_000));
+        assert!(!router.sync_capture_elapsed_floor("l_blank_note", 8_000));
+        assert!(!router.sync_capture_elapsed_floor("l_other", 99_000));
+
+        // build_capture_and_notebook_reset_patches yields CaptureReset + NotebookReset with updated duration
+        let refresh = router.build_capture_and_notebook_reset_patches();
+        assert_eq!(refresh.len(), 2);
+        assert!(matches!(refresh[0].body, StatePatchBody::CaptureReset(_)));
+        assert!(matches!(refresh[1].body, StatePatchBody::NotebookReset(_)));
+
+        match router.build_capture_telemetry() {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 15_000),
+            _ => panic!("expected capture telemetry"),
+        }
+        let (synced, _) = router
+            .storage()
+            .get_lecture("l_blank_note")
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced.duration_ms, 15_000);
+
+        router.pcm_input_mut().frames = vec![PcmFrame {
+            samples: vec![0.25; 320],
+            sample_rate_hz: 16_000,
+            channels: 1,
+            timestamp_ms: 2_000,
+        }];
+        let mut sink = VecTelemetrySink::new();
+        match router
+            .poll_capture_telemetry(&mut sink)
+            .expect("poll")
+            .expect("frame")
+        {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 17_000),
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // Active stop persists 17_000 ms and resets both capture_elapsed_ms and base to 0
+        let (stop_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_blank",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(stop_reply.is_ok());
+        let (finished, _) = router
+            .storage()
+            .get_lecture("l_blank_note")
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.duration_ms, 17_000);
+        match router.build_capture_telemetry() {
+            TelemetryFrame::Capture(p) => assert_eq!(p.elapsed_ms, 0),
+            _ => panic!("expected capture telemetry"),
+        }
+
+        // sync_idle_lecture_duration_floor updates idle PAUSED lecture before CaptureStop,
+        // and ignores COMPLETED lectures or non-increasing durations.
+        assert!(!router.sync_idle_lecture_duration_floor("l_blank_note", 25_000));
+        router
+            .storage_mut()
+            .update_lecture_status("l_blank_note", LectureStatus::Paused, None, 4_000)
+            .expect("mark paused");
+        assert!(!router.sync_idle_lecture_duration_floor("l_blank_note", 3_000));
+        assert!(router.sync_idle_lecture_duration_floor("l_blank_note", 9_500));
+        let (idle_stop_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_stop_idle_synced",
+            IntentOp::CaptureStop(LectureIdPayload {
+                lecture_id: "l_blank_note".to_string(),
+            }),
+        ));
+        assert!(idle_stop_reply.is_ok());
+        let (final_idle, _) = router
+            .storage()
+            .get_lecture("l_blank_note")
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_idle.status, LectureStatus::Completed);
+        assert_eq!(final_idle.duration_ms, 9_500);
     }
 }
