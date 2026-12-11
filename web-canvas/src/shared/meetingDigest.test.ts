@@ -8,42 +8,9 @@ import {
   formatMeetingTaskList,
   MEETING_DIGEST_HEADINGS,
 } from './noteFormatting';
+import { block, makeLectureFixture } from './noteTestFixtures';
 
-const lecture: Lecture = {
-  id: 'lecture',
-  courseId: 'course',
-  title: 'Họp kế hoạch quý 3',
-  startedAt: 1,
-  endedAt: 2,
-  durationMs: 1000,
-  audioPath: '',
-  status: 'COMPLETED',
-};
-
-let seq = 0;
-
-function block(
-  type: NoteBlock['type'],
-  contentMd: string,
-  options: { startMs?: number; status?: NoteBlock['status'] } = {},
-): NoteBlock {
-  seq += 1;
-  return {
-    id: `b${seq}`,
-    sortKey: `a${seq}`,
-    lectureId: lecture.id,
-    type,
-    contentMd,
-    status: options.status ?? 'stable',
-    codeLang: null,
-    calloutKind: null,
-    audioStartMs: options.startMs ?? 0,
-    audioEndMs: (options.startMs ?? 0) + 1000,
-    supersededBy: null,
-    revision: 1,
-    updatedAt: 1,
-  };
-}
+const lecture: Lecture = makeLectureFixture('Họp kế hoạch quý 3');
 
 const meetingNotes = (): NoteBlock[] => [
   block('h2', '## Đã chốt'),

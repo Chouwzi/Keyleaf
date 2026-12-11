@@ -1,46 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { NoteBlock } from '../bridge-client/types';
 import {
   buildMeetingDigest,
   formatMeetingClientEmail,
   formatMeetingDiscussionTable,
   splitDigestLine,
 } from './noteFormatting';
+import { block, makeLectureFixture } from './noteTestFixtures';
 
-const lecture = {
-  id: 'lecture',
-  courseId: 'course',
-  title: 'Họp kế hoạch quý 3',
-  startedAt: 1,
-  endedAt: 2,
-  durationMs: 1000,
-  audioPath: '',
-  status: 'COMPLETED' as const,
-};
-
-let seq = 0;
-function block(
-  type: NoteBlock['type'],
-  contentMd: string,
-  options: { startMs?: number; status?: NoteBlock['status'] } = {},
-): NoteBlock {
-  seq += 1;
-  return {
-    id: `b${seq}`,
-    sortKey: `a${seq}`,
-    lectureId: lecture.id,
-    type,
-    contentMd,
-    status: options.status ?? 'stable',
-    codeLang: null,
-    calloutKind: null,
-    audioStartMs: options.startMs ?? 0,
-    audioEndMs: (options.startMs ?? 0) + 1000,
-    supersededBy: null,
-    revision: 1,
-    updatedAt: 1,
-  };
-}
+const lecture = makeLectureFixture('Họp kế hoạch quý 3');
 
 describe('meeting digest — heading detection', () => {
   it('recognises a heading written without a leading hash', () => {
