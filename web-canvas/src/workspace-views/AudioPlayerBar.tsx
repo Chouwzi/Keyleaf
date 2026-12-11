@@ -31,6 +31,7 @@ const SPEED_OPTIONS = [
   { value: '2', label: '2.0x' },
 ] as const;
 const REVIEW_SEGMENT_DURATION_MS = 20_000;
+const REVIEW_PLAYBACK_START_TIMEOUT_MS = 5_000;
 
 function spokenTime(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -61,11 +62,12 @@ export function AudioPlayerBar({
   const wasPlayingRef = useRef(playback.isPlaying);
   const reviewInputsRef = useRef({ speed: playback.speed, segments: reviewSegments });
   const reviewClipRef = useRef<{
-    index: number;
+    startMs: number;
     startedAt: number;
     speed: number;
     remainingAudioMs: number;
     generation: number;
+    waitingForPlayback: boolean;
   } | null>(null);
   const reviewStepRef = useRef<((index: number, generation: number) => void) | null>(null);
   const stopReviewRef = useRef<((pausePlayback?: boolean) => void) | null>(null);
@@ -79,10 +81,21 @@ export function AudioPlayerBar({
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     reviewTimerRef.current = setTimeout(
       () => {
+        reviewTimerRef.current = null;
+        const current = reviewClipRef.current;
+        if (!current || current.generation !== clip.generation) return;
+        if (current.waitingForPlayback) {
+          stopReviewRef.current?.();
+          return;
+        }
         reviewClipRef.current = null;
-        reviewStepRef.current?.(clip.index + 1, clip.generation);
+        const segments = reviewInputsRef.current.segments;
+        const nextIndex = segments.findIndex((segment) => segment > current.startMs);
+        reviewStepRef.current?.(nextIndex < 0 ? segments.length : nextIndex, current.generation);
       },
-      clip.remainingAudioMs / Math.max(0.5, clip.speed),
+      clip.waitingForPlayback
+        ? REVIEW_PLAYBACK_START_TIMEOUT_MS
+        : clip.remainingAudioMs / Math.max(0.5, clip.speed),
     );
   }, []);
 
@@ -106,6 +119,10 @@ export function AudioPlayerBar({
   useEffect(() => {
     const current = reviewClipRef.current;
     if (!current || current.speed === playback.speed) return;
+    if (current.waitingForPlayback) {
+      current.speed = playback.speed;
+      return;
+    }
     const playedAudioMs = (Date.now() - current.startedAt) * current.speed;
     current.remainingAudioMs = Math.max(0, current.remainingAudioMs - playedAudioMs);
     current.startedAt = Date.now();
@@ -122,10 +139,19 @@ export function AudioPlayerBar({
   useEffect(() => {
     const wasPlaying = wasPlayingRef.current;
     wasPlayingRef.current = playback.isPlaying;
+    if (!wasPlaying && playback.isPlaying && isReviewingMarks) {
+      const current = reviewClipRef.current;
+      if (current?.waitingForPlayback) {
+        current.waitingForPlayback = false;
+        current.startedAt = Date.now();
+        current.speed = playback.speed;
+        scheduleReviewClip(current);
+      }
+    }
     if (wasPlaying && !playback.isPlaying && isReviewingMarks) {
       stopReviewRef.current?.();
     }
-  }, [isReviewingMarks, playback.isPlaying]);
+  }, [isReviewingMarks, playback.isPlaying, playback.speed, scheduleReviewClip]);
 
   useEffect(() => () => {
     reviewGenerationRef.current += 1;
@@ -160,12 +186,14 @@ export function AudioPlayerBar({
       }
       if (!lectureId) return;
       onSeek(lectureId, segments[index]!);
+      const waitingForPlayback = !isPlayingRef.current;
       const clip = {
-        index,
-        startedAt: Date.now(),
+        startMs: segments[index]!,
+        startedAt: waitingForPlayback ? 0 : Date.now(),
         speed,
         remainingAudioMs: REVIEW_SEGMENT_DURATION_MS,
         generation: activeGeneration,
+        waitingForPlayback,
       };
       reviewClipRef.current = clip;
       scheduleReviewClip(clip);
