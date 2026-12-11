@@ -66,6 +66,10 @@ export function MobileStudioControlsSheet({
   const showEditNotes =
     canEditNotes ?? Boolean(activeLecture && (isCapturing || activeLecture.status === 'COMPLETED'));
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
+  const noteModeValue: 'read' | 'edit' = editorMode === 'edit' ? 'edit' : 'read';
+  const handleNoteModeChange = (val: 'read' | 'edit') => {
+    onChangeEditorMode(val === 'edit' ? 'edit' : 'live');
+  };
 
   return (
     <CustomDialog
@@ -118,8 +122,8 @@ export function MobileStudioControlsSheet({
             </span>
             <SegmentedControl<'read' | 'edit'>
               ariaLabel="Note mode"
-              value={editorMode === 'edit' ? 'edit' : 'read'}
-              onChange={(val) => onChangeEditorMode(val === 'edit' ? 'edit' : 'live')}
+              value={noteModeValue}
+              onChange={handleNoteModeChange}
               className="w-full"
               options={[
                 { value: 'read', label: 'Read' },
