@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   useOptionalHostRuntime,
   type AppTheme,
@@ -15,6 +15,7 @@ export type AudioPlayerBarProps = Readonly<{
   isCompact?: boolean;
   label?: string;
   reviewSegments?: readonly number[];
+  reviewInterruptKey?: number;
   onTogglePlayPause: (lectureId: string) => void;
   onSeek: (lectureId: string, positionMs: number) => void;
   onChangeSpeed: (speed: number) => void;
@@ -44,6 +45,7 @@ export function AudioPlayerBar({
   isCompact = false,
   label,
   reviewSegments = [],
+  reviewInterruptKey = 0,
   onTogglePlayPause,
   onSeek,
   onChangeSpeed,
@@ -56,13 +58,33 @@ export function AudioPlayerBar({
   const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
   const [isReviewingMarks, setIsReviewingMarks] = useState(false);
   const isPlayingRef = useRef(playback.isPlaying);
+  const wasPlayingRef = useRef(playback.isPlaying);
   const reviewInputsRef = useRef({ speed: playback.speed, segments: reviewSegments });
-  const reviewClipRef = useRef<{ index: number; startedAt: number; speed: number; generation: number } | null>(null);
+  const reviewClipRef = useRef<{
+    index: number;
+    startedAt: number;
+    speed: number;
+    remainingAudioMs: number;
+    generation: number;
+  } | null>(null);
   const reviewStepRef = useRef<((index: number, generation: number) => void) | null>(null);
+  const stopReviewRef = useRef<((pausePlayback?: boolean) => void) | null>(null);
   const reviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reviewGenerationRef = useRef(0);
+  const reviewInterruptKeyRef = useRef(reviewInterruptKey);
   isPlayingRef.current = playback.isPlaying;
   reviewInputsRef.current = { speed: playback.speed, segments: reviewSegments };
+
+  const scheduleReviewClip = useCallback((clip: NonNullable<typeof reviewClipRef.current>) => {
+    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    reviewTimerRef.current = setTimeout(
+      () => {
+        reviewClipRef.current = null;
+        reviewStepRef.current?.(clip.index + 1, clip.generation);
+      },
+      clip.remainingAudioMs / Math.max(0.5, clip.speed),
+    );
+  }, []);
 
   useEffect(() => {
     if (!runtime) return;
@@ -84,24 +106,32 @@ export function AudioPlayerBar({
   useEffect(() => {
     const current = reviewClipRef.current;
     if (!current || current.speed === playback.speed) return;
-    const playedMs = (Date.now() - current.startedAt) * current.speed;
-    const remainingMs = Math.max(0, REVIEW_SEGMENT_DURATION_MS - playedMs) / Math.max(0.5, playback.speed);
-    if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
+    const playedAudioMs = (Date.now() - current.startedAt) * current.speed;
+    current.remainingAudioMs = Math.max(0, current.remainingAudioMs - playedAudioMs);
     current.startedAt = Date.now();
     current.speed = playback.speed;
-    reviewTimerRef.current = setTimeout(() => {
-      reviewClipRef.current = null;
-      reviewStepRef.current?.(current.index + 1, current.generation);
-    }, remainingMs);
-  }, [playback.speed]);
+    scheduleReviewClip(current);
+  }, [playback.speed, scheduleReviewClip]);
+
+  useEffect(() => {
+    if (reviewInterruptKeyRef.current === reviewInterruptKey) return;
+    reviewInterruptKeyRef.current = reviewInterruptKey;
+    stopReviewRef.current?.();
+  }, [reviewInterruptKey]);
+
+  useEffect(() => {
+    const wasPlaying = wasPlayingRef.current;
+    wasPlayingRef.current = playback.isPlaying;
+    if (wasPlaying && !playback.isPlaying && isReviewingMarks) {
+      stopReviewRef.current?.();
+    }
+  }, [isReviewingMarks, playback.isPlaying]);
 
   useEffect(() => () => {
     reviewGenerationRef.current += 1;
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     reviewClipRef.current = null;
   }, []);
-
-  if (!playback.lectureId) return null;
 
   const lectureId = playback.lectureId;
   const matchedTel = telemetry && telemetry.lectureId === lectureId ? telemetry : null;
@@ -125,18 +155,20 @@ export function AudioPlayerBar({
         setIsReviewingMarks(false);
         reviewTimerRef.current = null;
         reviewClipRef.current = null;
-        if (isPlayingRef.current) onTogglePlayPause(lectureId);
+        if (lectureId && isPlayingRef.current) onTogglePlayPause(lectureId);
         return;
       }
+      if (!lectureId) return;
       onSeek(lectureId, segments[index]!);
-      reviewClipRef.current = { index, startedAt: Date.now(), speed, generation: activeGeneration };
-      reviewTimerRef.current = setTimeout(
-        () => {
-          reviewClipRef.current = null;
-          playAt(index + 1, activeGeneration);
-        },
-        REVIEW_SEGMENT_DURATION_MS / Math.max(0.5, speed),
-      );
+      const clip = {
+        index,
+        startedAt: Date.now(),
+        speed,
+        remainingAudioMs: REVIEW_SEGMENT_DURATION_MS,
+        generation: activeGeneration,
+      };
+      reviewClipRef.current = clip;
+      scheduleReviewClip(clip);
     };
     reviewStepRef.current = playAt;
     playAt(0);
@@ -147,10 +179,13 @@ export function AudioPlayerBar({
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     reviewTimerRef.current = null;
     reviewClipRef.current = null;
-    if (pausePlayback && isPlayingRef.current) {
+    if (pausePlayback && lectureId && isPlayingRef.current) {
       onTogglePlayPause(lectureId);
     }
   };
+  stopReviewRef.current = stopReviewSequence;
+
+  if (!lectureId) return null;
 
   const statusText =
     label ??
@@ -163,7 +198,7 @@ export function AudioPlayerBar({
       data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
       className={
         isCompact
-          ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[54px] shrink-0 items-center gap-2 rounded-[14px] px-2.5 py-1'
+          ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[54px] shrink-0 flex-wrap items-center gap-1.5 rounded-[14px] px-2.5 py-1'
           : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
       }
       style={{
@@ -260,7 +295,7 @@ export function AudioPlayerBar({
           onClick={isReviewingMarks ? () => stopReviewSequence(true) : playReviewSegments}
         >
           {isCompact ? (
-            <Icon name={isReviewingMarks ? 'x' : 'play'} size={14} />
+            <Icon name={isReviewingMarks ? 'stop' : 'bookmark'} size={14} />
           ) : (
             isReviewingMarks ? 'Stop review' : 'Review marks'
           )}

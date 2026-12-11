@@ -83,7 +83,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     await driver.tapTimestampUi('00:12');
     const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
-    expect(seek.payload.positionMs).toBe(11_920);
+    expect(seek.payload.positionMs).toBe(12_000);
   });
 
   test('F12: playback reset and telemetry render custom Audio Player Bar and highlight matching active block', async ({
@@ -145,6 +145,55 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
         el.getAttribute('aria-current') !== null,
     );
     expect(isHighlighted).toBe(true);
+  });
+
+  test('F12: compact Audio Player Bar wraps controls within a 390px viewport', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const driver = new BridgeDriver(page);
+    await driver.open('/');
+
+    const course = makeCourse();
+    const lecture = makeLecture({ courseId: course.id, status: 'COMPLETED', durationMs: 120_000 });
+    const bookmark = makeNoteBlock({
+      id: 'blk_review',
+      lectureId: lecture.id,
+      type: 'audio_bookmark',
+      audioStartMs: 12_000,
+      audioEndMs: 19_000,
+      status: 'stable',
+    });
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: null, captureState: 'IDLE' }),
+      makeNotebookReset({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [lecture],
+        activeLectureId: lecture.id,
+        blocks: [bookmark],
+      }),
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 120_000,
+        isPlaying: true,
+        speed: 1.0,
+        available: true,
+      }),
+    ]);
+
+    const player = page.getByRole('region', { name: 'Audio player' });
+    await expect(player).toHaveAttribute('data-layout', 'mobile-pill');
+    await expect(player.getByRole('button', { name: 'Play marked review clips' })).toBeVisible();
+    const bounds = await player.evaluate((element) => ({
+      width: element.clientWidth,
+      scrollWidth: element.scrollWidth,
+      buttons: Array.from(element.querySelectorAll('button')).map((button) => {
+        const rect = button.getBoundingClientRect();
+        return { left: rect.left, right: rect.right };
+      }),
+    }));
+    expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.width);
+    expect(bounds.buttons.every((button) => button.left >= 0 && button.right <= 390)).toBe(true);
   });
 
   test('F12: Audio Player Play/Pause and CustomSlider keyboard/pointer seek emit HostLink playback intents', async ({
