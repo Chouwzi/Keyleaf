@@ -1055,6 +1055,7 @@ data class TelemetryFrame(
 
 object HostIntentOp {
     const val NOTEBOOK_READY = "notebook.ready"
+    const val NOTEBOOK_IMPORT_AUDIO = "notebook.importAudio"
     const val NOTEBOOK_SELECT_COURSE = "notebook.selectCourse"
     const val NOTEBOOK_SAVE_COURSE = "notebook.saveCourse"
     const val NOTEBOOK_DELETE_COURSE = "notebook.deleteCourse"
@@ -1120,6 +1121,7 @@ object HostLinkCodec {
         when (req.domain) {
             HostDomain.NOTEBOOK -> when (req.op) {
                 HostIntentOp.NOTEBOOK_READY -> strictJson.decodeFromJsonElement<NotebookReadyPayload>(req.payload)
+                HostIntentOp.NOTEBOOK_IMPORT_AUDIO,
                 HostIntentOp.NOTEBOOK_SELECT_COURSE,
                 HostIntentOp.NOTEBOOK_DELETE_COURSE,
                 -> strictJson.decodeFromJsonElement<CourseIdPayload>(req.payload)

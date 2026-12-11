@@ -43,6 +43,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (providers.gradleProperty("keyleafA13").orNull == "true") {
+                applicationIdSuffix = ".a13"
+                resValue("string", "app_name", "Keyleaf A13")
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

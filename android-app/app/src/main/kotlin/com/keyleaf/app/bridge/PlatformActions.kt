@@ -1,6 +1,7 @@
 package com.keyleaf.app.bridge
 
 import com.keyleaf.core.model.AppTheme
+import com.keyleaf.core.model.Lecture
 import com.keyleaf.core.model.PermissionStatus
 
 enum class PermissionKind(val wireName: String) {
@@ -20,6 +21,7 @@ interface PlatformActions {
     fun currentPermissions(): PermissionStatus
     fun isBluetoothConnectGranted(): Boolean = true
     fun requestPermissions(kind: PermissionKind)
+    suspend fun importAudio(courseId: String): Lecture? = null
     fun copyToClipboard(text: String): Boolean
     fun launchFileExport(suggestedFileName: String, content: String)
     fun onThemeChanged(theme: AppTheme)

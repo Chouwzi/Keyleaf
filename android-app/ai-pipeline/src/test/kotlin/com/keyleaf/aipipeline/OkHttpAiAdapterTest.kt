@@ -6,6 +6,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.InetAddress
@@ -31,6 +37,55 @@ class OkHttpAiAdapterTest {
     fun tearDown() {
         server?.stop()
         server = null
+    }
+
+    @Test
+    fun retriesUnsupportedOggViaGeminiAudioEndpointWithTheSameModel() = runTest {
+        val paths = CopyOnWriteArrayList<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            paths.add(request.url.encodedPath)
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+            if (request.url.encodedPath.endsWith("/chat/completions")) {
+                assertEquals("Bearer fixture-key", request.header("Authorization"))
+                val buffer = Buffer()
+                assertNotNull(request.body).writeTo(buffer)
+                val body = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+                assertEquals("gemini-flash-lite-latest", body.getValue("model").jsonPrimitive.content)
+                response.code(415).message("Unsupported Media Type")
+                    .body("Unsupported audio format.".toResponseBody()).build()
+            } else {
+                assertEquals("fixture-key", request.header("x-goog-api-key"))
+                assertNull(request.header("Authorization"))
+                val buffer = Buffer()
+                assertNotNull(request.body).writeTo(buffer)
+                val body = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+                val inlineAudio = body.getValue("contents").jsonArray.single().jsonObject
+                    .getValue("parts").jsonArray[1].jsonObject.getValue("inlineData").jsonObject
+                assertEquals("audio/ogg", inlineAudio.getValue("mimeType").jsonPrimitive.content)
+                assertEquals("T2dnUw==", inlineAudio.getValue("data").jsonPrimitive.content)
+                response.code(200).message("OK")
+                    .body("""{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"summary"}]}}]}"""
+                        .toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        }.build()
+
+        val result = OkHttpAiAdapter(client).completeAudioChunk(
+            AppSettings(
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiKey = "fixture-key",
+                liveModel = "gemini-flash-lite-latest",
+            ),
+            "system",
+            "summarize the recording",
+            "OggS".encodeToByteArray(),
+        )
+        assertEquals("summary", result.rawContent)
+        assertEquals(listOf(
+            "/v1beta/openai/chat/completions",
+            "/v1beta/models/gemini-flash-lite-latest:generateContent",
+        ), paths)
     }
 
     @Test

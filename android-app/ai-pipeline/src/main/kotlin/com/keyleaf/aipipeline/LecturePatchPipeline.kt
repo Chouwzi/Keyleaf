@@ -5,6 +5,7 @@ import com.keyleaf.core.model.BlockType
 import com.keyleaf.core.model.CasCommitStatus
 import com.keyleaf.core.model.ChunkOutboxItem
 import com.keyleaf.core.model.ChunkStatus
+import com.keyleaf.core.model.LectureStatus
 import com.keyleaf.core.model.NoteBlock
 import com.keyleaf.core.model.SanitizedBlockMutation
 import com.keyleaf.core.port.AiCompletionPort
@@ -73,6 +74,80 @@ class LecturePatchPipeline(
             drainOutboxLocked(lectureId)
             consolidateLocked(lectureId, minDraftCount = 1)
         }
+    }
+
+    suspend fun summarizeSavedAudio(lectureId: String): Boolean = mutexFor(lectureId).withLock {
+        val snapshot = repository.getLectureSnapshot(lectureId)
+        val lecture = snapshot.lecture
+        if (lecture.status != LectureStatus.COMPLETED) {
+            throw AiAdapterException("Cannot rebuild while capture or review is running.")
+        }
+        if (snapshot.blocks.any { it.type != BlockType.AUDIO_BOOKMARK && it.contentMd.isNotBlank() }) {
+            return@withLock false
+        }
+        val settings = settingsRepository.getSettings()
+        if (settings.baseUrl.isBlank()) {
+            throw AiAdapterException("Enter a valid server address.")
+        }
+        val audio = File(lecture.audioPath)
+        val length = audio.takeIf(File::isFile)?.length() ?: 0L
+        if (length <= 0) throw AiAdapterException("No saved audio found for this lecture.")
+        if (length > MAX_SAVED_AUDIO_BYTES) throw AiAdapterException("Choose audio up to 10 MB to generate notes.")
+        val mimeType = when (audio.extension.lowercase()) {
+            "ogg", "oga" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "m4a", "mp4" -> "audio/m4a"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "webm" -> "audio/webm"
+            else -> throw AiAdapterException("This audio format cannot be used to generate notes.")
+        }
+        val glossary = repository.listCourses().firstOrNull { it.id == lecture.courseId }?.glossaryHint.orEmpty()
+        val raw = aiPort.completeSavedAudio(
+            settings = settings,
+            systemPrompt = contextBuilder.buildLiveSystemPrompt(glossary),
+            userContext = "Summarize this complete recording in the language spoken. " +
+                "Use headings and short points to capture the main ideas in order. " +
+                "If the speaker says there are numbered parts, preserve that structure and the parts actually explained. " +
+                "Do not invent missing details. Return append_block operations for each note.",
+            audioBytes = audioFileReader(audio),
+            mimeType = mimeType,
+        )
+        val response = jsonRepairParser.parsePatchResponse(raw.rawContent)
+        val notes = response.toSanitizedMutations(
+            defaultStartMs = 0,
+            defaultEndMs = lecture.durationMs.coerceAtLeast(0),
+            defaultStatus = BlockStatus.STABLE,
+        ).filterIsInstance<SanitizedBlockMutation.AppendBlock>()
+            .filter { it.type != BlockType.AUDIO_BOOKMARK && it.contentMd.isNotBlank() }
+        val safeNotes = gatekeeper.sanitize(notes, snapshot.blocks)
+        if (response.noLectureContent || safeNotes.isEmpty()) {
+            throw AiAdapterException("No clear speech detected in the saved recording.")
+        }
+        val pending = repository.listPendingChunks(lectureId)
+        val bookmarks = snapshot.blocks.filter {
+            it.type == BlockType.AUDIO_BOOKMARK && it.contentMd == AUDIO_BOOKMARK_TEXT && it.status == BlockStatus.STABLE
+        }
+        withContext(NonCancellable) {
+            val mutations = safeNotes + bookmarks.map { SanitizedBlockMutation.RetractBlock(it.id) }
+            if (bookmarks.isNotEmpty()) {
+                val result = repository.tryConsolidateWithCas(
+                    lectureId,
+                    bookmarks.associate { it.id to it.revision },
+                    mutations,
+                )
+                if (result.status != CasCommitStatus.COMMITTED || result.newRevision == null) {
+                    throw AiAdapterException("Notes changed. Try generating them again.")
+                }
+            } else {
+                repository.commitLivePatchBatch(lectureId, safeNotes, response.verbatimHeard)
+            }
+            repository.markChunksAcked(pending.map { it.id })
+            cleanupTransientChunkFiles(pending, masterAudioPath = lecture.audioPath)
+        }
+        true
     }
 
     private suspend fun drainOutboxLocked(lectureId: String): DrainResult {
@@ -526,6 +601,7 @@ class LecturePatchPipeline(
     companion object {
         const val COALESCE_THRESHOLD_PENDING_COUNT = 4
         const val MAX_COALESCE_DURATION_MS = 30_000L
+        private const val MAX_SAVED_AUDIO_BYTES = 10_000_000L
         const val MAX_RETRIES = 3
         const val IDLE_CONSOLIDATION_SILENCE_MS = 5_000L
         const val MIN_IDLE_DRAFT_COUNT = 3

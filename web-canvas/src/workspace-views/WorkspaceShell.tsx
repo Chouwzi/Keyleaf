@@ -14,6 +14,7 @@ import {
   useHostCapabilities,
   useHostRuntime,
   useOptionalHostRuntime,
+  hasAndroidHostLink,
   usePlaybackFacet,
   useVaultFacet,
   type AiServiceMode,
@@ -61,6 +62,8 @@ import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
+import type { NotebookImportAudioResult } from '../bridge-client/types';
+import { AndroidAudioNotes } from './AndroidAudioNotes';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
@@ -248,6 +251,7 @@ function ListeningEmptySlot({
 
 function WorkspaceShellInner() {
   const runtime = useHostRuntime();
+  const isAndroid = hasAndroidHostLink();
   const doc = useDocumentFacet();
   const capture = useCaptureFacet();
   const playback = usePlaybackFacet();
@@ -1088,6 +1092,29 @@ function WorkspaceShellInner() {
     [doc, pushToast],
   );
 
+  const handlePickAndroidAudio = useCallback(
+    async (courseId: string) => {
+      const reply = await runtime.submit<'notebook.importAudio', NotebookImportAudioResult>(
+        'notebook.importAudio',
+        { courseId },
+        { timeoutMs: 300_000 },
+      );
+      if (!reply.ok) {
+        pushToast({
+          kind: 'error',
+          title: 'Could not import audio',
+          description: 'Choose a playable audio file up to 100 MB.',
+        });
+      } else if (reply.data?.lectureId) {
+        setSidebarOpen(false);
+        setEditorMode('live');
+        setActiveView('lecture');
+        pushToast({ kind: 'success', title: 'Audio imported' });
+      }
+    },
+    [runtime, pushToast],
+  );
+
   const handleToggleStarred = useCallback(
     (lectureId: string) => {
       const wasStarred = isStarred(lectureId);
@@ -1445,6 +1472,30 @@ function WorkspaceShellInner() {
   const showListeningEmpty =
     isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
   const showPlayer = playback.state.lectureId !== null;
+  const showAndroidNotes =
+    isAndroid &&
+    !isCapturing &&
+    activeLecture?.status === 'COMPLETED' &&
+    Boolean(activeLecture.audioPath) &&
+    !doc.state.blocks.some((block) => block.type !== 'audio_bookmark' && block.contentMd.trim());
+  const notesConfigured = Boolean(
+    vault.state.vaultStatus === 'ok' &&
+    vault.state.endpoint.baseUrl.trim() &&
+    (!vault.state.endpoint.baseUrl.startsWith('https://generativelanguage.googleapis.com/') ||
+      vault.state.hasApiKey),
+  );
+  const renderAudioPlayer = (embedded = false) => (
+    <AudioPlayerBar
+      playback={playback.state}
+      theme={vault.state.theme}
+      isCompact={isCompact}
+      embedded={embedded}
+      onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
+      onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
+      onChangeSpeed={(speed) => void playback.setSpeed(speed)}
+      onClose={() => void playback.togglePlayPause(null)}
+    />
+  );
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
   const dockAudioStatus: AudioStatusPayload = useMemo(
@@ -1637,6 +1688,7 @@ function WorkspaceShellInner() {
           }}
           onStartNewLecture={handleStartLecture}
           onNewBlankNote={handleCreateBlankNote}
+          onPickAudioFile={isAndroid ? handlePickAndroidAudio : undefined}
           onImportAudioFile={(courseId, file) => {
             void handleImportAudioFile(courseId, file);
           }}
@@ -1848,6 +1900,55 @@ function WorkspaceShellInner() {
                 />
               )}
 
+              {isCompact && (activeLecture !== null || activeCourse !== null) ? (
+                <MobileFloatingDock
+                  activeCourse={activeCourse}
+                  activeLecture={activeLecture}
+                  audioStatus={dockAudioStatus}
+                  captureBusy={captureBusy}
+                  player={showPlayer ? renderAudioPlayer(true) : null}
+                  onPlaySavedAudio={
+                    activeLecture?.status === 'COMPLETED' && activeLecture.audioPath
+                      ? () => void playback.togglePlayPause(activeLecture.id)
+                      : undefined
+                  }
+                  exportResult={exportResult}
+                  supportsLectureQa={supportsLectureQa}
+                  onOpenOutline={() => setSidebarOpen(true)}
+                  onOpenAsk={() => {
+                    if (activeLecture) {
+                      setAskDialogOpen(true);
+                    } else {
+                      pushToast({
+                        kind: 'info',
+                        title: 'Record or add notes first to ask AI.',
+                      });
+                    }
+                  }}
+                  onStartLecture={handleStartLecture}
+                  onPauseLecture={(lectureId) => void capture.pause(lectureId)}
+                  onResumeLecture={(lectureId) => void capture.resume(lectureId)}
+                  onRequestStopLecture={(lectureId, requiresConfirm) => {
+                    if (requiresConfirm) {
+                      setConfirmDialog({ type: 'end-lecture', lectureId });
+                    } else {
+                      handleStopLectureWithFeedback(lectureId);
+                    }
+                  }}
+                  onExport={handleExportMarkdown}
+                  onOpenExportModal={() => setExportModalOpen(true)}
+                />
+              ) : null}
+
+              {showAndroidNotes && activeLecture ? (
+                <AndroidAudioNotes
+                  key={activeLecture.id}
+                  configured={notesConfigured}
+                  onConfigure={() => setSettingsOpen(true)}
+                  onGenerate={() => handleRebuildFromAudio(activeLecture.id)}
+                />
+              ) : null}
+
               <SetupAndAlertBanners
                 permissions={capture.state.permissions}
                 lectureId={capture.state.lectureId}
@@ -1985,51 +2086,7 @@ function WorkspaceShellInner() {
                 theme={vault.state.theme}
               />
 
-              {showPlayer ? (
-                <AudioPlayerBar
-                  playback={playback.state}
-                  theme={vault.state.theme}
-                  isCompact={isCompact}
-                  onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
-                  onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
-                  onChangeSpeed={(speed) => void playback.setSpeed(speed)}
-                  onClose={() => void playback.togglePlayPause(null)}
-                />
-              ) : null}
-
-              {isCompact && (activeLecture !== null || activeCourse !== null) ? (
-                <MobileFloatingDock
-                  activeCourse={activeCourse}
-                  activeLecture={activeLecture}
-                  audioStatus={dockAudioStatus}
-                  exportResult={exportResult}
-                  supportsLectureQa={supportsLectureQa}
-                  captureBusy={captureBusy}
-                  onOpenOutline={() => setSidebarOpen(true)}
-                  onOpenAsk={() => {
-                    if (activeLecture) {
-                      setAskDialogOpen(true);
-                    } else {
-                      pushToast({
-                        kind: 'info',
-                        title: 'Record or add notes first to ask AI.',
-                      });
-                    }
-                  }}
-                  onStartLecture={handleStartLecture}
-                  onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-                  onResumeLecture={handleResumeLecture}
-                  onRequestStopLecture={(lectureId, requiresConfirm) => {
-                    if (requiresConfirm) {
-                      setConfirmDialog({ type: 'end-lecture', lectureId });
-                    } else {
-                      handleStopLectureWithFeedback(lectureId);
-                    }
-                  }}
-                  onExport={handleExportMarkdown}
-                  onOpenExportModal={() => setExportModalOpen(true)}
-                />
-              ) : null}
+              {!isCompact && showPlayer ? renderAudioPlayer() : null}
             </div>
 
             {showDesktopInspector ? (

@@ -23,6 +23,7 @@ export type HomeViewProps = Readonly<{
   onNewCourse: () => void;
   onStartNewLecture: (courseId: string) => void;
   onImportAudioFile: (courseId: string, file: File) => void;
+  onPickAudioFile?: (courseId: string) => void;
   onToggleStarred: (lectureId: string) => void;
   onOpenGlobalSearch: (initialQuery?: string) => void;
   onToggleTheme: () => void;
@@ -69,7 +70,7 @@ function getLectureSummaryLine(lecture: Lecture, course: Course | undefined): st
     return course.glossaryHint.trim();
   }
   if (lecture.durationMs > 0 || lecture.audioPath.trim().length > 0) {
-    return 'Synced audio recording and structured lecture notes ready for review.';
+    return 'Open this lecture to listen to the recording or review its notes.';
   }
   return 'Written lecture notes ready to expand, review, or study with AI.';
 }
@@ -94,6 +95,7 @@ export function HomeView({
   onNewCourse,
   onStartNewLecture,
   onImportAudioFile,
+  onPickAudioFile,
   onToggleStarred: _onToggleStarred,
   onOpenGlobalSearch,
   onToggleTheme,
@@ -192,7 +194,8 @@ export function HomeView({
       onNewCourse();
       return;
     }
-    fileInputRef.current?.click();
+    if (onPickAudioFile) onPickAudioFile(targetCourseId);
+    else fileInputRef.current?.click();
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -345,7 +348,7 @@ export function HomeView({
               <h1
                 className={
                   isCompact
-                    ? 'm-0 text-[22px] font-semibold leading-[1.2] tracking-[-0.025em]'
+                    ? 'm-0 text-[20px] font-semibold leading-[1.2] tracking-[-0.025em]'
                     : 'm-0 text-[26px] font-semibold leading-[1.2] tracking-[-0.025em]'
                 }
                 style={{ color: 'var(--text-primary)' }}

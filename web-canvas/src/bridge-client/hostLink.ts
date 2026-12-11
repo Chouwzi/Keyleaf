@@ -21,6 +21,7 @@ import {
   type HostError,
   type HostErrorCode,
   type Lecture,
+  type NotebookImportAudioPayload,
   type LectureStatus,
   type NoteBlock,
   type NoteSummaryStyle,
@@ -182,6 +183,7 @@ export type RunAssistantPayload =
 
 export interface NotebookIntentPayloads {
   'notebook.ready': { anchorBlockId?: string | null };
+  'notebook.importAudio': NotebookImportAudioPayload;
   'notebook.selectCourse': { courseId: string };
   'notebook.saveCourse': {
     id?: string | null;
@@ -1145,6 +1147,7 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
     switch (op) {
       case 'notebook.ready':
         return hasOnlyKeys(payload, READY_KEYS) && isOptionalNullableString(payload.anchorBlockId);
+      case 'notebook.importAudio':
       case 'notebook.selectCourse':
       case 'notebook.deleteCourse':
         return hasOnlyKeys(payload, COURSE_ID_KEYS) && isMinLen1String(payload.courseId);

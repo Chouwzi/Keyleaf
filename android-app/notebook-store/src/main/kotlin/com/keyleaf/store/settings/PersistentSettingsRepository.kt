@@ -24,11 +24,13 @@ class PersistentSettingsRepository internal constructor(
     private val legacyMigrator: LegacySettingsMigrator? = null,
     isDebugBuild: Boolean = true,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultSettings: AppSettings = AppSettings.default(isDebugBuild),
 ) : SettingsRepository {
 
     constructor(
         context: Context,
         isDebugBuild: Boolean = true,
+        defaultSettings: AppSettings = AppSettings.default(isDebugBuild),
     ) : this(
         plainStorage = DataStorePlainConfigStorage(
             configFile = context.applicationContext.dataStoreFile(PLAIN_CONFIG_FILE_NAME),
@@ -42,9 +44,9 @@ class PersistentSettingsRepository internal constructor(
         legacyMigrator = LegacyEncryptedPrefsMigrator(context.applicationContext, Dispatchers.IO),
         isDebugBuild = isDebugBuild,
         ioDispatcher = Dispatchers.IO,
+        defaultSettings = defaultSettings,
     )
 
-    private val defaultSettings: AppSettings = AppSettings.default(isDebugBuild)
     private val mutex = Mutex()
     private val stateFlow = MutableStateFlow(defaultSettings)
 

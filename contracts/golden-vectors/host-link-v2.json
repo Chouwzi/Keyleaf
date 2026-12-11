@@ -98,6 +98,18 @@
       }
     },
     {
+      "id": "req_notebook_import_audio",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_import_1",
+        "domain": "notebook",
+        "op": "notebook.importAudio",
+        "payload": { "courseId": "c_alg" }
+      }
+    },
+    {
       "id": "req_capture_start",
       "frameType": "intent_req",
       "domain": "capture",

@@ -201,6 +201,7 @@ internal class VaultHostHandler(
             "Enter a valid server address.",
             "Enter a fast note mode name.",
             "Invalid access key.",
+            "Enter a valid access key in Settings.",
             "Access denied. Check your access key.",
             "Access denied. Check your access key or private access settings.",
             "Selected note mode was not found on the server.",
