@@ -64,7 +64,11 @@ export function MobileStudioControlsSheet({
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
   const showEditNotes =
-    canEditNotes ?? Boolean(activeLecture && (isCapturing || activeLecture.status === 'COMPLETED'));
+    canEditNotes ??
+    Boolean(
+      activeLecture &&
+        (isCapturing || activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED'),
+    );
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
   const noteModeValue: 'read' | 'edit' = editorMode === 'edit' ? 'edit' : 'read';
   const handleNoteModeChange = (val: 'read' | 'edit') => {

@@ -446,7 +446,11 @@ export function LectureHeader({
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isEditing = editorMode === 'edit';
   const showEditNotes =
-    canEditNotes ?? Boolean(activeLecture && (isCapturing || activeLecture.status === 'COMPLETED'));
+    canEditNotes ??
+    Boolean(
+      activeLecture &&
+        (isCapturing || activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED'),
+    );
   const isInterruptedPaused = !isCapturing && activeLecture?.status === 'PAUSED';
   const syncLabel = resolveSyncLabel(audioStatus, activeLecture, isOnline, refinementStatus);
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));

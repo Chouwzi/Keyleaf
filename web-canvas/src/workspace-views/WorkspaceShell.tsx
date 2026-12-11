@@ -1410,7 +1410,9 @@ function WorkspaceShellInner() {
   const canEditActiveLectureNotes = Boolean(
     activeLecture &&
       !showListeningEmpty &&
-      (activeLecture.status === 'COMPLETED' || isActiveLectureCapturing),
+      (activeLecture.status === 'COMPLETED' ||
+        activeLecture.status === 'PAUSED' ||
+        isActiveLectureCapturing),
   );
   const showPlayer = playback.state.lectureId !== null;
 
