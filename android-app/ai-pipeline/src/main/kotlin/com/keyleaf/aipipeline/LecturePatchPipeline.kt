@@ -132,18 +132,7 @@ class LecturePatchPipeline(
         }
         withContext(NonCancellable) {
             val mutations = safeNotes + bookmarks.map { SanitizedBlockMutation.RetractBlock(it.id) }
-            if (bookmarks.isNotEmpty()) {
-                val result = repository.tryConsolidateWithCas(
-                    lectureId,
-                    bookmarks.associate { it.id to it.revision },
-                    mutations,
-                )
-                if (result.status != CasCommitStatus.COMMITTED || result.newRevision == null) {
-                    throw AiAdapterException("Notes changed. Try generating them again.")
-                }
-            } else {
-                repository.commitLivePatchBatch(lectureId, safeNotes, response.verbatimHeard)
-            }
+            repository.commitLivePatchBatch(lectureId, mutations, response.verbatimHeard)
             repository.markChunksAcked(pending.map { it.id })
             cleanupTransientChunkFiles(pending, masterAudioPath = lecture.audioPath)
         }

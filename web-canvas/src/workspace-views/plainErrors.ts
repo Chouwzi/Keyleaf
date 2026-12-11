@@ -30,7 +30,6 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^No clear speech detected in the saved recording\.$/,
   /^Choose audio up to 10 MB to generate notes\.$/,
   /^This audio format cannot be used to generate notes\.$/,
-  /^Notes changed\. Try generating them again\.$/,
   /^Audio saved locally\.$/,
   /^Audio file unavailable\.$/,
   /^Allow microphone access(?: in your browser)? to start recording\.$/,
