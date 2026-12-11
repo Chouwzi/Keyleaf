@@ -17,7 +17,6 @@ export type MobileFloatingDockProps = Readonly<{
   supportsLectureQa: boolean;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
-  onOpenStudy?: () => void;
   onStartLecture: (courseId: string) => void;
   onPauseLecture: (lectureId: string) => void;
   onResumeLecture: (lectureId: string) => void;
@@ -34,7 +33,6 @@ export function MobileFloatingDock({
   supportsLectureQa,
   onOpenOutline,
   onOpenAsk,
-  onOpenStudy,
   onStartLecture,
   onPauseLecture,
   onResumeLecture,
@@ -81,31 +79,20 @@ export function MobileFloatingDock({
           <button
             type="button"
             onClick={onOpenAsk}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3.5 text-[13.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3 text-[13.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               color: 'var(--text-primary)',
             }}
           >
             <Icon name="sparkles" size={15} />
-            <span>Ask</span>
+            <span className="whitespace-nowrap">Ask</span>
           </button>
         ) : null}
 
-        {/* Hidden while capturing: Pause and End take priority and the row has
-            no space for a fourth labelled action at 360px. */}
-        {onOpenStudy && activeLecture && !isCapturing ? (
-          <button
-            type="button"
-            onClick={onOpenStudy}
-            aria-label="Study this session"
-            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <Icon name="book" size={16} />
-            <span>Study</span>
-          </button>
-        ) : null}
+        {/* Study lives in the Studio Controls sheet: at 360px a fourth labelled
+            action squeezed the primary Record button under its 44px target and
+            clipped its label. The sheet keeps it one tap away on every width. */}
 
         {isRecording && audioStatus.lectureId ? (
           <div className="flex items-center gap-3">
@@ -173,7 +160,7 @@ export function MobileFloatingDock({
             type="button"
             aria-label="Start Lecture"
             onClick={() => onStartLecture(activeCourse.id)}
-            className="inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97]"
+            className="inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97]"
             style={{
               backgroundColor: 'var(--accent)',
               color: 'var(--on-accent)',

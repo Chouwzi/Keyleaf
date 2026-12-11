@@ -104,8 +104,11 @@ export function buildCourseContext(
     }
 
     if (lines.length > 0) {
+      // The title goes through the same normalisation as the citation labels:
+      // a raw title carrying `<` or a newline would otherwise blur the tag
+      // boundary the model is told to trust.
       sections.push(
-        [`Session: ${lecture.title}`, `Notes:`, lines.join('\n')].join('\n'),
+        [`Session: ${foldCitationTitle(lecture.title)}`, `Notes:`, lines.join('\n')].join('\n'),
       );
     }
   }

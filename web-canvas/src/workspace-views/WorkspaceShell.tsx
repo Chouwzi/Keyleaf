@@ -432,6 +432,14 @@ function WorkspaceShellInner() {
     }
   }, [isWide, doc.state.activeLectureId]);
 
+  // The study dialog is a compact-only overlay: on a wide screen the rail owns
+  // Study, so leaving it open would draw a mobile sheet over the rail.
+  useEffect(() => {
+    if (isWide || !doc.state.activeLectureId) {
+      setMobileStudyOpen(false);
+    }
+  }, [isWide, doc.state.activeLectureId]);
+
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -1774,13 +1782,6 @@ function WorkspaceShellInner() {
                       });
                     }
                   }}
-                  onOpenStudy={
-                    activeLecture
-                      ? () => {
-                          setMobileStudyOpen(true);
-                        }
-                      : undefined
-                  }
                   onStartLecture={handleStartLecture}
                   onPauseLecture={(lectureId) => void capture.pause(lectureId)}
                   onResumeLecture={(lectureId) => void capture.resume(lectureId)}
@@ -1872,6 +1873,7 @@ function WorkspaceShellInner() {
         onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenStudy={activeLecture ? () => setMobileStudyOpen(true) : undefined}
       />
 
       <CustomDialog
@@ -1922,7 +1924,7 @@ function WorkspaceShellInner() {
       </CustomDialog>
 
       <CustomDialog
-        open={mobileStudyOpen && activeLecture !== null && activeView === 'lecture'}
+        open={mobileStudyOpen && !isWide && activeLecture !== null && activeView === 'lecture'}
         onClose={() => setMobileStudyOpen(false)}
         title="Study this session"
         description="Cover the notes, review cards, and practise with hints."

@@ -259,6 +259,9 @@ export function AskCoursePanel({
     setErrorText(null);
     setPendingQuestion(null);
     setQuestionInput('');
+    // A course switch invalidates any answer still in flight, so the next reply
+    // cannot unlock the composer or clear the new course's pending question.
+    seqRef.current += 1;
   }, [course.id]);
 
   useEffect(() => {
@@ -270,6 +273,11 @@ export function AskCoursePanel({
     const trimmed = rawQuestion.trim();
     if (!trimmed || pendingQuestion !== null) return;
     const requestCourseId = course.id;
+    // Identifies this request. A course switch bumps the counter, so a late
+    // answer for the previous course can neither append nor unlock the composer
+    // — even when the learner retypes the exact same question.
+    seqRef.current += 1;
+    const requestToken = seqRef.current;
     setErrorText(null);
     setQuestionInput('');
     setPendingQuestion(trimmed);
@@ -277,14 +285,13 @@ export function AskCoursePanel({
       const answer = await onAskCourse(requestCourseId, trimmed);
       // The learner may have switched course while the answer was in flight;
       // the reply then belongs to the previous course and is discarded.
-      if (requestCourseId !== courseRef.current) return;
-      seqRef.current += 1;
+      if (requestCourseId !== courseRef.current || requestToken !== seqRef.current) return;
       setEntries((previous) => [
         ...previous,
-        { id: seqRef.current, question: trimmed, answer },
+        { id: requestToken, question: trimmed, answer },
       ]);
     } catch (err) {
-      if (requestCourseId !== courseRef.current) return;
+      if (requestCourseId !== courseRef.current || requestToken !== seqRef.current) return;
       const fallback = 'Could not answer right now. Please try again.';
       const raw = err instanceof Error ? err.message : fallback;
       setErrorText(sanitizePlainError(raw, fallback));
@@ -292,7 +299,7 @@ export function AskCoursePanel({
     } finally {
       // Clear only this request's question: a course switch already reset the
       // composer, and a newer question must not be unlocked by an older reply.
-      setPendingQuestion((current) => (current === trimmed ? null : current));
+      if (requestToken === seqRef.current) setPendingQuestion(null);
     }
   };
 

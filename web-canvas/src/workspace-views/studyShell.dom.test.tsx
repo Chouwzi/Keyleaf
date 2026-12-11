@@ -279,12 +279,31 @@ describe('Course-wide Ask AI', () => {  it('answers across the course and cites 
 });
 
 describe('Study on compact screens', () => {
-  it('opens the study dialog from the mobile dock and keeps the notes covered', () => {
+  /** Opens the Studio Controls sheet from the lecture header. */
+  function openStudioControls(el: HTMLElement): HTMLElement {
+    const trigger = el.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Studio controls"], button[aria-label^="Lecture options"]',
+    );
+    expect(trigger).not.toBeNull();
+    act(() => {
+      trigger!.click();
+    });
+    const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    return dialog;
+  }
+
+  it('opens the study dialog from the studio controls sheet and keeps the notes covered', () => {
     const { el } = mountShell({ widthPx: 390 });
 
+    // Study is not a dock action: at 360px it squeezed Record below its touch
+    // target. It lives in the Studio Controls sheet instead.
     const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
     expect(dock).not.toBeNull();
-    const studyBtn = dock.querySelector('button[aria-label="Study this session"]') as HTMLButtonElement;
+    expect(dock.querySelector('button[aria-label="Study this session"]')).toBeNull();
+
+    const sheet = openStudioControls(el);
+    const studyBtn = sheet.querySelector('button[aria-label="Study this session"]') as HTMLButtonElement;
     expect(studyBtn).not.toBeNull();
 
     act(() => {
@@ -307,8 +326,7 @@ describe('Study on compact screens', () => {
     const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
     expect(dock).not.toBeNull();
 
-    // The dock is a single row with no horizontal scroll; the Study action is
-    // hidden while capturing so Pause and End keep their space.
+    // The dock is a single row with no horizontal scroll.
     const actions = Array.from(dock.querySelectorAll<HTMLButtonElement>('button'));
     expect(actions.length).toBeGreaterThan(0);
     for (const action of actions) {
@@ -317,22 +335,31 @@ describe('Study on compact screens', () => {
     }
   });
 
-  it('drops the Study action while a lecture is being captured', () => {
-    const { el, runtime } = mountShell({ widthPx: 390 });
-    const dock = () => el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
-    expect(dock().querySelector('button[aria-label="Study this session"]')).not.toBeNull();
+  it('keeps the primary Record button readable at 360px', () => {
+    const { el } = mountShell({ widthPx: 360 });
+    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
+    const record = dock.querySelector('button[aria-label="Start Lecture"]') as HTMLButtonElement;
+    expect(record).not.toBeNull();
+    // Without a fourth labelled action the primary button keeps its label on
+    // one line instead of clipping the play icon and the word.
+    expect(record.className).toMatch(/whitespace-nowrap/);
+    expect(record.textContent).toContain('Record');
+    expect(dock.querySelector('button[aria-label="Study this session"]')).toBeNull();
+  });
 
-    // The dock hides Study from its own capture signal, so drive the same
-    // path the Recorder uses: press Record in the dock.
-    const record = dock().querySelector('button[aria-label="Start Lecture"]') as HTMLButtonElement;
+  it('hides the study action from the sheet while a lecture is being captured', () => {
+    const { el, runtime } = mountShell({ widthPx: 390 });
+    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
+
+    const record = dock.querySelector('button[aria-label="Start Lecture"]') as HTMLButtonElement;
     expect(record).not.toBeNull();
     act(() => {
       record.click();
     });
 
-    // While capturing, Pause and End need the row: Study steps aside.
-    expect(dock().querySelector('button[aria-label="Study this session"]')).toBeNull();
-    expect(dock().querySelector('button[aria-label="Lecture outline"]')).not.toBeNull();
+    // While capturing, the sheet must not offer the study dialog.
     expect(runtime.read().capture.captureState).not.toBe('IDLE');
+    const sheet = openStudioControls(el);
+    expect(sheet.querySelector('button[aria-label="Study this session"]')).toBeNull();
   });
 });
