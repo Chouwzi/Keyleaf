@@ -65,7 +65,7 @@ export function MobileFloatingDock({
   return (
     <div className="kl-floating-dock-shell pointer-events-none">
       {(isRecording || isPaused) && onQuickMark ? (
-        <div className="pointer-events-auto mx-auto mb-2 flex w-fit items-center rounded-full border p-1.5 shadow-sm" style={{ backgroundColor: 'var(--bg-rail)', borderColor: 'var(--border-hairline)' }}>
+        <div data-testid="mobile-quick-mark-controls" className="pointer-events-auto mb-2 ml-auto mr-2 flex w-fit items-center">
           <QuickMarkBar compact onMark={onQuickMark} />
         </div>
       ) : null}

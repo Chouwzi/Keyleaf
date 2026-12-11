@@ -589,7 +589,12 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
       />,
     );
 
-    expect(el.querySelector('[aria-label="Add quick mark"]')).not.toBeNull();
+    const quickMarkControls = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
+    expect(quickMarkControls).not.toBeNull();
+    expect(quickMarkControls?.classList.contains('ml-auto')).toBe(true);
+    expect(quickMarkControls?.classList.contains('border')).toBe(false);
+    expect(quickMarkControls?.classList.contains('rounded-full')).toBe(false);
+    expect(quickMarkControls?.querySelector('[aria-label="Add quick mark"]')).not.toBeNull();
     expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
     act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
     const keyPointButton = Array.from(document.body.querySelectorAll('button'))

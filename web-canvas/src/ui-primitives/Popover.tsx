@@ -7,7 +7,7 @@ export interface PopoverProps {
   onClose: () => void;
   anchorRef: RefObject<HTMLElement | null>;
   ariaLabel: string;
-  align?: 'start' | 'end';
+  align?: 'start' | 'center' | 'end';
   placement?: 'bottom' | 'top';
   className?: string;
   children: ReactNode;
@@ -45,7 +45,12 @@ export function Popover({
     }
     top = Math.max(margin, Math.min(top, vh - height - margin));
 
-    let left = align === 'end' ? anchorRect.right - width : anchorRect.left;
+    let left =
+      align === 'center'
+        ? anchorRect.left + (anchorRect.width - width) / 2
+        : align === 'end'
+          ? anchorRect.right - width
+          : anchorRect.left;
     left = Math.max(margin, Math.min(left, vw - width - margin));
     setCoords({ top, left });
   }, [open, anchorRef, align, placement]);

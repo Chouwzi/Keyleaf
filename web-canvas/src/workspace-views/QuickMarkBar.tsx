@@ -36,7 +36,7 @@ export function QuickMarkBar({ onMark, compact = false }: {
         >
           <Icon name="bookmark" size={17} />
         </button>
-        <Popover open={open} onClose={() => setOpen(false)} anchorRef={triggerRef} ariaLabel="Quick marks" placement="top" className="w-[220px]">
+        <Popover open={open} onClose={() => setOpen(false)} anchorRef={triggerRef} ariaLabel="Quick marks" placement="top" align="center" className="w-[220px]">
           <div className="flex flex-col gap-1">
             {MARKS.map((mark) => (
               <CustomButton key={mark.kind} variant="ghost" className="w-full justify-start" onClick={() => { setOpen(false); onMark(mark.kind); }}>
