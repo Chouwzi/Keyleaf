@@ -15,18 +15,32 @@ import type {
   CalloutKind,
   NoteBlock,
 } from '../types';
-import { PcAiClient, type PcAiClientLike } from './pcAiClient';
+import {
+  isPcAiError,
+  PcAiClient,
+  PcAiError,
+  type PcAiClientLike,
+  type PcAiErrorKind,
+} from './pcAiClient';
 import { betweenSortKey, nextFractionalSortKey } from './pcStorage';
+import {
+  buildAiConfigFingerprint,
+  classifyPipelineError,
+  sanitizePipelineUserMessage,
+} from './pipelineRetry';
 
 export {
   DEFAULT_NOTE_PREFERENCES,
+  isPcAiError,
   PcAiClient,
+  PcAiError,
   sanitizeCustomInstruction,
   type CapturePace,
   type FinalReviewDepth,
   type NoteCapturePreferences,
   type NoteSummaryStyle,
   type PcAiClientLike,
+  type PcAiErrorKind,
 };
 
 export const ACOUSTIC_OVERLAP_MS = 640;
@@ -844,6 +858,24 @@ function resolveVisualCodeLang(rawType: unknown, rawLang: unknown, contentMd: st
   if (rawTypeStr === 'chart') return looksLikeSvg ? 'svg' : 'chart';
   if (SVG_RAW_TYPES.has(rawTypeStr)) return looksLikeChartJson ? 'chart' : 'svg';
   return null;
+}
+
+export function hasExpectedAiPatchKeys(rawText: string): boolean {
+  const repaired = repairJsonString(rawText);
+  if (!repaired) return false;
+  let root: unknown;
+  try {
+    root = JSON.parse(repaired);
+  } catch {
+    return false;
+  }
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+  return (
+    'verbatim_heard' in root ||
+    'raw_transcript' in root ||
+    'no_lecture_content' in root ||
+    'ops' in root
+  );
 }
 
 export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
@@ -1714,12 +1746,102 @@ export interface RebuildFromChunksInput {
   lectureTitle: string;
   glossaryHint: string;
   settings: AppSettings;
+  getSettings?: () => AppSettings;
   preferences?: Partial<NoteCapturePreferences>;
   speechChunks: ReadonlyArray<{ wavBytes: Uint8Array; startMs: number; endMs: number }>;
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
   onPendingChunksChange?: (remaining: number) => void;
+  onError?: (err: PcAiError) => void;
+  sleep?: (ms: number) => Promise<void>;
   isCancelled?: () => boolean;
+}
+
+export interface RebuildFromChunksResult {
+  processedChunks: number;
+  failedChunks: number;
+  abortedEarly: boolean;
+  fatalError: PcAiError | null;
+  lastError: PcAiError | null;
+}
+
+export function mergeRebuildRollbackBlocks(
+  previousBlocks: readonly NoteBlock[],
+  liveBlocks: readonly NoteBlock[],
+): NoteBlock[] {
+  const liveById = new Map<string, NoteBlock>();
+  for (const block of liveBlocks) {
+    liveById.set(block.id, block);
+  }
+  const emitted = new Set<string>();
+  const merged: NoteBlock[] = [];
+  for (const prev of previousBlocks) {
+    const live = liveById.get(prev.id);
+    if (live) {
+      merged.push({ ...live });
+      emitted.add(prev.id);
+    } else if (prev.status !== 'user_locked') {
+      merged.push({ ...prev });
+      emitted.add(prev.id);
+    }
+  }
+  let hasAdded = false;
+  for (const live of liveBlocks) {
+    if (!emitted.has(live.id)) {
+      merged.push({ ...live });
+      hasAdded = true;
+    }
+  }
+  if (hasAdded) {
+    merged.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+  }
+  return merged;
+}
+
+const MAX_REBUILD_CHUNK_RETRIES = 2;
+const MAX_REBUILD_RETRY_SLEEP_MS = 20_000;
+const MAX_CONSECUTIVE_TRANSIENT_REBUILD_FAILURES = 3;
+const MAX_REBUILD_CONFIG_RESETS_PER_CHUNK = 3;
+
+function statusHintForPipelineError(kind: PcAiErrorKind, message: string): number | undefined {
+  switch (kind) {
+    case 'auth':
+      return message.startsWith('Access denied.') ? 403 : 401;
+    case 'not_found':
+      return 404;
+    case 'bad_request':
+      return 400;
+    case 'quota_exhausted':
+    case 'rate_limited':
+      return 429;
+    default:
+      return undefined;
+  }
+}
+
+function coerceRebuildError(err: unknown): PcAiError | null {
+  const classified = classifyPipelineError(err);
+  if (classified.kind === 'empty_clip') {
+    return null;
+  }
+  if (isPcAiError(err)) {
+    const safeMessage = sanitizePipelineUserMessage(err.kind, err.message);
+    if (safeMessage === err.message) {
+      return err;
+    }
+    return new PcAiError(err.kind, safeMessage, {
+      status: err.status ?? undefined,
+      retryable: err.retryable,
+      retryAfterMs: err.retryAfterMs ?? undefined,
+      cause: err,
+    });
+  }
+  return new PcAiError(classified.kind, classified.userMessage, {
+    status: statusHintForPipelineError(classified.kind, classified.userMessage),
+    retryable: classified.retryable,
+    retryAfterMs: classified.retryAfterMs ?? undefined,
+    cause: err,
+  });
 }
 
 function buildReadOnlySectionContext(
@@ -1870,6 +1992,12 @@ export class LiveNoteSynthesisEngine {
 
     if (input.shouldCommit && !input.shouldCommit()) {
       return { committed: false, displayTranscript: null, ops: [] };
+    }
+
+    if (!hasExpectedAiPatchKeys(raw.rawContent)) {
+      throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+        retryable: true,
+      });
     }
 
     const parsed = parseAiPatchJson(raw.rawContent);
@@ -2035,68 +2163,203 @@ export class LiveNoteSynthesisEngine {
     return appliedWindows;
   }
 
-  async rebuildFromSpeechChunks(input: RebuildFromChunksInput): Promise<void> {
+  async rebuildFromSpeechChunks(input: RebuildFromChunksInput): Promise<RebuildFromChunksResult> {
     const prefs: NoteCapturePreferences = {
       ...DEFAULT_NOTE_PREFERENCES,
       ...input.preferences,
     };
     const isCancelled = input.isCancelled ?? (() => false);
+    const resolveSettings = (): AppSettings => input.getSettings?.() ?? input.settings;
+    const sleep =
+      input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.clearLecture(input.lectureId);
 
-    for (let i = 0; i < input.speechChunks.length && !isCancelled(); i += 1) {
-      input.onPendingChunksChange?.(input.speechChunks.length - i);
-      const chunk = input.speechChunks[i]!;
-      try {
-        const result = await this.processAudioChunk({
-          lectureId: input.lectureId,
-          glossaryHint: input.glossaryHint,
-          settings: input.settings,
-          preferences: prefs,
-          getCurrentBlocks: input.getCurrentBlocks,
-          wavBytes: chunk.wavBytes,
-          startMs: chunk.startMs,
-          endMs: chunk.endMs,
-          allowEmptyOpsRescue: false,
-          shouldCommit: () => !isCancelled(),
-        });
-        if (result.committed && result.ops.length > 0) {
-          input.commitOps(result.ops);
+    let processedChunks = 0;
+    let failedChunks = 0;
+    let consecutiveTransientFailures = 0;
+    let abortedEarly = false;
+    let fatalError: PcAiError | null = null;
+    let lastError: PcAiError | null = null;
+
+    try {
+      for (let i = 0; i < input.speechChunks.length; i += 1) {
+        if (isCancelled()) {
+          abortedEarly = true;
+          break;
         }
-      } catch {
-        // Continue processing remaining audio sections cleanly
+        input.onPendingChunksChange?.(input.speechChunks.length - i);
+        const chunk = input.speechChunks[i]!;
+
+        let succeeded = false;
+        let skippedEmpty = false;
+        let chunkError: PcAiError | null = null;
+        let configResets = 0;
+
+        let attempt = 0;
+        while (attempt <= MAX_REBUILD_CHUNK_RETRIES) {
+          if (isCancelled()) {
+            abortedEarly = true;
+            break;
+          }
+          const attemptSettings = resolveSettings();
+          const attemptFingerprint = input.getSettings
+            ? buildAiConfigFingerprint(attemptSettings)
+            : null;
+          try {
+            const result = await this.processAudioChunk({
+              lectureId: input.lectureId,
+              glossaryHint: input.glossaryHint,
+              settings: attemptSettings,
+              preferences: prefs,
+              getCurrentBlocks: input.getCurrentBlocks,
+              wavBytes: chunk.wavBytes,
+              startMs: chunk.startMs,
+              endMs: chunk.endMs,
+              allowEmptyOpsRescue: false,
+              shouldCommit: () => !isCancelled(),
+            });
+            if (result.committed && result.ops.length > 0) {
+              input.commitOps(result.ops);
+            }
+            if (result.committed) {
+              processedChunks += 1;
+            }
+            consecutiveTransientFailures = 0;
+            succeeded = true;
+            break;
+          } catch (err) {
+            if (isCancelled()) {
+              abortedEarly = true;
+              break;
+            }
+            if (
+              attemptFingerprint !== null &&
+              configResets < MAX_REBUILD_CONFIG_RESETS_PER_CHUNK &&
+              buildAiConfigFingerprint(resolveSettings()) !== attemptFingerprint
+            ) {
+              configResets += 1;
+              attempt = 0;
+              continue;
+            }
+
+            const aiErr = coerceRebuildError(err);
+            if (aiErr === null) {
+              skippedEmpty = true;
+              break;
+            }
+            chunkError = aiErr;
+
+            if (!aiErr.retryable) {
+              failedChunks += 1;
+              abortedEarly = true;
+              fatalError = aiErr;
+              lastError = aiErr;
+              input.onError?.(aiErr);
+              break;
+            }
+
+            if (attempt < MAX_REBUILD_CHUNK_RETRIES) {
+              if (isCancelled()) {
+                abortedEarly = true;
+                break;
+              }
+              const defaultDelay =
+                aiErr.kind === 'rate_limited' || aiErr.kind === 'server_overloaded'
+                  ? attempt === 0
+                    ? 2_500
+                    : 6_000
+                  : attempt === 0
+                    ? 1_500
+                    : 4_000;
+              const sleepMs =
+                aiErr.retryAfterMs !== null
+                  ? Math.min(MAX_REBUILD_RETRY_SLEEP_MS, aiErr.retryAfterMs)
+                  : defaultDelay;
+              await sleep(sleepMs);
+              if (isCancelled()) {
+                abortedEarly = true;
+                break;
+              }
+              if (
+                attemptFingerprint !== null &&
+                configResets < MAX_REBUILD_CONFIG_RESETS_PER_CHUNK &&
+                buildAiConfigFingerprint(resolveSettings()) !== attemptFingerprint
+              ) {
+                configResets += 1;
+                attempt = 0;
+                continue;
+              }
+            }
+            attempt += 1;
+          }
+        }
+
+        if (abortedEarly) {
+          if (!fatalError && chunkError) {
+            lastError = chunkError;
+          }
+          break;
+        }
+
+        if (skippedEmpty) {
+          continue;
+        }
+
+        if (!succeeded && chunkError) {
+          failedChunks += 1;
+          consecutiveTransientFailures += 1;
+          lastError = chunkError;
+          input.onError?.(chunkError);
+          if (consecutiveTransientFailures >= MAX_CONSECUTIVE_TRANSIENT_REBUILD_FAILURES) {
+            abortedEarly = true;
+            break;
+          }
+        }
       }
+
+      if (!abortedEarly && !isCancelled() && processedChunks > 0) {
+        input.onPendingChunksChange?.(1);
+        const latestSettings = resolveSettings();
+        try {
+          if (prefs.finalReviewDepth !== 'off') {
+            await this.runMasterReview({
+              lectureId: input.lectureId,
+              lectureTitle: input.lectureTitle,
+              glossaryHint: input.glossaryHint,
+              settings: latestSettings,
+              preferences: prefs,
+              getCurrentBlocks: input.getCurrentBlocks,
+              commitOps: input.commitOps,
+              isCancelled,
+            });
+          } else {
+            await this.consolidateWindow({
+              lectureId: input.lectureId,
+              glossaryHint: input.glossaryHint,
+              settings: latestSettings,
+              preferences: prefs,
+              getCurrentBlocks: input.getCurrentBlocks,
+              commitOps: input.commitOps,
+              onlyDrafts: true,
+              minCandidates: 2,
+              isCancelled,
+            });
+          }
+        } catch {
+          // Keep extracted blocks on consolidation error
+        }
+      }
+    } finally {
+      input.onPendingChunksChange?.(0);
     }
 
-    input.onPendingChunksChange?.(1);
-    try {
-      if (prefs.finalReviewDepth !== 'off') {
-        await this.runMasterReview({
-          lectureId: input.lectureId,
-          lectureTitle: input.lectureTitle,
-          glossaryHint: input.glossaryHint,
-          settings: input.settings,
-          preferences: prefs,
-          getCurrentBlocks: input.getCurrentBlocks,
-          commitOps: input.commitOps,
-          isCancelled,
-        });
-      } else {
-        await this.consolidateWindow({
-          lectureId: input.lectureId,
-          glossaryHint: input.glossaryHint,
-          settings: input.settings,
-          preferences: prefs,
-          getCurrentBlocks: input.getCurrentBlocks,
-          commitOps: input.commitOps,
-          onlyDrafts: true,
-          minCandidates: 2,
-          isCancelled,
-        });
-      }
-    } catch {
-      // Keep extracted blocks on consolidation error
-    }
-    input.onPendingChunksChange?.(0);
+    return {
+      processedChunks,
+      failedChunks,
+      abortedEarly,
+      fatalError,
+      lastError,
+    };
   }
 
   private async consolidateSlice(params: {
