@@ -421,7 +421,7 @@ export function LectureHeader({
 
       </div>
 
-      {isCapturing && onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}
+      {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}
     </header>
   );
 }

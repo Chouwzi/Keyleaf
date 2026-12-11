@@ -58,7 +58,7 @@ import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
-import type { QuickMarkKind } from './QuickMarkBar';
+import { quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { sanitizePlainError } from './plainErrors';
@@ -246,7 +246,6 @@ function ListeningEmptySlot({
 
 function WorkspaceShellInner() {
   const runtime = useHostRuntime();
-  const captureTelemetry = useCaptureTelemetry();
   const doc = useDocumentFacet();
   const capture = useCaptureFacet();
   const playback = usePlaybackFacet();
@@ -1235,7 +1234,7 @@ function WorkspaceShellInner() {
   const showDesktopInspector =
     isWide && (activeLecture !== null || doc.state.courses.length > 0);
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
-  const handleQuickMark = useCallback((kind: QuickMarkKind) => {
+  const handleQuickMark = useCallback(async (kind: QuickMarkKind) => {
     const lectureId = capture.state.lectureId;
     if (!lectureId) return;
     const labels = {
@@ -1244,14 +1243,36 @@ function WorkspaceShellInner() {
       'exam-hint': 'Exam Hint',
       'follow-up': 'Follow-Up',
     };
-    void doc.createBlock({
+    const wasViewingOtherLecture = Boolean(doc.state.activeLectureId && doc.state.activeLectureId !== lectureId);
+    const reply = await doc.createBlock({
       lectureId,
-      afterBlockId: doc.state.blocks.at(-1)?.id ?? null,
+      afterBlockId: null,
       type: 'callout',
       calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
-      contentMd: `${labels[kind]} · ${formatTimestampMs(captureTelemetry?.elapsedMs ?? 0)}`,
+      contentMd: `${labels[kind]} · ${formatTimestampMs(runtime.getLatestTelemetry('capture')?.elapsedMs ?? 0)}`,
     });
-  }, [capture.state.lectureId, captureTelemetry?.elapsedMs, doc]);
+    if (!reply.ok) {
+      pushToast({ kind: 'error', title: 'Could not add marker to the recording' });
+    } else if (wasViewingOtherLecture) {
+      pushToast({ kind: 'info', title: 'Marker added to the recording. Current notes stay open.' });
+    }
+  }, [capture.state.lectureId, doc, pushToast, runtime]);
+
+  useEffect(() => {
+    if (activeView !== 'lecture') return;
+    const handleQuickMarkKeyDown = (event: KeyboardEvent) => {
+      const kind = quickMarkForShortcut(event);
+      if (
+        !kind ||
+        !['RECORDING', 'PAUSED'].includes(capture.state.captureState) ||
+        document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
+      ) return;
+      event.preventDefault();
+      void handleQuickMark(kind);
+    };
+    window.addEventListener('keydown', handleQuickMarkKeyDown);
+    return () => window.removeEventListener('keydown', handleQuickMarkKeyDown);
+  }, [activeView, capture.state.captureState, handleQuickMark]);
 
   const renderDesktopMetaBar = () => (
     <LectureHeader

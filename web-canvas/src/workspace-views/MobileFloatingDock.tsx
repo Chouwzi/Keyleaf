@@ -64,6 +64,11 @@ export function MobileFloatingDock({
 
   return (
     <div className="kl-floating-dock-shell pointer-events-none">
+      {(isRecording || isPaused) && onQuickMark ? (
+        <div className="pointer-events-auto mx-auto mb-2 flex w-fit items-center rounded-full border p-1.5 shadow-sm" style={{ backgroundColor: 'var(--bg-rail)', borderColor: 'var(--border-hairline)' }}>
+          <QuickMarkBar compact onMark={onQuickMark} />
+        </div>
+      ) : null}
       <nav
         aria-label="Lecture quick actions"
         className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[358px] items-center justify-between gap-1.5 rounded-full p-1.5"
@@ -95,7 +100,6 @@ export function MobileFloatingDock({
 
         {isRecording && audioStatus.lectureId ? (
           <div className="flex items-center gap-3">
-            {onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}
             <button
               type="button"
               onClick={() => onPauseLecture(audioStatus.lectureId!)}

@@ -1,5 +1,5 @@
-import { useEffect } from 'react';
-import { Icon } from '../ui-primitives';
+import { useRef, useState } from 'react';
+import { CustomButton, Icon, Popover } from '../ui-primitives';
 
 export type QuickMarkKind = 'key-point' | 'need-review' | 'exam-hint' | 'follow-up';
 const MARKS: ReadonlyArray<{ kind: QuickMarkKind; label: string; shortcut: number; icon: 'sparkles' | 'search' | 'bookmark' | 'check' }> = [
@@ -9,24 +9,63 @@ const MARKS: ReadonlyArray<{ kind: QuickMarkKind; label: string; shortcut: numbe
   { kind: 'follow-up', label: 'Follow-Up', shortcut: 4, icon: 'check' },
 ];
 
-export function QuickMarkBar({ onMark }: { onMark: (kind: QuickMarkKind) => void }) {
-  useEffect(() => {
-    const handleKey = (event: KeyboardEvent) => {
-      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const mark = MARKS.find((item) => item.shortcut === Number(event.key));
-      if (!mark) return;
-      event.preventDefault();
-      onMark(mark.kind);
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [onMark]);
+export function quickMarkForShortcut(event: KeyboardEvent): QuickMarkKind | null {
+  if (event.defaultPrevented || event.repeat || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
+  const mark = MARKS.find((item) => event.code === `Digit${item.shortcut}` || item.shortcut === Number(event.key));
+  return mark?.kind ?? null;
+}
 
-  return <div role="group" aria-label="Quick marks" className="flex flex-wrap gap-1">
-    {MARKS.map((mark) => <button key={mark.kind} type="button" onClick={() => onMark(mark.kind)}
-      className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border px-2 text-xs"
-      style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-secondary)' }}>
-      <Icon name={mark.icon} size={14} /><span>{mark.label}</span><kbd>Alt+{mark.shortcut}</kbd>
-    </button>)}
-  </div>;
+export function QuickMarkBar({ onMark, compact = false }: {
+  onMark: (kind: QuickMarkKind) => void;
+  compact?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  if (compact) {
+    return (
+      <>
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label="Add quick mark"
+          aria-expanded={open}
+          onClick={() => setOpen((wasOpen) => !wasOpen)}
+          className="inline-flex size-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97]"
+          style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-secondary)' }}
+        >
+          <Icon name="bookmark" size={17} />
+        </button>
+        <Popover open={open} onClose={() => setOpen(false)} anchorRef={triggerRef} ariaLabel="Quick marks" placement="top" className="w-[220px]">
+          <div className="flex flex-col gap-1">
+            {MARKS.map((mark) => (
+              <CustomButton key={mark.kind} variant="ghost" className="w-full justify-start" onClick={() => { setOpen(false); onMark(mark.kind); }}>
+                <Icon name={mark.icon} size={15} />
+                <span>{mark.label}</span>
+              </CustomButton>
+            ))}
+          </div>
+        </Popover>
+      </>
+    );
+  }
+
+  return (
+    <div role="group" aria-label="Quick marks" className="flex flex-wrap gap-1">
+      {MARKS.map((mark) => (
+        <button
+          key={mark.kind}
+          type="button"
+          aria-keyshortcuts={`Alt+${mark.shortcut}`}
+          onClick={() => onMark(mark.kind)}
+          className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border px-2 text-xs transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.98]"
+          style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-secondary)' }}
+        >
+          <Icon name={mark.icon} size={14} />
+          <span>{mark.label}</span>
+          <kbd className="kl-kbd">Alt+{mark.shortcut}</kbd>
+        </button>
+      ))}
+    </div>
+  );
 }

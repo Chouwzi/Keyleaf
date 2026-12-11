@@ -16,6 +16,7 @@ import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
+import { quickMarkForShortcut } from './QuickMarkBar';
 import { TopCourseStrip } from './TopCourseStrip';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -566,5 +567,39 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     });
     const disabledExportBtn = el.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
     expect(disabledExportBtn.disabled).toBe(true);
+  });
+
+  it('keeps quick marks in a compact row while capture is paused and maps physical Alt number keys', () => {
+    const onQuickMark = vi.fn();
+    const el = mount(
+      <MobileFloatingDock
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: SAMPLE_LECTURE.id, captureState: 'PAUSED' }}
+        exportResult={null}
+        supportsLectureQa={true}
+        onOpenOutline={vi.fn()}
+        onOpenAsk={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onExport={vi.fn()}
+        onQuickMark={onQuickMark}
+      />,
+    );
+
+    expect(el.querySelector('[aria-label="Add quick mark"]')).not.toBeNull();
+    expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
+    act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
+    const keyPointButton = Array.from(document.body.querySelectorAll('button'))
+      .find((button) => button.textContent?.includes('Key Point')) as HTMLButtonElement;
+    act(() => keyPointButton.click());
+    expect(onQuickMark).toHaveBeenCalledWith('key-point');
+
+    expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '!', code: 'Digit1' })))
+      .toBe('key-point');
+    expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '1', code: 'Digit1', repeat: true })))
+      .toBeNull();
   });
 });

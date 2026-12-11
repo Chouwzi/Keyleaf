@@ -490,7 +490,11 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.createBlock': {
-        const mutations = this.store.applyUserCreateBlock(frame.payload);
+        const isRecordingLecture = this.recordingLectureId === frame.payload.lectureId;
+        const mutations = this.store.applyUserCreateBlock({
+          ...frame.payload,
+          ...(isRecordingLecture ? { audioStartMs: this.elapsedMs, audioEndMs: this.elapsedMs } : {}),
+        });
         if (mutations.length > 0) {
           this.emitNotebookDelta({
             lectureId: frame.payload.lectureId,
