@@ -8,6 +8,7 @@ import {
   DiffEngine,
   extractBlockContentMd,
   highlightCodeSync,
+  insertBlockIntoEditor,
   noteBlocksToDoc,
   parseInlineMarkdown,
   renderKatexSafe,
@@ -961,5 +962,65 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
     expect(fullText).toContain('BadJS');
     expect(fullText).toContain('BadData');
     expect(fullText).not.toContain('javascript:');
+  });
+
+  it('DR3-01/03/04: round-trips empty parent list items safely, keeps inline code single-line, and falls back to sortKey on insertBlockIntoEditor', () => {
+    // 1. Empty parent listItem with nested children preserves explicitStart & selection guard in updateBlockInEditor
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const emptyParentBlock = makeBlock({
+      id: 'ol_empty_parent',
+      sortKey: 'a1',
+      type: 'numbered',
+      contentMd: '5. \n  - Nested child',
+    });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [emptyParentBlock],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    expect(editor.state.doc.child(0).attrs.explicitStart).toBe(5);
+    expect(editor.state.doc.child(0).attrs.start).toBe(5);
+    expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe('5. \n  - Nested child');
+
+    // Place selection inside the empty parent paragraph and run updateBlockInEditor with same payload -> guard returns true without replacing doc
+    const docBefore = editor.state.doc;
+    editor.commands.setTextSelection(2);
+    expect(updateBlockInEditor(editor, { ...emptyParentBlock, revision: 2 })).toBe(true);
+    expect(editor.state.doc).toBe(docBefore);
+
+    // 2. insertBlockIntoEditor falls back to attrs.sortKey ordering when afterBlockId is missing or null
+    insertBlockIntoEditor(
+      editor,
+      makeBlock({ id: 'blk_tail', sortKey: 'a3', type: 'paragraph', contentMd: 'Tail block' }),
+      null,
+    );
+    insertBlockIntoEditor(
+      editor,
+      makeBlock({ id: 'blk_mid', sortKey: 'a2', type: 'paragraph', contentMd: 'Middle block' }),
+      'missing_anchor_id',
+    );
+    insertBlockIntoEditor(
+      editor,
+      makeBlock({ id: 'blk_head', sortKey: 'a0', type: 'paragraph', contentMd: 'Head block' }),
+      null,
+    );
+    const orderedIds: string[] = [];
+    editor.state.doc.forEach((child) => orderedIds.push(String(child.attrs.blockId)));
+    expect(orderedIds).toEqual(['blk_head', 'ol_empty_parent', 'blk_mid', 'blk_tail']);
+    editor.destroy();
+
+    // 3. Inline code never spans across newlines (preserves hardBreak boundaries)
+    const crossLine = parseInlineMarkdown('Line 1 `unclosed\nLine 2 `other');
+    expect(crossLine.some((n) => n.type === 'hardBreak')).toBe(true);
+    expect(crossLine.some((n) => n.marks?.some((m) => m.type === 'code'))).toBe(false);
+    expect(parseInlineMarkdown('Line 1 `ok`\nLine 2 **`boldCode`**')).toEqual([
+      { type: 'text', text: 'Line 1 ' },
+      { type: 'text', text: 'ok', marks: [{ type: 'code' }] },
+      { type: 'hardBreak' },
+      { type: 'text', text: 'Line 2 ' },
+      { type: 'text', text: 'boldCode', marks: [{ type: 'code' }, { type: 'bold' }] },
+    ]);
   });
 });

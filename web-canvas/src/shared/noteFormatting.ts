@@ -995,6 +995,8 @@ export const MAX_LIST_NESTING_DEPTH = 6;
 const MAX_ORDERED_LIST_START = 1_000_000;
 const LIST_ORDERED_MARKER_RE = /^(\d+)[.)][ \t]/;
 const LIST_BULLET_MARKER_RE = /^[-*•][ \t]/;
+const LIST_ORDERED_LINE_RE = /^(\d+)[.)](?:[ \t]|$)/;
+const LIST_BULLET_LINE_RE = /^[-*•](?:[ \t]|$)/;
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 const MARKDOWN_LINK_SAFE_RE =
   /\[([^[\]\n]+)\]\(([^()\s\n]+(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g;
@@ -1019,7 +1021,7 @@ function parseListLineMarker(trimmed: string): {
   num: number | null;
   text: string;
 } {
-  const orderedMatch = LIST_ORDERED_MARKER_RE.exec(trimmed);
+  const orderedMatch = LIST_ORDERED_LINE_RE.exec(trimmed);
   if (orderedMatch) {
     const num = Number(orderedMatch[1]);
     if (Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START) {
@@ -1030,7 +1032,7 @@ function parseListLineMarker(trimmed: string): {
       };
     }
   }
-  const bulletMatch = LIST_BULLET_MARKER_RE.exec(trimmed);
+  const bulletMatch = LIST_BULLET_LINE_RE.exec(trimmed);
   if (bulletMatch) {
     return {
       kind: 'bullet',
@@ -1162,7 +1164,7 @@ export function resolveOrderedListStart(
 }
 
 const COLORED_HIGHLIGHT_EXPORT_RE =
-  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
+  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
 
 function normalizeHighlightsForExport(text: string): string {
   return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');

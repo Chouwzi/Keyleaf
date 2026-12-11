@@ -894,4 +894,40 @@ describe('Additive HostLink/HostRuntime methods (createBlankLecture, importAudio
     expect(bulTree.items[0]?.children[0]?.items[0]?.text).toBe('Child');
     expect(qaSegs.some((s) => s.kind === 'heading' && s.rawText === 'Heading')).toBe(true);
   });
+
+  it('DR3-01/02: parses empty parent list markers without literalizing them, keeps QA prose strict, and runs COLORED_HIGHLIGHT_EXPORT_RE in O(n)', () => {
+    // 1. Empty parent list items with nested child lists preserve empty text & explicitStart
+    const emptyBullet = parseMarkdownListTree('- \n  - Child bullet', 'bullet');
+    expect(emptyBullet.items).toEqual([
+      {
+        text: '',
+        children: [{ kind: 'bullet', explicitStart: null, items: [{ text: 'Child bullet', children: [] }] }],
+      },
+    ]);
+
+    const emptyOrdered = parseMarkdownListTree('5. \n  - Child under 5\n6. Next item', 'numbered');
+    expect(emptyOrdered.explicitStart).toBe(5);
+    expect(emptyOrdered.items[0]?.text).toBe('');
+    expect(emptyOrdered.items[0]?.children[0]?.items[0]?.text).toBe('Child under 5');
+    expect(emptyOrdered.items[1]?.text).toBe('Next item');
+
+    // Non-marker lines like dividers or decimals stay literal text
+    expect(parseMarkdownListTree('---', 'bullet').items[0]?.text).toBe('---');
+    expect(parseMarkdownListTree('-1', 'bullet').items[0]?.text).toBe('-1');
+    expect(parseMarkdownListTree('3.14', 'numbered').items[0]?.text).toBe('3.14');
+
+    // Q&A boundary detection stays strict: bare "-" or "5." prose lines do NOT start lists
+    const qaProse = parseFormattedAnswerSegments('Intro\n\n-\n\n5.');
+    expect(qaProse.every((s) => s.kind === 'paragraph')).toBe(true);
+
+    // 2. COLORED_HIGHLIGHT_EXPORT_RE stays O(n) on unclosed ==[blue](# repeats and preserves "=" in URLs
+    const start = performance.now();
+    const unclosed = stripHeadingMarkdown('==[blue](#'.repeat(20_000));
+    const elapsed = performance.now() - start;
+    expect(elapsed, `COLORED_HIGHLIGHT_EXPORT_RE took ${elapsed.toFixed(2)}ms`).toBeLessThan(30);
+    expect(unclosed.length).toBeGreaterThan(0);
+
+    expect(stripHeadingMarkdown('==[blue](https://example.com/q?a=1&b=2)==')).toBe('blue');
+    expect(stripHeadingMarkdown('==[blue](n log n)==')).toBe('(n log n)');
+  });
 });

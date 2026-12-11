@@ -11,12 +11,12 @@ import { normalizeHighlightColor, type HighlightColor } from '../extensions/High
 import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 
 const HIGHLIGHT_COLOR_PREFIX_RE =
-  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
+  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([\s\S]+)$/;
 
 const MAX_INLINE_NESTING_DEPTH = 6;
 
@@ -845,6 +845,20 @@ export function findPrecedingBlockId(
   return { found: false, prevBlockId: null };
 }
 
+function findSortKeyInsertPos(doc: ProseMirrorNode, sortKey: string): number | null {
+  if (!sortKey) return null;
+  let offset = 0;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    const childSortKey = String(child.attrs.sortKey ?? '');
+    if (childSortKey.length > 0 && sortKey < childSortKey) {
+      return offset;
+    }
+    offset += child.nodeSize;
+  }
+  return null;
+}
+
 export function insertBlockIntoEditor(
   editor: Editor,
   block: NoteBlock,
@@ -873,13 +887,17 @@ export function insertBlockIntoEditor(
     return true;
   }
 
-  let insertPos =
-    afterBlockId == null && options?.prependIfNull ? 0 : editor.state.doc.content.size;
+  let insertPos: number | null = null;
   if (afterBlockId) {
-    const anchor = findBlockRange(editor.state.doc, afterBlockId);
+    const anchor = findBlockRange(doc, afterBlockId);
     if (anchor) {
       insertPos = anchor.end;
     }
+  } else if (afterBlockId == null && options?.prependIfNull) {
+    insertPos = 0;
+  }
+  if (insertPos === null) {
+    insertPos = findSortKeyInsertPos(doc, block.sortKey) ?? doc.content.size;
   }
 
   const tr = editor.state.tr.insert(insertPos, pmNode)
