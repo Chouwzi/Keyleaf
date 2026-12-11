@@ -1278,14 +1278,18 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
         try bindInt64(db, prefsStmt, index: 8, value: defaults.saveLocalAudioBackup ? 1 : 0)
         try stepDone(db, prefsStmt)
 
-        try execUnlocked(
+        let endpointStmt = try prepare(
             db,
             sql: """
             INSERT OR IGNORE INTO endpoint_config (
                 id, theme, base_url, live_model, consolidator_model, cf_access_client_id
-            ) VALUES (1, 'light', '', '', '', '');
+            ) VALUES (1, 'light', '', ?1, ?2, '');
             """
         )
+        defer { sqlite3_finalize(endpointStmt) }
+        try bindText(db, endpointStmt, index: 1, value: EndpointConfig.defaultModel)
+        try bindText(db, endpointStmt, index: 2, value: EndpointConfig.defaultModel)
+        try stepDone(db, endpointStmt)
     }
 
     private func inTransaction<T>(_ db: OpaquePointer, _ body: () throws -> T) throws -> T {

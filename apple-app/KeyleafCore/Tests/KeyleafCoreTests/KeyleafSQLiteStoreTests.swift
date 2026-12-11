@@ -268,6 +268,12 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         let initialPrefs = try store.getPreferences()
         XCTAssertEqual(initialPrefs, .defaultValue)
 
+        let (initialTheme, initialEndpoint) = try store.getThemeAndEndpoint()
+        XCTAssertEqual(initialTheme, .light)
+        XCTAssertEqual(initialEndpoint, .defaultValue)
+        XCTAssertEqual(initialEndpoint.liveModel, "gemini-flash-lite-latest")
+        XCTAssertEqual(initialEndpoint.consolidatorModel, "gemini-flash-lite-latest")
+
         let updatedPrefs = try store.updatePreferences(
             StudioPreferencesPatch(
                 summaryStyle: .study,

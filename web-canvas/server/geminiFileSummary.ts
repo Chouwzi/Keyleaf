@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSummary, type FileSummary } from '../src/shared/fileSummary.ts';
 
 const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-const SUMMARY_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
+const SUMMARY_MODELS = ['gemini-flash-lite-latest', 'gemini-3.8-flash'] as const;
 const TRANSIENT_STATUSES = [500, 502, 503, 504];
 const SHORT_COOLDOWN_MS = 60_000;
 

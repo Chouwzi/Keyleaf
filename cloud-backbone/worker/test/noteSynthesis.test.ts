@@ -120,6 +120,7 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
 
   test('routes audio/ogg natively to Gemini (zero transcode) and excludes user_locked blocks from AI mutations', async () => {
     let transcoderCalled = false;
+    let observedUrl = '';
     let observedMime = '';
     let observedRedirect: RequestRedirect | undefined;
 
@@ -129,7 +130,8 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
         transcoderCalled = true;
         return buildMinimalWavFixture();
       },
-      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        observedUrl = String(input);
         observedRedirect = init?.redirect;
         const payload = JSON.parse(String(init?.body)) as {
           contents: Array<{ parts: Array<{ inline_data?: { mime_type: string } }> }>;
@@ -191,6 +193,9 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
     });
 
     expect(transcoderCalled).toBe(false);
+    expect(observedUrl).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
+    );
     expect(observedMime).toBe('audio/ogg');
     expect(observedRedirect).toBe('error');
     expect(result.audioDeliveryMode).toBe('ogg_passthrough');

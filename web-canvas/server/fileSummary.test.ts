@@ -229,7 +229,7 @@ describe('file summary middleware', () => {
     expect(new Headers(request?.headers).get('x-goog-api-key')).toBe('test-key');
     expect(request?.redirect).toBe('error');
     expect(JSON.parse(String(request?.body))).toMatchObject({
-      model: 'gemini-3.5-flash-lite',
+      model: 'gemini-flash-lite-latest',
       store: false,
       input: [expect.objectContaining({ type: 'text' }), { type, mime_type: mime, data: 'AQID' }],
     });
@@ -264,7 +264,7 @@ describe('file summary middleware', () => {
       ]);
     }
     const requests = upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-    expect(requests.map(({ model }) => model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.8-flash']);
+    expect(requests.map(({ model }) => model)).toEqual(['gemini-flash-lite-latest', 'gemini-3.8-flash', 'gemini-3.8-flash']);
     expect(requests[0].input).toEqual(requests[1].input);
   });
 

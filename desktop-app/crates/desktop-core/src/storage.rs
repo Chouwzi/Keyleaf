@@ -9,9 +9,10 @@ use thiserror::Error;
 
 use crate::fractional_index::FractionalIndex;
 use crate::host_link::{
-    AppTheme, BlockDelta, BlockStatus, BlockType, CalloutKind, CapturePace, Course, EndpointConfig,
-    EndpointConfigPatch, FinalReviewDepth, HostDomain, HostLinkError, Lecture, LectureStatus,
-    NoteBlock, NoteSummaryStyle, SearchHit, StudioPreferences, StudioPreferencesPatch,
+    AppTheme, BlockDelta, BlockStatus, BlockType, CalloutKind, CapturePace, Course,
+    DEFAULT_AI_MODEL, EndpointConfig, EndpointConfigPatch, FinalReviewDepth, HostDomain,
+    HostLinkError, Lecture, LectureStatus, NoteBlock, NoteSummaryStyle, SearchHit,
+    StudioPreferences, StudioPreferencesPatch,
 };
 
 #[derive(Debug, Error)]
@@ -289,9 +290,9 @@ impl StorageSyncEngine {
             r#"
             INSERT OR IGNORE INTO endpoint_config (
                 id, theme, base_url, live_model, consolidator_model, cf_access_client_id
-            ) VALUES (1, 'light', '', '', '', '')
+            ) VALUES (1, 'light', '', ?1, ?2, '')
             "#,
-            [],
+            params![DEFAULT_AI_MODEL, DEFAULT_AI_MODEL],
         )?;
 
         Ok(())
@@ -1851,5 +1852,16 @@ mod tests {
             )
             .expect("local insert succeeds after rejected poison deltas");
         assert_eq!(created.sort_key, "V");
+    }
+
+    #[test]
+    fn fresh_database_seeds_default_gemini_flash_lite_model() {
+        let engine = StorageSyncEngine::open_in_memory().expect("open in-memory db");
+        let (theme, endpoint) = engine.get_theme_and_endpoint().expect("get endpoint");
+        assert_eq!(theme, AppTheme::Light);
+        assert_eq!(endpoint, EndpointConfig::default());
+        assert_eq!(endpoint.live_model, "gemini-flash-lite-latest");
+        assert_eq!(endpoint.consolidator_model, "gemini-flash-lite-latest");
+        assert_eq!(endpoint.base_url, "");
     }
 }
