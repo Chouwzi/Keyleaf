@@ -6,12 +6,17 @@ import type {
   HostErrorCode,
   StudioPreferences,
 } from '../hostLink';
+import { DEFAULT_AI_MODEL } from '../types';
 
 const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+export const CLOUD_MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const MIN_OGG_PAGE_HEADER_BYTES = 28;
+const MIN_WAV_HEADER_BYTES = 44;
 const DEFAULT_MAX_AUDIO_BYTES = 50 * 1024 * 1024; // 50 MiB matching cloud-backbone r2Audio.ts
 export const DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB raw -> < 8 MiB Base64/JSON Worker cap
 const DEFAULT_MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded JSON response cap
+const MAX_MODEL_CATALOG_RESPONSE_BYTES = 256 * 1024; // 256 KiB bounded model catalog cap
+const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024; // 64 KiB bounded health response cap
 const MAX_PUSH_BATCH_SIZE = 100;
 const MAX_PULL_LIMIT = 500;
 const RESERVED_REBALANCE_OP_PREFIX = 'rebalance:';
@@ -27,25 +32,186 @@ const VALID_CLIENT_SYNC_OP_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const;
+const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
+const WAVE_MAGIC = [0x57, 0x41, 0x56, 0x45] as const;
 
-const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set([
+const BLOCKED_METADATA_HOSTNAMES: ReadonlySet<string> = new Set([
   'metadata',
   'metadata.google.internal',
   'metadata.goog',
   'instance-data',
   'instance-data.ec2.internal',
-  '169.254.169.254',
-  '169.254.170.2',
-  '100.100.100.200',
-  '192.0.0.192',
 ]);
+
+export function stripTrailingChar(value: string, charCode: number): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function normalizeHostForChecks(rawHostname: string): string {
+  let host = rawHostname.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  return stripTrailingChar(host, 0x2e);
+}
+
+function parseIpv4Octets(host: string): readonly [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number.parseInt(part, 10);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  if (a === 192 && b === 0 && c === 0 && d === 192) return true;
+  return false;
+}
+
+function parseIpv6SegmentList(segmentText: string): number[] | null {
+  if (!segmentText) return [];
+  const rawParts = segmentText.split(':');
+  const groups: number[] = [];
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const part = rawParts[i]!;
+    if (i === rawParts.length - 1 && part.includes('.')) {
+      const octets = parseIpv4Octets(part);
+      if (!octets) return null;
+      groups.push(((octets[0] << 8) | octets[1]) >>> 0, ((octets[2] << 8) | octets[3]) >>> 0);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    groups.push(Number.parseInt(part, 16));
+  }
+  return groups;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  const doubleColonIdx = host.indexOf('::');
+  if (doubleColonIdx !== -1 && host.indexOf('::', doubleColonIdx + 2) !== -1) {
+    return null;
+  }
+  if (doubleColonIdx === -1) {
+    const groups = parseIpv6SegmentList(host);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseIpv6SegmentList(host.slice(0, doubleColonIdx));
+  const right = parseIpv6SegmentList(host.slice(doubleColonIdx + 2));
+  if (!left || !right || left.length + right.length >= 8) {
+    return null;
+  }
+  const zeroFillCount = 8 - left.length - right.length;
+  return [...left, ...new Array<number>(zeroFillCount).fill(0), ...right];
+}
+
+function isBlockedIpv6Groups(g: readonly number[]): boolean {
+  const isAllZero = g.every((word) => word === 0);
+  if (isAllZero) return true;
+  // RFC 4291 link-local fe80::/10 (fe80..febf) and deprecated site-local fec0::/10
+  if ((g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xffc0) === 0xfec0) return true;
+  // AWS IPv6 IMDSv2 (fd00:ec2::254)
+  if (
+    g[0] === 0xfd00 &&
+    g[1] === 0x0ec2 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0 &&
+    g[5] === 0 &&
+    g[6] === 0 &&
+    g[7] === 0x0254
+  ) {
+    return true;
+  }
+  // NAT64 well-known / local-use prefix (64:ff9b::)
+  if (g[0] === 0x0064 && g[1] === 0xff9b) return true;
+  // 6to4 prefix (2002::/16) carrying embedded IPv4 in groups 1..2
+  if (g[0] === 0x2002) {
+    const w1 = g[1]!;
+    const w2 = g[2]!;
+    if (isBlockedIpv4Octets(w1 >> 8, w1 & 0xff, w2 >> 8, w2 & 0xff)) return true;
+  }
+  // IPv4-mapped (::ffff:w:x), IPv4-translated (::ffff:0:w:x), IPv4-compatible (::w:x)
+  const leadingFourZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0;
+  const isIpv4Mapped = leadingFourZero && g[4] === 0 && g[5] === 0xffff;
+  const isIpv4Translated = leadingFourZero && g[4] === 0xffff && g[5] === 0;
+  const isIpv4Compatible =
+    leadingFourZero && g[4] === 0 && g[5] === 0 && (g[6] !== 0 || g[7]! > 1);
+  if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible) {
+    const hi = g[6]!;
+    const lo = g[7]!;
+    if (isBlockedIpv4Octets(hi >> 8, hi & 0xff, lo >> 8, lo & 0xff)) return true;
+  }
+  return false;
+}
+
+export function isBlockedMetadataHost(rawHostname: string): boolean {
+  const host = normalizeHostForChecks(rawHostname);
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTNAMES.has(host)) return true;
+  if (host.endsWith('.metadata.google.internal') || host.endsWith('.metadata.goog')) return true;
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return isBlockedIpv4Octets(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+  const ipv6 = parseIpv6Groups(host);
+  if (ipv6) {
+    return isBlockedIpv6Groups(ipv6);
+  }
+  return false;
+}
+
+export function isLoopbackHost(rawHostname: string): boolean {
+  const host = normalizeHostForChecks(rawHostname);
+  if (host === 'localhost') return true;
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4 && ipv4[0] === 127) return true;
+  const ipv6 = parseIpv6Groups(host);
+  if (
+    ipv6 &&
+    ipv6[0] === 0 &&
+    ipv6[1] === 0 &&
+    ipv6[2] === 0 &&
+    ipv6[3] === 0 &&
+    ipv6[4] === 0 &&
+    ipv6[5] === 0 &&
+    ipv6[6] === 0 &&
+    ipv6[7] === 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isStrictCloudLoopbackHost(host: string): boolean {
+  if (host === 'localhost') return true;
+  const ipv4 = parseIpv4Octets(host);
+  return ipv4 !== null && ipv4[0] === 127 && ipv4[1] === 0 && ipv4[2] === 0 && ipv4[3] === 1;
+}
 
 export const CLOUD_SYNC_USER_MESSAGES = {
   AUTH_REQUIRED: 'Please sign in again to continue.',
   FORBIDDEN: 'You do not have access to this lecture.',
+  USER_SUSPENDED: 'This account is currently paused. Contact support for help.',
   CONFLICT_USER_LOCKED: 'This note was edited by you and was kept unchanged.',
   CONFLICT_STALE: 'A newer version of this note is already saved. Please refresh and try again.',
   NOT_FOUND: 'The requested item was not found.',
+  MODEL_NOT_ALLOWED: 'Selected note mode was not found on the server.',
+  RATE_LIMITED: 'Server is busy right now. Please try again shortly.',
+  QUOTA_EXCEEDED: 'Usage limit reached for this note mode. Switch modes or try again later.',
   INVALID_AUDIO: 'This recording file could not be read. Please record again.',
   AUDIO_TOO_LARGE: 'This recording is too large to upload.',
   AUDIO_RANGE_INVALID: 'The requested audio position is outside this recording.',
@@ -59,9 +225,13 @@ export const CLOUD_SYNC_USER_MESSAGES = {
 export type CloudSyncErrorReason =
   | 'AUTH_REQUIRED'
   | 'FORBIDDEN'
+  | 'USER_SUSPENDED'
   | 'USER_LOCKED'
   | 'CONFLICT'
   | 'NOT_FOUND'
+  | 'MODEL_NOT_ALLOWED'
+  | 'RATE_LIMITED'
+  | 'QUOTA_EXCEEDED'
   | 'INVALID_AUDIO'
   | 'AUDIO_TOO_LARGE'
   | 'AUDIO_RANGE_INVALID'
@@ -235,6 +405,42 @@ export interface CloudAudioDownloadResult {
   etag: string | null;
 }
 
+export type CloudModelRole = 'fast' | 'deep';
+export type CloudModelTier = 'fast' | 'balanced' | 'deep';
+
+export interface CloudServerModel {
+  id: string;
+  displayName: string;
+  provider: string;
+  tier: CloudModelTier;
+  roles: CloudModelRole[];
+  supportsAudio: boolean;
+  supportsNativeOgg: boolean;
+  supportsStreaming: boolean;
+  priority: number;
+  description?: string;
+  isDefaultFast: boolean;
+  isDefaultDeep: boolean;
+}
+
+export interface CloudModelCatalog {
+  catalogVersion: number;
+  updatedAt: number;
+  defaultFastModel: string;
+  defaultDeepModel: string;
+  models: CloudServerModel[];
+  authenticated?: boolean;
+  serverModeAvailable?: boolean;
+  byokAllowed?: boolean;
+}
+
+export interface CloudHealthResult {
+  ok: boolean;
+  latencyMs: number;
+  service: string;
+  version: string;
+}
+
 export type CloudSynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
 export type CloudSynthesisProvider =
   | 'gemini'
@@ -260,6 +466,8 @@ export interface CloudSynthesisRequest {
   model?: string;
   /** Optional raw Ogg/Opus bytes (validated as OggS and encoded as audioOggBase64). */
   audioOggBytes?: Uint8Array;
+  /** Optional raw PCM16 WAV bytes (validated as RIFF....WAVE and encoded as audioWavBase64). */
+  audioWavBytes?: Uint8Array;
   transcriptHint?: string;
   fullTranscript?: string;
   question?: string;
@@ -302,7 +510,7 @@ export interface CloudSynthesisResult {
   lectureId: string;
   provider: CloudSynthesisProvider;
   model: string;
-  audioDeliveryMode: 'ogg_passthrough' | 'wav_transcode' | 'text_only';
+  audioDeliveryMode: 'ogg_passthrough' | 'wav_passthrough' | 'wav_transcode' | 'text_only';
   verbatimTranscript: string;
   answerMd: string | null;
   citations: CloudSynthesisCitation[];
@@ -372,24 +580,8 @@ export function validateCloudBaseUrl(rawUrl: string): string {
     });
   }
 
-  const host = parsed.hostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '');
-  if (
-    !host ||
-    host === '0.0.0.0' ||
-    host === '::' ||
-    BLOCKED_METADATA_HOSTS.has(host) ||
-    host.endsWith('.metadata.google.internal') ||
-    host.endsWith('.metadata.goog') ||
-    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
-    host === 'fd00:ec2::254' ||
-    host.startsWith('fe80:') ||
-    host.startsWith('64:ff9b:') ||
-    host.includes('169.254.') ||
-    host.includes('a9fe:')
-  ) {
+  const host = normalizeHostForChecks(parsed.hostname);
+  if (isBlockedMetadataHost(host)) {
     throw new CloudSyncError({
       status: 400,
       hostErrorCode: 'VALIDATION_ERROR',
@@ -399,8 +591,7 @@ export function validateCloudBaseUrl(rawUrl: string): string {
   }
 
   const isHttps = parsed.protocol === 'https:';
-  const isStrictLoopbackHttp =
-    parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost');
+  const isStrictLoopbackHttp = parsed.protocol === 'http:' && isStrictCloudLoopbackHost(host);
 
   if (!isHttps && !isStrictLoopbackHttp) {
     throw new CloudSyncError({
@@ -412,7 +603,7 @@ export function validateCloudBaseUrl(rawUrl: string): string {
   }
 
   // Normalize without trailing slash
-  const basePath = parsed.pathname.replace(/\/+$/, '');
+  const basePath = stripTrailingChar(parsed.pathname, 0x2f);
   return `${parsed.origin}${basePath}`;
 }
 
@@ -427,6 +618,183 @@ export function isValidOggSBlob(bytes: Uint8Array): boolean {
   if (bytes[4] !== 0x00) return false;
   const pageSegments = bytes[26]!;
   return bytes.byteLength >= 27 + pageSegments;
+}
+
+export function isValidWavBlob(bytes: Uint8Array): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < MIN_WAV_HEADER_BYTES) {
+    return false;
+  }
+  for (let i = 0; i < RIFF_MAGIC.length; i += 1) {
+    if (bytes[i] !== RIFF_MAGIC[i]) return false;
+  }
+  for (let i = 0; i < WAVE_MAGIC.length; i += 1) {
+    if (bytes[8 + i] !== WAVE_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+function nowMonotonicMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+function normalizeModelTier(raw: unknown): CloudModelTier {
+  if (raw === 'fast' || raw === 'balanced' || raw === 'deep') {
+    return raw;
+  }
+  return 'fast';
+}
+
+function normalizeModelRoles(
+  raw: unknown,
+  tier: CloudModelTier,
+  supportsAudio: boolean,
+  isDefaultFast: boolean,
+): CloudModelRole[] {
+  const valid: CloudModelRole[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if ((item === 'fast' || item === 'deep') && !valid.includes(item)) {
+        valid.push(item);
+      }
+    }
+  }
+  if (valid.length > 0) return valid;
+  const derived: CloudModelRole[] = [];
+  if (supportsAudio || tier === 'fast' || isDefaultFast) {
+    derived.push('fast');
+  }
+  derived.push('deep');
+  return derived;
+}
+
+function sanitizeModelCatalogResponse(raw: unknown): CloudModelCatalog {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CloudSyncError({
+      status: 502,
+      hostErrorCode: 'INTERNAL_ERROR',
+      reason: 'INTERNAL_ERROR',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+    });
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawModels = Array.isArray(obj['models']) ? obj['models'] : [];
+  const models: CloudServerModel[] = [];
+  const seenIds = new Set<string>();
+
+  for (const entry of rawModels) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (rec['enabled'] === false) continue;
+    const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+    const displayName = typeof rec['displayName'] === 'string' ? rec['displayName'].trim() : '';
+    if (!id || !CLOUD_MODEL_ID_REGEX.test(id) || !displayName || seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+    const provider =
+      typeof rec['provider'] === 'string' && rec['provider'].trim().length > 0
+        ? rec['provider'].trim().toLowerCase()
+        : 'gemini';
+    const tier = normalizeModelTier(rec['tier']);
+    const supportsAudio = typeof rec['supportsAudio'] === 'boolean' ? rec['supportsAudio'] : true;
+    const supportsNativeOgg =
+      typeof rec['supportsNativeOgg'] === 'boolean' ? rec['supportsNativeOgg'] : supportsAudio;
+    const supportsStreaming =
+      typeof rec['supportsStreaming'] === 'boolean' ? rec['supportsStreaming'] : true;
+    const priority =
+      typeof rec['priority'] === 'number' && Number.isFinite(rec['priority'])
+        ? Math.trunc(rec['priority'])
+        : 100;
+    const description =
+      typeof rec['description'] === 'string' && rec['description'].trim().length > 0
+        ? rec['description'].trim()
+        : undefined;
+    const isDefaultFast = rec['isDefaultFast'] === true;
+    const isDefaultDeep = rec['isDefaultDeep'] === true;
+    const roles = normalizeModelRoles(rec['roles'], tier, supportsAudio, isDefaultFast);
+
+    models.push({
+      id,
+      displayName,
+      provider,
+      tier,
+      roles,
+      supportsAudio,
+      supportsNativeOgg,
+      supportsStreaming,
+      priority,
+      ...(description !== undefined ? { description } : {}),
+      isDefaultFast,
+      isDefaultDeep,
+    });
+  }
+
+  models.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.id.localeCompare(b.id)));
+
+  const rawDefaultFast =
+    typeof obj['defaultFastModel'] === 'string'
+      ? obj['defaultFastModel'].trim()
+      : typeof obj['defaultFastModelId'] === 'string'
+        ? obj['defaultFastModelId'].trim()
+        : '';
+  const rawDefaultDeep =
+    typeof obj['defaultDeepModel'] === 'string'
+      ? obj['defaultDeepModel'].trim()
+      : typeof obj['defaultDeepModelId'] === 'string'
+        ? obj['defaultDeepModelId'].trim()
+        : '';
+
+  const fallbackFast =
+    models.find((m) => m.isDefaultFast)?.id ??
+    models.find((m) => m.roles.includes('fast') && m.supportsAudio)?.id ??
+    models[0]?.id ??
+    DEFAULT_AI_MODEL;
+  const fallbackDeep =
+    models.find((m) => m.isDefaultDeep)?.id ??
+    models.find((m) => m.roles.includes('deep'))?.id ??
+    models[0]?.id ??
+    DEFAULT_AI_MODEL;
+
+  const defaultFastModel =
+    rawDefaultFast && CLOUD_MODEL_ID_REGEX.test(rawDefaultFast) && (models.length === 0 || seenIds.has(rawDefaultFast))
+      ? rawDefaultFast
+      : fallbackFast;
+  const defaultDeepModel =
+    rawDefaultDeep && CLOUD_MODEL_ID_REGEX.test(rawDefaultDeep) && (models.length === 0 || seenIds.has(rawDefaultDeep))
+      ? rawDefaultDeep
+      : fallbackDeep;
+
+  for (const m of models) {
+    m.isDefaultFast = m.id === defaultFastModel;
+    m.isDefaultDeep = m.id === defaultDeepModel;
+  }
+
+  const catalogVersion =
+    typeof obj['catalogVersion'] === 'number' &&
+    Number.isSafeInteger(obj['catalogVersion']) &&
+    obj['catalogVersion'] >= 0
+      ? obj['catalogVersion']
+      : 1;
+  const updatedAt =
+    typeof obj['updatedAt'] === 'number' && Number.isFinite(obj['updatedAt']) && obj['updatedAt'] >= 0
+      ? Math.trunc(obj['updatedAt'])
+      : 0;
+
+  return {
+    catalogVersion,
+    updatedAt,
+    defaultFastModel,
+    defaultDeepModel,
+    models,
+    ...(typeof obj['authenticated'] === 'boolean' ? { authenticated: obj['authenticated'] } : {}),
+    ...(typeof obj['serverModeAvailable'] === 'boolean'
+      ? { serverModeAvailable: obj['serverModeAvailable'] }
+      : {}),
+    ...(typeof obj['byokAllowed'] === 'boolean' ? { byokAllowed: obj['byokAllowed'] } : {}),
+  };
 }
 
 function assertValidLectureId(lectureId: string): string {
@@ -637,6 +1005,72 @@ export class CloudSyncClient {
       typeof rawSynthesisCap === 'number' && Number.isFinite(rawSynthesisCap) && rawSynthesisCap > 0
         ? Math.min(this.maxAudioBytes, Math.trunc(rawSynthesisCap))
         : Math.min(this.maxAudioBytes, DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES);
+  }
+
+  hasAuthConfigured(): boolean {
+    return Boolean(this.getAuthToken || this.useCookieAuth);
+  }
+
+  async canAuthenticate(): Promise<boolean> {
+    try {
+      await this.resolveAuthHeader(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async checkHealth(signal?: AbortSignal): Promise<CloudHealthResult> {
+    const startMs = nowMonotonicMs();
+    let response: Response;
+    try {
+      response = await this.fetchFn(`${this.baseUrl}/v1/health`, {
+        method: 'GET',
+        headers: new Headers({ Accept: 'application/json' }),
+        cache: 'no-store',
+        redirect: 'error',
+        credentials: 'omit',
+        signal,
+      });
+    } catch {
+      throw new CloudSyncError({
+        status: 0,
+        hostErrorCode: 'NETWORK_ERROR',
+        reason: 'NETWORK_UNAVAILABLE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.NETWORK_UNAVAILABLE,
+      });
+    }
+
+    if (!response.ok) {
+      throw await this.mapHttpErrorResponse(response);
+    }
+
+    const parsed = await this.parseJsonResponse<{
+      ok?: unknown;
+      service?: unknown;
+      version?: unknown;
+    }>(response, MAX_HEALTH_RESPONSE_BYTES);
+    const latencyMs = Math.max(0, Math.round(nowMonotonicMs() - startMs));
+    return {
+      ok: parsed.ok === true,
+      latencyMs,
+      service: typeof parsed.service === 'string' ? parsed.service : '',
+      version: typeof parsed.version === 'string' ? parsed.version : '',
+    };
+  }
+
+  async listServerModels(signal?: AbortSignal): Promise<CloudModelCatalog> {
+    const res = await this.fetchWithAuth(
+      '/v1/models',
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal,
+      },
+      false,
+    );
+    const parsed = await this.parseJsonResponse<unknown>(res, MAX_MODEL_CATALOG_RESPONSE_BYTES);
+    return sanitizeModelCatalogResponse(parsed);
   }
 
   async pushOps(ops: readonly CloudSyncOpInput[], signal?: AbortSignal): Promise<CloudPushOpsResponse> {
@@ -885,6 +1319,15 @@ export class CloudSyncClient {
       });
     }
 
+    if (request.audioOggBytes !== undefined && request.audioWavBytes !== undefined) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+
     let audioOggBase64: string | undefined;
     if (request.audioOggBytes !== undefined) {
       if (!isValidOggSBlob(request.audioOggBytes)) {
@@ -906,12 +1349,34 @@ export class CloudSyncClient {
       audioOggBase64 = encodeBytesToBase64(request.audioOggBytes);
     }
 
+    let audioWavBase64: string | undefined;
+    if (request.audioWavBytes !== undefined) {
+      if (!isValidWavBlob(request.audioWavBytes)) {
+        throw new CloudSyncError({
+          status: 400,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'INVALID_AUDIO',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO,
+        });
+      }
+      if (request.audioWavBytes.byteLength > this.maxSynthesisAudioBytes) {
+        throw new CloudSyncError({
+          status: 413,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'AUDIO_TOO_LARGE',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+        });
+      }
+      audioWavBase64 = encodeBytesToBase64(request.audioWavBytes);
+    }
+
     // Never forward upstreamUrl from the client (server pins upstream provider hosts).
     const payload = {
       lectureId: safeLectureId,
       provider: request.provider,
       model: request.model,
       audioOggBase64,
+      audioWavBase64,
       transcriptHint: request.transcriptHint,
       fullTranscript: request.fullTranscript,
       question: request.question,
@@ -929,7 +1394,7 @@ export class CloudSyncClient {
     return this.parseJsonResponse<CloudSynthesisResult>(res);
   }
 
-  private async resolveAuthHeader(): Promise<{
+  private async resolveAuthHeader(required: boolean): Promise<{
     authorization?: string;
     credentials: RequestCredentials;
   }> {
@@ -967,6 +1432,10 @@ export class CloudSyncClient {
       return { credentials: 'include' };
     }
 
+    if (!required) {
+      return { credentials: 'omit' };
+    }
+
     throw new CloudSyncError({
       status: 401,
       hostErrorCode: 'PERMISSION_DENIED',
@@ -975,7 +1444,7 @@ export class CloudSyncClient {
     });
   }
 
-  private async authorizedFetch(
+  private async fetchWithAuth(
     path: string,
     init: {
       method: 'GET' | 'POST' | 'PUT';
@@ -983,8 +1452,9 @@ export class CloudSyncClient {
       body?: BodyInit;
       signal?: AbortSignal;
     },
+    requireAuth: boolean,
   ): Promise<Response> {
-    const auth = await this.resolveAuthHeader();
+    const auth = await this.resolveAuthHeader(requireAuth);
     const headers = new Headers(init.headers);
     if (auth.authorization) {
       headers.set('Authorization', auth.authorization);
@@ -1017,10 +1487,25 @@ export class CloudSyncClient {
     return response;
   }
 
-  private async parseJsonResponse<T>(response: Response): Promise<T> {
+  private authorizedFetch(
+    path: string,
+    init: {
+      method: 'GET' | 'POST' | 'PUT';
+      headers?: Record<string, string>;
+      body?: BodyInit;
+      signal?: AbortSignal;
+    },
+  ): Promise<Response> {
+    return this.fetchWithAuth(path, init, true);
+  }
+
+  private async parseJsonResponse<T>(
+    response: Response,
+    maxBytes: number = DEFAULT_MAX_JSON_RESPONSE_BYTES,
+  ): Promise<T> {
     const bytes = await readResponseBytesLimited(
       response,
-      DEFAULT_MAX_JSON_RESPONSE_BYTES,
+      maxBytes,
       'INTERNAL_ERROR',
       CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
     );
@@ -1063,6 +1548,52 @@ export class CloudSyncClient {
       }
     } catch {
       // Never leak raw server error body into user copy
+    }
+
+    const hasCode = (targets: readonly string[]): boolean =>
+      remoteCodes.some((code) => targets.includes(code));
+
+    if (
+      hasCode([
+        'MODEL_NOT_FOUND',
+        'MODEL_DISABLED',
+        'MODEL_NOT_AVAILABLE',
+        'MODEL_NOT_ALLOWED',
+      ])
+    ) {
+      return new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'NOT_FOUND',
+        reason: 'MODEL_NOT_ALLOWED',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.MODEL_NOT_ALLOWED,
+      });
+    }
+
+    if (hasCode(['USER_SUSPENDED'])) {
+      return new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'PERMISSION_DENIED',
+        reason: 'USER_SUSPENDED',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.USER_SUSPENDED,
+      });
+    }
+
+    if (hasCode(['QUOTA_EXCEEDED'])) {
+      return new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'NETWORK_ERROR',
+        reason: 'QUOTA_EXCEEDED',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.QUOTA_EXCEEDED,
+      });
+    }
+
+    if (response.status === 429 || hasCode(['RATE_LIMITED'])) {
+      return new CloudSyncError({
+        status: response.status,
+        hostErrorCode: 'NETWORK_ERROR',
+        reason: 'RATE_LIMITED',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.RATE_LIMITED,
+      });
     }
 
     if (response.status === 409) {

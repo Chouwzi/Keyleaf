@@ -16,6 +16,7 @@ import {
   useOptionalHostRuntime,
   usePlaybackFacet,
   useVaultFacet,
+  type AiServiceMode,
   type AppSettings,
   type AppTheme,
   type AudioStatusPayload,
@@ -1374,6 +1375,45 @@ function WorkspaceShellInner() {
     [vault],
   );
 
+  const handleTestConnectionForMode = useCallback(
+    (candidate: AppSettings, serviceMode: AiServiceMode) => {
+      if (!runtime.testEndpointForMode) {
+        handleTestConnection(candidate);
+        return;
+      }
+      setTestConnectionResult(null);
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      void runtime
+        .testEndpointForMode(
+          writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+          serviceMode,
+        )
+        .then((health) => {
+          setTestConnectionResult(health);
+        })
+        .catch(() => {
+          setTestConnectionResult({
+            ok: false,
+            latencyMs: 0,
+            model: candidate.liveModel,
+            error: 'Could not reach server. Check the server address or Wi-Fi.',
+          });
+        });
+    },
+    [handleTestConnection, runtime],
+  );
+
+  const handleProbePersonalModels = useCallback(
+    (candidate: AppSettings, signal?: AbortSignal) => {
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      return runtime.probePersonalModels!(
+        writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+        signal,
+      );
+    },
+    [runtime],
+  );
+
   const handleVisualBlocksChange = useCallback((lectureId: string | null, hasBlocks: boolean) => {
     setEditorBlocksState((prev) => {
       if (prev.lectureId === lectureId && prev.hasBlocks === hasBlocks) {
@@ -2132,6 +2172,8 @@ function WorkspaceShellInner() {
       <SettingsDialog
         open={settingsOpen}
         settings={redactedSettings}
+        capabilities={capabilities}
+        hasCloudAuth={runtime.hasCloudAuth?.()}
         theme={vault.state.theme}
         permissions={capture.state.permissions}
         studioPreferences={preferences}
@@ -2141,6 +2183,12 @@ function WorkspaceShellInner() {
         onSave={handleSaveSettings}
         onSaveStudioPreferences={savePreferences}
         onTestConnection={handleTestConnection}
+        onTestConnectionForMode={
+          runtime.testEndpointForMode ? handleTestConnectionForMode : undefined
+        }
+        probePersonalModels={
+          runtime.probePersonalModels ? handleProbePersonalModels : undefined
+        }
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onRequestPermission={(kind) => void capture.requestPermissions(kind)}
         onOpenAccount={() => {
