@@ -309,21 +309,42 @@ function WorkspaceShellInner() {
   const deepLinkAppliedRef = useRef<boolean>(false);
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
+  const allNoteTaskSearchSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
   const pendingCaptureOpRef = useRef<'start' | 'resume' | null>(null);
 
   const refreshAllNoteTaskHits = useCallback(async () => {
-    const reply = await doc.searchTasks();
+    const requestId = ++allNoteTaskSearchSeqRef.current;
+    let reply: Awaited<ReturnType<typeof doc.searchTasks>>;
+    try {
+      reply = await doc.searchTasks();
+    } catch {
+      const current = requestId === allNoteTaskSearchSeqRef.current;
+      if (current) {
+        pushToast({ kind: 'error', title: 'Could not search for tasks' });
+      }
+      return { hits: [] as SearchHit[], ok: false, current };
+    }
     const hits = reply.ok && Array.isArray(reply.data?.hits) ? reply.data.hits : [];
-    if (!reply.ok) pushToast({ kind: 'error', title: 'Could not search for tasks' });
-    setAllNoteTaskHits(hits);
-    return hits;
+    const current = requestId === allNoteTaskSearchSeqRef.current;
+    if (current) {
+      if (!reply.ok) pushToast({ kind: 'error', title: 'Could not search for tasks' });
+      else setAllNoteTaskHits(hits);
+    }
+    return { hits, ok: reply.ok, current };
   }, [doc.searchTasks, pushToast]);
 
+  const loadAllNoteTasks = useCallback(async () => {
+    const result = await refreshAllNoteTaskHits();
+    return result.current ? result.ok : true;
+  }, [refreshAllNoteTaskHits]);
+
   const handleRemoteTaskToggle = useCallback(async (hit: SearchHit, lineIndex: number) => {
-    const hits = await refreshAllNoteTaskHits();
+    const result = await refreshAllNoteTaskHits();
+    if (!result.ok || !result.current) return;
+    const hits = result.hits;
     const latest = hits.find(({ lectureId, blockId }) => lectureId === hit.lectureId && blockId === hit.blockId);
-    if (latest?.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
+    if (!latest || latest.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
       pushToast({ kind: 'info', title: 'This task changed. Check the updated list.' });
       return;
     }
@@ -1914,7 +1935,7 @@ function WorkspaceShellInner() {
                         remoteTaskHits={allNoteTaskHits}
                         activeLectureId={doc.state.activeLectureId}
                         hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
-                        onLoadAllNotes={refreshAllNoteTaskHits}
+                        onLoadAllNotes={loadAllNoteTasks}
                         onToggle={(block, lineIndex) => {
                           const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
                           if (contentMd !== null) void doc.editBlock({

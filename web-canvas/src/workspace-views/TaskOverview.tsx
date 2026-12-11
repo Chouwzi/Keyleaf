@@ -31,7 +31,7 @@ export function TaskOverview({
   remoteTaskHits: readonly SearchHit[];
   activeLectureId: string | null;
   hasOtherLectures: boolean;
-  onLoadAllNotes: () => Promise<unknown> | void;
+  onLoadAllNotes: () => Promise<boolean | void> | boolean | void;
   onToggle: (block: NoteBlock, lineIndex: number) => void;
   onToggleRemote: (hit: SearchHit, lineIndex: number) => Promise<void> | void;
 }) {
@@ -39,17 +39,26 @@ export function TaskOverview({
   const [showAllNotes, setShowAllNotes] = useState(false);
   const [allNotesLoading, setAllNotesLoading] = useState(false);
   const [allNotesLoaded, setAllNotesLoaded] = useState(false);
+  const [allNotesLoadFailed, setAllNotesLoadFailed] = useState(false);
   const [savingRemoteTask, setSavingRemoteTask] = useState(false);
   useEffect(() => {
     if (!showAllNotes) return;
     let active = true;
     setAllNotesLoading(true);
     setAllNotesLoaded(false);
-    void Promise.resolve(onLoadAllNotes()).finally(() => {
-      if (!active) return;
-      setAllNotesLoading(false);
-      setAllNotesLoaded(true);
-    });
+    setAllNotesLoadFailed(false);
+    void Promise.resolve(onLoadAllNotes())
+      .then((loaded) => {
+        if (active) setAllNotesLoadFailed(loaded === false);
+      })
+      .catch(() => {
+        if (active) setAllNotesLoadFailed(true);
+      })
+      .finally(() => {
+        if (!active) return;
+        setAllNotesLoading(false);
+        setAllNotesLoaded(true);
+      });
     return () => { active = false; };
   }, [activeLectureId, onLoadAllNotes, showAllNotes]);
   const tasks = [
@@ -95,12 +104,15 @@ export function TaskOverview({
       </li>)}
     </ul>
     {showAllNotes && allNotesLoading ? <p role="status" className="px-2 py-3 text-sm opacity-70">Searching other notes…</p> : null}
-    {!allNotesLoading && visibleTasks.length === 0 ? <p role="status" className="px-2 py-3 text-sm opacity-70">
+    {showAllNotes && !allNotesLoading && allNotesLoadFailed
+      ? <p role="status" className="px-2 py-3 text-sm opacity-70">Could not load tasks from other notes. Try again.</p>
+      : null}
+    {!allNotesLoading && !allNotesLoadFailed && visibleTasks.length === 0 ? <p role="status" className="px-2 py-3 text-sm opacity-70">
       {tasks.length > 0
-        ? 'No open tasks. Show completed tasks to review them.'
-        : showAllNotes && allNotesLoaded
-          ? 'No tasks found in other notes.'
-          : 'No tasks in this note. Search all notes to include tasks from other notes.'}
+          ? 'No open tasks. Show completed tasks to review them.'
+          : showAllNotes && allNotesLoaded
+            ? 'No tasks found in other notes.'
+            : 'No tasks in this note. Search all notes to include tasks from other notes.'}
     </p> : null}
   </section>;
 }

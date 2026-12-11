@@ -14,6 +14,7 @@ import {
   type HostToWebFrame,
   type IntentRequest,
   type NoteBlock,
+  type SearchHit,
 } from '../bridge-client';
 import { sanitizePlainError, SettingsDialog, WorkspaceShell } from './index';
 import {
@@ -84,6 +85,56 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
         dispatchEvent: vi.fn(),
       })),
     });
+  });
+
+  it('keeps the newest all-note task search result when requests resolve out of order', async () => {
+    const { el, link } = mountShell(true);
+    const pendingSearches: Extract<IntentRequest, { op: 'notebook.searchTasks' }>[] = [];
+    const send = link.send.bind(link);
+    link.send = (frame) => {
+      if (frame.op === 'notebook.searchTasks') pendingSearches.push(frame);
+      else send(frame);
+    };
+    const makeHit = (blockId: string, task: string): SearchHit => ({
+      blockId,
+      lectureId: `lecture-${blockId}`,
+      courseId: 'course-1',
+      lectureTitle: 'Previous lecture',
+      courseTitle: 'Course',
+      blockType: 'paragraph',
+      snippet: `- [ ] ${task}`,
+      audioStartMs: 0,
+      rank: 1,
+    });
+    let responseHits: SearchHit[] = [];
+    link.store.searchTasks = () => responseHits;
+    const clickButton = (label: string) => {
+      const button = [...el.querySelectorAll<HTMLButtonElement>('button')]
+        .find((candidate) => candidate.textContent?.trim() === label);
+      if (!button) throw new Error(`Missing button: ${label}`);
+      act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    };
+
+    clickButton('Search all notes');
+    clickButton('Current note only');
+    clickButton('Search all notes');
+    expect(pendingSearches).toHaveLength(2);
+
+    await act(async () => {
+      responseHits = [makeHit('newest', 'Newest result')];
+      send(pendingSearches[1]!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      responseHits = [makeHit('stale', 'Stale result')];
+      send(pendingSearches[0]!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Newest result');
+    expect(el.textContent).not.toContain('Stale result');
   });
 
   it('Flow A & B: launches into clean empty state, validates New Course, and starts lecture in <= 2 taps', () => {

@@ -18,6 +18,34 @@ afterEach(() => {
 });
 
 describe('TaskOverview', () => {
+  it('shows load errors instead of reporting an empty remote task list', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => root!.render(
+      <TaskOverview
+        blocks={[]}
+        remoteTaskHits={[]}
+        activeLectureId="lecture-current"
+        hasOtherLectures
+        onLoadAllNotes={async () => false}
+        onToggle={vi.fn()}
+        onToggleRemote={vi.fn()}
+      />,
+    ));
+
+    await act(async () => {
+      container!.querySelector('button[aria-pressed="false"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Could not load tasks from other notes.');
+    expect(container.textContent).not.toContain('No tasks found in other notes.');
+  });
+
   it('distinguishes selected scope controls and explains empty task states', async () => {
     const onLoadAllNotes = vi.fn(async () => undefined);
     container = document.createElement('div');
