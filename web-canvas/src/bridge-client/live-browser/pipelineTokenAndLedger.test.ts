@@ -1546,4 +1546,95 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
     expect(elapsed).toBeLessThan(30);
     expect(res[0]?.kind === 'append' && res[0].type).toBe('h1');
   });
+
+  it('DR4-M2 & DR4-L3: insert_after preserves monotonic sortKey under collided keys and filterCasSafeOps tracks same-batch retractions & empty tempIds', () => {
+    // 1. MEDIUM-2: insert_after on collided active sortKeys splices after the equal-sortKey tie group so live UI matches Cloud ORDER BY sort_key ASC
+    const collidedMid = [
+      makeBlock({ id: 'a1', sortKey: 'V', type: 'paragraph', contentMd: 'First', status: 'stable' }),
+      makeBlock({ id: 'b_dup1', sortKey: 'W', type: 'paragraph', contentMd: 'Dup 1', status: 'stable' }),
+      makeBlock({ id: 'b_dup2', sortKey: 'W', type: 'paragraph', contentMd: 'Dup 2', status: 'stable' }),
+      makeBlock({ id: 'c1', sortKey: 'X', type: 'paragraph', contentMd: 'Last', status: 'stable' }),
+    ];
+    const appliedMid = applySanitizedOpsToBlocks('lec_m2', collidedMid, 2, [
+      {
+        kind: 'insert_after',
+        afterBlockId: 'b_dup1',
+        type: 'paragraph',
+        contentMd: 'Inserted After Collided',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 1000,
+        status: 'stable',
+      },
+    ]);
+    for (let i = 1; i < appliedMid.blocks.length; i += 1) {
+      expect(appliedMid.blocks[i - 1]!.sortKey <= appliedMid.blocks[i]!.sortKey).toBe(true);
+    }
+    expect(appliedMid.blocks.map((b) => b.contentMd)).toEqual([
+      'First',
+      'Dup 1',
+      'Dup 2',
+      'Inserted After Collided',
+      'Last',
+    ]);
+    const midDelta = appliedMid.mutations[0];
+    expect(midDelta?.type === 'insert' && midDelta.afterBlockId).toBe('b_dup2');
+
+    // Tail collided group (no strictly greater neighbor) appends at end after b_dup2
+    const appliedTail = applySanitizedOpsToBlocks('lec_m2_tail', collidedMid.slice(0, 3), 2, [
+      {
+        kind: 'insert_after',
+        afterBlockId: 'b_dup1',
+        type: 'paragraph',
+        contentMd: 'Inserted At Tail',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 1000,
+        status: 'stable',
+      },
+    ]);
+    expect(appliedTail.blocks.map((b) => b.contentMd)).toEqual([
+      'First',
+      'Dup 1',
+      'Dup 2',
+      'Inserted At Tail',
+    ]);
+    const tailDelta = appliedTail.mutations[0];
+    expect(tailDelta?.type === 'insert' && tailDelta.afterBlockId).toBe('b_dup2');
+    expect(appliedTail.blocks[3]!.sortKey > 'W').toBe(true);
+
+    // 2. LOW-3: standalone filterCasSafeOps rejects same-batch post-retract anchors/targets and empty non-divider tempIds, while allowing divider tempIds
+    const b1 = makeBlock({ id: 'b1', sortKey: 'V', type: 'paragraph', contentMd: 'Draft 1', status: 'draft', revision: 1 });
+    const b2 = makeBlock({ id: 'b2', sortKey: 'W', type: 'paragraph', contentMd: 'Draft 2', status: 'draft', revision: 1 });
+    const mutable = new Map<string, number>([
+      ['b1', 1],
+      ['b2', 1],
+    ]);
+    const anchors = new Map<string, number>([
+      ['b1', 1],
+      ['b2', 1],
+    ]);
+    const safeOps = filterCasSafeOps(
+      [
+        { op: 'retract_block', targetId: 'b1', reason: 'stale' },
+        { op: 'insert_before', beforeId: 'b1', tempId: 't_post_retract', type: 'h2', contentMd: 'Zombie heading' },
+        { op: 'insert_after', afterId: 't_post_retract', type: 'paragraph', contentMd: 'Chained off zombie' },
+        { op: 'update_block', targetId: 'b1', type: 'paragraph', contentMd: 'Zombie update' },
+        { op: 'insert_after', afterId: 'b2', tempId: 't_empty', type: 'paragraph', contentMd: '   ' },
+        { op: 'insert_after', afterId: 't_empty', type: 'paragraph', contentMd: 'Chained off empty' },
+        { op: 'insert_after', afterId: 'b2', tempId: 't_div', type: 'divider', contentMd: '' },
+        { op: 'insert_after', afterId: 't_div', type: 'paragraph', contentMd: 'After divider' },
+      ],
+      mutable,
+      anchors,
+      [b1, b2],
+    );
+    expect(safeOps.map((o) => `${o.op}:${o.type ?? o.targetId}:${o.contentMd ?? ''}`)).toEqual([
+      'retract_block:b1:',
+      'insert_after:divider:',
+      'insert_after:paragraph:After divider',
+    ]);
+  });
 });

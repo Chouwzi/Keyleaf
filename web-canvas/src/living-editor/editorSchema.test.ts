@@ -7,6 +7,7 @@ import {
   deleteBlockFromEditor,
   DiffEngine,
   extractBlockContentMd,
+  findBlockRange,
   highlightCodeSync,
   insertBlockIntoEditor,
   noteBlocksToDoc,
@@ -1022,5 +1023,99 @@ describe('living-editor schema, KaTeX, Shiki, Telex, and DiffEngine', () => {
       { type: 'text', text: 'Line 2 ' },
       { type: 'text', text: 'boldCode', marks: [{ type: 'code' }, { type: 'bold' }] },
     ]);
+  });
+
+  it('DR4-M1 & DR4-L1: updateBlockInEditor preserves trailing spaces in lists & literal # in headings on exact echo, and literal \\(x\\) round-trips as plain text', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const bulletBlock = makeBlock({
+      id: 'ul_trailing',
+      sortKey: 'a1',
+      type: 'bullet',
+      contentMd: '- Hello',
+    });
+    const headingBlock = makeBlock({
+      id: 'h2_literal_hash',
+      sortKey: 'a2',
+      type: 'h2',
+      contentMd: 'Topic',
+    });
+    const literalLatexBlock = makeBlock({
+      id: 'p_literal_latex',
+      sortKey: 'a3',
+      type: 'paragraph',
+      contentMd: 'Plain text',
+    });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [bulletBlock, headingBlock, literalLatexBlock],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    // 1. MEDIUM-1: User types a trailing space in a list item; exact store echo must NOT replace doc or jump caret
+    const bulletRange = findBlockRange(editor.state.doc, bulletBlock.id)!;
+    const bulletTextEnd = bulletRange.pos + 3 + 'Hello'.length; // ul(1) + li(1) + p(1) + text
+    editor.commands.insertContentAt(bulletTextEnd, ' ');
+    editor.commands.setTextSelection(bulletTextEnd + 1);
+    const echoedListMd = extractBlockContentMd(editor.state.doc.child(0)).contentMd;
+    expect(echoedListMd).toBe('- Hello ');
+    const docAfterSpace = editor.state.doc;
+    const selAfterSpace = editor.state.selection.from;
+    expect(
+      updateBlockInEditor(editor, {
+        ...bulletBlock,
+        contentMd: echoedListMd,
+        status: 'user_locked',
+        revision: 2,
+      }),
+    ).toBe(true);
+    expect(editor.state.doc).toBe(docAfterSpace);
+    expect(editor.state.selection.from).toBe(selAfterSpace);
+
+    // 2. MEDIUM-1: User types literal leading '## ' inside a heading; exact store echo must NOT strip '#' or jump caret
+    const headingRange = findBlockRange(editor.state.doc, headingBlock.id)!;
+    editor.commands.insertContentAt(headingRange.pos + 1, '## ');
+    const caretAfterHash = headingRange.pos + 1 + 3;
+    editor.commands.setTextSelection(caretAfterHash);
+    const echoedHeadingMd = extractBlockContentMd(editor.state.doc.child(1)).contentMd;
+    expect(echoedHeadingMd).toBe('## Topic');
+    const docAfterHash = editor.state.doc;
+    expect(
+      updateBlockInEditor(editor, {
+        ...headingBlock,
+        contentMd: echoedHeadingMd,
+        status: 'user_locked',
+        revision: 2,
+      }),
+    ).toBe(true);
+    expect(editor.state.doc).toBe(docAfterHash);
+    expect(editor.state.selection.from).toBe(caretAfterHash);
+
+    // 3. LOW-1: User types literal \(x + 1\) in Edit mode; serializer escapes '\' so rehydration stays plain text (not inlineMath)
+    const paraRange = findBlockRange(editor.state.doc, literalLatexBlock.id)!;
+    editor.commands.insertContentAt(
+      { from: paraRange.pos + 1, to: paraRange.end - 1 },
+      'Use \\(x + 1\\) literally and keep C:\\Users\\name intact',
+    );
+    const serialized = extractBlockContentMd(editor.state.doc.child(2)).contentMd;
+    expect(serialized).toContain('&#92;');
+    const reparsed = parseInlineMarkdown(serialized);
+    expect(reparsed.some((n) => n.type === 'inlineMath')).toBe(false);
+    expect(reparsed.map((n) => n.text ?? '').join('')).toBe(
+      'Use \\(x + 1\\) literally and keep C:\\Users\\name intact',
+    );
+
+    // Benign backslash without math delimiters stays unescaped
+    editor.commands.insertContentAt(
+      {
+        from: findBlockRange(editor.state.doc, literalLatexBlock.id)!.pos + 1,
+        to: findBlockRange(editor.state.doc, literalLatexBlock.id)!.end - 1,
+      },
+      'Path C:\\Users\\name',
+    );
+    expect(extractBlockContentMd(editor.state.doc.child(2)).contentMd).toBe('Path C:\\Users\\name');
+
+    editor.destroy();
   });
 });

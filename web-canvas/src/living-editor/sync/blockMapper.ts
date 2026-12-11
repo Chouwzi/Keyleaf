@@ -733,7 +733,7 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
       const linkMark = child.marks.find((m) => m.type.name === 'link');
       if (hasCode) {
         text = `\`${text}\``;
-      } else if (/[*`\[$=~<&]/.test(text)) {
+      } else if (/[*`\[$=~<&\\]/.test(text)) {
         const parsed = parseInlineMarkdown(text);
         if (parsed.length !== 1 || parsed[0]?.text !== text || parsed[0].marks?.length) {
           text = escapeMarkdownText(text);
@@ -928,7 +928,7 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
             : block.contentMd;
       if (
         extracted.type === block.type &&
-        extracted.contentMd === normalizedIncoming &&
+        (extracted.contentMd === block.contentMd || extracted.contentMd === normalizedIncoming) &&
         (extracted.codeLang ?? null) === (block.codeLang ?? null)
       ) {
         return true;

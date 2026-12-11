@@ -1617,6 +1617,15 @@ export function applySanitizedOpsToBlocks(
     bindTempId(tempId, created.id);
     return created;
   };
+  const findLastActiveBefore = (endExclusive: number): NoteBlock | null => {
+    for (let i = endExclusive - 1; i >= 0; i -= 1) {
+      if (blocks[i]!.status !== 'retracted') {
+        return blocks[i]!;
+      }
+    }
+    return null;
+  };
+
   const appendCreatedBlock = (
     spec: Pick<
       NoteBlock,
@@ -1626,7 +1635,7 @@ export function applySanitizedOpsToBlocks(
   ): void => {
     const lastKey = blocks[blocks.length - 1]?.sortKey ?? null;
     const created = createBlock(spec, nextFractionalSortKey(lastKey), tempId);
-    const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
+    const prevActive = findLastActiveBefore(blocks.length);
     blocks.push(created);
     mutations.push({
       type: 'insert',
@@ -1642,28 +1651,29 @@ export function applySanitizedOpsToBlocks(
       const resolvedAfterId = resolveRefId(op.afterBlockId);
       const idx = blocks.findIndex((b) => b.id === resolvedAfterId);
       const afterBlock = idx >= 0 ? blocks[idx]! : null;
-      let nextStrictlyGreater: NoteBlock | null = null;
+      let nextStrictlyGreaterIdx = -1;
       if (afterBlock) {
         for (let i = idx + 1; i < blocks.length; i += 1) {
           if (blocks[i]!.sortKey > afterBlock.sortKey) {
-            nextStrictlyGreater = blocks[i]!;
+            nextStrictlyGreaterIdx = i;
             break;
           }
         }
       }
+      const nextStrictlyGreater =
+        nextStrictlyGreaterIdx >= 0 ? blocks[nextStrictlyGreaterIdx]! : null;
       const sortKey = afterBlock
         ? betweenSortKey(afterBlock.sortKey, nextStrictlyGreater?.sortKey ?? null)
         : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
       const created = createBlock(op, sortKey, op.tempId);
-      if (idx >= 0) {
-        blocks.splice(idx + 1, 0, created);
-      } else {
-        blocks.push(created);
-      }
+      const splicePos =
+        afterBlock && nextStrictlyGreaterIdx >= 0 ? nextStrictlyGreaterIdx : blocks.length;
+      const deltaAfterActive = findLastActiveBefore(splicePos);
+      blocks.splice(splicePos, 0, created);
       mutations.push({
         type: 'insert',
         block: created,
-        afterBlockId: afterBlock?.id ?? null,
+        afterBlockId: deltaAfterActive?.id ?? null,
       });
     } else if (op.kind === 'insert_before') {
       const resolvedBeforeId = resolveRefId(op.beforeBlockId);
@@ -1674,13 +1684,7 @@ export function applySanitizedOpsToBlocks(
       }
 
       const targetSortKey = blocks[idx]!.sortKey;
-      let prevActive: NoteBlock | null = null;
-      for (let i = idx - 1; i >= 0; i -= 1) {
-        if (blocks[i]!.status !== 'retracted') {
-          prevActive = blocks[i]!;
-          break;
-        }
-      }
+      const prevActive = findLastActiveBefore(idx);
       let strictLeftIdx = -1;
       for (let i = idx - 1; i >= 0; i -= 1) {
         if (blocks[i]!.sortKey < targetSortKey) {
@@ -1694,13 +1698,7 @@ export function applySanitizedOpsToBlocks(
           : betweenSortKey(null, blocks[0]!.sortKey);
       const created = createBlock(op, sortKey, op.tempId);
       const splicePos = prevActive && strictLeftIdx >= 0 ? strictLeftIdx + 1 : 0;
-      let deltaAfterActive: NoteBlock | null = null;
-      for (let i = splicePos - 1; i >= 0; i -= 1) {
-        if (blocks[i]!.status !== 'retracted') {
-          deltaAfterActive = blocks[i]!;
-          break;
-        }
-      }
+      const deltaAfterActive = findLastActiveBefore(splicePos);
       blocks.splice(splicePos, 0, created);
       mutations.push({
         type: 'insert',
@@ -2302,6 +2300,45 @@ function buildReadOnlySectionContext(
   }));
 }
 
+function hasCasInsertPayload(type: BlockType | undefined, contentMd: string | undefined): boolean {
+  const effectiveType = type ?? 'paragraph';
+  if (effectiveType === 'divider') return true;
+  const normalized = normalizeBlockTypeAndContent(
+    effectiveType,
+    contentMd ?? '',
+    effectiveType === 'code',
+  );
+  return normalized.contentMd.trim().length > 0;
+}
+
+function isCasAnchorValid(
+  anchorId: string,
+  createdTempIds: ReadonlySet<string>,
+  retractedIds: ReadonlySet<string>,
+  anchorRevisions: ReadonlyMap<string, number>,
+  liveById: ReadonlyMap<string, NoteBlock>,
+): boolean {
+  if (retractedIds.has(anchorId)) return false;
+  if (createdTempIds.has(anchorId)) return true;
+  const expRev = anchorRevisions.get(anchorId);
+  const live = expRev === undefined ? undefined : liveById.get(anchorId);
+  return Boolean(live && live.status !== 'retracted' && live.revision === expRev);
+}
+
+function isCasMutableTargetValid(
+  targetId: string,
+  retractedIds: ReadonlySet<string>,
+  mutableRevisions: ReadonlyMap<string, number>,
+  liveById: ReadonlyMap<string, NoteBlock>,
+): boolean {
+  if (retractedIds.has(targetId)) return false;
+  const expRev = mutableRevisions.get(targetId);
+  const live = expRev === undefined ? undefined : liveById.get(targetId);
+  return Boolean(
+    live && live.status !== 'user_locked' && live.status !== 'retracted' && live.revision === expRev,
+  );
+}
+
 export function filterCasSafeOps(
   ops: ParsedAiOp[],
   mutableRevisions: ReadonlyMap<string, number>,
@@ -2309,6 +2346,7 @@ export function filterCasSafeOps(
   currentBlocks: NoteBlock[],
 ): ParsedAiOp[] {
   const createdTempIds = new Set<string>();
+  const retractedIds = new Set<string>();
   const liveById = new Map<string, NoteBlock>(currentBlocks.map((b) => [b.id, b]));
   const existingIds = new Set<string>([
     ...liveById.keys(),
@@ -2326,44 +2364,41 @@ export function filterCasSafeOps(
   const safe: ParsedAiOp[] = [];
 
   for (const op of ops) {
-    if (op.op === 'append_block') {
-      continue;
-    }
+    if (op.op === 'append_block') continue;
+
     if (op.op === 'insert_after' || op.op === 'insert_before') {
       const anchorId =
         op.op === 'insert_after' ? (op.afterId ?? op.targetId) : (op.beforeId ?? op.targetId);
-      if (!anchorId) continue;
-      let accepted = createdTempIds.has(anchorId);
-      if (!accepted) {
-        const expRev = anchorRevisions.get(anchorId);
-        const live = expRev !== undefined ? liveById.get(anchorId) : undefined;
-        accepted = Boolean(live && live.status !== 'retracted' && live.revision === expRev);
+      if (
+        !anchorId ||
+        !isCasAnchorValid(anchorId, createdTempIds, retractedIds, anchorRevisions, liveById) ||
+        !hasCasInsertPayload(op.type, op.contentMd)
+      ) {
+        continue;
       }
-      if (!accepted) continue;
       const safeTempId = registerTempId(op.tempId);
       safe.push(safeTempId === op.tempId ? op : { ...op, tempId: safeTempId });
       continue;
     }
-    if (!op.targetId) continue;
-    const expRev = mutableRevisions.get(op.targetId);
-    const live = expRev !== undefined ? liveById.get(op.targetId) : undefined;
-    if (
-      live &&
-      live.status !== 'user_locked' &&
-      live.status !== 'retracted' &&
-      live.revision === expRev
-    ) {
-      if (op.op === 'retract_block' && op.replacement) {
-        const safeRepTempId = registerTempId(op.replacement.tempId);
-        safe.push(
-          safeRepTempId === op.replacement.tempId
-            ? op
-            : { ...op, replacement: { ...op.replacement, tempId: safeRepTempId } },
-        );
-      } else {
-        safe.push(op);
-      }
+
+    if (!op.targetId || !isCasMutableTargetValid(op.targetId, retractedIds, mutableRevisions, liveById)) {
+      continue;
     }
+    if (op.op !== 'retract_block') {
+      safe.push(op);
+      continue;
+    }
+    if (op.replacement && hasCasInsertPayload(op.replacement.type, op.replacement.contentMd)) {
+      const safeRepTempId = registerTempId(op.replacement.tempId);
+      safe.push(
+        safeRepTempId === op.replacement.tempId
+          ? op
+          : { ...op, replacement: { ...op.replacement, tempId: safeRepTempId } },
+      );
+      continue;
+    }
+    retractedIds.add(op.targetId);
+    safe.push(op.replacement ? { ...op, replacement: undefined } : op);
   }
 
   return safe;
