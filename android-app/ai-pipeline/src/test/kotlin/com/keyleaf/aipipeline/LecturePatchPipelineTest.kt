@@ -5,6 +5,7 @@ import com.keyleaf.core.model.AppSettings
 import com.keyleaf.core.model.BlockStatus
 import com.keyleaf.core.model.BlockType
 import com.keyleaf.core.model.CasCommitStatus
+import com.keyleaf.core.model.LectureStatus
 import com.keyleaf.core.model.SanitizedBlockMutation
 import com.keyleaf.core.port.NotebookRepository
 import com.keyleaf.core.testutil.FakeAiCompletionPort
@@ -42,6 +43,42 @@ class LecturePatchPipelineTest {
     @AfterTest
     fun tearDown() {
         tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun summarizesSavedAudioAndReplacesAudioOnlyBookmarksWithoutDuplicatingNotes() = runTest {
+        val course = repo.createCourse("Lecture topics", "#2563EB", "")
+        val master = File(tempDir, "master.ogg").apply { writeText("audio-fixture") }
+        val lecture = repo.createLecture(course.id, "Lecture 1", master.absolutePath)
+        repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 60_000L)
+        repo.commitLivePatchBatch(lecture.id, listOf(
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.AUDIO_BOOKMARK,
+                contentMd = LecturePatchPipeline.AUDIO_BOOKMARK_TEXT,
+                audioStartMs = 0L,
+                audioEndMs = 60_000L,
+                targetStatus = BlockStatus.STABLE,
+            ),
+        ), "")
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onAudio = { _, _, audio ->
+                assertEquals("audio-fixture", audio.decodeToString())
+                AiRawResponse(
+                    rawContent = """{"verbatim_heard":"Three parts","no_lecture_content":false,"ops":[{"op":"append_block","type":"paragraph","content_md":"Three parts: setup, practice, and review."}]}""",
+                    model = "fixture-model",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("The saved recording should be used directly.") },
+        )
+
+        assertTrue(pipeline.summarizeSavedAudio(lecture.id))
+        val blocks = repo.getLectureSnapshot(lecture.id).blocks.filter { it.status != BlockStatus.RETRACTED }
+        assertEquals(listOf("Three parts: setup, practice, and review."), blocks.map { it.contentMd })
+        assertFalse(pipeline.summarizeSavedAudio(lecture.id))
+        assertTrue(master.exists())
     }
 
     @Test

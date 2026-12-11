@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import type {
   AudioStatusPayload,
   Course,
@@ -15,6 +15,8 @@ export type MobileFloatingDockProps = Readonly<{
   audioStatus: AudioStatusPayload;
   exportResult: ExportResultPayload | null;
   supportsLectureQa: boolean;
+  player?: ReactNode;
+  onPlaySavedAudio?: () => void;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
   onStartLecture: (courseId: string) => void;
@@ -31,6 +33,8 @@ export function MobileFloatingDock({
   audioStatus,
   exportResult,
   supportsLectureQa,
+  player,
+  onPlaySavedAudio,
   onOpenOutline,
   onOpenAsk,
   onStartLecture,
@@ -60,11 +64,8 @@ export function MobileFloatingDock({
     : null;
 
   return (
-    <div className="kl-floating-dock-shell pointer-events-none">
-      <nav
-        aria-label="Lecture quick actions"
-        className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[358px] items-center justify-between gap-1.5 rounded-full p-1.5"
-      >
+    <div className="z-[var(--z-chrome)] shrink-0 px-3 py-2">
+      <nav aria-label="Lecture quick actions" className="kl-floating-dock mx-auto flex max-w-md flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5">
         <button
           type="button"
           aria-label="Lecture outline"
@@ -167,6 +168,12 @@ export function MobileFloatingDock({
           </button>
         ) : null}
 
+        {!isCapturing && onPlaySavedAudio && !player ? (
+          <CustomButton variant="icon" aria-label="Play saved recording" onClick={onPlaySavedAudio}>
+            <Icon name="play" size={18} />
+          </CustomButton>
+        ) : null}
+
         {!isCapturing ? (
           <button
             ref={exportBtnRef}
@@ -194,6 +201,9 @@ export function MobileFloatingDock({
           >
             <Icon name={exportResult?.ok ? 'check' : 'export'} size={18} />
           </button>
+        ) : null}
+        {player ? (
+          <div className="w-full border-t border-[var(--border-hairline)] pt-1">{player}</div>
         ) : null}
       </nav>
 

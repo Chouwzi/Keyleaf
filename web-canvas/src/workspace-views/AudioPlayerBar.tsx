@@ -13,6 +13,7 @@ export type AudioPlayerBarProps = Readonly<{
   playback: (PlaybackProjection | PlaybackProgress) & { positionMs?: number };
   theme?: AppTheme;
   isCompact?: boolean;
+  embedded?: boolean;
   label?: string;
   onTogglePlayPause: (lectureId: string) => void;
   onSeek: (lectureId: string, positionMs: number) => void;
@@ -38,6 +39,7 @@ export function AudioPlayerBar({
   playback,
   theme: _theme = 'light',
   isCompact = false,
+  embedded = false,
   label,
   onTogglePlayPause,
   onSeek,
@@ -85,7 +87,9 @@ export function AudioPlayerBar({
       aria-label="Audio player"
       data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
       className={
-        isCompact
+        embedded
+          ? 'flex min-h-[44px] items-center gap-1 px-1'
+          : isCompact
           ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[54px] shrink-0 items-center gap-2 rounded-[14px] px-2.5 py-1'
           : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
       }
@@ -121,7 +125,7 @@ export function AudioPlayerBar({
         </span>
       ) : null}
 
-      <div className="min-w-[76px] flex-1">
+      <div className={embedded ? 'min-w-10 flex-1' : 'min-w-[76px] flex-1'}>
         <CustomSlider
           value={position}
           min={0}
@@ -138,7 +142,10 @@ export function AudioPlayerBar({
       </div>
 
       <span
-        className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
+        className={[
+          'shrink-0 font-mono text-[12px] font-medium tabular-nums',
+          embedded ? 'hidden min-[375px]:inline' : '',
+        ].join(' ')}
         style={{ color: 'var(--text-secondary)' }}
       >
         {formatExportTimestampMs(position)} / {formatExportTimestampMs(duration)}
@@ -156,10 +163,10 @@ export function AudioPlayerBar({
       <CustomButton
         variant="icon"
         visualSize="sm"
-        aria-label="Close audio player"
+        aria-label={embedded ? "Stop audio" : "Close audio player"}
         onClick={onClose}
       >
-        <Icon name="x" size={16} />
+        <Icon name={embedded ? "stop" : "x"} size={16} />
       </CustomButton>
     </div>
   );

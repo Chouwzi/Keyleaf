@@ -1,5 +1,6 @@
 package com.keyleaf.app.bridge
 
+import com.keyleaf.aipipeline.AiAdapterException
 import com.keyleaf.core.model.BlockDelta
 import com.keyleaf.core.model.BlockStatus
 import com.keyleaf.core.model.DocumentProjection
@@ -50,6 +51,7 @@ internal class NotebookHostHandler(
     private val emitter: HostBridgeEmitter,
     private val ioDispatcher: CoroutineDispatcher,
     private val clock: () -> Long,
+    private val summarizeSavedAudio: (suspend (String) -> Boolean)?,
 ) {
     private val json = HostLinkCodec.strictJson
     private val pendingFileExportIntentId = AtomicReference<String?>(null)
@@ -57,6 +59,7 @@ internal class NotebookHostHandler(
     suspend fun handle(request: IntentRequestFrame) {
         when (request.op) {
             HostIntentOp.NOTEBOOK_READY -> handleReady(request)
+            HostIntentOp.NOTEBOOK_IMPORT_AUDIO -> handleImportAudio(request)
             HostIntentOp.NOTEBOOK_SELECT_COURSE -> handleSelectCourse(request)
             HostIntentOp.NOTEBOOK_SAVE_COURSE -> handleSaveCourse(request)
             HostIntentOp.NOTEBOOK_DELETE_COURSE -> handleDeleteCourse(request)
@@ -156,6 +159,33 @@ internal class NotebookHostHandler(
         }
 
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private suspend fun handleImportAudio(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<CourseIdPayload>(request.payload)
+        val lecture = try {
+            platformActions.importAudio(payload.courseId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.VALIDATION_ERROR,
+                    "Could not import audio. Choose a playable audio file up to 100 MB.",
+                ),
+            )
+            return
+        }
+        if (lecture != null) {
+            sessionStateStore.activeCourseId = lecture.courseId
+            sessionStateStore.activeLectureId = lecture.id
+            emitter.emitNotebookReset()
+            emitter.emitPlaybackReset()
+        }
+        emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+            put("lectureId", lecture?.id)
+        }))
     }
 
     private suspend fun handleSelectCourse(request: IntentRequestFrame) {
@@ -582,16 +612,28 @@ internal class NotebookHostHandler(
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
     }
 
-    private fun handleRunAssistant(request: IntentRequestFrame) {
-        // Validate assistant payload strictly before returning UNSUPPORTED_CAPABILITY in Phase 1A
-        json.decodeFromJsonElement<RunAssistantPayload>(request.payload)
-        emitter.emitReply(
-            IntentReplyFrame.failure(
-                intentId = request.intentId,
-                code = HostErrorCode.UNSUPPORTED_CAPABILITY,
-                userMessage = UNSUPPORTED_ASSISTANT_MESSAGE,
-            ),
-        )
+    private suspend fun handleRunAssistant(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<RunAssistantPayload>(request.payload)
+        val summarize = summarizeSavedAudio
+        if (payload !is RunAssistantPayload.Rebuild || summarize == null) {
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.UNSUPPORTED_CAPABILITY,
+                    userMessage = UNSUPPORTED_ASSISTANT_MESSAGE,
+                ),
+            )
+            return
+        }
+        try {
+            val updated = withContext(ioDispatcher) { summarize(payload.lectureId) }
+            if (updated) emitter.emitNotebookReset()
+            emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject { put("updated", updated) }))
+        } catch (error: AiAdapterException) {
+            emitter.emitReply(
+                IntentReplyFrame.failure(request.intentId, HostErrorCode.NETWORK_ERROR, error.userMessage),
+            )
+        }
     }
 
     private fun sanitizeFileName(raw: String): String {

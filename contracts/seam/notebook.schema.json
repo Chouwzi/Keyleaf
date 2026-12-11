@@ -382,7 +382,7 @@
             "frame": { "const": "intent_req" },
             "intentId": { "type": "string", "minLength": 1 },
             "domain": { "const": "notebook" },
-            "op": { "const": "notebook.selectCourse" },
+            "op": { "enum": ["notebook.selectCourse", "notebook.importAudio"] },
             "payload": {
               "type": "object",
               "additionalProperties": false,

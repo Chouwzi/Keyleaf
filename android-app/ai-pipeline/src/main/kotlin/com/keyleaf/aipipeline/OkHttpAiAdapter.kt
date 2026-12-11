@@ -59,15 +59,29 @@ class OkHttpAiAdapter(
         systemPrompt: String,
         userContext: String,
         audioOggBytes: ByteArray,
+    ): AiRawResponse = completeSavedAudio(settings, systemPrompt, userContext, audioOggBytes, "audio/ogg")
+
+    override suspend fun completeSavedAudio(
+        settings: AppSettings,
+        systemPrompt: String,
+        userContext: String,
+        audioBytes: ByteArray,
+        mimeType: String,
     ): AiRawResponse {
-        val url = normalizeChatCompletionsUrl(settings.baseUrl)
-            ?: throw AiAdapterException("Enter a valid server address.")
         val model = settings.liveModel.trim()
         if (model.isBlank()) {
             throw AiAdapterException("Enter a fast note mode name.")
         }
 
-        val audioBase64 = Base64.getEncoder().encodeToString(audioOggBytes)
+        val audioBase64 = Base64.getEncoder().encodeToString(audioBytes)
+        val gemini = geminiEndpoint(settings.baseUrl, model)
+        if (gemini != null) {
+            return executeGemini(gemini, settings, model, systemPrompt, userContext, liveTimeoutMs, audioBase64, mimeType)
+        }
+
+        val url = normalizeChatCompletionsUrl(settings.baseUrl)
+            ?: throw AiAdapterException("Enter a valid server address.")
+        val audioFormat = mimeType.removePrefix("audio/").let { if (it == "mpeg") "mp3" else it }
         val payloadBuilder: (Boolean) -> String = { includeResponseFormat ->
             buildJsonObject {
                 put("model", JsonPrimitive(model))
@@ -103,7 +117,7 @@ class OkHttpAiAdapter(
                                                     "input_audio",
                                                     buildJsonObject {
                                                         put("data", JsonPrimitive(audioBase64))
-                                                        put("format", JsonPrimitive("ogg"))
+                                                        put("format", JsonPrimitive(audioFormat))
                                                     }
                                                 )
                                             }
@@ -117,13 +131,22 @@ class OkHttpAiAdapter(
             }.toString()
         }
 
-        return executeChatCompletionWithFallback(
-            url = url,
-            settings = settings,
-            model = model,
-            timeoutMs = liveTimeoutMs.coerceAtLeast(1L),
-            payloadBuilder = payloadBuilder,
-        )
+        return try {
+            executeChatCompletionWithFallback(
+                url = url,
+                settings = settings,
+                model = model,
+                timeoutMs = liveTimeoutMs.coerceAtLeast(1L),
+                payloadBuilder = payloadBuilder,
+            )
+        } catch (error: AiAdapterException) {
+            // The compatibility endpoint may reject formats accepted by Gemini's audio API.
+            val fallback = if (error.statusCode in setOf(400, 415, 422) &&
+                url.encodedPath.endsWith("/openai/chat/completions")
+            ) geminiEndpoint(settings.baseUrl, model, fromCompatibilityUrl = true) else null
+            if (fallback == null) throw error
+            executeGemini(fallback, settings, model, systemPrompt, userContext, liveTimeoutMs, audioBase64, mimeType)
+        }
     }
 
     override suspend fun consolidateDrafts(
@@ -131,12 +154,16 @@ class OkHttpAiAdapter(
         systemPrompt: String,
         draftsJson: String,
     ): AiRawResponse {
-        val url = normalizeChatCompletionsUrl(settings.baseUrl)
-            ?: throw AiAdapterException("Enter a valid server address.")
         val model = settings.consolidatorModel.trim()
         if (model.isBlank()) {
             throw AiAdapterException("Enter a deep summary mode name.")
         }
+        val gemini = geminiEndpoint(settings.baseUrl, model)
+        if (gemini != null) {
+            return executeGemini(gemini, settings, model, systemPrompt, draftsJson, consolidatorTimeoutMs)
+        }
+        val url = normalizeChatCompletionsUrl(settings.baseUrl)
+            ?: throw AiAdapterException("Enter a valid server address.")
 
         val payloadBuilder: (Boolean) -> String = { includeResponseFormat ->
             buildJsonObject {
@@ -211,13 +238,18 @@ class OkHttpAiAdapter(
         }
 
         return try {
-            val raw = executeChatCompletionWithFallback(
-                url = url,
-                settings = settings,
-                model = model,
-                timeoutMs = healthTimeoutMs.coerceAtLeast(1L),
-                payloadBuilder = payloadBuilder,
-            )
+            val gemini = geminiEndpoint(settings.baseUrl, model)
+            val raw = if (gemini != null) {
+                executeGemini(gemini, settings, model, "", "Reply with only the word OK.", healthTimeoutMs)
+            } else {
+                executeChatCompletionWithFallback(
+                    url = url,
+                    settings = settings,
+                    model = model,
+                    timeoutMs = healthTimeoutMs.coerceAtLeast(1L),
+                    payloadBuilder = payloadBuilder,
+                )
+            }
             EndpointHealth(
                 ok = true,
                 latencyMs = raw.latencyMs.coerceAtLeast(0L),
@@ -243,6 +275,93 @@ class OkHttpAiAdapter(
         }
     }
 
+    private fun geminiEndpoint(
+        baseUrl: String,
+        model: String,
+        fromCompatibilityUrl: Boolean = false,
+    ): HttpUrl? {
+        val parsed = baseUrl.trim().toHttpUrlOrNull() ?: return null
+        if (!parsed.isHttps || parsed.host != "generativelanguage.googleapis.com" || parsed.port != 443 ||
+            parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
+            (!fromCompatibilityUrl && parsed.encodedPath.contains("/openai"))
+        ) {
+            return null
+        }
+        val version = if (parsed.pathSegments.firstOrNull() == "v1") "v1" else "v1beta"
+        return HttpUrl.Builder()
+            .scheme("https")
+            .host(parsed.host)
+            .addPathSegment(version)
+            .addPathSegment("models")
+            .addPathSegment("${model.removePrefix("models/")}:generateContent")
+            .build()
+    }
+
+    private suspend fun executeGemini(
+        url: HttpUrl,
+        settings: AppSettings,
+        model: String,
+        systemPrompt: String,
+        text: String,
+        timeoutMs: Long,
+        audioBase64: String? = null,
+        mimeType: String = "audio/ogg",
+    ): AiRawResponse {
+        if (settings.apiKey.isBlank()) throw AiAdapterException("Enter a valid access key in Settings.")
+        val startNs = clock.nanoTime()
+        val body = buildJsonObject {
+            if (systemPrompt.isNotBlank()) {
+                put("systemInstruction", buildJsonObject {
+                    put("parts", buildJsonArray { add(buildJsonObject { put("text", systemPrompt) }) })
+                })
+                put("generationConfig", buildJsonObject { put("responseMimeType", "application/json") })
+            }
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", text) })
+                        if (audioBase64 != null) {
+                            add(buildJsonObject {
+                                put("inlineData", buildJsonObject {
+                                    put("mimeType", mimeType)
+                                    put("data", audioBase64)
+                                })
+                            })
+                        }
+                    })
+                })
+            })
+        }
+        val client = baseClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .callTimeout(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            .build()
+        val response = executeSingleRequest(client, url, settings, body.toString(), gemini = true)
+        if (response.code !in 200..299) {
+            val message = if (response.code == 400 && response.body.contains("API_KEY_INVALID")) {
+                "Invalid access key."
+            } else {
+                mapHttpErrorToPlainMessage(response.code, settings)
+            }
+            throw AiAdapterException(message, response.code)
+        }
+        val content = runCatching {
+            val root = json.parseToJsonElement(response.body).jsonObject
+            val candidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+            val parts = candidate?.get("content")?.jsonObject?.get("parts")?.jsonArray.orEmpty()
+            parts.joinToString("") { part ->
+                val item = part.jsonObject
+                if (item["thought"]?.jsonPrimitive?.contentOrNull == "true") ""
+                else item["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: throw AiAdapterException("Server returned an unexpected response.")
+        return AiRawResponse(rawContent = content, model = model, latencyMs = elapsedMs(startNs))
+    }
+
     private suspend fun executeChatCompletionWithFallback(
         url: HttpUrl,
         settings: AppSettings,
@@ -250,6 +369,9 @@ class OkHttpAiAdapter(
         timeoutMs: Long,
         payloadBuilder: (Boolean) -> String,
     ): AiRawResponse {
+        if (url.host == "generativelanguage.googleapis.com" && settings.apiKey.isBlank()) {
+            throw AiAdapterException("Enter a valid access key in Settings.")
+        }
         val startNs = clock.nanoTime()
         val client = baseClient.newBuilder()
             .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -286,6 +408,7 @@ class OkHttpAiAdapter(
         url: HttpUrl,
         settings: AppSettings,
         jsonBody: String,
+        gemini: Boolean = false,
     ): HttpResult {
         val requestBuilder = Request.Builder()
             .url(url)
@@ -293,16 +416,14 @@ class OkHttpAiAdapter(
             .header("Accept", "application/json")
 
         val apiKey = settings.apiKey.trim()
-        if (apiKey.isNotEmpty()) {
-            requestBuilder.header("Authorization", "Bearer $apiKey")
-        }
-        val cfId = settings.cfAccessClientId.trim()
-        if (cfId.isNotEmpty()) {
-            requestBuilder.header("CF-Access-Client-Id", cfId)
-        }
-        val cfSecret = settings.cfAccessClientSecret.trim()
-        if (cfSecret.isNotEmpty()) {
-            requestBuilder.header("CF-Access-Client-Secret", cfSecret)
+        if (gemini) {
+            requestBuilder.header("x-goog-api-key", apiKey)
+        } else {
+            if (apiKey.isNotEmpty()) requestBuilder.header("Authorization", "Bearer $apiKey")
+            val cfId = settings.cfAccessClientId.trim()
+            if (cfId.isNotEmpty()) requestBuilder.header("CF-Access-Client-Id", cfId)
+            val cfSecret = settings.cfAccessClientSecret.trim()
+            if (cfSecret.isNotEmpty()) requestBuilder.header("CF-Access-Client-Secret", cfSecret)
         }
 
         val call = client.newCall(requestBuilder.build())
@@ -402,7 +523,7 @@ class OkHttpAiAdapter(
         if (trimmed.isBlank()) return null
         val target = when {
             trimmed.endsWith("/chat/completions") -> trimmed
-            trimmed.endsWith("/v1") -> "$trimmed/chat/completions"
+            trimmed.endsWith("/v1") || trimmed.endsWith("/openai") -> "$trimmed/chat/completions"
             else -> "$trimmed/v1/chat/completions"
         }
         val parsed = target.toHttpUrlOrNull() ?: return null

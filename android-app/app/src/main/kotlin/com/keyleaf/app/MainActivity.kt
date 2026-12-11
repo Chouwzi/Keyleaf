@@ -18,6 +18,7 @@ import com.keyleaf.app.bridge.PermissionKind
 import com.keyleaf.app.bridge.PlatformActions
 import com.keyleaf.app.bridge.WebBridge
 import com.keyleaf.app.bridge.WebMessageBridgeTransport
+import com.keyleaf.app.ui.AudioImportPicker
 import com.keyleaf.app.ui.ExportHelper
 import com.keyleaf.app.ui.PermissionHelper
 import com.keyleaf.app.ui.SystemBarsSync
@@ -86,6 +87,7 @@ class MainActivity : AppCompatActivity() {
                 webBridge.refreshPermissions()
             }
         }
+        val audioImportPicker = AudioImportPicker(this, appGraph.repository)
         exportHelper = ExportHelper(this) { ok ->
             if (::webBridge.isInitialized) {
                 webBridge.onFileExportCompleted(ok)
@@ -113,6 +115,8 @@ class MainActivity : AppCompatActivity() {
             override fun requestPermissions(kind: PermissionKind) {
                 runOnUiThread { permissionHelper.request(kind) }
             }
+
+            override suspend fun importAudio(courseId: String) = audioImportPicker.importAudio(courseId)
 
             override fun copyToClipboard(text: String): Boolean =
                 exportHelper.copyToClipboard(text)
@@ -153,6 +157,7 @@ class MainActivity : AppCompatActivity() {
             lastAbnormalTerminationFlow = appGraph.lastAbnormalTerminationFlow,
             captureSourcesProvider = { appGraph.audioInputDeviceSelector.listAvailableSources() },
             onSourceSelected = { sourceId -> appGraph.selectCaptureSource(sourceId) },
+            summarizeSavedAudio = appGraph.pipeline::summarizeSavedAudio,
         )
         webBridge.startObserving()
         webViewHost.mount()

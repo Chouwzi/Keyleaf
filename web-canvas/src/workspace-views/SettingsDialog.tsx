@@ -33,6 +33,7 @@ import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 export type SettingsDialogProps = Readonly<{
   open: boolean;
   settings: AppSettings;
+  showGeminiSetup?: boolean;
   theme: AppTheme;
   permissions: PermissionStatus;
   studioPreferences?: StudioPreferences;
@@ -51,6 +52,7 @@ export type SettingsDialogProps = Readonly<{
 export function SettingsDialog({
   open,
   settings,
+  showGeminiSetup = false,
   theme,
   permissions,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
@@ -502,6 +504,28 @@ export function SettingsDialog({
                   Reset saved keys
                 </CustomButton>
               </div>
+            </div>
+          ) : null}
+
+          {showGeminiSetup ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <CustomButton variant="secondary" onClick={() => {
+                const baseUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+                const switching = settingsForm.baseUrl !== baseUrl;
+                setSettingsForm((prev) => ({
+                  ...prev,
+                  baseUrl,
+                  apiKey: switching ? '' : prev.apiKey,
+                  liveModel: 'gemini-flash-lite-latest',
+                  consolidatorModel: 'gemini-flash-lite-latest',
+                }));
+                if (switching) setClearApiKey(true);
+              }}>
+                Use Gemini
+              </CustomButton>
+              <p className="text-sm text-[var(--text-secondary)]">
+                Enter your Gemini access key below. Audio is sent to the selected service to create notes.
+              </p>
             </div>
           ) : null}
 
