@@ -118,6 +118,8 @@ export type DesktopStudioRailProps = Readonly<{
   onUndoQaEdit?: (lectureId: string, actionId: string) => boolean;
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
 }>;
 
 type StudioVoiceMonitorProps = Readonly<{
@@ -1015,6 +1017,9 @@ function renderAskTabPanel(params: Readonly<{
   onSelectCitation?: (citation: QaCitation) => void;
   queuedQuestion: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
+  blocks: readonly NoteBlock[];
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
 }>): ReactNode {
   const {
     activeLecture,
@@ -1027,6 +1032,9 @@ function renderAskTabPanel(params: Readonly<{
     onSelectCitation,
     queuedQuestion,
     onQueuedQuestionConsumed,
+    blocks,
+    onBuildStudyRecap,
+    studyRecapBuilding,
   } = params;
 
   if (activeLecture !== null && hasQaPanel && onAskQuestion && onClearQa) {
@@ -1041,6 +1049,11 @@ function renderAskTabPanel(params: Readonly<{
         onSelectCitation={onSelectCitation}
         queuedQuestion={queuedQuestion}
         onQueuedQuestionConsumed={onQueuedQuestionConsumed}
+        lecture={activeLecture}
+        blocks={blocks}
+        studyRecapEnabled={activeLecture.status === 'COMPLETED'}
+        onBuildStudyRecap={onBuildStudyRecap}
+        studyRecapBuilding={studyRecapBuilding}
       />
     );
   }
@@ -1110,6 +1123,8 @@ export function DesktopStudioRail({
   onUndoQaEdit,
   onClearQa,
   onSelectCitation,
+  onBuildStudyRecap,
+  studyRecapBuilding = false,
 }: DesktopStudioRailProps) {
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
@@ -1247,6 +1262,9 @@ export function DesktopStudioRail({
               onSelectCitation,
               queuedQuestion,
               onQueuedQuestionConsumed,
+              blocks,
+              onBuildStudyRecap,
+              studyRecapBuilding,
             })}
           </div>
         )}

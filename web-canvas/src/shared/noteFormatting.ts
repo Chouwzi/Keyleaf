@@ -1696,7 +1696,7 @@ function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
   return CALLOUT_LABELS[kind] ?? 'Note';
 }
 
-function stripInlineFormatting(text: string): string {
+export function stripInlineFormatting(text: string): string {
   const plain = normalizeHighlightsForExport(text)
     .replace(MARKDOWN_LINK_SAFE_RE, '$1 ($2)')
     .replace(/\*\*\*(?!\*|\s)((?:[^*\n]|\*(?!\*\*))+)(?<!\s)\*\*\*/g, '$1')
@@ -2288,3 +2288,443 @@ export async function exportPcLectureMarkdown(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Meeting digest: three fixed sections and one-tap copies
+// ---------------------------------------------------------------------------
+
+/** The three headings a meeting note is split into, in display order. */
+export const MEETING_DIGEST_HEADINGS = ['Đã chốt', 'Việc cần làm', 'Cần làm rõ thêm'] as const;
+export type MeetingDigestHeading = (typeof MEETING_DIGEST_HEADINGS)[number];
+
+export interface MeetingDigestBlock {
+  blockId: string;
+  heading: MeetingDigestHeading;
+  text: string;
+  startMs: number;
+}
+
+export interface MeetingDigest {
+  /** Blocks under each of the three headings, in note order. */
+  sections: Record<MeetingDigestHeading, MeetingDigestBlock[]>;
+  /** Rows of the group-discussion comparison table, if the note has one. */
+  discussionRows: readonly string[][];
+  /** Whether the note is a meeting note at all (has any of the three sections). */
+  isMeeting: boolean;
+}
+
+// A digest heading is written as a heading block, so the leading `#` is already
+// implied by the block type and must not be required — the model often stores
+// just "Đã chốt" in an h2 block.
+function digestHeadingKey(raw: string): MeetingDigestHeading | null {
+  // Bracketed timestamps/labels are dropped by a linear scan rather than a
+  // regex: `\[[^\]]*\]` is flagged as super-linear backtracking by the analyzer.
+  const stripped = stripInlineFormatting(raw).replace(/^#{1,6}\s*/, '');
+  let withoutBrackets = '';
+  let insideBracket = false;
+  for (const ch of stripped) {
+    if (ch === '[') {
+      insideBracket = true;
+    } else if (ch === ']') {
+      insideBracket = false;
+      withoutBrackets += ' ';
+    } else if (!insideBracket) {
+      withoutBrackets += ch;
+    }
+  }
+  const normalized = withoutBrackets.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!normalized) return null;
+  return MEETING_DIGEST_HEADINGS.find((heading) => heading.toLowerCase() === normalized) ?? null;
+}
+
+const INLINE_TIMESTAMP_RE = /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g;
+
+/** Block types that carry prose. Anything else is a mark, a rule, or code. */
+const DIGEST_TEXT_BLOCK_TYPES: ReadonlySet<NoteBlock['type']> = new Set<NoteBlock['type']>([
+  'paragraph',
+  'bullet',
+  'numbered',
+  'callout',
+]);
+
+function digestTimestampMs(raw: string): number {
+  const parts = raw.split(':').map((v) => Number.parseInt(v, 10));
+  if (parts.some((v) => !Number.isFinite(v) || v < 0)) return 0;
+  if (parts.length === 3) return (parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000;
+  if (parts.length === 2) return (parts[0]! * 60 + parts[1]!) * 1000;
+  return 0;
+}
+
+/**
+ * Splits a line into its text and its moment. The timestamp is usually a prefix
+ * but the model sometimes writes it mid-line or at the end, so any bracketed
+ * [MM:SS] counts and every one is removed from the text — otherwise a line
+ * would render as "[06:30] gửi báo giá [00:00]".
+ */
+export function splitDigestLine(line: string): { text: string; startMs: number | null } {
+  let startMs: number | null = null;
+  for (const match of line.matchAll(INLINE_TIMESTAMP_RE)) {
+    if (startMs === null) startMs = digestTimestampMs(match[1]!);
+  }
+  const text = line.replace(INLINE_TIMESTAMP_RE, ' ').replace(/\s+/g, ' ').trim();
+  return { text, startMs };
+}
+
+// Strip only a real list marker. A blanket `[-*\d.]+` would eat the number in a
+// line like "3.5 triệu" or "2026 kế hoạch", silently corrupting the digest text.
+const LIST_MARKER_RE = /^\s*(?:[-*•]\s+|\d+[.)]\s+)/;
+
+function bodyLines(block: NoteBlock): string[] {
+  return stripInlineFormatting(block.contentMd)
+    .split('\n')
+    .map((line) => line.replace(LIST_MARKER_RE, '').trim())
+    .filter((line) => line.length > 0);
+}
+
+/**
+ * Splits a meeting note into its three fixed sections, keeping the moment each
+ * line was said. Lines before the first heading fall under "Cần làm rõ thêm",
+ * because an untagged statement cannot be counted as settled.
+ *
+ * A heading that is not one of the three closes the section outright, and prose
+ * under it is dropped rather than attributed: an agenda or a discussion is not
+ * an open question, and letting it fall into the fallback bucket would push it
+ * into the client email.
+ */
+export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
+  const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
+    'Đã chốt': [],
+    'Việc cần làm': [],
+    'Cần làm rõ thêm': [],
+  };
+  const discussionRows: string[][] = [];
+  // null = no heading seen yet (ungrouped preamble), 'closed' = under an
+  // unrelated heading whose prose must not be attributed to any section.
+  let current: MeetingDigestHeading | 'closed' | null = null;
+  // A heading only opens a section; the section counts as real once a prose
+  // line lands in it. Tracking that per heading keeps `isMeeting` tied to
+  // actual meeting content instead of a stray line in the fallback bucket.
+  const filledFromHeading = new Set<MeetingDigestHeading>();
+
+  for (const block of blocks) {
+    if (block.status === 'retracted') continue;
+
+    if (isMarkdownTable(block.contentMd)) {
+      const table = parseMarkdownTable(block.contentMd);
+      if (table) {
+        for (const row of table.rows) discussionRows.push(row.map((cell) => cell.trim()));
+      }
+      continue;
+    }
+
+    const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
+    if (isHeading) {
+      current = digestHeadingKey(block.contentMd) ?? 'closed';
+      continue;
+    }
+
+    // Marks, dividers, code and math are not digest prose.
+    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
+    if (current === 'closed') continue;
+
+    const heading: MeetingDigestHeading = current ?? 'Cần làm rõ thêm';
+    for (const line of bodyLines(block)) {
+      const { text, startMs } = splitDigestLine(line);
+      if (!text) continue;
+      sections[heading].push({
+        blockId: block.id,
+        heading,
+        text,
+        startMs: startMs ?? block.audioStartMs,
+      });
+      if (current !== null) filledFromHeading.add(heading);
+    }
+  }
+
+  return { sections, discussionRows, isMeeting: filledFromHeading.size > 0 };
+}
+
+/**
+ * The three digest buckets for a note, destructured in one place so every copy
+ * builder reads the same shape.
+ */
+function meetingDigestSections(blocks: readonly NoteBlock[]) {
+  const digest = buildMeetingDigest(blocks);
+  return {
+    digest,
+    decided: digest.sections['Đã chốt'],
+    actions: digest.sections['Việc cần làm'],
+    open: digest.sections['Cần làm rõ thêm'],
+  };
+}
+
+/**
+ * A 4-5 line recap for pasting into the team chat: what still needs an answer,
+ * the next action, and what was settled.
+ */
+export function formatMeetingChatRecap(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { decided, actions, open } = meetingDigestSections(blocks);
+
+  // The recap has a five-line budget, so one line each for the settled point,
+  // the next action, and whatever still needs an answer. The open question is
+  // reserved first: it is the line a reader must not lose.
+  const lines: string[] = [`**Tóm tắt: ${lecture?.title ?? 'cuộc họp'}**`];
+  if (open.length > 0) lines.push(`Cần làm rõ: ${open[0]!.text}`);
+  if (actions.length > 0) lines.push(`Việc tiếp theo: ${actions[0]!.text} [${formatExportTimestampMs(actions[0]!.startMs)}]`);
+  if (decided.length > 0) lines.push(`Đã chốt: ${decided[0]!.text} [${formatExportTimestampMs(decided[0]!.startMs)}]`);
+  if (lines.length <= 1) {
+    lines.push('Chưa có nội dung nào được ghi lại cho buổi này.');
+  }
+  return `${lines.slice(0, 4).join('\n')}\n`;
+}
+
+/** A polite email a client can read without seeing the room's internal hedges. */
+export function formatMeetingClientEmail(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { digest, decided, actions } = meetingDigestSections(blocks);
+  const title = lecture?.title ?? 'cuộc họp';
+
+  const lines: string[] = [
+    'Kính gửi Anh/Chị,',
+    '',
+    `Cảm ơn Anh/Chị đã dành thời gian tham gia cuộc họp "${title}".`,
+    '',
+  ];
+  if (decided.length > 0) {
+    lines.push('Các nội dung hai bên đã thống nhất:');
+    lines.push(...decided.map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  if (actions.length > 0) {
+    lines.push('Các bước tiếp theo:');
+    lines.push(...actions.map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  if (digest.sections['Cần làm rõ thêm'].length > 0) {
+    lines.push('Một số nội dung chúng tôi sẽ xác nhận lại với Anh/Chị trong thời gian sớm nhất:');
+    lines.push(...digest.sections['Cần làm rõ thêm'].map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  lines.push('Rất mong nhận được phản hồi của Anh/Chị.', '', 'Trân trọng.');
+  return `${lines.join('\n')}\n`;
+}
+
+/** A checklist ready to paste into a task list, one item per line. */
+export function formatMeetingTaskList(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { actions } = meetingDigestSections(blocks);
+  const lines: string[] = [`Việc cần làm — ${lecture?.title ?? 'cuộc họp'}`];
+  if (actions.length === 0) {
+    lines.push('(Chưa có việc nào được phân công trong buổi này.)');
+  } else {
+    lines.push('');
+    for (const item of actions) {
+      lines.push(`- [ ] ${item.text} [${formatExportTimestampMs(item.startMs)}]`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** The group-discussion comparison table, as markdown. */
+export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): string | null {
+  const digest = buildMeetingDigest(blocks);
+  if (digest.discussionRows.length === 0) return null;
+
+  const header = ['Phương án', 'Ưu điểm', 'Nhược điểm', 'Kết luận'];
+  const rows = digest.discussionRows
+    .filter((row) => row.some((cell) => cell.length > 0))
+    .map((row) => {
+      const padded = [...row];
+      while (padded.length < header.length) padded.push('');
+      return padded.slice(0, header.length);
+    });
+  if (rows.length === 0) return null;
+
+  // Build the table structure directly and let tableToMarkdown escape each cell:
+  // it knows to leave inline code and math spans alone, which a blind `|` replace
+  // would corrupt (e.g. `$|x| = 5$`).
+  const table: ParsedMarkdownTable = {
+    headers: header,
+    alignments: header.map(() => 'left'),
+    rows,
+  };
+  return tableToMarkdown(table);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Post-lecture study recap: three fixed parts read out of a finished note
+// ---------------------------------------------------------------------------
+
+/** Headings the study recap is written under (kept in sync with pcAiPipeline). */
+export const STUDY_RECAP_SECTION_TITLES = {
+  root: 'Ôn tập sau giờ giảng',
+  missed: 'Chưa hiểu — cần giải thích',
+  exam: 'Ý dễ ra thi',
+  questions: 'Câu hỏi cho giảng viên',
+} as const;
+
+export type StudyRecapPart = keyof typeof STUDY_RECAP_SECTION_TITLES;
+
+/**
+ * A "Chưa hiểu" / "Need Review" mark dropped during the lecture, used as a
+ * hint for which segments the recap should explain. Marks are ordinary
+ * `audio_bookmark` notes, so they always carry their recording moment.
+ */
+export interface StudyRecapBookmark {
+  blockId: string;
+  label: string;
+  /** True when the mark reads as "I did not understand this part". */
+  needsReview: boolean;
+  audioStartMs: number;
+}
+
+export interface StudyRecapLine {
+  text: string;
+  startMs: number | null;
+}
+
+export interface StudyRecap {
+  /** Present once the model has written the recap into the note. */
+  found: boolean;
+  missed: StudyRecapLine[];
+  exam: StudyRecapLine[];
+  questions: StudyRecapLine[];
+  /** Marks the student tapped during the lecture, oldest first. */
+  bookmarks: StudyRecapBookmark[];
+  /** Marks that explicitly asked for a review of the missed segment. */
+  needsReviewMarks: StudyRecapBookmark[];
+}
+
+const NEED_REVIEW_MARK_RE =
+  /(?:chưa\s+hiểu|need\s+review|missed|không\s+hiểu|chưa\s+rõ)/iu;
+
+function normalizeHeadingText(text: string): string {
+  return stripInlineFormatting(text)
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function recapHeadingKey(text: string): StudyRecapPart | null {
+  const normalized = normalizeHeadingText(text);
+  for (const [key, title] of Object.entries(STUDY_RECAP_SECTION_TITLES) as Array<[StudyRecapPart, string]>) {
+    if (normalized === title.toLowerCase() || normalized.startsWith(title.toLowerCase())) return key;
+  }
+  return null;
+}
+
+function recapLine(text: string, startMs: number | null): StudyRecapLine {
+  return { text, startMs };
+}
+
+function splitRecapLine(raw: string): { text: string; startMs: number | null } {
+  const cleaned = stripInlineFormatting(raw);
+  // Take only the first [MM:SS] as the listen-back anchor for this line.
+  const tsMatch = cleaned.match(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/);
+  const startMs = tsMatch ? digestTimestampMs(tsMatch[1]!) : null;
+  const text = cleaned
+    .replace(/^#{1,6}\s*/, '')
+    .replace(LIST_MARKER_RE, '')
+    .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/, '')
+    .trim();
+  return { text, startMs };
+}
+
+/** Labels that read as "study this again later" rather than a plain bookmark. */
+function bookmarkNeedsReview(note: string): boolean {
+  return NEED_REVIEW_MARK_RE.test(note);
+}
+
+/** A recap is only worth rendering when at least one of its parts has content. */
+export function hasStudyRecapContent(recap: StudyRecap): boolean {
+  return recap.found && (recap.missed.length > 0 || recap.exam.length > 0 || recap.questions.length > 0);
+}
+
+/**
+ * Reads the three-part study recap out of a finished lecture note, together
+ * with the quick marks the student left while listening. The recap heading is
+ * the anchor; everything above it is treated as the note proper and ignored.
+ */
+export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRecap {
+  const bookmarks: StudyRecapBookmark[] = [];
+  // A rebuild retracts the old recap and writes a fresh one, so a second root
+  // heading starts over rather than accumulating stale parts from the first.
+  let missed: StudyRecapLine[] = [];
+  let exam: StudyRecapLine[] = [];
+  let questions: StudyRecapLine[] = [];
+
+  let currentPart: StudyRecapPart | null = null;
+  let insideRecap = false;
+  let found = false;
+
+  for (const block of blocks) {
+    if (block.status === 'retracted') continue;
+
+    if (block.type === 'audio_bookmark') {
+      const label = stripInlineFormatting(block.contentMd).trim();
+      if (label) {
+        bookmarks.push({
+          blockId: block.id,
+          label,
+          needsReview: bookmarkNeedsReview(label),
+          audioStartMs: block.audioStartMs,
+        });
+      }
+      continue;
+    }
+
+    if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') {
+      const key = recapHeadingKey(block.contentMd);
+      if (key === 'root') {
+        if (insideRecap) {
+          missed = [];
+          exam = [];
+          questions = [];
+        }
+        insideRecap = true;
+        found = true;
+        currentPart = null;
+        continue;
+      }
+      if (!insideRecap) continue;
+      if (key !== null) {
+        currentPart = key;
+        continue;
+      }
+      // A top-level heading after the recap starts a new chapter of the note, so
+      // the recap is over. Sub-headings inside it are just structure to skip.
+      if (block.type === 'h1' || block.type === 'h2') {
+        insideRecap = false;
+        currentPart = null;
+      }
+      continue;
+    }
+
+    if (!insideRecap || currentPart === null) continue;
+    for (const line of stripInlineFormatting(block.contentMd).split('\n')) {
+      if (!line.trim()) continue;
+      const parsed = splitRecapLine(line);
+      if (!parsed.text) continue;
+      const target = currentPart === 'missed' ? missed : currentPart === 'exam' ? exam : questions;
+      target.push(recapLine(parsed.text, parsed.startMs));
+    }
+  }
+
+  return {
+    found,
+    missed,
+    exam,
+    questions,
+    bookmarks,
+    needsReviewMarks: bookmarks.filter((mark) => mark.needsReview),
+  };
+}
+

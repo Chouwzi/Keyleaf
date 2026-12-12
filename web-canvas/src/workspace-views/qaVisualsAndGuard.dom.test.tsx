@@ -69,6 +69,11 @@ function mountPanel(props: Partial<Parameters<typeof LectureAssistantPanel>[0]> 
         onClearChat={props.onClearChat ?? vi.fn()}
         onUndoEdit={props.onUndoEdit}
         onSelectCitation={props.onSelectCitation}
+        lecture={props.lecture}
+        blocks={props.blocks}
+        studyRecapEnabled={props.studyRecapEnabled}
+        onBuildStudyRecap={props.onBuildStudyRecap}
+        studyRecapBuilding={props.studyRecapBuilding}
       />,
     );
   });
@@ -441,6 +446,153 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
     // Malformed chart JSON degrades safely to fallback + raw source without throwing
     expect(el.textContent).toContain('Could not preview this visual.');
     expect(el.textContent).toContain('{ broken chart json');
+  });
+
+  it('offers one-tap meeting copies that build their text from the current notes', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'd1', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'd2', type: 'bullet', contentMd: '- [02:15] Chốt ngân sách 120 triệu' }),
+      makeBlock({ id: 'd3', type: 'h2', contentMd: '## Việc cần làm' }),
+      makeBlock({ id: 'd4', type: 'bullet', contentMd: '- [05:10] Lan gửi báo giá trước 20/9' }),
+      makeBlock({ id: 'd5', type: 'h2', contentMd: '## Cần làm rõ thêm' }),
+      makeBlock({ id: 'd6', type: 'bullet', contentMd: '- [08:00] Để sau xem lại phần nhân sự' }),
+    ];
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_vis',
+        courseId: 'c1',
+        title: 'Họp kế hoạch quý 3',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      blocks,
+    });
+
+    const group = el.querySelector('[data-testid="meeting-quick-copies"]');
+    expect(group).not.toBeNull();
+    const buttons = Array.from(group!.querySelectorAll('button'));
+    expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Copy recap for chat',
+      'Copy client email',
+      'Copy task list',
+    ]);
+
+    await act(async () => {
+      buttons[0]!.click();
+    });
+    const recap = writeText.mock.calls[0]![0] as string;
+    expect(recap).toContain('Họp kế hoạch quý 3');
+    expect(recap).toContain('Chốt ngân sách 120 triệu');
+    expect(recap).toContain('Cần làm rõ:');
+    expect(buttons[0]!.textContent).toContain('Copied');
+
+    await act(async () => {
+      buttons[1]!.click();
+    });
+    expect(writeText.mock.calls[1]![0]).toContain('Kính gửi Anh/Chị');
+
+    await act(async () => {
+      buttons[2]!.click();
+    });
+    expect(writeText.mock.calls[2]![0]).toContain('- [ ] Lan gửi báo giá trước 20/9');
+  });
+
+  it('hides the meeting copies when a session has no notes yet', () => {
+    const el = mountPanel({ lecture: null, blocks: [] });
+    expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
+  });
+});
+
+describe('LectureAssistantPanel — post-lecture study recap (issue #53)', () => {
+  const completedLecture = {
+    id: 'lec_vis',
+    courseId: 'c1',
+    title: 'Toán rời rạc',
+    startedAt: 1,
+    endedAt: 2,
+    durationMs: 1000,
+    audioPath: '',
+    status: 'COMPLETED' as const,
+  };
+
+  const recapBlocks: NoteBlock[] = [
+    makeBlock({ id: 'r1', type: 'h2', contentMd: '## Ôn tập sau giờ giảng' }),
+    makeBlock({ id: 'r2', type: 'h3', contentMd: '### Chưa hiểu — cần giải thích' }),
+    makeBlock({ id: 'r3', type: 'bullet', contentMd: '- [02:15] Công thức đạo hàm hàm hợp — giải thích ngắn: ...' }),
+    makeBlock({ id: 'r4', type: 'h3', contentMd: '### Ý dễ ra thi' }),
+    makeBlock({ id: 'r5', type: 'bullet', contentMd: '- [05:10] Định lý cơ bản của giải tích' }),
+    makeBlock({ id: 'r6', type: 'h3', contentMd: '### Câu hỏi cho giảng viên' }),
+    makeBlock({ id: 'r7', type: 'numbered', contentMd: '1. Thầy có thể giải thích lại chuỗi hội tụ?' }),
+  ];
+
+  it('stays hidden while the session is still recording', () => {
+    const el = mountPanel({
+      lecture: { ...completedLecture, status: 'RECORDING' },
+      blocks: [makeBlock({ id: 'b1', type: 'paragraph', contentMd: 'nội dung' })],
+      studyRecapEnabled: true,
+    });
+    expect(el.querySelector('[data-testid="study-recap"]')).toBeNull();
+  });
+
+  it('shows the empty recap with a Build button for a completed session', () => {
+    const el = mountPanel({
+      lecture: completedLecture,
+      blocks: [makeBlock({ id: 'b1', type: 'paragraph', contentMd: 'nội dung' })],
+      studyRecapEnabled: true,
+    });
+    const section = el.querySelector('[data-testid="study-recap"]');
+    expect(section).not.toBeNull();
+    expect(section!.textContent).toContain('Build recap');
+  });
+
+  it('asks the assistant to build the recap via the hidden trigger', async () => {
+    const buildFn = vi.fn().mockResolvedValue([]);
+    const el = mountPanel({
+      lecture: completedLecture,
+      blocks: [makeBlock({ id: 'b1', type: 'paragraph', contentMd: 'nội dung' })],
+      studyRecapEnabled: true,
+      onBuildStudyRecap: buildFn,
+    });
+    const buildBtn = Array.from(el.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Build recap'),
+    );
+    expect(buildBtn).toBeTruthy();
+    await act(async () => {
+      buildBtn!.click();
+    });
+    expect(buildFn).toHaveBeenCalledWith('lec_vis');
+  });
+
+  it('renders the three parts and plays back from each timestamp', async () => {
+    const seekFn = vi.fn();
+    const el = mountPanel({
+      lecture: completedLecture,
+      blocks: recapBlocks,
+      studyRecapEnabled: true,
+      onSelectCitation: seekFn,
+    });
+    expect(el.textContent).toContain('Công thức đạo hàm hàm hợp');
+    expect(el.textContent).toContain('Định lý cơ bản');
+    expect(el.textContent).toContain('chuỗi hội tụ');
+
+    const listenButtons = Array.from(el.querySelectorAll('button')).filter((btn) =>
+      btn.getAttribute('aria-label')?.startsWith('Listen from'),
+    );
+    expect(listenButtons.length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      listenButtons[0]!.click();
+    });
+    expect(seekFn).toHaveBeenCalledTimes(1);
+    expect(seekFn.mock.calls[0]![0].audioStartMs).toBe(135_000);
   });
 });
 

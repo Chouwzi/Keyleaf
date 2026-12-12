@@ -8,6 +8,7 @@ import {
 import {
   createDefaultHostRuntime,
   HostRuntimeProvider,
+  planStudyRecapBlocks,
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
@@ -59,6 +60,7 @@ import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { STUDY_RECAP_PROMPT } from './StudyRecapPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
@@ -740,6 +742,81 @@ function WorkspaceShellInner() {
       }
     },
     [doc, pushToast, runtime],
+  );
+
+  // Tracked per lecture: switching to another session mid-build must not leave
+  // the new one showing a spinner or holding its button disabled.
+  const [studyRecapBuildingLectureId, setStudyRecapBuildingLectureId] = useState<string | null>(null);
+
+  /**
+   * Writes the recap with the ordinary block intents. Used when the assistant
+   * answered the recap prompt without touching the note — the desktop and
+   * Android hosts only answer questions, so a recap asked through them would
+   * leave a reply and no recap blocks.
+   */
+  const applyStudyRecapThroughBlocks = useCallback(
+    async (lectureId: string): Promise<QaTurn[]> => {
+      const snapshot = runtime.read();
+      const lecture = snapshot.document.lectures.find((item) => item.id === lectureId) ?? null;
+      const plan = planStudyRecapBlocks(snapshot.document.blocks, lecture?.title ?? 'this session');
+      for (const blockId of plan.retractIds) {
+        await doc.deleteBlock(lectureId, blockId);
+      }
+      let afterBlockId =
+        runtime
+          .read()
+          .document.blocks.filter((b) => b.status !== 'retracted')
+          .at(-1)?.id ?? null;
+      for (const spec of plan.blocks) {
+        const reply = await doc.createBlock({
+          lectureId,
+          afterBlockId,
+          type: spec.type,
+          contentMd: spec.contentMd,
+        });
+        if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not write the recap.');
+        const created = runtime
+          .read()
+          .document.blocks.filter((b) => b.status !== 'retracted')
+          .at(-1);
+        afterBlockId = created?.id ?? afterBlockId;
+      }
+      return runtime.read().document.qaTurns;
+    },
+    [doc, runtime],
+  );
+
+  const handleBuildStudyRecap = useCallback(
+    async (lectureId: string): Promise<QaTurn[]> => {
+      if (studyRecapBuildingLectureId !== null) return runtime.read().document.qaTurns;
+      setStudyRecapBuildingLectureId(lectureId);
+      try {
+        const before = runtime.read().document.blocks.filter((b) => b.status !== 'retracted').length;
+        const turns = await handleAskQuestion(lectureId, STUDY_RECAP_PROMPT);
+        // A host that cannot write blocks through the assistant returns prose
+        // only; detect that by the note not growing and write the recap here.
+        const after = runtime.read().document.blocks.filter((b) => b.status !== 'retracted').length;
+        if (after > before) return turns;
+        await applyStudyRecapThroughBlocks(lectureId);
+        pushToast({
+          kind: 'success',
+          title: 'Study recap added',
+          description: 'The recap is at the end of your notes.',
+        });
+        return runtime.read().document.qaTurns;
+      } catch (err) {
+        const fallback = 'Could not build the recap right now.';
+        pushToast({
+          kind: 'error',
+          title: 'Could not build the recap',
+          description: sanitizePlainError(err instanceof Error ? err.message : fallback, fallback),
+        });
+        throw err;
+      } finally {
+        setStudyRecapBuildingLectureId(null);
+      }
+    },
+    [applyStudyRecapThroughBlocks, handleAskQuestion, pushToast, runtime, studyRecapBuildingLectureId],
   );
 
   const handleUndoQaEdit = useCallback(
@@ -2081,6 +2158,8 @@ function WorkspaceShellInner() {
                 onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
                 onClearQa={supportsLectureQa ? handleClearQa : undefined}
                 onSelectCitation={handleSelectCitation}
+                onBuildStudyRecap={supportsLectureQa ? handleBuildStudyRecap : undefined}
+                studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
               />
             ) : null}
           </div>
@@ -2131,6 +2210,11 @@ function WorkspaceShellInner() {
             onSelectCitation={handleSelectCitation}
             queuedQuestion={queuedQuestion}
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
+            lecture={activeLecture}
+            blocks={doc.state.blocks}
+            studyRecapEnabled={activeLecture.status === 'COMPLETED'}
+            onBuildStudyRecap={handleBuildStudyRecap}
+            studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}

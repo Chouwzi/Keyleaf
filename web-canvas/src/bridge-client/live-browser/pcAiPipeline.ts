@@ -89,6 +89,7 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
     case 'meeting':
       lines.push(
         'STYLE (MEETING): h2/h3 agenda headings; prioritize decisions (note/warning callouts), risks, and action items (owner, target, deadline).',
+        MEETING_OUTCOME_SECTIONS,
       );
       break;
     case 'concise':
@@ -115,16 +116,69 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
   return lines.join('\n');
 }
 
+/**
+ * How a meeting note is split, so a reader can tell what the room settled from
+ * what is still vague. Every line keeps the moment it was said, because a
+ * decision without a timestamp cannot be checked against the recording.
+ */
+export const MEETING_OUTCOME_SECTIONS = [
+  'MEETING SECTIONS (in this order, each with a timestamp like [12:30] when known):',
+  '  1. "Đã chốt" (decided): only what the room actually agreed on. Quote the decision plainly.',
+  '  2. "Việc cần làm" (to do): each item needs an owner and a due date. If either was not said, do not invent it; put the item under "Cần làm rõ thêm" instead.',
+  '  3. "Cần làm rõ thêm" (needs clarification): hedges such as "để sau xem lại", "chắc là", "ai đó làm", or anything nobody has accepted yet.',
+].join('\n');
+
+/**
+ * The group-discussion template: options weighed side by side, the rejected
+ * ones with their reason, and the points the room still disagrees on.
+ */
+export const MEETING_DISCUSSION_TEMPLATE = [
+  'DISCUSSION (when the group weighs several options):',
+  '  - A comparison table with one row per option and columns for ưu điểm, nhược điểm, and kết luận.',
+  '  - Mark every rejected option with why it was dropped ("Phương án bị loại: X vì Y").',
+  '  - End with "Còn ý kiến trái chiều": the points where the room still disagrees, attributed to whoever raised them when the speaker is known.',
+].join('\n');
+
+/**
+ * The heading a post-lecture study recap is anchored to, followed by the three
+ * sub-sections a student needs the moment a class ends. The app parses these
+ * exact headings back out of the finished note, so they must stay in sync with
+ * noteFormatting's parseStudyRecapFromBlocks.
+ */
+export const STUDY_RECAP_HEADING = 'Ôn tập sau giờ giảng';
+export const STUDY_RECAP_MISSED_HEADING = 'Chưa hiểu — cần giải thích';
+export const STUDY_RECAP_EXAM_HEADING = 'Ý dễ ra thi';
+export const STUDY_RECAP_QUESTIONS_HEADING = 'Câu hỏi cho giảng viên';
+
+/**
+ * The directive that turns a normal tutor turn into a post-lecture recap
+ * generation. The model appends a compact three-part framework, reusing the
+ * "Chưa hiểu" / "Exam Hint" marks the student dropped during the lecture (see
+ * issue #49) whenever they exist, and keeping the recording moment next to
+ * every explanation so the student can tap back to the exact spot.
+ */
+export const STUDY_RECAP_DIRECTIVE = [
+  `You are asked to build the post-lecture study recap. Append a concise framework at the end of the notes and nothing else (no answer prose outside the JSON):`,
+  `  1. Heading h2: "${STUDY_RECAP_HEADING}".`,
+  `  2. Under it, h3 "${STUDY_RECAP_MISSED_HEADING}": one bullet per segment the student may have missed — segments marked "Need Review"/"Chưa hiểu" (also "Missed"), plus any concept that was rushed or left unexplained. For each bullet: "[MM:SS] short restatement — explanation in 2-3 Vietnamese sentences". Reuse the bookmark's [MM:SS] when it exists, otherwise the closest note timestamp.`,
+  `  3. h3 "${STUDY_RECAP_EXAM_HEADING}": one bullet per point the lecturer repeated or stressed (exam_tip callouts, ==highlight==, repeated phrases) that is likely to appear in an exam; separate these from off-topic chatter, and give each a [MM:SS].`,
+  `  4. h3 "${STUDY_RECAP_QUESTIONS_HEADING}": exactly 2-3 numbered questions the student can ask the lecturer or TA, each grounded in this session, no timestamps needed.`,
+  `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
+  `  6. Rebuild: if the note already has an "${STUDY_RECAP_HEADING}" block, emit retract_block for every block in the old recap (its heading and everything under it until the next h2) before inserting the new one, so the note never holds two recaps.`,
+].join('\n');
+
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
   const vocabulary = formatCourseVocabulary(glossaryHint);
   const hint = vocabulary ? `\n${vocabulary}\n` : '';
+  const isMeeting = prefs?.summaryStyle === 'meeting';
   const styleBlock = buildStyleDirective(prefs);
+  const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
 
   return `Real-time synthesizer for lectures, meetings, Q&A, discussions. Strict JSON patches (Vietnamese diacritics + English technical terms).
-${styleBlock}
+${styleBlock}${discussionBlock}
 
 TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,python,java,typescript,sql,bash)|math($...$/$$...$$)|divider.
 Inline: **bold**, *italic*, ==highlight== (key terms only), ~~strike~~, <u>underline</u>, \`code\`, $math$, [label](https://url).
@@ -148,9 +202,11 @@ export function buildConsolidationSystemPrompt(
   const vocabulary = formatCourseVocabulary(glossaryHint);
   const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
+  const discussionBlock =
+    prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
 
   return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and retroactive correction.
-${styleBlock}
+${styleBlock}${discussionBlock}
 SCOPE: Update/extend/retract ONLY draft_blocks; insert_before/insert_after anchors in draft_blocks or adjacent read-only section_context (never update/retract/append_lines section_context or duplicate headings/locked anchors). Never edit "<visual preserved ...>" blocks.
 FIDELITY: Keep 100% of spoken facts, hypotheses, numbers/coordinates, inequalities (<= vs <), formulas, Big-O bounds, code, Q&A conclusions, decisions, action items (owners/deadlines). Never invent facts absent from transcript_window/draft_blocks.
 
@@ -1587,6 +1643,11 @@ export function applySanitizedOpsToBlocks(
   const initialIds = new Set<string>(existingBlocks.map((b) => b.id));
   const now = Date.now();
   const mutations: BlockDelta[] = [];
+  // Several insert_after ops can share one anchor (a recap is a run of blocks
+  // anchored to the last note). Each insert must land after the previous one,
+  // otherwise the run comes out reversed and a parser reading it top-down sees
+  // the sections in the wrong order.
+  const insertCursor = new Map<string, string>();
   const tempIdToRealId = new Map<string, string>();
   const bindTempId = (tempId: string | undefined, realId: string): void => {
     if (tempId && !initialIds.has(tempId) && !tempIdToRealId.has(tempId)) {
@@ -1651,13 +1712,18 @@ export function applySanitizedOpsToBlocks(
     if (op.kind === 'append') {
       appendCreatedBlock(op, op.tempId);
     } else if (op.kind === 'insert_after') {
-      const resolvedAfterId = resolveRefId(op.afterBlockId);
-      const idx = blocks.findIndex((b) => b.id === resolvedAfterId);
-      const afterBlock = idx >= 0 ? blocks[idx]! : null;
+      // The first op after a given anchor starts from the anchor itself; a repeat
+      // insert for the same anchor starts from the block it just created, so a run
+      // of blocks keeps the order the model wrote them in.
+      const startId = insertCursor.get(op.afterBlockId) ?? resolveRefId(op.afterBlockId);
+      const startIdx = blocks.findIndex((b) => b.id === startId);
+      // Land after the whole equal-sortKey tie group so the live order matches
+      // Cloud ORDER BY sort_key ASC, and keep the new key strictly increasing.
+      const startBlock = startIdx >= 0 ? blocks[startIdx]! : null;
       let nextStrictlyGreaterIdx = -1;
-      if (afterBlock) {
-        for (let i = idx + 1; i < blocks.length; i += 1) {
-          if (blocks[i]!.sortKey > afterBlock.sortKey) {
+      if (startBlock) {
+        for (let i = startIdx + 1; i < blocks.length; i += 1) {
+          if (blocks[i]!.sortKey > startBlock.sortKey) {
             nextStrictlyGreaterIdx = i;
             break;
           }
@@ -1665,14 +1731,15 @@ export function applySanitizedOpsToBlocks(
       }
       const nextStrictlyGreater =
         nextStrictlyGreaterIdx >= 0 ? blocks[nextStrictlyGreaterIdx]! : null;
-      const sortKey = afterBlock
-        ? betweenSortKey(afterBlock.sortKey, nextStrictlyGreater?.sortKey ?? null)
+      const sortKey = startBlock
+        ? betweenSortKey(startBlock.sortKey, nextStrictlyGreater?.sortKey ?? null)
         : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
       const created = createBlock(op, sortKey, op.tempId);
       const splicePos =
-        afterBlock && nextStrictlyGreaterIdx >= 0 ? nextStrictlyGreaterIdx : blocks.length;
+        startBlock && nextStrictlyGreaterIdx >= 0 ? nextStrictlyGreaterIdx : blocks.length;
       const deltaAfterActive = findLastActiveBefore(splicePos);
       blocks.splice(splicePos, 0, created);
+      insertCursor.set(op.afterBlockId, created.id);
       mutations.push({
         type: 'insert',
         block: created,
