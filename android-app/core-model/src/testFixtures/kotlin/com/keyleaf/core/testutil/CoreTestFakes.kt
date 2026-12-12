@@ -396,12 +396,16 @@ class InMemoryNotebookRepository : NotebookRepository {
     override suspend fun searchBlocks(query: String): List<SearchHit> {
         val q = query.trim().lowercase()
         if (q.isBlank()) return emptyList()
+        return searchMatchingBlocks { it.contentMd.lowercase().contains(q) }
+    }
+
+    private fun searchMatchingBlocks(matches: (NoteBlock) -> Boolean): List<SearchHit> {
         val hits = mutableListOf<SearchHit>()
         for ((lecId, blocks) in blocksByLecture) {
             val lec = lectures[lecId] ?: continue
             val course = courses[lec.courseId] ?: continue
             for (b in blocks) {
-                if (b.status != BlockStatus.RETRACTED && b.contentMd.lowercase().contains(q)) {
+                if (b.status != BlockStatus.RETRACTED && matches(b)) {
                     hits.add(
                         SearchHit(
                             blockId = b.id,
@@ -421,7 +425,13 @@ class InMemoryNotebookRepository : NotebookRepository {
         return hits
     }
 
-    override suspend fun searchTaskBlocks(): List<SearchHit> = emptyList()
+    override suspend fun searchTaskBlocks(): List<SearchHit> {
+        val taskTypes = setOf(BlockType.PARAGRAPH, BlockType.BULLET, BlockType.CALLOUT)
+        val marker = Regex("""\[[ xX]\]|&#91;[ xX]&#93;""")
+        return searchMatchingBlocks { block ->
+            block.type in taskTypes && marker.containsMatchIn(block.contentMd)
+        }.take(200)
+    }
 
     override suspend fun exportLectureMarkdown(lectureId: String): String {
         val snap = getLectureSnapshot(lectureId)

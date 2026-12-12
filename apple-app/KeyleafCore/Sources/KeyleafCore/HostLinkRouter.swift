@@ -481,8 +481,12 @@ public actor HostLinkRouter {
         case .notebookSearch(let p):
             return handleNotebookSearch(intentId, query: p.query)
         case .notebookSearchTasks:
-            let hits = (try? storage.searchTaskBlocks(limit: 200)) ?? []
-            return (IntentReply.ok(intentId, data: .object(["hits": encodeToJSONValue(hits) ?? .array([])])), [])
+            do {
+                let hits = try storage.searchTaskBlocks(limit: 200)
+                return (IntentReply.ok(intentId, data: .object(["hits": encodeToJSONValue(hits) ?? .array([])])), [])
+            } catch {
+                return (IntentReply.error(intentId, code: .internalError, userMessage: "Could not search for tasks"), [])
+            }
         case .notebookExportMarkdown(let p):
             return handleNotebookExportMarkdown(intentId, lectureId: p.lectureId, mode: p.mode)
         case .notebookSaveAnchor(let p):

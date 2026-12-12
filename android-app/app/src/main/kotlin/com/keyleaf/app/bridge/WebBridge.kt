@@ -299,7 +299,8 @@ class WebBridge(
 
         if (
             request.op == HostIntentOp.VAULT_TEST_ENDPOINT ||
-            request.op == HostIntentOp.NOTEBOOK_SEARCH
+            request.op == HostIntentOp.NOTEBOOK_SEARCH ||
+            request.op == HostIntentOp.NOTEBOOK_SEARCH_TASKS
         ) {
             scope.launch {
                 runCatching {
