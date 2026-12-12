@@ -1914,7 +1914,7 @@ function WorkspaceShellInner() {
                   }
                   exportResult={exportResult}
                   supportsLectureQa={supportsLectureQa}
-                  onOpenOutline={() => setSidebarOpen(true)}
+                  onOpenOutline={isAndroid ? undefined : () => setSidebarOpen(true)}
                   onOpenAsk={() => {
                     if (activeLecture) {
                       setAskDialogOpen(true);

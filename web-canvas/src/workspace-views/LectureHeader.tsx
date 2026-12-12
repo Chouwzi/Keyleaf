@@ -481,7 +481,7 @@ export function LectureHeader({
         <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
           <span
             title={mobileTitle}
-            className="inline-flex max-w-full items-center justify-center gap-1.5 truncate text-[14px] font-semibold tracking-[-0.01em]"
+            className="kl-lecture-title inline-flex max-w-full items-center justify-center gap-1.5 truncate text-[14px] font-semibold tracking-[-0.01em]"
             style={{ color: 'var(--text-primary)' }}
           >
             {activeLecture === null && activeCourse === null ? (
@@ -491,7 +491,7 @@ export function LectureHeader({
           </span>
           <span
             role={syncLabel !== null ? 'status' : undefined}
-            className="inline-flex max-w-full items-center gap-1.5 truncate text-[11px] font-medium leading-[1.2] tabular-nums"
+            className="kl-lecture-status inline-flex max-w-full items-center gap-1.5 truncate text-[11px] font-medium leading-[1.2] tabular-nums"
             style={{
               color: audioStatus.isSilenced ? 'var(--warning-text)' : 'var(--text-secondary)',
             }}

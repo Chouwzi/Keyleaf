@@ -557,7 +557,7 @@ export function SettingsDialog({
 
           <div
             data-testid="settings-account-card"
-            className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-3"
+            className="kl-settings-account flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-3"
             style={{
               backgroundColor: 'var(--bg-rail)',
               border: '1px solid var(--border-hairline)',

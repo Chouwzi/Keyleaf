@@ -72,6 +72,7 @@ afterEach(() => {
   window.localStorage.clear();
   delete (window as unknown as Record<string, unknown>).__keyleafMock;
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and Settings Overlay', () => {
@@ -200,6 +201,26 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(drawer).not.toBeNull();
     expect(drawer.textContent).toContain('Sections');
     expect(drawer.textContent).toContain('Rotation & Height Balance');
+  });
+
+  it('keeps a single sidebar entry on Android while retaining the recording and export actions', () => {
+    mockViewportWidth(360);
+    vi.stubGlobal('__keyleafHostLink', {
+      postMessage: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    const { el } = mountDemoShell();
+
+    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]');
+    expect(dock?.querySelector('button[aria-label="Lecture outline"]')).toBeNull();
+    expect(dock?.querySelector('button[aria-label="Start Lecture"]')).not.toBeNull();
+    expect(dock?.querySelector('button[aria-label="Export"]')).not.toBeNull();
+
+    const menu = el.querySelector<HTMLButtonElement>('button[aria-label="Show sidebar"]');
+    expect(menu).not.toBeNull();
+    act(() => menu?.click());
+    expect(el.querySelector('[role="dialog"][aria-label="Keyleaf"]')?.textContent).toContain('Sections');
   });
 
   it('renders Settings Pop-up Overlay with Audio sensitivity slider, Noise suppression, Meeting Recording switches, Appearance, and Note Server, persisting preferences', () => {

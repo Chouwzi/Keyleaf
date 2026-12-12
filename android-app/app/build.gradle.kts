@@ -44,9 +44,10 @@ android {
 
     buildTypes {
         debug {
-            if (providers.gradleProperty("keyleafA13").orNull == "true") {
-                applicationIdSuffix = ".a13"
-                resValue("string", "app_name", "Keyleaf A13")
+            val layoutPreview = providers.gradleProperty("keyleafA13Layout").orNull == "true"
+            if (layoutPreview || providers.gradleProperty("keyleafA13").orNull == "true") {
+                applicationIdSuffix = if (layoutPreview) ".a13.layout" else ".a13"
+                resValue("string", "app_name", if (layoutPreview) "Keyleaf A13 UI" else "Keyleaf A13")
             }
         }
         release {

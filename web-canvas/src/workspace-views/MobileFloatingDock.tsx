@@ -18,7 +18,7 @@ export type MobileFloatingDockProps = Readonly<{
   captureBusy?: boolean;
   player?: ReactNode;
   onPlaySavedAudio?: () => void;
-  onOpenOutline: () => void;
+  onOpenOutline?: () => void;
   onOpenAsk: () => void;
   onStartLecture: (courseId: string) => void;
   onPauseLecture: (lectureId: string) => void;
@@ -81,7 +81,7 @@ function renderDockCaptureControls({
 
   if (audioStatus.captureState === 'RECORDING' && captureLectureId !== null) {
     return (
-      <div className="flex items-center gap-3">
+      <div className="kl-capture-pair flex items-center gap-3">
         <button
           type="button"
           onClick={() => onPauseLecture(captureLectureId)}
@@ -114,7 +114,7 @@ function renderDockCaptureControls({
 
   if (audioStatus.captureState === 'PAUSED' && captureLectureId !== null) {
     return (
-      <div className="flex items-center gap-3">
+      <div className="kl-capture-pair flex items-center gap-3">
         <button
           type="button"
           disabled={captureBusy}
@@ -150,7 +150,7 @@ function renderDockCaptureControls({
           aria-label="Continue Recording"
           disabled={captureBusy}
           onClick={() => onResumeLecture(activeLecture.id)}
-          className={`inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-2.5 text-[13px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${continueWeightClass}`}
+          className={`kl-dock-primary inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-2.5 text-[13px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${continueWeightClass}`}
           style={isInterrupted ? PRIMARY_ACTION_STYLE : SUBTLE_ACTION_STYLE}
         >
           <Icon name={isInterrupted ? 'play' : 'mic'} size={14} className="shrink-0" />
@@ -161,7 +161,7 @@ function renderDockCaptureControls({
           aria-label="Start Lecture"
           disabled={captureBusy}
           onClick={() => onStartLecture(activeCourse.id)}
-          className={`inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-2.5 text-[13px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${recordWeightClass}`}
+          className={`kl-dock-primary inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-2.5 text-[13px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${recordWeightClass}`}
           style={isInterrupted ? SUBTLE_ACTION_STYLE : PRIMARY_ACTION_STYLE}
         >
           <Icon name="play" size={14} className="shrink-0" />
@@ -177,7 +177,7 @@ function renderDockCaptureControls({
       aria-label="Start Lecture"
       disabled={captureBusy}
       onClick={() => onStartLecture(activeCourse.id)}
-      className="inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45"
+      className="kl-dock-primary inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-4 text-[13.5px] font-semibold transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45"
       style={PRIMARY_ACTION_STYLE}
     >
       <Icon name="play" size={14} className="shrink-0" />
@@ -220,17 +220,22 @@ export function MobileFloatingDock({
   const exportIconName = exportResult?.ok ? 'check' : 'export';
 
   return (
-    <div className="z-[var(--z-chrome)] shrink-0 px-3 py-2">
-      <nav aria-label="Lecture quick actions" className="kl-floating-dock mx-auto flex max-w-md flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5">
-        <button
-          type="button"
-          aria-label="Lecture outline"
-          onClick={onOpenOutline}
-          className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          <Icon name="list" size={18} />
-        </button>
+    <div className="kl-lecture-bar z-[var(--z-chrome)] shrink-0 px-3 py-2">
+      <nav
+        aria-label="Lecture quick actions"
+        className="kl-floating-dock mx-auto flex max-w-md flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5"
+      >
+        {onOpenOutline ? (
+          <button
+            type="button"
+            aria-label="Lecture outline"
+            onClick={onOpenOutline}
+            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Icon name="list" size={18} />
+          </button>
+        ) : null}
 
         {supportsLectureQa ? (
           <button
@@ -261,7 +266,7 @@ export function MobileFloatingDock({
         })}
 
         {!isCapturing && onPlaySavedAudio && !player ? (
-          <CustomButton variant="icon" aria-label="Play saved recording" onClick={onPlaySavedAudio}>
+          <CustomButton variant="icon" className="kl-dock-icon" aria-label="Play saved recording" onClick={onPlaySavedAudio}>
             <Icon name="play" size={18} />
           </CustomButton>
         ) : null}
@@ -281,7 +286,7 @@ export function MobileFloatingDock({
                 setExportOpen((prev) => !prev);
               }
             }}
-            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="kl-dock-icon inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               color: resolveExportIconColor(exportResult),
             }}
