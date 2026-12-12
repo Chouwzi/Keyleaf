@@ -64,6 +64,7 @@ function mockClipboard(): { getCopied: () => string[] } {
 async function renderAudioBookmark(
   bookmark: NoteBlock,
   onSeekAudio: (lectureId: string, positionMs: number) => void,
+  activePlaybackMs: number | null = null,
 ): Promise<HTMLElement> {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -78,7 +79,7 @@ async function renderAudioBookmark(
         pendingPatch={null}
         mode="live"
         theme="light"
-        activePlaybackMs={null}
+        activePlaybackMs={activePlaybackMs}
         highlightedBlockId={null}
         onSeekAudio={onSeekAudio}
         onEditBlock={vi.fn()}
@@ -121,10 +122,32 @@ describe('AudioBookmarkNode', () => {
     const cardButton = container!.querySelector('.vn-block-content button') as HTMLButtonElement;
     expect(cardButton.textContent).toContain('Saved audio clip · Retry failed');
     expect(cardButton.textContent).toContain('00:40');
+    expect(container!.querySelector('.vn-ts-chip')?.textContent?.trim()).toBe('00:40');
     expect(cardButton.hasAttribute('aria-label')).toBe(false);
 
     act(() => cardButton.click());
     expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 40_000);
+  });
+
+  it('highlights the saved clip while playback is inside its audio interval', async () => {
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-active-playback',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+
+    await renderAudioBookmark(bookmark, vi.fn(), 45_000);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(
+      container!
+        .querySelector('[data-block-id="audio-bookmark-active-playback"]')
+        ?.getAttribute('data-active-playback'),
+    ).toBe('true');
   });
 });
 
