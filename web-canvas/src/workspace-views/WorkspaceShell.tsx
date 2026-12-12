@@ -271,7 +271,16 @@ function WorkspaceShellInner() {
   );
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [studioControlsOpen, setStudioControlsOpen] = useState<boolean>(false);
-  const [editorMode, setEditorMode] = useState<EditorMode>('live');
+  const [editorModeState, setEditorModeState] = useState<{
+    lectureId: string | null;
+    mode: EditorMode;
+  }>(() => ({ lectureId: doc.state.activeLectureId, mode: 'live' }));
+  const editorMode =
+    editorModeState.lectureId === doc.state.activeLectureId ? editorModeState.mode : 'live';
+  const setEditorMode = useCallback(
+    (mode: EditorMode) => setEditorModeState({ lectureId: doc.state.activeLectureId, mode }),
+    [doc.state.activeLectureId],
+  );
   const previousCaptureStateRef = useRef(capture.state.captureState);
   const [courseDialogOpen, setCourseDialogOpen] = useState(false);
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
@@ -871,7 +880,7 @@ function WorkspaceShellInner() {
           }
         });
     },
-    [capture, isCompact, pushToast, runtime],
+    [capture, isCompact, pushToast, runtime, setEditorMode],
   );
 
   const handleDismissInterrupted = useCallback((lectureId: string) => {
@@ -958,7 +967,7 @@ function WorkspaceShellInner() {
           }
         });
     },
-    [capture, isCompact, pushToast, runtime],
+    [capture, isCompact, pushToast, runtime, setEditorMode],
   );
 
   useMeetingRecordingPrompt({
@@ -1478,10 +1487,19 @@ function WorkspaceShellInner() {
   const canEditActiveLectureNotes = Boolean(
     activeLecture &&
       !showListeningEmpty &&
+      capture.state.captureState !== 'FINALIZING' &&
+      (pendingCaptureOp === null || pendingCaptureOp === 'resume') &&
       (activeLecture.status === 'COMPLETED' ||
         activeLecture.status === 'PAUSED' ||
         isActiveLectureCapturing),
   );
+  useEffect(() => {
+    if (editorModeState.lectureId !== doc.state.activeLectureId) {
+      setEditorModeState({ lectureId: doc.state.activeLectureId, mode: 'live' });
+    } else if (!canEditActiveLectureNotes && editorModeState.mode !== 'live') {
+      setEditorModeState({ lectureId: doc.state.activeLectureId, mode: 'live' });
+    }
+  }, [canEditActiveLectureNotes, doc.state.activeLectureId, editorModeState]);
   const showPlayer = playback.state.lectureId !== null;
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
@@ -2003,7 +2021,7 @@ function WorkspaceShellInner() {
                         attachEditor={doc.attachEditor}
                         observePlaybackTelemetry={playback.observeTelemetry}
                         getLatestPlaybackTelemetry={playback.getLatestTelemetry}
-                        mode={editorMode}
+                        mode={canEditActiveLectureNotes ? editorMode : 'live'}
                         theme={vault.state.theme}
                         activePlaybackMs={null}
                         isCapturing={
