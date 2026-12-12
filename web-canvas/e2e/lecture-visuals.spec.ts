@@ -54,6 +54,9 @@ test('aligns the attachment panel with the notes and keeps keyboard focus clear 
   });
   await page.goto('/?live=1');
   const panel = page.getByRole('region', { name: 'Slide and image attachments' });
+  const scroll = page.locator('.vn-canvas-scroll');
+  await expect(panel).toHaveCSS('scrollbar-gutter', 'stable both-edges');
+  await expect(scroll).toHaveCSS('scrollbar-gutter', 'stable both-edges');
   const summary = panel.locator('summary');
   const chevron = summary.locator('svg');
   await expect(chevron).toBeVisible();
@@ -68,9 +71,11 @@ test('aligns the attachment panel with the notes and keeps keyboard focus clear 
     const notes = document.querySelector('.vn-editor-prose')!;
     const progress = document.querySelector('.kl-read-progress--top');
     const cardRect = card.getBoundingClientRect();
+    const panelRect = card.closest('section')!.getBoundingClientRect();
     const notesRect = notes.getBoundingClientRect();
     const notesStyle = getComputedStyle(notes);
     const focus = getComputedStyle(element);
+    const focusExtent = parseFloat(focus.outlineWidth) + parseFloat(focus.outlineOffset);
     const probe = document.createElement('span');
     probe.style.color = 'var(--border-hairline)';
     card.append(probe);
@@ -79,8 +84,8 @@ test('aligns the attachment panel with the notes and keeps keyboard focus clear 
 
     return {
       top: cardRect.top,
-      gapAboveFocus: cardRect.top - parseFloat(focus.outlineWidth) - parseFloat(focus.outlineOffset)
-        - (progress?.getBoundingClientRect().bottom ?? 0),
+      gapAboveFocus: cardRect.top - focusExtent - (progress?.getBoundingClientRect().bottom ?? 0),
+      focusRoom: cardRect.top - panelRect.top - focusExtent,
       outlineWidth: parseFloat(focus.outlineWidth),
       leftShift: Math.abs(cardRect.left - (notesRect.left + parseFloat(notesStyle.paddingLeft))),
       rightShift: Math.abs(cardRect.right - (notesRect.right - parseFloat(notesStyle.paddingRight))),
@@ -91,11 +96,11 @@ test('aligns the attachment panel with the notes and keeps keyboard focus clear 
   const initial = await measure();
   expect(initial.outlineWidth).toBeGreaterThanOrEqual(2);
   expect(initial.gapAboveFocus).toBeGreaterThanOrEqual(6);
-  expect(initial.leftShift).toBeLessThanOrEqual(8);
-  expect(initial.rightShift).toBeLessThanOrEqual(8);
+  expect(initial.focusRoom).toBeGreaterThanOrEqual(0);
+  expect(initial.leftShift).toBeLessThanOrEqual(2);
+  expect(initial.rightShift).toBeLessThanOrEqual(2);
   expect(initial.border).toBe(initial.expectedBorder);
 
-  const scroll = page.locator('.vn-canvas-scroll');
   await scroll.evaluate((container) => { container.scrollTop = 140; });
   await expect.poll(() => scroll.evaluate((container) => container.scrollTop)).toBeGreaterThan(0);
   expect((await measure()).top).toBe(initial.top);
@@ -144,6 +149,10 @@ test('stages PDF slides, saves vocabulary, and expands the saved deck after relo
   await page.getByRole('button', { name: 'Add Vocabulary' }).click();
   await expect(page.getByText('Slide vocabulary added to this course.')).toBeVisible();
   expect(await glossaryText()).toBe('Shortest path, Dijkstra, Đồ thị');
+  await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+  const reOpened = page.getByRole('dialog', { name: 'deck.pdf' });
+  await expect(reOpened.getByRole('status')).toHaveCount(0);
+  await reOpened.getByRole('button', { name: 'Close', exact: true }).click();
   await page.reload();
   await page.getByText(/^Slides & Images/).click();
   await expect(page.getByText('Next recording', { exact: true })).toBeVisible();
@@ -174,8 +183,15 @@ test('stages PDF slides, saves vocabulary, and expands the saved deck after relo
 
 test('pins slide changes and captures a screen image while recording, then creates a code note', async ({ page, browserName }) => {
   test.skip(browserName === 'webkit', 'Screen sharing is exercised on Chromium; WebKit runs the deck preview and persistence scenario.');
+  let completeDeckExtraction!: () => void;
+  const deckExtraction = new Promise<void>((resolve) => { completeDeckExtraction = resolve; });
   await page.route('**/__file_summary', async (route) => {
-    const task = route.request().headers()['x-keyleaf-visual-task'];
+    const headers = route.request().headers();
+    const task = headers['x-keyleaf-visual-task'];
+    if (task === 'formula' && headers['x-keyleaf-slide-page']) {
+      expect(headers['x-keyleaf-slide-page']).toBe('1');
+      await deckExtraction;
+    }
     await route.fulfill({ json: task === 'vocabulary' ? { overview: 'Graph theory', points: ['Dijkstra'] }
       : task === 'formula' ? { overview: 'E = mc^2', points: [] }
       : { overview: 'function f() {\n  return 42;\n}', points: ['javascript'] } });
@@ -288,7 +304,19 @@ test('pins slide changes and captures a screen image while recording, then creat
   expect(notes).toContainEqual(expect.objectContaining({ type: 'math', contentMd: 'E = mc^2', audioStartMs: markers.image }));
   await image.getByRole('button', { name: 'Close', exact: true }).click();
   await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
+  const slide = deck.getByRole('textbox', { name: 'Slide' });
+  await slide.fill('2');
   await deck.getByRole('button', { name: 'Extract Formula' }).click();
+  try {
+    await expect(slide).toBeDisabled();
+    await expect(deck.getByRole('button', { name: 'Go' })).toBeDisabled();
+    await slide.evaluate((input: HTMLInputElement) => {
+      input.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await expect(deck.locator('iframe')).toHaveAttribute('src', /#page=1&view=Fit$/);
+  } finally {
+    completeDeckExtraction();
+  }
   await expect(deck.getByRole('status')).toHaveText('Formula added to the notes.');
   await deck.getByRole('button', { name: 'Close', exact: true }).click();
   const blocks = page.locator('[data-block-id]');

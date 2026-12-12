@@ -200,7 +200,7 @@ export function LectureVisuals({
   }
 
   function goToPage(value: number) {
-    if (!preview || !visualPage(String(value)) || preview.page === value) return;
+    if (extraction.current || !preview || !visualPage(String(value)) || preview.page === value) return;
     const { visual } = preview;
     const isLiveSlide = Boolean(recordingId && visual.collection === recordingId);
     const atMs = isLiveSlide ? readRecordingMs(recordingId!) : preview.atMs;
@@ -282,57 +282,59 @@ export function LectureVisuals({
   return (
     <>
       <section aria-label="Slide and image attachments"
-        className="mx-auto mb-2 mt-3 w-full max-w-[72ch] shrink-0 px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
-        <details className="group/attachments rounded-xl border border-[var(--border-hairline)]">
-          <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3 font-medium [&::-webkit-details-marker]:hidden">
-            <span>Slides &amp; Images{entries.length ? ' (' + entries.length + ')' : ''}</span>
-            <Icon name="chevron-down" aria-hidden="true" size={16}
-              className="shrink-0 text-[var(--text-secondary)] group-open/attachments:rotate-180 motion-safe:transition-transform motion-safe:duration-150" />
-          </summary>
-          <div className="flex max-h-[min(40dvh,18rem)] flex-col gap-2 overflow-y-auto border-t border-[var(--border-hairline)] px-3 py-2">
-            <div className="flex flex-wrap gap-2">
-              <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => pdfInput.current?.click()}>Add Slide PDF</CustomButton>
-              {recordingId && captureAvailable && (
-                <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
-                  const target = { id: recordingId, ms: readRecordingMs(recordingId) };
-                  void run(async (signal) => {
-                    const image = await takeLectureScreenshot();
-                    await addImage(image, { ...target, ms: Math.max(target.ms, readRecordingMs(target.id)) }, signal);
-                  });
-                }}>Capture Screen</CustomButton>
-              )}
-              {recordingId && (
-                <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
-                  pickingImageAt.current = { id: recordingId, ms: readRecordingMs(recordingId) };
-                  imageInput.current?.click();
-                }}>Take or Add Photo</CustomButton>
+        className="mt-1 w-full shrink-0 overflow-hidden py-2 [scrollbar-gutter:stable_both-edges] [&~main_.vn-canvas-scroll]:[scrollbar-gutter:stable_both-edges]">
+        <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
+          <details className="group/attachments rounded-xl border border-[var(--border-hairline)]">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3 font-medium [&::-webkit-details-marker]:hidden">
+              <span>Slides &amp; Images{entries.length ? ' (' + entries.length + ')' : ''}</span>
+              <Icon name="chevron-down" aria-hidden="true" size={16}
+                className="shrink-0 text-[var(--text-secondary)] group-open/attachments:rotate-180 motion-safe:transition-transform motion-safe:duration-150" />
+            </summary>
+            <div className="flex max-h-[min(40dvh,18rem)] flex-col gap-2 overflow-y-auto border-t border-[var(--border-hairline)] px-3 py-2">
+              <div className="flex flex-wrap gap-2">
+                <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => pdfInput.current?.click()}>Add Slide PDF</CustomButton>
+                {recordingId && captureAvailable && (
+                  <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
+                    const target = { id: recordingId, ms: readRecordingMs(recordingId) };
+                    void run(async (signal) => {
+                      const image = await takeLectureScreenshot();
+                      await addImage(image, { ...target, ms: Math.max(target.ms, readRecordingMs(target.id)) }, signal);
+                    });
+                  }}>Capture Screen</CustomButton>
+                )}
+                {recordingId && (
+                  <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
+                    pickingImageAt.current = { id: recordingId, ms: readRecordingMs(recordingId) };
+                    imageInput.current?.click();
+                  }}>Take or Add Photo</CustomButton>
+                )}
+              </div>
+              <input ref={pdfInput} aria-label="Choose a slide PDF" type="file" accept="application/pdf,.pdf" hidden onChange={takePdf} />
+              <input ref={imageInput} aria-label="Choose a photo" type="file" accept="image/png,image/jpeg,image/webp" capture="environment" hidden onChange={takeImage} />
+              {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
+              <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
+              {!visiblePreview && (feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
+              {!visiblePreview && vocabularyReview}
+              {entries.length > 0 && (
+                <ul className="m-0 grid list-none gap-2 p-0">
+                  {entries.map(({ visual, page, atMs, index }) => (
+                    <li key={visual.id + ':' + index} className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-2">
+                      <button type="button" className="min-h-[44px] min-w-0 flex-1 truncate text-left text-sm font-medium"
+                        onClick={() => void showVisual(visual, page, atMs)}>
+                        {visual.name}{visual.kind === 'pdf' ? ' · Slide ' + page : ''}
+                      </button>
+                      {visual.collection === staged ? <span className="text-xs">Next recording</span> : (
+                        <button type="button" className="min-h-[44px] min-w-[44px] text-xs tabular-nums"
+                          aria-label={'Seek to ' + formatExportTimestampMs(atMs)}
+                          onClick={() => onSeek(visual.collection, atMs)}>{formatExportTimestampMs(atMs)}</button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
-            <input ref={pdfInput} aria-label="Choose a slide PDF" type="file" accept="application/pdf,.pdf" hidden onChange={takePdf} />
-            <input ref={imageInput} aria-label="Choose a photo" type="file" accept="image/png,image/jpeg,image/webp" capture="environment" hidden onChange={takeImage} />
-            {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
-            <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
-            {!visiblePreview && (feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
-            {!visiblePreview && vocabularyReview}
-            {entries.length > 0 && (
-              <ul className="m-0 grid list-none gap-2 p-0">
-                {entries.map(({ visual, page, atMs, index }) => (
-                  <li key={visual.id + ':' + index} className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-2">
-                    <button type="button" className="min-h-[44px] min-w-0 flex-1 truncate text-left text-sm font-medium"
-                      onClick={() => void showVisual(visual, page, atMs)}>
-                      {visual.name}{visual.kind === 'pdf' ? ' · Slide ' + page : ''}
-                    </button>
-                    {visual.collection === staged ? <span className="text-xs">Next recording</span> : (
-                      <button type="button" className="min-h-[44px] min-w-[44px] text-xs tabular-nums"
-                        aria-label={'Seek to ' + formatExportTimestampMs(atMs)}
-                        onClick={() => onSeek(visual.collection, atMs)}>{formatExportTimestampMs(atMs)}</button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </details>
+          </details>
+        </div>
       </section>
 
       <CustomDialog open={visiblePreview !== null} onClose={closePreview}
@@ -343,6 +345,7 @@ export function LectureVisuals({
               <>
                 <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => {
                   event.preventDefault();
+                  if (extraction.current) return;
                   const value = visualPage(pageInput.trim());
                   if (value) goToPage(value);
                   else setPreviewFeedback('Enter a slide number between 1 and ' + MAX_SLIDE_PAGE + '.');
@@ -350,7 +353,7 @@ export function LectureVisuals({
                   <CustomButton type="button" variant="secondary" size="sm" disabled={extracting || visiblePreview.page <= 1}
                     onClick={() => goToPage(visiblePreview.page - 1)}>Previous slide</CustomButton>
                   <label className="flex items-center gap-2 text-sm">Slide
-                    <input value={pageInput} onChange={(event) => setPageInput(event.target.value)} inputMode="numeric"
+                    <input value={pageInput} onChange={(event) => setPageInput(event.target.value)} inputMode="numeric" disabled={extracting}
                       className="min-h-[44px] w-16 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 text-base" />
                   </label>
                   <CustomButton type="submit" variant="secondary" size="sm" disabled={extracting}>Go</CustomButton>
@@ -397,8 +400,8 @@ export function LectureVisuals({
               <p className="text-xs text-[var(--text-secondary)]">Formula and code extraction sends this attachment to Gemini.</p>
             )}
             {suggestions?.visualId === visiblePreview.visual.id && vocabularyReview}
-            {(previewFeedback || extracting || feedback || working) && (
-              <p role="status" className="text-sm">{previewFeedback || (extracting ? 'Reading this attachment…' : feedback || 'Working on the attachment…')}</p>
+            {(previewFeedback || extracting || working) && (
+              <p role="status" className="text-sm">{previewFeedback || (extracting ? 'Reading this attachment…' : 'Working on the attachment…')}</p>
             )}
           </div>
         )}

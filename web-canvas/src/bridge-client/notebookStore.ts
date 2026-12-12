@@ -855,13 +855,11 @@ export class NotebookStore {
     const blocks = [...this.getBlocks(input.lectureId)];
     const now = this.clock();
     const afterIdx = input.afterBlockId ? blocks.findIndex((b) => b.id === input.afterBlockId) : -1;
-    const firstKey = blocks[0]?.sortKey ?? null;
-    const headKey = prepend ? FractionalIndex.between(null, firstKey) : null;
-    if (prepend && !headKey) throw new Error('Could not add a note at the start of this session.');
-    const sortKey = headKey ??
-      (afterIdx >= 0
+    const sortKey = prepend
+      ? betweenSortKey(null, blocks.find((block) => block.sortKey)?.sortKey ?? null)
+      : afterIdx >= 0
         ? betweenSortKey(blocks[afterIdx]!.sortKey, blocks[afterIdx + 1]?.sortKey ?? null)
-        : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null));
+        : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
     const nextRevision = this.state.revision + 1;
     const created: NoteBlock = {
       id: `user_${now}_${Math.random().toString(36).slice(2, 6)}`,
@@ -878,8 +876,10 @@ export class NotebookStore {
       revision: nextRevision,
       updatedAt: now,
     };
-    if (prepend) blocks.unshift(created);
-    else if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
+    if (prepend) {
+      const position = blocks.findIndex((block) => block.sortKey.length > 0 && sortKey < block.sortKey);
+      blocks.splice(position >= 0 ? position : blocks.length, 0, created);
+    } else if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
     else blocks.push(created);
     this.state.blocksByLecture[input.lectureId] = blocks;
     this.state.revision = nextRevision;
