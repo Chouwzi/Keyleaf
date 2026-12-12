@@ -231,7 +231,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                         op: .captureStop(LectureIdPayload(lectureId: activeId))
                     )
                     let (reply, patches) = await router.handleIntent(stopIntent)
-                    await applyNativeSideEffects(for: stopIntent, reply: reply, patches: patches)
+                    await applyNativeSideEffects(for: stopIntent, reply: reply, courseLectureIds: [])
                     for patch in patches {
                         if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                             pushSink?(json)
@@ -265,7 +265,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                     if reply.isOk {
                         // Replace placeholder Live Activity created in extension with active capture lecture.
                         await liveActivity.end()
-                        await applyNativeSideEffects(for: startIntent, reply: reply, patches: patches)
+                        await applyNativeSideEffects(for: startIntent, reply: reply, courseLectureIds: [])
                         for patch in patches {
                             if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                                 pushSink?(json)
@@ -510,7 +510,6 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
         default:
             break
         }
-
     }
 
     private func refreshPrivateSpotlightEntries() async {
