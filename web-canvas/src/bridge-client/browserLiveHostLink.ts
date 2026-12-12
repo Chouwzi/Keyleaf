@@ -9,7 +9,9 @@ import {
 } from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
 import type { FileSummaryProgress } from '../shared/fileSummary';
-import { exportPcLectureMarkdown } from '../shared/noteFormatting';
+import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
+import type { VisualNoteWriter } from '../shared/lectureVisuals';
+import { deleteLectureVisuals } from '../shared/lectureVisualStorage';
 import {
   type BlockDelta,
   type CaptureIntentRequest,
@@ -551,13 +553,15 @@ export class BrowserLiveHostLink implements HostLink {
         return;
       }
 
-      case 'notebook.deleteCourse':
-        this.sessionController.cleanupDeletedLectures(
-          this.store.deleteCourse(frame.payload.courseId),
-        );
+      case 'notebook.deleteCourse': {
+        const courseId = frame.payload.courseId;
+        const deletedLectureIds = this.store.deleteCourse(courseId);
+        this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
+        this.sessionController.cleanupDeletedLectures(deletedLectureIds);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
         return;
+      }
 
       case 'notebook.selectLecture':
         if (!this.store.selectLecture(frame.payload.lectureId)) {
@@ -571,6 +575,7 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteLecture':
         this.store.deleteLecture(frame.payload.lectureId);
+        this.removeLectureAttachments([frame.payload.lectureId]);
         this.sessionController.cleanupDeletedLecture(frame.payload.lectureId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -737,6 +742,46 @@ export class BrowserLiveHostLink implements HostLink {
   }
 
   // ─── Intent Sub-Handlers ──────────────────────────────────────────────────
+
+  addLectureVisualNote: VisualNoteWriter = (lectureId, type, source, atMs, language) => {
+    if (this.disposed || !this.store.getLectures().some((lecture) => lecture.id === lectureId)) {
+      throw new Error('This session is no longer available.');
+    }
+    const rawLanguage = language?.trim() ?? '';
+    const languageIsText =
+      /^[a-z0-9#+.-]{1,24}$/i.test(rawLanguage) &&
+      !getVisualBlockKind({ type: 'code', codeLang: rawLanguage });
+    const codeLang = type === 'code' ? (languageIsText ? rawLanguage : 'text') : null;
+    const contentMd =
+      type === 'math'
+        ? source.trim().replace(/^\$\$|\$\$$/g, '').trim()
+        : source.replace(/^\s*```[^\n]*\n|\n```\s*$/g, '').trimEnd();
+    if (!contentMd.trim()) throw new Error('No readable formula or code was found.');
+    const time = Number.isFinite(atMs) ? Math.max(0, Math.floor(atMs)) : 0;
+    const anchor = this.store
+      .getActiveBlocks(lectureId)
+      .findLast((block) => block.audioStartMs <= time);
+    const mutations = this.store.applyUserCreateBlock(
+      {
+        lectureId,
+        afterBlockId: anchor?.id,
+        type,
+        contentMd,
+        codeLang,
+        audioStartMs: time,
+        audioEndMs: time,
+      },
+      { prepend: !anchor },
+    );
+    this.emitNotebookDelta({ lectureId, revision: this.store.getRevision(), mutations });
+  };
+
+  private removeLectureAttachments(collections: string[]): void {
+    if (typeof indexedDB === 'undefined') return;
+    void deleteLectureVisuals(collections).catch((error: unknown) => {
+      console.warn('Could not remove local attachments.', error);
+    });
+  }
 
   private emitBlockMutationResult(
     intentId: string,

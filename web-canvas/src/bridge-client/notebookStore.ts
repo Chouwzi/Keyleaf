@@ -856,12 +856,13 @@ export class NotebookStore {
     calloutKind?: CalloutKind | null;
     audioStartMs?: number;
     audioEndMs?: number;
-  }): BlockDelta[] {
+  }, { prepend = false }: { prepend?: boolean } = {}): BlockDelta[] {
     const blocks = [...this.getBlocks(input.lectureId)];
     const now = this.clock();
     const afterIdx = input.afterBlockId ? blocks.findIndex((b) => b.id === input.afterBlockId) : -1;
-    const sortKey =
-      afterIdx >= 0
+    const sortKey = prepend
+      ? betweenSortKey(null, blocks.find((block) => block.sortKey)?.sortKey ?? null)
+      : afterIdx >= 0
         ? betweenSortKey(blocks[afterIdx]!.sortKey, blocks[afterIdx + 1]?.sortKey ?? null)
         : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
     const nextRevision = this.state.revision + 1;
@@ -880,7 +881,10 @@ export class NotebookStore {
       revision: nextRevision,
       updatedAt: now,
     };
-    if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
+    if (prepend) {
+      const position = blocks.findIndex((block) => block.sortKey.length > 0 && sortKey < block.sortKey);
+      blocks.splice(position >= 0 ? position : blocks.length, 0, created);
+    } else if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
     else blocks.push(created);
     this.state.blocksByLecture[input.lectureId] = blocks;
     this.state.revision = nextRevision;
@@ -889,7 +893,7 @@ export class NotebookStore {
       {
         type: 'insert',
         block: created,
-        afterBlockId: afterIdx >= 0 ? blocks[afterIdx]!.id : null,
+        afterBlockId: !prepend && afterIdx >= 0 ? blocks[afterIdx]!.id : null,
       },
     ];
   }
