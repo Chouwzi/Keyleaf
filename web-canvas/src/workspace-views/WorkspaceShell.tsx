@@ -271,16 +271,7 @@ function WorkspaceShellInner() {
   );
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [studioControlsOpen, setStudioControlsOpen] = useState<boolean>(false);
-  const [editorModeState, setEditorModeState] = useState<{
-    lectureId: string | null;
-    mode: EditorMode;
-  }>(() => ({ lectureId: doc.state.activeLectureId, mode: 'live' }));
-  const editorMode =
-    editorModeState.lectureId === doc.state.activeLectureId ? editorModeState.mode : 'live';
-  const setEditorMode = useCallback(
-    (mode: EditorMode) => setEditorModeState({ lectureId: doc.state.activeLectureId, mode }),
-    [doc.state.activeLectureId],
-  );
+  const [editorMode, setEditorMode] = useState<EditorMode>('live');
   const previousCaptureStateRef = useRef(capture.state.captureState);
   const [courseDialogOpen, setCourseDialogOpen] = useState(false);
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
@@ -1494,12 +1485,14 @@ function WorkspaceShellInner() {
         isActiveLectureCapturing),
   );
   useEffect(() => {
-    if (editorModeState.lectureId !== doc.state.activeLectureId) {
-      setEditorModeState({ lectureId: doc.state.activeLectureId, mode: 'live' });
-    } else if (!canEditActiveLectureNotes && editorModeState.mode !== 'live') {
-      setEditorModeState({ lectureId: doc.state.activeLectureId, mode: 'live' });
+    if (
+      editorMode !== 'live' &&
+      (capture.state.captureState === 'FINALIZING' ||
+        (activeLecture !== null && !canEditActiveLectureNotes))
+    ) {
+      setEditorMode('live');
     }
-  }, [canEditActiveLectureNotes, doc.state.activeLectureId, editorModeState]);
+  }, [activeLecture, canEditActiveLectureNotes, capture.state.captureState, editorMode]);
   const showPlayer = playback.state.lectureId !== null;
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
