@@ -178,7 +178,7 @@ export function ExportShareModal({
   const { pushToast } = useToast();
 
   const [activeTab, setActiveTab] = useState<ExportShareTab>('export');
-  const [selectedFormat, setSelectedFormat] = useState<ExportFileFormat>('note_file');
+  const [preferredFormat, setSelectedFormat] = useState<ExportFileFormat>('note_file');
   const [options, setOptions] = useState<LectureExportOptions>({ ...DEFAULT_EXPORT_OPTIONS });
   const [shareMode, setShareMode] = useState<ShareAccessMode>('view_only');
   const [shareIncludeTimestamps, setShareIncludeTimestamps] = useState<boolean>(true);
@@ -196,6 +196,7 @@ export function ExportShareModal({
   const protectedExport = privacy.privateCount > 0 || masked || unavailable;
   const copyOnly = protectedExport && typeof window !== 'undefined'
     && (hasAndroidHostLink(window) || hasWebKitHostLink(window));
+  const selectedFormat = copyOnly && preferredFormat !== 'formatted' ? 'note_file' : preferredFormat;
   const hasSavedAudio = sourceHasAudio && !protectedExport;
   const lecture = useMemo(() => masked && sourceLecture
     ? { ...sourceLecture, title: lectureTitleReview.text } : sourceLecture, [masked, sourceLecture, lectureTitleReview]);
@@ -274,7 +275,7 @@ export function ExportShareModal({
   const embedded = typeof window !== 'undefined' && window.parent !== window;
 
   const formatOptions = useMemo<ReadonlyArray<FormatOption>>(
-    () => [
+    () => ([
       {
         id: 'formatted',
         badge: 'TXT',
@@ -312,8 +313,8 @@ export function ExportShareModal({
         id: 'srt', badge: 'SRT', name: 'Captions (.srt)',
         description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
       },
-    ],
-    [embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles],
+    ] satisfies FormatOption[]).filter(({ id }) => !copyOnly || id === 'formatted' || id === 'note_file'),
+    [copyOnly, embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles],
   );
 
   const shareUrl = useMemo(() => protectedExport ? '' : buildLocalShareUrl(course, lecture), [course, lecture, protectedExport]);

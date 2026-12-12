@@ -42,6 +42,8 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
     private var loopbackAdapter: LoopbackAssetAdapter?
     private var router: HostLinkRouter?
     private var storage: KeyleafSQLiteStore?
+    private let notePrivacy = NotePrivacyStorage()
+    private var spotlightUpdate: Task<Void, Never>?
     private var pushSink: (@MainActor (String) -> Void)?
     private var bootstrapped = false
     private var lastLiveActivityUpdateSec: Int = -1
@@ -103,6 +105,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             self.canvasURL = baseURL
             self.startupErrorMessage = nil
 
+            await refreshPrivateSpotlightEntries()
             await drainAppGroupHandoffs()
         } catch {
             self.startupErrorMessage = NativeCopyCatalog.startupFailed
@@ -126,6 +129,10 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
 
     public func openExternalURLInSafari(_ url: URL) {
         externalSafariURL = url
+    }
+
+    public func notePrivacyDidChange(lectureId: String) async {
+        await indexLectureInSpotlight(lectureId: lectureId, removePrevious: true)
     }
 
     public func handleInboundIntentJSON(_ rawJSON: String) async -> (replyJSON: String, statePatchJSONs: [String]) {
@@ -439,7 +446,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             await indexLectureInSpotlight(lectureId: payload.lectureId)
 
         case .notebookDeleteLecture(let payload):
-            try? await spotlight.removeLecture(lectureId: payload.lectureId)
+            await indexLectureInSpotlight(lectureId: payload.lectureId, removePrevious: true)
 
         case .notebookExportMarkdown(let payload):
             if payload.mode == .clipboard,
@@ -492,14 +499,31 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
         _ = patches
     }
 
-    private func indexLectureInSpotlight(lectureId: String) async {
-        guard let storage,
-              let (lecture, _) = try? storage.getLecture(lectureId) else {
+    private func refreshPrivateSpotlightEntries() async {
+        guard let lectureIds = notePrivacy.savedLectureIDs() else {
+            try? await spotlight.removeAllLectures()
             return
         }
-        let courseTitle = (try? storage.getCourse(lecture.courseId))?.title ?? ""
-        let blocks = (try? storage.listBlocks(lectureId: lectureId)) ?? []
-        try? await spotlight.indexLecture(lecture, courseTitle: courseTitle, blocks: blocks)
+        for lectureId in lectureIds {
+            await indexLectureInSpotlight(lectureId: lectureId, removePrevious: true)
+        }
+    }
+
+    private func indexLectureInSpotlight(lectureId: String, removePrevious: Bool = false) async {
+        // A running update must finish before replacing or removing that searchable entry.
+        let preceding = spotlightUpdate
+        let update = Task { @MainActor [weak self] in
+            await preceding?.value
+            guard let self else { return }
+            if removePrevious { try? await spotlight.removeLecture(lectureId: lectureId) }
+            guard let storage, let (lecture, _) = try? storage.getLecture(lectureId) else { return }
+            let courseTitle = (try? storage.getCourse(lecture.courseId))?.title ?? ""
+            let blocks = (try? storage.listBlocks(lectureId: lectureId, includeReplacementHistory: true)) ?? []
+            let visible = notePrivacy.publicBlocks(for: lectureId, from: blocks)
+            try? await spotlight.indexLecture(lecture, courseTitle: courseTitle, blocks: visible)
+        }
+        spotlightUpdate = update
+        await update.value
     }
 
     private static func resolveLocalAudioURL(relativePath: String) -> URL? {

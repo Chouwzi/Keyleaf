@@ -10,8 +10,8 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let initial = NotePrivacyStorage(defaults: defaults)
         let settings = #"{"marked":["previous"],"publicIds":[],"unrelated":"omit this"}"#
-        XCTAssertTrue(initial.save(["lectureId": "lecture", "settings": settings]))
-        XCTAssertFalse(initial.save([
+        XCTAssertEqual(initial.save(["lectureId": "lecture", "settings": settings]), "lecture")
+        XCTAssertNil(initial.save([
             "lectureId": "lecture",
             "settings": #"{"marked":["previous"],"publicIds":["previous"]}"#,
         ]))
@@ -30,7 +30,7 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reopenedSettings.utf8)) as? [String: Any])
         XCTAssertEqual(decoded["marked"] as? [String], ["previous"])
         XCTAssertNil(decoded["unrelated"])
-        XCTAssertTrue(reopened.save([
+        XCTAssertNotNil(reopened.save([
             "lectureId": "lecture",
             "settings": #"{"marked":["previous","replacement"],"publicIds":[]}"#,
         ]))
@@ -41,7 +41,7 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         XCTAssertEqual(refreshed["marked"] as? [String], ["previous", "replacement"])
         let nextOrigin = LoopbackOriginSpec(port: 50124, launchToken: "next-token")
         XCTAssertEqual(try snapshot(at: nextOrigin), try snapshot(at: origin))
-        XCTAssertTrue(reopened.save(["lectureId": "lecture", "settings": NSNull()]))
+        XCTAssertNotNil(reopened.save(["lectureId": "lecture", "settings": NSNull()]))
         XCTAssertTrue(try snapshot(at: nextOrigin).isEmpty)
     }
 
@@ -52,11 +52,51 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
         let storage = NotePrivacyStorage(defaults: defaults)
         let halfway = String(repeating: "a", count: 550_000)
         let settings = #"{"marked":["\#(halfway)"],"publicIds":[]}"#
-        XCTAssertTrue(storage.save(["lectureId": "first", "settings": settings]))
-        XCTAssertFalse(storage.save(["lectureId": "second", "settings": settings]))
-        XCTAssertFalse(storage.save(["lectureId": String(repeating: "x", count: 1025), "settings": settings]))
-        XCTAssertTrue(storage.save(["lectureId": "first", "settings": NSNull()]))
-        XCTAssertTrue(storage.save(["lectureId": "second", "settings": settings]))
+        XCTAssertNotNil(storage.save(["lectureId": "first", "settings": settings]))
+        XCTAssertNil(storage.save(["lectureId": "second", "settings": settings]))
+        XCTAssertNil(storage.save(["lectureId": String(repeating: "x", count: 1025), "settings": settings]))
+        XCTAssertNotNil(storage.save(["lectureId": "first", "settings": NSNull()]))
+        XCTAssertNotNil(storage.save(["lectureId": "second", "settings": settings]))
+    }
+
+    func testSpotlightOmitsPrivateReplacementTextAndKeywords() throws {
+        let suite = "keyleaf-note-privacy-spotlight-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let privacy = NotePrivacyStorage(defaults: defaults)
+        let lecture = Lecture(
+            id: "lecture", courseId: "course", title: "Class", startedAt: 0, endedAt: 1,
+            durationMs: 1, audioPath: "", status: .completed
+        )
+        func block(_ id: String, _ text: String, supersededBy: String? = nil) -> NoteBlock {
+            NoteBlock(
+                id: id, lectureId: lecture.id, sortKey: "V", type: .paragraph, contentMd: text,
+                codeLang: nil, calloutKind: nil, audioStartMs: 0, audioEndMs: 0,
+                status: supersededBy == nil ? .stable : .retracted, supersededBy: supersededBy,
+                revision: 1, updatedAt: 1
+            )
+        }
+        let notes = [
+            block("original", "", supersededBy: "rewritten"),
+            block("rewritten", "", supersededBy: "latest"),
+            block("latest", "Confidential budget"),
+            block("public", "Public agenda"),
+        ]
+        let marked = #"{"marked":["original"],"publicIds":[]}"#
+        XCTAssertEqual(privacy.save(["lectureId": lecture.id, "settings": marked]), lecture.id)
+        XCTAssertEqual(privacy.savedLectureIDs(), [lecture.id])
+
+        let payload = try SpotlightPayloadBuilder.build(
+            lecture: lecture, courseTitle: "Workshop", blocks: privacy.publicBlocks(for: lecture.id, from: notes)
+        )
+        XCTAssertEqual(payload.contentDescription, "Public agenda")
+        XCTAssertFalse(payload.keywords.map { $0.lowercased() }.contains("confidential"))
+        let unmarked = #"{"marked":["original"],"publicIds":["latest"]}"#
+        XCTAssertNotNil(privacy.save(["lectureId": lecture.id, "settings": unmarked]))
+        XCTAssertEqual(privacy.publicBlocks(for: lecture.id, from: notes).map(\.id), ["latest", "public"])
+
+        defaults.set([lecture.id: "unreadable"], forKey: "keyleaf.privateNotes.v1")
+        XCTAssertTrue(privacy.publicBlocks(for: lecture.id, from: notes).isEmpty)
     }
 
     private func seedCourseAndLecture(_ store: KeyleafSQLiteStore) throws {

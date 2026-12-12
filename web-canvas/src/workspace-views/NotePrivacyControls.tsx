@@ -4,6 +4,7 @@ import { PrivateBlockIds } from '../living-editor/privateBlockIds';
 import {
   parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, setPrivateNote,
 } from '../shared/notePrivacy';
+import { getVisualBlockKind, stripHeadingMarkdown } from '../shared/noteFormatting';
 import { CustomButton, useToast } from '../ui-primitives';
 import './notePrivacy.css';
 
@@ -67,10 +68,20 @@ export function usePublicSearchHits(hits: readonly SearchHit[], activeBlocks: re
     const privacyByLecture = new Map(lectureIds.map((id, index) => [id, marked[index] && new Set(marked[index])]));
     return hits.filter(({ lectureId, blockId }) => {
       const ids = privacyByLecture.get(lectureId);
-      return ids && !ids.has(blockId) && !(lectureId === activeLectureId && activePrivateIds.has(blockId));
+      if (!ids || ids.has(blockId)) return false;
+      // An inactive lecture's search hits do not carry replacement history.
+      return lectureId === activeLectureId ? !activePrivateIds.has(blockId) : ids.size === 0;
     });
   }, [hits, lectureIds, snapshot, activeLectureId, activePrivateIds]);
   return { publicHits, activePrivateIds };
+}
+
+function notePreview(block: NoteBlock, index: number): string {
+  const visual = getVisualBlockKind(block);
+  if (visual) return visual === 'svg' ? 'Diagram' : 'Chart';
+  if (block.type === 'code') return 'Code block';
+  if (block.type === 'math') return 'Math formula';
+  return stripHeadingMarkdown(block.contentMd).slice(0, 100) || `Note ${index + 1}`;
 }
 
 export function NotePrivacyControls({ lectureId, blocks, children }: {
@@ -172,7 +183,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
             </p>
             {unavailable ? <p role="status" className="text-sm">Private note settings are unavailable.</p> : visibleBlocks.map((block, index) => (
               <div key={block.id} className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]">
-                <span className="min-w-0 truncate text-sm">{ids.has(block.id) ? `Private note ${index + 1}` : block.contentMd.trim().slice(0, 100) || `Note ${index + 1}`}</span>
+                <span className="min-w-0 truncate text-sm">{ids.has(block.id) ? `Private note ${index + 1}` : notePreview(block, index)}</span>
                 <CustomButton variant="secondary" size="sm" aria-label={`${ids.has(block.id) ? 'Make public' : 'Make private'}, note ${index + 1}`}
                   onClick={async () => {
                     try { await setPrivateNote(lectureId, block.id, !ids.has(block.id)); }

@@ -10,6 +10,7 @@ public protocol WebCanvasBridgeDelegate: AnyObject {
     func handleInboundIntentJSON(_ rawJSON: String) async -> (replyJSON: String, statePatchJSONs: [String])
     func openExternalURLInSafari(_ url: URL)
     func webCanvasDidAttachPushSink(_ pushSink: (@MainActor (String) -> Void)?)
+    func notePrivacyDidChange(lectureId: String) async
 }
 
 /// SwiftUI thin shell hosting `WKWebView` over the single inset seam:
@@ -198,10 +199,14 @@ public struct WebCanvasView: UIViewRepresentable {
                 return (nil, HostErrorCode.permissionDenied.rawValue)
             }
             if message.name == NotePrivacyStorage.handlerName {
-                guard notePrivacy.save(message.body) else {
+                guard let bridgeDelegate else {
+                    return (nil, HostErrorCode.internalError.rawValue)
+                }
+                guard let lectureId = notePrivacy.save(message.body) else {
                     return (nil, HostErrorCode.validationError.rawValue)
                 }
                 refreshDocumentScripts(userContentController)
+                await bridgeDelegate.notePrivacyDidChange(lectureId: lectureId)
                 return (true, nil)
             }
 

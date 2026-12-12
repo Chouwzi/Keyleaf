@@ -1728,6 +1728,7 @@ function WorkspaceShellInner() {
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
               searchHits={doc.state.searchHits ?? []}
+              blocks={doc.state.blocks}
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}

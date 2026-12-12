@@ -33,6 +33,7 @@ test('persists private notes and filters clipboard, files and sharing without ch
   const diagram = page.locator('[data-block-id="diagram"]');
   await expect(diagram.getByRole('button', { name: 'Download SVG' })).toBeVisible();
   await page.getByText('Private Notes', { exact: true }).click();
+  await expect(page.locator('[data-private-note-controls]').getByText('Diagram', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Make private, note 1' }).click();
   await page.getByRole('button', { name: 'Make private, note 4' }).click();
   await expect(page.locator('[data-block-id="hidden"]')).toHaveAttribute('data-private-note', '');
@@ -241,7 +242,8 @@ test('offers the filtered clipboard on mobile apps that cannot download filtered
   const dialog = page.getByRole('dialog', { name: /^Export & Share/ });
   await expect(dialog.getByText('Use Copy Notes to export filtered notes on this device.')).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Save Note File' })).toHaveCount(0);
-  await dialog.getByRole('radio', { name: /Word/ }).click();
+  await expect(dialog.getByRole('radio', { name: /Word|Printable|Audio Track|Captions/ })).toHaveCount(0);
+  await dialog.getByRole('radio', { name: /Formatted Notes/ }).click();
   await expect(dialog.getByRole('button', { name: 'Download Word' })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Copy Notes' }).click();
   const text = await page.evaluate(() => sessionStorage.getItem('privacy-test-clipboard'));
@@ -249,13 +251,19 @@ test('offers the filtered clipboard on mobile apps that cannot download filtered
   expect(text).not.toContain('Personal budget limit');
 });
 
-test('hides private headings from the outline and private snippets from search', async ({ page }, info) => {
+test('hides private headings and snippets from the outline, quick matches and full search', async ({ page }, info) => {
   test.skip(info.project.name !== 'tablet-landscape', 'Exercises the desktop outline and global search together.');
   await page.goto('/?live=1');
   await page.evaluate(() => {
     const key = 'keyleaf:pc:notebook:v1';
     const stored = JSON.parse(localStorage.getItem(key)!);
     stored.blocksByLecture.lecture[0].type = 'h2';
+    stored.lectures.push({ ...stored.lectures[0], id: 'other', title: 'Previous session' });
+    stored.blocksByLecture.other = [{
+      ...stored.blocksByLecture.lecture[1],
+      id: 'replacement', lectureId: 'other', contentMd: 'Inactive budget remains private',
+    }];
+    localStorage.setItem('keyleaf:private-notes:v1:other', JSON.stringify({ marked: ['original'], publicIds: [] }));
     localStorage.setItem(key, JSON.stringify(stored));
   });
   await page.reload();
@@ -263,9 +271,13 @@ test('hides private headings from the outline and private snippets from search',
   await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
   await page.getByRole('button', { name: 'Make private, note 1' }).click();
   await expect(page.getByRole('button', { name: /Personal budget limit/ })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Open global search' }).click();
+  await page.getByRole('textbox', { name: 'Search notes', exact: true }).fill('budget');
+  const quickMatches = page.getByRole('region', { name: 'Search results' });
+  await expect(quickMatches).toContainText('Budget ratio');
+  await expect(quickMatches).not.toContainText(/Personal budget limit|Inactive budget remains private/);
+  await quickMatches.getByRole('button', { name: 'Open full search' }).click();
   const results = page.getByRole('dialog', { name: 'Global Search' });
   await results.getByRole('textbox', { name: 'Search Keyleaf' }).fill('budget');
   await expect(results).toContainText('Budget ratio');
-  await expect(results).not.toContainText('Personal budget limit');
+  await expect(results).not.toContainText(/Personal budget limit|Inactive budget remains private/);
 });
