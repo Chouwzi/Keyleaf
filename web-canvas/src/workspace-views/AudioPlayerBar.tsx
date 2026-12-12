@@ -149,7 +149,16 @@ export function AudioPlayerBar({
       }
     }
     if (wasPlaying && !playback.isPlaying && isReviewingMarks) {
-      stopReviewRef.current?.();
+      const current = reviewClipRef.current;
+      if (current && !current.waitingForPlayback) {
+        current.remainingAudioMs = Math.max(
+          0,
+          current.remainingAudioMs - (Date.now() - current.startedAt) * current.speed,
+        );
+        current.waitingForPlayback = true;
+        current.startedAt = 0;
+        scheduleReviewClip(current);
+      }
     }
   }, [isReviewingMarks, playback.isPlaying, playback.speed, scheduleReviewClip]);
 

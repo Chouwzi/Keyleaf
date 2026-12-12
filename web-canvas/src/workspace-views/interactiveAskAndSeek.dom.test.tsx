@@ -259,6 +259,41 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onTogglePlayPause).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps marked review running across a brief playback buffering pause', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (isPlaying: boolean) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying, speed: 1 }}
+            reviewSegments={[10_000, 30_000]}
+            onTogglePlayPause={vi.fn()}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar(true);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+      vi.advanceTimersByTime(3_000);
+    });
+    renderBar(false);
+    act(() => vi.advanceTimersByTime(2_000));
+    renderBar(true);
+    act(() => vi.advanceTimersByTime(16_999));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(1));
+    expect(onSeek).toHaveBeenCalledWith('lec_review', 30_000);
+  });
+
   it('stops the marked review if playback never starts after seeking', () => {
     vi.useFakeTimers();
     const onSeek = vi.fn();
