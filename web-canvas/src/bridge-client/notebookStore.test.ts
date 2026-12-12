@@ -85,6 +85,31 @@ describe('NotebookStore', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    { firstKey: 'V', expectedPosition: 0 },
+    { firstKey: '', expectedPosition: 1 },
+    { firstKey: '0'.repeat(127) + '1', expectedPosition: 1 },
+  ])('keeps local and projected insertion compatible for head key $firstKey', ({ firstKey, expectedPosition }) => {
+    const store = new NotebookStore();
+    const course = store.saveCourse({ title: 'Course', colorHex: '#2563eb' });
+    const lectureId = store.createLecture(course.id).id;
+    store.applyBlockDeltas(lectureId, [
+      { type: 'insert', block: makeBlock({ id: 'first', lectureId, sortKey: 'V' }) },
+      { type: 'insert', afterBlockId: 'first', block: makeBlock({ id: 'last', lectureId, sortKey: 'W' }) },
+    ]);
+    const beforeInsert = store.getBlocks(lectureId);
+    // Model a legacy key as it is read from persisted notes.
+    beforeInsert[0]!.sortKey = firstKey;
+    const [delta] = store.applyUserCreateBlock({ lectureId, type: 'math', contentMd: 'x^2' }, { prepend: true });
+    expect(delta).toMatchObject({ type: 'insert', afterBlockId: null });
+    if (delta?.type !== 'insert') throw new Error('Expected an inserted note');
+    expect(FractionalIndex.isValidKey(delta.block.sortKey)).toBe(true);
+    expect(delta.block.sortKey.length).toBeLessThanOrEqual(FractionalIndex.SOFT_MAX_KEY_LENGTH);
+    expect(store.getBlocks(lectureId)[expectedPosition]?.id).toBe(delta.block.id);
+    const sortedPosition = beforeInsert.findIndex(({ sortKey }) => sortKey.length > 0 && delta.block.sortKey < sortKey);
+    expect(expectedPosition).toBe(sortedPosition);
+  });
+
   it('manages courses, lectures, and base-62 FractionalIndex block ordering', () => {
     let now = 1_700_000_000_000;
     const store = new NotebookStore({

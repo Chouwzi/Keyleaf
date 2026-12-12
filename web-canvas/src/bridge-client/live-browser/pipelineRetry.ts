@@ -470,12 +470,18 @@ function sha256HexSync(input: string): string {
     .join('');
 }
 
+export interface AiServiceFingerprintContext {
+  serviceMode?: 'hosted' | 'personal';
+  cloudBaseUrl?: string | null;
+}
+
 export function buildAiConfigFingerprint(
   settings: Pick<
     AppSettings,
     'baseUrl' | 'liveModel' | 'apiKey' | 'cfAccessClientId' | 'cfAccessClientSecret'
   > &
     Partial<Pick<AppSettings, 'consolidatorModel'>>,
+  serviceContext?: AiServiceFingerprintContext,
 ): string {
   const canonicalPayload = JSON.stringify([
     (settings.baseUrl ?? '').trim(),
@@ -484,6 +490,8 @@ export function buildAiConfigFingerprint(
     (settings.consolidatorModel ?? '').trim(),
     (settings.cfAccessClientId ?? '').trim(),
     (settings.cfAccessClientSecret ?? '').trim(),
+    serviceContext?.serviceMode ?? 'personal',
+    (serviceContext?.cloudBaseUrl ?? '').trim(),
   ]);
   return sha256HexSync(`${FINGERPRINT_SESSION_SALT}:${canonicalPayload}`);
 }
@@ -564,9 +572,12 @@ export class PipelineRecoveryTracker {
     this.lastNoticeKey = null;
   }
 
-  getOpenBreaker(settings: AppSettings): AiCircuitBreakerState | null {
+  getOpenBreaker(
+    settings: AppSettings,
+    serviceContext?: AiServiceFingerprintContext,
+  ): AiCircuitBreakerState | null {
     if (!this.breaker) return null;
-    const fp = buildAiConfigFingerprint(settings);
+    const fp = buildAiConfigFingerprint(settings, serviceContext);
     if (this.breaker.configFingerprint !== fp) {
       this.breaker = null;
       this.lastNoticeKey = null;
@@ -715,6 +726,8 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
   consumedCount: number;
   configFingerprint: string;
   getSettings: () => AppSettings;
+  getServiceContext?: () => AiServiceFingerprintContext;
+  classifyError?: (err: unknown) => ClassifiedPipelineError;
   recovery: PipelineRecoveryTracker;
   clock: () => number;
   sleeper: CancelableSleeper;
@@ -729,12 +742,15 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
     options.onPendingChanged();
     return 'continue';
   }
-  if (buildAiConfigFingerprint(options.getSettings()) !== options.configFingerprint) {
+  if (
+    buildAiConfigFingerprint(options.getSettings(), options.getServiceContext?.()) !==
+    options.configFingerprint
+  ) {
     head.retries = 0;
     options.onPendingChanged();
     return 'continue';
   }
-  const classified = classifyPipelineError(options.err);
+  const classified = (options.classifyError ?? classifyPipelineError)(options.err);
   if (classified.kind === 'empty_clip') {
     options.chunkQueue.splice(0, options.consumedCount);
     options.onEmptyDropped();
@@ -777,7 +793,8 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
     const currentHead = options.chunkQueue[0];
     if (
       currentHead &&
-      buildAiConfigFingerprint(options.getSettings()) !== options.configFingerprint
+      buildAiConfigFingerprint(options.getSettings(), options.getServiceContext?.()) !==
+        options.configFingerprint
     ) {
       currentHead.retries = 0;
     }
