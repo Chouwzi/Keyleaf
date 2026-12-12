@@ -417,15 +417,17 @@ export function LivingEditor({
     ((targetEditor: Editor, allowStaleComposition?: boolean) => void) | null
   >(null);
   applyPendingHydrateSyncRef.current = (targetEditor, allowStaleComposition = false) => {
+    const ignoreStaleComposition = allowStaleComposition || staleCompositionClearedRef.current;
     if (
       !pendingHydrateSyncRef.current ||
       modeRef.current !== 'live' ||
       hydratedLectureRef.current !== lectureIdRef.current ||
-      (!allowStaleComposition && (isComposingRef.current || targetEditor.view.composing))
+      isComposingRef.current ||
+      (!ignoreStaleComposition && targetEditor.view.composing)
     ) {
       return;
     }
-    editSync.flushAll(targetEditor);
+    editSync.flushAll(targetEditor, ignoreStaleComposition);
     const pendingLocalEditIds = editSync.pendingLocalEditIds();
     const merged = mergeBlocksPreservingLocked(
       targetEditor.state.doc,

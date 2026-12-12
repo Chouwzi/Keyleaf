@@ -578,7 +578,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
   });
 
-  it('applies queued AI patches after the stale WebView composition timeout', async () => {
+  it('continues applying queued AI patches and HydrateState after the stale WebView composition timeout', async () => {
     const block = makeBlock({ id: 'stale-composition', contentMd: 'Before AI update' });
     const fixture = mountCaptureEditor([block], 'edit');
     const view = fixture.editor.view;
@@ -611,6 +611,22 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     });
 
     expect(view.dom.textContent).toContain('AI update after timeout');
+
+    const secondHydrate = makeBlock({
+      ...updatedBlock,
+      contentMd: 'Second hydrate after timeout',
+      revision: updatedBlock.revision + 1,
+    });
+    renderCaptureEditor(
+      'live',
+      false,
+      3,
+      [secondHydrate],
+      fixture.onEditBlock,
+      fixture.onLockBlock,
+    );
+
+    expect(view.dom.textContent).toContain('Second hydrate after timeout');
   });
 
   it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
