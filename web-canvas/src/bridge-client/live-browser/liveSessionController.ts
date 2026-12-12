@@ -31,6 +31,14 @@ import {
   decodeSavedAudioSegmentsToSpeechChunks,
 } from './pcAudioEngine';
 import { savePcAudioBlob, type StudioCapturePreferences } from './pcStorage';
+import { readStoredTranscriptLanguage } from '../../shared/transcriptLanguage';
+import {
+  createTranscriptFeed,
+  drainTranscriptFeed,
+  enqueueTranscriptChunk,
+  pickTranscriptSource,
+  type TranscriptFeed,
+} from './pcTranscriptMode';
 import {
   buildAiConfigFingerprint,
   classifyPipelineError,
@@ -70,6 +78,8 @@ interface QueuedAudioChunk {
   startMs: number;
   endMs: number;
   retries: number;
+  /** Set for transcript mode: the speech text already turned into notes. */
+  text?: string;
 }
 
 type ConsolidationKind = 'none' | 'pass2' | 'master_review' | 'rebuild';
@@ -127,6 +137,7 @@ export interface LiveSessionHostDelegate {
   onLiveCaption(lectureId: string, text: string, timestampMs: number): void;
   onRefinementStatus(status: RefinementStatus): void;
   onToast?(ok: boolean, message: string): void;
+  onCaptureError?(message: string): void;
   onPipelineNotice?(code: HostErrorCode, userMessage: string): void;
 }
 
@@ -226,6 +237,8 @@ export class LiveSessionController {
   private activeStopLectureId: string | null = null;
 
   private chunkQueue: QueuedAudioChunk[] = [];
+  private transcriptFeed: TranscriptFeed | null = null;
+  private drainingTranscriptLectureId: string | null = null;
   private readonly drainRunner = createSingleFlightDrain();
   private consolidating = false;
   private consolidationKind: ConsolidationKind = 'none';
@@ -260,6 +273,24 @@ export class LiveSessionController {
 
     const synthesisAiClient: PcAiClientLike = {
       testConnection: (settings) => this.aiClient.testConnection(settings),
+      ...(this.aiClient.completeTextChunk
+        ? {
+            completeTextChunk: (
+              settings: AppSettings,
+              systemPrompt: string,
+              userContext: string,
+              transcript: string,
+              onPartialVerbatim?: (text: string) => void,
+            ) =>
+              this.aiClient.completeTextChunk!(
+                settings,
+                systemPrompt,
+                userContext,
+                transcript,
+                onPartialVerbatim,
+              ),
+          }
+        : {}),
       completeAudioChunk: (settings, systemPrompt, userContext, wavBytes, onPartialVerbatim) =>
         this.aiClient.completeAudioChunk(
           settings,
@@ -268,8 +299,7 @@ export class LiveSessionController {
           wavBytes,
           onPartialVerbatim,
         ),
-      consolidateDrafts: (settings, systemPrompt, draftsJson, modelOverride, onStreamEvent) => {
-        const streamCancelToken = this.consolidationCancelToken;
+      consolidateDrafts: (settings, systemPrompt, draftsJson, modelOverride, onStreamEvent) => {        const streamCancelToken = this.consolidationCancelToken;
         const streamLectureId = this.consolidationLectureId;
         return this.aiClient.consolidateDrafts(
           settings,
@@ -396,6 +426,8 @@ export class LiveSessionController {
     }
     void this.activeSession?.stop().catch(() => undefined);
     this.activeSession = null;
+    this.transcriptFeed?.dispose();
+    this.transcriptFeed = null;
   }
 
   grantAllPermissions(): void {
@@ -572,6 +604,7 @@ export class LiveSessionController {
 
   pauseCapture(lectureId: string): void {
     if (this.recordingLectureId !== lectureId) return;
+    this.transcriptFeed?.flush(this.elapsedMs);
     this.captureStateEpoch += 1;
     this.activeSession?.pause();
     const existing = this.store.getLectures().find((l) => l.id === lectureId);
@@ -1064,7 +1097,12 @@ export class LiveSessionController {
       enableDenoise: initialPrefs.noiseSuppression,
       getMicSensitivity: () => this.delegate.getCapturePreferences().micSensitivity,
       isDenoiseEnabled: () => this.delegate.getCapturePreferences().noiseSuppression,
-      useBrowserSpeechPreview: this.enableWebSpeechPreview,
+      useBrowserSpeechPreview:
+        this.enableWebSpeechPreview || Boolean(this.transcriptFeed?.onSpeechText),
+      onSpeechResult: this.transcriptFeed?.onSpeechText
+        ? (text, isFinal) => this.transcriptFeed?.onSpeechText?.(text, isFinal)
+        : undefined,
+      speechLanguage: readStoredTranscriptLanguage(),
       initialElapsedMs: baseOffsetMs,
       onLevel: (rmsDb, elapsedMs) => {
         if (this.recordingLectureId !== lectureId) return;
@@ -1077,6 +1115,12 @@ export class LiveSessionController {
       },
       onSpeechChunk: ({ wavBytes, startMs, endMs }) => {
         if (this.disposed || !this.store.getLectures().some((l) => l.id === lectureId)) return;
+        // When the server transcribes the audio, the clip becomes text before it
+        // reaches the note model; otherwise the clip itself is the request.
+        if (this.transcriptFeed) {
+          this.transcriptFeed.onChunk({ wavBytes, startMs, endMs });
+          return;
+        }
         this.chunkQueue.push({ lectureId, wavBytes, startMs, endMs, retries: 0 });
         this.delegate.onCapturePendingChange(this.getPendingChunks());
         this.delegate.onCaptureTelemetry();
@@ -1114,6 +1158,34 @@ export class LiveSessionController {
     this.delegate.onNotebookReset(requestId);
     this.delegate.onCaptureStateChanged();
 
+    const captureSettings = this.store.getInternalSettings();
+    const transcriptSource = this.aiClient.completeTextChunk
+      ? pickTranscriptSource(captureSettings, this.delegate.getCaptureMode())
+      : null;
+    const transcriptFeed = transcriptSource
+      ? createTranscriptFeed(transcriptSource, captureSettings, {
+          language: readStoredTranscriptLanguage(),
+          isActive: () =>
+            this.recordingLectureId === lectureId && this.captureState === 'RECORDING',
+          getElapsedMs: () => this.elapsedMs,
+          onText: ({ text, startMs, endMs }) => {
+            if (this.disposed) return;
+            if (!this.store.getLectures().some((l) => l.id === lectureId)) return;
+            const owned =
+              this.recordingLectureId === lectureId ||
+              this.drainingTranscriptLectureId === lectureId;
+            if (!owned) return;
+            const inFlight = this.drainingQueue ? 1 : 0;
+            enqueueTranscriptChunk(this.chunkQueue, lectureId, { text, startMs, endMs }, inFlight);
+            this.delegate.onCapturePendingChange(this.getPendingChunks());
+            this.delegate.onCaptureTelemetry();
+            void this.drainChunkQueue();
+          },
+          onError: (message) => this.delegate.onCaptureError?.(message),
+        })
+      : null;
+    this.transcriptFeed = transcriptFeed;
+
     let rolledBack = false;
     let startSettled = false;
     let micErrorMessage: string | null = null;
@@ -1122,6 +1194,8 @@ export class LiveSessionController {
     const rollbackFailedStart = (markPermissionDenied: boolean) => {
       if (rolledBack) return;
       rolledBack = true;
+      this.transcriptFeed?.dispose();
+      this.transcriptFeed = null;
       this.applyFailedCaptureRollback(lectureId, sessionRef, rollback, markPermissionDenied);
     };
 
@@ -1186,6 +1260,11 @@ export class LiveSessionController {
   }
 
   private resetOwnedLiveCaptureState(lectureId: string): void {
+    // Keep the transcript feed alive across the reset: its late text still
+    // belongs to this lecture and is drained by finalizeOwnedSessionStop.
+    if (this.transcriptFeed) {
+      this.drainingTranscriptLectureId = lectureId;
+    }
     this.clearLiveCaptureFields();
     if (this.pendingIdleConsolidationLectureId === lectureId) {
       this.pendingIdleConsolidationLectureId = null;
@@ -1257,6 +1336,18 @@ export class LiveSessionController {
 
     if (this.recordingLectureId === lectureId) {
       return;
+    }
+
+    // Every clip is recorded by now. Let the ones still being read finish and
+    // hand their text to the queue, so the last words still become notes.
+    const feed = this.drainingTranscriptLectureId === lectureId ? this.transcriptFeed : null;
+    if (feed) {
+      this.transcriptFeed = null;
+      await drainTranscriptFeed(feed, elapsed, this.elapsedMs, () => {
+        if (this.drainingTranscriptLectureId === lectureId) {
+          this.drainingTranscriptLectureId = null;
+        }
+      });
     }
 
     const prevDur = existingLecture.durationMs ?? 0;
@@ -1785,7 +1876,7 @@ export class LiveSessionController {
 
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
       try {
-        if (this.isHostedModeActive() && this.hosted) {
+        if (chunk.text === undefined && this.isHostedModeActive() && this.hosted) {
           const hostedResult = await this.hosted.bridge.synthesizeAudioChunk({
             lectureId: chunk.lectureId,
             wavBytes: chunk.wavBytes,
@@ -1824,21 +1915,34 @@ export class LiveSessionController {
           continue;
         }
 
-        const result = await this.synthesis.processAudioChunk({
-          lectureId: chunk.lectureId,
-          glossaryHint: course?.glossaryHint ?? '',
-          settings,
-          preferences: this.delegate.getCapturePreferences(),
-          getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
-          wavBytes: chunk.wavBytes,
-          startMs: chunk.startMs,
-          endMs: chunk.endMs,
-          shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
-          onPartialTranscript: (display) => {
-            this.sseCaptionLockUntilMs = this.clock() + 1800;
-            this.delegate.onLiveCaption(chunk.lectureId, display, chunk.endMs);
-          },
-        });
+        const result =
+          chunk.text !== undefined
+            ? await this.synthesis.processTranscriptChunk({
+                lectureId: chunk.lectureId,
+                glossaryHint: course?.glossaryHint ?? '',
+                settings,
+                preferences: this.delegate.getCapturePreferences(),
+                getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
+                transcript: chunk.text,
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+              })
+            : await this.synthesis.processAudioChunk({
+                lectureId: chunk.lectureId,
+                glossaryHint: course?.glossaryHint ?? '',
+                settings,
+                preferences: this.delegate.getCapturePreferences(),
+                getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
+                wavBytes: chunk.wavBytes,
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+                onPartialTranscript: (display) => {
+                  this.sseCaptionLockUntilMs = this.clock() + 1800;
+                  this.delegate.onLiveCaption(chunk.lectureId, display, chunk.endMs);
+                },
+              });
 
         if (!result.committed) {
           this.delegate.onCapturePendingChange(this.getPendingChunks());

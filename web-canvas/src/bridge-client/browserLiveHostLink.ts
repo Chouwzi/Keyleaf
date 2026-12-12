@@ -358,6 +358,15 @@ export class BrowserLiveHostLink implements HostLink {
           this.captureNoticeSeq += 1;
           this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
         },
+        onCaptureError: (message) => {
+          this.captureNoticeSeq += 1;
+          this.replyError(`capture_notice_${this.captureNoticeSeq}`, 'NETWORK_ERROR', message);
+        },
+        onToast: (ok, message) => {
+          void ok;
+          this.captureNoticeSeq += 1;
+          this.replyError(`capture_notice_${this.captureNoticeSeq}`, 'NETWORK_ERROR', message);
+        },
       },
     });
   }

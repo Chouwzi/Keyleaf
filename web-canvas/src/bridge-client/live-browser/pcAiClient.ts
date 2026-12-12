@@ -1036,6 +1036,13 @@ export interface PcAiClientLike {
     wavBytes: Uint8Array,
     onPartialVerbatim?: (text: string) => void,
   ): Promise<{ rawContent: string; latencyMs: number }>;
+  completeTextChunk?(
+    settings: AppSettings,
+    systemPrompt: string,
+    userContext: string,
+    transcript: string,
+    onPartialVerbatim?: (text: string) => void,
+  ): Promise<{ rawContent: string; latencyMs: number }>;
   consolidateDrafts(
     settings: AppSettings,
     systemPrompt: string,
@@ -1600,6 +1607,46 @@ export class PcAiClient implements PcAiClientLike {
               },
             ],
           },
+        ],
+      }),
+      {
+        model,
+        useResponseFormat: true,
+        timeouts: this.timeouts.live,
+        onPartialVerbatim,
+      },
+    );
+  }
+
+  /**
+   * Structures a slice of speech that was already transcribed. No audio part
+   * is built, so a text-only model can serve this request.
+   */
+  async completeTextChunk(
+    settings: AppSettings,
+    systemPrompt: string,
+    userContext: string,
+    transcript: string,
+    onPartialVerbatim?: (text: string) => void,
+  ): Promise<{ rawContent: string; latencyMs: number }> {
+    const url = normalizeCompletionsUrl(settings.baseUrl);
+    if (!url) throw new Error('Enter a valid server address.');
+    const model = settings.liveModel.trim();
+    if (!model) throw new Error('Enter a fast note mode name.');
+    const cleanTranscript = transcript.replace(/\s+/g, ' ').trim();
+    if (!cleanTranscript) throw new Error('No speech was detected in this part.');
+
+    return this.executeStreamingWithFallback(
+      url,
+      settings,
+      (withFormat, withStream) => ({
+        model,
+        temperature: 0.2,
+        ...(withStream ? { stream: true } : {}),
+        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: `${userContext}\n\nNEW_TRANSCRIPT:\n${cleanTranscript}` },
         ],
       }),
       {

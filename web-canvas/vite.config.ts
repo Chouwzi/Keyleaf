@@ -236,7 +236,15 @@ const DEFAULT_AI_PROXY_TIMEOUTS = {
   totalTimeoutMs: 180_000,
 } as const;
 
-const MAX_AI_PROXY_REQUEST_BYTES = 25 * 1024 * 1024;
+/**
+ * Largest envelope this dev proxy will read. Twelve megabytes of recorded audio
+ * arrive as roughly sixteen megabytes of base64, so the envelope needs headroom
+ * above the decoded limit.
+ */
+const MAX_AI_PROXY_REQUEST_BYTES = 17 * 1024 * 1024;
+/** Largest upstream body, after decoding, that this proxy will forward. */
+const MAX_AI_PROXY_UPSTREAM_BYTES = 12 * 1024 * 1024;
+/** Largest upstream answer this proxy will read back into memory. */
 const MAX_AI_PROXY_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_RETRY_AFTER_HEADER_LENGTH = 64;
 const PRINTABLE_ASCII_HEADER_RE = /^[\x20-\x7e]{1,64}$/;
@@ -662,6 +670,27 @@ export function handleAiProxyRequest(
           sendProxyJsonError(res, 400, 'Invalid proxy request body');
           return;
         }
+        if (parsed.bodyBase64 !== undefined && typeof parsed.bodyBase64 !== 'string') {
+          sendProxyJsonError(res, 400, 'Invalid proxy request body');
+          return;
+        }
+        // Audio arrives base64-encoded so JSON stays valid; decode it here and
+        // refuse a body that would expand past the upstream limit.
+        let upstreamBody: string | Uint8Array = parsed.body ?? '{}';
+        if (typeof parsed.bodyBase64 === 'string' && parsed.bodyBase64.length > 0) {
+          const decoded = Buffer.from(parsed.bodyBase64, 'base64');
+          if (decoded.byteLength > MAX_AI_PROXY_UPSTREAM_BYTES) {
+            sendProxyJsonError(res, 413, 'This recording is too large for the local proxy.');
+            return;
+          }
+          upstreamBody = decoded;
+        } else if (
+          typeof parsed.body === 'string' &&
+          parsed.body.length > MAX_AI_PROXY_UPSTREAM_BYTES
+        ) {
+          sendProxyJsonError(res, 413, 'This request is too large for the local proxy.');
+          return;
+        }
         if (parsed.headers !== undefined && !isPlainObject(parsed.headers)) {
           sendProxyJsonError(res, 400, 'Invalid proxy request headers');
           return;
@@ -692,7 +721,7 @@ export function handleAiProxyRequest(
           fetchImpl(validation.url, {
             method: 'POST',
             headers: upstreamHeaders,
-            body: parsed.body ?? '{}',
+            body: upstreamBody as BodyInit,
             redirect: 'manual',
             signal: abortController.signal,
           }),
