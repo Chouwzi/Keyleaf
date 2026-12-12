@@ -37,7 +37,7 @@ import {
 } from '../bridge-client';
 import { LectureVisuals, LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
-import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
+import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
@@ -71,7 +71,7 @@ import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
 import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
-import { toggleTaskLine } from './taskMarkdown';
+import { toggleTaskLine } from '../shared/taskMarkdown';
 import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
@@ -349,6 +349,8 @@ function WorkspaceShellInner() {
     const lectureId = doc.state.activeLectureId;
     const hits = await refreshAllNoteTaskHits(lectureId, false);
     if (!hits) return;
+    // Inactive search results lack the full replacement history.
+    if (readPrivateSearchMarkers(hit.lectureId)?.length !== 0) return;
     const latest = hits.find(({ lectureId, blockId }) => lectureId === hit.lectureId && blockId === hit.blockId);
     if (!latest || latest.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
       pushToast({ kind: 'info', title: 'This task changed. Check the updated list.' });

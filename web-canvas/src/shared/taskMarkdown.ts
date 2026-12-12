@@ -1,5 +1,5 @@
 import { TASK_BLOCK_TYPES, type NoteBlock } from '../bridge-client/types';
-import { decodeMarkdownText } from '../shared/markdownText';
+import { decodeMarkdownText } from './markdownText';
 
 export type ParsedTaskLine = Readonly<{ line: string; lineIndex: number; done: boolean; text: string }>;
 const lineBreak = /(\r?\n|\u2028|\u2029)/;
@@ -26,6 +26,12 @@ export function collectTaskLines(contentMd: string, blockType: NoteBlock['type']
     const task = parseTaskLine(line, blockType);
     return task ? [{ ...task, lineIndex: index / 2 }] : [];
   });
+}
+
+export function hasTaskLine(contentMd: string, blockType: NoteBlock['type']): boolean {
+  return contentMd.split(lineBreak).some((line, index) =>
+    index % 2 === 0 && parseTaskLine(line, blockType) !== null,
+  );
 }
 
 export function toggleTaskLine(

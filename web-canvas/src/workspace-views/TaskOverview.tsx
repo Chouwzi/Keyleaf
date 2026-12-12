@@ -1,9 +1,11 @@
 import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { useEffect, useState } from 'react';
 import { CustomButton } from '../ui-primitives';
-import { collectTaskLines, type ParsedTaskLine } from './taskMarkdown';
+import { usePublicSearchHits } from './NotePrivacyControls';
+import { collectTaskLines, type ParsedTaskLine } from '../shared/taskMarkdown';
 
 type Task = ParsedTaskLine & { block?: NoteBlock; hit?: SearchHit };
+const NO_SEARCH_HITS: readonly SearchHit[] = [];
 export type AllNoteTaskSearch =
   | { status: 'idle' }
   | { status: 'loading' | 'error'; lectureId: string | null }
@@ -58,9 +60,15 @@ export function TaskOverview({
     allNoteSearch.lectureId === activeLectureId ? allNoteSearch : null;
   const allNotesLoading = showAllNotes && (!currentSearch || currentSearch.status === 'loading');
   const allNotesLoadFailed = currentSearch?.status === 'error';
+  const { publicHits, activePrivateIds } = usePublicSearchHits(
+    currentSearch?.status === 'ready' ? currentSearch.hits : NO_SEARCH_HITS,
+    blocks,
+  );
   const tasks = [
-    ...collectTasks(blocks),
-    ...(currentSearch?.status === 'ready' ? collectRemoteTasks(currentSearch.hits, activeLectureId) : []),
+    ...collectTasks(blocks.filter((block) =>
+      block.status !== 'retracted' && !activePrivateIds.has(block.id),
+    )),
+    ...collectRemoteTasks(publicHits, activeLectureId),
   ];
   if (tasks.length === 0 && !hasOtherLectures) return null;
   const openTasks = tasks.filter((task) => !task.done);

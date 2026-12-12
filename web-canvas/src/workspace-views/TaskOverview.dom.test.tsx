@@ -2,7 +2,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SearchHit } from '../bridge-client/types';
+import type { NoteBlock, SearchHit } from '../bridge-client/types';
+import { PRIVATE_NOTES_CHANGED, privateNoteKey, setPrivateNote } from '../shared/notePrivacy';
 import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -15,6 +16,8 @@ afterEach(() => {
   container?.remove();
   root = null;
   container = null;
+  localStorage.removeItem(privateNoteKey('lecture-current'));
+  localStorage.removeItem(privateNoteKey('lecture-old'));
 });
 
 function mountTaskOverview() {
@@ -28,9 +31,10 @@ function mountTaskOverview() {
   const render = (
     allNoteSearch: AllNoteTaskSearch = { status: 'idle' },
     hasOtherLectures = true,
+    blocks: readonly NoteBlock[] = [],
   ) => act(() => root!.render(
     <TaskOverview
-      blocks={[]}
+      blocks={blocks}
       allNoteSearch={allNoteSearch}
       activeLectureId="lecture-current"
       hasOtherLectures={hasOtherLectures}
@@ -86,6 +90,10 @@ describe('TaskOverview', () => {
     await act(async () => findButton('Complete')!.click());
     expect(onToggleRemote).toHaveBeenCalledWith(hit, 1);
 
+    await act(async () => setPrivateNote(hit.lectureId, hit.blockId, true));
+    expect(panel.textContent).not.toContain('Prepare exam notes');
+    expect(findButton('Complete')).toBeUndefined();
+
     render({ status: 'error', lectureId: 'lecture-current' });
     expect(panel.textContent).toContain('Could not load tasks from other notes.');
     expect(panel.textContent).not.toContain('Prepare exam notes');
@@ -97,5 +105,30 @@ describe('TaskOverview', () => {
     render();
     expect(findButton('Search all notes')?.getAttribute('aria-pressed')).toBe('false');
     expect(onLoadAllNotes).toHaveBeenCalledOnce();
+  });
+
+  it('omits inherited private and retracted tasks and hides local tasks if privacy cannot be read', async () => {
+    const publicTask: NoteBlock = {
+      id: 'public-task', lectureId: 'lecture-current', sortKey: 'a0',
+      type: 'paragraph', contentMd: '- [ ] Public task', codeLang: null,
+      calloutKind: null, audioStartMs: 0, audioEndMs: 0, status: 'stable',
+      supersededBy: null, revision: 1, updatedAt: 0,
+    };
+    const blocks: NoteBlock[] = [
+      publicTask,
+      { ...publicTask, id: 'old', status: 'retracted', contentMd: '- [ ] Retracted task', supersededBy: 'replacement' },
+      { ...publicTask, id: 'replacement', contentMd: '- [ ] Private replacement' },
+    ];
+    await setPrivateNote(publicTask.lectureId, 'old', true);
+    const { panel, render } = mountTaskOverview();
+    render({ status: 'idle' }, false, blocks);
+    expect(panel.textContent).toContain('Public task');
+    expect(panel.textContent).not.toMatch(/Retracted task|Private replacement/);
+
+    act(() => {
+      localStorage.setItem(privateNoteKey(publicTask.lectureId), 'invalid JSON');
+      window.dispatchEvent(new Event(PRIVATE_NOTES_CHANGED));
+    });
+    expect(panel.textContent).toBe('');
   });
 });

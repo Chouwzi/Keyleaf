@@ -6,6 +6,7 @@ import {
 } from '../shared/fractionalIndex';
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
+import { hasTaskLine } from '../shared/taskMarkdown';
 import { filterPrivateNotesForExport, persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -32,7 +33,6 @@ import {
 import {
   DEFAULT_CONSOLIDATOR_MODEL,
   DEFAULT_LIVE_MODEL,
-  TASK_BLOCK_TYPES,
   type AppSettings,
 } from './types';
 
@@ -1083,13 +1083,17 @@ export class NotebookStore {
     for (const lecture of this.state.lectures) {
       const course = this.state.courses.find((candidate) => candidate.id === lecture.courseId);
       for (const block of this.getActiveBlocks(lecture.id)) {
-        if (TASK_BLOCK_TYPES.has(block.type) && /\[[ xX]\]|&#91;[ xX]&#93;/.test(block.contentMd)) {
+        if (hasTaskLine(block.contentMd, block.type)) {
           candidates.push({ block, lecture, course });
         }
       }
     }
     return candidates
-      .sort((a, b) => b.block.updatedAt - a.block.updatedAt || a.block.id.localeCompare(b.block.id))
+      .sort((a, b) => {
+        const byRecency = b.block.updatedAt - a.block.updatedAt;
+        if (byRecency || a.block.id === b.block.id) return byRecency;
+        return a.block.id < b.block.id ? -1 : 1;
+      })
       .slice(0, 200)
       .map(({ block, lecture, course }) => toSearchHit(lecture, course, block, block.contentMd, 0));
   }

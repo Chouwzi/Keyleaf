@@ -228,7 +228,7 @@ describe('NotebookStore', () => {
     const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
     const course = store.saveCourse({ title: 'Vật lý đại cương', colorHex: '#4338CA' });
     const lecture = store.createLecture(course.id, 'Định luật Faraday');
-    const [k1, k2, k3] = FractionalIndex.generateEvenKeys(3);
+    const [k1, k2, k3, k4] = FractionalIndex.generateEvenKeys(4);
     store.applyBlockDeltas(lecture.id, [
       {
         type: 'insert',
@@ -262,6 +262,17 @@ describe('NotebookStore', () => {
           sortKey: k3,
           type: 'paragraph',
           contentMd: 'Review: $x+y$\n- [ ] Finish practice problems',
+        }),
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'v3',
+        block: makeBlock({
+          id: 'v4',
+          lectureId: lecture.id,
+          sortKey: k4,
+          type: 'paragraph',
+          contentMd: 'The expression arr[x] reads an array element.',
         }),
       },
     ]);
