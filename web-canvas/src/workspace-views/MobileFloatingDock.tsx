@@ -227,7 +227,7 @@ export function MobileFloatingDock({
     <div className="kl-lecture-bar z-[var(--z-chrome)] shrink-0 px-3 py-2">
       <nav
         aria-label="Lecture quick actions"
-        className="kl-floating-dock mx-auto flex max-w-md flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5"
+        className="kl-floating-dock mx-auto flex w-full max-w-[420px] flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5"
       >
         {onOpenOutline ? (
           <button
