@@ -17,6 +17,7 @@ export type MobileFloatingDockProps = Readonly<{
   supportsLectureQa: boolean;
   captureBusy?: boolean;
   canContinueSavedRecording?: boolean;
+  showListenLabel?: boolean;
   player?: ReactNode;
   onPlaySavedAudio?: () => void;
   onOpenOutline?: () => void;
@@ -197,6 +198,7 @@ export function MobileFloatingDock({
   supportsLectureQa,
   captureBusy = false,
   canContinueSavedRecording = true,
+  showListenLabel = false,
   player,
   onPlaySavedAudio,
   onOpenOutline,
@@ -271,8 +273,14 @@ export function MobileFloatingDock({
         })}
 
         {!isCapturing && onPlaySavedAudio && !player ? (
-          <CustomButton variant="icon" className="kl-dock-icon" aria-label="Play saved recording" onClick={onPlaySavedAudio}>
-            <Icon name="play" size={18} />
+          <CustomButton
+            variant={showListenLabel ? 'secondary' : 'icon'}
+            className={showListenLabel ? 'kl-dock-primary shrink-0' : 'kl-dock-icon'}
+            aria-label="Play saved recording"
+            onClick={onPlaySavedAudio}
+          >
+            <Icon name="play" size={16} />
+            {showListenLabel ? <span>Listen</span> : null}
           </CustomButton>
         ) : null}
 

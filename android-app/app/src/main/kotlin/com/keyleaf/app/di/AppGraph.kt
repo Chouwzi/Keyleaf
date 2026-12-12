@@ -65,7 +65,7 @@ class AppGraph(context: Context) {
 
     val settingsRepository: SettingsRepository by lazy {
         val defaults = if (
-            BuildConfig.APPLICATION_ID == "com.keyleaf.app.preview" ||
+            BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.preview.") ||
             BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.a13")
         ) {
             AppSettings.default(isDebugBuild = false).copy(

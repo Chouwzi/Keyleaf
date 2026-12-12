@@ -1483,7 +1483,17 @@ function WorkspaceShellInner() {
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const showListeningEmpty =
     isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
-  const showPlayer = playback.state.lectureId !== null;
+  const showPlayer =
+    activeLecture !== null && playback.state.lectureId === activeLecture.id;
+  const lecturePlayback = showPlayer
+    ? playback.state
+    : {
+        ...playback.state,
+        lectureId: null,
+        isPlaying: false,
+        durationMs: 0,
+        available: Boolean(activeLecture?.audioPath),
+      };
   const showAndroidNotes =
     isAndroid &&
     !isCapturing &&
@@ -1498,12 +1508,24 @@ function WorkspaceShellInner() {
   );
   const renderAudioPlayer = (embedded = false) => (
     <AudioPlayerBar
-      playback={playback.state}
+      key={activeLecture?.id}
+      playback={{
+        ...playback.state,
+        durationMs: playback.state.durationMs || activeLecture?.durationMs || 0,
+      }}
       theme={vault.state.theme}
       isCompact={isCompact}
       embedded={embedded}
-      onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
-      onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
+      onTogglePlayPause={(lectureId) => {
+        if (runtime.read().document.activeLectureId === lectureId) {
+          void playback.togglePlayPause(lectureId);
+        }
+      }}
+      onSeek={(lectureId, ms) => {
+        if (runtime.read().document.activeLectureId === lectureId) {
+          void playback.seek(lectureId, ms);
+        }
+      }}
       onChangeSpeed={(speed) => void playback.setSpeed(speed)}
       onClose={() => void playback.togglePlayPause(null)}
     />
@@ -1812,6 +1834,7 @@ function WorkspaceShellInner() {
             <CourseSidebar
               open={sidebarOpen}
               isCompact={true}
+              compactAndroid={isAndroid}
               courses={doc.state.courses}
               activeCourseId={doc.state.activeCourseId}
               lectures={doc.state.lectures}
@@ -1920,10 +1943,15 @@ function WorkspaceShellInner() {
                   audioStatus={dockAudioStatus}
                   captureBusy={captureBusy}
                   canContinueSavedRecording={!isAndroid}
+                  showListenLabel={isAndroid}
                   player={showPlayer ? renderAudioPlayer(true) : null}
                   onPlaySavedAudio={
                     activeLecture?.status === 'COMPLETED' && activeLecture.audioPath
-                      ? () => void playback.togglePlayPause(activeLecture.id)
+                      ? () => {
+                          if (runtime.read().document.activeLectureId === activeLecture.id) {
+                            void playback.togglePlayPause(activeLecture.id);
+                          }
+                        }
                       : undefined
                   }
                   exportResult={exportResult}
@@ -2111,7 +2139,7 @@ function WorkspaceShellInner() {
                 courseLectures={courseLectures}
                 blocks={doc.state.blocks}
                 audioStatus={capture.state}
-                playback={playback.state}
+                playback={lecturePlayback}
                 highlightedBlockId={highlightedBlockId}
                 emptyMode={activeLecture === null}
                 captureBusy={captureBusy}

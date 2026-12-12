@@ -139,6 +139,34 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(runtime.read().document.activeCourseId).not.toBeNull();
   });
 
+  it('hides the previous lecture player and starts playback for the lecture now open', async () => {
+    mockViewportWidth(390);
+    const { el, runtime } = mountDemoShell();
+    const selectedId = runtime.read().document.activeLectureId!;
+    const other = runtime.read().document.lectures.find(
+      (lecture) => lecture.id !== selectedId && lecture.status === 'COMPLETED' && lecture.audioPath,
+    );
+    expect(other).toBeDefined();
+    const player = () => el.querySelector('[role="region"][aria-label="Audio player"]');
+
+    await act(async () => {
+      await runtime.submit('playback.togglePlayPause', { lectureId: selectedId });
+    });
+    expect(player()).not.toBeNull();
+
+    await act(async () => {
+      await runtime.submit('notebook.selectLecture', { lectureId: other!.id });
+    });
+    expect(runtime.read().playback.lectureId).toBe(selectedId);
+    expect(player()).toBeNull();
+
+    const listen = el.querySelector<HTMLButtonElement>('button[aria-label="Play saved recording"]');
+    expect(listen).not.toBeNull();
+    await act(async () => listen!.click());
+    expect(runtime.read().playback.lectureId).toBe(other!.id);
+    expect(player()).not.toBeNull();
+  });
+
   it('renders Minimalist Mobile Lecture View (<960px) with centered status bar, metadata row, floating action dock, and studio controls sheet', () => {
     mockViewportWidth(390);
     const { el } = mountDemoShell();

@@ -96,7 +96,7 @@ jobs:
             fi
             "$build_tools/zipalign" -c -P 16 4 "$apk"
             badging="$("$build_tools/aapt" dump badging "$apk")"
-            grep -F "package: name='com.keyleaf.app.preview'" <<< "$badging"
+            grep -F "package: name='com.keyleaf.app.preview.playback'" <<< "$badging"
             grep -E "^native-code: '$abi'[[:space:]]*$" <<< "$badging"
             if grep -Fx 'application-debuggable' <<< "$badging"; then
               exit 1

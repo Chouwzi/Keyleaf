@@ -103,6 +103,7 @@ internal class PlaybackHostHandler(
     private suspend fun handleSeek(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<PlaybackSeekPayload>(request.payload)
         val lectureWithCourse = loadLectureWithCourseTitle(payload.lectureId)
+        if (rejectStaleSelection(request, payload.lectureId)) return
         if (lectureWithCourse == null) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
@@ -130,9 +131,11 @@ internal class PlaybackHostHandler(
             emitter.emitReply(IntentReplyFrame.success(request.intentId))
             return
         }
+        if (rejectStaleSelection(request, lectureId)) return
         val currentLectureId = player.progressFlow.value.lectureId
         if (currentLectureId != lectureId) {
             val lectureWithCourse = loadLectureWithCourseTitle(lectureId)
+            if (rejectStaleSelection(request, lectureId)) return
             if (lectureWithCourse == null) {
                 emitter.emitReply(
                     IntentReplyFrame.failure(
@@ -151,6 +154,19 @@ internal class PlaybackHostHandler(
         emitPlaybackReset()
         emitCurrentTelemetry()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private fun rejectStaleSelection(request: IntentRequestFrame, lectureId: String): Boolean {
+        val selected = sessionStateStore.activeLectureId ?: return false
+        if (selected == lectureId) return false
+        emitter.emitReply(
+            IntentReplyFrame.failure(
+                request.intentId,
+                HostErrorCode.CONFLICT,
+                "Open this lecture to play its audio.",
+            ),
+        )
+        return true
     }
 
     private suspend fun loadLectureWithCourseTitle(lectureId: String): Pair<Lecture, String?>? =

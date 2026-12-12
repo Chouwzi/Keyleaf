@@ -186,8 +186,7 @@ internal class NotebookHostHandler(
                 sessionStateStore.activeLectureId == previousLectureId &&
                 sessionStateStore.activeCourseId == previousCourseId
             if (selectImportedLecture) {
-                sessionStateStore.activeCourseId = lecture.courseId
-                sessionStateStore.activeLectureId = lecture.id
+                selectLecture(lecture.courseId, lecture.id)
             }
             emitter.emitNotebookReset()
             if (selectImportedLecture) emitter.emitPlaybackReset()
@@ -199,11 +198,10 @@ internal class NotebookHostHandler(
 
     private suspend fun handleSelectCourse(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<CourseIdPayload>(request.payload)
-        sessionStateStore.activeCourseId = payload.courseId
         val firstLectureId = withContext(ioDispatcher) {
             repository.listLectures(payload.courseId).firstOrNull()?.id
         }
-        sessionStateStore.activeLectureId = firstLectureId
+        selectLecture(payload.courseId, firstLectureId)
         emitter.emitNotebookReset()
         emitter.emitPlaybackReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
@@ -229,8 +227,6 @@ internal class NotebookHostHandler(
         val courseId = withContext(ioDispatcher) {
             if (id == null) {
                 val created = repository.createCourse(courseName, colorHex, keywords)
-                sessionStateStore.activeCourseId = created.id
-                sessionStateStore.activeLectureId = null
                 created.id
             } else {
                 val existing = repository.listCourses().firstOrNull { it.id == id }
@@ -247,7 +243,9 @@ internal class NotebookHostHandler(
                 id
             }
         }
+        if (id == null) selectLecture(courseId, null)
         emitter.emitNotebookReset()
+        if (id == null) emitter.emitPlaybackReset()
         emitter.emitReply(
             IntentReplyFrame.success(
                 request.intentId,
@@ -312,11 +310,19 @@ internal class NotebookHostHandler(
             )
             return
         }
-        sessionStateStore.activeCourseId = snapshot.lecture.courseId
-        sessionStateStore.activeLectureId = snapshot.lecture.id
+        selectLecture(snapshot.lecture.courseId, snapshot.lecture.id)
         emitter.emitNotebookReset()
         emitter.emitPlaybackReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private fun selectLecture(courseId: String, lectureId: String?) {
+        sessionStateStore.activeCourseId = courseId
+        sessionStateStore.activeLectureId = lectureId
+        val playingLectureId = player.progressFlow.value.lectureId
+        if (playingLectureId != null && playingLectureId != lectureId) {
+            player.stop()
+        }
     }
 
     private suspend fun handleDeleteLecture(request: IntentRequestFrame) {

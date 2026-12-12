@@ -1069,6 +1069,77 @@ class WebBridgeTest {
     }
 
     @Test
+    fun switchingLecturesStopsThePreviousAudioAndLoadsTheSelectedFile() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val course = repo.createCourse("History", "#2563EB", "")
+        val imported = repo.createLecture(course.id, "Imported lecture", "/audio/import.m4a")
+        val recorded = repo.createLecture(course.id, "Recorded lecture", "/audio/recording.ogg")
+        val player = RecordingMetadataLecturePlayer()
+        val outbound = mutableListOf<HostLinkFrame>()
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = player,
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = FakePlatformActions(),
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        fun select(intentId: String, lectureId: String) {
+            bridge.onRawMessage(encodeIntent(
+                intentId, HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SELECT_LECTURE,
+                buildJsonObject { put("lectureId", lectureId) },
+            ))
+        }
+
+        fun play(intentId: String, lectureId: String) {
+            bridge.onRawMessage(encodeIntent(
+                intentId, HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_TOGGLE_PLAY_PAUSE,
+                buildJsonObject { put("lectureId", lectureId) },
+            ))
+        }
+
+        select("select-import", imported.id)
+        play("play-import", imported.id)
+        select("select-recorded", recorded.id)
+        play("play-recorded", recorded.id)
+        advanceUntilIdle()
+        assertEquals(recorded.id, player.progressFlow.value.lectureId)
+        assertEquals(recorded.audioPath, player.calls.last().audioPath)
+
+        select("return-to-import", imported.id)
+        advanceUntilIdle()
+        assertNull(player.progressFlow.value.lectureId)
+        assertFalse(player.progressFlow.value.isPlaying)
+        val reset = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.PLAYBACK }
+        assertEquals(JsonNull, reset.patch["lectureId"])
+
+        play("stale-recorded-button", recorded.id)
+        bridge.onRawMessage(encodeIntent(
+            "stale-recorded-timestamp", HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_SEEK,
+            buildJsonObject { put("lectureId", recorded.id); put("positionMs", 10_000L) },
+        ))
+        advanceUntilIdle()
+        val replies = outbound.filterIsInstance<IntentReplyFrame>()
+        assertEquals(HostErrorCode.CONFLICT, replies.last { it.intentId == "stale-recorded-button" }.error?.code)
+        assertEquals(HostErrorCode.CONFLICT, replies.last { it.intentId == "stale-recorded-timestamp" }.error?.code)
+        assertNull(player.progressFlow.value.lectureId)
+
+        play("replay-import", imported.id)
+        advanceUntilIdle()
+        assertEquals(imported.id, player.progressFlow.value.lectureId)
+        assertEquals(listOf(imported.audioPath, recorded.audioPath, imported.audioPath), player.calls.map { it.audioPath })
+        bridge.stopObserving()
+    }
+
+    @Test
     fun playbackHostHandlerForwardsLectureAndCourseMetadataAndFallsBackGracefully() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val baseRepo = InMemoryNotebookRepository()

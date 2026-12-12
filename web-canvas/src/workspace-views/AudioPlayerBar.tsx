@@ -68,7 +68,7 @@ export function AudioPlayerBar({
 
   const lectureId = playback.lectureId;
   const matchedTel = telemetry && telemetry.lectureId === lectureId ? telemetry : null;
-  const duration = Math.max(1000, matchedTel?.durationMs ?? playback.durationMs);
+  const duration = Math.max(1000, matchedTel?.durationMs || playback.durationMs);
   const livePosition = Math.min(
     duration,
     Math.max(0, matchedTel?.positionMs ?? playback.positionMs ?? 0),
@@ -89,7 +89,7 @@ export function AudioPlayerBar({
       data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
       className={
         embedded
-          ? 'flex min-h-[44px] items-center gap-1 px-1'
+          ? 'flex min-h-[44px] items-center gap-1'
           : isCompact
           ? 'kl-mobile-mini-player mx-3 mb-1.5 flex min-h-[54px] shrink-0 items-center gap-2 rounded-[14px] px-2.5 py-1'
           : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
@@ -104,7 +104,7 @@ export function AudioPlayerBar({
         type="button"
         aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}
         onClick={() => onTogglePlayPause(lectureId)}
-        className="group -ml-2 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+        className={`group inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 ${embedded ? '' : '-ml-2'}`}
       >
         <span
           className="inline-flex size-7 items-center justify-center rounded-full transition-transform duration-150 ease-out group-active:scale-[0.95]"
