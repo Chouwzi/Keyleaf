@@ -147,7 +147,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     expect(isHighlighted).toBe(true);
   });
 
-  test('F12: compact Audio Player Bar wraps controls within a 390px viewport', async ({ page }) => {
+  test('F12: compact Audio Player Bar keeps controls in two usable rows above the mobile dock', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const driver = new BridgeDriver(page);
     await driver.open('/');
@@ -179,10 +179,17 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
         speed: 1.0,
         available: true,
       }),
+      makePlaybackTelemetry({
+        lectureId: lecture.id,
+        positionMs: 30_000,
+        durationMs: 120_000,
+        isPlaying: true,
+        speed: 1.0,
+      }),
     ]);
 
     const player = page.getByRole('region', { name: 'Audio player' });
-    await expect(player).toHaveAttribute('data-layout', 'mobile-pill');
+    await expect(player).toHaveAttribute('data-layout', 'mobile-two-row');
     await expect(player.getByRole('button', { name: 'Play marked review clips' })).toBeVisible();
     const bounds = await player.evaluate((element) => ({
       width: element.clientWidth,
@@ -194,6 +201,16 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     }));
     expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.width);
     expect(bounds.buttons.every((button) => button.left >= 0 && button.right <= 390)).toBe(true);
+
+    const rowBounds = await player.locator('[data-audio-player-row]').evaluateAll((rows) =>
+      rows.map((row) => {
+        const rect = row.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom, width: rect.width, scrollWidth: row.scrollWidth };
+      }),
+    );
+    expect(rowBounds).toHaveLength(2);
+    expect(rowBounds[0]!.bottom).toBeLessThan(rowBounds[1]!.top);
+    expect(rowBounds.every((row) => row.scrollWidth <= row.width)).toBe(true);
 
     const playerBounds = await player.boundingBox();
     const dockBounds = await page.getByRole('navigation', { name: 'Lecture quick actions' }).boundingBox();
@@ -211,6 +228,31 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
           return hitTarget !== null && element.contains(hitTarget);
         }),
       ).toBe(true);
+    }
+
+    await player.getByRole('button', { name: 'Play marked review clips' }).click();
+    const markedSeek = await driver.waitForIntent('playback.seek');
+    expect(markedSeek.payload.positionMs).toBe(12_000);
+    await player.getByRole('button', { name: 'Rewind 5 seconds' }).click();
+    const rewindSeek = await driver.waitForIntent('playback.seek');
+    expect(rewindSeek.payload.positionMs).toBe(25_000);
+
+    for (const viewport of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 800 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await expect(player).toHaveAttribute('data-layout', 'desktop-bar');
+      const desktopBounds = await player.evaluate((element) => ({
+        width: element.clientWidth,
+        scrollWidth: element.scrollWidth,
+        buttons: Array.from(element.querySelectorAll('button')).map((button) => {
+          const rect = button.getBoundingClientRect();
+          return { left: rect.left, right: rect.right };
+        }),
+      }));
+      expect(desktopBounds.scrollWidth).toBeLessThanOrEqual(desktopBounds.width);
+      expect(desktopBounds.buttons.every((button) => button.left >= 0 && button.right <= viewport.width)).toBe(true);
     }
   });
 

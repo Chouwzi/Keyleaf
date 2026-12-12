@@ -219,14 +219,120 @@ export function AudioPlayerBar({
     label ??
     `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatExportTimestampMs(position)} · Saved audio moment`;
 
+  const playControl = (
+    <button
+      type="button"
+      aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}
+      onClick={() => {
+        stopReviewSequence();
+        onTogglePlayPause(lectureId);
+      }}
+      className="group -ml-2 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+    >
+      <span
+        className="inline-flex size-7 items-center justify-center rounded-full transition-transform duration-150 ease-out group-active:scale-[0.95]"
+        style={{
+          backgroundColor: 'var(--accent)',
+          color: 'var(--on-accent)',
+        }}
+      >
+        <Icon name={playback.isPlaying ? 'pause' : 'play'} size={14} />
+      </span>
+    </button>
+  );
+
+  const rewindControl = (
+    <CustomButton
+      variant="icon"
+      visualSize="sm"
+      aria-label="Rewind 5 seconds"
+      onClick={() => {
+        stopReviewSequence();
+        onSeek(lectureId, Math.max(0, position - 5_000));
+      }}
+    >
+      <span className="text-[11px] font-semibold">−5</span>
+    </CustomButton>
+  );
+
+  const sliderControl = (
+    <div className={isCompact ? 'min-w-0 flex-1' : 'min-w-[76px] flex-1'}>
+      <CustomSlider
+        value={position}
+        min={0}
+        max={duration}
+        ariaLabel="Audio position"
+        ariaValueText={valueText}
+        onChange={(nextMs) => setScrubPositionMs(nextMs)}
+        onCommit={(nextMs) => {
+          stopReviewSequence();
+          setScrubPositionMs(null);
+          onSeek(lectureId, nextMs);
+        }}
+        onCancel={() => setScrubPositionMs(null)}
+      />
+    </div>
+  );
+
+  const timeControl = (
+    <span
+      className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {formatExportTimestampMs(position)} / {formatExportTimestampMs(duration)}
+    </span>
+  );
+
+  const speedControl = (
+    <CustomSelect
+      id="playback-speed-select"
+      ariaLabel="Playback speed"
+      variant="ghost"
+      value={String(playback.speed)}
+      options={SPEED_OPTIONS}
+      onChange={(val) => onChangeSpeed(Number(val))}
+    />
+  );
+
+  const reviewControl =
+    reviewSegments.length > 0 || isReviewingMarks ? (
+      <CustomButton
+        variant={isCompact ? 'icon' : 'secondary'}
+        visualSize="sm"
+        aria-label={isReviewingMarks ? 'Stop marked review clips' : 'Play marked review clips'}
+        aria-pressed={isReviewingMarks}
+        onClick={isReviewingMarks ? () => stopReviewSequence(true) : playReviewSegments}
+      >
+        {isCompact ? (
+          <Icon name={isReviewingMarks ? 'stop' : 'bookmark'} size={14} />
+        ) : (
+          isReviewingMarks ? 'Stop review' : 'Review marks'
+        )}
+      </CustomButton>
+    ) : null;
+
+  const closeControl = (
+    <CustomButton
+      variant="icon"
+      visualSize="sm"
+      aria-label="Close audio player"
+      onClick={() => {
+        stopReviewSequence();
+        onClose();
+      }}
+    >
+      <Icon name="x" size={16} />
+    </CustomButton>
+  );
+
   return (
     <div
       role="region"
       aria-label="Audio player"
-      data-layout={isCompact ? 'mobile-pill' : 'desktop-bar'}
+      data-layout={isCompact ? 'mobile-two-row' : 'desktop-bar'}
       className={
         isCompact
-          ? 'kl-mobile-mini-player mx-3 mb-[calc(78px+env(safe-area-inset-bottom))] flex min-h-[54px] shrink-0 flex-wrap items-center gap-1.5 rounded-[14px] px-2.5 py-1'
+          ? 'kl-mobile-mini-player mx-3 mb-[calc(78px+env(safe-area-inset-bottom))] flex min-h-[94px] shrink-0 flex-col gap-1.5 rounded-[14px] px-2.5 py-1.5'
           : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
       }
       style={{
@@ -235,100 +341,44 @@ export function AudioPlayerBar({
         borderTop: isCompact ? undefined : '1px solid var(--border-hairline)',
       }}
     >
-      <button
-        type="button"
-        aria-label={playback.isPlaying ? 'Pause audio' : 'Play audio'}
-        onClick={() => {
-          stopReviewSequence();
-          onTogglePlayPause(lectureId);
-        }}
-        className="group -ml-2 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
-      >
-        <span
-          className="inline-flex size-7 items-center justify-center rounded-full transition-transform duration-150 ease-out group-active:scale-[0.95]"
-          style={{
-            backgroundColor: 'var(--accent)',
-            color: 'var(--on-accent)',
-          }}
-        >
-          <Icon name={playback.isPlaying ? 'pause' : 'play'} size={14} />
-        </span>
-      </button>
-
-      <CustomButton variant="icon" visualSize="sm" aria-label="Rewind 5 seconds" onClick={() => { stopReviewSequence(); onSeek(lectureId, Math.max(0, position - 5_000)); }}>
-        <span className="text-[11px] font-semibold">−5</span>
-      </CustomButton>
-
-      {!isCompact ? (
-        <span
-          className="hidden max-w-[230px] shrink-0 truncate text-[12.5px] font-medium tabular-nums xl:inline"
-          style={{ color: 'var(--text-primary)' }}
-        >
-          {statusText}
-        </span>
-      ) : null}
-
-      <div className="min-w-[76px] flex-1">
-        <CustomSlider
-          value={position}
-          min={0}
-          max={duration}
-          ariaLabel="Audio position"
-          ariaValueText={valueText}
-          onChange={(nextMs) => setScrubPositionMs(nextMs)}
-          onCommit={(nextMs) => {
-            stopReviewSequence();
-            setScrubPositionMs(null);
-            onSeek(lectureId, nextMs);
-          }}
-          onCancel={() => setScrubPositionMs(null)}
-        />
-      </div>
-
-      <span
-        className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
-        style={{ color: 'var(--text-secondary)' }}
-      >
-        {formatExportTimestampMs(position)} / {formatExportTimestampMs(duration)}
-      </span>
-
-      <CustomSelect
-        id="playback-speed-select"
-        ariaLabel="Playback speed"
-        variant="ghost"
-        value={String(playback.speed)}
-        options={SPEED_OPTIONS}
-        onChange={(val) => onChangeSpeed(Number(val))}
-      />
-
-      {reviewSegments.length > 0 || isReviewingMarks ? (
-        <CustomButton
-          variant={isCompact ? 'icon' : 'secondary'}
-          visualSize="sm"
-          size={isCompact ? undefined : 'sm'}
-          aria-label={isReviewingMarks ? 'Stop marked review clips' : 'Play marked review clips'}
-          aria-pressed={isReviewingMarks}
-          onClick={isReviewingMarks ? () => stopReviewSequence(true) : playReviewSegments}
-        >
-          {isCompact ? (
-            <Icon name={isReviewingMarks ? 'stop' : 'bookmark'} size={14} />
-          ) : (
-            isReviewingMarks ? 'Stop review' : 'Review marks'
-          )}
-        </CustomButton>
-      ) : null}
-
-      <CustomButton
-        variant="icon"
-        visualSize="sm"
-        aria-label="Close audio player"
-        onClick={() => {
-          stopReviewSequence();
-          onClose();
-        }}
-      >
-        <Icon name="x" size={16} />
-      </CustomButton>
+      {isCompact ? (
+        <>
+          <div
+            data-audio-player-row="controls"
+            className="flex min-h-11 w-full min-w-0 items-center gap-1.5"
+          >
+            {playControl}
+            {rewindControl}
+            {speedControl}
+            <span className="min-w-0 flex-1" aria-hidden="true" />
+            {reviewControl}
+            {closeControl}
+          </div>
+          <div
+            data-audio-player-row="seek"
+            className="flex min-h-8 w-full min-w-0 items-center gap-2"
+          >
+            {sliderControl}
+            {timeControl}
+          </div>
+        </>
+      ) : (
+        <>
+          {playControl}
+          {rewindControl}
+          <span
+            className="hidden max-w-[230px] shrink-0 truncate text-[12.5px] font-medium tabular-nums xl:inline"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {statusText}
+          </span>
+          {sliderControl}
+          {timeControl}
+          {speedControl}
+          {reviewControl}
+          {closeControl}
+        </>
+      )}
     </div>
   );
 }

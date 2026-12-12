@@ -250,7 +250,8 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onSeek).toHaveBeenCalledWith('lec_review', 40_000);
 
     renderBar(true, 2, [5_000, 10_000, 40_000], 0, true);
-    expect(container!.querySelector('[data-layout="mobile-pill"]')?.classList.contains('flex-wrap')).toBe(true);
+    expect(container!.querySelector('[data-layout="mobile-two-row"]')?.classList.contains('flex-col')).toBe(true);
+    expect(container!.querySelectorAll('[data-audio-player-row]').length).toBe(2);
     expect(container!.querySelector('[aria-label="Stop marked review clips"] svg')).toBeTruthy();
     act(() => {
       (container!.querySelector('[aria-label="Stop marked review clips"]') as HTMLButtonElement).click();
@@ -317,6 +318,23 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onSeek).toHaveBeenNthCalledWith(2, 'lec_review', 0);
     act(() => vi.advanceTimersByTime(20_000));
     expect(onSeek).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      root!.render(
+        <AudioPlayerBar
+          playback={{ lectureId: 'lec_review', positionMs: 12_000, durationMs: 100_000, isPlaying: true, speed: 1 }}
+          reviewSegments={[10_000, 30_000]}
+          onTogglePlayPause={vi.fn()}
+          onSeek={onSeek}
+          onChangeSpeed={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    act(() => {
+      (container!.querySelector('[aria-label="Rewind 5 seconds"]') as HTMLButtonElement).click();
+    });
+    expect(onSeek).toHaveBeenNthCalledWith(3, 'lec_review', 7_000);
   });
 
   it('offers both slower custom playback speeds', () => {

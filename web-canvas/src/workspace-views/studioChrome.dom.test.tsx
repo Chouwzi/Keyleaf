@@ -535,7 +535,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     // Zero native range or select controls
     expect(el.querySelectorAll('input[type="range"], select')).toHaveLength(0);
     expect(el.querySelector('[role="region"][aria-label="Audio player"]')?.getAttribute('data-layout')).toBe(
-      'mobile-pill',
+      'mobile-two-row',
     );
     expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
 
