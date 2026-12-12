@@ -14,7 +14,7 @@ export type SlashMenuPlacement = Readonly<{
 
 export function placeSlashMenu(
   anchor: RectEdges,
-  frame: Pick<RectEdges, 'top' | 'left'>,
+  frame: Pick<RectEdges, 'top' | 'left'> & Partial<Pick<RectEdges, 'bottom'>>,
   menu: Readonly<{ width: number; height: number }>,
   viewport: Readonly<{ width: number; height: number; left?: number; top?: number }>,
 ): SlashMenuPlacement {
@@ -23,8 +23,9 @@ export function placeSlashMenu(
   const leftEdge = viewport.left ?? 0;
   const topEdge = viewport.top ?? 0;
   const minLeft = leftEdge + margin;
-  const minTop = topEdge + margin;
-  const bottomEdge = topEdge + viewport.height - margin;
+  const viewportBottom = topEdge + viewport.height;
+  const minTop = Math.max(topEdge, frame.top) + margin;
+  const bottomEdge = Math.min(viewportBottom, frame.bottom ?? viewportBottom) - margin;
   const maxLeft = Math.max(minLeft, leftEdge + viewport.width - margin - menu.width);
   const viewportLeft = Math.min(maxLeft, Math.max(minLeft, anchor.left));
   const spaceAbove = Math.max(0, Math.min(anchor.top - gap, bottomEdge) - minTop);

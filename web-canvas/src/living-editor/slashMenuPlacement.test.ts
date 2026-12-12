@@ -20,12 +20,12 @@ describe('slash menu placement', () => {
     )).toEqual({ left: -238, top: 398, maxHeight: 320, side: 'above' });
   });
 
-  it('fits above the keyboard inside a shifted visual viewport', () => {
+  it('fits above the keyboard without crossing the editor frame edge', () => {
     expect(placeSlashMenu(
       { top: 380, right: 100, bottom: 400, left: 80 },
-      { top: 120, left: 40 },
+      { top: 120, left: 40, bottom: 700 },
       { width: 256, height: 320 },
       { width: 390, height: 350, left: 90, top: 100 },
-    )).toEqual({ left: 62, top: -8, maxHeight: 260, side: 'above' });
+    )).toEqual({ left: 62, top: 12, maxHeight: 240, side: 'above' });
   });
 });

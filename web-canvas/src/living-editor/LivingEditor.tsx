@@ -418,7 +418,8 @@ export function LivingEditor({
     editorProps: {
       handleKeyDown: (view, event) => {
         if (!view.editable) return false;
-        if (event.key === '/' && !event.isComposing && canCreateBlockRef.current &&
+        if (event.key === '/' && !event.isComposing && !event.ctrlKey && !event.metaKey &&
+          !event.altKey && canCreateBlockRef.current &&
           view.state.selection.empty && view.state.selection.$from.parent.textContent.length === 0) {
           slashMenuContextRef.current = resolveSlashMenuContext(
             view.state.doc,
@@ -491,8 +492,13 @@ export function LivingEditor({
     const handleOutsidePointer = (event: PointerEvent) => {
       if (!slashMenuRef.current?.contains(event.target as Node)) setSlashMenuVisible(false);
     };
+    const handleWindowBlur = () => setSlashMenuVisible(false);
     document.addEventListener('pointerdown', handleOutsidePointer, true);
-    return () => document.removeEventListener('pointerdown', handleOutsidePointer, true);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('pointerdown', handleOutsidePointer, true);
+    };
   }, [slashMenuOpen, setSlashMenuVisible]);
 
   useLayoutEffect(() => {
@@ -527,7 +533,12 @@ export function LivingEditor({
           top: viewport?.offsetTop,
         },
       );
-      setSlashMenuPlacement(placement);
+      setSlashMenuPlacement((previous) =>
+        previous.left === placement.left && previous.top === placement.top &&
+        previous.maxHeight === placement.maxHeight && previous.side === placement.side
+          ? previous
+          : placement,
+      );
     };
     updatePlacement();
 
@@ -553,6 +564,7 @@ export function LivingEditor({
       ? null
       : new ResizeObserver(schedulePlacement);
     resizeObserver?.observe(menu);
+    resizeObserver?.observe(frame);
     return () => {
       window.removeEventListener('resize', schedulePlacement);
       window.removeEventListener('scroll', schedulePlacement, true);
