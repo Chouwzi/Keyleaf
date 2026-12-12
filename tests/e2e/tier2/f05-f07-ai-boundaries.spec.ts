@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { parseKotlinMessage } from '../../../web-canvas/src/bridge-client/types';
+import { parseHostToWebFrame } from '../../../web-canvas/src/bridge-client/hostLink';
 import {
-  makeApplyPatchOps,
   makeNoteBlock,
+  makeNotebookDelta,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import {
@@ -199,7 +199,9 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     const beforeCount = await page.locator('.ProseMirror > *').count();
     expect(beforeCount).toBeGreaterThanOrEqual(1);
 
-    await driver.injectEnvelope(makeApplyPatchOps(lecture.id, 2, []));
+    await driver.injectFrame(
+      makeNotebookDelta({ lectureId: lecture.id, revision: 2, mutations: [] }),
+    );
     await page.waitForTimeout(150);
 
     const afterCount = await page.locator('.ProseMirror > *').count();
@@ -287,21 +289,25 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     // Dead-letter 3-retry fallback surfaces plain-language [mm:ss] audio card
     const driver = new BridgeDriver(page);
     const { lecture } = await hydrateActiveLecture(driver);
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_deadletter_1',
-            lectureId: lecture.id,
-            type: 'audio_bookmark',
-            contentMd: APPROVED_CONTROL_TEXT.missedAudioCard,
-            audioStartMs: 862_000,
-            audioEndMs: 869_000,
-            status: 'stable',
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [
+          {
+            type: 'insert',
+            block: makeNoteBlock({
+              id: 'blk_deadletter_1',
+              lectureId: lecture.id,
+              type: 'audio_bookmark',
+              contentMd: APPROVED_CONTROL_TEXT.missedAudioCard,
+              audioStartMs: 862_000,
+              audioEndMs: 869_000,
+              status: 'stable',
+            }),
+          },
+        ],
+      }),
     );
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.missedAudioCard)).toBeVisible();
@@ -473,19 +479,23 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     await expect(page.locator('.ProseMirror')).toContainText('Authoritative revision 5 content');
 
     // Inject out-of-order / stale revision 3 patch
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
-        {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_cas_1',
-            lectureId: lecture.id,
-            contentMd: 'Stale revision 3 overwrite',
-            status: 'draft',
-            revision: 3,
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 3,
+        mutations: [
+          {
+            type: 'update',
+            block: makeNoteBlock({
+              id: 'blk_cas_1',
+              lectureId: lecture.id,
+              contentMd: 'Stale revision 3 overwrite',
+              status: 'draft',
+              revision: 3,
+            }),
+          },
+        ],
+      }),
     );
 
     await page.waitForTimeout(200);
@@ -513,7 +523,7 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
           startedAt: 1_764_590_400_000,
           endedAt: 1_764_590_700_000,
           durationMs: 300_000,
-          audioPath: '/data/user/0/com.voicenote.app/files/lectures/lec_001/lecture_master.ogg',
+          audioPath: '/data/user/0/com.keyleaf.app/files/lectures/lec_001/lecture_master.ogg',
           status: 'COMPLETED',
         },
       ],
@@ -535,24 +545,28 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     await page.keyboard.press('End');
     await page.keyboard.type(' (verified)');
 
-    const editMsg = await driver.waitForOutbound('UserEditBlock');
+    const editMsg = await driver.waitForIntent('notebook.editBlock');
     expect(editMsg.payload.blockId).toBe('blk_locked_1');
     expect(editMsg.payload.contentMd).toContain('Student edited formula');
 
     // Attempt AI patch overwrite on user_locked block
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
-        {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_locked_1',
-            lectureId: lecture.id,
-            contentMd: 'AI attempted overwrite',
-            status: 'draft',
-            revision: 3,
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 3,
+        mutations: [
+          {
+            type: 'update',
+            block: makeNoteBlock({
+              id: 'blk_locked_1',
+              lectureId: lecture.id,
+              contentMd: 'AI attempted overwrite',
+              status: 'draft',
+              revision: 3,
+            }),
+          },
+        ],
+      }),
     );
 
     await page.waitForTimeout(200);
@@ -566,7 +580,7 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     assertModuleGradlePassed(storeSummary, 5);
   });
 
-  test('F6-B5: invalid G4 patch anchors and malformed ApplyPatchOps wire deltas are strictly rejected', () => {
+  test('F6-B5: invalid G4 patch anchors and malformed HostLink notebook delta frames are strictly rejected', () => {
     // G4 validation rejections
     const missingAnchorCases = [
       { op: 'insert_after', after_id: '', type: 'paragraph', content_md: 'x' },
@@ -583,50 +597,46 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
       expect(res.valid, `Expected rejection for ${JSON.stringify(badOp)}`).toBe(false);
     }
 
-    // Bridge wire ApplyPatchOps validation rejections
+    // HostLink 4-frame notebook delta validation rejections
     expect(
-      parseKotlinMessage({
-        type: 'ApplyPatchOps',
-        payload: {
+      parseHostToWebFrame(
+        makeNotebookDelta({
           lectureId: 'lec_001',
           revision: -1,
           mutations: [],
-        },
-      }),
+        }),
+      ),
     ).toBeNull();
 
     expect(
-      parseKotlinMessage({
-        type: 'ApplyPatchOps',
-        payload: {
+      parseHostToWebFrame(
+        makeNotebookDelta({
           lectureId: 'lec_001',
           revision: 2,
-          mutations: [{ type: 'retract', blockId: '   ' }],
-        },
-      }),
+          mutations: [{ type: 'retract', blockId: '' }],
+        }),
+      ),
     ).toBeNull();
 
     expect(
-      parseKotlinMessage({
-        type: 'ApplyPatchOps',
-        payload: {
+      parseHostToWebFrame(
+        makeNotebookDelta({
           lectureId: 'lec_001',
           revision: 2,
           mutations: [
             {
               type: 'replace',
               retractedBlockId: 'blk_1',
-              replacement: makeNoteBlock({ audioStartMs: 5_000, audioEndMs: 4_000 }),
+              replacement: makeNoteBlock({ audioStartMs: -1, audioEndMs: 4_000 }),
             },
           ],
-        },
-      }),
+        }),
+      ),
     ).toBeNull();
 
     expect(
-      parseKotlinMessage({
-        type: 'ApplyPatchOps',
-        payload: {
+      parseHostToWebFrame(
+        makeNotebookDelta({
           lectureId: 'lec_001',
           revision: 2,
           mutations: [
@@ -635,8 +645,21 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
               block: makeNoteBlock({ revision: 0 }),
             },
           ],
-        },
-      }),
+        }),
+      ),
+    ).toBeNull();
+
+    expect(
+      parseHostToWebFrame(
+        makeNotebookDelta(
+          {
+            lectureId: 'lec_001',
+            revision: 2,
+            mutations: [],
+          },
+          { generation: -1 },
+        ),
+      ),
     ).toBeNull();
   });
 
@@ -679,19 +702,23 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     });
 
     // Silent update keeps block in-place cleanly
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_j1',
-            lectureId: lecture.id,
-            contentMd: 'Merge sort uses divide and conquer strategy.',
-            status: 'stable',
-            revision: 2,
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [
+          {
+            type: 'update',
+            block: makeNoteBlock({
+              id: 'blk_j1',
+              lectureId: lecture.id,
+              contentMd: 'Merge sort uses divide and conquer strategy.',
+              status: 'stable',
+              revision: 2,
+            }),
+          },
+        ],
+      }),
     );
     await page.waitForTimeout(300);
     await expect(page.locator('.ProseMirror')).toContainText(
@@ -699,21 +726,25 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
     );
 
     // Replace swaps old block out cleanly after animation
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
-        {
-          type: 'replace',
-          retractedBlockId: 'blk_j1',
-          reason: 'correction',
-          replacement: makeNoteBlock({
-            id: 'blk_j2',
-            lectureId: lecture.id,
-            contentMd: 'Quicksort partitions in-place with average O(n log n).',
-            status: 'stable',
-            revision: 3,
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 3,
+        mutations: [
+          {
+            type: 'replace',
+            retractedBlockId: 'blk_j1',
+            reason: 'correction',
+            replacement: makeNoteBlock({
+              id: 'blk_j2',
+              lectureId: lecture.id,
+              contentMd: 'Quicksort partitions in-place with average O(n log n).',
+              status: 'stable',
+              revision: 3,
+            }),
+          },
+        ],
+      }),
     );
     await page.waitForTimeout(1_400);
     await expect(page.locator('.ProseMirror')).not.toContainText(
@@ -755,34 +786,38 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
 
     await expect(page.locator('.ProseMirror pre code')).toHaveCount(1);
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_open_code',
-            lectureId: lecture.id,
-            type: 'code',
-            codeLang: 'cpp',
-            contentMd: 'void f() {\n  return;\n}',
-            sortKey: 'a0',
-            status: 'stable',
-            revision: 2,
-          }),
-        },
-        {
-          type: 'update',
-          block: makeNoteBlock({
-            id: 'blk_open_math',
-            lectureId: lecture.id,
-            type: 'math',
-            contentMd: '$$\\sum_{i=1}^{n} i$$',
-            sortKey: 'a1',
-            status: 'stable',
-            revision: 2,
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [
+          {
+            type: 'update',
+            block: makeNoteBlock({
+              id: 'blk_open_code',
+              lectureId: lecture.id,
+              type: 'code',
+              codeLang: 'cpp',
+              contentMd: 'void f() {\n  return;\n}',
+              sortKey: 'a0',
+              status: 'stable',
+              revision: 2,
+            }),
+          },
+          {
+            type: 'update',
+            block: makeNoteBlock({
+              id: 'blk_open_math',
+              lectureId: lecture.id,
+              type: 'math',
+              contentMd: '$$\\sum_{i=1}^{n} i$$',
+              sortKey: 'a1',
+              status: 'stable',
+              revision: 2,
+            }),
+          },
+        ],
+      }),
     );
 
     await page.waitForTimeout(300);
@@ -883,27 +918,31 @@ test.describe('Tier 2 Boundaries: F5-F7 AI Pipeline, Live Writer, Consolidator &
 
     await expect(page.locator('.ProseMirror')).toContainText('wrong quadratic claim');
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        {
-          type: 'retract',
-          blockId: 'blk_101',
-          reason: 'speaker correction',
-          supersededBy: 'blk_102',
-        },
-        {
-          type: 'insert',
-          block: makeNoteBlock({
-            id: 'blk_102',
-            lectureId: lecture.id,
-            type: 'bullet',
-            sortKey: 'a1',
-            contentMd: 'Corrected time complexity is $O(n \\log n)$.',
-            status: 'stable',
-            revision: 2,
-          }),
-        },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [
+          {
+            type: 'retract',
+            blockId: 'blk_101',
+            reason: 'speaker correction',
+            supersededBy: 'blk_102',
+          },
+          {
+            type: 'insert',
+            block: makeNoteBlock({
+              id: 'blk_102',
+              lectureId: lecture.id,
+              type: 'bullet',
+              sortKey: 'a1',
+              contentMd: 'Corrected time complexity is $O(n \\log n)$.',
+              status: 'stable',
+              revision: 2,
+            }),
+          },
+        ],
+      }),
     );
 
     await page.waitForTimeout(1_400);

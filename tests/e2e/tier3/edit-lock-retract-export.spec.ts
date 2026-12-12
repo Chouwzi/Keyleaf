@@ -1,12 +1,15 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeExportResult,
-  makeHydrateState,
+  makeExportResultData,
+  makeIntentReplyOk,
   makeLecture,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { BridgeDriver } from '../helpers/bridge-driver';
 import { assertZeroLayoutAnimations } from '../helpers/ui-audit';
@@ -40,8 +43,10 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
       status: 'draft',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -49,7 +54,7 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
         blocks: [draftBlock],
         revision: 1,
       }),
-    );
+    ]);
 
     await driver.setEditorModeUi('Edit');
     const prose = page.locator('.ProseMirror');
@@ -60,54 +65,67 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
     await page.keyboard.press('Control+A');
     await page.keyboard.type('Student locked revision');
 
-    const editMsg = await driver.waitForOutbound('UserEditBlock');
+    const editMsg = await driver.waitForIntent('notebook.editBlock');
     expect(editMsg.payload.lectureId).toBe(lecture.id);
     expect(editMsg.payload.blockId).toBe(draftBlock.id);
     expect(editMsg.payload.contentMd).toContain('Student locked revision');
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lecture],
-        activeLectureId: lecture.id,
-        blocks: [
-          {
-            ...draftBlock,
-            contentMd: 'Student locked revision',
-            status: 'user_locked',
-            revision: 2,
-          },
-        ],
-        revision: 2,
-      }),
+    await driver.injectFrame(
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lecture],
+          activeLectureId: lecture.id,
+          blocks: [
+            {
+              ...draftBlock,
+              contentMd: 'Student locked revision',
+              status: 'user_locked',
+              revision: 2,
+            },
+          ],
+          revision: 2,
+        },
+        { generation: 2 },
+      ),
     );
 
-    // Attempt stale AI overwrite on user_locked block
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
+    // Attempt stale AI overwrite on user_locked block (same generation=2 so user_locked guard is exercised)
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'update',
-          block: {
-            ...draftBlock,
-            contentMd: 'Stale AI overwrite attempt',
-            status: 'draft',
-            revision: 3,
-          },
+          lectureId: lecture.id,
+          revision: 3,
+          mutations: [
+            {
+              type: 'update',
+              block: {
+                ...draftBlock,
+                contentMd: 'Stale AI overwrite attempt',
+                status: 'draft',
+                revision: 3,
+              },
+            },
+          ],
         },
-      ]),
+        { generation: 2, revision: 3 },
+      ),
     );
 
     await expect(prose).toContainText('Student locked revision');
     await expect(prose).not.toContainText('Stale AI overwrite attempt');
 
     await driver.exportNotesUi('Copy Notes');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload.lectureId).toBe(lecture.id);
     expect(expMsg.payload.mode).toBe('clipboard');
 
-    await driver.injectEnvelope(
-      makeExportResult({ ok: true, mode: 'clipboard', message: 'Copied' }),
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        expMsg.intentId,
+        makeExportResultData({ ok: true, mode: 'clipboard', message: 'Copied' }),
+      ),
     );
     await expect(page.getByText('Copied').first()).toBeVisible();
 
@@ -152,21 +170,26 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
       status: 'draft',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 30_000,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [headingBlock, wrongBlock],
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 30_000,
-        }),
       }),
-    );
+    ]);
 
     const replacementBlock = makeNoteBlock({
       id: 'blk_sort_fixed',
@@ -178,15 +201,22 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
       revision: 2,
     });
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrame(
+      makeNotebookDelta(
         {
-          type: 'replace',
-          retractedBlockId: wrongBlock.id,
-          reason: 'Corrected bound',
-          replacement: replacementBlock,
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'replace',
+              retractedBlockId: wrongBlock.id,
+              reason: 'Corrected bound',
+              replacement: replacementBlock,
+            },
+          ],
         },
-      ]),
+        { revision: 2 },
+      ),
     );
 
     await assertZeroLayoutAnimations(page);
@@ -198,32 +228,45 @@ test.describe('Tier 3: User-Locked Edit Guard, Retraction Audit & Export (T3-05,
     await expect(prose).toContainText('n2');
 
     await driver.endLectureUi(true);
-    const stopMsg = await driver.waitForOutbound('StopLecture');
+    const stopMsg = await driver.waitForIntent('capture.stop');
     expect(stopMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [{ ...lecture, status: 'COMPLETED', durationMs: 35_000 }],
-        activeLectureId: lecture.id,
-        blocks: [headingBlock, replacementBlock],
-        revision: 2,
-        audioStatus: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
           lectureId: lecture.id,
           captureState: 'IDLE',
-          elapsedMs: 35_000,
-        }),
+        },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'IDLE',
+        elapsedMs: 35_000,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [{ ...lecture, status: 'COMPLETED', durationMs: 35_000 }],
+          activeLectureId: lecture.id,
+          blocks: [headingBlock, replacementBlock],
+          revision: 2,
+        },
+        { generation: 2 },
+      ),
+    ]);
 
     await driver.exportNotesUi('Save Note File');
-    const expMsg = await driver.waitForOutbound('ExportMarkdown');
+    const expMsg = await driver.waitForIntent('notebook.exportMarkdown');
     expect(expMsg.payload.lectureId).toBe(lecture.id);
     expect(expMsg.payload.mode).toBe('file');
 
-    await driver.injectEnvelope(
-      makeExportResult({ ok: true, mode: 'file', message: 'Saved' }),
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        expMsg.intentId,
+        makeExportResultData({ ok: true, mode: 'file', message: 'Saved' }),
+      ),
     );
     await expect(page.getByText('Saved').first()).toBeVisible();
 

@@ -1,35 +1,129 @@
-import type { AudioStatusPayload, PermissionKind, PermissionStatus } from '../bridge-client/types';
+import type {
+  AbnormalTerminationInfo,
+  PermissionKind,
+  PermissionStatus,
+} from '../bridge-client';
 import { CustomButton, Icon } from '../ui-primitives';
 
-export interface SetupAndAlertBannersProps {
+export type SetupAndAlertBannersProps = Readonly<{
   permissions: PermissionStatus;
-  audioStatus: AudioStatusPayload;
+  lectureId: string | null;
+  isSilenced: boolean;
+  lastAbnormalTermination?: AbnormalTerminationInfo | null;
   batteryDismissed: boolean;
+  interruptedLecture?: Readonly<{ id: string; title: string }> | null;
+  captureBusy?: boolean;
+  onDismissInterrupted?: (lectureId: string) => void;
+  onFinishInterrupted?: (lectureId: string) => void;
   onDismissBattery: () => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onResumeLecture: (lectureId: string) => void;
+}>;
+
+function renderInterruptedBanner(params: Readonly<{
+  interruptedLecture: Readonly<{ id: string; title: string }>;
+  captureBusy: boolean;
+  onDismissInterrupted?: (lectureId: string) => void;
+  onFinishInterrupted?: (lectureId: string) => void;
+  onResumeLecture: (lectureId: string) => void;
+}>) {
+  const {
+    interruptedLecture,
+    captureBusy,
+    onDismissInterrupted,
+    onFinishInterrupted,
+    onResumeLecture,
+  } = params;
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+      style={{
+        backgroundColor: 'var(--warning-bg)',
+        color: 'var(--warning-text)',
+        borderLeft: '3px solid var(--warning-border)',
+      }}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        <span className="mt-0.5 shrink-0">
+          <Icon name="alert-triangle" size={18} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[14px] font-medium">Recording paused unexpectedly</div>
+          <p className="m-0 line-clamp-2 break-words text-[12px] opacity-90">
+            Your notes and saved audio for &quot;
+            <span data-lecture-content="true" className="font-medium">
+              {interruptedLecture.title}
+            </span>
+            &quot; are ready. Continue where you left off.
+          </p>
+        </div>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {onDismissInterrupted ? (
+          <CustomButton
+            variant="ghost"
+            size="sm"
+            onClick={() => onDismissInterrupted(interruptedLecture.id)}
+          >
+            Dismiss
+          </CustomButton>
+        ) : null}
+        {onFinishInterrupted ? (
+          <CustomButton
+            variant="secondary"
+            size="sm"
+            disabled={captureBusy}
+            onClick={() => onFinishInterrupted(interruptedLecture.id)}
+          >
+            Finish
+          </CustomButton>
+        ) : null}
+        <CustomButton
+          variant="primary"
+          size="sm"
+          loading={captureBusy}
+          disabled={captureBusy}
+          onClick={() => onResumeLecture(interruptedLecture.id)}
+        >
+          Continue Recording
+        </CustomButton>
+      </div>
+    </div>
+  );
 }
 
 export function SetupAndAlertBanners({
   permissions,
-  audioStatus,
+  lectureId,
+  isSilenced,
+  lastAbnormalTermination = null,
   batteryDismissed,
+  interruptedLecture = null,
+  captureBusy = false,
+  onDismissInterrupted,
+  onFinishInterrupted,
   onDismissBattery,
   onRequestPermission,
   onResumeLecture,
 }: SetupAndAlertBannersProps) {
-  const showSilenced = audioStatus.isSilenced && audioStatus.lectureId !== null;
+  const showSilenced = isSilenced && lectureId !== null;
+  const showInterrupted = !showSilenced && interruptedLecture !== null;
   const showMicPrompt = !permissions.microphoneGranted;
   const showBatteryPrompt =
-    permissions.microphoneGranted && !permissions.batteryUnrestricted && !batteryDismissed;
+    permissions.microphoneGranted &&
+    !permissions.batteryUnrestricted &&
+    !batteryDismissed &&
+    lastAbnormalTermination !== null &&
+    lastAbnormalTermination.oemGuidanceAvailable;
 
-  if (!showSilenced && !showMicPrompt && !showBatteryPrompt) {
+  if (!showSilenced && !showInterrupted && !showMicPrompt && !showBatteryPrompt) {
     return null;
   }
 
   return (
     <div className="flex shrink-0 flex-col gap-2 px-4 pt-3">
-      {showSilenced && audioStatus.lectureId ? (
+      {showSilenced && lectureId !== null ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
@@ -46,12 +140,24 @@ export function SetupAndAlertBanners({
           <CustomButton
             variant="secondary"
             size="sm"
-            onClick={() => onResumeLecture(audioStatus.lectureId!)}
+            loading={captureBusy}
+            disabled={captureBusy}
+            onClick={() => onResumeLecture(lectureId)}
           >
             Resume
           </CustomButton>
         </div>
       ) : null}
+
+      {showInterrupted && interruptedLecture !== null
+        ? renderInterruptedBanner({
+            interruptedLecture,
+            captureBusy,
+            onDismissInterrupted,
+            onFinishInterrupted,
+            onResumeLecture,
+          })
+        : null}
 
       {showMicPrompt ? (
         <div

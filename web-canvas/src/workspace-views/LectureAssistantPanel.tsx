@@ -8,6 +8,7 @@ import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
 import {
   extractVisualTitle,
   parseFormattedAnswerSegments,
+  type ParsedListTree,
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
 import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
@@ -52,16 +53,21 @@ export interface LectureAssistantPanelProps {
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
   streamState?: QaStreamState | null;
+  queuedQuestion?: { id: number; text: string } | null;
+  onQueuedQuestionConsumed?: () => void;
   className?: string;
 }
 
 function normalizeInlineLatexDelimiters(raw: string): string {
   if (!raw.includes('\\(')) return raw;
-  return raw.replace(/(`[^`]+`)|\\\((.+?)\\\)/g, (full, codeSpan?: string, latex?: string) => {
-    if (codeSpan) return codeSpan;
-    if (latex !== undefined) return `$${latex.trim()}$`;
-    return full;
-  });
+  return raw.replace(
+    /(`[^`\n]+`)|\\\(((?:[^\\\n]|\\(?![()]))+)\\\)/g,
+    (full, codeSpan?: string, latex?: string) => {
+      if (codeSpan) return codeSpan;
+      if (latex !== undefined) return `$${latex.trim()}$`;
+      return full;
+    },
+  );
 }
 
 function readDocumentTheme(): AppTheme {
@@ -266,6 +272,54 @@ function QaVisualCard({
   );
 }
 
+function QaListTree({ tree, depth = 0 }: { tree: ParsedListTree; depth?: number }) {
+  const listStyleType =
+    tree.kind === 'bullet'
+      ? depth === 0
+        ? 'disc'
+        : depth === 1
+          ? 'circle'
+          : 'square'
+      : depth === 0
+        ? 'decimal'
+        : depth === 1
+          ? 'lower-alpha'
+          : 'lower-roman';
+
+  const listClass =
+    depth === 0 ? 'm-0 flex flex-col gap-1 pl-4' : 'm-0 mt-1 flex flex-col gap-0.5 pl-4';
+
+  const listStyle = {
+    color: 'var(--text-primary)',
+    listStyleType,
+  } as const;
+
+  const content = tree.items.map((item, itemIdx) => (
+    <li key={itemIdx}>
+      <RichInlineText text={normalizeInlineLatexDelimiters(item.text)} />
+      {item.children.map((child, childIdx) => (
+        <QaListTree key={childIdx} tree={child} depth={depth + 1} />
+      ))}
+    </li>
+  ));
+
+  if (tree.kind === 'numbered') {
+    const startAttr =
+      tree.explicitStart !== null && tree.explicitStart > 1 ? tree.explicitStart : undefined;
+    return (
+      <ol start={startAttr} className={listClass} style={listStyle}>
+        {content}
+      </ol>
+    );
+  }
+
+  return (
+    <ul className={listClass} style={listStyle}>
+      {content}
+    </ul>
+  );
+}
+
 function FormattedAnswerBody({
   answerMd,
   scopePrefix,
@@ -310,33 +364,29 @@ function FormattedAnswerBody({
                 <RichInlineText text={normalizeInlineLatexDelimiters(seg.rawText ?? '')} />
               </p>
             );
-          case 'bullets':
+          case 'bullets': {
+            const tree: ParsedListTree = seg.tree ?? {
+              kind: 'bullet',
+              explicitStart: null,
+              items: (seg.rawItems ?? []).map((text) => ({ text, children: [] })),
+            };
+            return <QaListTree key={idx} tree={tree} />;
+          }
+          case 'numbered': {
+            const tree: ParsedListTree = seg.tree ?? {
+              kind: 'numbered',
+              explicitStart: null,
+              items: (seg.rawItems ?? []).map((text) => ({ text, children: [] })),
+            };
+            return <QaListTree key={idx} tree={tree} />;
+          }
+          case 'divider':
             return (
-              <ul
+              <hr
                 key={idx}
-                className="m-0 flex list-disc flex-col gap-1 pl-4"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {(seg.rawItems ?? []).map((item, itemIdx) => (
-                  <li key={itemIdx}>
-                    <RichInlineText text={normalizeInlineLatexDelimiters(item)} />
-                  </li>
-                ))}
-              </ul>
-            );
-          case 'numbered':
-            return (
-              <ol
-                key={idx}
-                className="m-0 flex list-decimal flex-col gap-1 pl-4"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {(seg.rawItems ?? []).map((item, itemIdx) => (
-                  <li key={itemIdx}>
-                    <RichInlineText text={normalizeInlineLatexDelimiters(item)} />
-                  </li>
-                ))}
-              </ol>
+                className="my-1 border-0 border-t"
+                style={{ borderColor: 'var(--border-hairline)' }}
+              />
             );
           case 'table':
             return <QaTableBlock key={idx} table={seg.table} />;
@@ -390,12 +440,15 @@ export function LectureAssistantPanel({
   onClearChat,
   onSelectCitation,
   streamState,
+  queuedQuestion = null,
+  onQueuedQuestionConsumed,
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
   const panelScopeId = useId();
   const theme = useDocumentTheme();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastConsumedQueuedIdRef = useRef<number | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -428,7 +481,7 @@ export function LectureAssistantPanel({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = turns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
     }
   }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
@@ -449,6 +502,17 @@ export function LectureAssistantPanel({
       setPendingQuestion(null);
     }
   };
+
+  useEffect(() => {
+    if (!queuedQuestion) return;
+    if (queuedQuestion.id === lastConsumedQueuedIdRef.current) return;
+    if (pendingQuestion !== null) return;
+    const trimmed = queuedQuestion.text.trim();
+    lastConsumedQueuedIdRef.current = queuedQuestion.id;
+    onQueuedQuestionConsumed?.();
+    if (!trimmed) return;
+    void submitQuestion(trimmed);
+  }, [queuedQuestion, pendingQuestion, lectureId, onQueuedQuestionConsumed]);
 
   const handleFormSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -498,13 +562,14 @@ export function LectureAssistantPanel({
               </p>
             </div>
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1">
               {STARTER_QUESTIONS.map((starter) => (
                 <CustomButton
                   key={starter.label}
                   variant="secondary"
-                  size="sm"
-                  className="w-full justify-start text-left"
+                  visualSize="sm"
+                  className="-my-0.5 w-full"
+                  pillClassName="w-full justify-start text-left"
                   onClick={() => {
                     void submitQuestion(starter.questionValue);
                   }}
@@ -663,7 +728,7 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-2 pt-3"
+        className="mt-3 flex items-end gap-1.5 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         <div className="min-w-0 flex-1">
@@ -672,6 +737,7 @@ export function LectureAssistantPanel({
             label="Ask a question"
             hideLabelVisually
             placeholder="Ask a question about this session..."
+            className="px-2.5 text-[12px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
             onChange={(event) => setQuestionInput(event.target.value)}
@@ -680,7 +746,8 @@ export function LectureAssistantPanel({
         <CustomButton
           type="submit"
           variant="primary"
-          size="sm"
+          visualSize="md"
+          pillClassName="px-3"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label="Send question"

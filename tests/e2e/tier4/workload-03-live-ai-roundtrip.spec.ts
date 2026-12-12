@@ -1,12 +1,14 @@
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptionTelemetry,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
-  makeLiveTranscript,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { AiTestClient } from '../helpers/ai-client';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -17,7 +19,7 @@ import { g4OpsToBlockDeltas } from './workload-helpers';
 const AUDIO_DIR = path.join(E2E_ROOT, 'fixtures', 'audio');
 
 test.describe('Tier 4 Workload 3: Live :8045/v1 Spoken Audio Round-Trip', () => {
-  test('Tier 4 Workload 3: Live :8045/v1 spoken OGG clips stream G4 JSON patches through ApplyPatchOps onto TipTap canvas', async ({
+  test('Tier 4 Workload 3: Live :8045/v1 spoken OGG clips stream G4 JSON patches through HostLink notebook deltas onto TipTap canvas', async ({
     page,
   }) => {
     test.setTimeout(210_000);
@@ -37,19 +39,26 @@ test.describe('Tier 4 Workload 3: Live :8045/v1 Spoken Audio Round-Trip', () => 
       status: 'RECORDING',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 1_000,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 1_000,
-        }),
+        blocks: [],
+        revision: 0,
       }),
-    );
+    ]);
 
     const aiClient = new AiTestClient();
 
@@ -70,7 +79,12 @@ test.describe('Tier 4 Workload 3: Live :8045/v1 Spoken Audio Round-Trip', () => 
       res1.parsed.verbatim_heard ?? res1.parsed.raw_transcript ?? '';
     expect(transcript1.toLowerCase()).toContain('binary search');
 
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, transcript1, 7040));
+    await driver.injectFrame(
+      makeCaptionTelemetry(lecture.id, transcript1, {
+        timestampMs: 7040,
+        source: 'live_audio',
+      }),
+    );
     const strip = page.getByTestId('live-transcript-text');
     await expect(strip).toBeVisible();
     await expect(strip).toContainText(/binary search/i);
@@ -79,7 +93,12 @@ test.describe('Tier 4 Workload 3: Live :8045/v1 Spoken Audio Round-Trip', () => 
 
     const step1 = g4OpsToBlockDeltas(lecture.id, res1.parsed.ops, [], 0, 7040);
     expect(step1.nextBlocks.length).toBeGreaterThanOrEqual(1);
-    await driver.injectEnvelope(makeApplyPatchOps(lecture.id, 1, step1.deltas));
+    await driver.injectFrame(
+      makeNotebookDelta(
+        { lectureId: lecture.id, revision: 1, mutations: step1.deltas },
+        { revision: 1 },
+      ),
+    );
 
     const prose = page.locator('.ProseMirror');
     await expect(prose).toContainText(/binary search|sorted array|log/i);
@@ -124,7 +143,12 @@ test.describe('Tier 4 Workload 3: Live :8045/v1 Spoken Audio Round-Trip', () => 
       7040,
       13_590,
     );
-    await driver.injectEnvelope(makeApplyPatchOps(lecture.id, 2, step2.deltas));
+    await driver.injectFrame(
+      makeNotebookDelta(
+        { lectureId: lecture.id, revision: 2, mutations: step2.deltas },
+        { revision: 2 },
+      ),
+    );
     await page.waitForTimeout(1_200);
     await expect(prose).toContainText(/log\s*n|n\s*log\s*n/i);
 
@@ -147,7 +171,12 @@ test.describe('Tier 4 Workload 3: Live :8045/v1 Spoken Audio Round-Trip', () => 
       0,
       13_590,
     );
-    await driver.injectEnvelope(makeApplyPatchOps(lecture.id, 3, step3.deltas));
+    await driver.injectFrame(
+      makeNotebookDelta(
+        { lectureId: lecture.id, revision: 3, mutations: step3.deltas },
+        { revision: 3 },
+      ),
+    );
 
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);

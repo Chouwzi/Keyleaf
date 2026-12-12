@@ -1,12 +1,17 @@
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  makeAudioStatus,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
+  makeIntentReplyOk,
   makeLecture,
   makeNoteBlock,
-  makeSearchResults,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makePlaybackReset,
+  makePlaybackTelemetry,
+  makeVaultReset,
   type SearchHit,
 } from '../fixtures/bridge/sample-envelopes';
 import { AiTestClient } from '../helpers/ai-client';
@@ -14,7 +19,6 @@ import { BridgeDriver } from '../helpers/bridge-driver';
 import { E2E_ROOT } from '../helpers/env';
 import {
   g4OpsToBlockDeltas,
-  makePlaybackProgressEnvelope,
   runGradleSerialized,
 } from '../tier4/workload-helpers';
 
@@ -28,7 +32,11 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
 
     const driver = new BridgeDriver(page);
     await driver.open('/');
-    await driver.injectEnvelope(makeHydrateState());
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset(),
+    ]);
 
     await driver.createCourseUi({
       title: 'Algorithms',
@@ -36,7 +44,7 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
       topicKeywords: 'binary search, Big-O, sorted array',
     });
 
-    const saveMsg = await driver.waitForOutbound('SaveCourse');
+    const saveMsg = await driver.waitForIntent('notebook.saveCourse');
     expect(saveMsg.payload.title).toBe('Algorithms');
     expect(saveMsg.payload.glossaryHint).toBe('binary search, Big-O, sorted array');
 
@@ -77,24 +85,34 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
     const firstBlock = nextBlocks[0];
     expect(firstBlock).toBeDefined();
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lecture],
-        activeLectureId: lecture.id,
-        blocks: nextBlocks,
-        revision: 1,
-        audioStatus: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
           lectureId: null,
           captureState: 'IDLE',
-          elapsedMs: 0,
-        }),
+        },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: null,
+        captureState: 'IDLE',
+        elapsedMs: 0,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lecture],
+          activeLectureId: lecture.id,
+          blocks: nextBlocks,
+          revision: 1,
+        },
+        { generation: 2 },
+      ),
+    ]);
 
     await driver.searchNotesUi('binary search');
-    const searchMsg = await driver.waitForOutbound('SearchQuery');
+    const searchMsg = await driver.waitForIntent('notebook.search');
     expect(searchMsg.payload.query).toBe('binary search');
 
     const hit: SearchHit = {
@@ -108,7 +126,13 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
       audioStartMs: firstBlock!.audioStartMs,
       rank: 1,
     };
-    await driver.injectEnvelope(makeSearchResults('binary search', [hit]));
+    await driver.injectFrames([
+      makeNotebookDelta(
+        { searchQuery: 'binary search', searchHits: [hit] },
+        { generation: 2 },
+      ),
+      makeIntentReplyOk(searchMsg.intentId, { query: 'binary search', hits: [hit] }),
+    ]);
 
     const sidebar = page.locator('aside');
     await expect(sidebar).toContainText(lecture.title);
@@ -162,8 +186,10 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
       audioEndMs: 88_000,
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ captureState: 'IDLE', lectureId: null }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lec1, lec2],
@@ -171,10 +197,10 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
         blocks: [blkArray],
         revision: 1,
       }),
-    );
+    ]);
 
     await driver.searchNotesUi('cay nhi phan');
-    const searchMsg = await driver.waitForOutbound('SearchQuery');
+    const searchMsg = await driver.waitForIntent('notebook.search');
     expect(searchMsg.payload.query).toBe('cay nhi phan');
 
     const hit: SearchHit = {
@@ -188,7 +214,10 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
       audioStartMs: blkVi.audioStartMs,
       rank: 1,
     };
-    await driver.injectEnvelope(makeSearchResults('cay nhi phan', [hit]));
+    await driver.injectFrames([
+      makeNotebookDelta({ searchQuery: 'cay nhi phan', searchHits: [hit] }),
+      makeIntentReplyOk(searchMsg.intentId, { query: 'cay nhi phan', hits: [hit] }),
+    ]);
 
     const hitControl = page
       .locator('aside')
@@ -197,37 +226,46 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
     await expect(hitControl).toBeVisible();
     await hitControl.click();
 
-    const selectMsg = await driver.waitForOutbound('SelectLecture');
+    const selectMsg = await driver.waitForIntent('notebook.selectLecture');
     expect(selectMsg.payload.lectureId).toBe(lec2.id);
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lec1, lec2],
-        activeLectureId: lec2.id,
-        blocks: [blkVi],
-        revision: 2,
-      }),
+    await driver.injectFrame(
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lec1, lec2],
+          activeLectureId: lec2.id,
+          blocks: [blkVi],
+          revision: 2,
+        },
+        { generation: 2 },
+      ),
     );
 
     await expect(page.locator('.ProseMirror')).toContainText('Cây nhị phân tìm kiếm');
     await driver.tapTimestampUi('01:15');
 
-    const seekMsg = await driver.waitForOutbound('SeekAudio');
+    const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lec2.id);
     expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(74_920);
     expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(75_000);
 
-    await driver.injectEnvelope(
-      makePlaybackProgressEnvelope({
+    await driver.injectFrames([
+      makePlaybackReset({
+        lectureId: lec2.id,
+        durationMs: 240_000,
+        isPlaying: true,
+        speed: 1.0,
+      }),
+      makePlaybackTelemetry({
         lectureId: lec2.id,
         positionMs: 75_000,
         durationMs: 240_000,
         isPlaying: true,
         speed: 1.0,
       }),
-    );
+    ]);
 
     await expect(page.getByText(/01:15\s*\/\s*04:00/)).toBeVisible();
   });

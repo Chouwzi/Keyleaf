@@ -1,26 +1,30 @@
 import { expect, type Page } from '@playwright/test';
 import type {
   AppTheme,
-  KotlinToWebMessage,
-  WebMessageType,
-  WebToKotlinMessage,
+  HostToWebFrame,
+  IntentOp,
+  IntentRequest,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
+
+type MessageListener = (event: MessageEvent) => void;
+
+interface E2eHostLinkObject {
+  postMessage: (raw: string) => void;
+  addEventListener: (type: 'message', listener: MessageListener) => void;
+  removeEventListener: (type: 'message', listener: MessageListener) => void;
+}
+
+interface E2eHostLinkController {
+  injectFrame: (frame: HostToWebFrame) => void;
+}
 
 interface E2eWindowHooks extends Window {
   __e2eInitInstalled?: boolean;
   __e2eNativeDialogCalls?: string[];
-  __e2eOutboundMessages?: WebToKotlinMessage[];
-  __e2eCapturedPorts?: MessagePort[];
-  __voiceNoteNative?: {
-    postMessage: (raw: string) => void;
-  };
-  __voiceNoteMock?: {
-    pushKotlinMessage?: (envelope: KotlinToWebMessage) => void;
-  };
-  __VOICENOTE_BRIDGE_MOCK__?: {
-    dispatch?: (envelope: KotlinToWebMessage) => void;
-  };
+  __e2eOutboundIntents?: IntentRequest[];
+  __keyleafHostLink?: E2eHostLinkObject;
+  __e2eHostLink?: E2eHostLinkController;
 }
 
 export class BridgeDriver {
@@ -37,28 +41,7 @@ export class BridgeDriver {
       if (w.__e2eInitInstalled) return;
       w.__e2eInitInstalled = true;
       w.__e2eNativeDialogCalls = [];
-      w.__e2eOutboundMessages = [];
-      w.__e2eCapturedPorts = [];
-
-      const recordOutbound = (raw: unknown) => {
-        let parsed: unknown = raw;
-        if (typeof raw === 'string') {
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            return;
-          }
-        }
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          'type' in parsed &&
-          'payload' in parsed &&
-          typeof (parsed as { type: unknown }).type === 'string'
-        ) {
-          w.__e2eOutboundMessages!.push(parsed as WebToKotlinMessage);
-        }
-      };
+      w.__e2eOutboundIntents = [];
 
       const wrapDialog = (name: 'alert' | 'confirm' | 'prompt', fallback: unknown) => {
         Object.defineProperty(window, name, {
@@ -75,39 +58,319 @@ export class BridgeDriver {
       wrapDialog('confirm', false);
       wrapDialog('prompt', null);
 
-      if (!w.__voiceNoteNative) {
-        w.__voiceNoteNative = {
+      /**
+       * Native 4-frame HostLink E2E transport installed ONLY inside Playwright's
+       * browser context via addInitScript so production WebView and web builds
+       * never expose test hooks.
+       */
+      const hostListeners = new Set<MessageListener>();
+      const generations = {
+        notebook: 0,
+        capture: 0,
+        playback: 0,
+        vault: 0,
+      };
+      let lastHasApiKey = false;
+      let lastHasCfAccess = false;
+      let lastEndpoint = {
+        baseUrl: '',
+        liveModel: '',
+        consolidatorModel: '',
+        cfAccessClientId: '',
+      };
+      let lastPreferences: Record<string, unknown> = {
+        summaryStyle: 'auto',
+        customSummaryPrompt: '',
+        finalReviewDepth: 'thorough',
+        capturePace: 'balanced',
+        micSensitivity: 75,
+        noiseSuppression: true,
+        autoRecordMeetings: true,
+        saveLocalAudioBackup: false,
+      };
+      let lastPlayback = {
+        lectureId: null as string | null,
+        durationMs: 0,
+        isPlaying: false,
+        speed: 1.0,
+      };
+
+      const syncStateFromEmittedFrame = (frame: Record<string, unknown>) => {
+        if (frame.frame !== 'state_patch') return;
+        const domain = frame.domain;
+        const gen = frame.generation;
+        if (
+          typeof domain === 'string' &&
+          domain in generations &&
+          typeof gen === 'number' &&
+          Number.isInteger(gen)
+        ) {
+          const key = domain as keyof typeof generations;
+          if (gen > generations[key]) {
+            generations[key] = gen;
+          }
+        }
+        const patch =
+          frame.patch && typeof frame.patch === 'object'
+            ? (frame.patch as Record<string, unknown>)
+            : null;
+        if (!patch) return;
+
+        if (domain === 'vault') {
+          if (typeof patch.hasApiKey === 'boolean') {
+            lastHasApiKey = patch.hasApiKey;
+          }
+          if (typeof patch.hasCfAccess === 'boolean') {
+            lastHasCfAccess = patch.hasCfAccess;
+          }
+          if (patch.endpoint && typeof patch.endpoint === 'object') {
+            const ep = patch.endpoint as Record<string, unknown>;
+            lastEndpoint = {
+              baseUrl: typeof ep.baseUrl === 'string' ? ep.baseUrl : lastEndpoint.baseUrl,
+              liveModel: typeof ep.liveModel === 'string' ? ep.liveModel : lastEndpoint.liveModel,
+              consolidatorModel:
+                typeof ep.consolidatorModel === 'string'
+                  ? ep.consolidatorModel
+                  : lastEndpoint.consolidatorModel,
+              cfAccessClientId:
+                typeof ep.cfAccessClientId === 'string'
+                  ? ep.cfAccessClientId
+                  : lastEndpoint.cfAccessClientId,
+            };
+          }
+          if (patch.preferences && typeof patch.preferences === 'object') {
+            lastPreferences = {
+              ...lastPreferences,
+              ...(patch.preferences as Record<string, unknown>),
+            };
+          }
+        } else if (domain === 'playback') {
+          lastPlayback = {
+            lectureId:
+              patch.lectureId === null || typeof patch.lectureId === 'string'
+                ? patch.lectureId
+                : lastPlayback.lectureId,
+            durationMs:
+              typeof patch.durationMs === 'number' ? patch.durationMs : lastPlayback.durationMs,
+            isPlaying:
+              typeof patch.isPlaying === 'boolean' ? patch.isPlaying : lastPlayback.isPlaying,
+            speed: typeof patch.speed === 'number' ? patch.speed : lastPlayback.speed,
+          };
+        }
+      };
+
+      const emitHostFrame = (frame: Record<string, unknown>) => {
+        syncStateFromEmittedFrame(frame);
+        const serialized = JSON.stringify(frame);
+        const event = new MessageEvent('message', { data: serialized });
+        for (const listener of [...hostListeners]) {
+          try {
+            listener(event);
+          } catch {
+            // Keep delivering frames to remaining listeners
+          }
+        }
+      };
+
+      const emitReplyOk = (intentId: string, data?: unknown) => {
+        emitHostFrame(
+          data !== undefined
+            ? { frame: 'intent_res', intentId, ok: true, data }
+            : { frame: 'intent_res', intentId, ok: true },
+        );
+      };
+
+      const handleHostIntentRequest = (raw: string) => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object') return;
+        const req = parsed as {
+          frame?: unknown;
+          intentId?: unknown;
+          domain?: unknown;
+          op?: unknown;
+          payload?: Record<string, unknown>;
+        };
+        if (
+          req.frame !== 'intent_req' ||
+          typeof req.op !== 'string' ||
+          typeof req.intentId !== 'string' ||
+          typeof req.domain !== 'string'
+        ) {
+          return;
+        }
+        w.__e2eOutboundIntents!.push(parsed as IntentRequest);
+        const intentId = req.intentId;
+        const p = req.payload && typeof req.payload === 'object' ? req.payload : {};
+
+        switch (req.op) {
+          case 'notebook.search': {
+            const query = typeof p.query === 'string' ? p.query : '';
+            if (query.trim().length === 0) {
+              emitHostFrame({
+                frame: 'state_patch',
+                kind: 'delta',
+                generation: generations.notebook,
+                domain: 'notebook',
+                patch: { searchQuery: '', searchHits: [] },
+              });
+              emitReplyOk(intentId, { query: '', hits: [] });
+            }
+            return;
+          }
+          case 'notebook.exportMarkdown':
+          case 'vault.testEndpoint':
+            // Left pending so the spec explicitly injects makeIntentReplyOk / makeIntentReplyError
+            return;
+          case 'capture.selectSource':
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.capture,
+              domain: 'capture',
+              patch: { activeSourceId: p.sourceId },
+            });
+            emitReplyOk(intentId);
+            return;
+          case 'playback.togglePlayPause': {
+            const lectureId = (p.lectureId as string | null | undefined) ?? null;
+            if (lectureId === null) {
+              lastPlayback = {
+                lectureId: null,
+                durationMs: lastPlayback.durationMs,
+                isPlaying: false,
+                speed: lastPlayback.speed,
+              };
+              generations.playback += 1;
+              emitHostFrame({
+                frame: 'state_patch',
+                kind: 'reset',
+                generation: generations.playback,
+                domain: 'playback',
+                patch: {
+                  ...lastPlayback,
+                  available: false,
+                },
+              });
+            }
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.setTheme': {
+            const theme: AppTheme = p.theme === 'dark' ? 'dark' : 'light';
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: { theme },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.updatePreferences': {
+            lastPreferences = { ...lastPreferences, ...p };
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: { preferences: { ...lastPreferences } },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.updateEndpoint': {
+            const cfg =
+              p.config && typeof p.config === 'object'
+                ? (p.config as Record<string, unknown>)
+                : {};
+            const sec =
+              p.writeOnlySecrets && typeof p.writeOnlySecrets === 'object'
+                ? (p.writeOnlySecrets as Record<string, unknown>)
+                : undefined;
+            lastEndpoint = {
+              baseUrl: typeof cfg.baseUrl === 'string' ? cfg.baseUrl : lastEndpoint.baseUrl,
+              liveModel: typeof cfg.liveModel === 'string' ? cfg.liveModel : lastEndpoint.liveModel,
+              consolidatorModel:
+                typeof cfg.consolidatorModel === 'string'
+                  ? cfg.consolidatorModel
+                  : lastEndpoint.consolidatorModel,
+              cfAccessClientId:
+                typeof cfg.cfAccessClientId === 'string'
+                  ? cfg.cfAccessClientId
+                  : lastEndpoint.cfAccessClientId,
+            };
+            const nextHasApiKey =
+              sec && sec.apiKey === null
+                ? false
+                : sec && typeof sec.apiKey === 'string' && sec.apiKey.trim().length > 0
+                  ? true
+                  : lastHasApiKey;
+            const nextHasCfAccess =
+              sec && sec.cfAccessClientSecret === null
+                ? false
+                : sec &&
+                    typeof sec.cfAccessClientSecret === 'string' &&
+                    sec.cfAccessClientSecret.trim().length > 0
+                  ? true
+                  : lastHasCfAccess;
+            lastHasApiKey = nextHasApiKey;
+            lastHasCfAccess = nextHasCfAccess;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: {
+                endpoint: { ...lastEndpoint },
+                hasApiKey: nextHasApiKey,
+                hasCfAccess: nextHasCfAccess,
+                vaultStatus: 'ok',
+              },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          case 'vault.reset': {
+            lastHasApiKey = false;
+            lastHasCfAccess = false;
+            emitHostFrame({
+              frame: 'state_patch',
+              kind: 'delta',
+              generation: generations.vault,
+              domain: 'vault',
+              patch: { hasApiKey: false, hasCfAccess: false, vaultStatus: 'ok' },
+            });
+            emitReplyOk(intentId);
+            return;
+          }
+          default:
+            emitReplyOk(intentId);
+            return;
+        }
+      };
+
+      if (!w.__keyleafHostLink) {
+        w.__keyleafHostLink = {
           postMessage: (raw: string) => {
-            recordOutbound(raw);
+            handleHostIntentRequest(raw);
+          },
+          addEventListener: (type: 'message', listener: MessageListener) => {
+            if (type === 'message') hostListeners.add(listener);
+          },
+          removeEventListener: (type: 'message', listener: MessageListener) => {
+            if (type === 'message') hostListeners.delete(listener);
           },
         };
-      }
-
-      const origWindowPostMessage = window.postMessage.bind(window);
-      window.postMessage = function (
-        message: unknown,
-        targetOriginOrOptions?: string | WindowPostMessageOptions,
-        transfer?: Transferable[],
-      ) {
-        recordOutbound(message);
-        if (typeof targetOriginOrOptions === 'string') {
-          return origWindowPostMessage(message, targetOriginOrOptions, transfer);
-        }
-        return origWindowPostMessage(message, targetOriginOrOptions);
-      } as typeof window.postMessage;
-
-      if (typeof MessagePort !== 'undefined') {
-        const origPortPost = MessagePort.prototype.postMessage;
-        MessagePort.prototype.postMessage = function (
-          this: MessagePort,
-          message: unknown,
-          transfer?: Transferable[] | StructuredSerializeOptions,
-        ) {
-          if (!w.__e2eCapturedPorts!.includes(this)) {
-            w.__e2eCapturedPorts!.push(this);
-          }
-          recordOutbound(message);
-          return origPortPost.call(this, message, transfer as StructuredSerializeOptions);
+        w.__e2eHostLink = {
+          injectFrame: (frame: HostToWebFrame) => {
+            emitHostFrame(frame as unknown as Record<string, unknown>);
+          },
         };
       }
     });
@@ -123,65 +386,66 @@ export class BridgeDriver {
     await this.page.waitForLoadState('networkidle');
   }
 
-  async injectEnvelope(envelope: KotlinToWebMessage): Promise<void> {
-    await this.page.evaluate((env) => {
+  // ─── Primary 4-Frame HostLink E2E Transport API ────────────────────────────
+
+  async injectFrame(frame: HostToWebFrame): Promise<void> {
+    await this.page.evaluate((hostFrame) => {
       const w = window as unknown as E2eWindowHooks;
-      if (w.__VOICENOTE_BRIDGE_MOCK__?.dispatch) {
-        w.__VOICENOTE_BRIDGE_MOCK__.dispatch(env);
-        return;
+      if (!w.__e2eHostLink?.injectFrame) {
+        throw new Error(
+          'HostLink E2E transport not installed. Call driver.open() or driver.installTransportTap() first.',
+        );
       }
-
-      if (w.__voiceNoteMock?.pushKotlinMessage) {
-        w.__voiceNoteMock.pushKotlinMessage(env);
-        return;
-      }
-
-      if (w.__e2eCapturedPorts && w.__e2eCapturedPorts.length > 0) {
-        const serialized = JSON.stringify(env);
-        for (const port of w.__e2eCapturedPorts) {
-          port.dispatchEvent(new MessageEvent('message', { data: serialized }));
-        }
-      }
-
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: JSON.stringify(env),
-          origin: window.location.origin,
-        }),
-      );
-    }, envelope);
+      w.__e2eHostLink.injectFrame(hostFrame);
+    }, frame);
   }
 
-  async drainOutbound(): Promise<WebToKotlinMessage[]> {
+  async injectFrames(frames: readonly HostToWebFrame[]): Promise<void> {
+    await this.page.evaluate((hostFrames) => {
+      const w = window as unknown as E2eWindowHooks;
+      if (!w.__e2eHostLink?.injectFrame) {
+        throw new Error(
+          'HostLink E2E transport not installed. Call driver.open() or driver.installTransportTap() first.',
+        );
+      }
+      for (const frame of hostFrames) {
+        w.__e2eHostLink.injectFrame(frame);
+      }
+    }, [...frames]);
+  }
+
+  async drainIntents(): Promise<IntentRequest[]> {
     return await this.page.evaluate(() => {
       const w = window as unknown as E2eWindowHooks;
-      const items = w.__e2eOutboundMessages ?? [];
-      w.__e2eOutboundMessages = [];
+      const items = w.__e2eOutboundIntents ?? [];
+      w.__e2eOutboundIntents = [];
       return items;
     });
   }
 
-  async waitForOutbound<K extends WebMessageType>(
-    type: K,
-    timeoutMs = 5_000,
-  ): Promise<Extract<WebToKotlinMessage, { type: K }>> {
+  async waitForIntent<TOp extends IntentOp>(
+    op: TOp,
+    timeoutMs?: number,
+  ): Promise<Extract<IntentRequest, { op: TOp }>>;
+  async waitForIntent(op: string, timeoutMs?: number): Promise<IntentRequest>;
+  async waitForIntent(op: string, timeoutMs = 5_000): Promise<IntentRequest> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const found = await this.page.evaluate((targetType) => {
+      const found = await this.page.evaluate((targetOp) => {
         const w = window as unknown as E2eWindowHooks;
-        const list = w.__e2eOutboundMessages ?? [];
-        const idx = list.findIndex((m) => m.type === targetType);
+        const list = w.__e2eOutboundIntents ?? [];
+        const idx = list.findIndex((intent) => intent.op === targetOp);
         if (idx === -1) return null;
         const [item] = list.splice(idx, 1);
         return item ?? null;
-      }, type);
+      }, op);
 
       if (found) {
-        return found as Extract<WebToKotlinMessage, { type: K }>;
+        return found;
       }
       await this.page.waitForTimeout(50);
     }
-    throw new Error(`Timed out waiting ${timeoutMs}ms for outbound bridge message "${type}"`);
+    throw new Error(`Timed out waiting ${timeoutMs}ms for outbound HostLink intent "${op}"`);
   }
 
   async getTheme(): Promise<AppTheme> {
@@ -297,6 +561,17 @@ export class BridgeDriver {
   }
 
   async setEditorModeUi(mode: 'Read' | 'Edit'): Promise<void> {
+    const toggleBtn = this.page.locator(
+      '[data-testid="edit-notes-toggle"], [data-testid="mobile-edit-toggle"]',
+    ).first();
+    if (await toggleBtn.isVisible().catch(() => false)) {
+      const pressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
+      const wantEditing = mode === 'Edit';
+      if (pressed !== wantEditing) {
+        await toggleBtn.click();
+      }
+      return;
+    }
     await this.page.getByRole('tab', { name: mode }).or(
       this.page.getByRole('radio', { name: mode }),
     ).first().click();

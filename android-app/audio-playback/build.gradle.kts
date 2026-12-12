@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.voicenote.audioplayback"
+    namespace = "com.keyleaf.audioplayback"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
@@ -29,6 +29,7 @@ android {
 dependencies {
     implementation(project(":core-model"))
     implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.session)
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)

@@ -1,0 +1,1202 @@
+import { normalizeRoute } from '../router';
+import { normalizeHexColor, validateAdminApiBase } from '../utils/url';
+import type {
+  AdminAudioRow,
+  AdminAuditLogRow,
+  AdminCourseRow,
+  AdminErrorLogRow,
+  AdminLectureRow,
+  AdminMeResponse,
+  AdminModelRecord,
+  AdminRange,
+  AdminSystemConfig,
+  AdminUserRecord,
+  AudioListResponse,
+  AudioObjectState,
+  CreateModelInput,
+  CreateUserInput,
+  ErrorSeverity,
+  LectureStatus,
+  LoginResponse,
+  ModelProvider,
+  ModelsListResponse,
+  ModelTestResult,
+  OrphanCleanupResponse,
+  OverviewResponse,
+  PaginationMeta,
+  ProviderHealthCheckResult,
+  ProviderStatusSummary,
+  SystemConfigPatch,
+  UpdateModelInput,
+  UpdateUserInput,
+  UserDetailResponse,
+  UsersListResponse,
+} from './types';
+
+export class AdminApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'AdminApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface AdminApiClientOptions {
+  baseUrl?: string;
+  getAuthCredential: () => string | null;
+  fetchImpl?: typeof fetch;
+  onRefreshSession?: () => Promise<string | null>;
+  onUnauthorized?: () => void;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return Boolean(err instanceof Error && err.name === 'AbortError');
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      qs.set(key, String(value));
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
+function normalizeBaseUrl(raw?: string): string {
+  if (!raw) return '';
+  return validateAdminApiBase(raw);
+}
+
+function toNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'object' && value !== null && 'value' in value) {
+    const nested = (value as { value?: unknown }).value;
+    if (typeof nested === 'number' && Number.isFinite(nested)) return nested;
+  }
+  return fallback;
+}
+
+function toDelta(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'object' && value !== null && 'deltaPct' in value) {
+    const nested = (value as { deltaPct?: unknown }).deltaPct;
+    if (typeof nested === 'number' && Number.isFinite(nested)) return nested;
+  }
+  return fallback;
+}
+
+function toTimestamp(value: unknown, fallback: number | string = Date.now()): number | string {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) return value;
+  return fallback;
+}
+
+function normalizeProvider(raw: unknown): ModelProvider {
+  if (
+    raw === 'gemini' ||
+    raw === 'openai_transcriptions' ||
+    raw === 'openai_chat_input_audio'
+  ) {
+    return raw;
+  }
+  if (raw === 'openai_audio_chat') return 'openai_chat_input_audio';
+  return 'gemini';
+}
+
+function normalizeLectureStatus(raw: unknown): LectureStatus {
+  const upper = String(raw ?? 'COMPLETED').toUpperCase();
+  if (upper === 'RECORDING') return 'RECORDING';
+  if (upper === 'PAUSED') return 'PAUSED';
+  return 'COMPLETED';
+}
+
+function normalizeProviderSummary(raw: Record<string, unknown>): ProviderStatusSummary {
+  const id = raw.id === 'openai' || raw.provider === 'openai' ? 'openai' : 'gemini';
+  const configured = Boolean(raw.secretConfigured ?? raw.configured);
+  const status =
+    raw.status === 'healthy' || raw.status === 'degraded' || raw.status === 'unconfigured'
+      ? raw.status
+      : configured
+        ? 'healthy'
+        : 'unconfigured';
+  return {
+    id,
+    displayName: String(raw.displayName ?? raw.name ?? (id === 'gemini' ? 'Google Gemini' : 'OpenAI')),
+    pinnedHost: String(
+      raw.pinnedHost ??
+        raw.upstreamHost ??
+        (id === 'gemini' ? 'generativelanguage.googleapis.com' : 'api.openai.com'),
+    ),
+    secretConfigured: configured,
+    secretHint: typeof raw.secretHint === 'string' ? raw.secretHint : null,
+    enabledModelCount: toNumber(raw.enabledModelCount),
+    status,
+  };
+}
+
+export function normalizeOverviewResponse(
+  raw: Record<string, unknown>,
+  range: AdminRange,
+): OverviewResponse {
+  const rawKpis = (raw.kpis ?? {}) as Record<string, unknown>;
+  const rawSeries = (raw.series ?? {}) as Record<string, unknown>;
+  const rawDefaults = (raw.activeDefaults ?? {}) as Record<string, unknown>;
+  const rawErrors = (rawSeries.errorBreakdown ?? {}) as Record<string, unknown>;
+  const rawModeShare = (rawSeries.modeShare ?? {}) as Record<string, unknown>;
+
+  const dailyUsage = Array.isArray(rawSeries.dailyUsage)
+    ? rawSeries.dailyUsage.map((item) => {
+        const row = item as Record<string, unknown>;
+        return {
+          bucket: String(row.bucket ?? row.date ?? ''),
+          activeUsers: toNumber(row.activeUsers),
+          lecturesRecorded: toNumber(row.lecturesRecorded),
+          aiRequests: toNumber(row.aiRequests),
+          audioMinutes: toNumber(row.audioMinutes),
+          syncOps: toNumber(row.syncOps),
+        };
+      })
+    : [];
+
+  const usageByModel = Array.isArray(rawSeries.usageByModel)
+    ? rawSeries.usageByModel.map((item) => {
+        const row = item as Record<string, unknown>;
+        const modelId = String(row.modelId ?? row.id ?? 'unknown');
+        return {
+          modelId,
+          displayName: String(row.displayName ?? modelId),
+          provider: normalizeProvider(row.provider),
+          requests: toNumber(row.requests),
+          totalTokens: toNumber(row.totalTokens ?? row.tokens),
+          estimatedCostUsd: toNumber(row.estimatedCostUsd),
+        };
+      })
+    : [];
+
+  const storageGrowth = Array.isArray(rawSeries.storageGrowth)
+    ? rawSeries.storageGrowth.map((item) => {
+        const row = item as Record<string, unknown>;
+        return {
+          bucket: String(row.bucket ?? row.date ?? ''),
+          cumulativeBytes: toNumber(row.cumulativeBytes ?? row.totalBytes),
+          addedBytes: toNumber(row.addedBytes),
+          objectCount: toNumber(row.objectCount),
+        };
+      })
+    : [];
+
+  const errorTimeline = Array.isArray(rawErrors.timeline)
+    ? rawErrors.timeline.map((item) => {
+        const row = item as Record<string, unknown>;
+        return {
+          bucket: String(row.bucket ?? row.date ?? ''),
+          rateLimited429: toNumber(row.rateLimited429 ?? row.rateLimited),
+          auth401: toNumber(row.auth401 ?? row.authErrors),
+          server5xx: toNumber(row.server5xx ?? row.serverErrors),
+          client4xx: toNumber(row.client4xx ?? row.clientErrors),
+        };
+      })
+    : [];
+
+  const errorByCode = Array.isArray(rawErrors.byCode)
+    ? rawErrors.byCode.map((item) => {
+        const row = item as Record<string, unknown>;
+        return {
+          code: String(row.code ?? 'UNKNOWN'),
+          count: toNumber(row.count),
+        };
+      })
+    : [];
+
+  const modeTrend = Array.isArray(rawModeShare.trend)
+    ? rawModeShare.trend.map((item) => {
+        const row = item as Record<string, unknown>;
+        return {
+          bucket: String(row.bucket ?? row.date ?? ''),
+          hostedRequests: toNumber(row.hostedRequests ?? row.hosted),
+          byokSessions: toNumber(row.byokSessions ?? row.byok),
+        };
+      })
+    : [];
+
+  const alerts = Array.isArray(raw.recentAlerts)
+    ? raw.recentAlerts.map((item, idx) => {
+        const row = item as Record<string, unknown>;
+        const rawSev = row.severity;
+        const severity: 'info' | 'warning' | 'danger' =
+          rawSev === 'danger' || rawSev === 'critical'
+            ? 'danger'
+            : rawSev === 'warning'
+              ? 'warning'
+              : 'info';
+        return {
+          id: String(row.id ?? `alert_${idx}`),
+          severity,
+          title: String(row.title ?? ''),
+          detail: String(row.detail ?? ''),
+          route: normalizeRoute(String(row.route ?? '/')),
+          metricLabel: typeof row.metricLabel === 'string' ? row.metricLabel : undefined,
+        };
+      })
+    : [];
+
+  return {
+    range: (raw.range as AdminRange) ?? range,
+    generatedAt: toTimestamp(raw.generatedAt),
+    kpis: {
+      activeUsers: toNumber(rawKpis.activeUsers),
+      totalUsers: toNumber(rawKpis.totalUsers, toNumber(rawKpis.activeUsers)),
+      activeUsersDeltaPct: toDelta(rawKpis.activeUsersDeltaPct ?? rawKpis.activeUsers),
+      lecturesRecorded: toNumber(rawKpis.lecturesRecorded),
+      lecturesDeltaPct: toDelta(rawKpis.lecturesDeltaPct ?? rawKpis.lecturesRecorded),
+      aiRequests: toNumber(rawKpis.aiRequests),
+      aiRequestsDeltaPct: toDelta(rawKpis.aiRequestsDeltaPct ?? rawKpis.aiRequests),
+      estimatedAiCostUsd: toNumber(rawKpis.estimatedAiCostUsd),
+      estimatedCostDeltaPct: toDelta(rawKpis.estimatedCostDeltaPct ?? rawKpis.estimatedAiCostUsd),
+      totalTokens: toNumber(rawKpis.totalTokens),
+      r2StorageBytes: toNumber(rawKpis.r2StorageBytes),
+      audioObjectCount: toNumber(rawKpis.audioObjectCount ?? rawKpis.r2ObjectCount),
+      orphanAudioCount: toNumber(rawKpis.orphanAudioCount),
+      storageDeltaPct: toDelta(rawKpis.storageDeltaPct ?? rawKpis.r2StorageBytes),
+      errorRatePct: toNumber(rawKpis.errorRatePct),
+      errorRateDeltaPct: toDelta(rawKpis.errorRateDeltaPct ?? rawKpis.errorRatePct),
+      p95ResponseMs: toNumber(rawKpis.p95ResponseMs),
+      rateLimitedCount: toNumber(rawKpis.rateLimitedCount),
+    },
+    activeDefaults: {
+      fastModelId: String(rawDefaults.fastModelId ?? 'gemini-flash-lite-latest'),
+      deepModelId: String(rawDefaults.deepModelId ?? 'gemini-flash-lite-latest'),
+      enabledModelCount: toNumber(rawDefaults.enabledModelCount, usageByModel.length),
+      providerStatus: Array.isArray(rawDefaults.providerStatus)
+        ? rawDefaults.providerStatus.map((p) =>
+            normalizeProviderSummary(p as Record<string, unknown>),
+          )
+        : [],
+    },
+    series: {
+      dailyUsage,
+      usageByModel,
+      storageGrowth,
+      errorBreakdown: {
+        timeline: errorTimeline,
+        byCode: errorByCode,
+      },
+      modeShare: {
+        hostedUsers: toNumber(rawModeShare.hostedUsers),
+        byokUsers: toNumber(rawModeShare.byokUsers),
+        hybridUsers: toNumber(rawModeShare.hybridUsers),
+        hostedRequests: toNumber(rawModeShare.hostedRequests),
+        byokReportedSessions: toNumber(rawModeShare.byokReportedSessions),
+        trend: modeTrend,
+      },
+    },
+    recentAlerts: alerts,
+  };
+}
+
+export function normalizeModelTestResult(raw: Record<string, unknown>): ModelTestResult {
+  const rawStatus = raw.providerStatus;
+  const providerStatus =
+    typeof rawStatus === 'number'
+      ? rawStatus === 200
+        ? '200 OK'
+        : `Status ${rawStatus}`
+      : String(rawStatus ?? (raw.ok ? '200 OK' : 'Unavailable'));
+
+  const rawSample = raw.sampleTokens;
+  let sampleTotalUnits = 0;
+  let sampleInputUnits: number | undefined;
+  let sampleOutputUnits: number | undefined;
+  if (typeof rawSample === 'number' && Number.isFinite(rawSample)) {
+    sampleTotalUnits = rawSample;
+  } else if (rawSample && typeof rawSample === 'object') {
+    const obj = rawSample as Record<string, unknown>;
+    sampleInputUnits = toNumber(obj.inputTokens);
+    sampleOutputUnits = toNumber(obj.outputTokens);
+    sampleTotalUnits = toNumber(obj.totalTokens, sampleInputUnits + sampleOutputUnits);
+  }
+
+  return {
+    modelId: String(raw.modelId ?? ''),
+    ok: Boolean(raw.ok),
+    responseMs: toNumber(raw.responseMs),
+    providerStatus,
+    checkedAt: toTimestamp(raw.checkedAt),
+    summary: String(raw.summary ?? ''),
+    sampleTotalUnits,
+    sampleInputUnits,
+    sampleOutputUnits,
+  };
+}
+
+export function normalizeAdminUser(raw: Record<string, unknown>): AdminUserRecord {
+  const rawQuotas = (raw.quotas ?? {}) as Record<string, unknown>;
+  const rawUsage = (raw.usage ?? {}) as Record<string, unknown>;
+  const id = String(raw.id ?? raw.userId ?? '');
+  return {
+    id,
+    email: String(raw.email ?? ''),
+    displayName: String(raw.displayName ?? raw.email ?? ''),
+    role: raw.role === 'admin' ? 'admin' : 'user',
+    status: raw.status === 'suspended' ? 'suspended' : 'active',
+    suspendedReason: typeof raw.suspendedReason === 'string' ? raw.suspendedReason : null,
+    accessMode:
+      raw.accessMode === 'byok' || raw.accessMode === 'hybrid' ? raw.accessMode : 'hosted',
+    quotas: {
+      monthlyRequestLimit: toNumber(rawQuotas.monthlyRequestLimit, 2000),
+      monthlyTokenLimit: toNumber(rawQuotas.monthlyTokenLimit, 5_000_000),
+      r2StorageLimitBytes: toNumber(rawQuotas.r2StorageLimitBytes, 1_073_741_824),
+    },
+    usage: {
+      monthlyRequestsUsed: toNumber(rawUsage.monthlyRequestsUsed),
+      monthlyTokensUsed: toNumber(rawUsage.monthlyTokensUsed),
+      r2StorageUsedBytes: toNumber(rawUsage.r2StorageUsedBytes ?? rawUsage.r2StorageBytesUsed),
+      courseCount: toNumber(rawUsage.courseCount ?? rawUsage.coursesCount),
+      lectureCount: toNumber(rawUsage.lectureCount ?? rawUsage.lecturesCount),
+      estimatedCost30dUsd:
+        typeof rawUsage.estimatedCost30dUsd === 'number' ? rawUsage.estimatedCost30dUsd : undefined,
+    },
+    lastActiveAt:
+      raw.lastActiveAt === null || raw.lastActiveAt === undefined
+        ? null
+        : toTimestamp(raw.lastActiveAt),
+    createdAt: toTimestamp(raw.createdAt),
+  };
+}
+
+export function normalizeAdminCourse(raw: Record<string, unknown>): AdminCourseRow {
+  const deletedAt =
+    typeof raw.deletedAt === 'number'
+      ? raw.deletedAt
+      : raw.deleted === true
+        ? Date.now()
+        : null;
+  return {
+    id: String(raw.id ?? raw.courseId ?? ''),
+    userId: String(raw.userId ?? ''),
+    ownerEmail: String(raw.ownerEmail ?? ''),
+    title: String(raw.title ?? ''),
+    colorHex: normalizeHexColor(raw.colorHex),
+    lectureCount: toNumber(raw.lectureCount),
+    blockCount: toNumber(raw.blockCount),
+    audioBytes: toNumber(raw.audioBytes),
+    deletedAt,
+    updatedAt: toTimestamp(raw.updatedAt),
+  };
+}
+
+export function normalizeAdminLecture(raw: Record<string, unknown>): AdminLectureRow {
+  const durationMs =
+    typeof raw.durationMs === 'number'
+      ? raw.durationMs
+      : toNumber(raw.durationSec) * 1000;
+  const audioRaw = raw.audioObject as Record<string, unknown> | null | undefined;
+  return {
+    id: String(raw.id ?? raw.lectureId ?? ''),
+    courseId: String(raw.courseId ?? ''),
+    courseTitle: String(raw.courseTitle ?? ''),
+    userId: String(raw.userId ?? ''),
+    ownerEmail: String(raw.ownerEmail ?? ''),
+    title: String(raw.title ?? ''),
+    status: normalizeLectureStatus(raw.status),
+    durationMs,
+    blockCount: toNumber(raw.blockCount),
+    lockedBlockCount: toNumber(raw.lockedBlockCount),
+    rebalanceEpoch: toNumber(raw.rebalanceEpoch),
+    maxSortKeyLength: toNumber(raw.maxSortKeyLength),
+    needsRebalance: Boolean(raw.needsRebalance),
+    audioObject:
+      audioRaw && typeof audioRaw === 'object'
+        ? {
+            r2Key: String(audioRaw.r2Key ?? ''),
+            sizeBytes: toNumber(audioRaw.sizeBytes),
+          }
+        : null,
+    updatedAt: toTimestamp(raw.updatedAt),
+  };
+}
+
+export function normalizeAdminAudio(raw: Record<string, unknown>): AdminAudioRow {
+  let state: AudioObjectState = 'linked';
+  if (raw.state === 'orphan_r2' || raw.state === 'missing_blob' || raw.state === 'linked') {
+    state = raw.state;
+  } else if (raw.isOrphan === true) {
+    state = 'orphan_r2';
+  } else if (raw.missingBlob === true) {
+    state = 'missing_blob';
+  }
+  return {
+    r2Key: String(raw.r2Key ?? ''),
+    userId: typeof raw.userId === 'string' ? raw.userId : null,
+    ownerEmail: typeof raw.ownerEmail === 'string' ? raw.ownerEmail : null,
+    lectureId: typeof raw.lectureId === 'string' ? raw.lectureId : null,
+    lectureTitle: typeof raw.lectureTitle === 'string' ? raw.lectureTitle : null,
+    sizeBytes: toNumber(raw.sizeBytes),
+    state,
+    updatedAt: toTimestamp(raw.updatedAt ?? raw.uploadedAt),
+  };
+}
+
+export function normalizeSystemConfig(raw: Record<string, unknown>): AdminSystemConfig {
+  const rl = (raw.rateLimits ?? {}) as Record<string, unknown>;
+  const dq = (raw.defaultUserQuotas ?? {}) as Record<string, unknown>;
+  const caps = (raw.uploadCaps ?? {}) as Record<string, unknown>;
+  const feat = (raw.features ?? {}) as Record<string, unknown>;
+
+  const mbToBytes = (mb: unknown, fallbackBytes: number) =>
+    typeof mb === 'number' && Number.isFinite(mb) ? Math.round(mb * 1024 * 1024) : fallbackBytes;
+
+  return {
+    corsAllowedOrigins: Array.isArray(raw.corsAllowedOrigins)
+      ? raw.corsAllowedOrigins.map((x) => String(x))
+      : [],
+    allowedUpstreamHosts: Array.isArray(raw.allowedUpstreamHosts)
+      ? raw.allowedUpstreamHosts.map((x) => String(x))
+      : [],
+    rateLimits: {
+      synthesisPerMin: toNumber(rl.synthesisPerMin ?? rl.synthesisPerMinute, 30),
+      synthesisPerDay: toNumber(rl.synthesisPerDay, 1000),
+      syncOpsPerMin: toNumber(rl.syncOpsPerMin ?? rl.syncOpsPerMinute, 120),
+      audioUploadsPerHour: toNumber(rl.audioUploadsPerHour, 60),
+      authPerMin: toNumber(rl.authPerMin, 20),
+      adminPerMin: toNumber(rl.adminPerMin, 120),
+      globalPerMin: toNumber(rl.globalPerMin ?? rl.globalRequestsPerMinute, 600),
+    },
+    defaultUserQuotas: {
+      monthlyRequestLimit: toNumber(dq.monthlyRequestLimit, 2000),
+      monthlyTokenLimit: toNumber(dq.monthlyTokenLimit, 5_000_000),
+      r2StorageLimitBytes: toNumber(dq.r2StorageLimitBytes, 1_073_741_824),
+    },
+    uploadCaps: {
+      maxAudioUploadBytes:
+        typeof caps.maxAudioUploadBytes === 'number'
+          ? caps.maxAudioUploadBytes
+          : mbToBytes(caps.maxAudioUploadMb, 52_428_800),
+      maxSynthesisBodyBytes:
+        typeof caps.maxSynthesisBodyBytes === 'number'
+          ? caps.maxSynthesisBodyBytes
+          : mbToBytes(caps.maxSynthesisAudioMb, 8_388_608),
+      maxJsonBodyBytes:
+        typeof caps.maxJsonBodyBytes === 'number' ? caps.maxJsonBodyBytes : 1_048_576,
+    },
+    features: {
+      hostedSynthesisEnabled: Boolean(
+        feat.hostedSynthesisEnabled ?? feat.hostedModeEnabled ?? true,
+      ),
+      byokAllowed: Boolean(feat.byokAllowed ?? feat.freePersonalModeEnabled ?? true),
+      registrationEnabled: Boolean(feat.registrationEnabled ?? true),
+      maintenanceMode: Boolean(feat.maintenanceMode ?? false),
+      maintenanceNotice: String(feat.maintenanceNotice ?? ''),
+    },
+    providers: Array.isArray(raw.providers)
+      ? raw.providers.map((p) => normalizeProviderSummary(p as Record<string, unknown>))
+      : [],
+    updatedAt: toTimestamp(raw.updatedAt),
+  };
+}
+
+export function normalizeAuditLogRow(raw: Record<string, unknown>): AdminAuditLogRow {
+  const outcome =
+    raw.outcome === 'denied' || raw.outcome === 'error' ? raw.outcome : 'success';
+  return {
+    id: typeof raw.id === 'number' || typeof raw.id === 'string' ? raw.id : String(raw.id ?? ''),
+    createdAt: toTimestamp(raw.createdAt ?? raw.timestamp),
+    actorId: typeof raw.actorId === 'string' ? raw.actorId : null,
+    actorEmail: String(raw.actorEmail ?? ''),
+    action: String(raw.action ?? ''),
+    targetType: String(raw.targetType ?? ''),
+    targetId: String(raw.targetId ?? ''),
+    outcome,
+    summary: String(raw.summary ?? ''),
+    sourceIp: String(raw.sourceIp ?? ''),
+    beforeState:
+      raw.beforeState && typeof raw.beforeState === 'object'
+        ? (raw.beforeState as Record<string, unknown>)
+        : null,
+    afterState:
+      raw.afterState && typeof raw.afterState === 'object'
+        ? (raw.afterState as Record<string, unknown>)
+        : null,
+  };
+}
+
+export function normalizeErrorLogRow(raw: Record<string, unknown>): AdminErrorLogRow {
+  const rawSev = raw.severity;
+  const severity: ErrorSeverity =
+    rawSev === 'error'
+      ? 'error'
+      : rawSev === 'warn' || rawSev === 'warning'
+        ? 'warn'
+        : 'info';
+  return {
+    id: typeof raw.id === 'number' || typeof raw.id === 'string' ? raw.id : String(raw.id ?? ''),
+    requestId: String(raw.requestId ?? ''),
+    createdAt: toTimestamp(raw.createdAt ?? raw.timestamp),
+    route: String(raw.route ?? ''),
+    statusCode: toNumber(raw.statusCode),
+    errorCode: String(raw.errorCode ?? raw.code ?? ''),
+    severity,
+    modelId: typeof raw.modelId === 'string' ? raw.modelId : null,
+    userId: typeof raw.userId === 'string' ? raw.userId : null,
+    latencyMs: toNumber(raw.latencyMs ?? raw.responseMs),
+    summary: String(raw.summary ?? ''),
+  };
+}
+
+export interface AdminDataSource {
+  login(email: string, password: string): Promise<LoginResponse>;
+  getMe(): Promise<AdminMeResponse>;
+  getOverview(range: AdminRange): Promise<OverviewResponse>;
+
+  listModels(
+    filters?: {
+      provider?: string;
+      enabled?: string;
+      tier?: string;
+      search?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ModelsListResponse>;
+  createModel(input: CreateModelInput): Promise<{ model: AdminModelRecord }>;
+  updateModel(modelId: string, patch: UpdateModelInput): Promise<{ model: AdminModelRecord }>;
+  setDefaultModel(
+    modelId: string,
+    slot: 'fast' | 'deep' | 'both',
+  ): Promise<{ defaultFastModelId: string; defaultDeepModelId: string; model: AdminModelRecord }>;
+  testModel(modelId: string, prompt?: string): Promise<ModelTestResult>;
+  deleteModel(modelId: string): Promise<{ deleted: true; id: string }>;
+
+  listUsers(
+    filters?: {
+      search?: string;
+      role?: string;
+      status?: string;
+      mode?: string;
+      sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
+      order?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<UsersListResponse>;
+  getUserDetail(userId: string): Promise<UserDetailResponse>;
+  createUser(input: CreateUserInput): Promise<{ user: AdminUserRecord }>;
+  updateUser(userId: string, patch: UpdateUserInput): Promise<{ user: AdminUserRecord }>;
+  resetUserQuota(
+    userId: string,
+    scope: 'requests' | 'tokens' | 'all',
+    reason?: string,
+  ): Promise<{ user: AdminUserRecord; resetAt: number | string }>;
+  deleteUser(
+    userId: string,
+    purgeAudio: boolean,
+  ): Promise<{ deleted: true; userId: string; purgedAudioObjects: number }>;
+
+  listCourses(
+    filters?: {
+      userId?: string;
+      search?: string;
+      includeDeleted?: boolean;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }>;
+  deleteCourse(
+    userId: string,
+    courseId: string,
+  ): Promise<{
+    deleted: true;
+    deletedLectures: number;
+    deletedAudioObjects: number;
+    freedBytes: number;
+  }>;
+
+  listLectures(
+    filters?: {
+      userId?: string;
+      courseId?: string;
+      status?: LectureStatus;
+      hasAudio?: boolean;
+      needsRebalance?: boolean;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }>;
+  rebalanceLecture(
+    userId: string,
+    lectureId: string,
+  ): Promise<{
+    lectureId: string;
+    userId: string;
+    rebalanceEpoch: number;
+    serverSeq: number;
+    updatedCount: number;
+  }>;
+  deleteLecture(
+    userId: string,
+    lectureId: string,
+    audioOnly: boolean,
+  ): Promise<{ deleted: true; audioOnly: boolean; freedBytes: number }>;
+
+  listAudio(
+    filters?: {
+      orphansOnly?: boolean;
+      userId?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<AudioListResponse>;
+  cleanupOrphanAudio(dryRun: boolean, r2Keys?: string[]): Promise<OrphanCleanupResponse>;
+  deleteAudioObject(r2Key: string): Promise<{ deleted: true; r2Key: string; freedBytes: number }>;
+
+  getSystemConfig(): Promise<AdminSystemConfig>;
+  updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }>;
+  runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult>;
+
+  listAuditLogs(
+    filters?: {
+      action?: string;
+      actorId?: string;
+      targetType?: string;
+      outcome?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }>;
+  listErrorLogs(
+    filters?: {
+      code?: string;
+      route?: string;
+      severity?: ErrorSeverity;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }>;
+}
+
+export class AdminApiClient implements AdminDataSource {
+  private readonly baseUrl: string;
+  private readonly getAuthCredential: () => string | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly onRefreshSession?: () => Promise<string | null>;
+  private readonly onUnauthorized?: () => void;
+  private pendingRefresh: Promise<string | null> | null = null;
+
+  constructor(options: AdminApiClientOptions) {
+    this.baseUrl = normalizeBaseUrl(options.baseUrl);
+    this.getAuthCredential = options.getAuthCredential;
+    this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
+    this.onRefreshSession = options.onRefreshSession;
+    this.onUnauthorized = options.onUnauthorized;
+  }
+
+  private async tryRefreshOnce(): Promise<string | null> {
+    if (!this.onRefreshSession) return null;
+    if (!this.pendingRefresh) {
+      this.pendingRefresh = this.onRefreshSession().finally(() => {
+        this.pendingRefresh = null;
+      });
+    }
+    return this.pendingRefresh;
+  }
+
+  private async request<T>(
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+    requireAuth = true,
+    signal?: AbortSignal,
+    allowRefreshRetry = true,
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (requireAuth) {
+      const credential = this.getAuthCredential();
+      if (credential) {
+        headers.Authorization = `Bearer ${credential}`;
+      }
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw err;
+      }
+      throw new AdminApiError(
+        0,
+        'NETWORK_UNREACHABLE',
+        'Could not reach the Keyleaf server. Check the server address or try Preview Mode.',
+      );
+    }
+
+    if (response.status === 401 && requireAuth && allowRefreshRetry && !path.startsWith('/v1/auth/')) {
+      const refreshed = await this.tryRefreshOnce();
+      if (refreshed) {
+        return this.request<T>(method, path, body, requireAuth, signal, false);
+      }
+    }
+
+    let parsed: unknown = null;
+    const text = await response.text();
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!response.ok) {
+      if (response.status === 401 && requireAuth && !path.startsWith('/v1/auth/')) {
+        this.onUnauthorized?.();
+      }
+      const errEnvelope = (
+        parsed as { error?: { code?: string; userMessage?: string; message?: string } } | null
+      )?.error;
+      const code = errEnvelope?.code ?? `HTTP_${response.status}`;
+      const message =
+        errEnvelope?.userMessage ??
+        errEnvelope?.message ??
+        (response.status === 401
+          ? 'Sign-in session expired or not recognized.'
+          : response.status === 403
+            ? 'Administrator access is required for this area.'
+            : 'The server could not complete this request.');
+      throw new AdminApiError(response.status, code, message);
+    }
+
+    return parsed as T;
+  }
+
+  async login(email: string, password: string): Promise<LoginResponse> {
+    const res = await this.request<Record<string, unknown>>(
+      'POST',
+      '/v1/auth/login',
+      { email, password },
+      false,
+    );
+    const accessToken = String(res.accessToken ?? res.token ?? '');
+    if (!accessToken) {
+      throw new AdminApiError(
+        500,
+        'INVALID_AUTH_RESPONSE',
+        'Server sign-in response was incomplete.',
+      );
+    }
+    return {
+      accessToken,
+      refreshToken: typeof res.refreshToken === 'string' ? res.refreshToken : undefined,
+      user: res.user as LoginResponse['user'],
+    };
+  }
+
+  async refreshSession(refreshToken: string): Promise<LoginResponse> {
+    const res = await this.request<Record<string, unknown>>(
+      'POST',
+      '/v1/auth/refresh',
+      { refreshToken },
+      false,
+      undefined,
+      false,
+    );
+    const accessToken = String(res.accessToken ?? res.token ?? '');
+    if (!accessToken) {
+      throw new AdminApiError(
+        401,
+        'AUTH_REQUIRED',
+        'Sign-in session expired or not recognized.',
+      );
+    }
+    return {
+      accessToken,
+      refreshToken: typeof res.refreshToken === 'string' ? res.refreshToken : undefined,
+      user: res.user as LoginResponse['user'],
+    };
+  }
+
+  async logout(refreshToken?: string): Promise<void> {
+    await this.request<unknown>(
+      'POST',
+      '/v1/auth/logout',
+      refreshToken ? { refreshToken } : {},
+      true,
+      undefined,
+      false,
+    );
+  }
+
+  getMe(): Promise<AdminMeResponse> {
+    return this.request<AdminMeResponse>('GET', '/v1/admin/me');
+  }
+
+  async getOverview(range: AdminRange): Promise<OverviewResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      'GET',
+      `/v1/admin/overview${buildQuery({ range })}`,
+    );
+    return normalizeOverviewResponse(raw, range);
+  }
+
+  listModels(
+    filters?: {
+      provider?: string;
+      enabled?: string;
+      tier?: string;
+      search?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ModelsListResponse> {
+    return this.request<ModelsListResponse>(
+      'GET',
+      `/v1/admin/models${buildQuery({
+        provider: filters?.provider,
+        enabled: filters?.enabled,
+        tier: filters?.tier,
+        search: filters?.search,
+      })}`,
+      undefined,
+      true,
+      signal,
+    );
+  }
+
+  createModel(input: CreateModelInput): Promise<{ model: AdminModelRecord }> {
+    return this.request<{ model: AdminModelRecord }>('POST', '/v1/admin/models', input);
+  }
+
+  updateModel(modelId: string, patch: UpdateModelInput): Promise<{ model: AdminModelRecord }> {
+    return this.request<{ model: AdminModelRecord }>(
+      'PATCH',
+      `/v1/admin/models/${encodeURIComponent(modelId)}`,
+      patch,
+    );
+  }
+
+  setDefaultModel(
+    modelId: string,
+    slot: 'fast' | 'deep' | 'both',
+  ): Promise<{ defaultFastModelId: string; defaultDeepModelId: string; model: AdminModelRecord }> {
+    return this.request('POST', `/v1/admin/models/${encodeURIComponent(modelId)}/set-default`, {
+      slot,
+    });
+  }
+
+  async testModel(modelId: string, prompt?: string): Promise<ModelTestResult> {
+    const raw = await this.request<Record<string, unknown>>(
+      'POST',
+      `/v1/admin/models/${encodeURIComponent(modelId)}/test`,
+      prompt ? { prompt } : {},
+    );
+    return normalizeModelTestResult(raw);
+  }
+
+  deleteModel(modelId: string): Promise<{ deleted: true; id: string }> {
+    return this.request('DELETE', `/v1/admin/models/${encodeURIComponent(modelId)}`);
+  }
+
+  async listUsers(
+    filters?: {
+      search?: string;
+      role?: string;
+      status?: string;
+      mode?: string;
+      sort?: 'createdAt' | 'lastActiveAt' | 'requests' | 'tokens' | 'storage' | 'email';
+      order?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<UsersListResponse> {
+    const raw = await this.request<{
+      items: Record<string, unknown>[];
+      pagination: PaginationMeta;
+      summary: UsersListResponse['summary'];
+    }>('GET', `/v1/admin/users${buildQuery(filters ?? {})}`, undefined, true, signal);
+    return {
+      items: (raw.items ?? []).map(normalizeAdminUser),
+      pagination: raw.pagination,
+      summary: raw.summary,
+    };
+  }
+
+  async getUserDetail(userId: string): Promise<UserDetailResponse> {
+    const raw = await this.request<{
+      user: Record<string, unknown>;
+      dailyUsage30d?: Array<Record<string, unknown>>;
+      recentLectures?: Array<Record<string, unknown>>;
+    }>('GET', `/v1/admin/users/${encodeURIComponent(userId)}`);
+    return {
+      user: normalizeAdminUser(raw.user ?? {}),
+      dailyUsage30d: (raw.dailyUsage30d ?? []).map((row) => ({
+        bucket: String(row.bucket ?? row.date ?? ''),
+        requests: toNumber(row.requests),
+        tokens: toNumber(row.tokens),
+        costUsd: typeof row.costUsd === 'number' ? row.costUsd : undefined,
+      })),
+      recentLectures: (raw.recentLectures ?? []).map((row) => {
+        const normalized = normalizeAdminLecture(row);
+        return {
+          id: normalized.id,
+          courseTitle: normalized.courseTitle,
+          title: normalized.title,
+          status: normalized.status,
+          durationMs: normalized.durationMs,
+          updatedAt: normalized.updatedAt,
+        };
+      }),
+    };
+  }
+
+  async createUser(input: CreateUserInput): Promise<{ user: AdminUserRecord }> {
+    const raw = await this.request<{ user: Record<string, unknown> }>(
+      'POST',
+      '/v1/admin/users',
+      input,
+    );
+    return { user: normalizeAdminUser(raw.user ?? {}) };
+  }
+
+  async updateUser(userId: string, patch: UpdateUserInput): Promise<{ user: AdminUserRecord }> {
+    const raw = await this.request<{ user: Record<string, unknown> }>(
+      'PATCH',
+      `/v1/admin/users/${encodeURIComponent(userId)}`,
+      patch,
+    );
+    return { user: normalizeAdminUser(raw.user ?? {}) };
+  }
+
+  async resetUserQuota(
+    userId: string,
+    scope: 'requests' | 'tokens' | 'all',
+    reason?: string,
+  ): Promise<{ user: AdminUserRecord; resetAt: number | string }> {
+    const raw = await this.request<{ user: Record<string, unknown>; resetAt: number | string }>(
+      'POST',
+      `/v1/admin/users/${encodeURIComponent(userId)}/reset-quota`,
+      { scope, reason },
+    );
+    return {
+      user: normalizeAdminUser(raw.user ?? {}),
+      resetAt: raw.resetAt,
+    };
+  }
+
+  deleteUser(
+    userId: string,
+    purgeAudio: boolean,
+  ): Promise<{ deleted: true; userId: string; purgedAudioObjects: number }> {
+    return this.request(
+      'DELETE',
+      `/v1/admin/users/${encodeURIComponent(userId)}${buildQuery({ purgeAudio })}`,
+    );
+  }
+
+  async listCourses(
+    filters?: {
+      userId?: string;
+      search?: string;
+      includeDeleted?: boolean;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminCourseRow[]; pagination: PaginationMeta }> {
+    const raw = await this.request<{
+      items: Record<string, unknown>[];
+      pagination: PaginationMeta;
+    }>('GET', `/v1/admin/content/courses${buildQuery(filters ?? {})}`, undefined, true, signal);
+    return {
+      items: (raw.items ?? []).map(normalizeAdminCourse),
+      pagination: raw.pagination,
+    };
+  }
+
+  deleteCourse(
+    userId: string,
+    courseId: string,
+  ): Promise<{
+    deleted: true;
+    deletedLectures: number;
+    deletedAudioObjects: number;
+    freedBytes: number;
+  }> {
+    return this.request(
+      'DELETE',
+      `/v1/admin/content/courses/${encodeURIComponent(userId)}/${encodeURIComponent(courseId)}`,
+    );
+  }
+
+  async listLectures(
+    filters?: {
+      userId?: string;
+      courseId?: string;
+      status?: LectureStatus;
+      hasAudio?: boolean;
+      needsRebalance?: boolean;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminLectureRow[]; pagination: PaginationMeta }> {
+    const raw = await this.request<{
+      items: Record<string, unknown>[];
+      pagination: PaginationMeta;
+    }>('GET', `/v1/admin/content/lectures${buildQuery(filters ?? {})}`, undefined, true, signal);
+    return {
+      items: (raw.items ?? []).map(normalizeAdminLecture),
+      pagination: raw.pagination,
+    };
+  }
+
+  rebalanceLecture(
+    userId: string,
+    lectureId: string,
+  ): Promise<{
+    lectureId: string;
+    userId: string;
+    rebalanceEpoch: number;
+    serverSeq: number;
+    updatedCount: number;
+  }> {
+    return this.request(
+      'POST',
+      `/v1/admin/content/lectures/${encodeURIComponent(userId)}/${encodeURIComponent(lectureId)}/rebalance`,
+      {},
+    );
+  }
+
+  deleteLecture(
+    userId: string,
+    lectureId: string,
+    audioOnly: boolean,
+  ): Promise<{ deleted: true; audioOnly: boolean; freedBytes: number }> {
+    return this.request(
+      'DELETE',
+      `/v1/admin/content/lectures/${encodeURIComponent(userId)}/${encodeURIComponent(lectureId)}${buildQuery({ audioOnly })}`,
+    );
+  }
+
+  async listAudio(
+    filters?: {
+      orphansOnly?: boolean;
+      userId?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<AudioListResponse> {
+    const raw = await this.request<{
+      items: Record<string, unknown>[];
+      summary: AudioListResponse['summary'];
+      pagination: PaginationMeta;
+    }>('GET', `/v1/admin/content/audio${buildQuery(filters ?? {})}`, undefined, true, signal);
+    return {
+      items: (raw.items ?? []).map(normalizeAdminAudio),
+      summary: raw.summary,
+      pagination: raw.pagination,
+    };
+  }
+
+  cleanupOrphanAudio(dryRun: boolean, r2Keys?: string[]): Promise<OrphanCleanupResponse> {
+    return this.request<OrphanCleanupResponse>('POST', '/v1/admin/content/audio/cleanup-orphans', {
+      dryRun,
+      r2Keys,
+    });
+  }
+
+  deleteAudioObject(r2Key: string): Promise<{ deleted: true; r2Key: string; freedBytes: number }> {
+    return this.request('POST', '/v1/admin/content/audio/delete', { r2Key });
+  }
+
+  async getSystemConfig(): Promise<AdminSystemConfig> {
+    const raw = await this.request<Record<string, unknown>>('GET', '/v1/admin/system/config');
+    return normalizeSystemConfig(raw);
+  }
+
+  async updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }> {
+    const raw = await this.request<{ config?: Record<string, unknown> } & Record<string, unknown>>(
+      'PATCH',
+      '/v1/admin/system/config',
+      patch,
+    );
+    const payload = (raw.config ?? raw) as Record<string, unknown>;
+    return { config: normalizeSystemConfig(payload) };
+  }
+
+  runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
+    return this.request<ProviderHealthCheckResult>(
+      'POST',
+      `/v1/admin/system/providers/${encodeURIComponent(providerId)}/health-check`,
+      {},
+    );
+  }
+
+  async listAuditLogs(
+    filters?: {
+      action?: string;
+      actorId?: string;
+      targetType?: string;
+      outcome?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }> {
+    const raw = await this.request<{
+      items: Record<string, unknown>[];
+      pagination: PaginationMeta;
+    }>('GET', `/v1/admin/audit-logs${buildQuery(filters ?? {})}`, undefined, true, signal);
+    return {
+      items: (raw.items ?? []).map(normalizeAuditLogRow),
+      pagination: raw.pagination,
+    };
+  }
+
+  async listErrorLogs(
+    filters?: {
+      code?: string;
+      route?: string;
+      severity?: ErrorSeverity;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
+    const raw = await this.request<{
+      items: Record<string, unknown>[];
+      pagination: PaginationMeta;
+    }>('GET', `/v1/admin/errors${buildQuery(filters ?? {})}`, undefined, true, signal);
+    return {
+      items: (raw.items ?? []).map(normalizeErrorLogRow),
+      pagination: raw.pagination,
+    };
+  }
+}

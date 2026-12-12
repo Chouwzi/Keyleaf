@@ -5,11 +5,15 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, test } from '@playwright/test';
 import {
+  makeCaptionTelemetry,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
-  makeLiveTranscript,
   makeNoteBlock,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { AiTestClient } from '../helpers/ai-client';
@@ -31,7 +35,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const AUDIO_FIXTURES_DIR = path.join(E2E_ROOT, 'fixtures', 'audio');
-const GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'voicenote-gradle-e2e.lock');
+const GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'keyleaf-gradle-e2e.lock');
 
 interface FfprobeOutput {
   format?: {
@@ -256,7 +260,7 @@ function toneAmplitudeAtHz(
 test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Ogg Opus', () => {
   // ── F1: Far-field Classroom Mic Capture (5 tests) ──────────────────────────
 
-  test('F1: AndroidManifest declares all 6 required microphone, foreground service, notification, and wake lock permissions', () => {
+  test('F1: AndroidManifest enforces Phase 1A.1a Play Vitals permissions (microphone + dataSync FGS, zero WAKE_LOCK/battery bypass)', () => {
     const cfg = readE2eConfig();
     const manifestPath = path.join(cfg.androidRoot, 'app/src/main/AndroidManifest.xml');
     const xml = fs.readFileSync(manifestPath, 'utf8');
@@ -266,10 +270,20 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
       'android.permission.RECORD_AUDIO',
       'android.permission.FOREGROUND_SERVICE',
       'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+      'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
       'android.permission.POST_NOTIFICATIONS',
-      'android.permission.WAKE_LOCK',
     ]) {
       expect(xml, `Missing ${perm} in AndroidManifest.xml`).toContain(perm);
+    }
+
+    for (const forbiddenPerm of [
+      'android.permission.WAKE_LOCK',
+      'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+    ]) {
+      expect(
+        xml,
+        `Play Vitals compliance forbids ${forbiddenPerm} in AndroidManifest.xml`,
+      ).not.toContain(forbiddenPerm);
     }
   });
 
@@ -282,7 +296,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
 
     const portPath = path.join(
       cfg.androidRoot,
-      'core-model/src/main/kotlin/com/voicenote/core/port/LectureAudioEngine.kt',
+      'core-model/src/main/kotlin/com/keyleaf/core/port/LectureAudioEngine.kt',
     );
     const portKt = fs.readFileSync(portPath, 'utf8');
     for (const fnName of ['startCapture', 'pauseCapture', 'resumeCapture', 'stopCapture']) {
@@ -302,34 +316,37 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     expect(junit.skipped).toBe(0);
   });
 
-  test('F1: UI surfaces non-blocking missing-microphone setup pill and emits RequestPermissions on Allow', async ({
+  test('F1: UI surfaces non-blocking missing-microphone setup pill and emits capture.requestPermissions on Allow', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
     await driver.open('/');
 
     const course = makeCourse();
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
         permissions: {
           microphoneGranted: false,
           notificationsGranted: true,
           batteryUnrestricted: true,
         },
       }),
-    );
+      makeNotebookReset({
+        courses: [course],
+        activeCourseId: course.id,
+      }),
+    ]);
 
     const micPrompt = page.getByText(/Allow microphone/i).first();
     await expect(micPrompt).toBeVisible();
 
     const allowBtn = page.getByRole('button', { name: /^Allow$/i }).first();
     await expect(allowBtn).toBeVisible();
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await allowBtn.click();
 
-    const req = await driver.waitForOutbound('RequestPermissions');
+    const req = await driver.waitForIntent('capture.requestPermissions');
     expect(['microphone', 'all']).toContain(req.payload.kind);
 
     await assertPageZeroJargon(page);
@@ -337,7 +354,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     await assertCustomControlsOnly(page);
   });
 
-  test('F1: UI surfaces non-blocking silenced-mic warning banner on AudioStatus.isSilenced=true and emits ResumeLecture', async ({
+  test('F1: UI surfaces non-blocking silenced-mic warning banner on capture isSilenced=true and emits capture.resume', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
@@ -345,45 +362,56 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
 
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 25_000,
+        rmsDb: -20,
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [makeNoteBlock({ lectureId: lecture.id })],
-        audioStatus: {
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 25_000,
-          rmsDb: -20,
-          pendingChunks: 0,
-          isSilenced: false,
-        },
       }),
-    );
+    ]);
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: {
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+        isSilenced: true,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 26_000,
         rmsDb: -60,
         pendingChunks: 0,
         isSilenced: true,
-      },
-    });
+      }),
+    ]);
 
     await expect(page.getByText(/Microphone paused/i).first()).toBeVisible();
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     const resumeBtn = page.getByRole('button', { name: APPROVED_CONTROL_TEXT.resume }).first();
     await expect(resumeBtn).toBeVisible();
     await resumeBtn.click();
 
-    const outbound = await driver.waitForOutbound('ResumeLecture');
+    const outbound = await driver.waitForIntent('capture.resume');
     expect(outbound.payload.lectureId).toBe(lecture.id);
 
     await assertPageZeroJargon(page);
@@ -458,36 +486,41 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
 
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 1_000,
+        rmsDb: -55,
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
-        audioStatus: {
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 1_000,
-          rmsDb: -55,
-          pendingChunks: 0,
-          isSilenced: false,
-        },
       }),
-    );
+    ]);
 
     for (const [idx, rmsDb] of [-55, -18.5, -1.5].entries()) {
-      await driver.injectEnvelope({
-        type: 'AudioStatus',
-        requestId: null,
-        payload: {
+      await driver.injectFrame(
+        makeCaptureTelemetry({
           lectureId: lecture.id,
           captureState: 'RECORDING',
           elapsedMs: (idx + 2) * 5_000,
           rmsDb,
           pendingChunks: 0,
           isSilenced: false,
-        },
-      });
+        }),
+      );
     }
 
     await expect(page.getByText(/00:00:20|00:20/).first()).toBeVisible();
@@ -495,83 +528,111 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     await assertPageZeroEmojis(page);
   });
 
-  test('F2: Recording control transitions (Start, Pause, Resume, End confirm) emit exact outbound bridge envelopes with >= 8px Pause/End gap', async ({
+  test('F2: Recording control transitions (Start, Pause, Resume, End confirm) emit exact HostLink capture intents with >= 8px Pause/End gap', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
     await driver.open('/');
 
     const course = makeCourse();
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: null, captureState: 'IDLE' }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [],
         activeLectureId: null,
       }),
-    );
+    ]);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.startLectureUi();
-    const startMsg = await driver.waitForOutbound('StartLecture');
+    const startMsg = await driver.waitForIntent('capture.start');
     expect(startMsg.payload.courseId).toBe(course.id);
 
     const lecture = makeLecture({ courseId: course.id, status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lecture],
-        activeLectureId: lecture.id,
-        audioStatus: {
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
           lectureId: lecture.id,
           captureState: 'RECORDING',
-          elapsedMs: 10_000,
-          rmsDb: -18,
           pendingChunks: 0,
           isSilenced: false,
         },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 10_000,
+        rmsDb: -18,
+        pendingChunks: 0,
+        isSilenced: false,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lecture],
+          activeLectureId: lecture.id,
+        },
+        { generation: 2 },
+      ),
+    ]);
 
     await assertTouchTargets(page);
 
     await driver.pauseLectureUi();
-    const pauseMsg = await driver.waitForOutbound('PauseLecture');
+    const pauseMsg = await driver.waitForIntent('capture.pause');
     expect(pauseMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: {
+    await driver.injectFrames([
+      makeCaptureDelta(
+        {
+          lectureId: lecture.id,
+          captureState: 'PAUSED',
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'PAUSED',
         elapsedMs: 11_000,
         rmsDb: -60,
         pendingChunks: 0,
         isSilenced: false,
-      },
-    });
+      }),
+    ]);
 
     await driver.resumeLectureUi();
-    const resumeMsg = await driver.waitForOutbound('ResumeLecture');
+    const resumeMsg = await driver.waitForIntent('capture.resume');
     expect(resumeMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope({
-      type: 'AudioStatus',
-      requestId: null,
-      payload: {
+    await driver.injectFrames([
+      makeCaptureDelta(
+        {
+          lectureId: lecture.id,
+          captureState: 'RECORDING',
+          pendingChunks: 0,
+          isSilenced: false,
+        },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 12_000,
         rmsDb: -18,
         pendingChunks: 0,
         isSilenced: false,
-      },
-    });
+      }),
+    ]);
 
     await driver.endLectureUi(true);
-    const stopMsg = await driver.waitForOutbound('StopLecture');
+    const stopMsg = await driver.waitForIntent('capture.stop');
     expect(stopMsg.payload.lectureId).toBe(lecture.id);
   });
 
@@ -654,7 +715,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     test.setTimeout(240_000);
     const cfg = readE2eConfig();
     const audioModelsKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/model/AudioModels.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/model/AudioModels.kt'),
       'utf8',
     );
     expect(audioModelsKt).toContain('overlapMs in 0..500');
@@ -674,24 +735,31 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
 
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 4_000,
+        rmsDb: -48,
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [],
-        audioStatus: {
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 4_000,
-          rmsDb: -48,
-          pendingChunks: 0,
-          isSilenced: false,
-        },
       }),
-    );
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, '', 4_000));
+    ]);
+    await driver.injectFrame(makeCaptionTelemetry(lecture.id, '', { timestampMs: 4_000 }));
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.emptyLectureListening)).toBeVisible();
     await expect(page.getByText(APPROVED_CONTROL_TEXT.liveHearingIdle)).toBeVisible();
@@ -736,7 +804,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     test.setTimeout(240_000);
     const cfg = readE2eConfig();
     const audioModelsKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/model/AudioModels.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/model/AudioModels.kt'),
       'utf8',
     );
     expect(audioModelsKt).toContain('data class MasterAudioSummary');
@@ -758,22 +826,29 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
 
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 4,
+        isSilenced: false,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 32_000,
+        rmsDb: -19,
+        pendingChunks: 4,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
-        audioStatus: {
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 32_000,
-          rmsDb: -19,
-          pendingChunks: 4,
-          isSilenced: false,
-        },
       }),
-    );
+    ]);
 
     await expect(
       page.getByText(/Syncing|Offline|Saved locally|waiting|4 left/i).first(),
@@ -782,7 +857,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     await assertPageZeroEmojis(page);
   });
 
-  test('F4: Tapping block timestamp on completed lecture backed by lecture_master.ogg emits SeekAudio without codec jargon', async ({
+  test('F4: Tapping block timestamp on completed lecture backed by lecture_master.ogg emits playback.seek without codec jargon', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
@@ -793,7 +868,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
       courseId: course.id,
       status: 'COMPLETED',
       durationMs: 90_000,
-      audioPath: '/data/user/0/com.voicenote.app/files/lectures/lec_001/lecture_master.ogg',
+      audioPath: '/data/user/0/com.keyleaf.app/files/lectures/lec_001/lecture_master.ogg',
     });
     const block = makeNoteBlock({
       id: 'blk_master_ts',
@@ -803,27 +878,26 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
       status: 'stable',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: null,
+        captureState: 'IDLE',
+        pendingChunks: 0,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [block],
-        audioStatus: {
-          lectureId: null,
-          captureState: 'IDLE',
-          elapsedMs: 0,
-          rmsDb: -60,
-          pendingChunks: 0,
-          isSilenced: false,
-        },
       }),
-    );
+    ]);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.tapTimestampUi('00:12');
-    const seek = await driver.waitForOutbound('SeekAudio');
+    const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
     expect(Math.abs(seek.payload.positionMs - 12_000)).toBeLessThanOrEqual(500);
 

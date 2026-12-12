@@ -1,0 +1,1729 @@
+import { isValidKey } from './fractionalIndex';
+import { validateOggMagicBytes } from './r2Audio';
+import {
+  CloudApiError,
+  DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  isValidEntityId,
+  isValidModelId,
+  VALID_BLOCK_STATUSES,
+  VALID_BLOCK_TYPES,
+  VALID_CALLOUT_KINDS,
+  validateUpstreamUrl,
+  type BlockStatus,
+  type BlockType,
+  type CalloutKind,
+  type StudioPreferences,
+} from './types';
+
+const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
+
+const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
+  gemini: ['generativelanguage.googleapis.com'],
+  openai_transcriptions: ['api.openai.com'],
+  openai_chat_input_audio: ['api.openai.com'],
+};
+
+const VALID_SUMMARY_STYLES: ReadonlySet<string> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
+const VALID_CAPTURE_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
+
+export type SynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+
+export type SynthesisProvider =
+  | 'gemini'
+  | 'openai_transcriptions'
+  | 'openai_chat_input_audio';
+
+export type AudioDeliveryMode =
+  | 'ogg_passthrough'
+  | 'wav_passthrough'
+  | 'wav_transcode'
+  | 'text_only';
+
+export type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
+
+export interface SynthesisContextBlock {
+  id: string;
+  sortKey: string;
+  type: BlockType;
+  contentMd: string;
+  status: BlockStatus;
+  codeLang?: string | null;
+  calloutKind?: CalloutKind | null;
+  audioStartMs?: number;
+  audioEndMs?: number;
+  revision?: number;
+}
+
+export interface SynthesisRequestInput {
+  action: SynthesisAction;
+  lectureId: string;
+  provider?: SynthesisProvider;
+  model?: string;
+  upstreamUrl?: string;
+  audioOggBase64?: string;
+  audioWavBase64?: string;
+  transcriptHint?: string;
+  fullTranscript?: string;
+  question?: string;
+  courseGlossary?: string;
+  preferences?: Partial<StudioPreferences>;
+  existingBlocks: readonly SynthesisContextBlock[];
+}
+
+export interface SanitizedBlockPayload {
+  id: string;
+  sortKey?: string;
+  type: BlockType;
+  contentMd: string;
+  codeLang: string | null;
+  calloutKind: CalloutKind | null;
+  audioStartMs: number;
+  audioEndMs: number;
+  status: Exclude<BlockStatus, 'user_locked'>;
+}
+
+export type SanitizedBlockMutation =
+  | {
+      type: 'insert';
+      afterBlockId: string | null;
+      block: SanitizedBlockPayload;
+    }
+  | {
+      type: 'update';
+      block: SanitizedBlockPayload;
+    }
+  | {
+      type: 'retract';
+      blockId: string;
+      reason: string | null;
+      supersededBy: string | null;
+    }
+  | {
+      type: 'replace';
+      retractedBlockId: string;
+      reason: string | null;
+      replacement: SanitizedBlockPayload;
+    };
+
+export interface SynthesisCitation {
+  label: string;
+  blockId: string | null;
+  audioStartMs: number | null;
+}
+
+export interface SynthesisUsageMeta {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+  audioBytes: number;
+}
+
+export interface SynthesisResult {
+  action: SynthesisAction;
+  lectureId: string;
+  provider: SynthesisProvider;
+  model: string;
+  audioDeliveryMode: AudioDeliveryMode;
+  verbatimTranscript: string;
+  answerMd: string | null;
+  citations: SynthesisCitation[];
+  mutations: SanitizedBlockMutation[];
+  skippedLockedBlockIds: string[];
+  usage?: SynthesisUsageMeta;
+}
+
+export interface NoteSynthesisModuleConfig {
+  allowedUpstreamHosts?: readonly string[];
+  geminiApiKey?: string;
+  openaiApiKey?: string;
+  defaultGeminiModel?: string;
+  defaultOpenAiTranscriptionModel?: string;
+  defaultOpenAiChatModel?: string;
+  fetchFn?: typeof fetch;
+  oggToWavTranscoder?: OggToWavTranscoder;
+  clock?: () => number;
+}
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
+const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
+const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
+
+const VALID_ACTIONS: ReadonlySet<string> = new Set([
+  'chunk_synthesis',
+  'ask',
+  'polish',
+  'rebuild',
+]);
+
+const VALID_PROVIDERS: ReadonlySet<string> = new Set([
+  'gemini',
+  'openai_transcriptions',
+  'openai_chat_input_audio',
+]);
+
+function decodeBase64Strict(base64: string): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, '');
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
+  }
+  let binary: string;
+  try {
+    binary = atob(cleaned);
+  } catch {
+    throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 44 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x41 && // A
+    bytes[10] === 0x56 && // V
+    bytes[11] === 0x45 // E
+  );
+}
+
+const MAX_OUTLINE_HEADINGS = 20;
+const MAX_SYNTHESIS_MUTATIONS = 500;
+const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
+const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
+const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
+const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
+const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
+const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
+
+function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
+  if (!raw) return '';
+  return raw.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, ' ').trim().slice(0, maxLength);
+}
+
+function sanitizeCustomInstruction(raw: string | undefined): string {
+  return sanitizePromptSegment(raw, 600);
+}
+
+function isHeadingBlockType(type: BlockType): boolean {
+  return type === 'h1' || type === 'h2' || type === 'h3';
+}
+
+function stripHeadingPrefix(raw: string): string {
+  return raw.replace(LINE_BREAK_RUN_RE, ' ').trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+}
+
+function measureLineIndent(line: string): number {
+  let indent = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') indent += 1;
+    else if (ch === '\t') indent += 2;
+    else break;
+  }
+  return indent;
+}
+
+function countTopLevelListItems(contentMd: string): number {
+  const nonBlank = contentMd.split(LINE_BREAK_RE).filter((line) => line.trim().length > 0);
+  if (nonBlank.length === 0) return 0;
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of nonBlank) {
+    const indent = measureLineIndent(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  let count = 0;
+  for (const line of nonBlank) {
+    if (measureLineIndent(line) === minIndent) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parseFirstOrderedNumber(contentMd: string): number | null {
+  const firstLine = contentMd
+    .split(LINE_BREAK_RE)
+    .find((line) => line.trim().length > 0)
+    ?.trim();
+  if (!firstLine) return null;
+  const match = ORDERED_LINE_PREFIX_RE.exec(firstLine);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1_000_000 ? parsed : null;
+}
+
+function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[]): {
+  outline: Array<{ id: string; type: BlockType; title: string }>;
+  blocksSinceHeading: number;
+} {
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  const outline: Array<{ id: string; type: BlockType; title: string }> = [];
+  let lastHeadingIdx = -1;
+  for (let i = 0; i < active.length; i += 1) {
+    const block = active[i]!;
+    if (isHeadingBlockType(block.type)) {
+      lastHeadingIdx = i;
+      outline.push({
+        id: block.id,
+        type: block.type,
+        title: stripHeadingPrefix(block.contentMd).replace(/\s+/g, ' ').slice(0, 80),
+      });
+    }
+  }
+  const cappedOutline =
+    outline.length > MAX_OUTLINE_HEADINGS ? outline.slice(-MAX_OUTLINE_HEADINGS) : outline;
+  const blocksSinceHeading =
+    lastHeadingIdx < 0 ? active.length : active.length - 1 - lastHeadingIdx;
+  return { outline: cappedOutline, blocksSinceHeading };
+}
+
+function buildSystemInstruction(
+  action: SynthesisAction,
+  lockedBlockIds: readonly string[],
+  courseGlossary?: string,
+  preferences?: Partial<StudioPreferences>,
+): string {
+  const style = preferences?.summaryStyle ?? 'auto';
+  const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
+  const glossary = sanitizePromptSegment(courseGlossary, 1000);
+  const lockedNote =
+    lockedBlockIds.length > 0
+      ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
+      : 'No user-locked blocks.';
+
+  const actionNote =
+    action === 'polish' || action === 'rebuild'
+      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings.'
+      : action === 'ask'
+        ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
+        : '';
+
+  const lines = [
+    `Keyleaf hosted note synthesis (${action}).`,
+    `Style: ${style}.`,
+    custom ? `User instruction: ${custom}` : '',
+    glossary ? `Course vocabulary: ${glossary}` : '',
+    'Headings: start with h1/h2 when outline is empty; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
+    'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
+    actionNote,
+    lockedNote,
+    'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
+  ];
+  return lines.filter((line) => line.length > 0).join('\n');
+}
+
+function extractJsonObject(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const direct = tryParse(stripped);
+  if (direct) return direct;
+
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParse(stripped.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
+  return {
+    verbatimTranscript: '',
+    answerMd: null,
+    citations: [],
+    mutations: [],
+  };
+}
+
+function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!isValidEntityId(obj['id'])) {
+    return null;
+  }
+  const rawType = obj['type'];
+  let type: BlockType =
+    typeof rawType === 'string' && VALID_BLOCK_TYPES.has(rawType as BlockType)
+      ? (rawType as BlockType)
+      : 'paragraph';
+
+  let contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
+  if (type === 'paragraph' && !LINE_BREAK_RE.test(contentMd)) {
+    const trimmed = contentMd.trim();
+    const headingMatch = SINGLE_LINE_HEADING_PREFIX_RE.exec(trimmed);
+    if (headingMatch?.[1]) {
+      const title = trimmed.slice(headingMatch[0].length).trim();
+      if (title.length > 0) {
+        type = headingMatch[1].length === 1 ? 'h1' : headingMatch[1].length === 2 ? 'h2' : 'h3';
+        contentMd = title;
+      }
+    }
+  } else if (isHeadingBlockType(type)) {
+    contentMd = stripHeadingPrefix(contentMd);
+    if (contentMd.length === 0) {
+      return null;
+    }
+  }
+  const codeLang =
+    typeof obj['codeLang'] === 'string' && obj['codeLang'].trim().length > 0
+      ? obj['codeLang'].trim().slice(0, 40)
+      : null;
+
+  const rawCallout = obj['calloutKind'];
+  const calloutKind: CalloutKind | null =
+    typeof rawCallout === 'string' && VALID_CALLOUT_KINDS.has(rawCallout as CalloutKind)
+      ? (rawCallout as CalloutKind)
+      : null;
+
+  const rawStart =
+    typeof obj['audioStartMs'] === 'number' && Number.isFinite(obj['audioStartMs'])
+      ? Math.max(0, Math.floor(obj['audioStartMs']))
+      : 0;
+  const rawEnd =
+    typeof obj['audioEndMs'] === 'number' && Number.isFinite(obj['audioEndMs'])
+      ? Math.max(rawStart, Math.floor(obj['audioEndMs']))
+      : rawStart;
+
+  // Hosted AI NEVER emits user_locked status.
+  const rawStatus = obj['status'];
+  const status: Exclude<BlockStatus, 'user_locked'> =
+    rawStatus === 'draft' || rawStatus === 'stable' || rawStatus === 'retracted'
+      ? rawStatus
+      : 'draft';
+
+  const sortKey =
+    typeof obj['sortKey'] === 'string' && isValidKey(obj['sortKey']) ? obj['sortKey'] : undefined;
+
+  return {
+    id: obj['id'],
+    sortKey,
+    type,
+    contentMd,
+    codeLang,
+    calloutKind,
+    audioStartMs: rawStart,
+    audioEndMs: rawEnd,
+    status,
+  };
+}
+
+/**
+ * Sanitizes model-proposed mutations and strictly excludes every `user_locked` block
+ * from AI updates, retractions, replacements, or colliding inserts.
+ */
+export function sanitizeAiMutations(
+  rawMutations: unknown,
+  lockedBlockIds: ReadonlySet<string>,
+): {
+  mutations: SanitizedBlockMutation[];
+  skippedLockedBlockIds: string[];
+  absorbedBlockIdMap: Record<string, string>;
+} {
+  const mutations: SanitizedBlockMutation[] = [];
+  const skippedLocked = new Set<string>();
+  const absorbedBlockIdMap: Record<string, string> = Object.create(null) as Record<string, string>;
+
+  if (!Array.isArray(rawMutations)) {
+    return { mutations, skippedLockedBlockIds: [], absorbedBlockIdMap };
+  }
+
+  const boundedLength = Math.min(rawMutations.length, MAX_SYNTHESIS_MUTATIONS);
+  for (let idx = 0; idx < boundedLength; idx += 1) {
+    const item = rawMutations[idx];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue;
+    }
+    const candidate = item as Record<string, unknown>;
+    const kind = candidate['type'];
+
+    if (kind === 'insert') {
+      const block = sanitizeBlockPayload(candidate['block']);
+      if (!block) continue;
+      if (lockedBlockIds.has(block.id)) {
+        skippedLocked.add(block.id);
+        continue;
+      }
+      const afterBlockId = isValidEntityId(candidate['afterBlockId'])
+        ? candidate['afterBlockId']
+        : null;
+      mutations.push({ type: 'insert', afterBlockId, block });
+    } else if (kind === 'update') {
+      const block = sanitizeBlockPayload(candidate['block']);
+      if (!block) continue;
+      if (lockedBlockIds.has(block.id)) {
+        skippedLocked.add(block.id);
+        continue;
+      }
+      mutations.push({ type: 'update', block });
+    } else if (kind === 'retract') {
+      if (!isValidEntityId(candidate['blockId'])) continue;
+      if (lockedBlockIds.has(candidate['blockId'])) {
+        skippedLocked.add(candidate['blockId']);
+        continue;
+      }
+      mutations.push({
+        type: 'retract',
+        blockId: candidate['blockId'],
+        reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
+        supersededBy: isValidEntityId(candidate['supersededBy']) ? candidate['supersededBy'] : null,
+      });
+    } else if (kind === 'replace') {
+      if (!isValidEntityId(candidate['retractedBlockId'])) continue;
+      const replacement = sanitizeBlockPayload(candidate['replacement']);
+      if (!replacement) continue;
+      if (lockedBlockIds.has(candidate['retractedBlockId'])) {
+        skippedLocked.add(candidate['retractedBlockId']);
+        continue;
+      }
+      if (lockedBlockIds.has(replacement.id)) {
+        skippedLocked.add(replacement.id);
+        continue;
+      }
+      mutations.push({
+        type: 'replace',
+        retractedBlockId: candidate['retractedBlockId'],
+        reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
+        replacement,
+      });
+    }
+  }
+
+  // O(M) single-pass bidirectional reference and duplicate-ID index so coalescing never
+  // absorbs a block referenced anywhere in the batch (including earlier retract.supersededBy)
+  // or mis-remaps citations when duplicate insert IDs exist.
+  const referencedIds = new Set<string>();
+  const insertIdCounts = new Map<string, number>();
+  const recordRef = (id: string | null | undefined) => {
+    if (id) referencedIds.add(id);
+  };
+  for (const m of mutations) {
+    if (m.type === 'insert') {
+      insertIdCounts.set(m.block.id, (insertIdCounts.get(m.block.id) ?? 0) + 1);
+      if (m.afterBlockId !== m.block.id) {
+        recordRef(m.afterBlockId);
+      }
+    } else if (m.type === 'update') {
+      recordRef(m.block.id);
+    } else if (m.type === 'retract') {
+      recordRef(m.blockId);
+      recordRef(m.supersededBy);
+    } else if (m.type === 'replace') {
+      recordRef(m.retractedBlockId);
+      recordRef(m.replacement.id);
+    }
+  }
+
+  interface CoalescedEntry {
+    mutation: SanitizedBlockMutation;
+    initialItemCount: number;
+    maxStartNumber: number;
+    lines: string[] | null;
+  }
+
+  const entries: CoalescedEntry[] = [];
+  for (let i = 0; i < mutations.length; i += 1) {
+    const curr = mutations[i]!;
+    const prevEntry = entries[entries.length - 1];
+    const prev = prevEntry?.mutation;
+    if (
+      prevEntry &&
+      prev?.type === 'insert' &&
+      curr.type === 'insert' &&
+      prev.block.type === 'numbered' &&
+      curr.block.type === 'numbered' &&
+      prev.block.status !== 'retracted' &&
+      prev.block.status === curr.block.status &&
+      ((prev.afterBlockId === null && curr.afterBlockId === null) ||
+        curr.afterBlockId === prev.block.id) &&
+      prev.block.sortKey === undefined &&
+      curr.block.sortKey === undefined &&
+      prev.block.contentMd.trim().length > 0 &&
+      curr.block.contentMd.trim().length > 0
+    ) {
+      const isReferencedOrDuplicated =
+        referencedIds.has(curr.block.id) || (insertIdCounts.get(curr.block.id) ?? 0) > 1;
+      const currFirstNum = parseFirstOrderedNumber(curr.block.contentMd);
+      const isExplicitRestart =
+        currFirstNum === 1 && (prevEntry.initialItemCount >= 2 || prevEntry.maxStartNumber >= 2);
+      if (!isReferencedOrDuplicated && !isExplicitRestart) {
+        if (!prevEntry.lines) {
+          prevEntry.lines = [prev.block.contentMd.trimEnd()];
+        }
+        prevEntry.lines.push(curr.block.contentMd.replace(LEADING_LINE_BREAKS_RE, '').trimEnd());
+        if (currFirstNum !== null && currFirstNum > prevEntry.maxStartNumber) {
+          prevEntry.maxStartNumber = currFirstNum;
+        }
+        prev.block = {
+          ...prev.block,
+          audioEndMs: Math.max(prev.block.audioEndMs, curr.block.audioEndMs),
+        };
+        absorbedBlockIdMap[curr.block.id] = prev.block.id;
+        continue;
+      }
+    }
+    const isNumberedInsert = curr.type === 'insert' && curr.block.type === 'numbered';
+    entries.push({
+      mutation: curr,
+      initialItemCount: isNumberedInsert ? countTopLevelListItems(curr.block.contentMd) : 0,
+      maxStartNumber: isNumberedInsert ? (parseFirstOrderedNumber(curr.block.contentMd) ?? 0) : 0,
+      lines: null,
+    });
+  }
+
+  const coalesced: SanitizedBlockMutation[] = entries.map((entry) => {
+    if (entry.lines && entry.mutation.type === 'insert') {
+      entry.mutation.block = {
+        ...entry.mutation.block,
+        contentMd: entry.lines.join('\n'),
+      };
+    }
+    return entry.mutation;
+  });
+
+  return {
+    mutations: coalesced,
+    skippedLockedBlockIds: [...skippedLocked],
+    absorbedBlockIdMap,
+  };
+}
+
+function sanitizeCitations(
+  rawCitations: unknown,
+  absorbedBlockIdMap?: Readonly<Record<string, string>>,
+): SynthesisCitation[] {
+  if (!Array.isArray(rawCitations)) return [];
+  const out: SynthesisCitation[] = [];
+  for (const item of rawCitations) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const label = typeof obj['label'] === 'string' ? obj['label'].trim().slice(0, 120) : '';
+    if (!label) continue;
+    const rawBlockId = isValidEntityId(obj['blockId']) ? obj['blockId'] : null;
+    const blockId =
+      rawBlockId && absorbedBlockIdMap && Object.hasOwn(absorbedBlockIdMap, rawBlockId)
+        ? absorbedBlockIdMap[rawBlockId]!
+        : rawBlockId;
+    const audioStartMs =
+      typeof obj['audioStartMs'] === 'number' &&
+      Number.isFinite(obj['audioStartMs']) &&
+      obj['audioStartMs'] >= 0
+        ? Math.floor(obj['audioStartMs'])
+        : null;
+    out.push({ label, blockId, audioStartMs });
+  }
+  return out;
+}
+
+/**
+ * Formats a SynthesisResult as Server-Sent Events (SSE) for Workers streaming clients.
+ */
+export function formatSynthesisSse(result: SynthesisResult): string {
+  const frames: string[] = [];
+  if (result.verbatimTranscript) {
+    frames.push(
+      `event: transcript\ndata: ${JSON.stringify({ text: result.verbatimTranscript })}\n\n`,
+    );
+  }
+  if (result.answerMd !== null) {
+    frames.push(
+      `event: answer\ndata: ${JSON.stringify({ answerMd: result.answerMd, citations: result.citations })}\n\n`,
+    );
+  }
+  frames.push(
+    `event: mutations\ndata: ${JSON.stringify({
+      lectureId: result.lectureId,
+      mutations: result.mutations,
+      skippedLockedBlockIds: result.skippedLockedBlockIds,
+    })}\n\n`,
+  );
+  if (result.usage) {
+    frames.push(`event: usage\ndata: ${JSON.stringify(result.usage)}\n\n`);
+  }
+  frames.push(
+    `event: done\ndata: ${JSON.stringify({
+      action: result.action,
+      model: result.model,
+      audioDeliveryMode: result.audioDeliveryMode,
+    })}\n\n`,
+  );
+  return frames.join('');
+}
+
+function validateExistingBlocks(blocks: unknown): readonly SynthesisContextBlock[] {
+  if (!Array.isArray(blocks) || blocks.length > 2000) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  for (const item of blocks) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const b = item as Record<string, unknown>;
+    if (
+      !isValidEntityId(b['id']) ||
+      typeof b['sortKey'] !== 'string' ||
+      b['sortKey'].length === 0 ||
+      typeof b['type'] !== 'string' ||
+      !VALID_BLOCK_TYPES.has(b['type'] as BlockType) ||
+      typeof b['status'] !== 'string' ||
+      !VALID_BLOCK_STATUSES.has(b['status'] as BlockStatus) ||
+      typeof b['contentMd'] !== 'string'
+    ) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+  }
+  return blocks as readonly SynthesisContextBlock[];
+}
+
+function validatePreferences(raw: unknown): Partial<StudioPreferences> | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  const p = raw as Record<string, unknown>;
+  if (
+    p['summaryStyle'] !== undefined &&
+    (typeof p['summaryStyle'] !== 'string' || !VALID_SUMMARY_STYLES.has(p['summaryStyle']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (p['customSummaryPrompt'] !== undefined && typeof p['customSummaryPrompt'] !== 'string') {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['finalReviewDepth'] !== undefined &&
+    (typeof p['finalReviewDepth'] !== 'string' ||
+      !VALID_FINAL_REVIEW_DEPTHS.has(p['finalReviewDepth']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['capturePace'] !== undefined &&
+    (typeof p['capturePace'] !== 'string' || !VALID_CAPTURE_PACES.has(p['capturePace']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['micSensitivity'] !== undefined &&
+    (typeof p['micSensitivity'] !== 'number' ||
+      !Number.isInteger(p['micSensitivity']) ||
+      p['micSensitivity'] < 0 ||
+      p['micSensitivity'] > 100)
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  for (const boolKey of ['noiseSuppression', 'autoRecordMeetings', 'saveLocalAudioBackup']) {
+    if (p[boolKey] !== undefined && typeof p[boolKey] !== 'boolean') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+  }
+  return p as Partial<StudioPreferences>;
+}
+
+function safeNonNegInt(val: unknown): number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+}
+
+export interface ProviderProbeResult {
+  ok: boolean;
+  responseMs: number;
+  providerStatus: number;
+  summary: string;
+  sampleTokens?: { inputTokens: number; outputTokens: number; totalTokens: number };
+}
+
+/**
+ * Deep hosted `NoteSynthesisModule` per ADR-003:
+ *   - Routes `audio/ogg` natively to Gemini and OpenAI `/v1/audio/transcriptions` (zero transcode CPU)
+ *   - Routes optional browser PCM16 `audio/wav` (`RIFF....WAVE`, <= 5 MiB) natively to Gemini / OpenAI
+ *   - Routes WAV transcode adapter path ONLY for OpenAI Chat Completions `input_audio` when OggS is supplied
+ *   - Strictly enforces HTTPS public hostname allowlist (SSRF defense-in-depth, redirect: 'error')
+ *   - Excludes every `user_locked` block from AI mutations across all actions
+ *   - Extracts token & latency usage metadata and supports progressive SSE streaming
+ */
+export class NoteSynthesisModule {
+  private readonly allowedHosts: readonly string[];
+  private readonly geminiApiKey: string;
+  private readonly openaiApiKey: string;
+  private readonly defaultGeminiModel: string;
+  private readonly defaultOpenAiTranscriptionModel: string;
+  private readonly defaultOpenAiChatModel: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly oggToWavTranscoder?: OggToWavTranscoder;
+  private readonly clock: () => number;
+
+  constructor(config: NoteSynthesisModuleConfig = {}) {
+    this.allowedHosts = config.allowedUpstreamHosts ?? DEFAULT_ALLOWED_UPSTREAM_HOSTS;
+    this.geminiApiKey = config.geminiApiKey ?? '';
+    this.openaiApiKey = config.openaiApiKey ?? '';
+    this.defaultGeminiModel = config.defaultGeminiModel ?? DEFAULT_GEMINI_MODEL;
+    this.defaultOpenAiTranscriptionModel =
+      config.defaultOpenAiTranscriptionModel ?? DEFAULT_OPENAI_TRANSCRIPTION_MODEL;
+    this.defaultOpenAiChatModel = config.defaultOpenAiChatModel ?? DEFAULT_OPENAI_CHAT_MODEL;
+    this.fetchFn = config.fetchFn ?? fetch;
+    this.oggToWavTranscoder = config.oggToWavTranscoder;
+    this.clock = config.clock ?? (() => Date.now());
+  }
+
+  private resolveDefaultModel(provider: SynthesisProvider): string {
+    switch (provider) {
+      case 'gemini':
+        return this.defaultGeminiModel;
+      case 'openai_transcriptions':
+        return this.defaultOpenAiTranscriptionModel;
+      case 'openai_chat_input_audio':
+        return this.defaultOpenAiChatModel;
+    }
+  }
+
+  private resolveUpstreamUrl(
+    provider: SynthesisProvider,
+    model: string,
+    overrideUrl?: string,
+    stream: boolean = false,
+  ): URL {
+    // Pin allowed hosts strictly to this provider so API keys can never be sent cross-provider.
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    const providerHosts = PROVIDER_PINNED_HOSTS[provider].filter((host) => configuredSet.has(host));
+
+    if (overrideUrl !== undefined) {
+      const validated = validateUpstreamUrl(overrideUrl, providerHosts);
+      if (validated.search !== '' || validated.hash !== '') {
+        throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+      }
+      // Prevent same-host confused-deputy path pivoting onto non-synthesis API routes.
+      const pathOk =
+        (provider === 'gemini' &&
+          /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
+        (provider === 'openai_transcriptions' && validated.pathname === '/v1/audio/transcriptions') ||
+        (provider === 'openai_chat_input_audio' && validated.pathname === '/v1/chat/completions');
+      if (!pathOk) {
+        throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+      }
+      return validated;
+    }
+    switch (provider) {
+      case 'gemini':
+        return validateUpstreamUrl(
+          stream
+            ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`
+            : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          providerHosts,
+        );
+      case 'openai_transcriptions':
+        return validateUpstreamUrl(
+          'https://api.openai.com/v1/audio/transcriptions',
+          providerHosts,
+        );
+      case 'openai_chat_input_audio':
+        return validateUpstreamUrl(
+          'https://api.openai.com/v1/chat/completions',
+          providerHosts,
+        );
+    }
+  }
+
+  private prepareRequest(input: SynthesisRequestInput, stream: boolean = false) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    if (!VALID_ACTIONS.has(input.action)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    if (!isValidEntityId(input.lectureId)) {
+      throw new CloudApiError(400, 'INVALID_LECTURE_ID');
+    }
+    const existingBlocks = validateExistingBlocks(input.existingBlocks);
+    const preferences = validatePreferences(input.preferences);
+
+    if (
+      (input.courseGlossary !== undefined && typeof input.courseGlossary !== 'string') ||
+      (input.transcriptHint !== undefined && typeof input.transcriptHint !== 'string') ||
+      (input.fullTranscript !== undefined && typeof input.fullTranscript !== 'string') ||
+      (input.question !== undefined && typeof input.question !== 'string') ||
+      (input.audioOggBase64 !== undefined && typeof input.audioOggBase64 !== 'string') ||
+      (input.audioWavBase64 !== undefined && typeof input.audioWavBase64 !== 'string')
+    ) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    if (input.action === 'ask' && (!input.question || input.question.trim().length === 0)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    const hasOgg = input.audioOggBase64 !== undefined && input.audioOggBase64.length > 0;
+    const hasWav = input.audioWavBase64 !== undefined && input.audioWavBase64.length > 0;
+    if (hasOgg && hasWav) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    const provider: SynthesisProvider = input.provider ?? 'gemini';
+    if (!VALID_PROVIDERS.has(provider)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    const model = input.model ?? this.resolveDefaultModel(provider);
+    if (!isValidModelId(model)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    // Validate SSRF allowlist BEFORE decoding audio or calling any external transport.
+    const upstreamUrl = this.resolveUpstreamUrl(provider, model, input.upstreamUrl, stream);
+
+    const lockedBlockIds = new Set<string>(
+      existingBlocks
+        .filter((block) => block.status === 'user_locked')
+        .map((block) => block.id),
+    );
+
+    let audioOggBytes: Uint8Array | null = null;
+    if (hasOgg) {
+      audioOggBytes = decodeBase64Strict(input.audioOggBase64!);
+      const magic = validateOggMagicBytes(audioOggBytes);
+      if (!magic.valid) {
+        throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
+      }
+    }
+
+    let audioWavBytes: Uint8Array | null = null;
+    if (hasWav) {
+      // Quick upper-bound check before allocating decoded array (~4/3 base64 ratio)
+      if (input.audioWavBase64!.length > Math.ceil((MAX_WAV_AUDIO_BYTES * 4) / 3) + 64) {
+        throw new CloudApiError(413, 'AUDIO_TOO_LARGE');
+      }
+      audioWavBytes = decodeBase64Strict(input.audioWavBase64!);
+      if (audioWavBytes.byteLength > MAX_WAV_AUDIO_BYTES) {
+        throw new CloudApiError(413, 'AUDIO_TOO_LARGE');
+      }
+      if (!hasRiffWaveHeader(audioWavBytes)) {
+        throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
+      }
+    }
+
+    const systemInstruction = buildSystemInstruction(
+      input.action,
+      [...lockedBlockIds],
+      input.courseGlossary,
+      preferences,
+    );
+
+    const { outline, blocksSinceHeading } = computeOutlineAndHeadingCadence(existingBlocks);
+
+    const contextPayload = {
+      action: input.action,
+      lectureId: input.lectureId,
+      question: input.question ?? null,
+      transcriptHint: input.transcriptHint ?? null,
+      fullTranscript: input.fullTranscript ?? null,
+      outline,
+      blocksSinceHeading,
+      existingBlocks: existingBlocks.map((b) => ({
+        id: b.id,
+        sortKey: b.sortKey,
+        type: b.type,
+        status: b.status,
+        readOnly: b.status === 'user_locked',
+        contentMd: b.contentMd,
+      })),
+    };
+
+    const audioBytes = audioOggBytes?.byteLength ?? audioWavBytes?.byteLength ?? 0;
+
+    return {
+      provider,
+      model,
+      upstreamUrl,
+      lockedBlockIds,
+      audioOggBytes,
+      audioWavBytes,
+      audioBytes,
+      systemInstruction,
+      contextPayload,
+    };
+  }
+
+  private finalizeResult(params: {
+    input: SynthesisRequestInput;
+    provider: SynthesisProvider;
+    model: string;
+    audioDeliveryMode: AudioDeliveryMode;
+    rawModelText: string;
+    lockedBlockIds: ReadonlySet<string>;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    latencyMs: number;
+    audioBytes: number;
+  }): SynthesisResult {
+    const parsed = extractJsonObject(params.rawModelText);
+    const { mutations, skippedLockedBlockIds, absorbedBlockIdMap } = sanitizeAiMutations(
+      parsed['mutations'],
+      params.lockedBlockIds,
+    );
+
+    const verbatimTranscript =
+      typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
+    const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
+    const citations = sanitizeCitations(parsed['citations'], absorbedBlockIdMap);
+
+    return {
+      action: params.input.action,
+      lectureId: params.input.lectureId,
+      provider: params.provider,
+      model: params.model,
+      audioDeliveryMode: params.audioDeliveryMode,
+      verbatimTranscript,
+      answerMd,
+      citations,
+      mutations,
+      skippedLockedBlockIds,
+      usage: {
+        inputTokens: params.inputTokens,
+        outputTokens: params.outputTokens,
+        totalTokens: params.totalTokens || params.inputTokens + params.outputTokens,
+        latencyMs: params.latencyMs,
+        audioBytes: params.audioBytes,
+      },
+    };
+  }
+
+  async synthesize(input: SynthesisRequestInput): Promise<SynthesisResult> {
+    const startedAt = this.clock();
+    const prep = this.prepareRequest(input, false);
+    const {
+      provider,
+      model,
+      upstreamUrl,
+      lockedBlockIds,
+      audioOggBytes,
+      audioWavBytes,
+      audioBytes,
+      systemInstruction,
+      contextPayload,
+    } = prep;
+
+    let audioDeliveryMode: AudioDeliveryMode = 'text_only';
+    let rawModelText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+
+    if (provider === 'gemini') {
+      const parts: Array<Record<string, unknown>> = [{ text: JSON.stringify(contextPayload) }];
+      if (audioOggBytes) {
+        // ADR-003: Gemini accepts canonical RFC 7845 audio/ogg directly (zero transcode CPU).
+        audioDeliveryMode = 'ogg_passthrough';
+        parts.push({
+          inline_data: {
+            mime_type: 'audio/ogg',
+            data: encodeBytesToBase64(audioOggBytes),
+          },
+        });
+      } else if (audioWavBytes) {
+        // Web browser PCM16 WAV routed natively to Gemini (zero transcode CPU).
+        audioDeliveryMode = 'wav_passthrough';
+        parts.push({
+          inline_data: {
+            mime_type: 'audio/wav',
+            data: encodeBytesToBase64(audioWavBytes),
+          },
+        });
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (this.geminiApiKey) {
+        headers['x-goog-api-key'] = this.geminiApiKey;
+      }
+
+      const response = await this.safeUpstreamFetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
+      });
+
+      const body = (await this.readBoundedUpstreamJson(response)) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
+      };
+      rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
+      outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+      totalTokens = safeNonNegInt(body.usageMetadata?.totalTokenCount);
+    } else if (provider === 'openai_transcriptions') {
+      const activeAudio = audioOggBytes ?? audioWavBytes;
+      if (!activeAudio) {
+        throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
+      }
+      const isWav = audioWavBytes !== null;
+      audioDeliveryMode = isWav ? 'wav_passthrough' : 'ogg_passthrough';
+      const form = new FormData();
+      const audioCopy = new Uint8Array(activeAudio.byteLength);
+      audioCopy.set(activeAudio);
+      form.append(
+        'file',
+        new Blob([audioCopy.buffer], { type: isWav ? 'audio/wav' : 'audio/ogg' }),
+        isWav ? 'lecture_chunk.wav' : 'lecture_chunk.ogg',
+      );
+      form.append('model', model);
+      if (input.courseGlossary) {
+        form.append('prompt', input.courseGlossary.slice(0, 500));
+      }
+
+      const headers: Record<string, string> = {};
+      if (this.openaiApiKey) {
+        headers['Authorization'] = `Bearer ${this.openaiApiKey}`;
+      }
+
+      const response = await this.safeUpstreamFetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: form,
+      });
+
+      const body = (await this.readBoundedUpstreamJson(response)) as {
+        text?: string;
+        mutations?: unknown;
+        usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+      };
+      inputTokens = safeNonNegInt(body.usage?.input_tokens);
+      outputTokens = safeNonNegInt(body.usage?.output_tokens);
+      totalTokens = safeNonNegInt(body.usage?.total_tokens);
+      if (typeof body.text === 'string' && body.mutations === undefined) {
+        rawModelText = JSON.stringify({
+          verbatimTranscript: body.text,
+          answerMd: null,
+          citations: [],
+          mutations: [],
+        });
+      } else {
+        rawModelText = JSON.stringify(body);
+      }
+    } else {
+      // provider === 'openai_chat_input_audio'
+      const userContent: Array<Record<string, unknown>> = [
+        { type: 'text', text: JSON.stringify(contextPayload) },
+      ];
+
+      if (audioWavBytes) {
+        audioDeliveryMode = 'wav_passthrough';
+        userContent.push({
+          type: 'input_audio',
+          input_audio: {
+            data: encodeBytesToBase64(audioWavBytes),
+            format: 'wav',
+          },
+        });
+      } else if (audioOggBytes) {
+        // ADR-003: OpenAI Chat Completions input_audio ONLY accepts wav/mp3 (rejects ogg).
+        // Transcode via injected adapter strictly on this route.
+        if (!this.oggToWavTranscoder) {
+          throw new CloudApiError(422, 'SYNTHESIS_AUDIO_UNSUPPORTED');
+        }
+        let wavBytes: Uint8Array;
+        try {
+          wavBytes = await this.oggToWavTranscoder(audioOggBytes);
+        } catch {
+          throw new CloudApiError(422, 'SYNTHESIS_AUDIO_UNSUPPORTED');
+        }
+        if (!hasRiffWaveHeader(wavBytes)) {
+          throw new CloudApiError(422, 'SYNTHESIS_AUDIO_UNSUPPORTED');
+        }
+        audioDeliveryMode = 'wav_transcode';
+        userContent.push({
+          type: 'input_audio',
+          input_audio: {
+            data: encodeBytesToBase64(wavBytes),
+            format: 'wav',
+          },
+        });
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (this.openaiApiKey) {
+        headers['Authorization'] = `Bearer ${this.openaiApiKey}`;
+      }
+
+      const response = await this.safeUpstreamFetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userContent },
+          ],
+          response_format: { type: 'json_object' },
+        }),
+      });
+
+      const body = (await this.readBoundedUpstreamJson(response)) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+      rawModelText = body.choices?.[0]?.message?.content ?? '{}';
+      inputTokens = safeNonNegInt(body.usage?.prompt_tokens);
+      outputTokens = safeNonNegInt(body.usage?.completion_tokens);
+      totalTokens = safeNonNegInt(body.usage?.total_tokens);
+    }
+
+    const latencyMs = Math.max(0, this.clock() - startedAt);
+    return this.finalizeResult({
+      input,
+      provider,
+      model,
+      audioDeliveryMode,
+      rawModelText,
+      lockedBlockIds,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      latencyMs,
+      audioBytes,
+    });
+  }
+
+  /**
+   * Streams synthesis as progressive Server-Sent Events (SSE).
+   * Streams Gemini `:streamGenerateContent?alt=sse` incrementally when upstream responds with
+   * `text/event-stream`, and gracefully handles JSON upstream responses while preserving 100%
+   * `user_locked` mutation exclusion and usage accounting.
+   */
+  async synthesizeStream(
+    input: SynthesisRequestInput,
+    onComplete?: (result: SynthesisResult) => Promise<void> | void,
+  ): Promise<Response> {
+    const startedAt = this.clock();
+    const prep = this.prepareRequest(input, input.provider === undefined || input.provider === 'gemini');
+
+    if (prep.provider !== 'gemini') {
+      const result = await this.synthesize(input);
+      if (onComplete) await onComplete(result);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(result), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const parts: Array<Record<string, unknown>> = [{ text: JSON.stringify(prep.contextPayload) }];
+    let audioDeliveryMode: AudioDeliveryMode = 'text_only';
+    if (prep.audioOggBytes) {
+      audioDeliveryMode = 'ogg_passthrough';
+      parts.push({
+        inline_data: {
+          mime_type: 'audio/ogg',
+          data: encodeBytesToBase64(prep.audioOggBytes),
+        },
+      });
+    } else if (prep.audioWavBytes) {
+      audioDeliveryMode = 'wav_passthrough';
+      parts.push({
+        inline_data: {
+          mime_type: 'audio/wav',
+          data: encodeBytesToBase64(prep.audioWavBytes),
+        },
+      });
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    };
+    if (this.geminiApiKey) {
+      headers['x-goog-api-key'] = this.geminiApiKey;
+    }
+
+    const upstreamResponse = await this.safeUpstreamFetch(prep.upstreamUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: prep.systemInstruction }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+    });
+
+    const contentType = (upstreamResponse.headers.get('content-type') ?? '').toLowerCase();
+    if (!contentType.includes('text/event-stream') || !upstreamResponse.body) {
+      const body = (await this.readBoundedUpstreamJson(upstreamResponse)) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
+      };
+      const rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const result = this.finalizeResult({
+        input,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode,
+        rawModelText,
+        lockedBlockIds: prep.lockedBlockIds,
+        inputTokens: safeNonNegInt(body.usageMetadata?.promptTokenCount),
+        outputTokens: safeNonNegInt(body.usageMetadata?.candidatesTokenCount),
+        totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount),
+        latencyMs: Math.max(0, this.clock() - startedAt),
+        audioBytes: prep.audioBytes,
+      });
+      if (onComplete) await onComplete(result);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(result), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const upstreamBody = upstreamResponse.body;
+
+    let cancelled = false;
+    let accountingRecorded = false;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let accumulatedText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+
+    const recordFinalUsage = async (): Promise<SynthesisResult> => {
+      // If the client disconnected before upstream sent usageMetadata, estimate output tokens conservatively.
+      const effectiveOutputTokens =
+        outputTokens > 0
+          ? outputTokens
+          : accumulatedText.length > 0
+            ? Math.max(1, Math.ceil(accumulatedText.length / 4))
+            : 0;
+      const effectiveTotalTokens =
+        totalTokens > 0 ? totalTokens : inputTokens + effectiveOutputTokens;
+
+      const result = this.finalizeResult({
+        input,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode,
+        rawModelText: accumulatedText || '{}',
+        lockedBlockIds: prep.lockedBlockIds,
+        inputTokens,
+        outputTokens: effectiveOutputTokens,
+        totalTokens: effectiveTotalTokens,
+        latencyMs: Math.max(0, this.clock() - startedAt),
+        audioBytes: prep.audioBytes,
+      });
+
+      if (!accountingRecorded) {
+        accountingRecorded = true;
+        if (onComplete) {
+          await onComplete(result);
+        }
+      }
+      return result;
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start: async (controller) => {
+        const enqueue = (frame: string) => {
+          if (cancelled) return;
+          try {
+            controller.enqueue(encoder.encode(frame));
+          } catch {
+            cancelled = true;
+          }
+        };
+        enqueue(
+          `event: status\ndata: ${JSON.stringify({ stage: 'streaming', model: prep.model, provider: prep.provider })}\n\n`,
+        );
+
+        let buffer = '';
+        let bytesRead = 0;
+
+        const processSseLine = (line: string) => {
+          if (!line.startsWith('data:')) return;
+          const jsonPayload = line.slice(5).trim();
+          if (!jsonPayload || jsonPayload === '[DONE]') return;
+          try {
+            const chunkObj = JSON.parse(jsonPayload) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              usageMetadata?: {
+                promptTokenCount?: number;
+                candidatesTokenCount?: number;
+                totalTokenCount?: number;
+              };
+            };
+            const piece = chunkObj.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+            if (piece) {
+              accumulatedText += piece;
+              enqueue(`event: delta\ndata: ${JSON.stringify({ text: piece })}\n\n`);
+            }
+            if (chunkObj.usageMetadata) {
+              inputTokens = safeNonNegInt(chunkObj.usageMetadata.promptTokenCount) || inputTokens;
+              outputTokens =
+                safeNonNegInt(chunkObj.usageMetadata.candidatesTokenCount) || outputTokens;
+              totalTokens = safeNonNegInt(chunkObj.usageMetadata.totalTokenCount) || totalTokens;
+            }
+          } catch {
+            // Ignore malformed partial SSE frames safely.
+          }
+        };
+
+        const reader = upstreamBody.getReader();
+        activeReader = reader;
+        try {
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done || cancelled) break;
+            if (!value) continue;
+            bytesRead += value.byteLength;
+            if (bytesRead > MAX_UPSTREAM_RESPONSE_BYTES) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              processSseLine(line);
+            }
+          }
+          if (!cancelled) {
+            buffer += decoder.decode();
+            if (buffer.trim().length > 0) {
+              for (const line of buffer.split(/\r?\n/)) {
+                processSseLine(line);
+              }
+            }
+          }
+        } catch {
+          // Swallow stream interruption after recording accumulated token accounting in finally.
+        } finally {
+          if (cancelled) {
+            await reader.cancel().catch(() => undefined);
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Reader may already be released on cancel.
+          }
+          activeReader = null;
+          const result = await recordFinalUsage();
+          if (!cancelled) {
+            enqueue(formatSynthesisSse(result));
+            try {
+              controller.close();
+            } catch {
+              // Controller may already be closed if client disconnected.
+            }
+          }
+        }
+      },
+      cancel: async () => {
+        cancelled = true;
+        if (activeReader) {
+          await activeReader.cancel().catch(() => undefined);
+        }
+        await recordFinalUsage();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  /**
+   * Executes a minimal, SSRF-hardened live probe against a configured model (used by Admin UI).
+   */
+  async testModel(
+    provider: SynthesisProvider,
+    model: string,
+    prompt: string = 'Reply with JSON {"ok":true}',
+  ): Promise<ProviderProbeResult> {
+    const startedAt = this.clock();
+    if (!isValidModelId(model)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    if (provider === 'gemini') {
+      if (!this.geminiApiKey || this.geminiApiKey.startsWith('REPLACE_WITH_')) {
+        return {
+          ok: false,
+          responseMs: 0,
+          providerStatus: 0,
+          summary: 'Gemini provider secret is not configured on this server.',
+        };
+      }
+      const url = this.resolveUpstreamUrl('gemini', model);
+      try {
+        const res = await this.fetchFn(url.toString(), {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': this.geminiApiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt.slice(0, 200) }] }],
+            generationConfig: { maxOutputTokens: 32 },
+          }),
+        });
+        const responseMs = Math.max(0, this.clock() - startedAt);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            responseMs,
+            providerStatus: res.status,
+            summary: `Upstream Gemini service returned status ${res.status}.`,
+          };
+        }
+        const body = (await this.readBoundedUpstreamJson(res)) as {
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            totalTokenCount?: number;
+          };
+        };
+        const inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
+        const outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+        return {
+          ok: true,
+          responseMs,
+          providerStatus: res.status,
+          summary: `Model ${model} responded normally.`,
+          sampleTokens: {
+            inputTokens,
+            outputTokens,
+            totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount) || inputTokens + outputTokens,
+          },
+        };
+      } catch {
+        return {
+          ok: false,
+          responseMs: Math.max(0, this.clock() - startedAt),
+          providerStatus: 502,
+          summary: 'Could not reach the Gemini service.',
+        };
+      }
+    }
+
+    // OpenAI providers
+    return this.probeGetEndpoint({
+      apiKey: this.openaiApiKey,
+      missingKeySummary: 'OpenAI provider secret is not configured on this server.',
+      host: 'api.openai.com',
+      url: `https://api.openai.com/v1/models/${encodeURIComponent(model)}`,
+      headers: { Authorization: `Bearer ${this.openaiApiKey ?? ''}` },
+      okSummary: `Model ${model} is reachable on OpenAI.`,
+      statusSummary: (status) => `OpenAI model check returned status ${status}.`,
+      networkErrorSummary: 'Could not reach the OpenAI service.',
+      startedAt,
+    });
+  }
+
+  /**
+   * Executes a read-only provider health check (used by `/v1/admin/system/providers/:id/health-check`).
+   */
+  async checkProviderHealth(providerId: 'gemini' | 'openai'): Promise<ProviderProbeResult> {
+    const startedAt = this.clock();
+    if (providerId === 'gemini') {
+      return this.probeGetEndpoint({
+        apiKey: this.geminiApiKey,
+        missingKeySummary: 'Gemini provider secret is not configured.',
+        host: 'generativelanguage.googleapis.com',
+        url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        headers: { 'x-goog-api-key': this.geminiApiKey ?? '' },
+        okSummary: 'Google Gemini service is healthy and authenticated.',
+        statusSummary: (status) => `Google Gemini returned status ${status}.`,
+        networkErrorSummary: 'Could not reach Google Gemini service.',
+        startedAt,
+      });
+    }
+    return this.probeGetEndpoint({
+      apiKey: this.openaiApiKey,
+      missingKeySummary: 'OpenAI provider secret is not configured.',
+      host: 'api.openai.com',
+      url: 'https://api.openai.com/v1/models',
+      headers: { Authorization: `Bearer ${this.openaiApiKey ?? ''}` },
+      okSummary: 'OpenAI service is healthy and authenticated.',
+      statusSummary: (status) => `OpenAI returned status ${status}.`,
+      networkErrorSummary: 'Could not reach OpenAI service.',
+      startedAt,
+    });
+  }
+
+  private async probeGetEndpoint(params: {
+    apiKey: string | undefined;
+    missingKeySummary: string;
+    host: string;
+    url: string;
+    headers: Record<string, string>;
+    okSummary: string;
+    statusSummary: (status: number) => string;
+    networkErrorSummary: string;
+    startedAt: number;
+  }): Promise<ProviderProbeResult> {
+    if (!params.apiKey || params.apiKey.startsWith('REPLACE_WITH_')) {
+      return { ok: false, responseMs: 0, providerStatus: 0, summary: params.missingKeySummary };
+    }
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    const hosts = [params.host].filter((h) => configuredSet.has(h));
+    const validatedUrl = validateUpstreamUrl(params.url, hosts);
+    try {
+      const res = await this.fetchFn(validatedUrl.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        headers: params.headers,
+      });
+      try {
+        return {
+          ok: res.ok,
+          responseMs: Math.max(0, this.clock() - params.startedAt),
+          providerStatus: res.status,
+          summary: res.ok ? params.okSummary : params.statusSummary(res.status),
+        };
+      } finally {
+        await res.body?.cancel().catch(() => undefined);
+      }
+    } catch {
+      return {
+        ok: false,
+        responseMs: Math.max(0, this.clock() - params.startedAt),
+        providerStatus: 502,
+        summary: params.networkErrorSummary,
+      };
+    }
+  }
+
+  private async readBoundedUpstreamJson(response: Response): Promise<Record<string, unknown>> {
+    const contentLength = response.headers.get('content-length');
+    if (contentLength !== null && /^\d+$/.test(contentLength.trim())) {
+      const declared = Number.parseInt(contentLength.trim(), 10);
+      if (!Number.isSafeInteger(declared) || declared > MAX_UPSTREAM_RESPONSE_BYTES) {
+        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+      }
+    }
+    if (!response.body) {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_UPSTREAM_RESPONSE_BYTES) {
+          await reader.cancel();
+          throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+        }
+        chunks.push(value);
+      }
+    } catch (err) {
+      if (err instanceof CloudApiError) throw err;
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    } finally {
+      reader.releaseLock();
+    }
+
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    let parsed: unknown;
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(combined);
+      parsed = JSON.parse(text);
+    } catch {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private async safeUpstreamFetch(url: URL, init: RequestInit): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(url.toString(), {
+        ...init,
+        redirect: 'error',
+      });
+    } catch {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    if (!response.ok) {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
+    return response;
+  }
+}

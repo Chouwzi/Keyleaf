@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
+import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import { TableBlockNode } from './extensions/TableBlockNode';
 import { VisualBlockNode } from './extensions/VisualBlockNode';
 import {
@@ -60,6 +61,34 @@ function mockClipboard(): { getCopied: () => string[] } {
   return { getCopied: () => copied };
 }
 
+async function renderAudioBookmark(
+  bookmark: NoteBlock,
+  onSeekAudio: (lectureId: string, positionMs: number) => void,
+): Promise<HTMLElement> {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(
+      <LivingEditor
+        lectureId="lec_1"
+        revision={1}
+        hydrateGeneration={1}
+        blocks={[bookmark]}
+        pendingPatch={null}
+        mode="live"
+        theme="light"
+        activePlaybackMs={null}
+        highlightedBlockId={null}
+        onSeekAudio={onSeekAudio}
+        onEditBlock={vi.fn()}
+      />,
+    );
+    await Promise.resolve();
+  });
+  return container;
+}
+
 afterEach(() => {
   if (root) {
     act(() => {
@@ -73,6 +102,30 @@ afterEach(() => {
   }
   document.body.innerHTML = '';
   vi.restoreAllMocks();
+});
+
+describe('AudioBookmarkNode', () => {
+  it('seeks to the missed chunk start and keeps the visible card text as its accessible name', async () => {
+    const onSeekAudio = vi.fn();
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-seek-start',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip · Retry failed',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+
+    await renderAudioBookmark(bookmark, onSeekAudio);
+
+    expect(AudioBookmarkNode.name).toBe('audioBookmark');
+    const cardButton = container!.querySelector('.vn-block-content button') as HTMLButtonElement;
+    expect(cardButton.textContent).toContain('Saved audio clip · Retry failed');
+    expect(cardButton.textContent).toContain('00:40');
+    expect(cardButton.hasAttribute('aria-label')).toBe(false);
+
+    act(() => cardButton.click());
+    expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 40_000);
+  });
 });
 
 describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & charts)', () => {

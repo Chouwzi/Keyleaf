@@ -15,6 +15,7 @@ export interface InstantSpeechPreviewOptions {
   sharedTrack: MediaStreamTrack | null;
   onInterimSpeech?: (text: string) => void;
   lang?: string;
+  initiallyPaused?: boolean;
 }
 
 interface SpeechRecognitionResultItemLike {
@@ -31,11 +32,11 @@ interface SpeechRecognitionLike {
   start(track?: MediaStreamTrack): void; stop(): void;
 }
 
-const WORKLET_PROCESSOR_NAME = 'voicenote-audio-16k-capture';
+const WORKLET_PROCESSOR_NAME = 'keyleaf-audio-16k-capture';
 const registeredContexts = new WeakSet<BaseAudioContext>();
 
 const WORKLET_PROCESSOR_SOURCE = [
-  'class VoiceNoteAudio16kCapture extends AudioWorkletProcessor {',
+  'class KeyleafAudio16kCapture extends AudioWorkletProcessor {',
   '  constructor() { super(); this.paused = false; this.stopped = false; this.staging = new Float32Array(512); this.fill = 0; this.srcPhase = 0; this.accum = 0; this.accumCount = 0;',
   '    this.port.onmessage = (ev) => { const msg = ev && ev.data; if (!msg || typeof msg !== "object") return;',
   '      if (msg.type === "pause") this.paused = Boolean(msg.paused);',
@@ -52,7 +53,7 @@ const WORKLET_PROCESSOR_SOURCE = [
   '      const a = ch[Math.min(idx, ch.length - 1)] || 0; const b = ch[Math.min(idx + 1, ch.length - 1)] ?? a;',
   '      this.staging[this.fill++] = a + (b - a) * frac; this.srcPhase += ratio; if (this.fill === 512) this.emitFull(); } this.srcPhase -= ch.length; }',
   '    return true; } }',
-  `registerProcessor('${WORKLET_PROCESSOR_NAME}', VoiceNoteAudio16kCapture);`,
+  `registerProcessor('${WORKLET_PROCESSOR_NAME}', KeyleafAudio16kCapture);`,
 ].join('\n');
 
 export async function attachAudioCaptureNode(
@@ -161,7 +162,7 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
   recognition.maxAlternatives = 1;
   recognition.lang = options.lang ?? 'vi-VN';
 
-  let paused = false; let stopped = false; let permanentlyDisabled = false;
+  let paused = Boolean(options.initiallyPaused); let stopped = false; let permanentlyDisabled = false;
   let running = false; let emptyRestarts = 0; let lastEmitted = '';
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -195,7 +196,7 @@ export function startInstantSpeechPreview(options: InstantSpeechPreviewOptions):
     restartTimer = setTimeout(tryStart, 600 * emptyRestarts);
   };
 
-  tryStart();
+  if (!paused) tryStart();
   return {
     pause() { paused = true; if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; } try { recognition.stop(); } catch { /* ignore */ } },
     resume() { if (!stopped && !permanentlyDisabled) { paused = false; tryStart(); } },

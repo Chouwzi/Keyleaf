@@ -4,13 +4,24 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, type Page } from '@playwright/test';
 import {
-  makeAudioStatus,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
+  makeEndpointConfig,
   makeLecture,
+  makeNotebookReset,
+  makePermissionStatus,
+  makeVaultReset,
+  type AppTheme,
+  type CaptureProjection,
+  type CaptureTelemetryPayload,
   type Course,
-  type HydrateStatePayload,
+  type EndpointConfig,
+  type HostCaptureState,
   type Lecture,
+  type NoteBlock,
+  type PermissionStatus,
+  type VaultStatus,
 } from '../fixtures/bridge/sample-envelopes';
 import { runGradleTask } from '../helpers/android-runner';
 import type { BridgeDriver } from '../helpers/bridge-driver';
@@ -224,46 +235,117 @@ export async function withTempDir<T>(fn: (tmpDir: string) => Promise<T>): Promis
   }
 }
 
+export interface HydrateActiveLectureOptions {
+  urlPath?: string;
+  courses?: Course[];
+  activeCourseId?: string | null;
+  lectures?: Lecture[];
+  activeLectureId?: string | null;
+  blocks?: NoteBlock[];
+  revision?: number;
+  generation?: number;
+  theme?: AppTheme;
+  endpoint?: Partial<EndpointConfig>;
+  hasApiKey?: boolean;
+  hasCfAccess?: boolean;
+  vaultStatus?: VaultStatus;
+  capture?: Partial<CaptureProjection>;
+  captureTelemetry?: Partial<CaptureTelemetryPayload>;
+  permissions?: PermissionStatus;
+}
+
 export async function hydrateActiveLecture(
   driver: BridgeDriver,
-  overrides: Partial<HydrateStatePayload> & { urlPath?: string } = {},
+  overrides: HydrateActiveLectureOptions = {},
 ): Promise<{
   course: Course;
   lecture: Lecture;
-  hydrate: ReturnType<typeof makeHydrateState>;
 }> {
-  const { urlPath, ...payloadOverrides } = overrides;
+  const {
+    urlPath,
+    courses: coursesOverride,
+    activeCourseId: activeCourseIdOverride,
+    lectures: lecturesOverride,
+    activeLectureId: activeLectureIdOverride,
+    blocks = [],
+    revision = 1,
+    generation = 1,
+    theme = 'light',
+    endpoint,
+    hasApiKey = true,
+    hasCfAccess = false,
+    vaultStatus = 'ok',
+    capture,
+    captureTelemetry,
+    permissions,
+  } = overrides;
+
   await driver.open(urlPath ?? '/');
-  await driver.waitForOutbound('Ready', 1_500).catch(() => null);
+  await driver.waitForIntent('notebook.ready', 1_500).catch(() => null);
 
-  const course = payloadOverrides.courses?.[0] ?? makeCourse();
-  const lecture =
-    payloadOverrides.lectures?.[0] ??
-    makeLecture({ courseId: course.id });
+  const course = coursesOverride?.[0] ?? makeCourse();
+  const lecture = lecturesOverride?.[0] ?? makeLecture({ courseId: course.id });
 
-  const defaultCaptureState =
+  const defaultCaptureState: HostCaptureState =
     lecture.status === 'RECORDING'
       ? 'RECORDING'
       : lecture.status === 'PAUSED'
         ? 'PAUSED'
         : 'IDLE';
+  const captureState = capture?.captureState ?? defaultCaptureState;
+  const captureLectureId =
+    capture?.lectureId !== undefined
+      ? capture.lectureId
+      : captureState === 'IDLE'
+        ? null
+        : lecture.id;
 
-  const hydrate = makeHydrateState({
-    courses: [course],
-    activeCourseId: course.id,
-    lectures: [lecture],
-    activeLectureId: lecture.id,
-    blocks: [],
-    revision: 1,
-    audioStatus: makeAudioStatus({
-      lectureId: lecture.id,
-      captureState: defaultCaptureState,
+  await driver.injectFrames([
+    makeVaultReset(
+      {
+        theme,
+        endpoint: makeEndpointConfig(endpoint),
+        hasApiKey,
+        hasCfAccess,
+        vaultStatus,
+      },
+      { generation },
+    ),
+    makeCaptureReset(
+      {
+        lectureId: captureLectureId,
+        captureState,
+        pendingChunks: 0,
+        isSilenced: false,
+        permissions: permissions ?? makePermissionStatus(),
+        ...capture,
+      },
+      { generation },
+    ),
+    makeCaptureTelemetry({
+      lectureId: captureLectureId,
+      captureState,
+      elapsedMs: captureState === 'IDLE' ? 0 : 15_000,
+      rmsDb: captureState === 'RECORDING' ? -18.5 : -60,
+      pendingChunks: capture?.pendingChunks ?? 0,
+      isSilenced: capture?.isSilenced ?? false,
+      ...captureTelemetry,
     }),
-    ...payloadOverrides,
-  });
+    makeNotebookReset(
+      {
+        courses: coursesOverride ?? [course],
+        activeCourseId: activeCourseIdOverride !== undefined ? activeCourseIdOverride : course.id,
+        lectures: lecturesOverride ?? [lecture],
+        activeLectureId:
+          activeLectureIdOverride !== undefined ? activeLectureIdOverride : lecture.id,
+        blocks,
+        revision,
+      },
+      { generation },
+    ),
+  ]);
 
-  await driver.injectEnvelope(hydrate);
-  return { course, lecture, hydrate };
+  return { course, lecture };
 }
 
 export async function findScrollableSelector(page: Page): Promise<string> {

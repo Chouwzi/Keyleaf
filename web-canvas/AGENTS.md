@@ -1,8 +1,8 @@
 ---
-description: Scoped Agent Rules for web-canvas (React 19, TipTap 3, Vite 8, Bun, Vitest)
+description: Scoped Agent Rules for Keyleaf web-canvas (React 19, TipTap 3, Vite 8, Bun, Vitest)
 ---
 
-# `web-canvas/` — Agent Guide
+# Keyleaf `web-canvas/` — Agent Guide
 
 Read root `AGENTS.md` first. These rules apply to every change inside `web-canvas/`.
 
@@ -17,21 +17,21 @@ Read root `AGENTS.md` first. These rules apply to every change inside `web-canva
 ## Architecture Boundaries
 - `src/bridge-client/`: Transport, mock adapter, native Android bridge, and `live-browser/` PC live pipeline.
 - `src/living-editor/`: TipTap/ProseMirror editor, extensions, math/code/visual renderers, scroll anchor, diff motion.
-- `src/ui-primitives/`: Reusable accessible primitives (`CustomSlider`, `Icon`, etc.).
-- `src/workspace-views/`: Page-level workspace shell, sidebar, studio rail, Q&A assistant, settings dialog.
-- `src/shared/`: Neutral document/visual formatting, GFM table parsing, highlight vocabulary, and capture preference schemas shared cleanly across layers.
-- `src/styles/`: Design tokens (`tokens.css`) and editor styles (`editor.css`).
+- `src/ui-primitives/`: Reusable accessible primitives (`CustomSlider`, `Icon`, `KeyleafLogo`, etc.).
+- `src/workspace-views/`: Page-level workspace shell, top course strip, studio rail, Q&A assistant, settings dialog.
+- `src/shared/`: Neutral document/visual formatting, GFM table parsing, fractional indexing, highlight vocabulary, and viewport helpers shared cleanly across layers.
+- `src/styles/`: Runtime design tokens (`tokens.css`, documented in `docs/design/DESIGN.md`) and editor styles (`editor.css`).
 
 ## Hard Invariants (CI-Enforced)
-1. **Wire Contract:** `src/bridge-client/types.ts` mirrors Kotlin DTOs in `android-app/core-model/`. Do not modify its schema unless explicitly asked and paired with Android updates.
-2. **UX Audit (`src/workspace-views/uxAudit.test.ts`):**
+1. **Wire Contract:** `src/bridge-client/types.ts` mirrors Kotlin DTOs in `android-app/core-model/`. Do not modify its schema unless explicitly asked and paired with Android updates and `contracts/` parity checks.
+2. **UX Audit (`src/workspace-views/uxAudit.test.ts` + `contracts/lexicon/ux-rules.json`):**
+   - Scans `src/workspace-views/`, `src/living-editor/`, `src/ui-primitives/`, `src/shared/`, `src/App.tsx`, and `web-canvas/index.html`.
    - Zero emojis anywhere in UI components/copy.
    - Zero native `<select>`, `<input type="checkbox">`, `<input type="range">`, or `window.alert/confirm/prompt`.
-   - Zero banned internal engineering jargon in visible UI labels (`VAD`, `Silero`, `TipTap`, `ProseMirror`, `NodeView`, `System Prompt`, `Context Window`, `Latency`, `Base URL`, `API Key`, etc.).
-   - Keep `@media (prefers-reduced-motion: reduce)` intact for every animation.
-3. **Architectural Seam Gates (`src/bridge-client/live-browser/liveStreamCoverage.test.ts`):**
-   - Enforces ADR-001 import-direction and behavioral seam gates instead of artificial file line ceilings.
-   - `src/bridge-client/` never imports from `living-editor/` or `workspace-views/`; `src/workspace-views/` production files never import from `bridge-client/live-browser/`; `src/shared/` stays neutral.
-   - Keep deepened domain modules (Live Note Synthesis, Browser Audio & Media, Neutral Document/Visual Formatting) cohesive with explicit preference passing and test behavior across their interfaces.
-4. **Hot-File Discipline:** Keep edits to `src/workspace-views/WorkspaceShell.tsx`, `src/styles/tokens.css`, and `src/styles/editor.css` minimal and additive to avoid colliding with teammates.
+   - Zero banned internal engineering jargon in visible UI labels (`VAD`, `Silero`, `TipTap`, `ProseMirror`, `NodeView`, `System Prompt`, `Context Window`, `Latency`, `Base URL`, `API Key`, `JSON`, etc.).
+   - Keep `@media (prefers-reduced-motion: reduce)` intact for every animation and keep compact prose/inputs `>= 16px` (`web-canvas/e2e/webkit-guardrails.spec.ts`).
+3. **Architectural Seam Gates (`src/bridge-client/live-browser/liveStreamCoverage.test.ts`, ADR-001):**
+   - Enforces import-direction and behavioral seam gates (`docs/adr/ADR-001-replace-line-ceilings-with-seam-gates.md`) instead of artificial file line ceilings.
+   - `src/bridge-client/` never imports `living-editor/` or `workspace-views/`; `src/workspace-views/` never imports `bridge-client/live-browser/` internals; `src/living-editor/` never imports `live-browser/` or `workspace-views/`; `src/ui-primitives/` and `src/shared/` stay neutral.
+4. **Hot-File Discipline & Version Sync:** Keep edits to `src/workspace-views/WorkspaceShell.tsx`, `src/styles/tokens.css`, and `src/styles/editor.css` minimal and additive. Never hand-edit `web-canvas/package.json` `version`; use `node scripts/bump-version.mjs <X.Y.Z>`.
 5. **Zero Unrequested Runtime Dependencies:** Prefer pure TypeScript modules and existing deps (`react`, `@tiptap/*`, `katex`, `shiki`, `tailwindcss`).

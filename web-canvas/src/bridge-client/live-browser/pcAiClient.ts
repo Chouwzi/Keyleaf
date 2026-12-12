@@ -3,6 +3,122 @@ import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 import { withThinkingEffort } from './pcThinkingOptions';
 
+export type PcAiErrorKind =
+  | 'config'
+  | 'auth'
+  | 'not_found'
+  | 'bad_request'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'server_overloaded'
+  | 'timeout'
+  | 'empty_response'
+  | 'network';
+
+export interface PcAiErrorOptions {
+  status?: number | null;
+  retryable?: boolean;
+  retryAfterMs?: number | null;
+  cause?: unknown;
+}
+
+export class PcAiError extends Error {
+  readonly kind: PcAiErrorKind;
+  readonly status: number | null;
+  readonly retryable: boolean;
+  readonly retryAfterMs: number | null;
+
+  constructor(kind: PcAiErrorKind, message: string, options: PcAiErrorOptions = {}) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'PcAiError';
+    this.kind = kind;
+    this.status = options.status ?? null;
+    this.retryable =
+      options.retryable ??
+      (kind === 'rate_limited' ||
+        kind === 'server_overloaded' ||
+        kind === 'timeout' ||
+        kind === 'empty_response' ||
+        kind === 'network');
+    this.retryAfterMs =
+      typeof options.retryAfterMs === 'number' &&
+      Number.isFinite(options.retryAfterMs) &&
+      options.retryAfterMs > 0
+        ? Math.ceil(options.retryAfterMs)
+        : null;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export function isPcAiError(err: unknown): err is PcAiError {
+  return err instanceof PcAiError;
+}
+
+export interface PcAiTimeouts {
+  health: { headerMs: number; totalMs: number };
+  live: { headerMs: number; idleMs: number; totalMs: number };
+  consolidate: { headerMs: number; idleMs: number; totalMs: number };
+  ask: { headerMs: number; idleMs: number; totalMs: number };
+}
+
+export type PcAiTimeoutsOverrides = {
+  health?: Partial<PcAiTimeouts['health']>;
+  live?: Partial<PcAiTimeouts['live']>;
+  consolidate?: Partial<PcAiTimeouts['consolidate']>;
+  ask?: Partial<PcAiTimeouts['ask']>;
+};
+
+export const DEFAULT_PC_AI_TIMEOUTS: PcAiTimeouts = {
+  health: { headerMs: 15_000, totalMs: 20_000 },
+  live: { headerMs: 25_000, idleMs: 20_000, totalMs: 45_000 },
+  consolidate: { headerMs: 45_000, idleMs: 30_000, totalMs: 120_000 },
+  ask: { headerMs: 30_000, idleMs: 25_000, totalMs: 90_000 },
+};
+
+const REASONING_REJECT_RE =
+  /reasoning_effort|thinking_(?:level|budget|config)|(?:does not support|not supported|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|unsupported|disabled|invalid)/i;
+
+const EXPLICIT_EFFORT_SUFFIX_RE = /-(?:none|minimal|low|medium|high|xhigh)$/i;
+const STREAM_REJECT_RE = /\b(?:stream(?:ing)?|sse)\b/i;
+const SSE_FALLBACK_SNIFF_RE = /^[ \t]*\uFEFF?data:[ \t]*(\{|\[|\[DONE\])/m;
+const MAX_AI_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_AI_RESPONSE_CHARS = 4 * 1024 * 1024;
+const MAX_UNSUPPORTED_REASONING_MODELS = 64;
+const CANONICAL_NETWORK_ERROR = 'Could not reach server. Check the server address or Wi-Fi.';
+
+const GRPC_STATUS_TO_HTTP: Record<string, number> = {
+  UNAUTHENTICATED: 401,
+  PERMISSION_DENIED: 403,
+  NOT_FOUND: 404,
+  INVALID_ARGUMENT: 400,
+  RESOURCE_EXHAUSTED: 429,
+  UNAVAILABLE: 503,
+  DEADLINE_EXCEEDED: 504,
+  INTERNAL: 500,
+};
+
+const STRING_ERROR_CODE_TO_HTTP: Record<string, number> = {
+  invalid_api_key: 401,
+  authentication_error: 401,
+  unauthenticated: 401,
+  unauthorized: 401,
+  permission_denied: 403,
+  forbidden: 403,
+  access_denied: 403,
+  model_not_found: 404,
+  not_found: 404,
+  invalid_request_error: 400,
+  invalid_argument: 400,
+  bad_request: 400,
+  insufficient_quota: 429,
+  rate_limit_exceeded: 429,
+  rate_limit_error: 429,
+  resource_exhausted: 429,
+  timeout: 504,
+  request_timeout: 504,
+  deadline_exceeded: 504,
+};
+
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes).toString('base64');
@@ -16,39 +132,383 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
-  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) return null;
-  let target = trimmed;
-  if (!target.endsWith('/chat/completions')) {
-    target = target.endsWith('/v1beta/openai')
-      ? `${target}/chat/completions`
-      : target.endsWith('/v1')
-      ? `${target}/chat/completions`
-      : `${target}/v1/chat/completions`;
+function stripTrailingChar(value: string, charCode: number): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
+    end -= 1;
   }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
   try {
-    const parsed = new URL(target);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed.toString();
+    parsed = new URL(trimmed);
   } catch {
     return null;
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+
+  const lowerHost = parsed.hostname.toLowerCase();
+  const normalizedHost = stripTrailingChar(lowerHost, 0x2e);
+  if (!normalizedHost) return null;
+  if (normalizedHost !== lowerHost) {
+    parsed.hostname = normalizedHost;
+  }
+  if (normalizedHost === 'generativelanguage.googleapis.com' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const cleanPath = stripTrailingChar(parsed.pathname, 0x2f);
+  if (cleanPath.endsWith('/chat/completions')) {
+    parsed.pathname = cleanPath;
+  } else if (
+    normalizedHost === 'generativelanguage.googleapis.com' &&
+    (cleanPath === '' || /^\/v\d+(?:beta\d*|alpha\d*)?$/i.test(cleanPath))
+  ) {
+    parsed.pathname = '/v1beta/openai/chat/completions';
+  } else if (/\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(cleanPath)) {
+    parsed.pathname = `${cleanPath}/chat/completions`;
+  } else {
+    parsed.pathname = `${cleanPath}/v1/chat/completions`;
+  }
+  return parsed.toString();
 }
 
-function mapStatusToPlainError(status: number): string {
-  if (status === 401) return 'Invalid access key.';
-  if (status === 403) return 'Access denied. Check your access key.';
-  if (status === 404) return 'Selected note mode was not found on the server.';
-  if (status === 429) return 'Server is busy right now. Please try again shortly.';
-  if (status >= 500) return 'Server had a temporary problem. Please try again.';
-  return 'Server returned an unexpected response.';
+function isGoogleOpenAiUrl(targetUrl: string): boolean {
+  try {
+    return (
+      stripTrailingChar(new URL(targetUrl).hostname.toLowerCase(), 0x2e) ===
+      'generativelanguage.googleapis.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function reasoningCacheKey(targetUrl: string, model: string): string {
+  try {
+    return `${new URL(targetUrl).origin}::${model.trim()}`;
+  } catch {
+    return `${targetUrl}::${model.trim()}`;
+  }
+}
+
+function parseDurationStringMs(raw: string): number | null {
+  const match = raw.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)$/i);
+  if (!match) return null;
+  const value = Number.parseFloat(match[1]!);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const unit = match[2]!.toLowerCase();
+  const ms = unit === 'ms' ? value : value * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.ceil(ms);
+}
+
+function unwrapErrorPayload(payload: unknown): {
+  root: Record<string, unknown> | null;
+  errObj: Record<string, unknown> | null;
+  rawText: string;
+} {
+  let parsed: unknown = payload;
+  let rawText = '';
+  if (typeof payload === 'string') {
+    rawText = payload;
+    const trimmed = payload.replace(/^\uFEFF/, '').trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = null;
+      }
+    } else {
+      parsed = null;
+    }
+  }
+  const unwrapped = Array.isArray(parsed) ? parsed[0] : parsed;
+  const root =
+    unwrapped && typeof unwrapped === 'object' ? (unwrapped as Record<string, unknown>) : null;
+  const errObj =
+    root && root.error && typeof root.error === 'object'
+      ? (root.error as Record<string, unknown>)
+      : root;
+  return { root, errObj, rawText };
+}
+
+export function parseRetryAfterMs(
+  retryAfterHeader: string | null | undefined,
+  errorPayload?: unknown,
+  nowMs: number = Date.now(),
+): number | null {
+  const effectiveNowMs = typeof errorPayload === 'number' ? errorPayload : nowMs;
+  const effectivePayload = typeof errorPayload === 'number' ? undefined : errorPayload;
+
+  if (typeof retryAfterHeader === 'string' && retryAfterHeader.trim().length > 0) {
+    const trimmed = retryAfterHeader.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const secs = Number.parseFloat(trimmed);
+      const ms = secs * 1000;
+      if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms);
+    } else {
+      const durMs = parseDurationStringMs(trimmed);
+      if (durMs !== null) return durMs;
+      const dateMs = Date.parse(trimmed);
+      if (Number.isFinite(dateMs)) {
+        const diff = dateMs - effectiveNowMs;
+        if (Number.isFinite(diff) && diff > 0) return Math.ceil(diff);
+      }
+    }
+  }
+
+  if (effectivePayload !== undefined && effectivePayload !== null) {
+    const { root, errObj, rawText } = unwrapErrorPayload(effectivePayload);
+    const details = Array.isArray(errObj?.details)
+      ? errObj.details
+      : Array.isArray(root?.details)
+        ? root.details
+        : [];
+    for (const entry of details) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const typeStr = typeof rec['@type'] === 'string' ? rec['@type'] : '';
+      if (
+        (typeStr.includes('RetryInfo') || typeof rec.retryDelay === 'string') &&
+        typeof rec.retryDelay === 'string'
+      ) {
+        const ms = parseDurationStringMs(rec.retryDelay);
+        if (ms !== null) return ms;
+      }
+    }
+
+    const message =
+      typeof errObj?.message === 'string'
+        ? errObj.message
+        : typeof root?.error === 'string'
+          ? root.error
+          : rawText;
+    if (message) {
+      const msgMatch = message.match(
+        /retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)/i,
+      );
+      if (msgMatch) {
+        const val = Number.parseFloat(msgMatch[1]!);
+        if (Number.isFinite(val) && val > 0) {
+          const unit = msgMatch[2]!.toLowerCase();
+          const ms = unit === 'ms' ? val : val * 1000;
+          if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function isQuotaExhaustedError(
+  errObj: Record<string, unknown> | null,
+  root: Record<string, unknown> | null,
+  errMessage: string,
+): boolean {
+  const details = Array.isArray(errObj?.details)
+    ? errObj.details
+    : Array.isArray(root?.details)
+      ? root.details
+      : [];
+
+  for (const entry of details) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const typeStr = typeof rec['@type'] === 'string' ? rec['@type'] : '';
+    const violations = Array.isArray(rec.violations) ? rec.violations : [];
+    if (typeStr.includes('QuotaFailure') || violations.length > 0) {
+      for (const violation of violations) {
+        if (!violation || typeof violation !== 'object') continue;
+        const v = violation as Record<string, unknown>;
+        if (typeof v.quotaId === 'string' && /PerDay|Daily/i.test(v.quotaId)) return true;
+        if (v.quotaValue === '0' || v.quotaValue === 0) return true;
+        if (v.limit === '0' || v.limit === 0) return true;
+        if (
+          typeof v.description === 'string' &&
+          /\blimit:\s*0\b|\bper\s*day\b|daily\s+(?:limit|quota)/i.test(v.description)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  const errCode = typeof errObj?.code === 'string' ? errObj.code.toLowerCase() : '';
+  const errType = typeof errObj?.type === 'string' ? errObj.type.toLowerCase() : '';
+  if (errCode === 'insufficient_quota' || errType === 'insufficient_quota') return true;
+  if (/\blimit:\s*0\b|\bper\s*day\b|daily\s+(?:limit|quota)|insufficient_quota/i.test(errMessage)) {
+    return true;
+  }
+  return false;
+}
+
+export function classifyHttpErrorPayload(
+  status: number,
+  bodyTextOrJson?: string | unknown,
+  retryAfterHeader?: string | null,
+): PcAiError {
+  const { root, errObj, rawText } = unwrapErrorPayload(bodyTextOrJson);
+
+  let effectiveStatus = status;
+  const shouldInferEmbeddedStatus =
+    !Number.isFinite(effectiveStatus) ||
+    effectiveStatus === 0 ||
+    (effectiveStatus >= 200 && effectiveStatus < 300);
+  if (shouldInferEmbeddedStatus) {
+    if (
+      typeof errObj?.code === 'number' &&
+      Number.isInteger(errObj.code) &&
+      errObj.code >= 400 &&
+      errObj.code < 600
+    ) {
+      effectiveStatus = errObj.code;
+    } else if (typeof errObj?.status === 'string') {
+      const grpcKey = errObj.status.toUpperCase();
+      if (Object.hasOwn(GRPC_STATUS_TO_HTTP, grpcKey)) {
+        effectiveStatus = GRPC_STATUS_TO_HTTP[grpcKey]!;
+      }
+    }
+    if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
+      if (typeof errObj?.code === 'string') {
+        const codeKey = errObj.code.trim().toLowerCase();
+        if (Object.hasOwn(STRING_ERROR_CODE_TO_HTTP, codeKey)) {
+          effectiveStatus = STRING_ERROR_CODE_TO_HTTP[codeKey]!;
+        }
+      }
+    }
+    if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
+      if (typeof errObj?.type === 'string') {
+        const typeKey = errObj.type.trim().toLowerCase();
+        if (Object.hasOwn(STRING_ERROR_CODE_TO_HTTP, typeKey)) {
+          effectiveStatus = STRING_ERROR_CODE_TO_HTTP[typeKey]!;
+        }
+      }
+    }
+    if (!Number.isFinite(effectiveStatus) || effectiveStatus < 400) {
+      effectiveStatus = 500;
+    }
+  }
+
+  const errMessage =
+    typeof errObj?.message === 'string'
+      ? errObj.message
+      : typeof root?.error === 'string'
+        ? root.error
+        : rawText;
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader, bodyTextOrJson);
+
+  if (effectiveStatus === 401) {
+    return new PcAiError('auth', 'Invalid access key.', {
+      status: 401,
+      retryable: false,
+    });
+  }
+  if (effectiveStatus === 403) {
+    return new PcAiError('auth', 'Access denied. Check your access key.', {
+      status: 403,
+      retryable: false,
+    });
+  }
+  if (effectiveStatus === 404) {
+    return new PcAiError('not_found', 'Selected note mode was not found on the server.', {
+      status: 404,
+      retryable: false,
+    });
+  }
+  if (effectiveStatus === 400) {
+    return new PcAiError('bad_request', 'Server returned an unexpected response.', {
+      status: 400,
+      retryable: false,
+    });
+  }
+  if (effectiveStatus === 429) {
+    if (isQuotaExhaustedError(errObj, root, errMessage)) {
+      return new PcAiError(
+        'quota_exhausted',
+        'Usage limit reached for this note mode. Switch modes or try again later.',
+        {
+          status: 429,
+          retryable: false,
+          retryAfterMs,
+        },
+      );
+    }
+    return new PcAiError('rate_limited', 'Server is busy right now. Please try again shortly.', {
+      status: 429,
+      retryable: true,
+      retryAfterMs,
+    });
+  }
+  if (effectiveStatus === 504) {
+    return new PcAiError('timeout', 'Server took too long to respond.', {
+      status: 504,
+      retryable: true,
+      retryAfterMs,
+    });
+  }
+  if (effectiveStatus >= 500) {
+    return new PcAiError('server_overloaded', 'Server had a temporary problem. Please try again.', {
+      status: effectiveStatus,
+      retryable: true,
+      retryAfterMs,
+    });
+  }
+  return new PcAiError('bad_request', 'Server returned an unexpected response.', {
+    status: effectiveStatus,
+    retryable: false,
+    retryAfterMs,
+  });
+}
+
+function isThoughtContentPart(part: Record<string, unknown>): boolean {
+  if (part.thought === true) return true;
+  if (typeof part.type === 'string') {
+    const partType = part.type.toLowerCase();
+    if (partType === 'thinking' || partType === 'reasoning' || partType === 'thought') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractMessageContentText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     return content
+      .map((p) => {
+        if (!p || typeof p !== 'object') return '';
+        const part = p as Record<string, unknown>;
+        if (isThoughtContentPart(part)) return '';
+        return typeof part.text === 'string' ? part.text : '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+function extractThoughtContentText(content: unknown): string {
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((p) => {
+      if (!p || typeof p !== 'object') return '';
+      const part = p as Record<string, unknown>;
+      if (!isThoughtContentPart(part)) return '';
+      return typeof part.text === 'string' ? part.text : '';
+    })
+    .join('');
+}
+
+function extractRawText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
       .map((p) =>
         p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string'
           ? (p as { text: string }).text
@@ -110,57 +570,440 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  if (isPcAiError(err)) return err.kind === 'timeout';
+  if (err && typeof err === 'object') {
+    const name = (err as { name?: unknown }).name;
+    if (name === 'AbortError' || name === 'TimeoutError') return true;
+  }
+  return false;
+}
+
+function createTimeoutError(cause?: unknown): PcAiError {
+  return new PcAiError('timeout', 'Server took too long to respond.', {
+    retryable: true,
+    cause,
+  });
+}
+
+function createResponseTooLargeError(): PcAiError {
+  return new PcAiError('bad_request', 'Server returned an unexpected response.', {
+    retryable: false,
+  });
+}
+
+function cancelResponseBody(response: Response | null | undefined): void {
+  const body = response?.body;
+  if (!body || body.locked || typeof body.cancel !== 'function') return;
+  const invoke = body.cancel as (this: ReadableStream<Uint8Array>) => unknown;
+  let pending: unknown;
+  try {
+    pending = invoke.call(body);
+  } catch {
+    return;
+  }
+  if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
+    void Promise.resolve(pending).catch(() => {});
+  }
+}
+
+function createRequestBudget(totalMs: number): {
+  t0: number;
+  deadlineAt: number;
+  controller: AbortController;
+  clear: () => void;
+} {
+  const t0 = performance.now();
+  const deadlineAt = Date.now() + totalMs;
+  const controller = new AbortController();
+  const totalTimer =
+    Number.isFinite(totalMs) && totalMs > 0
+      ? setTimeout(() => {
+          controller.abort(createTimeoutError());
+        }, totalMs)
+      : null;
+  if (totalTimer === null) {
+    controller.abort(createTimeoutError());
+  }
+  return {
+    t0,
+    deadlineAt,
+    controller,
+    clear: () => {
+      if (totalTimer !== null) clearTimeout(totalTimer);
+    },
+  };
+}
+
+function raceWithTimer<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => void,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    onTimeout();
+    void promise.then(
+      (val) => {
+        onLateResolve?.(val);
+      },
+      () => {},
+    );
+    return Promise.reject(createTimeoutError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      onTimeout();
+      reject(createTimeoutError());
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        if (settled) {
+          onLateResolve?.(val);
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function matchesAsciiTagAt(text: string, pos: number, lowerTag: string): boolean {
+  if (pos + lowerTag.length > text.length) return false;
+  for (let i = 0; i < lowerTag.length; i += 1) {
+    const code = text.charCodeAt(pos + i);
+    const lowered = code >= 65 && code <= 90 ? code + 32 : code;
+    if (lowered !== lowerTag.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function findAsciiTag(text: string, lowerTag: string, fromIndex: number): number {
+  let idx = text.indexOf('<', fromIndex);
+  while (idx !== -1) {
+    if (matchesAsciiTagAt(text, idx, lowerTag)) return idx;
+    idx = text.indexOf('<', idx + 1);
+  }
+  return -1;
+}
+
+function trailingAsciiTagPrefixLen(text: string, lowerTag: string): number {
+  const maxCheck = Math.min(text.length, lowerTag.length - 1);
+  for (let len = maxCheck; len >= 1; len -= 1) {
+    const start = text.length - len;
+    let matched = true;
+    for (let i = 0; i < len; i += 1) {
+      const code = text.charCodeAt(start + i);
+      const lowered = code >= 65 && code <= 90 ? code + 32 : code;
+      if (lowered !== lowerTag.charCodeAt(i)) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return len;
+  }
+  return 0;
+}
+
+function createIncrementalThinkFilter(): {
+  push: (piece: string) => { visible: string; inThink: boolean };
+} {
+  let inThink = false;
+  let pending = '';
+  let visible = '';
+
+  return {
+    push(piece: string): { visible: string; inThink: boolean } {
+      pending += piece;
+      while (pending.length > 0) {
+        if (!inThink) {
+          const openIdx = findAsciiTag(pending, '<think>', 0);
+          if (openIdx !== -1) {
+            visible += pending.slice(0, openIdx);
+            pending = pending.slice(openIdx + 7);
+            inThink = true;
+            continue;
+          }
+          const keep = trailingAsciiTagPrefixLen(pending, '<think>');
+          if (keep < pending.length) {
+            visible += pending.slice(0, pending.length - keep);
+            pending = keep > 0 ? pending.slice(pending.length - keep) : '';
+          }
+          break;
+        }
+        const closeIdx = findAsciiTag(pending, '</think>', 0);
+        if (closeIdx !== -1) {
+          pending = pending.slice(closeIdx + 8);
+          inThink = false;
+          continue;
+        }
+        if (pending.length > 7) {
+          pending = pending.slice(pending.length - 7);
+        }
+        break;
+      }
+      return { visible, inThink };
+    },
+  };
+}
+
+function stripCompletedThinkBlocks(input: string): {
+  stripped: string;
+  hasUnclosedThink: boolean;
+} {
+  let cursor = 0;
+  let out = '';
+  while (cursor < input.length) {
+    const openIdx = findAsciiTag(input, '<think>', cursor);
+    if (openIdx === -1) {
+      return {
+        stripped: cursor === 0 ? input : out + input.slice(cursor),
+        hasUnclosedThink: false,
+      };
+    }
+    out += input.slice(cursor, openIdx);
+    const closeIdx = findAsciiTag(input, '</think>', openIdx + 7);
+    if (closeIdx === -1) {
+      return { stripped: out + input.slice(openIdx), hasUnclosedThink: true };
+    }
+    cursor = closeIdx + 8;
+  }
+  return { stripped: out, hasUnclosedThink: false };
+}
+
+function hasBalancedJsonStructure(raw: string): boolean {
+  const withoutBom = raw.replace(/^\uFEFF/, '');
+  const { stripped, hasUnclosedThink } = stripCompletedThinkBlocks(withoutBom);
+  if (hasUnclosedThink) return false;
+
+  let text = stripped.trim();
+  if (text.startsWith('```')) {
+    const firstNewline = text.indexOf('\n');
+    if (firstNewline === -1) return false;
+    text = text.slice(firstNewline + 1).trim();
+    let end = text.length;
+    let ticks = 0;
+    while (end > 0 && ticks < 3 && text.charCodeAt(end - 1) === 0x60) {
+      end -= 1;
+      ticks += 1;
+    }
+    if (ticks > 0) {
+      text = text.slice(0, end).trimEnd();
+    }
+  }
+
+  if (text.length === 0) return false;
+  const firstChar = text.charCodeAt(0);
+  if (firstChar !== 0x7b && firstChar !== 0x5b) return false; // '{' or '['
+
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  let rootClosed = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (inString) {
+      if (escaped) {
+        // Consumes any single escaped char, including unescaped LaTeX like \theta or \frac
+        escaped = false;
+      } else if (code === 0x5c) {
+        // '\'
+        escaped = true;
+      } else if (code === 0x22) {
+        // '"'
+        inString = false;
+      }
+      continue;
+    }
+
+    if (rootClosed) {
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) continue;
+      return false;
+    }
+
+    if (code === 0x22) {
+      inString = true;
+    } else if (code === 0x7b) {
+      stack.push(0x7d); // expect '}'
+    } else if (code === 0x5b) {
+      stack.push(0x5d); // expect ']'
+    } else if (code === 0x7d || code === 0x5d) {
+      if (stack.length === 0 || stack.pop() !== code) return false;
+      if (stack.length === 0) rootClosed = true;
+    }
+  }
+
+  return rootClosed && !inString && !escaped && stack.length === 0;
+}
+
+function rangeHasNonWhitespace(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c <= 0x20) continue;
+    if (c < 0x7f) return true;
+    if (/\S/.test(text[i]!)) return true;
+  }
+  return false;
+}
+
+function skipHorizontalWsAndBom(line: string): number {
+  let i = 0;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0xfeff) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function hasDataPrefix(line: string): boolean {
+  return line.startsWith('data:', skipHorizontalWsAndBom(line));
+}
+
+function isTrailingDoneLine(line: string): boolean {
+  let i = skipHorizontalWsAndBom(line);
+  if (!line.startsWith('data:', i)) return false;
+  i += 5;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 0x20 || c === 0x09) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (!line.startsWith('[DONE]', i)) return false;
+  i += 6;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0x0d) {
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isEmptyOrTrivialResponse(rawContent: string, useResponseFormat: boolean): boolean {
+  const trimmed = rawContent.trim();
+  if (!trimmed) return true;
+  if (useResponseFormat && /^\{\s*\}$/.test(trimmed)) return true;
+  return false;
+}
+
+function assertCompleteSseContent(state: SseStreamState, useResponseFormat: boolean): void {
+  if (isEmptyOrTrivialResponse(state.accumulated, useResponseFormat)) {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
+  }
+  if (
+    useResponseFormat &&
+    !state.sawDone &&
+    !state.finishReason &&
+    !hasBalancedJsonStructure(state.accumulated)
+  ) {
+    throw new PcAiError('network', CANONICAL_NETWORK_ERROR, {
+      retryable: true,
+    });
+  }
+}
+
 interface SseStreamState {
   accumulated: string;
   lastVerbatim: string;
   verbatimClosed: boolean;
   thinkingChars: number;
+  sawDone: boolean;
+  finishReason: string | null;
   onPartialVerbatim?: (text: string) => void;
   onReasoningChunk?: (text: string, totalThinkingChars: number) => void;
   onContentChunk?: (piece: string, accumulated: string) => void;
 }
 
 interface StreamingRequestOptions {
+  model: string;
   useResponseFormat?: boolean;
+  timeouts: { headerMs: number; idleMs: number; totalMs: number };
   onPartialVerbatim?: (text: string) => void;
   onReasoningChunk?: (text: string, totalThinkingChars: number) => void;
   onContentChunk?: (piece: string, accumulated: string) => void;
 }
 
-function processSseDataLine(rawLine: string, state: SseStreamState): void {
-  const trimmed = rawLine.trim();
-  if (!trimmed || !trimmed.startsWith('data:')) return;
+function processSseDataLine(rawLine: string, state: SseStreamState): boolean {
+  const trimmed = rawLine.replace(/^\uFEFF/, '').trim();
+  if (!trimmed || !trimmed.startsWith('data:')) return false;
   const payloadStr = trimmed.slice(5).trim();
-  if (!payloadStr || payloadStr === '[DONE]') return;
-
-  let chunkJson: Record<string, unknown>;
-  try {
-    chunkJson = JSON.parse(payloadStr) as Record<string, unknown>;
-  } catch {
-    return;
+  if (!payloadStr) return false;
+  if (payloadStr === '[DONE]') {
+    state.sawDone = true;
+    return true;
   }
 
-  if (chunkJson.error && !state.accumulated) {
-    throw new Error('Server had a temporary problem. Please try again.');
+  let parsedChunk: unknown;
+  try {
+    parsedChunk = JSON.parse(payloadStr);
+  } catch {
+    return false;
+  }
+
+  const chunkJson = (Array.isArray(parsedChunk) ? parsedChunk[0] : parsedChunk) as Record<
+    string,
+    unknown
+  > | null;
+  if (!chunkJson || typeof chunkJson !== 'object') return false;
+
+  if (chunkJson.error) {
+    throw classifyHttpErrorPayload(0, parsedChunk, null);
   }
 
   const choices = Array.isArray(chunkJson.choices) ? chunkJson.choices : [];
   const first = (choices[0] ?? null) as Record<string, unknown> | null;
+  if (typeof first?.finish_reason === 'string' && first.finish_reason) {
+    state.finishReason = first.finish_reason;
+  }
   const delta = (first?.delta ?? first?.message ?? null) as Record<string, unknown> | null;
+
+  let sawActivity = false;
 
   // Track reasoning tokens strictly for streaming progress without ever appending them to rawContent
   const reasoningPiece =
-    extractMessageContentText(delta?.reasoning_content) ||
-    extractMessageContentText(delta?.thinking) ||
-    extractMessageContentText(delta?.reasoning);
+    extractRawText(delta?.reasoning_content) ||
+    extractRawText(delta?.thinking) ||
+    extractRawText(delta?.reasoning) ||
+    extractThoughtContentText(delta?.content);
   if (reasoningPiece) {
+    sawActivity = true;
+    if (state.thinkingChars + reasoningPiece.length > MAX_AI_RESPONSE_CHARS) {
+      throw createResponseTooLargeError();
+    }
     state.thinkingChars += reasoningPiece.length;
     state.onReasoningChunk?.(reasoningPiece, state.thinkingChars);
   }
 
   const piece = extractMessageContentText(delta?.content);
-  if (!piece) return;
+  if (!piece) return sawActivity;
 
+  sawActivity = true;
+  if (state.accumulated.length + piece.length > MAX_AI_RESPONSE_CHARS) {
+    throw createResponseTooLargeError();
+  }
   state.accumulated += piece;
   state.onContentChunk?.(piece, state.accumulated);
   if (state.onPartialVerbatim && !state.verbatimClosed) {
@@ -171,21 +1014,35 @@ function processSseDataLine(rawLine: string, state: SseStreamState): void {
     }
     if (v.complete) state.verbatimClosed = true;
   }
+  return sawActivity;
 }
 
-function parseJsonCompletionBody(rawText: string): string {
-  let parsed: Record<string, unknown>;
+function parseJsonCompletionBody(rawText: string, useResponseFormat = false): string {
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText) as Record<string, unknown>;
+    parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
   } catch {
-    throw new Error('Server returned an unexpected response.');
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
   }
-  const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+  const root = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown> | null;
+  if (!root || typeof root !== 'object') {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
+  }
+  if (root.error) {
+    throw classifyHttpErrorPayload(0, parsed, null);
+  }
+  const choices = Array.isArray(root.choices) ? root.choices : [];
   const first = (choices[0] ?? null) as Record<string, unknown> | null;
   const msg = (first?.message ?? null) as Record<string, unknown> | null;
   const rawContent = extractMessageContentText(msg?.content);
-  if (!rawContent.trim()) {
-    throw new Error('Server returned an unexpected response.');
+  if (isEmptyOrTrivialResponse(rawContent, useResponseFormat)) {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
   }
   return rawContent;
 }
@@ -215,9 +1072,36 @@ export interface PcAiClientLike {
 
 export class PcAiClient implements PcAiClientLike {
   private readonly fetchImpl: typeof fetch;
+  private readonly timeouts: PcAiTimeouts;
+  private readonly unsupportedReasoningModels = new Set<string>();
 
-  constructor(options: { fetchImpl?: typeof fetch } = {}) {
+  constructor(options: { fetchImpl?: typeof fetch; timeouts?: PcAiTimeoutsOverrides } = {}) {
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
+    this.timeouts = {
+      health: { ...DEFAULT_PC_AI_TIMEOUTS.health, ...options.timeouts?.health },
+      live: { ...DEFAULT_PC_AI_TIMEOUTS.live, ...options.timeouts?.live },
+      consolidate: { ...DEFAULT_PC_AI_TIMEOUTS.consolidate, ...options.timeouts?.consolidate },
+      ask: { ...DEFAULT_PC_AI_TIMEOUTS.ask, ...options.timeouts?.ask },
+    };
+  }
+
+  private shouldAttachLowReasoningEffort(targetUrl: string, model: string): boolean {
+    if (!isGoogleOpenAiUrl(targetUrl)) return false;
+    const trimmedModel = model.trim();
+    if (!trimmedModel || EXPLICIT_EFFORT_SUFFIX_RE.test(trimmedModel)) return false;
+    return !this.unsupportedReasoningModels.has(reasoningCacheKey(targetUrl, trimmedModel));
+  }
+
+  private rememberUnsupportedReasoningModel(targetUrl: string, model: string): void {
+    const key = reasoningCacheKey(targetUrl, model);
+    if (this.unsupportedReasoningModels.has(key)) return;
+    if (this.unsupportedReasoningModels.size >= MAX_UNSUPPORTED_REASONING_MODELS) {
+      const oldest = this.unsupportedReasoningModels.values().next().value;
+      if (oldest !== undefined) {
+        this.unsupportedReasoningModels.delete(oldest);
+      }
+    }
+    this.unsupportedReasoningModels.add(key);
   }
 
   private async sendViaProxyOrDirect(
@@ -225,6 +1109,7 @@ export class PcAiClient implements PcAiClientLike {
     settings: AppSettings,
     payload: Record<string, unknown>,
     acceptStream: boolean,
+    signal: AbortSignal,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -241,7 +1126,7 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     const requestPayload = withThinkingEffort(settings, payload);
-    const fetchRequest = async (bodyPayload: Record<string, unknown>) => {
+    const fetchRequest = async (bodyPayload: Record<string, unknown>): Promise<Response> => {
       const bodyStr = JSON.stringify(bodyPayload);
       if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
         let proxyRes: Response | null = null;
@@ -250,146 +1135,422 @@ export class PcAiClient implements PcAiClientLike {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
+            signal,
           });
-        } catch {
+        } catch (err) {
+          if (signal.aborted) throw err;
           proxyRes = null;
         }
-        if (proxyRes && (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-voicenote-proxy') === '1') ) {
+        if (signal.aborted) {
+          cancelResponseBody(proxyRes);
+          throw createTimeoutError();
+        }
+        if (
+          proxyRes &&
+          (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
+        ) {
           return proxyRes;
         }
+        cancelResponseBody(proxyRes);
       }
-      return this.fetchImpl(targetUrl, { method: 'POST', headers, body: bodyStr });
+
+      if (signal.aborted) {
+        throw createTimeoutError();
+      }
+
+      return this.fetchImpl(targetUrl, {
+        method: 'POST',
+        headers,
+        body: bodyStr,
+        signal,
+      });
     };
+
     const response = await fetchRequest(requestPayload);
     const extraBody = isRecord(requestPayload.extra_body) ? requestPayload.extra_body : null;
     const google = extraBody && isRecord(extraBody.google) ? extraBody.google : null;
     const hasThinkingOptions =
       Object.prototype.hasOwnProperty.call(requestPayload, 'reasoning_effort') ||
       Boolean(google && isRecord(google.thinking_config));
-    if ((response.status === 400 || response.status === 422) && hasThinkingOptions) {
+    // Develop already retries a 400 after stripping response_format and stream,
+    // so only a 422 still means "this model rejects the thinking options".
+    if (response.status === 422 && hasThinkingOptions) {
+      cancelResponseBody(response);
       return fetchRequest(withoutThinkingOptions(requestPayload));
     }
     return response;
   }
 
+  private async sendWithHeaderTimeout(
+    targetUrl: string,
+    settings: AppSettings,
+    payload: Record<string, unknown>,
+    acceptStream: boolean,
+    controller: AbortController,
+    headerMs: number,
+    deadlineAt: number,
+  ): Promise<Response> {
+    const remaining = deadlineAt - Date.now();
+    const waitMs = Math.min(headerMs, remaining);
+    try {
+      return await raceWithTimer(
+        this.sendViaProxyOrDirect(targetUrl, settings, payload, acceptStream, controller.signal),
+        waitMs,
+        () => controller.abort(createTimeoutError()),
+        (lateRes) => cancelResponseBody(lateRes),
+      );
+    } catch (err) {
+      if (isPcAiError(err)) throw err;
+      if (controller.signal.aborted || isAbortLikeError(err)) {
+        throw createTimeoutError(err);
+      }
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
+    }
+  }
+
+  private async readBodyTextWithTimeout(
+    res: Response,
+    controller: AbortController,
+    deadlineAt: number,
+  ): Promise<string> {
+    try {
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let totalBytes = 0;
+        let text = '';
+        let doneReading = false;
+        try {
+          while (true) {
+            const { value, done } = await raceWithTimer(
+              reader.read(),
+              deadlineAt - Date.now(),
+              () => controller.abort(createTimeoutError()),
+            );
+            if (done) {
+              doneReading = true;
+              text += decoder.decode();
+              if (text.length > MAX_AI_RESPONSE_CHARS) {
+                throw createResponseTooLargeError();
+              }
+              break;
+            }
+            if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > MAX_AI_RESPONSE_BYTES) {
+                throw createResponseTooLargeError();
+              }
+              text += decoder.decode(value, { stream: true });
+              if (text.length > MAX_AI_RESPONSE_CHARS) {
+                throw createResponseTooLargeError();
+              }
+            }
+          }
+          return text;
+        } finally {
+          if (!doneReading) {
+            void reader.cancel().catch(() => {});
+          }
+        }
+      }
+
+      const text = await raceWithTimer(res.text(), deadlineAt - Date.now(), () =>
+        controller.abort(createTimeoutError()),
+      );
+      if (text.length > MAX_AI_RESPONSE_CHARS) {
+        throw createResponseTooLargeError();
+      }
+      return text;
+    } catch (err) {
+      if (isPcAiError(err)) throw err;
+      if (controller.signal.aborted || isAbortLikeError(err)) {
+        throw createTimeoutError(err);
+      }
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
+    }
+  }
+
   private async executeWithFormatFallback(
     targetUrl: string,
     settings: AppSettings,
-    buildPayload: (withJsonFormat: boolean) => Record<string, unknown>,
+    model: string,
+    buildPayload: (withJsonFormat: boolean, withReasoning: boolean) => Record<string, unknown>,
+    options: { useResponseFormat?: boolean; timeouts: { headerMs: number; totalMs: number } },
   ): Promise<{ rawContent: string; latencyMs: number }> {
-    const t0 = performance.now();
-    let res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(true), false);
-    let bodyText = await res.text();
-    if (res.status === 400 && /response_format/i.test(bodyText)) {
-      res = await this.sendViaProxyOrDirect(targetUrl, settings, buildPayload(false), false);
-      bodyText = await res.text();
+    const budget = createRequestBudget(options.timeouts.totalMs);
+    const { t0, deadlineAt, controller } = budget;
+
+    try {
+      let withFormat = options.useResponseFormat ?? false;
+      let withReasoning = this.shouldAttachLowReasoningEffort(targetUrl, model);
+      let res = await this.sendWithHeaderTimeout(
+        targetUrl,
+        settings,
+        buildPayload(withFormat, withReasoning),
+        false,
+        controller,
+        options.timeouts.headerMs,
+        deadlineAt,
+      );
+      let bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+
+      for (let attempt = 0; attempt < 2 && res.status === 400; attempt += 1) {
+        const rejectFormat = withFormat && /response_format/i.test(bodyText);
+        const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(bodyText);
+        if (!rejectFormat && !rejectReasoning) break;
+        if (rejectFormat) withFormat = false;
+        if (rejectReasoning) {
+          this.rememberUnsupportedReasoningModel(targetUrl, model);
+          withReasoning = false;
+        }
+        res = await this.sendWithHeaderTimeout(
+          targetUrl,
+          settings,
+          buildPayload(withFormat, withReasoning),
+          false,
+          controller,
+          options.timeouts.headerMs,
+          deadlineAt,
+        );
+        bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+      }
+
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      if (res.status < 200 || res.status >= 300) {
+        throw classifyHttpErrorPayload(res.status, bodyText, res.headers?.get?.('retry-after'));
+      }
+      return {
+        rawContent: parseJsonCompletionBody(bodyText, options.useResponseFormat ?? false),
+        latencyMs,
+      };
+    } finally {
+      budget.clear();
     }
-    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(mapStatusToPlainError(res.status));
-    }
-    return { rawContent: parseJsonCompletionBody(bodyText), latencyMs };
   }
 
   private async executeStreamingWithFallback(
     targetUrl: string,
     settings: AppSettings,
-    buildPayload: (withJsonFormat: boolean, withStream: boolean) => Record<string, unknown>,
-    options: StreamingRequestOptions = {},
+    buildPayload: (
+      withJsonFormat: boolean,
+      withStream: boolean,
+      withReasoning: boolean,
+    ) => Record<string, unknown>,
+    options: StreamingRequestOptions,
   ): Promise<{ rawContent: string; latencyMs: number }> {
-    const t0 = performance.now();
-    let withFormat = options.useResponseFormat ?? true;
-    let withStream = true;
-    let res = await this.sendViaProxyOrDirect(
-      targetUrl,
-      settings,
-      buildPayload(withFormat, withStream),
-      true,
-    );
+    const budget = createRequestBudget(options.timeouts.totalMs);
+    const { t0, deadlineAt, controller } = budget;
 
-    if (res.status === 400) {
-      const errText = await res.text();
-      const rejectFormat = withFormat && /response_format/i.test(errText);
-      const rejectStream = withStream && /stream|sse/i.test(errText);
-      if (rejectFormat || rejectStream) {
-        if (rejectFormat) withFormat = false;
-        if (rejectStream) withStream = false;
-        res = await this.sendViaProxyOrDirect(
+    const useResponseFormat = options.useResponseFormat ?? true;
+
+    try {
+      let withFormat = useResponseFormat;
+      let withStream = true;
+      let withReasoning = this.shouldAttachLowReasoningEffort(targetUrl, options.model);
+
+      let res = await this.sendWithHeaderTimeout(
+        targetUrl,
+        settings,
+        buildPayload(withFormat, withStream, withReasoning),
+        withStream,
+        controller,
+        options.timeouts.headerMs,
+        deadlineAt,
+      );
+
+      let lastErrText: string | null = null;
+      let strippedAnyCapability = false;
+
+      for (let attempt = 0; attempt < 3 && res.status === 400; attempt += 1) {
+        lastErrText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+        const rejectFormat = withFormat && /response_format/i.test(lastErrText);
+        const rejectStream = withStream && STREAM_REJECT_RE.test(lastErrText);
+        const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(lastErrText);
+
+        if (rejectFormat || rejectStream || rejectReasoning) {
+          strippedAnyCapability = true;
+          if (rejectFormat) withFormat = false;
+          if (rejectStream) withStream = false;
+          if (rejectReasoning) {
+            this.rememberUnsupportedReasoningModel(targetUrl, options.model);
+            withReasoning = false;
+          }
+        } else if (strippedAnyCapability && (withFormat || withStream || withReasoning)) {
+          withFormat = false;
+          withStream = false;
+          withReasoning = false;
+        } else {
+          break;
+        }
+
+        res = await this.sendWithHeaderTimeout(
           targetUrl,
           settings,
-          buildPayload(withFormat, withStream),
+          buildPayload(withFormat, withStream, withReasoning),
           withStream,
+          controller,
+          options.timeouts.headerMs,
+          deadlineAt,
         );
-        if (res.status === 400 && (withFormat || withStream)) {
-          res = await this.sendViaProxyOrDirect(
-            targetUrl,
-            settings,
-            buildPayload(false, false),
-            false,
-          );
-        }
+        lastErrText = null;
       }
-    }
 
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(mapStatusToPlainError(res.status));
-    }
-
-    const contentType = res.headers?.get?.('content-type') ?? '';
-    const state: SseStreamState = {
-      accumulated: '',
-      lastVerbatim: '',
-      verbatimClosed: false,
-      thinkingChars: 0,
-      onPartialVerbatim: options.onPartialVerbatim,
-      onReasoningChunk: options.onReasoningChunk,
-      onContentChunk: options.onContentChunk,
-    };
-
-    if (
-      /text\/event-stream/i.test(contentType) &&
-      res.body &&
-      typeof res.body.getReader === 'function'
-    ) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let lineBuf = '';
-      while (true) {
-        const { value, done } = await reader.read();
-        lineBuf += done ? decoder.decode() : decoder.decode(value, { stream: true });
-        const lines = lineBuf.split(/\r?\n/);
-        lineBuf = done ? '' : (lines.pop() ?? '');
-        for (const line of lines) {
-          processSseDataLine(line, state);
-        }
-        if (done) break;
+      if (res.status < 200 || res.status >= 300) {
+        const errText =
+          lastErrText ?? (await this.readBodyTextWithTimeout(res, controller, deadlineAt));
+        throw classifyHttpErrorPayload(res.status, errText, res.headers?.get?.('retry-after'));
       }
+
+      const contentType = res.headers?.get?.('content-type') ?? '';
+      const state: SseStreamState = {
+        accumulated: '',
+        lastVerbatim: '',
+        verbatimClosed: false,
+        thinkingChars: 0,
+        sawDone: false,
+        finishReason: null,
+        onPartialVerbatim: options.onPartialVerbatim,
+        onReasoningChunk: options.onReasoningChunk,
+        onContentChunk: options.onContentChunk,
+      };
+
+      if (
+        /text\/event-stream/i.test(contentType) &&
+        res.body &&
+        typeof res.body.getReader === 'function'
+      ) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let lineBuf = '';
+        let scanFrom = 0;
+        let totalBytes = 0;
+        let streamDone = false;
+        let lastActivityAt = Date.now();
+        try {
+          while (true) {
+            const now = Date.now();
+            const waitMs = Math.min(lastActivityAt + options.timeouts.idleMs - now, deadlineAt - now);
+            let readResult: ReadableStreamReadResult<Uint8Array>;
+            try {
+              readResult = await raceWithTimer(reader.read(), waitMs, () => {
+                controller.abort(createTimeoutError());
+              });
+            } catch (err) {
+              if (isPcAiError(err)) throw err;
+              if (controller.signal.aborted || isAbortLikeError(err)) {
+                throw createTimeoutError(err);
+              }
+              throw new PcAiError('network', CANONICAL_NETWORK_ERROR, {
+                retryable: true,
+                cause: err,
+              });
+            }
+            const { value, done } = readResult;
+            if (done) {
+              streamDone = true;
+            } else if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > MAX_AI_RESPONSE_BYTES) {
+                throw createResponseTooLargeError();
+              }
+            }
+            const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true });
+            const prevLineBufLen = lineBuf.length;
+            if (decoded.length > 0) {
+              if (lineBuf.length + decoded.length > MAX_AI_RESPONSE_CHARS) {
+                throw createResponseTooLargeError();
+              }
+              lineBuf += decoded;
+            }
+
+            let lineStart = 0;
+            let searchStart = scanFrom;
+            let chunkHadActivity = false;
+            while (true) {
+              const nlIdx = lineBuf.indexOf('\n', searchStart);
+              if (nlIdx === -1) break;
+              const lineEnd =
+                nlIdx > lineStart && lineBuf.charCodeAt(nlIdx - 1) === 0x0d ? nlIdx - 1 : nlIdx;
+              if (processSseDataLine(lineBuf.slice(lineStart, lineEnd), state)) {
+                chunkHadActivity = true;
+              }
+              lineStart = nlIdx + 1;
+              searchStart = lineStart;
+              if (state.sawDone) break;
+            }
+
+            let tailGainedNonWs = false;
+            if (!state.sawDone) {
+              if (done) {
+                if (lineStart < lineBuf.length) {
+                  const lastEnd =
+                    lineBuf.charCodeAt(lineBuf.length - 1) === 0x0d
+                      ? lineBuf.length - 1
+                      : lineBuf.length;
+                  if (processSseDataLine(lineBuf.slice(lineStart, lastEnd), state)) {
+                    chunkHadActivity = true;
+                  }
+                }
+                lineBuf = '';
+                scanFrom = 0;
+              } else {
+                const newPartStart = Math.max(lineStart, prevLineBufLen);
+                tailGainedNonWs = rangeHasNonWhitespace(lineBuf, newPartStart, lineBuf.length);
+                if (lineStart > 0) {
+                  lineBuf = lineBuf.slice(lineStart);
+                }
+                scanFrom = lineBuf.length;
+                if (tailGainedNonWs && isTrailingDoneLine(lineBuf)) {
+                  state.sawDone = true;
+                  chunkHadActivity = true;
+                  lineBuf = '';
+                  scanFrom = 0;
+                }
+              }
+            }
+
+            if (chunkHadActivity || (!done && tailGainedNonWs && hasDataPrefix(lineBuf))) {
+              lastActivityAt = Date.now();
+            }
+            if (done || state.sawDone) break;
+          }
+        } finally {
+          if (!streamDone) {
+            void reader.cancel().catch(() => {});
+          }
+        }
+        const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+        assertCompleteSseContent(state, useResponseFormat);
+        return { rawContent: state.accumulated, latencyMs };
+      }
+
+      const rawText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-      if (!state.accumulated.trim()) {
-        throw new Error('Server returned an unexpected response.');
+      if (/text\/event-stream/i.test(contentType) || SSE_FALLBACK_SNIFF_RE.test(rawText)) {
+        let lineStart = 0;
+        while (lineStart <= rawText.length) {
+          const nlIdx = rawText.indexOf('\n', lineStart);
+          const rawEnd = nlIdx === -1 ? rawText.length : nlIdx;
+          const lineEnd =
+            rawEnd > lineStart && rawText.charCodeAt(rawEnd - 1) === 0x0d ? rawEnd - 1 : rawEnd;
+          processSseDataLine(rawText.slice(lineStart, lineEnd), state);
+          if (state.sawDone || nlIdx === -1) break;
+          lineStart = nlIdx + 1;
+        }
+        assertCompleteSseContent(state, useResponseFormat);
+        return { rawContent: state.accumulated, latencyMs };
       }
-      return { rawContent: state.accumulated, latencyMs };
-    }
 
-    const rawText = await res.text();
-    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-    if (/text\/event-stream/i.test(contentType) || /^\s*data:\s*(\{|\[DONE\])/m.test(rawText)) {
-      for (const line of rawText.split(/\r?\n/)) {
-        processSseDataLine(line, state);
+      const rawContent = parseJsonCompletionBody(rawText, useResponseFormat);
+      options.onContentChunk?.(rawContent, rawContent);
+      if (options.onPartialVerbatim) {
+        const v = extractStreamingVerbatimHeard(rawContent);
+        if (v.text.trim().length > 0) options.onPartialVerbatim(v.text);
       }
-      if (!state.accumulated.trim()) {
-        throw new Error('Server returned an unexpected response.');
-      }
-      return { rawContent: state.accumulated, latencyMs };
+      return { rawContent, latencyMs };
+    } finally {
+      budget.clear();
     }
-
-    const rawContent = parseJsonCompletionBody(rawText);
-    options.onContentChunk?.(rawContent, rawContent);
-    if (options.onPartialVerbatim) {
-      const v = extractStreamingVerbatimHeard(rawContent);
-      if (v.text.trim().length > 0) options.onPartialVerbatim(v.text);
-    }
-    return { rawContent, latencyMs };
   }
 
   async testConnection(settings: AppSettings): Promise<TestConnectionResultPayload> {
@@ -404,19 +1565,26 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     try {
+      // A health probe must not be reshaped by the user's thinking preference.
       const healthSettings = { ...settings, thinkingEffortMode: 'model-default' as const };
-      const result = await this.executeWithFormatFallback(url, healthSettings, () => ({
+      const result = await this.executeWithFormatFallback(
+        url,
+        healthSettings,
         model,
-        messages: [{ role: 'user', content: 'Reply with only the word OK' }],
-      }));
+        (_withFormat, withReasoning) => ({
+          model,
+          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          messages: [{ role: 'user', content: 'Reply with only the word OK' }],
+        }),
+        { useResponseFormat: false, timeouts: this.timeouts.health },
+      );
       return { ok: true, latencyMs: result.latencyMs, model, error: null };
     } catch (err) {
-      const msg =
-        err instanceof Error &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('Load failed')
-          ? err.message
-          : 'Could not reach server. Make sure your AI service is running.';
+      const msg = isPcAiError(err)
+        ? err.message
+        : isAbortLikeError(err)
+          ? 'Server took too long to respond.'
+          : CANONICAL_NETWORK_ERROR;
       return {
         ok: false,
         latencyMs: Math.max(1, Math.round(performance.now() - t0)),
@@ -434,9 +1602,13 @@ export class PcAiClient implements PcAiClientLike {
     onPartialVerbatim?: (text: string) => void,
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
-    if (!url) throw new Error('Enter a valid server address.');
+    if (!url) {
+      throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
+    }
     const model = settings.liveModel.trim();
-    if (!model) throw new Error('Enter a fast note mode name.');
+    if (!model) {
+      throw new PcAiError('config', 'Enter a fast note mode name.', { retryable: false });
+    }
     if (isEmptyOrHeaderOnlyWav(wavBytes)) {
       throw new Error('Recorded audio clip was empty.');
     }
@@ -445,11 +1617,12 @@ export class PcAiClient implements PcAiClientLike {
     return this.executeStreamingWithFallback(
       url,
       settings,
-      (withFormat, withStream) => ({
+      (withFormat, withStream, withReasoning) => ({
         model,
         temperature: 0.2,
         ...(withStream ? { stream: true } : {}),
         ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        ...(withReasoning ? { reasoning_effort: 'low' } : {}),
         messages: [
           { role: 'system', content: systemPrompt },
           {
@@ -468,7 +1641,9 @@ export class PcAiClient implements PcAiClientLike {
         ],
       }),
       {
+        model,
         useResponseFormat: true,
+        timeouts: this.timeouts.live,
         onPartialVerbatim,
       },
     );
@@ -482,28 +1657,35 @@ export class PcAiClient implements PcAiClientLike {
     onStreamEvent?: (ev: ConsolidateStreamEvent) => void,
   ): Promise<{ rawContent: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
-    if (!url) throw new Error('Enter a valid server address.');
+    if (!url) {
+      throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
+    }
     const baseModel = settings.consolidatorModel.trim() || settings.liveModel.trim();
     const primary = modelOverride?.primary?.trim() || baseModel;
     const fallback = modelOverride?.fallback?.trim() || baseModel;
-    if (!primary) throw new Error('Enter a deep summary mode name.');
+    if (!primary) {
+      throw new PcAiError('config', 'Enter a deep summary mode name.', { retryable: false });
+    }
 
     const runWithModel = (chosenModel: string) =>
       this.executeStreamingWithFallback(
         url,
         settings,
-        (withFormat, withStream) => ({
+        (withFormat, withStream, withReasoning) => ({
           model: chosenModel,
           temperature: 0.2,
           ...(withStream ? { stream: true } : {}),
           ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: draftsJson },
           ],
         }),
         {
+          model: chosenModel,
           useResponseFormat: true,
+          timeouts: this.timeouts.consolidate,
           onReasoningChunk: onStreamEvent
             ? (_piece, totalThinkingChars) => {
                 onStreamEvent({ phase: 'thinking', chars: totalThinkingChars });
@@ -520,9 +1702,22 @@ export class PcAiClient implements PcAiClientLike {
     try {
       return await runWithModel(primary);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (primary !== fallback && /not found|unexpected response/i.test(msg)) {
-        return runWithModel(fallback);
+      if (primary !== fallback) {
+        if (isPcAiError(err)) {
+          if (
+            err.kind === 'not_found' ||
+            err.kind === 'bad_request' ||
+            err.kind === 'empty_response' ||
+            err.kind === 'quota_exhausted'
+          ) {
+            return runWithModel(fallback);
+          }
+        } else {
+          const msg = err instanceof Error ? err.message : '';
+          if (/not found|unexpected response/i.test(msg)) {
+            return runWithModel(fallback);
+          }
+        }
       }
       throw err;
     }
@@ -534,23 +1729,31 @@ export class PcAiClient implements PcAiClientLike {
     onStreamEvent?: (ev: AskStreamEvent) => void,
   ): Promise<{ answerMd: string; latencyMs: number }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
-    if (!url) throw new Error('Enter a valid server address.');
+    if (!url) {
+      throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
+    }
     const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
-    if (!model) throw new Error('Enter a fast note mode name.');
+    if (!model) {
+      throw new PcAiError('config', 'Enter a fast note mode name.', { retryable: false });
+    }
 
     let emittedContent = false;
+    const thinkFilter = onStreamEvent ? createIncrementalThinkFilter() : null;
     try {
       const result = await this.executeStreamingWithFallback(
         url,
         settings,
-        (_withFormat, withStream) => ({
+        (_withFormat, withStream, withReasoning) => ({
           model,
           temperature: 0.25,
           ...(withStream ? { stream: true } : {}),
+          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
           messages: messages.map((m) => ({ role: m.role, content: m.content })),
         }),
         {
+          model,
           useResponseFormat: false,
+          timeouts: this.timeouts.ask,
           onReasoningChunk: onStreamEvent
             ? () => {
                 if (!emittedContent) {
@@ -558,37 +1761,38 @@ export class PcAiClient implements PcAiClientLike {
                 }
               }
             : undefined,
-          onContentChunk: onStreamEvent
-            ? (_piece, accumulated) => {
-                const stripped = accumulated.replace(/<think>[\s\S]*?<\/think>/gi, '');
-                if (/<think>/i.test(stripped)) {
-                  if (!emittedContent) {
-                    onStreamEvent({ phase: 'thinking', text: '' });
+          onContentChunk:
+            onStreamEvent && thinkFilter
+              ? (piece) => {
+                  const { visible, inThink } = thinkFilter.push(piece);
+                  if (inThink) {
+                    if (!emittedContent) {
+                      onStreamEvent({ phase: 'thinking', text: '' });
+                    }
+                    return;
                   }
-                  return;
+                  const trimmed = visible.trimStart();
+                  if (trimmed.length > 0) {
+                    emittedContent = true;
+                    onStreamEvent({ phase: 'content', text: trimmed });
+                  }
                 }
-                const visible = stripped.trimStart();
-                if (visible.length > 0) {
-                  emittedContent = true;
-                  onStreamEvent({ phase: 'content', text: visible });
-                }
-              }
-            : undefined,
+              : undefined,
         },
       );
       const answerMd = cleanTutorAnswer(result.rawContent);
       if (!answerMd) {
-        throw new Error('Server returned an unexpected response.');
+        throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+          retryable: true,
+        });
       }
       return { answerMd, latencyMs: result.latencyMs };
     } catch (err) {
-      const plain =
-        err instanceof Error &&
-        !err.message.includes('Failed to fetch') &&
-        !err.message.includes('Load failed')
-          ? err.message
-          : 'Could not reach server. Make sure your AI service is running.';
-      throw new Error(plain);
+      if (isPcAiError(err)) throw err;
+      if (isAbortLikeError(err)) {
+        throw createTimeoutError(err);
+      }
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
   }
 }

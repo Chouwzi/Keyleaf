@@ -4,11 +4,16 @@ import type { NoteBlock } from '../types';
 import {
   betweenSortKey,
   createDefaultPcSettings,
+  LEGACY_PC_NOTEBOOK_STORAGE_KEY,
+  LEGACY_PC_SECRETS_SESSION_KEY,
+  LEGACY_STUDIO_PREFS_STORAGE_KEY,
   nextFractionalSortKey,
   PC_NOTEBOOK_SCHEMA_VERSION,
   PC_NOTEBOOK_STORAGE_KEY,
   PC_SECRETS_SESSION_KEY,
   PcNotebookStore,
+  readStoredStudioCapturePreferences,
+  STUDIO_PREFS_STORAGE_KEY,
 } from './pcStorage';
 
 function makeMemoryStorage(): Storage {
@@ -235,11 +240,15 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     const prodDefaults = createDefaultPcSettings(false);
     expect(prodDefaults.baseUrl).toBe('');
     expect(prodDefaults.apiKey).toBe('');
+    expect(prodDefaults.liveModel).toBe('gemini-flash-lite-latest');
+    expect(prodDefaults.consolidatorModel).toBe('gemini-flash-lite-latest');
     expect(prodDefaults.cfAccessClientSecret).toBe('');
 
     const devDefaults = createDefaultPcSettings(true);
     expect(devDefaults.baseUrl).toBe('http://127.0.0.1:8045/v1');
     expect(devDefaults.apiKey).toBe('sk-test');
+    expect(devDefaults.liveModel).toBe('gemini-flash-lite-latest');
+    expect(devDefaults.consolidatorModel).toBe('gemini-flash-lite-latest');
 
     const prodStore = new PcNotebookStore({
       storage: makeMemoryStorage(),
@@ -248,5 +257,81 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     });
     expect(prodStore.getSettings().baseUrl).toBe('');
     expect(prodStore.getSettings().apiKey).toBe('');
+    expect(prodStore.getSettings().liveModel).toBe('gemini-flash-lite-latest');
+    expect(prodStore.getSettings().consolidatorModel).toBe('gemini-flash-lite-latest');
+  });
+
+  it('performs one-time migration from legacy notebook, session secret, and studio preference keys', () => {
+    const local = makeMemoryStorage();
+    const session = makeMemoryStorage();
+
+    local.setItem(
+      LEGACY_PC_NOTEBOOK_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 2,
+        courses: [
+          {
+            id: 'c_legacy',
+            title: 'Legacy Course',
+            colorHex: '#2563EB',
+            glossaryHint: '',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        lectures: [],
+        blocksByLecture: {},
+        qaByLecture: {},
+        activeCourseId: 'c_legacy',
+        activeLectureId: null,
+        settings: {
+          baseUrl: 'https://legacy.example.com/v1',
+          liveModel: 'gemini-4-hydrogen-low',
+          consolidatorModel: 'gemini-4-hydrogen-medium',
+          cfAccessClientId: 'legacy-cf-id',
+          theme: 'dark',
+        },
+        revision: 4,
+      }),
+    );
+    session.setItem(
+      LEGACY_PC_SECRETS_SESSION_KEY,
+      JSON.stringify({
+        apiKey: 'sk-legacy-session',
+        cfAccessClientSecret: 'cf-legacy-session',
+      }),
+    );
+    local.setItem(
+      LEGACY_STUDIO_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        summaryStyle: 'concise',
+        micSensitivity: 82,
+        noiseSuppression: false,
+      }),
+    );
+
+    const store = new PcNotebookStore({ storage: local, secretStorage: session, isDevOrTest: false });
+    expect(store.getCourses().map((c) => c.title)).toEqual(['Legacy Course']);
+    expect(store.getSettings()).toMatchObject({
+      baseUrl: 'https://legacy.example.com/v1',
+      apiKey: 'sk-legacy-session',
+      cfAccessClientId: 'legacy-cf-id',
+      cfAccessClientSecret: 'cf-legacy-session',
+      theme: 'dark',
+    });
+
+    expect(local.getItem(PC_NOTEBOOK_STORAGE_KEY)).toContain('Legacy Course');
+    expect(local.getItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY)).toBeNull();
+    expect(session.getItem(PC_SECRETS_SESSION_KEY)).toContain('sk-legacy-session');
+    expect(session.getItem(LEGACY_PC_SECRETS_SESSION_KEY)).toBeNull();
+
+    const migratedPrefs = readStoredStudioCapturePreferences(local);
+    expect(migratedPrefs).toMatchObject({
+      summaryStyle: 'concise',
+      micSensitivity: 82,
+      noiseSuppression: false,
+    });
+    expect(local.getItem(STUDIO_PREFS_STORAGE_KEY)).toContain('concise');
+    expect(local.getItem(LEGACY_STUDIO_PREFS_STORAGE_KEY)).toBeNull();
   });
 });

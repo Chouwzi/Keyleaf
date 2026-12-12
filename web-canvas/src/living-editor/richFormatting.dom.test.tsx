@@ -7,8 +7,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { exportPcLectureMarkdown } from '../shared/noteFormatting';
-import type { Lecture, NoteBlock } from '../bridge-client/types';
-import { EditFormattingBar } from './EditFormattingBar';
+import type { ApplyPatchOpsPayload, Lecture, NoteBlock } from '../bridge-client/types';
+import { countListItemAncestors, EditFormattingBar } from './EditFormattingBar';
 import { HighlightMark, HIGHLIGHT_COLORS } from './extensions/HighlightMark';
 import {
   createLivingEditor,
@@ -16,6 +16,10 @@ import {
   LivingEditor,
   parseInlineMarkdown,
 } from './index';
+import {
+  convertTopLevelBlockType,
+  getTopLevelBlockConversionState,
+} from './sync/blockTypeConvert';
 import { RichInlineText } from './visual/RichInlineText';
 
 const EDITOR_CSS_PATH = path.resolve(
@@ -715,5 +719,1001 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     expect(copiedText).toContain('s = "==[blue]keep_literal=="');
     // Math block content stays untouched
     expect(copiedText).toContain('x == [blue]y == z');
+  });
+
+  it('RichInlineText renders multi-line hardBreaks as <br> elements alongside rich marks', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <RichInlineText className="multi-inline" text={'Line one\n**Line two**\n\\(x^2\\)'} />,
+      );
+    });
+
+    const wrapper = container.querySelector('.multi-inline');
+    expect(wrapper).not.toBeNull();
+    expect(wrapper?.querySelectorAll('br')).toHaveLength(2);
+    expect(wrapper?.querySelector('strong')?.textContent).toBe('Line two');
+    expect(wrapper?.querySelector('.katex')).not.toBeNull();
+  });
+
+  it('EditFormattingBar enforces depth-1 outdent disabled, depth-2 outdent enabled, and depth-6 indent disabled without orphaning blockId', () => {
+    const editorHost = document.createElement('div');
+    document.body.appendChild(editorHost);
+    const editor = createLivingEditor({
+      element: editorHost,
+      blocks: [
+        makeBlock({
+          id: 'b_list_indent',
+          sortKey: 'a0',
+          type: 'bullet',
+          contentMd: '- Item 1\n- Item 2',
+        }),
+        makeBlock({
+          id: 'b_depth6',
+          sortKey: 'a1',
+          type: 'bullet',
+          contentMd: [
+            '- L1',
+            '  - L2',
+            '    - L3',
+            '      - L4',
+            '        - L5',
+            '          - L6a',
+            '          - L6b',
+          ].join('\n'),
+        }),
+      ],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    const barHost = document.createElement('div');
+    document.body.appendChild(barHost);
+    const barRoot = createRoot(barHost);
+    act(() => {
+      barRoot.render(<EditFormattingBar editor={editor} />);
+    });
+
+    const getIndentBtn = () =>
+      barHost.querySelector('button[aria-label="Increase indent"]') as HTMLButtonElement;
+    const getOutdentBtn = () =>
+      barHost.querySelector('button[aria-label="Decrease indent"]') as HTMLButtonElement;
+
+    const findTextPos = (needle: string): number => {
+      let found = -1;
+      editor.state.doc.descendants((node, pos) => {
+        if (found !== -1) return false;
+        if (node.isText && node.text?.includes(needle)) {
+          found = pos + 1;
+          return false;
+        }
+        return true;
+      });
+      return found;
+    };
+
+    // Depth-1 first item: both indent & outdent disabled
+    act(() => {
+      editor.commands.setTextSelection(findTextPos('Item 1'));
+    });
+    expect(countListItemAncestors(editor)).toBe(1);
+    expect(getIndentBtn().disabled).toBe(true);
+    expect(getOutdentBtn().disabled).toBe(true);
+
+    // Depth-1 second item: indent enabled, outdent strictly disabled (never orphans top-level list!)
+    act(() => {
+      editor.commands.setTextSelection(findTextPos('Item 2'));
+    });
+    expect(countListItemAncestors(editor)).toBe(1);
+    expect(getIndentBtn().disabled).toBe(false);
+    expect(getOutdentBtn().disabled).toBe(true);
+
+    // Click Increase indent -> sinks to depth 2, outdent becomes enabled
+    act(() => {
+      getIndentBtn().click();
+    });
+    expect(countListItemAncestors(editor)).toBe(2);
+    expect(getOutdentBtn().disabled).toBe(false);
+    expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(
+      '- Item 1\n  - Item 2',
+    );
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('b_list_indent');
+
+    // Click Decrease indent -> lifts back to depth 1, outdent disabled again, zero orphan blocks
+    act(() => {
+      getOutdentBtn().click();
+    });
+    expect(countListItemAncestors(editor)).toBe(1);
+    expect(getOutdentBtn().disabled).toBe(true);
+    expect(editor.state.doc.childCount).toBe(2);
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('b_list_indent');
+
+    // Depth-6 second sibling item: indent strictly disabled (MAX_LIST_NESTING_DEPTH=6), outdent enabled
+    act(() => {
+      editor.commands.setTextSelection(findTextPos('L6b'));
+    });
+    expect(countListItemAncestors(editor)).toBe(6);
+    expect(getIndentBtn().disabled).toBe(true);
+    expect(getOutdentBtn().disabled).toBe(false);
+
+    // Verify nested list marker rules & zero CSS gradients in editor.css
+    const editorCss = fs.readFileSync(EDITOR_CSS_PATH, 'utf8');
+    expect(editorCss).toContain('list-style-type: circle');
+    expect(editorCss).toContain('list-style-type: square');
+    expect(editorCss).toContain('list-style-type: lower-alpha');
+    expect(editorCss).toContain('list-style-type: lower-roman');
+    expect(editorCss).not.toMatch(/gradient\(/i);
+
+    act(() => {
+      barRoot.unmount();
+    });
+    barHost.remove();
+    editor.destroy();
+    editorHost.remove();
+  });
+
+  it('LivingEditor auto-renumbers sibling numbered block on edit or retract without false-locking untouched siblings', async () => {
+    vi.useFakeTimers();
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      const onEditBlock = vi.fn();
+      const onLockBlock = vi.fn();
+      const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+
+      const n1 = makeBlock({
+        id: 'n1',
+        sortKey: 'a0',
+        type: 'numbered',
+        contentMd: '1. Step A\n2. Step B',
+      });
+      const n2 = makeBlock({
+        id: 'n2',
+        sortKey: 'a1',
+        type: 'numbered',
+        contentMd: '1. Step C',
+      });
+
+      const renderWith = async (
+        blocks: NoteBlock[],
+        pendingPatch: ApplyPatchOpsPayload | null,
+        mode: 'edit' | 'live',
+      ) => {
+        await act(async () => {
+          root!.render(
+            <LivingEditor
+              lectureId="lec_num"
+              revision={pendingPatch?.revision ?? 1}
+              hydrateGeneration={1}
+              blocks={blocks}
+              pendingPatch={pendingPatch}
+              mode={mode}
+              theme="light"
+              activePlaybackMs={null}
+              highlightedBlockId={null}
+              onSeekAudio={vi.fn()}
+              onEditBlock={onEditBlock}
+              onLockBlock={onLockBlock}
+              onPatchConsumed={() => {
+                void renderWith(blocks, null, mode);
+              }}
+            />,
+          );
+          await Promise.resolve();
+        });
+      };
+
+      await renderWith([n1, n2], null, 'edit');
+      const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+      expect(capturedEditor).toBeDefined();
+
+      const getOl = (id: string) =>
+        container!.querySelector(`[data-block-id="${id}"] ol`) as HTMLOListElement | null;
+      expect(getOl('n1')?.start).toBe(1);
+      expect(getOl('n2')?.start).toBe(3);
+
+      // Indent "Step B" inside n1 -> n1 top-level item count drops from 2 to 1, n2 auto-renumbers to 2
+      let stepBPos = -1;
+      capturedEditor!.state.doc.descendants((node, pos) => {
+        if (stepBPos !== -1) return false;
+        if (node.isText && node.text?.includes('Step B')) {
+          stepBPos = pos + 1;
+          return false;
+        }
+        return true;
+      });
+      expect(stepBPos).toBeGreaterThan(0);
+
+      await act(async () => {
+        capturedEditor!.commands.setTextSelection(stepBPos);
+        capturedEditor!.chain().focus().sinkListItem('listItem').run();
+        vi.advanceTimersByTime(350);
+      });
+
+      expect(getOl('n2')?.start).toBe(2);
+      expect(getOl('n2')?.getAttribute('start')).toBe('2');
+      // Untouched sibling n2 must NOT be locked or reported as edited, and explicitStart stays null!
+      expect(container.querySelector('[data-block-id="n2"]')?.getAttribute('data-block-status')).toBe('stable');
+      expect(capturedEditor!.state.doc.child(1).attrs.explicitStart).toBeNull();
+      expect(onLockBlock).toHaveBeenCalledWith('lec_num', 'n1');
+      expect(onLockBlock).not.toHaveBeenCalledWith('lec_num', 'n2');
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({ blockId: 'n1', contentMd: '1. Step A\n  1. Step B' }),
+      );
+      expect(onEditBlock).not.toHaveBeenCalledWith(expect.objectContaining({ blockId: 'n2' }));
+
+      // Now switch to a fresh pair in live mode and retract n1 via ApplyPatchOps -> n2 renumbers to start=1 without locking or mutating explicitStart
+      onLockBlock.mockClear();
+      onEditBlock.mockClear();
+      Element.prototype.animate = vi.fn(() => {
+        const finished = Promise.resolve() as unknown as Promise<Animation>;
+        return { cancel: vi.fn(), finish: vi.fn(), finished } as unknown as Animation;
+      });
+      vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
+        { top: 10, left: 10, width: 100, height: 16, right: 110, bottom: 26 } as DOMRect,
+      ] as unknown as DOMRectList);
+
+      const n1Live = makeBlock({
+        id: 'n1_live',
+        sortKey: 'b0',
+        type: 'numbered',
+        contentMd: '1. Live A\n2. Live B',
+      });
+      const n2Live = makeBlock({
+        id: 'n2_live',
+        sortKey: 'b1',
+        type: 'numbered',
+        contentMd: '1. Live C',
+      });
+
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_num_retract"
+            revision={1}
+            hydrateGeneration={1}
+            blocks={[n1Live, n2Live]}
+            pendingPatch={null}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+
+      expect(getOl('n2_live')?.start).toBe(3);
+
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_num_retract"
+            revision={2}
+            hydrateGeneration={1}
+            blocks={[n2Live]}
+            pendingPatch={{
+              lectureId: 'lec_num_retract',
+              revision: 2,
+              mutations: [{ type: 'retract', blockId: 'n1_live', reason: 'Removed' }],
+            }}
+            mode="live"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(1100);
+      });
+
+      expect(container.querySelector('[data-block-id="n1_live"]')).toBeNull();
+      expect(getOl('n2_live')?.start).toBe(1);
+      expect(getOl('n2_live')?.getAttribute('start')).toBeNull();
+      expect(container.querySelector('[data-block-id="n2_live"]')?.getAttribute('data-block-status')).toBe('stable');
+      expect(onLockBlock).not.toHaveBeenCalled();
+      expect(onEditBlock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('LivingEditor prepends afterBlockId:null insert when sortKey < firstSortKey and appends when sortKey > firstSortKey', async () => {
+    vi.useFakeTimers();
+    try {
+      Element.prototype.animate = vi.fn(() => {
+        const finished = Promise.resolve() as unknown as Promise<Animation>;
+        return {
+          cancel: vi.fn(),
+          finish: vi.fn(),
+          finished,
+        } as unknown as Animation;
+      });
+
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Existing first' });
+      const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Existing second' });
+      const h0 = makeBlock({ id: 'h0', sortKey: 'Z', type: 'h1', contentMd: 'Prepended Heading', revision: 2 });
+      const tailNull = makeBlock({ id: 'tail_null', sortKey: 'a3', contentMd: 'Appended tail', revision: 3 });
+
+      const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
+        await act(async () => {
+          root!.render(
+            <LivingEditor
+              lectureId="lec_prepend"
+              revision={pendingPatch?.revision ?? 1}
+              hydrateGeneration={1}
+              blocks={blocks}
+              pendingPatch={pendingPatch}
+              mode="live"
+              theme="light"
+              activePlaybackMs={null}
+              highlightedBlockId={null}
+              onSeekAudio={vi.fn()}
+              onPatchConsumed={() => {
+                void renderWith(blocks, null);
+              }}
+            />,
+          );
+          await Promise.resolve();
+        });
+      };
+
+      await renderWith([b1, b2], null);
+
+      // sortKey 'Z' < 'a0' -> prepends at index 0
+      await renderWith([h0, b1, b2], {
+        lectureId: 'lec_prepend',
+        revision: 2,
+        mutations: [{ type: 'insert', afterBlockId: null, block: h0 }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(350);
+      });
+      expect(
+        Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        ),
+      ).toEqual(['h0', 'b1', 'b2']);
+
+      // sortKey 'a3' > 'Z' -> appends at tail (preserving tailNull behavior)
+      await renderWith([h0, b1, b2, tailNull], {
+        lectureId: 'lec_prepend',
+        revision: 3,
+        mutations: [{ type: 'insert', afterBlockId: null, block: tailNull }],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(350);
+      });
+      expect(
+        Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
+          el.getAttribute('data-block-id'),
+        ),
+      ).toEqual(['h0', 'b1', 'b2', 'tail_null']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('EditFormattingBar converts top-level blocks across H2, H3, Bullet, Numbered, and Paragraph with zero orphans and proper guards', async () => {
+    vi.useFakeTimers();
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      const onEditBlock = vi.fn();
+      const blocks: NoteBlock[] = [
+        makeBlock({ id: 'p1', sortKey: 'a0', type: 'paragraph', contentMd: 'Use **binary** search' }),
+        makeBlock({ id: 'n2', sortKey: 'a1', type: 'numbered', contentMd: '1. Second step' }),
+        makeBlock({
+          id: 'list1',
+          sortKey: 'a2',
+          type: 'bullet',
+          contentMd: '- Parent\n  - Child\n- Sibling',
+        }),
+        makeBlock({ id: 'h_empty', sortKey: 'a3', type: 'h2', contentMd: '' }),
+      ];
+
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_block_switch"
+            revision={1}
+            hydrateGeneration={1}
+            blocks={blocks}
+            pendingPatch={null}
+            mode="edit"
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+
+      const capturedEditor = setEditableSpy.mock.instances[0] as Editor | undefined;
+      expect(capturedEditor).toBeDefined();
+      const ed = capturedEditor!;
+
+      const getBtn = (label: string) =>
+        container!.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+      expect(getBtn('Heading 2')).not.toBeNull();
+      expect(getBtn('Heading 3')).not.toBeNull();
+      expect(getBtn('Bullet list')).not.toBeNull();
+      expect(getBtn('Numbered list')).not.toBeNull();
+
+      const blockStartPos = (blockId: string): number => {
+        let offset = 0;
+        for (let i = 0; i < ed.state.doc.childCount; i += 1) {
+          const child = ed.state.doc.child(i);
+          if (child.attrs.blockId === blockId) return offset;
+          offset += child.nodeSize;
+        }
+        throw new Error(`Block not found: ${blockId}`);
+      };
+
+      // Place cursor inside p1
+      await act(async () => {
+        ed.commands.setTextSelection(blockStartPos('p1') + 2);
+      });
+
+      // 1. Paragraph -> H2 -> H3 -> Paragraph toggle
+      await act(async () => {
+        getBtn('Heading 2')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelector('[data-block-id="p1"] .vn-block-content h2')).not.toBeNull();
+      expect(container!.querySelectorAll('[data-block-id="p1"]').length).toBe(1);
+      expect(getBtn('Heading 2')!.getAttribute('aria-pressed')).toBe('true');
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          blockId: 'p1',
+          type: 'h2',
+          contentMd: 'Use **binary** search',
+        }),
+      );
+
+      onEditBlock.mockClear();
+      await act(async () => {
+        getBtn('Heading 3')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelector('[data-block-id="p1"] .vn-block-content h3')).not.toBeNull();
+      expect(getBtn('Heading 3')!.getAttribute('aria-pressed')).toBe('true');
+      expect(getBtn('Heading 2')!.getAttribute('aria-pressed')).toBe('false');
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({ blockId: 'p1', type: 'h3', contentMd: 'Use **binary** search' }),
+      );
+
+      onEditBlock.mockClear();
+      await act(async () => {
+        getBtn('Heading 3')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelector('[data-block-id="p1"] .vn-block-content p')).not.toBeNull();
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({ blockId: 'p1', type: 'paragraph' }),
+      );
+
+      // 2. Paragraph -> Bullet -> Numbered (zero duplicate blockId, n2 auto-renumbers to start=2 without false-locking)
+      onEditBlock.mockClear();
+      await act(async () => {
+        getBtn('Bullet list')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelector('[data-block-id="p1"] .vn-block-content ul')).not.toBeNull();
+      expect(container!.querySelectorAll('[data-block-id="p1"]').length).toBe(1);
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({ blockId: 'p1', type: 'bullet', contentMd: '- Use **binary** search' }),
+      );
+
+      onEditBlock.mockClear();
+      await act(async () => {
+        getBtn('Numbered list')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelector('[data-block-id="p1"] .vn-block-content ol')).not.toBeNull();
+      expect(container!.querySelectorAll('[data-block-id="p1"]').length).toBe(1);
+      expect(
+        (container!.querySelector('[data-block-id="n2"] .vn-block-content > ol') as HTMLOListElement | null)
+          ?.start,
+      ).toBe(2);
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({ blockId: 'p1', type: 'numbered', contentMd: '1. Use **binary** search' }),
+      );
+      expect(onEditBlock).not.toHaveBeenCalledWith(expect.objectContaining({ blockId: 'n2' }));
+
+      // 3. Multi-item nested bullet -> Numbered keeps all items & nested child with zero orphans
+      let siblingPos = -1;
+      ed.state.doc.descendants((node, pos) => {
+        if (siblingPos < 0 && node.isText && node.text?.includes('Sibling')) {
+          siblingPos = pos + 1;
+        }
+      });
+      expect(siblingPos).toBeGreaterThan(0);
+      await act(async () => {
+        // Avoid happy-dom synchronous selectionchange recursion inside prosemirror-view Selection.collapse
+        ed.view.dom.blur();
+        ed.commands.setTextSelection(siblingPos);
+      });
+
+      onEditBlock.mockClear();
+      await act(async () => {
+        getBtn('Numbered list')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelectorAll('[data-block-id]').length).toBe(4);
+      expect(container!.querySelector('[data-block-id="list1"] .vn-block-content > ol')).not.toBeNull();
+      expect(container!.querySelector('[data-block-id="list1"] .vn-block-content > ol ul')).not.toBeNull();
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          blockId: 'list1',
+          type: 'numbered',
+          contentMd: '1. Parent\n  - Child\n2. Sibling',
+        }),
+      );
+
+      // Converting multi-item list to H2 keeps single block with all text (no orphan split)
+      onEditBlock.mockClear();
+      await act(async () => {
+        getBtn('Heading 2')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelectorAll('[data-block-id]').length).toBe(4);
+      expect(container!.querySelector('[data-block-id="list1"] .vn-block-content h2')?.textContent).toBe(
+        'Parent Child Sibling',
+      );
+      expect(onEditBlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          blockId: 'list1',
+          type: 'h2',
+          contentMd: 'Parent Child Sibling',
+        }),
+      );
+
+      // 4. Empty heading -> toggle off to empty paragraph preserves blockId
+      await act(async () => {
+        ed.view.dom.blur();
+        ed.commands.setTextSelection(blockStartPos('h_empty') + 1);
+      });
+      await act(async () => {
+        getBtn('Heading 2')!.click();
+        vi.advanceTimersByTime(320);
+      });
+      expect(container!.querySelector('[data-block-id="h_empty"] .vn-block-content p')).not.toBeNull();
+
+      // 5. Multi-block selection (p1..n2) disables all 4 buttons
+      await act(async () => {
+        ed.view.dom.blur();
+        ed.commands.setTextSelection({
+          from: blockStartPos('p1') + 3,
+          to: blockStartPos('n2') + 4,
+        });
+      });
+      expect(getBtn('Heading 2')!.disabled).toBe(true);
+      expect(getBtn('Heading 3')!.disabled).toBe(true);
+      expect(getBtn('Bullet list')!.disabled).toBe(true);
+      expect(getBtn('Numbered list')!.disabled).toBe(true);
+    } finally {
+      setEditableSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('convertTopLevelBlockType preserves multi-item lines as hardBreaks, supports atomic undo, and disables on callout/code/multi-block', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const editor = createLivingEditor({
+      element: host,
+      editable: true,
+      blocks: [
+        makeBlock({
+          id: 'nested_undo',
+          sortKey: 'a0',
+          type: 'bullet',
+          contentMd: '- **Key** point\n  - Sub detail\n- Next item',
+        }),
+        makeBlock({
+          id: 'c1',
+          sortKey: 'a1',
+          type: 'callout',
+          calloutKind: 'warning',
+          contentMd: 'Watch edge case',
+        }),
+        makeBlock({
+          id: 'code1',
+          sortKey: 'a2',
+          type: 'code',
+          codeLang: 'ts',
+          contentMd: 'const x = 1;',
+        }),
+      ],
+      onSeekAudio: vi.fn(),
+    });
+
+    try {
+      await act(async () => {
+        root!.render(<EditFormattingBar editor={editor} />);
+        await Promise.resolve();
+      });
+
+      const getBtn = (label: string) =>
+        container!.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+      // Place cursor inside the first list item
+      await act(async () => {
+        editor.commands.setTextSelection(4);
+      });
+      expect(getBtn('Bullet list')!.disabled).toBe(false);
+      expect(getBtn('Bullet list')!.getAttribute('aria-pressed')).toBe('true');
+
+      let converted = false;
+      await act(async () => {
+        converted = convertTopLevelBlockType(editor, 'bullet');
+      });
+      expect(converted).toBe(true);
+      expect(editor.state.doc.childCount).toBe(3);
+      const asPara = editor.state.doc.child(0);
+      expect(asPara.type.name).toBe('paragraph');
+      expect(asPara.attrs.blockId).toBe('nested_undo');
+      expect(extractBlockContentMd(asPara)).toEqual({
+        type: 'paragraph',
+        contentMd: '**Key** point\nSub detail\nNext item',
+        codeLang: null,
+      });
+
+      // Single undo restores the full nested bullet list atomically
+      let undone = false;
+      await act(async () => {
+        undone = editor.commands.undo();
+      });
+      expect(undone).toBe(true);
+      expect(editor.state.doc.childCount).toBe(3);
+      const restored = editor.state.doc.child(0);
+      expect(restored.type.name).toBe('bulletList');
+      expect(restored.attrs.blockId).toBe('nested_undo');
+      expect(extractBlockContentMd(restored)).toEqual({
+        type: 'bullet',
+        contentMd: '- **Key** point\n  - Sub detail\n- Next item',
+        codeLang: null,
+      });
+
+      // Cursor inside callout -> all 4 buttons disabled and convert returns false
+      const calloutPos = editor.state.doc.child(0).nodeSize + 2;
+      await act(async () => {
+        editor.commands.setTextSelection(calloutPos);
+      });
+      expect(getBtn('Heading 2')!.disabled).toBe(true);
+      expect(getBtn('Heading 3')!.disabled).toBe(true);
+      expect(getBtn('Bullet list')!.disabled).toBe(true);
+      expect(getBtn('Numbered list')!.disabled).toBe(true);
+      expect(convertTopLevelBlockType(editor, 'h2')).toBe(false);
+
+      // NodeSelection on codeBlock atom -> all 4 buttons disabled and convert returns false
+      const codePos = editor.state.doc.child(0).nodeSize + editor.state.doc.child(1).nodeSize;
+      await act(async () => {
+        editor.commands.setNodeSelection(codePos);
+      });
+      expect(getBtn('Heading 2')!.disabled).toBe(true);
+      expect(getBtn('Bullet list')!.disabled).toBe(true);
+      expect(convertTopLevelBlockType(editor, 'bullet')).toBe(false);
+
+      // Selection spanning two blocks -> convert returns false and buttons disabled
+      await act(async () => {
+        editor.commands.setTextSelection({ from: 4, to: calloutPos });
+      });
+      expect(getBtn('Heading 2')!.disabled).toBe(true);
+      expect(convertTopLevelBlockType(editor, 'numbered')).toBe(false);
+    } finally {
+      editor.destroy();
+      host.remove();
+    }
+  });
+
+  const mountListIndentFixture = (id: string, lines: string[]) => {
+    const editorHost = document.createElement('div');
+    document.body.appendChild(editorHost);
+    const editor = createLivingEditor({
+      element: editorHost,
+      blocks: [makeBlock({ id, type: 'bullet', contentMd: lines.join('\n') })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    const barHost = document.createElement('div');
+    document.body.appendChild(barHost);
+    const barRoot = createRoot(barHost);
+    act(() => {
+      barRoot.render(<EditFormattingBar editor={editor} />);
+    });
+    const findTextPos = (needle: string): number => {
+      let found = -1;
+      editor.state.doc.descendants((node, pos) => {
+        if (found !== -1) return false;
+        if (node.isText && node.text?.includes(needle)) {
+          found = pos + 1;
+          return false;
+        }
+        return true;
+      });
+      return found;
+    };
+    const selectRange = (startNeedle: string, endNeedle: string) => {
+      const from = findTextPos(startNeedle);
+      const to = findTextPos(endNeedle);
+      expect(from).toBeGreaterThan(0);
+      expect(to).toBeGreaterThan(from);
+      act(() => {
+        editor.commands.setTextSelection({ from, to });
+      });
+    };
+    const button = (label: string) =>
+      barHost.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
+    const cleanup = () => {
+      act(() => {
+        barRoot.unmount();
+      });
+      barHost.remove();
+      editor.destroy();
+      editorHost.remove();
+    };
+    return { editor, findTextPos, selectRange, button, cleanup };
+  };
+
+  it('DR-08: EditFormattingBar disables Increase indent when multi-item selection spans an intermediate depth-6 nested subtree', () => {
+    const fixture = mountListIndentFixture('b_multi_depth', [
+      '- Anchor Top',
+      '- Start Shallow',
+      '- Middle Deep',
+      '  - D2',
+      '    - D3',
+      '      - D4',
+      '        - D5',
+      '          - D6',
+      '- End Shallow',
+    ]);
+    try {
+      fixture.selectRange('Start Shallow', 'End Shallow');
+      // Endpoints are depth 1, but intermediate item "Middle Deep" reaches depth 6 -> sinking would hit depth 7
+      expect(fixture.button('Increase indent').disabled).toBe(true);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('DR-06: blockTypeConvert guards read-only/destroyed editors, blocks lossy list-to-text on non-paragraph listItem children, and round-trips bullet -> paragraph -> bullet losslessly', async () => {
+    // 1. Read-only editor (Live mode) must reject conversion and report canConvert: false
+    const roHost = document.createElement('div');
+    document.body.appendChild(roHost);
+    const roEditor = createLivingEditor({
+      element: roHost,
+      editable: false,
+      blocks: [makeBlock({ id: 'ro_1', sortKey: 'a0', type: 'paragraph', contentMd: 'Read only text' })],
+      onSeekAudio: vi.fn(),
+    });
+    try {
+      roEditor.commands.setTextSelection(2);
+      expect(getTopLevelBlockConversionState(roEditor)).toEqual({
+        canConvert: false,
+        canConvertToText: false,
+        activeType: null,
+      });
+      expect(convertTopLevelBlockType(roEditor, 'h2')).toBe(false);
+      expect(roEditor.state.doc.child(0).type.name).toBe('paragraph');
+      expect(roEditor.state.doc.child(0).attrs.status).toBe('stable');
+    } finally {
+      roEditor.destroy();
+      roHost.remove();
+    }
+
+    // 2. Destroyed editor returns false safely
+    expect(getTopLevelBlockConversionState(roEditor).canConvert).toBe(false);
+    expect(convertTopLevelBlockType(roEditor, 'h2')).toBe(false);
+
+    // 3. Round-trip bullet -> paragraph -> bullet preserves all 3 distinct items (no collapse)
+    const rtHost = document.createElement('div');
+    document.body.appendChild(rtHost);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const editor = createLivingEditor({
+      element: rtHost,
+      editable: true,
+      blocks: [
+        makeBlock({
+          id: 'rt_list',
+          sortKey: 'a0',
+          type: 'bullet',
+          contentMd: '- **Alpha**\n- Beta\n- Gamma',
+        }),
+      ],
+      onSeekAudio: vi.fn(),
+    });
+
+    try {
+      await act(async () => {
+        root!.render(<EditFormattingBar editor={editor} />);
+        await Promise.resolve();
+      });
+
+      const getBtn = (label: string) =>
+        container!.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+      await act(async () => {
+        editor.commands.setTextSelection(4);
+      });
+      // Toggle bullet -> paragraph (hardBreak-separated lines)
+      await act(async () => {
+        expect(convertTopLevelBlockType(editor, 'bullet')).toBe(true);
+      });
+      expect(editor.state.doc.child(0).type.name).toBe('paragraph');
+      expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(
+        '**Alpha**\nBeta\nGamma',
+      );
+
+      // Toggle paragraph -> bullet again: must split hardBreaks back into 3 distinct listItems!
+      await act(async () => {
+        expect(convertTopLevelBlockType(editor, 'bullet')).toBe(true);
+      });
+      expect(editor.state.doc.child(0).type.name).toBe('bulletList');
+      expect(editor.state.doc.child(0).childCount).toBe(3);
+      expect(extractBlockContentMd(editor.state.doc.child(0)).contentMd).toBe(
+        '- **Alpha**\n- Beta\n- Gamma',
+      );
+
+      // 4. listItem containing a non-paragraph child (codeBlock) MUST block list-to-paragraph/heading
+      //    while still allowing lossless bulletList <-> orderedList swap!
+      const { schema } = editor.state;
+      const listWithCode = schema.nodes.bulletList!.create(
+        {
+          blockId: 'rt_list',
+          sortKey: 'a0',
+          audioStartMs: 0,
+          audioEndMs: 0,
+          status: 'stable',
+          revision: 1,
+        },
+        schema.nodes.listItem!.create(null, [
+          schema.nodes.paragraph!.create(null, schema.text('Item with code')),
+          schema.nodes.codeBlock!.create({ language: 'ts', code: 'const keepMe = 42;' }),
+        ]),
+      );
+      await act(async () => {
+        const tr = editor.state.tr.replaceWith(0, editor.state.doc.content.size, listWithCode);
+        editor.view.dispatch(tr);
+        editor.commands.setTextSelection(4);
+      });
+
+      const findNestedCode = (): string | null => {
+        let found: string | null = null;
+        editor.state.doc.descendants((node) => {
+          if (node.type.name === 'codeBlock') {
+            found = String(node.attrs.code ?? '');
+            return false;
+          }
+          return true;
+        });
+        return found;
+      };
+
+      const stateWithCode = getTopLevelBlockConversionState(editor);
+      expect(stateWithCode.canConvert).toBe(true);
+      expect(stateWithCode.canConvertToText).toBe(false);
+      expect(getBtn('Heading 2')!.disabled).toBe(true);
+      expect(getBtn('Heading 3')!.disabled).toBe(true);
+      expect(getBtn('Bullet list')!.disabled).toBe(true);
+      expect(getBtn('Numbered list')!.disabled).toBe(false);
+
+      // Lossy conversions to H2 or paragraph (toggle bullet off) MUST return false and preserve codeBlock
+      expect(convertTopLevelBlockType(editor, 'h2')).toBe(false);
+      expect(convertTopLevelBlockType(editor, 'bullet')).toBe(false);
+      expect(editor.state.doc.child(0).type.name).toBe('bulletList');
+      expect(findNestedCode()).toBe('const keepMe = 42;');
+
+      // Lossless swap bulletList -> orderedList MUST succeed and preserve codeBlock!
+      await act(async () => {
+        expect(convertTopLevelBlockType(editor, 'numbered')).toBe(true);
+      });
+      expect(editor.state.doc.child(0).type.name).toBe('orderedList');
+      expect(findNestedCode()).toBe('const keepMe = 42;');
+    } finally {
+      editor.destroy();
+      rtHost.remove();
+    }
+  });
+
+  it('DR2-02: EditFormattingBar keeps outdent and indent enabled for multi-item depth-2 sibling selection even when parent has an unselected depth-6 sibling', () => {
+    const fixture = mountListIndentFixture('b_nested_siblings', [
+      '- Parent',
+      '  - Child A',
+      '  - Child B',
+      '  - Child C',
+      '  - Unselected Deep',
+      '    - D3',
+      '      - D4',
+      '        - D5',
+      '          - D6',
+    ]);
+    try {
+      fixture.selectRange('Child B', 'Child C');
+      // Both Child B and Child C are at depth 2 with no depth-6 children; enclosing Parent must NOT disable outdent or indent!
+      expect(fixture.button('Decrease indent').disabled).toBe(false);
+      expect(fixture.button('Increase indent').disabled).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('DR3-05: Tab and Shift-Tab keyboard shortcuts enforce the same depth guards as EditFormattingBar', () => {
+    const fixture = mountListIndentFixture('b_kbd_guard', [
+      '- Top A',
+      '- Top B',
+      '  - Nested 2',
+      '    - Nested 3',
+      '      - Nested 4',
+      '        - Nested 5',
+      '          - Nested 6A',
+      '          - Nested 6B',
+    ]);
+    const dispatchKey = (key: string, shiftKey = false) => {
+      act(() => {
+        fixture.editor.view.dom.dispatchEvent(
+          new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }),
+        );
+      });
+    };
+    try {
+      // 1. Shift-Tab at depth 1 of a multi-item list must NOT split out an orphan paragraph without blockId
+      act(() => {
+        fixture.editor.commands.setTextSelection(fixture.findTextPos('Top B'));
+      });
+      expect(countListItemAncestors(fixture.editor)).toBe(1);
+      dispatchKey('Tab', true);
+      expect(fixture.editor.state.doc.childCount).toBe(1);
+      expect(fixture.editor.state.doc.child(0).attrs.blockId).toBe('b_kbd_guard');
+      expect(countListItemAncestors(fixture.editor)).toBe(1);
+
+      // 2. Tab at depth 6 (second sibling) must NOT sink past MAX_LIST_NESTING_DEPTH (6)
+      act(() => {
+        fixture.editor.commands.setTextSelection(fixture.findTextPos('Nested 6B'));
+      });
+      expect(countListItemAncestors(fixture.editor)).toBe(6);
+      dispatchKey('Tab', false);
+      expect(countListItemAncestors(fixture.editor)).toBe(6);
+
+      // 3. Shift-Tab at depth 6 outdents to depth 5, and Tab back indents to depth 6
+      dispatchKey('Tab', true);
+      expect(countListItemAncestors(fixture.editor)).toBe(5);
+      dispatchKey('Tab', false);
+      expect(countListItemAncestors(fixture.editor)).toBe(6);
+    } finally {
+      fixture.cleanup();
+    }
   });
 });

@@ -1,50 +1,26 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 
-const BANNED_UI_TERMS = [
-  /\bVAD\b/i,
-  /\bSilero\b/i,
-  /\bFTS5\b/i,
-  /\bSQLite\b/i,
-  /\bOutbox\b/i,
-  /\bFIFO\b/,
-  /\bDrainer\b/i,
-  /\bExpected Revision\b/i,
-  /\bOpus\b/i,
-  /\bOgg\b/i,
-  /\bCodec\b/i,
-  /\bBitrate\b/i,
-  /\bdBFS\b/i,
-  /\bWebMessage/i,
-  /\bRenderProcessGone\b/i,
-  /\bIdle Consolidator\b/i,
-  /\bSingle Live Writer\b/i,
-  /\bPrompt Hint\b/i,
-  /\bGlossary Hint\b/i,
-  /\bSystem Prompt\b/i,
-  /\bContext Window\b/i,
-  /\bProseMirror\b/i,
-  /\bTipTap\b/i,
-  /\bNodeView\b/i,
-  /\bRaw TeX\b/i,
-  /\bBase URL\b/i,
-  /\bAPI Key\b/i,
-  /\bBearer\b/i,
-  /\bLatency\b/i,
-  /\bStacktrace\b/i,
-  /\bRing Buffer\b/i,
-  /\bFsync\b/i,
-  /\bMuxer\b/i,
-  /\bCloudflare Access\b/i,
-  /\bCF-Access\b/i,
-  /\bDead-letter\b/i,
-  /\bisClientSilenced\b/i,
-  /\bWake Lock\b/i,
-  /\bForeground Service\b/i,
-  /\bLive Model\b/i,
-  /\bConsolidator Model\b/i,
-];
+interface CanonicalUxRules {
+  bannedJargon: Array<{ term: string; source: string; flags: string; category: string }>;
+  bannedEmoji: { source: string; flags: string };
+}
 
-const EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[▶↓🎙🔴✅⚠️]/u;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const UX_RULES_PATH = path.resolve(HERE, '../../contracts/lexicon/ux-rules.json');
+const uxRules = JSON.parse(fs.readFileSync(UX_RULES_PATH, 'utf8')) as CanonicalUxRules;
+
+const BANNED_UI_TERMS = uxRules.bannedJargon.map((entry) => ({
+  term: entry.term,
+  pattern: new RegExp(entry.source, entry.flags.replace(/g/g, '')),
+}));
+
+const EMOJI_REGEX = new RegExp(
+  uxRules.bannedEmoji.source,
+  uxRules.bannedEmoji.flags.replace(/g/g, ''),
+);
 
 async function auditCurrentSurface(page: Page, checkContentForJargon = true): Promise<void> {
   // UX-2: Zero emojis
@@ -71,9 +47,9 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   }
   const jargonViolations: string[] = [];
   for (const text of chromeStrings) {
-    for (const pat of BANNED_UI_TERMS) {
-      if (pat.test(text)) {
-        jargonViolations.push(`Banned jargon ${pat} in "${text.slice(0, 120)}"`);
+    for (const rule of BANNED_UI_TERMS) {
+      if (rule.pattern.test(text)) {
+        jargonViolations.push(`Banned jargon "${rule.term}" (${rule.pattern}) in "${text.slice(0, 120)}"`);
       }
     }
   }
@@ -127,10 +103,30 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   expect(undersized, `Undersized touch targets: ${JSON.stringify(undersized)}`).toEqual([]);
 }
 
+async function switchTheme(page: Page, target: 'dark' | 'light'): Promise<void> {
+  const directBtn = page
+    .getByRole('button', { name: target === 'dark' ? 'Switch to dark mode' : 'Switch to light mode' })
+    .first();
+  if (await directBtn.isVisible().catch(() => false)) {
+    await directBtn.click();
+    return;
+  }
+  await page.getByRole('button', { name: 'Studio controls' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Studio Controls' });
+  await expect(sheet).toBeVisible();
+  await sheet
+    .getByRole('radiogroup', { name: 'Theme' })
+    .getByRole('radio', { name: target === 'dark' ? 'Dark' : 'Light' })
+    .click();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+}
+
 test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', () => {
   test('audits Empty state, Demo workspace, Live Recording, Settings, and AlertDialog in Light & Dark', async ({
     page,
   }) => {
+    expect(BANNED_UI_TERMS.length).toBeGreaterThanOrEqual(94);
     const externalRequests: string[] = [];
     page.on('request', (req) => {
       const url = req.url();
@@ -153,7 +149,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
 
     // Seed demo workspace and check Light + Dark themes
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { seedDemoWorkspace: () => void } }).__voiceNoteMock.seedDemoWorkspace();
+      (window as unknown as { __keyleafMock: { seedDemoWorkspace: () => void } }).__keyleafMock.seedDemoWorkspace();
     });
     await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
     await auditCurrentSurface(page, false);
@@ -211,10 +207,10 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     expect(lightContrasts.tipContrast).toBeGreaterThanOrEqual(4.5);
 
     // Switch to Edit mode and verify InlineMathView buttons >= 44x44px
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
     await expect(page.getByRole('button', { name: 'Edit math formula' }).first()).toBeVisible();
     await auditCurrentSurface(page, false);
-    await page.getByRole('radio', { name: 'Read' }).click();
+    await page.getByRole('button', { name: 'Done editing' }).click();
 
     // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
     if (width < 960) {
@@ -235,7 +231,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
 
     // Toggle Dark mode and verify colors change cleanly
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await switchTheme(page, 'dark');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     expect(darkBg).not.toBe(lightBg);
@@ -260,7 +256,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // Start Lecture & verify Pause / End spacing >= 12px and End confirmation dialog
-    await page.getByRole('button', { name: 'Start Lecture' }).click();
+    await page.getByRole('button', { name: 'Start Lecture' }).first().click();
     const pauseBtn = page.getByRole('button', { name: 'Pause' });
     const endBtn = page.getByRole('button', { name: 'End' });
     await expect(pauseBtn).toBeVisible();
@@ -340,7 +336,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // 2. Toggle Light -> Dark
-    await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
+    await switchTheme(page, 'dark');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-dark/);
 
@@ -354,7 +350,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // 3. Toggle Dark -> Light
-    await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
+    await switchTheme(page, 'light');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-light/);
 

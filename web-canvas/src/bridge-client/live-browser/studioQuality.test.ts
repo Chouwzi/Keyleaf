@@ -492,7 +492,7 @@ describe('Round-2 Fast-First-Chunk Endpointing, OM-LSA/Dereverb DSP & Off-Main-T
     let lastBlob: Blob | null = null;
     const createObjSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj) => {
       lastBlob = obj as Blob;
-      return 'blob:voicenote-test-worklet';
+      return 'blob:keyleaf-test-worklet';
     });
     const revokeObjSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
 
@@ -537,7 +537,7 @@ describe('Round-2 Fast-First-Chunk Endpointing, OM-LSA/Dereverb DSP & Off-Main-T
     await session.start();
     expect(createObjSpy).toHaveBeenCalledTimes(1);
     expect(addModuleSpy).toHaveBeenCalledTimes(1);
-    expect(revokeObjSpy).toHaveBeenCalledWith('blob:voicenote-test-worklet');
+    expect(revokeObjSpy).toHaveBeenCalledWith('blob:keyleaf-test-worklet');
     expect(scriptProcCalls).toBe(0);
 
     const qSpeech = new Float32Array(128).fill(0.06);

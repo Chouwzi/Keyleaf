@@ -4,12 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
+  makeCaptureReset,
   makeCourse,
-  makeHydrateState,
+  makeEndpointHealthResult,
+  makeIntentReplyError,
+  makeIntentReplyOk,
   makeLecture,
   makeNoteBlock,
-  makeTestConnectionResult,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import {
@@ -34,7 +38,7 @@ import {
 } from '../helpers/ui-audit';
 
 const AUDIO_FIXTURES_DIR = path.join(E2E_ROOT, 'fixtures', 'audio');
-const GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'voicenote-gradle-e2e.lock');
+const GRADLE_LOCK_PATH = path.join(os.tmpdir(), 'keyleaf-gradle-e2e.lock');
 
 interface JunitSummary {
   xmlFiles: number;
@@ -330,15 +334,17 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
 
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'RECORDING' });
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: lecture.id, captureState: 'RECORDING' }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [],
       }),
-    );
+    ]);
 
     const bookmarkBlock = makeNoteBlock({
       id: 'blk_bm_01',
@@ -350,36 +356,47 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
       status: 'stable',
     });
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 1, [{ type: 'insert', block: bookmarkBlock }]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 1,
+        mutations: [{ type: 'insert', block: bookmarkBlock }],
+      }),
     );
 
     const card = page.locator('.ProseMirror [data-block-id="blk_bm_01"]');
     await expect(card).toBeVisible();
     await expect(card).toContainText(APPROVED_CONTROL_TEXT.missedAudioCard);
 
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.tapTimestampUi('14:22');
-    const seek = await driver.waitForOutbound('SeekAudio');
+    const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
     expect(seek.payload.positionMs).toBe(862_000);
 
     await driver.openSettingsUi();
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await driver.testConnectionUi();
-    await driver.waitForOutbound('TestConnection');
+    const testOkReq = await driver.waitForIntent('vault.testEndpoint');
 
-    await driver.injectEnvelope(
-      makeTestConnectionResult({ ok: true, latencyMs: 2100, model: 'gemini-4-hydrogen-low' }),
+    await driver.injectFrame(
+      makeIntentReplyOk(
+        testOkReq.intentId,
+        makeEndpointHealthResult({ ok: true, latencyMs: 2100, model: 'gemini-4-hydrogen-low' }),
+      ),
     );
     await expect(page.getByText(/Connected/i).first()).toBeVisible();
 
-    await driver.injectEnvelope(
-      makeTestConnectionResult({
-        ok: false,
-        latencyMs: 500,
-        error: 'Could not reach server. Check the address or Wi-Fi.',
-      }),
+    await driver.drainIntents();
+    await driver.testConnectionUi();
+    const testFailReq = await driver.waitForIntent('vault.testEndpoint');
+
+    await driver.injectFrame(
+      makeIntentReplyError(
+        testFailReq.intentId,
+        'NETWORK_ERROR',
+        'Could not reach server. Check the address or Wi-Fi.',
+      ),
     );
     await expect(
       page.getByText(/Could not reach server\. Check the address or Wi-Fi\./i).first(),
@@ -448,7 +465,7 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
     expect(junit.failures).toBe(0);
   });
 
-  test('F6: UI executes ApplyPatchOps consolidation replace delta cleanly without leaving retracted draft ghosts', async ({
+  test('F6: UI executes notebook delta consolidation replace cleanly without leaving retracted draft ghosts', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
@@ -478,8 +495,10 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
       status: 'draft',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: lecture.id, captureState: 'RECORDING' }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -487,7 +506,7 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
         blocks: [d1, d2, d3],
         revision: 1,
       }),
-    );
+    ]);
 
     const editor = page.locator('.ProseMirror');
     await expect(editor).toContainText('Draft fragment one');
@@ -502,12 +521,16 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
       revision: 2,
     });
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        { type: 'replace', retractedBlockId: 'd1', replacement: consolidated },
-        { type: 'retract', blockId: 'd2', supersededBy: 'blk_consolidated' },
-        { type: 'retract', blockId: 'd3', supersededBy: 'blk_consolidated' },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [
+          { type: 'replace', retractedBlockId: 'd1', replacement: consolidated },
+          { type: 'retract', blockId: 'd2', supersededBy: 'blk_consolidated' },
+          { type: 'retract', blockId: 'd3', supersededBy: 'blk_consolidated' },
+        ],
+      }),
     );
 
     await expect(editor).toContainText('Binary Search Overview');
@@ -527,23 +550,22 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
 
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id, status: 'COMPLETED', durationMs: 60_000 });
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'IDLE',
+        pendingChunks: 2,
+        isSilenced: false,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [makeNoteBlock({ lectureId: lecture.id, status: 'stable' })],
-        audioStatus: {
-          lectureId: lecture.id,
-          captureState: 'IDLE',
-          elapsedMs: 60_000,
-          rmsDb: -60,
-          pendingChunks: 2,
-          isSilenced: false,
-        },
       }),
-    );
+    ]);
 
     await expect(page.getByText(/Finishing notes|Syncing|2 left|waiting/i).first()).toBeVisible();
     await assertPageZeroJargon(page);
@@ -640,14 +662,14 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
     test.setTimeout(240_000);
     const cfg = readE2eConfig();
     const repoKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/port/NotebookRepository.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/port/NotebookRepository.kt'),
       'utf8',
     );
     expect(repoKt).toContain('commitLivePatchBatch');
     expect(repoKt).toContain('applyUserEdit');
 
     const patchModelsKt = fs.readFileSync(
-      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/voicenote/core/model/OutboxPatchModels.kt'),
+      path.join(cfg.androidRoot, 'core-model/src/main/kotlin/com/keyleaf/core/model/OutboxPatchModels.kt'),
       'utf8',
     );
     expect(patchModelsKt).toContain('skippedUserLockedIds');
@@ -681,8 +703,10 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
       status: 'draft',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: lecture.id, captureState: 'RECORDING' }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -690,33 +714,39 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
         blocks: [b1, b2],
         revision: 1,
       }),
-    );
+    ]);
 
     const editor = page.locator('.ProseMirror');
     await expect(editor).toContainText('Initial complexity estimate.');
     await expect(editor).toContainText('Mistaken quadratic bound to retract.');
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
-        {
-          type: 'update',
-          block: {
-            ...b1,
-            contentMd: 'Confirmed logarithmic complexity O(log n).',
-            status: 'stable',
-            revision: 2,
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [
+          {
+            type: 'update',
+            block: {
+              ...b1,
+              contentMd: 'Confirmed logarithmic complexity O(log n).',
+              status: 'stable',
+              revision: 2,
+            },
           },
-        },
-      ]),
+        ],
+      }),
     );
 
     await expect(editor).toContainText('Confirmed logarithmic complexity O(log n).');
     await expect(editor).toContainText('Mistaken quadratic bound to retract.');
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 3, [
-        { type: 'retract', blockId: 'b2', supersededBy: 'b1' },
-      ]),
+    await driver.injectFrame(
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 3,
+        mutations: [{ type: 'retract', blockId: 'b2', supersededBy: 'b1' }],
+      }),
     );
 
     await assertZeroLayoutAnimations(page);
@@ -725,7 +755,7 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
     });
   });
 
-  test('F7: Edit mode emits UserEditBlock and hides user_locked/superseded/retracted jargon across UI chrome', async ({
+  test('F7: Edit mode emits notebook.editBlock and hides user_locked/superseded/retracted jargon across UI chrome', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
@@ -741,26 +771,20 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
       status: 'stable',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({ lectureId: null, captureState: 'IDLE' }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [b1],
-        audioStatus: {
-          lectureId: null,
-          captureState: 'IDLE',
-          elapsedMs: 0,
-          rmsDb: -60,
-          pendingChunks: 0,
-          isSilenced: false,
-        },
       }),
-    );
+    ]);
 
     await driver.setEditorModeUi('Edit');
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     const blockEl = page.locator('.ProseMirror [data-block-id="b1"]').first();
     await expect(blockEl).toBeVisible();
@@ -768,7 +792,7 @@ test.describe('Tier 1 — F5..F7 OpenAI Audio Client, Live Writer + Consolidator
     await page.keyboard.type(' Edited by student.');
     await page.locator('header').first().click();
 
-    const editMsg = await driver.waitForOutbound('UserEditBlock');
+    const editMsg = await driver.waitForIntent('notebook.editBlock');
     expect(editMsg.payload.lectureId).toBe(lecture.id);
     expect(editMsg.payload.blockId).toBe('b1');
 

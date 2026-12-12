@@ -40,11 +40,11 @@ describe('App under React.StrictMode', () => {
     }
     document.body.innerHTML = '';
     window.history.replaceState({}, '', '/');
-    delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+    delete (window as unknown as Record<string, unknown>).__keyleafMock;
     vi.restoreAllMocks();
   });
 
-  it('keeps NativeBridge and BrowserMockAdapter active after StrictMode double-mount so Start Lecture and pushKotlinMessage work', async () => {
+  it('keeps HostRuntime and InMemoryHostLink active after StrictMode double-mount so Start Lecture and pushKotlinMessage work', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -75,12 +75,12 @@ describe('App under React.StrictMode', () => {
       Array.from(container.querySelectorAll('button')).some((b) => b.textContent?.includes('Pause')),
     ).toBe(true);
 
-    // window.__voiceNoteMock.pushKotlinMessage MUST also hydrate live state
+    // window.__keyleafMock.pushKotlinMessage MUST also hydrate live state
     const hook = (
       window as unknown as {
-        __voiceNoteMock?: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock?: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
     expect(hook).toBeDefined();
 
     await act(async () => {

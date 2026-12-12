@@ -1,4 +1,4 @@
-# Gitflow & 4-Developer Vibe-Coding Team Protocol
+# Keyleaf Gitflow & 4-Developer Vibe-Coding Team Protocol
 
 This document defines the exact branching, PR, review, and release contract enforced locally (`.githooks/`, `.agents/hooks.json`) and remotely (`.github/workflows/ci.yml`, GitHub Rulesets).
 
@@ -49,7 +49,7 @@ flowchart LR
 Format: `<type>(<optional-scope>): <imperative lowercase summary>`
 
 - **Allowed types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
-- **Recommended scopes:** `web`, `editor`, `visual`, `audio`, `ai`, `android`, `ext`, `e2e`, `ci`, `harness`, `docs`, `release`
+- **Recommended scopes:** `web`, `editor`, `visual`, `audio`, `ai`, `android`, `desktop`, `apple`, `cloud`, `ext`, `e2e`, `contracts`, `ci`, `harness`, `docs`, `release`
 - **Examples:**
   - `feat(editor): add collapsible callout keyboard shortcut`
   - `fix(audio): prevent VAD ring buffer underflow on pause`
@@ -64,7 +64,7 @@ Format: `<type>(<optional-scope>): <imperative lowercase summary>`
    git fetch origin
    git checkout -b feature/<your-task> origin/develop
    ```
-   Never prompt an agent while sitting on `main` or `develop`. Local hooks and `.agents/hooks.json` will hard-block commits and pushes there.
+   Never prompt an agent while sitting on `main` or `develop`. Local hooks and `.agents/hooks.json` hard-block edits, commits, and pushes on protected branches (you can also check branch compliance explicitly with `node scripts/verify.mjs --check-gitflow`).
 2. **Declare Scope Before Prompting:**
    Tell your agent explicitly which folder(s) it owns and which hot files are off-limits (see `docs/architecture/repo-map.md`). Keep each PR focused on **one vertical slice** (target `<= 25` changed files / `<= 600` net lines where feasible).
 3. **Sync Frequently During Long Sessions:**
@@ -73,7 +73,7 @@ Format: `<type>(<optional-scope>): <imperative lowercase summary>`
    git fetch origin && git rebase origin/develop
    ```
 4. **Verify Mechanically Before Pushing:**
-   Every agent MUST run `node scripts/verify.mjs` and paste real command output into the PR description. Never claim "tests pass" without fresh output.
+   Every agent MUST run `node scripts/verify.mjs` (or `node scripts/verify.mjs --all` for cross-surface changes) and paste real command output into the PR description. Never claim "tests pass" without fresh output.
 5. **Human-in-the-Loop Peer Review:**
    - Open a **Draft PR** while iterating with an agent; mark **Ready for Review** once `CI Gate` is green.
    - Another teammate reviews architecture, UX rules, security, and hot-file diffs (1 approving review required by GitHub Rulesets).
@@ -88,23 +88,23 @@ Format: `<type>(<optional-scope>): <imperative lowercase summary>`
    ```bash
    git fetch origin && git checkout -b release/v1.6.0 origin/develop
    ```
-2. Bump all 4 version files + Android `versionCode` atomically:
+2. Bump all **8 version files** (`contracts/manifest.json`, `web-canvas/package.json`, `tests/e2e/package.json`, `chrome-extension/manifest.json`, `android-app/app/build.gradle.kts`, `desktop-app/Cargo.toml`, `apple-app/Config/Version.xcconfig`, `cloud-backbone/package.json`) + Android `versionCode` & Apple `CURRENT_PROJECT_VERSION` atomically:
    ```bash
    node scripts/bump-version.mjs 1.6.0
    node scripts/verify.mjs --release v1.6.0
    git commit -am "chore(release): prepare v1.6.0"
    git push -u origin release/v1.6.0
    ```
-3. Open PR `release/v1.6.0 -> main` (CI automatically sets `force_all = true`, running Web + Chrome Extension + Web E2E + Android Unit Tests + APK build).
+3. Open PR `release/v1.6.0 -> main` (CI automatically sets `force_all = true`, running Harness + Web + Chrome Extension + Web E2E + Android Unit Tests & APK + Desktop Rust Ubuntu/macOS + Apple iOS Swift 6 + Cloud Backbone).
 4. After 1 approval and green `CI Gate`, **Create a merge commit** into `main`.
-5. Wait for `backmerge.yml` to automatically open a `backmerge/* -> develop` PR (and merge it with a merge commit).
-6. Tag `main` with an annotated tag to trigger automated CD (`release.yml`):
+5. Wait for `.github/workflows/backmerge.yml` to automatically open a `backmerge/* -> develop` PR and merge it with a merge commit. Note: `.github/workflows/backmerge.yml` prefers `secrets.BACKMERGE_TOKEN` (falling back to `secrets.GITHUB_TOKEN`) for both `actions/checkout` and `GH_TOKEN`; configuring `BACKMERGE_TOKEN` ensures auto-created/updated backmerge PRs trigger `CI Gate` automatically without needing a manual close/reopen.
+6. Tag `main` with an annotated tag to trigger automated CD (`.github/workflows/release.yml`):
    ```bash
    git fetch origin && git checkout main && git pull --ff-only
    git tag -a v1.6.0 -m "Release v1.6.0: <highlights>"
    git push origin v1.6.0
    ```
-   `release.yml` automatically builds and attaches Web bundle `.zip`, Chrome Extension `.zip`, Android `.apk`, and `SHA256SUMS.txt` to a GitHub Release.
+   `.github/workflows/release.yml` automatically builds and attaches Keyleaf Web bundle `.zip`, Chrome Extension `.zip`, Android `.apk` (verified for 16 KB ELF page alignment), and `SHA256SUMS.txt` to a GitHub Release.
 
 ### Emergency Hotfix (`main -> hotfix/* -> main + backmerge -> develop`)
 1. Branch from `origin/main`: `git checkout -b hotfix/v1.6.1 origin/main`

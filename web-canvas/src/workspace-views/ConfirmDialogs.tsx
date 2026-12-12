@@ -30,7 +30,7 @@ export function ConfirmDialogs({
         onCancel={onCancel}
         onConfirm={() => onConfirmEndLecture(dialog.lectureId)}
         title="End this lecture?"
-        description="Recording will stop and any remaining notes will finish syncing."
+        description="Recording will stop and any remaining notes will finish syncing. You can continue this lecture later."
         cancelLabel="Keep Recording"
         confirmLabel="End Lecture"
         confirmVariant="danger"

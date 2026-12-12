@@ -22,6 +22,7 @@ export interface CustomSelectProps {
   options: ReadonlyArray<SelectOption>;
   onChange: (value: string) => void;
   placeholder?: string;
+  variant?: 'default' | 'ghost';
   disabled?: boolean;
   className?: string;
 }
@@ -34,6 +35,7 @@ export function CustomSelect({
   options,
   onChange,
   placeholder = 'Select',
+  variant = 'default',
   disabled = false,
   className,
 }: CustomSelectProps) {
@@ -207,12 +209,22 @@ export function CustomSelect({
         aria-label={label ? undefined : ariaLabel}
         onClick={() => (open ? closeMenu(true) : openMenu())}
         onKeyDown={handleTriggerKeyDown}
-        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-between gap-2 rounded-lg px-3 text-[14px] font-medium transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          color: selectedOption ? 'var(--text-primary)' : 'var(--text-muted)',
-          border: '1px solid var(--border-strong)',
-        }}
+        className={cn(
+          variant === 'ghost'
+            ? 'group -my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-between gap-1.5 border-0 bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed'
+            : 'inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-between gap-2 rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed',
+        )}
+        style={
+          variant === 'ghost'
+            ? {
+                color: selectedOption ? 'var(--text-secondary)' : 'var(--text-muted)',
+              }
+            : {
+                backgroundColor: 'var(--bg-canvas)',
+                color: selectedOption ? 'var(--text-primary)' : 'var(--text-muted)',
+                border: '1px solid var(--border-hairline)',
+              }
+        }
       >
         <span className="truncate">{selectedOption ? selectedOption.label : placeholder}</span>
         <span
@@ -222,7 +234,7 @@ export function CustomSelect({
             transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
           }}
         >
-          <Icon name="chevron-down" size={16} />
+          <Icon name="chevron-down" size={variant === 'ghost' ? 14 : 16} />
         </span>
       </button>
 

@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   handleAiProxyRequest,
-  isAllowedProxyRequestOrigin,
   pcAiProxyPlugin,
   validateAiProxyTargetUrl,
 } from '../../../vite.config';
@@ -58,9 +57,14 @@ function makeMemoryStorage(): Storage {
   };
 }
 
-function makeMockProxyPair() {
+function makeMockProxyPair(requestHeaders: IncomingMessage['headers'] = {}) {
   const reqEmitter = new EventEmitter();
-  const req = Object.assign(reqEmitter, { url: '/__ai_proxy', method: 'POST' }) as unknown as IncomingMessage;
+  const socket = { remoteAddress: '127.0.0.1', destroyed: false };
+  const req = Object.assign(reqEmitter, {
+    url: '/__ai_proxy', method: 'POST',
+    headers: { host: '127.0.0.1:5173', ...requestHeaders },
+    socket,
+  }) as unknown as IncomingMessage;
   const headers = new Map<string, string>();
   const writtenChunks: string[] = [];
   const state = { headersFlushed: false, resEnded: false };
@@ -78,7 +82,7 @@ function makeMockProxyPair() {
       (res as { writableEnded: boolean }).writableEnded = true;
     },
   } as unknown as ServerResponse;
-  return { reqEmitter, req, res, headers, writtenChunks, state };
+  return { reqEmitter, req, res, headers, writtenChunks, state, socket };
 }
 
 afterEach(() => {
@@ -105,7 +109,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
       });
     }) as unknown as typeof fetch;
 
-    const { reqEmitter, req, res, headers, writtenChunks, state } = makeMockProxyPair();
+    const { reqEmitter, req, res, headers, writtenChunks, state, socket } = makeMockProxyPair();
     handleAiProxyRequest(req, res, vi.fn(), fakeFetch);
     reqEmitter.emit('data', Buffer.from(JSON.stringify({
       targetUrl: 'http://127.0.0.1:8045/v1/chat/completions',
@@ -114,7 +118,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     reqEmitter.emit('end');
 
     await vi.waitFor(() => expect(state.headersFlushed).toBe(true));
-    expect(headers.get('x-voicenote-proxy')).toBe('1');
+    expect(headers.get('x-keyleaf-proxy')).toBe('1');
     expect(headers.get('cache-control')).toContain('no-cache');
 
     pushUpstreamChunk(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'));
@@ -122,6 +126,7 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     expect(writtenChunks[0]).toContain('"Hi"');
     expect(state.resEnded).toBe(false);
 
+    socket.destroyed = true;
     reqEmitter.emit('close');
     expect(capturedSignal?.aborted).toBe(true);
     closeUpstream();
@@ -134,13 +139,21 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     )) as unknown as typeof fetch;
 
-    const { reqEmitter, req, res, headers, writtenChunks } = makeMockProxyPair();
+    const { reqEmitter, req, res, headers, writtenChunks } = makeMockProxyPair({
+      origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin',
+    });
     handleAiProxyRequest(req, res, vi.fn(), fakeFetch);
-    reqEmitter.emit('data', Buffer.from(JSON.stringify({ targetUrl: 'http://127.0.0.1:8045/v1/chat/completions' })));
+    reqEmitter.emit('data', Buffer.from(JSON.stringify({
+      targetUrl: 'http://127.0.0.1:8045/v1/chat/completions',
+      headers: { 'X-Keyleaf-Proxy-Hop': 'invalid', Authorization: 'Bearer mock-provider' },
+    })));
     reqEmitter.emit('end');
 
     await vi.waitFor(() => expect(writtenChunks.join('')).toContain('"OK"'));
-    expect(headers.get('x-voicenote-proxy')).toBe('1');
+    expect(headers.get('x-keyleaf-proxy')).toBe('1');
+    const [, init] = vi.mocked(fakeFetch).mock.calls[0]!;
+    expect(new Headers(init?.headers).get('x-keyleaf-proxy-hop')).toBe('1');
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer mock-provider');
   });
 
   it('rejects non-http(s) schemes, embedded credentials, and cloud metadata/link-local hosts without calling fetch', async () => {
@@ -203,24 +216,22 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     expect(validateAiProxyTargetUrl('http://[::1]:8045/v1/chat/completions').ok).toBe(true);
     expect(validateAiProxyTargetUrl('https://api.openai.com/v1/chat/completions').ok).toBe(true);
 
-    // Cross-site CSRF->SSRF guard via Origin / Sec-Fetch-Site headers
-    expect(isAllowedProxyRequestOrigin(undefined)).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin' })).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ origin: 'http://localhost:4173', 'sec-fetch-site': 'same-origin' })).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ origin: 'http://[::1]:5173' })).toBe(true);
-    expect(isAllowedProxyRequestOrigin({ 'sec-fetch-site': 'cross-site' })).toBe(false);
-    expect(isAllowedProxyRequestOrigin({ origin: 'https://evil.example' })).toBe(false);
-    expect(isAllowedProxyRequestOrigin({ origin: 'null' })).toBe(false);
+    expect(validateAiProxyTargetUrl('https://example.test/__file_summary').ok).toBe(false);
+    expect(validateAiProxyTargetUrl('https://example.test/__ai_proxy').ok).toBe(false);
+  });
 
+  it('accepts only local requests from this origin or native clients', () => {
     const crossSiteCases: Array<Record<string, string>> = [
       { 'sec-fetch-site': 'cross-site', origin: 'http://127.0.0.1:5173' },
-      { origin: 'https://attacker.example' },
+      { 'sec-fetch-site': 'same-site' },
+      { origin: 'http://127.0.0.1:4173' },
+      { origin: 'https://other.example' },
       { origin: 'null' },
+      { 'x-keyleaf-proxy-hop': '1' },
     ];
     for (const reqHeaders of crossSiteCases) {
       const fakeFetch = vi.fn();
-      const { req, res, state } = makeMockProxyPair();
-      (req as unknown as { headers: Record<string, string> }).headers = reqHeaders;
+      const { req, res, state } = makeMockProxyPair(reqHeaders);
       handleAiProxyRequest(req, res, vi.fn(), fakeFetch as unknown as typeof fetch);
       expect(state.resEnded).toBe(true);
       expect(res.statusCode).toBe(403);
@@ -400,7 +411,7 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
     const proxy401Fetch = vi.fn(async () => {
       return new Response('{"error":"unauthorized"}', {
         status: 401,
-        headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+        headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
       });
     }) as unknown as typeof fetch;
 
@@ -409,7 +420,7 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
     await expect(
       client401.completeAudioChunk(TEST_SETTINGS, 'sys', 'ctx', sampleWav),
     ).rejects.toThrow('Invalid access key.');
-    // MUST NOT retry direct targetUrl when proxy already responded with x-voicenote-proxy: 1!
+    // MUST NOT retry direct targetUrl when proxy already responded with x-keyleaf-proxy: 1!
     expect(proxy401Fetch).toHaveBeenCalledTimes(1);
 
     // 400 stream unsupported -> retries with JSON and still invokes onPartialVerbatim once
@@ -418,14 +429,14 @@ describe('3. PcAiClient — progressive SSE streaming, split Vietnamese UTF-8 sa
       calls += 1;
       if (calls === 1) {
         return new Response('{"error":"stream and response_format not supported"}', {
-          status: 400, headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+          status: 400, headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         });
       }
       const content = JSON.stringify({
         verbatim_heard: 'Kết quả dự phòng JSON thành công.', no_lecture_content: false, ops: [],
       });
       return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
-        status: 200, headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+        status: 200, headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
       });
     }) as unknown as typeof fetch;
 
@@ -637,11 +648,29 @@ describe('5. BrowserLiveAdapter — 3-tier real-time caption priority & end-to-e
       for (const m of code.matchAll(/(?:import|export)\s+(?:type\s+)?[\s\S]*?\sfrom\s+['"]([^'"]+)['"]/g)) {
         if (m[1]) specs.push(m[1]);
       }
+      for (const m of code.matchAll(/(?:^|;)\s*import\s+['"]([^'"]+)['"]/gm)) {
+        if (m[1]) specs.push(m[1]);
+      }
       for (const m of code.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+        if (m[1]) specs.push(m[1]);
+      }
+      for (const m of code.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
         if (m[1]) specs.push(m[1]);
       }
       return specs;
     };
+
+    expect(
+      extractSpecifiers(
+        [
+          "import foo from './a';",
+          "export { bar } from './b';",
+          "import './c';",
+          "const d = import('./d');",
+          "const e = require('./e');",
+        ].join('\n'),
+      ),
+    ).toEqual(['./a', './b', './c', './d', './e']);
 
     // Gate 1: Zero imports from living-editor/ or workspace-views/ inside src/bridge-client/ (all files)
     const bridgeFiles = collectTsFiles(path.join(srcRoot, 'bridge-client'), true);
@@ -682,7 +711,35 @@ describe('5. BrowserLiveAdapter — 3-tier real-time caption priority & end-to-e
       }
     }
 
-    // Gate 4: Deepened synthesis & audio/media modules contain zero hidden localStorage reads,
+    // Gate 4: src/living-editor/ production files never import bridge-client/live-browser/ or workspace-views/
+    const livingEditorFiles = collectTsFiles(path.join(srcRoot, 'living-editor'), false);
+    expect(livingEditorFiles.length).toBeGreaterThan(0);
+    for (const file of livingEditorFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(
+          spec,
+          `${rel} must not import from bridge-client/live-browser/ or workspace-views/`,
+        ).not.toMatch(/(?:^|\/)(?:bridge-client\/live-browser|live-browser|workspace-views)(?:\/|$)/);
+      }
+    }
+
+    // Gate 5: src/ui-primitives/ production files stay pure (never import bridge-client/, living-editor/, or workspace-views/)
+    const uiPrimitiveFiles = collectTsFiles(path.join(srcRoot, 'ui-primitives'), false);
+    expect(uiPrimitiveFiles.length).toBeGreaterThan(0);
+    for (const file of uiPrimitiveFiles) {
+      const rel = path.relative(srcRoot, file).replaceAll('\\', '/');
+      const specs = extractSpecifiers(fs.readFileSync(file, 'utf8'));
+      for (const spec of specs) {
+        expect(
+          spec,
+          `${rel} must not import from bridge-client/, living-editor/, or workspace-views/`,
+        ).not.toMatch(/(?:^|\/)(?:bridge-client|living-editor|workspace-views)(?:\/|$)/);
+      }
+    }
+
+    // Gate 6: Deepened synthesis & audio/media modules contain zero hidden localStorage reads,
     // zero dynamic import('./pcAudioEngine'), zero RefinerCallbacks bags, and acyclic pcAudioDsp
     const synthesisSrc = fs.readFileSync(path.resolve(HERE, './pcAiPipeline.ts'), 'utf8');
     const audioEngineSrc = fs.readFileSync(path.resolve(HERE, './pcAudioEngine.ts'), 'utf8');

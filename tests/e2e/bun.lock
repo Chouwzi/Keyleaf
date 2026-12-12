@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "voicenote-e2e",
+      "name": "keyleaf-e2e",
       "devDependencies": {
         "@playwright/test": "1.61.1",
         "@types/node": "24.19.4",

@@ -2,14 +2,19 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  type HostRuntime,
+} from '../bridge-client';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let activeBridge: NativeBridge | null = null;
+let activeRuntime: HostRuntime | null = null;
 
 function mockViewportWidth(widthPx: number): void {
   Object.defineProperty(window, 'matchMedia', {
@@ -31,21 +36,25 @@ function mockViewportWidth(widthPx: number): void {
   });
 }
 
-function mountDemoShell(): { el: HTMLElement; bridge: NativeBridge } {
-  const adapter = new BrowserMockAdapter({
+function mountDemoShell(): { el: HTMLElement; runtime: HostRuntime } {
+  const link = new InMemoryHostLink({
     targetWindow: window,
     autoInstallHook: true,
     seedDemo: true,
   });
-  const b = new NativeBridge(adapter);
-  activeBridge = b;
+  const runtime = createHostRuntime(link);
+  activeRuntime = runtime;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(<WorkspaceShell bridge={b} />);
+    root!.render(
+      <HostRuntimeProvider runtime={runtime}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
   });
-  return { el: container, bridge: b };
+  return { el: container, runtime };
 }
 
 afterEach(() => {
@@ -55,20 +64,20 @@ afterEach(() => {
     });
     root = null;
   }
-  activeBridge?.dispose();
-  activeBridge = null;
+  activeRuntime?.dispose();
+  activeRuntime = null;
   container?.remove();
   container = null;
   document.body.innerHTML = '';
   window.localStorage.clear();
-  delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+  delete (window as unknown as Record<string, unknown>).__keyleafMock;
   vi.restoreAllMocks();
 });
 
 describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and Settings Overlay', () => {
   it('renders PC Split Studio (>=1280px) with top course strip, contextual sub-header, and simultaneous Outline + Ask Split Inspector', () => {
     mockViewportWidth(1440);
-    const { el, bridge } = mountDemoShell();
+    const { el, runtime } = mountDemoShell();
 
     // 1. Top horizontal course strip with course tabs + search + theme + settings
     const courseStrip = el.querySelector('aside[aria-label="Course navigation"]') as HTMLElement;
@@ -82,20 +91,37 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(courseStrip.querySelector('#sidebar-search')).not.toBeNull();
     expect(courseStrip.querySelector('button[aria-label="Settings"]')).not.toBeNull();
 
-    // 2. Contextual studio sub-header with course crumb, Saved badge, Audio source, Note mode, Export, Start Lecture
+    // 2. Clean inline Stitch doc-meta-bar above the notes canvas (Course · Date · Duration, Saved pill, Edit notes toggle)
     const studioHeader = el.querySelector('header[data-studio-header="desktop"]') as HTMLElement;
     expect(studioHeader).not.toBeNull();
     expect(studioHeader.textContent).toContain('Data Structures & Algorithms');
-    expect(studioHeader.textContent).toContain('Balanced Search Trees & Graph Paths');
     expect(studioHeader.textContent).toContain('Saved');
+    expect(studioHeader.querySelector('[data-testid="edit-notes-toggle"]')?.textContent).toContain(
+      'Edit notes',
+    );
+    expect(studioHeader.querySelector('[role="radiogroup"][aria-label="Audio source"]')).toBeNull();
 
-    // 3. Unified Split Inspector shows Voice Monitor, Outline, AND Ask cards simultaneously by default
+    // 3. Unified 2-Card Right Studio Inspector: Card 1 Voice Monitor + Audio source + Start Lecture; Card 2 Outline | Ask AI tabs
     const inspector = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(inspector).not.toBeNull();
-    expect(inspector.getAttribute('data-inspector-mode')).toBe('split');
+    expect(inspector.getAttribute('data-inspector-mode')).toBe('outline');
     expect(inspector.textContent).toContain('Voice monitor ready');
+    expect(
+      inspector.querySelector('[role="radiogroup"][aria-label="Audio source"]'),
+    ).not.toBeNull();
+    expect(inspector.textContent).toContain('Start Lecture');
     expect(inspector.textContent).toContain('Outline');
     expect(inspector.textContent).toContain('Rotation & Height Balance');
+
+    // Switch Card 2 segmented view to Ask AI and verify full-height Ask panel
+    const askTab = inspector.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement | null;
+    expect(askTab).not.toBeNull();
+    act(() => {
+      askTab!.click();
+    });
+    expect(inspector.getAttribute('data-inspector-mode')).toBe('ask');
     expect(inspector.textContent).toContain('Ask anything about this session');
     expect(
       inspector.querySelector('input[placeholder="Ask a question about this session..."]'),
@@ -109,36 +135,40 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     act(() => {
       osTab!.click();
     });
-    expect(bridge.getSnapshot().activeCourseId).not.toBeNull();
+    expect(runtime.read().document.activeCourseId).not.toBeNull();
   });
 
   it('renders Minimalist Mobile Lecture View (<960px) with centered status bar, metadata row, floating action dock, and studio controls sheet', () => {
     mockViewportWidth(390);
     const { el } = mountDemoShell();
 
-    // 1. Minimalist single-row mobile top bar
+    // 1. Minimalist single-row mobile top bar (3 items: Menu | Title + Status | Controls)
     const mobileHeader = el.querySelector('header[data-studio-header="mobile"]') as HTMLElement;
     expect(mobileHeader).not.toBeNull();
     expect(mobileHeader.querySelector('button[aria-label="Show sidebar"]')).not.toBeNull();
     expect(mobileHeader.textContent).toContain('Balanced Search Trees & Graph Paths');
-    expect(mobileHeader.textContent).toContain('Saved · Read mode');
+    expect(mobileHeader.textContent).toContain('Saved · Ready');
 
     const controlsBtn = mobileHeader.querySelector(
       'button[aria-label="Studio controls"]',
     ) as HTMLButtonElement;
     expect(controlsBtn).not.toBeNull();
 
-    // 2. Lecture metadata row above notes
+    // 2. Inline single-row lecture metadata bar above notes with short course code & compact Edit toggle
     const metaRow = el.querySelector('[data-testid="mobile-lecture-meta"]') as HTMLElement;
     expect(metaRow).not.toBeNull();
-    expect(metaRow.textContent).toContain('Data Structures & Algorithms');
+    expect(metaRow.textContent).toContain('DSA');
+    expect(metaRow.querySelector('button[aria-label="Open course Data Structures & Algorithms"]')).not.toBeNull();
+    expect(metaRow.querySelector('[data-testid="mobile-edit-toggle"]')).not.toBeNull();
 
     // 3. Sleek floating bottom action dock
     const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
     expect(dock).not.toBeNull();
     expect(dock.querySelector('button[aria-label="Lecture outline"]')).not.toBeNull();
     expect(dock.textContent).toContain('Ask');
-    expect(dock.textContent).toContain('Start Lecture');
+    const recordBtn = dock.querySelector('button[aria-label="Start Lecture"]') as HTMLButtonElement;
+    expect(recordBtn).not.toBeNull();
+    expect(recordBtn.textContent).toContain('Record');
     expect(dock.querySelector('button[aria-label="Export"]')).not.toBeNull();
 
     // 4. Opening Studio controls sheet exposes Audio source, Note mode, and Appearance
@@ -188,7 +218,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(dialog.textContent).toContain('75%');
     expect(dialog.textContent).toContain('Noise suppression');
     expect(dialog.textContent).toContain('Meeting Recording');
-    expect(dialog.textContent).toContain('Auto-record online meetings');
+    expect(dialog.textContent).toContain('Offer to record online meetings');
     expect(dialog.textContent).toContain('Save local audio backup');
     expect(dialog.textContent).toContain('Display theme');
     expect(dialog.textContent).toContain('Server Address');

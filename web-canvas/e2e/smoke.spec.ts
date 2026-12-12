@@ -19,6 +19,13 @@ test('renders minimalist flat baseline with theme toggle and zero native control
   expect(nativeControlsCount).toBe(0);
 
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-  await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+  const darkBtn = page.getByRole('button', { name: 'Switch to dark mode' });
+  if (await darkBtn.isVisible().catch(() => false)) {
+    await darkBtn.click();
+  } else {
+    await page.getByRole('button', { name: 'Studio controls' }).click();
+    await page.getByRole('radiogroup', { name: 'Theme' }).getByRole('radio', { name: 'Dark' }).click();
+    await page.keyboard.press('Escape');
+  }
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 });

@@ -1,14 +1,22 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { BlockType, NoteBlock } from '../../bridge-client/types';
+import { escapeMarkdownText, toSafeHttpHref } from '../../shared/markdownText';
+import {
+  parseMarkdownListTree,
+  resolveOrderedListStart,
+  type ParsedListTree,
+} from '../../shared/noteFormatting';
 import { normalizeHighlightColor, type HighlightColor } from '../extensions/HighlightMark';
 import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+
+const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 
 const HIGHLIGHT_COLOR_PREFIX_RE =
-  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
+  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([\s\S]+)$/;
 
 const MAX_INLINE_NESTING_DEPTH = 6;
 
@@ -246,8 +254,28 @@ function tryParseMarkdownLink(
   return failAfterBracket(buildFullLineMatchCache(raw, openParenIdx, '(', ')', hrefLineEnd));
 }
 
+function pushTextWithBreaks(nodes: JSONContent[], text: string): void {
+  if (!text) return;
+  if (!text.includes('\n') && !text.includes('\r')) {
+    nodes.push({ type: 'text', text });
+    return;
+  }
+  const parts = text.split(/\r?\n/);
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.length > 0) {
+      nodes.push({ type: 'text', text: part });
+    }
+    if (i < parts.length - 1) {
+      nodes.push({ type: 'hardBreak' });
+    }
+  }
+}
+
 function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): void {
-  if (token.startsWith('***') && token.endsWith('***') && token.length > 6) {
+  if (token.startsWith('&#')) {
+    nodes.push({ type: 'text', text: String.fromCharCode(Number(token.slice(2, -1))) });
+  } else if (token.startsWith('***') && token.endsWith('***') && token.length > 6) {
     const inner = token.slice(3, -3);
     if (depth < MAX_INLINE_NESTING_DEPTH) {
       const parsed = attachMarkToNodes(
@@ -300,6 +328,16 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
       type: 'inlineMath',
       attrs: { latex: token.slice(1, -1) },
     });
+  } else if (token.startsWith('\\(') && token.endsWith('\\)') && token.length > 4) {
+    const latex = token.slice(2, -2).trim();
+    if (latex.length > 0) {
+      nodes.push({
+        type: 'inlineMath',
+        attrs: { latex },
+      });
+    } else {
+      pushTextWithBreaks(nodes, token);
+    }
   } else if (token.startsWith('==') && token.endsWith('==') && token.length > 4) {
     const rawInner = token.slice(2, -2);
     const colorMatch = rawInner.match(HIGHLIGHT_COLOR_PREFIX_RE);
@@ -334,12 +372,15 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
       nodes.push({ type: 'text', text: inner, marks: [{ type: 'underline' }] });
     }
   } else {
-    nodes.push({ type: 'text', text: token });
+    pushTextWithBreaks(nodes, token);
   }
 }
 
 export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   if (!raw) return [];
+  // Brackets past the last possible link separator can only be plain text or other markup.
+  const lastLinkEnd = raw.lastIndexOf(')');
+  const lastLinkSeparator = lastLinkEnd > 0 ? raw.lastIndexOf('](', lastLinkEnd - 1) : -1;
   const nodes: JSONContent[] = [];
   let textStart = 0;
   let scanPos = 0;
@@ -360,9 +401,15 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
 
     const match = cachedSimpleMatch;
     const linkSearchStart = scanPos > skipBracketsBefore ? scanPos : skipBracketsBefore;
-    const linkBracketIdx = linkSearchStart < raw.length ? raw.indexOf('[', linkSearchStart) : -1;
+    const linkBracketIdx = linkSearchStart < lastLinkSeparator
+      ? raw.indexOf('[', linkSearchStart)
+      : -1;
 
-    if (linkBracketIdx !== -1 && (match === null || linkBracketIdx < match.index)) {
+    if (
+      linkBracketIdx !== -1 &&
+      linkBracketIdx < lastLinkSeparator &&
+      (match === null || linkBracketIdx < match.index)
+    ) {
       const attempt = tryParseMarkdownLink(
         raw,
         linkBracketIdx,
@@ -372,28 +419,29 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
       lineBracketCache = attempt.lineBracketCache;
       lineParenCache = attempt.lineParenCache;
       if (attempt.ok) {
+        const href = toSafeHttpHref(attempt.href);
         if (linkBracketIdx > textStart) {
-          nodes.push({ type: 'text', text: raw.slice(textStart, linkBracketIdx) });
+          pushTextWithBreaks(nodes, raw.slice(textStart, linkBracketIdx));
         }
         const labelText = attempt.label || attempt.href;
-        if (attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<]/.test(attempt.label)) {
-          nodes.push(
-            ...attachMarkToNodes(parseInlineMarkdown(attempt.label, depth + 1), {
-              type: 'link',
-              attrs: { href: attempt.href },
-            }),
-          );
-        } else {
-          nodes.push({
-            type: 'text',
-            text: labelText,
-            marks: [{ type: 'link', attrs: { href: attempt.href } }],
-          });
+        if (href) {
+          const label: JSONContent[] =
+            attempt.label && depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<&\\]/.test(attempt.label)
+              ? parseInlineMarkdown(attempt.label, depth + 1)
+              : [{ type: 'text', text: labelText }];
+          nodes.push(...attachMarkToNodes(label, { type: 'link', attrs: { href } }));
+        } else if (attempt.label) {
+          if (depth < MAX_INLINE_NESTING_DEPTH && /[*`[\]$=~<&\\]/.test(attempt.label)) {
+            nodes.push(...parseInlineMarkdown(attempt.label, depth + 1));
+          } else {
+            pushTextWithBreaks(nodes, attempt.label);
+          }
         }
         textStart = attempt.endIdx;
         scanPos = attempt.endIdx;
-        cachedSimpleMatch = null;
-        simpleDone = false;
+        if (cachedSimpleMatch !== null && cachedSimpleMatch.index < attempt.endIdx) {
+          cachedSimpleMatch = null;
+        }
       } else {
         if (attempt.skipBracketsBefore > skipBracketsBefore) {
           skipBracketsBefore = attempt.skipBracketsBefore;
@@ -404,7 +452,7 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
 
     if (match !== null) {
       if (match.index > textStart) {
-        nodes.push({ type: 'text', text: raw.slice(textStart, match.index) });
+        pushTextWithBreaks(nodes, raw.slice(textStart, match.index));
       }
       pushSimpleToken(nodes, match[0], depth);
       textStart = match.index + match[0].length;
@@ -416,34 +464,121 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   }
 
   if (textStart < raw.length) {
-    nodes.push({ type: 'text', text: raw.slice(textStart) });
+    pushTextWithBreaks(nodes, raw.slice(textStart));
   }
   return nodes;
 }
 
-function listItemsFromLines(contentMd: string): JSONContent[] {
-  const lines = contentMd
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^(\s*[-*•]\s+|\s*\d+[.)]\s+)/, '').trim())
-    .filter((line) => line.length > 0);
-  const safeLines = lines.length > 0 ? lines : [''];
-  return safeLines.map((line) => {
-    const inline = parseInlineMarkdown(line);
+function buildTipTapListContent(tree: ParsedListTree): JSONContent[] {
+  if (tree.items.length === 0) {
+    return [
+      {
+        type: 'listItem',
+        content: [{ type: 'paragraph' }],
+      },
+    ];
+  }
+  return tree.items.map((item) => {
+    const inline = parseInlineMarkdown(item.text);
+    const content: JSONContent[] = [
+      {
+        type: 'paragraph',
+        ...(inline.length > 0 ? { content: inline } : {}),
+      },
+    ];
+    for (const child of item.children) {
+      if (child.kind === 'numbered') {
+        const explicitStart =
+          child.explicitStart !== null && child.explicitStart > 1 ? child.explicitStart : null;
+        content.push({
+          type: 'orderedList',
+          attrs: {
+            start: child.explicitStart ?? 1,
+            explicitStart,
+          },
+          content: buildTipTapListContent(child),
+        });
+      } else {
+        content.push({
+          type: 'bulletList',
+          content: buildTipTapListContent(child),
+        });
+      }
+    }
     return {
       type: 'listItem',
-      content: [
-        {
-          type: 'paragraph',
-          ...(inline.length > 0 ? { content: inline } : {}),
-        },
-      ],
+      content,
     };
   });
 }
 
-export function blockToTipTapNode(block: NoteBlock): JSONContent {
+function serializeParsedListTree(tree: ParsedListTree, depth = 0): string[] {
+  const indent = '  '.repeat(depth);
+  const isOrdered = tree.kind === 'numbered';
+  let num =
+    isOrdered && tree.explicitStart !== null && tree.explicitStart > 1 ? tree.explicitStart : 1;
+  const lines: string[] = [];
+  for (const item of tree.items) {
+    const marker = isOrdered ? `${num}. ` : '- ';
+    if (isOrdered) num += 1;
+    lines.push(`${indent}${marker}${item.text.replace(/\r?\n+/g, ' ')}`);
+    for (const child of item.children) {
+      lines.push(...serializeParsedListTree(child, depth + 1));
+    }
+  }
+  return lines;
+}
+
+function serializeListNode(listNode: ProseMirrorNode, depth: number): string[] {
+  const isOrdered = listNode.type.name === 'orderedList';
+  const rawExplicit = listNode.attrs.explicitStart;
+  const explicitStart =
+    typeof rawExplicit === 'number' && Number.isInteger(rawExplicit) && rawExplicit > 1
+      ? rawExplicit
+      : null;
+  const rawStart = listNode.attrs.start;
+  const nestedStart =
+    typeof rawStart === 'number' && Number.isInteger(rawStart) && rawStart > 1 ? rawStart : 1;
+  let num = isOrdered ? (depth === 0 ? (explicitStart ?? 1) : (explicitStart ?? nestedStart)) : 1;
+  const indent = '  '.repeat(depth);
+  const lines: string[] = [];
+
+  listNode.forEach((li) => {
+    const textParts: string[] = [];
+    const childLists: ProseMirrorNode[] = [];
+    li.forEach((child) => {
+      if (child.type.name === 'bulletList' || child.type.name === 'orderedList') {
+        childLists.push(child);
+      } else {
+        textParts.push(serializeProseMirrorInline(child).replace(/\r?\n+/g, ' '));
+      }
+    });
+
+    const itemText = textParts.join(' ');
+    if (itemText.trim().length === 0 && childLists.length === 0) {
+      return;
+    }
+
+    const marker = isOrdered ? `${num}. ` : '- ';
+    if (isOrdered) num += 1;
+    lines.push(`${indent}${marker}${itemText}`);
+
+    for (const childList of childLists) {
+      lines.push(...serializeListNode(childList, depth + 1));
+    }
+  });
+
+  return lines;
+}
+
+function normalizeHeadingContent(raw: string): string {
+  return raw.replace(LEADING_HEADING_HASHES_RE, '').replace(/\r?\n+/g, ' ');
+}
+
+export function blockToTipTapNode(block: NoteBlock, orderedStart?: number): JSONContent {
   const metaAttrs = {
     blockId: block.id,
+    sortKey: block.sortKey,
     audioStartMs: block.audioStartMs,
     audioEndMs: block.audioEndMs,
     status: block.status,
@@ -455,7 +590,7 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
     case 'h2':
     case 'h3': {
       const level = block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3;
-      const inline = parseInlineMarkdown(block.contentMd);
+      const inline = parseInlineMarkdown(normalizeHeadingContent(block.contentMd));
       return {
         type: 'heading',
         attrs: { ...metaAttrs, level },
@@ -479,18 +614,29 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
         ...(inline.length > 0 ? { content: inline } : {}),
       };
     }
-    case 'bullet':
+    case 'bullet': {
+      const tree = parseMarkdownListTree(block.contentMd, 'bullet');
       return {
         type: 'bulletList',
         attrs: metaAttrs,
-        content: listItemsFromLines(block.contentMd),
+        content: buildTipTapListContent(tree),
       };
-    case 'numbered':
+    }
+    case 'numbered': {
+      const tree = parseMarkdownListTree(block.contentMd, 'numbered');
+      const explicitStart =
+        tree.explicitStart !== null && tree.explicitStart > 1 ? tree.explicitStart : null;
+      const start = orderedStart ?? explicitStart ?? 1;
       return {
         type: 'orderedList',
-        attrs: metaAttrs,
-        content: listItemsFromLines(block.contentMd),
+        attrs: {
+          ...metaAttrs,
+          start,
+          explicitStart,
+        },
+        content: buildTipTapListContent(tree),
       };
+    }
     case 'callout': {
       const inline = parseInlineMarkdown(block.contentMd);
       return {
@@ -549,9 +695,27 @@ export function blockToTipTapNode(block: NoteBlock): JSONContent {
 
 export function noteBlocksToDoc(blocks: NoteBlock[]): JSONContent {
   const visible = blocks.filter((b) => b.status !== 'retracted');
+  const content: JSONContent[] = [];
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+
+  for (const block of visible) {
+    if (block.type === 'numbered') {
+      const tree = parseMarkdownListTree(block.contentMd, 'numbered');
+      const start = resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart);
+      content.push(blockToTipTapNode(block, start));
+      runningNumber = start + Math.max(1, tree.items.length);
+      prevWasNumbered = true;
+    } else {
+      prevWasNumbered = false;
+      runningNumber = 1;
+      content.push(blockToTipTapNode(block));
+    }
+  }
+
   return {
     type: 'doc',
-    content: visible.map(blockToTipTapNode),
+    content,
   };
 }
 
@@ -567,7 +731,14 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
       const hasCode = child.marks.some((m) => m.type.name === 'code');
       const highlightMark = child.marks.find((m) => m.type.name === 'highlight');
       const linkMark = child.marks.find((m) => m.type.name === 'link');
-      if (hasCode) text = `\`${text}\``;
+      if (hasCode) {
+        text = `\`${text}\``;
+      } else if (/[*`\[$=~<&\\]/.test(text)) {
+        const parsed = parseInlineMarkdown(text);
+        if (parsed.length !== 1 || parsed[0]?.text !== text || parsed[0].marks?.length) {
+          text = escapeMarkdownText(text);
+        }
+      }
       if (hasBold) text = `**${text}**`;
       if (hasItalic) text = `*${text}*`;
       if (hasStrike) text = `~~${text}~~`;
@@ -604,14 +775,10 @@ export function extractBlockContentMd(node: ProseMirrorNode): {
       return { type, contentMd: serializeProseMirrorInline(node), codeLang: null };
     }
     case 'bulletList': {
-      const lines: string[] = [];
-      node.forEach((li) => lines.push(serializeProseMirrorInline(li)));
-      return { type: 'bullet', contentMd: lines.join('\n'), codeLang: null };
+      return { type: 'bullet', contentMd: serializeListNode(node, 0).join('\n'), codeLang: null };
     }
     case 'orderedList': {
-      const lines: string[] = [];
-      node.forEach((li) => lines.push(serializeProseMirrorInline(li)));
-      return { type: 'numbered', contentMd: lines.join('\n'), codeLang: null };
+      return { type: 'numbered', contentMd: serializeListNode(node, 0).join('\n'), codeLang: null };
     }
     case 'callout':
       return { type: 'callout', contentMd: serializeProseMirrorInline(node), codeLang: null };
@@ -678,6 +845,20 @@ export function findPrecedingBlockId(
   return { found: false, prevBlockId: null };
 }
 
+function findSortKeyInsertPos(doc: ProseMirrorNode, sortKey: string): number | null {
+  if (!sortKey) return null;
+  let offset = 0;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    const childSortKey = String(child.attrs.sortKey ?? '');
+    if (childSortKey.length > 0 && sortKey < childSortKey) {
+      return offset;
+    }
+    offset += child.nodeSize;
+  }
+  return null;
+}
+
 export function insertBlockIntoEditor(
   editor: Editor,
   block: NoteBlock,
@@ -700,21 +881,28 @@ export function insertBlockIntoEditor(
   ) {
     const tr = editor.state.tr
       .replaceWith(0, doc.content.size, pmNode)
+      .setMeta('preventAutolink', true)
       .setMeta('addToHistory', false);
     editor.view.dispatch(tr);
     return true;
   }
 
-  let insertPos =
-    afterBlockId == null && options?.prependIfNull ? 0 : editor.state.doc.content.size;
+  let insertPos: number | null = null;
   if (afterBlockId) {
-    const anchor = findBlockRange(editor.state.doc, afterBlockId);
+    const anchor = findBlockRange(doc, afterBlockId);
     if (anchor) {
       insertPos = anchor.end;
     }
+  } else if (afterBlockId == null && options?.prependIfNull) {
+    insertPos = 0;
+  }
+  if (insertPos === null) {
+    insertPos = findSortKeyInsertPos(doc, block.sortKey) ?? doc.content.size;
   }
 
-  const tr = editor.state.tr.insert(insertPos, pmNode).setMeta('addToHistory', false);
+  const tr = editor.state.tr.insert(insertPos, pmNode)
+    .setMeta('preventAutolink', true)
+    .setMeta('addToHistory', false);
   editor.view.dispatch(tr);
   return true;
 }
@@ -732,9 +920,15 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
     const selectionInside = from >= existing.pos && to <= existing.end;
     if (selectionInside) {
       const extracted = extractBlockContentMd(existing.node);
+      const normalizedIncoming =
+        block.type === 'bullet' || block.type === 'numbered'
+          ? serializeParsedListTree(parseMarkdownListTree(block.contentMd, block.type)).join('\n')
+          : block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
+            ? normalizeHeadingContent(block.contentMd)
+            : block.contentMd;
       if (
         extracted.type === block.type &&
-        extracted.contentMd === block.contentMd &&
+        (extracted.contentMd === block.contentMd || extracted.contentMd === normalizedIncoming) &&
         (extracted.codeLang ?? null) === (block.codeLang ?? null)
       ) {
         return true;
@@ -744,6 +938,7 @@ export function updateBlockInEditor(editor: Editor, block: NoteBlock): boolean {
   const pmNode = editor.state.schema.nodeFromJSON(blockToTipTapNode(block));
   const tr = editor.state.tr
     .replaceWith(existing.pos, existing.end, pmNode)
+    .setMeta('preventAutolink', true)
     .setMeta('addToHistory', false);
   editor.view.dispatch(tr);
   return true;

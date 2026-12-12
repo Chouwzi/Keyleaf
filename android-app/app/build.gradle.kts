@@ -7,12 +7,12 @@ plugins {
 }
 
 android {
-    namespace = "com.voicenote.app"
+    namespace = "com.keyleaf.app"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.voicenote.app"
+        applicationId = "com.keyleaf.app"
         minSdk = 29
         targetSdk = 36
         versionCode = 6
@@ -23,15 +23,21 @@ android {
         }
     }
 
-    val releaseKeystorePath = System.getenv("VOICENOTE_KEYSTORE_PATH")?.trim().orEmpty()
+    val releaseKeystorePath = (
+        System.getenv("KEYLEAF_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: System.getenv("VOICENOTE_KEYSTORE_PATH")?.trim()
+        ).orEmpty()
 
     signingConfigs {
         create("release") {
             if (releaseKeystorePath.isNotEmpty()) {
                 storeFile = file(releaseKeystorePath)
-                storePassword = System.getenv("VOICENOTE_KEYSTORE_PASSWORD").orEmpty()
-                keyAlias = System.getenv("VOICENOTE_KEY_ALIAS").orEmpty()
-                keyPassword = System.getenv("VOICENOTE_KEY_PASSWORD").orEmpty()
+                storePassword = System.getenv("KEYLEAF_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("VOICENOTE_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("KEYLEAF_KEY_ALIAS")?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("VOICENOTE_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("KEYLEAF_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("VOICENOTE_KEY_PASSWORD").orEmpty()
             }
         }
     }
@@ -88,6 +94,7 @@ dependencies {
     implementation(libs.androidx.webkit)
     implementation(libs.androidx.browser)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.media3.session)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
 

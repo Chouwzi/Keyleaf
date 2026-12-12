@@ -56,4 +56,7 @@ export interface TransportPort {
   setCaptureMode?(mode: AudioCaptureMode): void;
   getRefinementStatus?(): RefinementStatus;
   subscribeRefinementStatus?(listener: (status: RefinementStatus) => void): () => void;
+  createBlankLecture?(courseId: string, title?: string): string | null;
+  importAudioFile?(courseId: string, file: File): Promise<string | null>;
+  getAudioBlob?(lectureId: string): Promise<Blob | null>;
 }

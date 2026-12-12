@@ -1,4 +1,4 @@
-name: VoiceNote Release CD
+name: Keyleaf Release CD
 
 on:
   push:
@@ -59,7 +59,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify 4-file SemVer lockstep and harness lint
+      - name: Verify 5-file SemVer lockstep and harness lint
         run: node scripts/verify.mjs --release "${{ steps.meta.outputs.tag }}"
 
   package-release:
@@ -97,9 +97,9 @@ jobs:
           TAG="${{ needs.verify-release.outputs.tag }}"
           mkdir -p "$RUNNER_TEMP/release-assets"
           node chrome-extension/extension.test.mjs
-          (cd web-canvas/dist && zip -r "$RUNNER_TEMP/release-assets/voicenote-web-${TAG}.zip" .)
-          (cd chrome-extension && zip -r "$RUNNER_TEMP/release-assets/voicenote-chrome-extension-${TAG}.zip" . \
-            -x "extension.test.mjs" "README.md" "*.DS_Store")
+          (cd web-canvas/dist && zip -r "$RUNNER_TEMP/release-assets/keyleaf-web-${TAG}.zip" .)
+          (cd chrome-extension && zip -r "$RUNNER_TEMP/release-assets/keyleaf-chrome-extension-${TAG}.zip" . \
+            -x "extension.test.mjs" "README.md" "AGENTS.md" "scripts/*" "*.DS_Store")
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -144,8 +144,44 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew :core-model:test testDebugUnitTest :app:assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/release-assets/voicenote-android-${TAG}-debug.apk"
+          ./gradlew :core-model:test testDebugUnitTest :app:assembleDebug --no-daemon --console=plain
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/release-assets/keyleaf-android-${TAG}-debug.apk"
+
+      - name: Verify 16 KB ELF alignment in APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          READELF="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -q "$APK_PATH" 'lib/arm64-v8a/*.so' -d "$TMP_DIR"
+          shopt -s nullglob
+          SO_FILES=("$TMP_DIR"/lib/arm64-v8a/*.so)
+          if [ "${#SO_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No arm64-v8a .so libraries found in $APK_PATH"
+            exit 1
+          fi
+          FAILED=0
+          for so in "${SO_FILES[@]}"; do
+            name="$(basename "$so")"
+            loads=0
+            while read -r align; do
+              loads=$((loads + 1))
+              dec_align=$((align))
+              if [ "$dec_align" -lt 16384 ]; then
+                echo "FAIL: $name has LOAD segment with Align=$align (< 0x4000 / 16 KB)"
+                FAILED=1
+              fi
+            done < <("$READELF" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+            if [ "$loads" -eq 0 ]; then
+              echo "FAIL: $name has no ELF LOAD segments"
+              FAILED=1
+            else
+              echo "PASS: $name ($loads LOAD segments verified >= 16 KB)"
+            fi
+          done
+          exit "$FAILED"
 
       - name: Generate SHA-256 checksums
         shell: bash
@@ -158,7 +194,7 @@ jobs:
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-assets-${{ needs.verify-release.outputs.tag }}
+          name: keyleaf-release-assets-${{ needs.verify-release.outputs.tag }}
           path: ${{ runner.temp }}/release-assets/*
           retention-days: 14
 
@@ -177,7 +213,7 @@ jobs:
       - name: Download built release assets
         uses: actions/download-artifact@v4
         with:
-          name: release-assets-${{ needs.verify-release.outputs.tag }}
+          name: keyleaf-release-assets-${{ needs.verify-release.outputs.tag }}
           path: release-assets
 
       - name: Create or update GitHub Release
@@ -190,6 +226,6 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "VoiceNote $TAG" \
+              --title "Keyleaf $TAG" \
               --generate-notes
           fi

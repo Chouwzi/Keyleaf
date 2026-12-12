@@ -66,7 +66,7 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
       page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' }),
     ).toBeVisible();
 
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
 
     const targetPara = page.locator('[data-block-id="blk_2"] .vn-block-content p');
     await targetPara.click();
@@ -77,8 +77,8 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
       pm?.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
 
       const hook = (
-        window as unknown as { __voiceNoteMock?: { pushKotlinMessage: (m: unknown) => boolean } }
-      ).__voiceNoteMock;
+        window as unknown as { __keyleafMock?: { pushKotlinMessage: (m: unknown) => boolean } }
+      ).__keyleafMock;
       hook?.pushKotlinMessage({
         type: 'ApplyPatchOps',
         requestId: null,
@@ -156,7 +156,7 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
     const proxyResponse = await page.request.post('/__ai_proxy', {
       data: { targetUrl: 'http://127.0.0.1:8045/v1/chat/completions', body: '{}' },
     });
-    expect(proxyResponse.headers()['x-voicenote-proxy']).toBeUndefined();
+    expect(proxyResponse.headers()['x-keyleaf-proxy']).toBeUndefined();
     expect(proxyResponse.status()).toBeGreaterThanOrEqual(400);
 
     // Production bundle defaults must have empty Server Address & Access Key
@@ -177,8 +177,8 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
     await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
 
     const storageAudit = await page.evaluate(() => ({
-      localRaw: window.localStorage.getItem('voicenote:pc:notebook:v1') ?? '',
-      sessionRaw: window.sessionStorage.getItem('voicenote:pc:secrets:v1') ?? '',
+      localRaw: window.localStorage.getItem('keyleaf:pc:notebook:v1') ?? '',
+      sessionRaw: window.sessionStorage.getItem('keyleaf:pc:secrets:v1') ?? '',
     }));
 
     expect(storageAudit.localRaw).toContain('https://api.example.com/v1');

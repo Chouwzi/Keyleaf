@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { NativeBridge } from '../nativeBridge';
+import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import { createHostRuntime } from '../hostRuntime';
 import type { RefinementPhase } from '../transport';
 import type { AppSettings, NoteBlock } from '../types';
-import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiClient } from './pcAiClient';
 import {
   applySanitizedOpsToBlocks,
@@ -117,7 +117,7 @@ describe('Task 1: Prompt Recipes, Custom Styles, -high Fallback & Boundary-Ellip
 
     const memStore = new Map<string, string>([
       [
-        'voicenote_studio_preferences_v1',
+        'keyleaf_studio_preferences_v1',
         JSON.stringify({
           summaryStyle: 'meeting',
           customSummaryPrompt: 'Ghi rõ người phụ trách và deadline.',
@@ -212,7 +212,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     let chunkCall = 0;
     const consolidateMock = vi.fn().mockResolvedValue({ rawContent: '{"ops":[]}', latencyMs: 40 });
 
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store: new PcNotebookStore({ storage: makeMemStorage() }),
       audioSessionFactory: (cb) => {
         emitChunk = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
@@ -250,11 +250,11 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       },
     });
 
-    const bridge = new NativeBridge(adapter);
-    bridge.start();
-    bridge.saveCourse({ title: 'AI Systems', colorHex: '#2563EB', glossaryHint: '' });
-    const courseId = bridge.getSnapshot().courses[0]!.id;
-    bridge.startLecture(courseId, 'Continuous Stream');
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'AI Systems', colorHex: '#2563EB', glossaryHint: '' });
+    const courseId = runtime.read().document.courses[0]!.id;
+    void runtime.submit('capture.start', { courseId, title: 'Continuous Stream' });
     await vi.waitFor(() => expect(emitChunk).not.toBeNull());
 
     // Push two chunks back-to-back so chunkQueue stays non-empty while chunk 2 awaits chunk2Gate
@@ -265,7 +265,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     await vi.waitFor(() => expect(consolidateMock).toHaveBeenCalledTimes(1));
 
     releaseChunk2();
-    bridge.dispose();
+    runtime.dispose();
   });
 
   it('includes up to 6 preceding mutable stable blocks in lookback so delayed confirmations heal earlier ASR guesses without touching user_locked blocks', async () => {
@@ -416,7 +416,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     expect(activeBlocks.find((b) => b.id === 'b_mecano')?.contentMd).not.toContain('mê-ca-nô');
   });
 
-  it('runs Pass-3 -high Master Review on StopLecture with global_session_overview and emits finishing_audio -> deep_review -> completed on NativeBridge', async () => {
+  it('runs Pass-3 -high Master Review on capture.stop with global_session_overview and emits finishing_audio -> deep_review -> completed on HostRuntime', async () => {
     let emitChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
     let releaseFinalChunk!: () => void;
     const finalChunkGate = new Promise<void>((resolve) => {
@@ -424,7 +424,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     });
 
     const memStorage = makeMemStorage({
-      voicenote_studio_preferences_v1: JSON.stringify({
+      keyleaf_studio_preferences_v1: JSON.stringify({
         summaryStyle: 'custom',
         customSummaryPrompt: 'Tóm tắt cô đọng kiến thức và đáp án.',
         finalReviewDepth: 'thorough',
@@ -439,8 +439,15 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       override?: { primary: string; fallback: string };
     }> = [];
 
-    const adapter = new BrowserLiveAdapter({
-      store: new PcNotebookStore({ storage: memStorage }),
+    const store = new PcNotebookStore({ storage: memStorage });
+    store.saveSettings({
+      ...store.getSettings(),
+      liveModel: 'gemini-4-hydrogen-low',
+      consolidatorModel: 'gemini-4-hydrogen-medium',
+    });
+
+    const link = new BrowserLiveHostLink({
+      store,
       audioSessionFactory: (cb) => {
         emitChunk = (wav, startMs, endMs) => cb.onSpeechChunk({ wavBytes: wav, startMs, endMs });
         return {
@@ -510,35 +517,35 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       },
     });
 
-    const bridge = new NativeBridge(adapter);
+    const runtime = createHostRuntime(link);
     const seenPhases: RefinementPhase[] = [];
-    bridge.subscribe(() => {
-      const p = bridge.getSnapshot().refinementStatus.phase;
+    runtime.observeDomain('notebook', () => {
+      const p = runtime.read().document.refinement.phase;
       if (seenPhases[seenPhases.length - 1] !== p) seenPhases.push(p);
     });
 
-    bridge.start();
-    bridge.saveCourse({ title: 'Olympia', colorHex: '#2563EB', glossaryHint: 'Trung Thực, Lưu Quang Vũ' });
-    const courseId = bridge.getSnapshot().courses[0]!.id;
-    bridge.startLecture(courseId, 'Session 5');
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'Olympia', colorHex: '#2563EB', glossaryHint: 'Trung Thực, Lưu Quang Vũ' });
+    const courseId = runtime.read().document.courses[0]!.id;
+    void runtime.submit('capture.start', { courseId, title: 'Session 5' });
     await vi.waitFor(() => expect(emitChunk).not.toBeNull());
-    const lectureId = bridge.getSnapshot().activeLectureId!;
+    const lectureId = runtime.read().document.activeLectureId!;
 
     emitChunk!(new Uint8Array([1]), 0, 5000);
-    await vi.waitFor(() => expect(bridge.getSnapshot().blocks.length).toBe(1));
+    await vi.waitFor(() => expect(runtime.read().document.blocks.length).toBe(1));
 
     // User manually locks a personal note — Pass-3 Master Review must NOT touch it
-    bridge.createBlock({
+    await runtime.submit('notebook.createBlock', {
       lectureId,
       type: 'callout',
       calloutKind: 'exam_tip',
       contentMd: 'Ôn kỹ định lý cosin trước thi',
     });
-    await vi.waitFor(() => expect(bridge.getSnapshot().blocks.length).toBe(2));
+    await vi.waitFor(() => expect(runtime.read().document.blocks.length).toBe(2));
 
     // Enqueue final chunk and immediately stop recording while chunk 2 is still in flight
     emitChunk!(new Uint8Array([2]), 5000, 10_000);
-    bridge.stopLecture(lectureId);
+    void runtime.submit('capture.stop', { lectureId });
 
     await vi.waitFor(() => expect(seenPhases).toContain('finishing_audio'));
     releaseFinalChunk();
@@ -556,13 +563,13 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
     expect(lastMaster.sys).toContain('Tóm tắt cô đọng kiến thức và đáp án.');
     expect(lastMaster.payload).toContain('global_session_overview');
 
-    const finalBlocks = bridge.getSnapshot().blocks;
+    const finalBlocks = runtime.read().document.blocks;
     expect(finalBlocks.some((b) => b.contentMd.includes('**Trung Thực** xác nhận'))).toBe(true);
     expect(finalBlocks.some((b) => b.contentMd.includes('Trung Đức'))).toBe(false);
     expect(finalBlocks.some((b) => b.contentMd === 'Ôn kỹ định lý cosin trước thi')).toBe(true);
     expect(typeof LiveNoteSynthesisEngine.prototype.runMasterReview).toBe('function');
 
-    bridge.dispose();
+    runtime.dispose();
     vi.unstubAllGlobals();
   });
 
@@ -657,7 +664,7 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       releaseFinal = r;
     });
     const consolidatePrompts: string[] = [];
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store: new PcNotebookStore({ storage: makeMemStorage() }),
       audioSessionFactory: (cb) => {
         emitChunk = (wav, s, e) => cb.onSpeechChunk({ wavBytes: wav, startMs: s, endMs: e });
@@ -692,24 +699,24 @@ describe('Task 2: Non-Starving Rolling Lookback Consolidation, Master Review & R
       },
     });
 
-    const bridge = new NativeBridge(adapter);
-    bridge.start();
-    bridge.saveCourse({ title: 'Stop Check', colorHex: '#2563EB', glossaryHint: '' });
-    bridge.startLecture(bridge.getSnapshot().courses[0]!.id, 'Session Stop');
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await runtime.submit('notebook.saveCourse', { title: 'Stop Check', colorHex: '#2563EB', glossaryHint: '' });
+    void runtime.submit('capture.start', { courseId: runtime.read().document.courses[0]!.id, title: 'Session Stop' });
     await vi.waitFor(() => expect(emitChunk).not.toBeNull());
-    const lecId = bridge.getSnapshot().activeLectureId!;
+    const lecId = runtime.read().document.activeLectureId!;
 
     emitChunk!(new Uint8Array([9]), 0, 5000);
-    bridge.stopLecture(lecId);
+    void runtime.submit('capture.stop', { lectureId: lecId });
     releaseFinal();
 
-    await vi.waitFor(() => expect(bridge.getSnapshot().refinementStatus.phase).toBe('completed'));
+    await vi.waitFor(() => expect(runtime.read().document.refinement.phase).toBe('completed'));
     expect(consolidatePrompts).toHaveLength(1);
     expect(consolidatePrompts[0]).toContain('FULL-SESSION MASTER REVIEW DIRECTIVE');
 
-    // Deleting the lecture resets stale refinementStatus back to idle
-    bridge.deleteLecture(lecId);
-    expect(bridge.getSnapshot().refinementStatus.phase).toBe('idle');
-    bridge.dispose();
+    // Deleting the lecture resets stale refinement back to idle
+    await runtime.submit('notebook.deleteLecture', { lectureId: lecId });
+    expect(runtime.read().document.refinement.phase).toBe('idle');
+    runtime.dispose();
   });
 });

@@ -1,0 +1,308 @@
+import { describe, expect, test } from 'bun:test';
+
+const EXPECTED_TABLES = [
+  'courses',
+  'lectures',
+  'note_blocks',
+  'sync_ops',
+  'audio_objects',
+  'studio_preferences',
+] as const;
+
+const EXPECTED_STUDIO_PREF_COLUMNS = [
+  'summary_style',
+  'custom_summary_prompt',
+  'final_review_depth',
+  'capture_pace',
+  'mic_sensitivity',
+  'noise_suppression',
+  'auto_record_meetings',
+  'save_local_audio_backup',
+] as const;
+
+const SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
+  { name: 'Google API key', regex: /AIza[0-9A-Za-z\-_]{35}/ },
+  { name: 'GitHub PAT', regex: /gh[pousr]_[A-Za-z0-9_]{30,}/ },
+  { name: 'AWS Access Key', regex: /AKIA[0-9A-Z]{16}/ },
+  { name: 'Private Key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+  { name: 'OpenAI/Anthropic sk key', regex: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{28,}\b/ },
+];
+
+async function readRelativeText(relPath: string): Promise<string> {
+  const url = new URL(relPath, import.meta.url);
+  return Bun.file(url).text();
+}
+
+describe('Supabase Migrations & Cloudflare Config Static Security Verification', () => {
+  test('0001_keyleaf_core_schema.sql enforces ENABLE + FORCE RLS and all 4 auth.uid() policies on EVERY table', async () => {
+    const sql = await readRelativeText('../../supabase/migrations/0001_keyleaf_core_schema.sql');
+
+    // Discover every CREATE TABLE in the migration dynamically so no table can skip RLS.
+    const tableMatches = [...sql.matchAll(/CREATE\s+TABLE\s+public\.([a-z0-9_]+)/gi)];
+    const createdTables = tableMatches.map((m) => m[1]!.toLowerCase());
+    expect(createdTables.sort()).toEqual([...EXPECTED_TABLES].sort());
+
+    for (const table of createdTables) {
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+
+      for (const operation of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+        const policyPattern = new RegExp(
+          `CREATE\\s+POLICY\\s+[a-z0-9_]+\\s+ON\\s+public\\.${table}[\\s\\S]{0,160}?FOR\\s+${operation}\\s+TO\\s+authenticated[\\s\\S]{0,200}?auth\\.uid\\(\\)\\s*=\\s*user_id`,
+          'i',
+        );
+        expect(sql).toMatch(policyPattern);
+      }
+    }
+
+    // note_blocks invariants: status enum, base-62 sort_key CHECK + COLLATE "C", revision >= 1
+    expect(sql).toMatch(/sort_key\s+text\s+COLLATE\s+"C"\s+NOT\s+NULL/i);
+    expect(sql).toContain("sort_key ~ '^[0-9A-Za-z]{1,128}$' AND right(sort_key, 1) <> '0'");
+    expect(sql).toContain("status IN ('draft', 'stable', 'retracted', 'user_locked')");
+    expect(sql).toContain('revision integer NOT NULL DEFAULT 1 CHECK (revision >= 1)');
+
+    // sync_ops invariants: UNIQUE (user_id, client_op_id), 160-char rebalance headroom, reserved prefix CHECK, RPC-gated RLS, + append-only GRANTs
+    expect(sql).toContain('char_length(client_op_id) BETWEEN 1 AND 160');
+    expect(sql).toMatch(/UNIQUE\s*\(\s*user_id\s*,\s*client_op_id\s*\)/i);
+    expect(sql).toContain("client_op_id LIKE 'rebalance:%'");
+    expect(sql).toContain("client_op_id NOT LIKE 'rebalance:%'");
+    expect(sql).toMatch(/GRANT\s+SELECT,\s+INSERT\s+ON\s+public\.sync_ops\s+TO\s+authenticated;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.sync_ops/i);
+
+    // Direct PostgREST write bypass prevention (security-critic F1): gate sync_ops INSERT + note_blocks INSERT/UPDATE
+    // with transaction-local keyleaf.in_sync_rpc GUC, leaving note_blocks DELETE un-gated for ON DELETE CASCADE.
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+sync_ops_insert_own\s+ON\s+public\.sync_ops[\s\S]*?current_setting\('keyleaf\.in_sync_rpc',\s*true\)/i,
+    );
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+note_blocks_insert_own\s+ON\s+public\.note_blocks[\s\S]*?current_setting\('keyleaf\.in_sync_rpc',\s*true\)/i,
+    );
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+note_blocks_update_own\s+ON\s+public\.note_blocks[\s\S]*?current_setting\('keyleaf\.in_sync_rpc',\s*true\)/i,
+    );
+    const deleteBlockPolicy = sql.match(
+      /CREATE\s+POLICY\s+note_blocks_delete_own\s+ON\s+public\.note_blocks[\s\S]*?;/i,
+    )?.[0];
+    expect(deleteBlockPolicy).toBeDefined();
+    expect(deleteBlockPolicy!).not.toContain('keyleaf.in_sync_rpc');
+
+    // audio_objects invariants: tenant-scoped r2_key, size_bytes, sha256_hex, duration_ms
+    expect(sql).toContain("r2_key = 'audio/' || user_id::text || '/' || lecture_id || '.ogg'");
+    expect(sql).toContain('sha256_hex');
+    expect(sql).toContain('size_bytes');
+    expect(sql).toContain('duration_ms');
+
+    // studio_preferences invariants: all 8 non-secret fields + zero secret columns
+    for (const column of EXPECTED_STUDIO_PREF_COLUMNS) {
+      expect(sql).toContain(column);
+    }
+    expect(sql).toContain('mic_sensitivity >= 0 AND mic_sensitivity <= 100');
+    expect(sql).toContain('char_length(custom_summary_prompt) <= 600');
+    expect(sql).not.toMatch(/\bapi_key\b|\bcf_access_client_secret\b/i);
+
+    // Deny anon access explicitly
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
+  });
+
+  test('0002_op_log_cas_and_rebalance.sql uses SECURITY INVOKER only, pg_advisory_xact_lock, user_locked CAS, and server rebalance', async () => {
+    const rawSql = await readRelativeText('../../supabase/migrations/0002_op_log_cas_and_rebalance.sql');
+    // Strip SQL line comments so assertions check executable DDL/PLpgSQL only.
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    // Zero SECURITY DEFINER functions anywhere in the migration!
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+
+    // All functions MUST declare SECURITY INVOKER and explicit search_path
+    const fnCount = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION/gi)].length;
+    const invokerCount = [...sql.matchAll(/SECURITY\s+INVOKER/gi)].length;
+    const searchPathCount = [...sql.matchAll(/SET\s+search_path\s*=\s*pg_catalog,\s*public/gi)].length;
+    expect(fnCount).toBe(5);
+    expect(invokerCount).toBe(fnCount);
+    expect(searchPathCount).toBe(fnCount);
+
+    // Required RPCs & invariants (including F1 RPC-gated GUC, reserved prefix guard, & F2 safe bigint parser)
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION public.is_valid_optional_non_negative_bigint');
+    expect(sql).toContain("p_client_op_id LIKE 'rebalance:%'");
+    expect(sql).toContain("pg_catalog.set_config('keyleaf.in_sync_rpc', '1', true)");
+    expect(sql).toContain("pg_catalog.set_config('keyleaf.in_sync_rpc', '', true)");
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION public.apply_sync_op');
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION public.rebalance_lecture_sort_keys');
+    expect(sql).toContain('pg_advisory_xact_lock');
+    expect(sql).toContain("v_block.status = 'user_locked'");
+    expect(sql).toContain("'CONFLICT'::text");
+    expect(sql).toContain("'USER_LOCKED'::text");
+    expect(sql).toContain('rebalance_epoch');
+    expect(sql).toContain("'rebalance_lecture_keys'");
+    expect(sql).toContain("'system_rebalance'");
+  });
+
+  test('wrangler.jsonc & .dev.vars.example configure Workers Paid R2 cleanly with zero committed secrets', async () => {
+    const wrangler = await readRelativeText('../wrangler.jsonc');
+    const devVarsExample = await readRelativeText('../.dev.vars.example');
+
+    expect(wrangler).toContain('"R2_AUDIO"');
+    expect(wrangler).toContain('"cpu_ms": 30000');
+    expect(wrangler).not.toContain('GEMINI_API_KEY');
+    expect(wrangler).not.toContain('OPENAI_API_KEY');
+
+    for (const content of [wrangler, devVarsExample]) {
+      for (const pattern of SECRET_PATTERNS) {
+        expect(pattern.regex.test(content)).toBe(false);
+      }
+    }
+    expect(wrangler).toContain('"observability"');
+    expect(wrangler).toContain('"DEFAULT_FAST_MODEL": "gemini-flash-lite-latest"');
+    expect(wrangler).toContain('"DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest"');
+  });
+
+  test('0003_admin_models_users_quotas_audit.sql enforces ENABLE + FORCE RLS, 4 policies per table, SECURITY INVOKER only, and gemini-flash-lite-latest seed', async () => {
+    const rawSql = await readRelativeText(
+      '../../supabase/migrations/0003_admin_models_users_quotas_audit.sql',
+    );
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    const expectedTables = [
+      'ai_models',
+      'user_profiles',
+      'usage_events',
+      'system_config',
+      'admin_audit_logs',
+      'server_error_logs',
+      'rate_limit_buckets',
+    ];
+    const tableMatches = [...sql.matchAll(/CREATE\s+TABLE\s+public\.([a-z0-9_]+)/gi)];
+    const createdTables = tableMatches.map((m) => m[1]!.toLowerCase());
+    expect(createdTables.sort()).toEqual([...expectedTables].sort());
+
+    for (const table of createdTables) {
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+      expect(sql).toMatch(
+        new RegExp(`ALTER\\s+TABLE\\s+public\\.${table}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
+      );
+      for (const op of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+        expect(sql).toMatch(
+          new RegExp(`CREATE\\s+POLICY\\s+[a-z0-9_]+\\s+ON\\s+public\\.${table}[\\s\\S]{0,160}?FOR\\s+${op}\\s+TO\\s+authenticated`, 'i'),
+        );
+      }
+    }
+
+    // Zero SECURITY DEFINER functions; all functions MUST use SECURITY INVOKER + explicit search_path
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+    const fnCount = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION/gi)].length;
+    const invokerCount = [...sql.matchAll(/SECURITY\s+INVOKER/gi)].length;
+    const searchPathCount = [...sql.matchAll(/SET\s+search_path\s*=\s*pg_catalog,\s*public/gi)].length;
+    expect(fnCount).toBe(2);
+    expect(invokerCount).toBe(fnCount);
+    expect(searchPathCount).toBe(fnCount);
+
+    expect(sql).toContain("'gemini-flash-lite-latest'");
+    expect(sql).toContain("p_payload ? 'micSensitivity'");
+    expect(sql).toContain('LEAST(100, GREATEST(0,');
+    expect(sql).toContain('mic_sensitivity = EXCLUDED.mic_sensitivity');
+    // CRITICAL-02: authenticated users MUST NOT be able to INSERT into public.user_profiles directly.
+    expect(sql).toMatch(/GRANT\s+SELECT\s+ON\s+public\.user_profiles\s+TO\s+authenticated;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*INSERT[^;]*ON\s+public\.user_profiles\s+TO\s+authenticated/i);
+    expect(sql).toMatch(
+      /CREATE\s+POLICY\s+user_profiles_insert_denied\s+ON\s+public\.user_profiles[\s\S]{0,160}?WITH\s+CHECK\s*\([\s\S]{0,60}?false\)/i,
+    );
+    // MEDIUM-03: no localhost CORS origins in default system_config seed.
+    expect(sql).not.toContain('127.0.0.1:5173');
+    // MEDIUM-04: safe length truncation, courseId regex + auto-ensure course, and jsonb_typeof boolean guards.
+    expect(sql).toContain("left(btrim(p_payload->>'title'), 200)");
+    expect(sql).toContain("left(btrim(p_payload->>'title'), 300)");
+    expect(sql).toContain("jsonb_typeof(p_payload->'noiseSuppression') = 'boolean'");
+    expect(sql).toContain("jsonb_typeof(p_payload->'autoRecordMeetings') = 'boolean'");
+    expect(sql).toContain("jsonb_typeof(p_payload->'saveLocalAudioBackup') = 'boolean'");
+    // MEDIUM-07: partial unique indexes on default fast & deep models.
+    expect(sql).toContain('idx_ai_models_single_default_fast');
+    expect(sql).toContain('idx_ai_models_single_default_deep');
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.admin_audit_logs/i);
+  });
+
+  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 14 tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
+    const rawSql = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).not.toContain('127.0.0.1:5173');
+    expect(sql).toContain('idx_ai_models_single_default_fast');
+    expect(sql).toContain('idx_ai_models_single_default_deep');
+    expect(sql).toContain('idx_rate_limit_buckets_updated');
+
+    const expectedD1Tables = [
+      'users',
+      'courses',
+      'lectures',
+      'note_blocks',
+      'sync_ops',
+      'audio_objects',
+      'studio_preferences',
+      'ai_models',
+      'usage_events',
+      'system_config',
+      'admin_audit_logs',
+      'server_error_logs',
+      'rate_limit_buckets',
+      'refresh_tokens',
+    ];
+    for (const table of expectedD1Tables) {
+      expect(sql).toMatch(new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${table}\\b`, 'i'));
+    }
+    expect(sql).toContain("'gemini-flash-lite-latest'");
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const db = await SqliteD1TestDatabase.createMigrated();
+    try {
+      const defModel = await db
+        .prepare(`SELECT id, enabled, is_default_fast, is_default_deep FROM ai_models WHERE id = ?`)
+        .bind('gemini-flash-lite-latest')
+        .first<Record<string, unknown>>();
+      expect(defModel).toEqual({
+        id: 'gemini-flash-lite-latest',
+        enabled: 1,
+        is_default_fast: 1,
+        is_default_deep: 1,
+      });
+
+      // MEDIUM-07: Partial unique index prevents two simultaneous default fast models.
+      let uniqueBlocked = false;
+      try {
+        await db
+          .prepare(`UPDATE ai_models SET is_default_fast = 1 WHERE id = ?`)
+          .bind('gemini-2.5-flash')
+          .run();
+      } catch {
+        uniqueBlocked = true;
+      }
+      expect(uniqueBlocked).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('wrangler.live.jsonc configures Free-tier D1 + Workers Static Assets without Paid cpu_ms, localhost CORS, or required R2', async () => {
+    const live = await readRelativeText('../wrangler.live.jsonc');
+    expect(live).toContain('"workers_dev": true');
+    expect(live).toContain('"directory": "../../admin-portal/dist"');
+    expect(live).toContain('"binding": "ASSETS"');
+    expect(live).toContain('"not_found_handling": "single-page-application"');
+    expect(live).toContain('"/v1/*"');
+    expect(live).toContain('"d1_databases"');
+    expect(live).toContain('"observability"');
+    expect(live).not.toContain('"cpu_ms": 30000');
+    expect(live).not.toContain('"R2_AUDIO"');
+    expect(live).not.toContain('127.0.0.1:5173');
+    expect(live).not.toContain('localhost:5173');
+    for (const pattern of SECRET_PATTERNS) {
+      expect(pattern.regex.test(live)).toBe(false);
+    }
+  });
+});

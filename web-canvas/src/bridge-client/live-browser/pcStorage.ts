@@ -1,37 +1,56 @@
 import {
-  FRACTIONAL_INDEX_MID_CHAR,
-  FractionalIndex,
-} from '../../shared/fractionalIndex';
-import {
   DEFAULT_NOTE_PREFERENCES,
   normalizeNoteCapturePreferences,
   type NoteCapturePreferences,
 } from '../../shared/noteFormatting';
-import type { QaTurn } from '../transport';
-import type {
-  AppSettings,
-  BlockDelta,
-  BlockType,
-  CalloutKind,
-  Course,
-  Lecture,
-  NoteBlock,
-  SearchHit,
+import {
+  betweenSortKey,
+  foldVietnameseText,
+  migrateBlocksToBase62,
+  nextFractionalSortKey,
+  NOTEBOOK_SCHEMA_VERSION,
+  NotebookStore,
+  normalizeStudioPreferences,
+  type NotebookPersistedSnapshot,
+  type NotebookPersistenceAdapter,
+  type NotebookPersistenceDefaults,
+  type NotebookPersistenceLoadResult,
+  type NotebookStoredSecrets,
+} from '../notebookStore';
+import {
+  DEFAULT_CONSOLIDATOR_MODEL as WIRE_DEFAULT_CONSOLIDATOR_MODEL,
+  DEFAULT_LIVE_MODEL as WIRE_DEFAULT_LIVE_MODEL,
+  DEFAULT_STUDIO_PREFERENCES,
+  type AppSettings,
+  type Course,
+  type Lecture,
+  type NoteBlock,
+  type StudioPreferences,
 } from '../types';
+import type { QaTurn } from '../transport';
+import {
+  deleteLectureAudio,
+  loadCombinedLectureAudioBlob,
+  replaceLectureAudioBlob,
+} from './sessionAudioStore';
 
-export const PC_NOTEBOOK_STORAGE_KEY = 'voicenote:pc:notebook:v1';
-export const PC_SECRETS_SESSION_KEY = 'voicenote:pc:secrets:v1';
-export const PC_NOTEBOOK_SCHEMA_VERSION = 2;
+export { betweenSortKey, foldVietnameseText, nextFractionalSortKey };
+
+export const PC_NOTEBOOK_STORAGE_KEY = 'keyleaf:pc:notebook:v1';
+export const LEGACY_PC_NOTEBOOK_STORAGE_KEY = 'voicenote:pc:notebook:v1';
+export const PC_SECRETS_SESSION_KEY = 'keyleaf:pc:secrets:v1';
+export const LEGACY_PC_SECRETS_SESSION_KEY = 'voicenote:pc:secrets:v1';
+export const PC_NOTEBOOK_SCHEMA_VERSION = NOTEBOOK_SCHEMA_VERSION;
 
 const STORAGE_KEY = PC_NOTEBOOK_STORAGE_KEY;
-const STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
-const AUDIO_DB_NAME = 'voicenote_pc_audio';
-const AUDIO_STORE_NAME = 'lecture_audio';
+export const STUDIO_PREFS_STORAGE_KEY = 'keyleaf_studio_preferences_v1';
+export const LEGACY_STUDIO_PREFS_STORAGE_KEY = 'voicenote_studio_preferences_v1';
 const DEFAULT_MIC_SENSITIVITY = 75;
 
 export interface StudioCapturePreferences extends NoteCapturePreferences {
   micSensitivity: number;
   noiseSuppression: boolean;
+  saveLocalAudioBackup?: boolean;
 }
 
 function resolveSafeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
@@ -55,11 +74,30 @@ function resolveDefaultStorage(storage?: Storage | null): Storage | null {
   return null;
 }
 
+function readRawStudioPreferences(target: Storage): string | null {
+  const current = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+  if (current !== null) return current;
+  const legacy = target.getItem(LEGACY_STUDIO_PREFS_STORAGE_KEY);
+  if (legacy !== null) {
+    try {
+      JSON.parse(legacy);
+      if (typeof target.setItem === 'function') {
+        target.setItem(STUDIO_PREFS_STORAGE_KEY, legacy);
+        target.removeItem?.(LEGACY_STUDIO_PREFS_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore parse or read-only storage errors during best-effort migration
+    }
+    return legacy;
+  }
+  return null;
+}
+
 export function readStoredNotePreferences(storage?: Storage | null): NoteCapturePreferences {
   const target = resolveDefaultStorage(storage);
   if (!target) return { ...DEFAULT_NOTE_PREFERENCES };
   try {
-    const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+    const raw = readRawStudioPreferences(target);
     if (!raw) return { ...DEFAULT_NOTE_PREFERENCES };
     return normalizeNoteCapturePreferences(JSON.parse(raw) as Partial<NoteCapturePreferences>);
   } catch {
@@ -74,25 +112,31 @@ export function readStoredStudioCapturePreferences(
   const notePrefs = readStoredNotePreferences(target);
   let noiseSuppression = true;
   let micSensitivity = DEFAULT_MIC_SENSITIVITY;
+  let saveLocalAudioBackup = DEFAULT_STUDIO_PREFERENCES.saveLocalAudioBackup;
   if (target) {
     try {
-      const raw = target.getItem(STUDIO_PREFS_STORAGE_KEY);
+      const raw = readRawStudioPreferences(target);
       if (raw) {
         const parsed = JSON.parse(raw) as {
           noiseSuppression?: unknown;
           micSensitivity?: unknown;
+          saveLocalAudioBackup?: unknown;
         };
         noiseSuppression = parsed.noiseSuppression !== false;
         if (typeof parsed.micSensitivity === 'number' && Number.isFinite(parsed.micSensitivity)) {
           micSensitivity = Math.min(100, Math.max(0, Math.round(parsed.micSensitivity)));
         }
+        if (typeof parsed.saveLocalAudioBackup === 'boolean') {
+          saveLocalAudioBackup = parsed.saveLocalAudioBackup;
+        }
       }
     } catch {
       noiseSuppression = true;
       micSensitivity = DEFAULT_MIC_SENSITIVITY;
+      saveLocalAudioBackup = DEFAULT_STUDIO_PREFERENCES.saveLocalAudioBackup;
     }
   }
-  return { ...notePrefs, micSensitivity, noiseSuppression };
+  return { ...notePrefs, micSensitivity, noiseSuppression, saveLocalAudioBackup };
 }
 
 const IS_DEV_OR_TEST_BUILD =
@@ -100,6 +144,8 @@ const IS_DEV_OR_TEST_BUILD =
 
 export const DEFAULT_BASE_URL = IS_DEV_OR_TEST_BUILD ? 'http://127.0.0.1:8045/v1' : '';
 export const DEFAULT_API_KEY = IS_DEV_OR_TEST_BUILD ? 'sk-test' : '';
+export const DEFAULT_LIVE_MODEL = WIRE_DEFAULT_LIVE_MODEL;
+export const DEFAULT_CONSOLIDATOR_MODEL = WIRE_DEFAULT_CONSOLIDATOR_MODEL;
 
 export function createDefaultPcSettings(
   devOrTest: boolean = IS_DEV_OR_TEST_BUILD,
@@ -107,8 +153,8 @@ export function createDefaultPcSettings(
   return {
     baseUrl: devOrTest ? DEFAULT_BASE_URL : '',
     apiKey: devOrTest ? DEFAULT_API_KEY : '',
-    liveModel: 'gemini-4-hydrogen-low',
-    consolidatorModel: 'gemini-4-hydrogen-medium',
+    liveModel: DEFAULT_LIVE_MODEL,
+    consolidatorModel: DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: '',
     cfAccessClientSecret: '',
     theme: 'light',
@@ -119,14 +165,17 @@ export function createDefaultPcSettings(
 
 export const DEFAULT_PC_SETTINGS: AppSettings = createDefaultPcSettings();
 
-type NonSecretAppSettings = Omit<AppSettings, 'apiKey' | 'cfAccessClientSecret'>;
+type NonSecretAppSettings = {
+  baseUrl: string;
+  liveModel: string;
+  consolidatorModel: string;
+  cfAccessClientId: string;
+  theme: 'light' | 'dark';
+  thinkingEffortMode: NonNullable<AppSettings['thinkingEffortMode']>;
+  customThinkingEffort: string;
+};
 
-interface SessionSecrets {
-  apiKey: string;
-  cfAccessClientSecret: string;
-}
-
-interface PersistedNotebookState {
+interface StoredNotebookPayload {
   schemaVersion: number;
   courses: Course[];
   lectures: Lecture[];
@@ -134,50 +183,51 @@ interface PersistedNotebookState {
   qaByLecture: Record<string, QaTurn[]>;
   activeCourseId: string | null;
   activeLectureId: string | null;
-  settings: AppSettings;
+  settings: NonSecretAppSettings;
+  preferences: StudioPreferences;
   revision: number;
 }
 
-interface StoredNotebookPayload extends Omit<PersistedNotebookState, 'settings'> {
-  settings: NonSecretAppSettings;
-}
-
-function stripSettingsSecrets(settings: AppSettings): NonSecretAppSettings {
-  return {
-    baseUrl: settings.baseUrl,
-    liveModel: settings.liveModel,
-    consolidatorModel: settings.consolidatorModel,
-    cfAccessClientId: settings.cfAccessClientId,
-    theme: settings.theme,
-    thinkingEffortMode: settings.thinkingEffortMode ?? 'model-default',
-    customThinkingEffort: settings.customThinkingEffort ?? '',
-  };
-}
-
-function readSessionSecrets(secretStorage: Storage | null): Partial<SessionSecrets> {
-  if (!secretStorage) return {};
+function readSessionSecrets(
+  secretStorage: Storage | null,
+): { secrets: Partial<NotebookStoredSecrets>; migratedFromLegacy: boolean } {
+  if (!secretStorage) return { secrets: {}, migratedFromLegacy: false };
   try {
-    const raw = secretStorage.getItem(PC_SECRETS_SESSION_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Partial<SessionSecrets>;
-    return {
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : undefined,
-      cfAccessClientSecret:
-        typeof parsed.cfAccessClientSecret === 'string'
-          ? parsed.cfAccessClientSecret
-          : undefined,
+    let raw = secretStorage.getItem(PC_SECRETS_SESSION_KEY);
+    let migratedFromLegacy = false;
+    if (!raw) {
+      raw = secretStorage.getItem(LEGACY_PC_SECRETS_SESSION_KEY);
+      migratedFromLegacy = Boolean(raw);
+    }
+    if (!raw) return { secrets: {}, migratedFromLegacy: false };
+    const parsed = JSON.parse(raw) as Partial<NotebookStoredSecrets>;
+    const secrets: Partial<NotebookStoredSecrets> = {
+      ...(typeof parsed.apiKey === 'string' ? { apiKey: parsed.apiKey } : {}),
+      ...(typeof parsed.cfAccessClientSecret === 'string'
+        ? { cfAccessClientSecret: parsed.cfAccessClientSecret }
+        : {}),
     };
+    if (migratedFromLegacy) {
+      try {
+        secretStorage.setItem(PC_SECRETS_SESSION_KEY, raw);
+        secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
+      } catch {
+        // Ignore storage errors during best-effort migration
+      }
+    }
+    return { secrets, migratedFromLegacy };
   } catch {
-    return {};
+    return { secrets: {}, migratedFromLegacy: false };
   }
 }
 
 function writeSessionSecrets(
   secretStorage: Storage | null,
-  secrets: SessionSecrets,
+  secrets: NotebookStoredSecrets,
 ): void {
   if (!secretStorage) return;
   try {
+    secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
     if (!secrets.apiKey && !secrets.cfAccessClientSecret) {
       secretStorage.removeItem(PC_SECRETS_SESSION_KEY);
       return;
@@ -188,59 +238,28 @@ function writeSessionSecrets(
   }
 }
 
-function migrateBlocksToBase62(
-  blocksByLecture: Record<string, NoteBlock[]>,
-): Record<string, NoteBlock[]> {
-  const migrated: Record<string, NoteBlock[]> = {};
-  for (const [lectureId, blocks] of Object.entries(blocksByLecture)) {
-    if (!Array.isArray(blocks) || blocks.length === 0) {
-      migrated[lectureId] = [];
-      continue;
-    }
-    const keys = FractionalIndex.generateEvenKeys(blocks.length);
-    migrated[lectureId] = blocks.map((block, index) => ({
-      ...block,
-      sortKey: keys[index]!,
-    }));
+function readLegacyStudioPreferences(storage: Storage | null): Partial<StudioPreferences> | null {
+  if (!storage) return null;
+  try {
+    const raw = readRawStudioPreferences(storage);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StudioPreferences>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
-  return migrated;
 }
 
-export function foldVietnameseText(input: string): string {
-  return input
-    .toLowerCase()
-    .replace(/đ/g, 'd')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
-export function nextFractionalSortKey(lastKey: string | null): string {
-  if (!lastKey) return FractionalIndex.initialKey();
-  return FractionalIndex.between(lastKey, null) ?? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`;
-}
-
-export function betweenSortKey(afterKey: string, beforeKey: string | null): string {
-  if (!beforeKey) return nextFractionalSortKey(afterKey);
-  return (
-    FractionalIndex.between(afterKey, beforeKey) ??
-    FractionalIndex.between(afterKey, null) ??
-    `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
-  );
-}
-
-export interface PcNotebookStoreOptions {
+export interface PcNotebookPersistenceOptions {
   storage?: Storage | null;
   secretStorage?: Storage | null;
-  isDevOrTest?: boolean;
 }
 
-export class PcNotebookStore {
+export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter {
   private readonly storage: Storage | null;
   private readonly secretStorage: Storage | null;
-  private readonly defaultSettings: AppSettings;
-  private state: PersistedNotebookState;
 
-  constructor(options: PcNotebookStoreOptions = {}) {
+  constructor(options: PcNotebookPersistenceOptions = {}) {
     this.storage =
       options.storage !== undefined
         ? options.storage
@@ -251,29 +270,29 @@ export class PcNotebookStore {
         : options.storage !== undefined
           ? null
           : resolveSafeBrowserStorage('sessionStorage');
-    this.defaultSettings = createDefaultPcSettings(options.isDevOrTest);
-    const { state, needsPersist, needsSecretPersist } = this.loadInitialState();
-    this.state = state;
-    if (needsSecretPersist) {
-      this.persistSecrets();
-    }
-    if (needsPersist) {
-      this.persist();
-    }
   }
 
-  private loadInitialState(): {
-    state: PersistedNotebookState;
-    needsPersist: boolean;
-    needsSecretPersist: boolean;
-  } {
-    const sessionSecrets = readSessionSecrets(this.secretStorage);
+  load(defaults: NotebookPersistenceDefaults): NotebookPersistenceLoadResult {
+    const { secrets: sessionSecrets, migratedFromLegacy: migratedSecrets } =
+      readSessionSecrets(this.secretStorage);
+    const legacyPrefs = readLegacyStudioPreferences(this.storage);
+    const defaultPreferences = normalizeStudioPreferences(
+      legacyPrefs,
+      defaults.preferences ?? DEFAULT_STUDIO_PREFERENCES,
+    );
 
     if (this.storage) {
       try {
-        const raw = this.storage.getItem(STORAGE_KEY);
+        let raw = this.storage.getItem(STORAGE_KEY);
+        let migratedNotebookKey = false;
+        if (!raw) {
+          raw = this.storage.getItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
+          migratedNotebookKey = Boolean(raw);
+        }
         if (raw) {
-          const parsed = JSON.parse(raw) as Partial<PersistedNotebookState>;
+          const parsed = JSON.parse(raw) as Partial<
+            StoredNotebookPayload & { settings?: Partial<AppSettings> }
+          >;
           if (parsed && Array.isArray(parsed.courses) && Array.isArray(parsed.lectures)) {
             const storedVersion =
               typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
@@ -293,13 +312,14 @@ export class PcNotebookStore {
             const resolvedApiKey =
               sessionSecrets.apiKey !== undefined
                 ? sessionSecrets.apiKey
-                : legacyApiKey || this.defaultSettings.apiKey;
+                : legacyApiKey || defaults.secrets.apiKey;
             const resolvedCfSecret =
               sessionSecrets.cfAccessClientSecret !== undefined
                 ? sessionSecrets.cfAccessClientSecret
-                : legacyCfSecret || this.defaultSettings.cfAccessClientSecret;
+                : legacyCfSecret || defaults.secrets.cfAccessClientSecret;
 
-            const needsSecretPersist =
+            const needsSaveSecrets =
+              migratedSecrets ||
               (legacyApiKey.length > 0 && sessionSecrets.apiKey === undefined) ||
               (legacyCfSecret.length > 0 && sessionSecrets.cfAccessClientSecret === undefined);
 
@@ -308,8 +328,11 @@ export class PcNotebookStore {
               ? migrateBlocksToBase62(rawBlocks)
               : rawBlocks;
 
+            const rawPrefs =
+              parsed.preferences ?? rawSettings.preferences ?? legacyPrefs ?? undefined;
+
             return {
-              state: {
+              snapshot: {
                 schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
                 courses: parsed.courses,
                 lectures: parsed.lectures.map((lec) =>
@@ -319,45 +342,51 @@ export class PcNotebookStore {
                 qaByLecture: parsed.qaByLecture ?? {},
                 activeCourseId: parsed.activeCourseId ?? parsed.courses[0]?.id ?? null,
                 activeLectureId: parsed.activeLectureId ?? null,
-                settings: {
-                  ...this.defaultSettings,
+                theme:
+                  rawSettings.theme === 'dark' || rawSettings.theme === 'light'
+                    ? rawSettings.theme
+                    : defaults.theme,
+                endpoint: {
                   baseUrl:
                     typeof rawSettings.baseUrl === 'string'
                       ? rawSettings.baseUrl
-                      : this.defaultSettings.baseUrl,
+                      : defaults.endpoint.baseUrl,
                   liveModel:
                     typeof rawSettings.liveModel === 'string'
                       ? rawSettings.liveModel
-                      : this.defaultSettings.liveModel,
+                      : defaults.endpoint.liveModel,
                   consolidatorModel:
                     typeof rawSettings.consolidatorModel === 'string'
                       ? rawSettings.consolidatorModel
-                      : this.defaultSettings.consolidatorModel,
+                      : defaults.endpoint.consolidatorModel,
                   cfAccessClientId:
                     typeof rawSettings.cfAccessClientId === 'string'
                       ? rawSettings.cfAccessClientId
-                      : this.defaultSettings.cfAccessClientId,
-                  theme:
-                    rawSettings.theme === 'dark' || rawSettings.theme === 'light'
-                      ? rawSettings.theme
-                      : this.defaultSettings.theme,
+                      : defaults.endpoint.cfAccessClientId,
                   thinkingEffortMode:
                     ['model-default', 'low', 'medium', 'high', 'custom'].includes(
                       String(rawSettings.thinkingEffortMode),
                     )
-                      ? rawSettings.thinkingEffortMode as AppSettings['thinkingEffortMode']
-                      : this.defaultSettings.thinkingEffortMode,
+                      ? (rawSettings.thinkingEffortMode as NonNullable<
+                          AppSettings['thinkingEffortMode']
+                        >)
+                      : 'model-default',
                   customThinkingEffort:
                     typeof rawSettings.customThinkingEffort === 'string'
                       ? rawSettings.customThinkingEffort
-                      : this.defaultSettings.customThinkingEffort,
-                  apiKey: resolvedApiKey,
-                  cfAccessClientSecret: resolvedCfSecret,
+                      : '',
                 },
+                preferences: normalizeStudioPreferences(rawPrefs, defaultPreferences),
+                vaultStatus: 'ok',
                 revision: typeof parsed.revision === 'number' ? parsed.revision : 1,
               },
-              needsPersist: needsSchemaMigration || hasLegacyLocalSecrets,
-              needsSecretPersist,
+              secrets: {
+                apiKey: resolvedApiKey,
+                cfAccessClientSecret: resolvedCfSecret,
+              },
+              needsSaveSnapshot:
+                migratedNotebookKey || needsSchemaMigration || hasLegacyLocalSecrets,
+              needsSaveSecrets,
             };
           }
         }
@@ -367,7 +396,7 @@ export class PcNotebookStore {
     }
 
     return {
-      state: {
+      snapshot: {
         schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
         courses: [],
         lectures: [],
@@ -375,443 +404,113 @@ export class PcNotebookStore {
         qaByLecture: {},
         activeCourseId: null,
         activeLectureId: null,
-        settings: {
-          ...this.defaultSettings,
-          apiKey:
-            sessionSecrets.apiKey !== undefined
-              ? sessionSecrets.apiKey
-              : this.defaultSettings.apiKey,
-          cfAccessClientSecret:
-            sessionSecrets.cfAccessClientSecret !== undefined
-              ? sessionSecrets.cfAccessClientSecret
-              : this.defaultSettings.cfAccessClientSecret,
-        },
+        theme: defaults.theme,
+        endpoint: { ...defaults.endpoint },
+        preferences: defaultPreferences,
+        vaultStatus: 'ok',
         revision: 1,
       },
-      needsPersist: false,
-      needsSecretPersist: false,
+      secrets: {
+        apiKey:
+          sessionSecrets.apiKey !== undefined ? sessionSecrets.apiKey : defaults.secrets.apiKey,
+        cfAccessClientSecret:
+          sessionSecrets.cfAccessClientSecret !== undefined
+            ? sessionSecrets.cfAccessClientSecret
+            : defaults.secrets.cfAccessClientSecret,
+      },
+      needsSaveSecrets: migratedSecrets,
     };
   }
 
-  private persistSecrets(): void {
-    writeSessionSecrets(this.secretStorage, {
-      apiKey: this.state.settings.apiKey,
-      cfAccessClientSecret: this.state.settings.cfAccessClientSecret,
-    });
-  }
-
-  private persist(): void {
+  saveSnapshot(snapshot: NotebookPersistedSnapshot): void {
     if (!this.storage) return;
+    const payload: StoredNotebookPayload = {
+      schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
+      courses: snapshot.courses,
+      lectures: snapshot.lectures,
+      blocksByLecture: snapshot.blocksByLecture,
+      qaByLecture: snapshot.qaByLecture,
+      activeCourseId: snapshot.activeCourseId,
+      activeLectureId: snapshot.activeLectureId,
+      // Explicitly omit apiKey and cfAccessClientSecret so BYOK secrets never enter localStorage.
+      settings: {
+        baseUrl: snapshot.endpoint.baseUrl,
+        liveModel: snapshot.endpoint.liveModel,
+        consolidatorModel: snapshot.endpoint.consolidatorModel,
+        cfAccessClientId: snapshot.endpoint.cfAccessClientId,
+        thinkingEffortMode: snapshot.endpoint.thinkingEffortMode ?? 'model-default',
+        customThinkingEffort: snapshot.endpoint.customThinkingEffort ?? '',
+        theme: snapshot.theme,
+      },
+      preferences: { ...snapshot.preferences },
+      revision: snapshot.revision,
+    };
     try {
-      const sanitized: StoredNotebookPayload = {
-        schemaVersion: PC_NOTEBOOK_SCHEMA_VERSION,
-        courses: this.state.courses,
-        lectures: this.state.lectures,
-        blocksByLecture: this.state.blocksByLecture,
-        qaByLecture: this.state.qaByLecture,
-        activeCourseId: this.state.activeCourseId,
-        activeLectureId: this.state.activeLectureId,
-        settings: stripSettingsSecrets(this.state.settings),
-        revision: this.state.revision,
-      };
-      this.storage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
+      this.storage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      this.storage.removeItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
     } catch {
-      // Ignore quota errors
+      // Ignore storage quota errors in restricted/private browsers
     }
   }
 
-  getCourses(): Course[] {
-    return this.state.courses;
+  saveSecrets(secrets: NotebookStoredSecrets): void {
+    writeSessionSecrets(this.secretStorage, secrets);
   }
+}
 
-  getLectures(): Lecture[] {
-    return this.state.lectures;
-  }
+export interface PcNotebookStoreOptions {
+  storage?: Storage | null;
+  secretStorage?: Storage | null;
+  isDevOrTest?: boolean;
+  clock?: () => number;
+}
 
-  getActiveCourseId(): string | null {
-    return this.state.activeCourseId;
-  }
+/**
+ * Browser-persisted NotebookStore backed by PcStorageNotebookPersistence
+ * (`localStorage` for non-secret notebook & preferences, `sessionStorage`/memory for BYOK secrets).
+ */
+export class PcNotebookStore extends NotebookStore {
+  constructor(optionsOrStorage?: Storage | null | PcNotebookStoreOptions) {
+    const isOptionsObject =
+      optionsOrStorage !== null &&
+      typeof optionsOrStorage === 'object' &&
+      !('getItem' in optionsOrStorage);
+    const opts: PcNotebookStoreOptions = isOptionsObject
+      ? (optionsOrStorage as PcNotebookStoreOptions)
+      : { storage: optionsOrStorage as Storage | null | undefined };
 
-  getActiveLectureId(): string | null {
-    return this.state.activeLectureId;
-  }
-
-  getSettings(): AppSettings {
-    return this.state.settings;
-  }
-
-  getRevision(): number {
-    return this.state.revision;
-  }
-
-  bumpRevision(): number {
-    this.state.revision += 1;
-    this.persist();
-    return this.state.revision;
-  }
-
-  getBlocks(lectureId: string | null): NoteBlock[] {
-    if (!lectureId) return [];
-    return this.state.blocksByLecture[lectureId] ?? [];
-  }
-
-  setBlocks(lectureId: string, blocks: NoteBlock[]): void {
-    this.state.blocksByLecture[lectureId] = blocks;
-    this.state.revision += 1;
-    this.persist();
-  }
-
-  insertAudioBookmark(lectureId: string, startMs: number, endMs: number): BlockDelta[] {
-    const blocks = [...this.getBlocks(lectureId)];
-    const now = Date.now();
-    const bookmark: NoteBlock = {
-      id: `bm_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      lectureId,
-      sortKey: nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null),
-      type: 'audio_bookmark',
-      contentMd: 'Saved audio clip (tap timestamp to listen)',
-      codeLang: null,
-      calloutKind: null,
-      audioStartMs: startMs,
-      audioEndMs: endMs,
-      status: 'stable',
-      supersededBy: null,
-      revision: this.state.revision + 1,
-      updatedAt: now,
-    };
-    const prevActive = [...blocks].reverse().find((b) => b.status !== 'retracted');
-    blocks.push(bookmark);
-    this.setBlocks(lectureId, blocks);
-    return [{ type: 'insert', block: bookmark, afterBlockId: prevActive?.id ?? null }];
-  }
-
-  applyUserEditBlock(input: {
-    lectureId: string;
-    blockId: string;
-    type?: BlockType | null;
-    contentMd: string;
-    codeLang?: string | null;
-  }): BlockDelta[] {
-    const blocks = [...this.getBlocks(input.lectureId)];
-    const idx = blocks.findIndex((b) => b.id === input.blockId);
-    if (idx < 0) return [];
-    const prev = blocks[idx]!;
-    const updated: NoteBlock = {
-      ...prev,
-      type: input.type ?? prev.type,
-      contentMd: input.contentMd,
-      codeLang: input.codeLang !== undefined ? input.codeLang : prev.codeLang,
-      status: 'user_locked',
-      revision: this.state.revision + 1,
-      updatedAt: Date.now(),
-    };
-    blocks[idx] = updated;
-    this.setBlocks(input.lectureId, blocks);
-    return [{ type: 'update', block: updated }];
-  }
-
-  applyUserCreateBlock(input: {
-    lectureId: string;
-    afterBlockId?: string | null;
-    type: BlockType;
-    contentMd: string;
-    codeLang?: string | null;
-    calloutKind?: CalloutKind | null;
-  }): BlockDelta[] {
-    const blocks = [...this.getBlocks(input.lectureId)];
-    const now = Date.now();
-    const afterIdx = input.afterBlockId ? blocks.findIndex((b) => b.id === input.afterBlockId) : -1;
-    const sortKey =
-      afterIdx >= 0
-        ? betweenSortKey(blocks[afterIdx]!.sortKey, blocks[afterIdx + 1]?.sortKey ?? null)
-        : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
-    const created: NoteBlock = {
-      id: `user_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      lectureId: input.lectureId,
-      sortKey,
-      type: input.type,
-      contentMd: input.contentMd,
-      codeLang: input.codeLang ?? null,
-      calloutKind: input.calloutKind ?? null,
-      audioStartMs: 0,
-      audioEndMs: 0,
-      status: 'user_locked',
-      supersededBy: null,
-      revision: this.state.revision + 1,
-      updatedAt: now,
-    };
-    if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
-    else blocks.push(created);
-    this.setBlocks(input.lectureId, blocks);
-    return [{ type: 'insert', block: created, afterBlockId: afterIdx >= 0 ? blocks[afterIdx]!.id : null }];
-  }
-
-  getQaTurns(lectureId: string | null): QaTurn[] {
-    if (!lectureId) return [];
-    return this.state.qaByLecture[lectureId] ?? [];
-  }
-
-  setQaTurns(lectureId: string, turns: QaTurn[]): void {
-    this.state.qaByLecture[lectureId] = turns;
-    this.persist();
-  }
-
-  clearQaTurns(lectureId: string): void {
-    delete this.state.qaByLecture[lectureId];
-    this.persist();
-  }
-
-  selectCourse(courseId: string): void {
-    this.state.activeCourseId = courseId;
-    const courseLectures = this.state.lectures.filter((l) => l.courseId === courseId);
-    this.state.activeLectureId = courseLectures[0]?.id ?? null;
-    this.persist();
-  }
-
-  selectLecture(lectureId: string): boolean {
-    const target = this.state.lectures.find((l) => l.id === lectureId);
-    if (!target) return false;
-    this.state.activeCourseId = target.courseId;
-    this.state.activeLectureId = target.id;
-    this.persist();
-    return true;
-  }
-
-  saveCourse(input: {
-    id?: string | null;
-    title: string;
-    colorHex: string;
-    glossaryHint?: string;
-  }): Course {
-    const now = Date.now();
-    const existingIdx = input.id
-      ? this.state.courses.findIndex((c) => c.id === input.id)
-      : -1;
-    let saved: Course;
-    if (existingIdx >= 0) {
-      const prev = this.state.courses[existingIdx]!;
-      saved = {
-        ...prev,
-        title: input.title.trim(),
-        colorHex: input.colorHex,
-        glossaryHint: input.glossaryHint ?? prev.glossaryHint,
-        updatedAt: now,
-      };
-      this.state.courses[existingIdx] = saved;
-    } else {
-      saved = {
-        id: `course_${now}_${Math.floor(Math.random() * 1000)}`,
-        title: input.title.trim(),
-        colorHex: input.colorHex,
-        glossaryHint: input.glossaryHint ?? '',
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.state.courses = [saved, ...this.state.courses];
-      this.state.activeCourseId = saved.id;
-      this.state.activeLectureId = null;
-    }
-    this.state.revision += 1;
-    this.persist();
-    return saved;
-  }
-
-  deleteCourse(courseId: string): string[] {
-    const removedLectureIds = this.state.lectures
-      .filter((l) => l.courseId === courseId)
-      .map((l) => l.id);
-    for (const id of removedLectureIds) {
-      delete this.state.blocksByLecture[id];
-      delete this.state.qaByLecture[id];
-    }
-    this.state.lectures = this.state.lectures.filter((l) => l.courseId !== courseId);
-    this.state.courses = this.state.courses.filter((c) => c.id !== courseId);
-    if (this.state.activeCourseId === courseId) {
-      this.state.activeCourseId = this.state.courses[0]?.id ?? null;
-      const nextLec = this.state.lectures.find((l) => l.courseId === this.state.activeCourseId);
-      this.state.activeLectureId = nextLec?.id ?? null;
-    }
-    this.state.revision += 1;
-    this.persist();
-    return removedLectureIds;
-  }
-
-  createLecture(courseId: string, title?: string | null): Lecture {
-    const now = Date.now();
-    const count = this.state.lectures.filter((l) => l.courseId === courseId).length;
-    const lecture: Lecture = {
-      id: `lec_${now}_${Math.floor(Math.random() * 1000)}`,
-      courseId,
-      title: title?.trim() || `Session ${count + 1}`,
-      startedAt: now,
-      endedAt: null,
-      durationMs: 0,
-      audioPath: `pc_audio_${now}`,
-      status: 'RECORDING',
-    };
-    this.state.lectures = [lecture, ...this.state.lectures];
-    this.state.activeCourseId = courseId;
-    this.state.activeLectureId = lecture.id;
-    this.state.blocksByLecture[lecture.id] = [];
-    this.state.revision += 1;
-    this.persist();
-    return lecture;
-  }
-
-  updateLecture(lectureId: string, patch: Partial<Lecture>): Lecture | null {
-    let updated: Lecture | null = null;
-    this.state.lectures = this.state.lectures.map((lec) => {
-      if (lec.id !== lectureId) return lec;
-      updated = { ...lec, ...patch };
-      return updated;
+    const defaults = createDefaultPcSettings(opts.isDevOrTest);
+    super({
+      persistence: new PcStorageNotebookPersistence({
+        storage: opts.storage,
+        secretStorage: opts.secretStorage,
+      }),
+      defaultEndpoint: {
+        baseUrl: defaults.baseUrl,
+        liveModel: defaults.liveModel,
+        consolidatorModel: defaults.consolidatorModel,
+        cfAccessClientId: defaults.cfAccessClientId,
+        thinkingEffortMode: defaults.thinkingEffortMode ?? 'model-default',
+        customThinkingEffort: defaults.customThinkingEffort ?? '',
+      },
+      defaultSecrets: {
+        apiKey: defaults.apiKey,
+        cfAccessClientSecret: defaults.cfAccessClientSecret,
+      },
+      defaultTheme: defaults.theme,
+      clock: opts.clock,
     });
-    if (updated) {
-      this.state.revision += 1;
-      this.persist();
-    }
-    return updated;
-  }
-
-  deleteLecture(lectureId: string): void {
-    this.state.lectures = this.state.lectures.filter((l) => l.id !== lectureId);
-    delete this.state.blocksByLecture[lectureId];
-    delete this.state.qaByLecture[lectureId];
-    if (this.state.activeLectureId === lectureId) {
-      const fallback = this.state.lectures.find((l) => l.courseId === this.state.activeCourseId);
-      this.state.activeLectureId = fallback?.id ?? null;
-    }
-    this.state.revision += 1;
-    this.persist();
-  }
-
-  saveSettings(settings: AppSettings): void {
-    this.state.settings = { ...settings };
-    this.state.revision += 1;
-    this.persistSecrets();
-    this.persist();
-  }
-
-  search(query: string): SearchHit[] {
-    const q = foldVietnameseText(query.trim());
-    if (!q) return [];
-    const hits: SearchHit[] = [];
-
-    for (const lec of this.state.lectures) {
-      const course = this.state.courses.find((c) => c.id === lec.courseId);
-      const blocks = (this.state.blocksByLecture[lec.id] ?? []).filter(
-        (b) => b.status !== 'retracted',
-      );
-      const titleMatched =
-        foldVietnameseText(lec.title).includes(q) ||
-        (course ? foldVietnameseText(course.title).includes(q) : false);
-
-      let matchedBlockInLecture = false;
-      for (const block of blocks) {
-        if (foldVietnameseText(block.contentMd).includes(q)) {
-          matchedBlockInLecture = true;
-          hits.push({
-            blockId: block.id,
-            lectureId: lec.id,
-            lectureTitle: lec.title,
-            courseId: lec.courseId,
-            courseTitle: course?.title ?? 'Course',
-            blockType: block.type,
-            snippet: block.contentMd.slice(0, 140),
-            audioStartMs: block.audioStartMs,
-            rank: hits.length + 1,
-          });
-        }
-      }
-
-      if (titleMatched && !matchedBlockInLecture) {
-        hits.push({
-          blockId: blocks[0]?.id ?? lec.id,
-          lectureId: lec.id,
-          lectureTitle: lec.title,
-          courseId: lec.courseId,
-          courseTitle: course?.title ?? 'Course',
-          blockType: blocks[0]?.type ?? 'h1',
-          snippet: blocks[0]?.contentMd.slice(0, 140) ?? lec.title,
-          audioStartMs: blocks[0]?.audioStartMs ?? 0,
-          rank: hits.length + 1,
-        });
-      }
-    }
-
-    return hits.slice(0, 40);
   }
 }
-
-function openAudioDatabase(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(AUDIO_DB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
-          db.createObjectStore(AUDIO_STORE_NAME);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-const memoryAudioBlobs = new Map<string, Blob>();
 
 export async function savePcAudioBlob(lectureId: string, blob: Blob): Promise<void> {
-  memoryAudioBlobs.set(lectureId, blob);
-  const db = await openAudioDatabase();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-    tx.objectStore(AUDIO_STORE_NAME).put(blob, lectureId);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      resolve();
-    };
-  });
+  await replaceLectureAudioBlob(lectureId, blob);
 }
 
 export async function loadPcAudioBlob(lectureId: string): Promise<Blob | null> {
-  const db = await openAudioDatabase();
-  if (!db) return memoryAudioBlobs.get(lectureId) ?? null;
-  return new Promise<Blob | null>((resolve) => {
-    const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
-    const req = tx.objectStore(AUDIO_STORE_NAME).get(lectureId);
-    req.onsuccess = () => {
-      db.close();
-      resolve(req.result instanceof Blob ? req.result : (memoryAudioBlobs.get(lectureId) ?? null));
-    };
-    req.onerror = () => {
-      db.close();
-      resolve(memoryAudioBlobs.get(lectureId) ?? null);
-    };
-  });
+  return loadCombinedLectureAudioBlob(lectureId);
 }
 
 export async function deletePcAudioBlob(lectureId: string): Promise<void> {
-  memoryAudioBlobs.delete(lectureId);
-  const db = await openAudioDatabase();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-    tx.objectStore(AUDIO_STORE_NAME).delete(lectureId);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      resolve();
-    };
-  });
+  await deleteLectureAudio(lectureId);
 }
