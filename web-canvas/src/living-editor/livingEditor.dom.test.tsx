@@ -95,6 +95,13 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     const openMenu = () => act(() => {
       editorBody.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
     });
+    act(() => {
+      editorBody.dispatchEvent(new KeyboardEvent('keydown', { key: '/', ctrlKey: true, bubbles: true }));
+    });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    openMenu();
+    act(() => window.dispatchEvent(new Event('blur')));
+    expect(container.querySelector('[role="menu"]')).toBeNull();
     openMenu();
     const heading = container.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
     act(() => {
