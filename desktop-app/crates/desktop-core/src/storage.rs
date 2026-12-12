@@ -9,9 +9,10 @@ use thiserror::Error;
 
 use crate::fractional_index::FractionalIndex;
 use crate::host_link::{
-    AppTheme, BlockDelta, BlockStatus, BlockType, CalloutKind, CapturePace, Course, EndpointConfig,
-    EndpointConfigPatch, FinalReviewDepth, HostDomain, HostLinkError, Lecture, LectureStatus,
-    NoteBlock, NoteSummaryStyle, SearchHit, StudioPreferences, StudioPreferencesPatch,
+    AppTheme, BlockDelta, BlockStatus, BlockType, CalloutKind, CapturePace, Course,
+    DEFAULT_AI_MODEL, EndpointConfig, EndpointConfigPatch, FinalReviewDepth, HostDomain,
+    HostLinkError, Lecture, LectureStatus, NoteBlock, NoteSummaryStyle, SearchHit,
+    StudioPreferences, StudioPreferencesPatch,
 };
 
 #[derive(Debug, Error)]
@@ -289,9 +290,22 @@ impl StorageSyncEngine {
             r#"
             INSERT OR IGNORE INTO endpoint_config (
                 id, theme, base_url, live_model, consolidator_model, cf_access_client_id
-            ) VALUES (1, 'light', '', '', '', '')
+            ) VALUES (1, 'light', '', ?1, ?2, '')
             "#,
-            [],
+            params![DEFAULT_AI_MODEL, DEFAULT_AI_MODEL],
+        )?;
+
+        self.conn.execute(
+            r#"
+            UPDATE endpoint_config
+            SET live_model = ?1,
+                consolidator_model = ?2
+            WHERE id = 1
+              AND base_url = ''
+              AND live_model = ''
+              AND consolidator_model = ''
+            "#,
+            params![DEFAULT_AI_MODEL, DEFAULT_AI_MODEL],
         )?;
 
         Ok(())
@@ -620,18 +634,36 @@ impl StorageSyncEngine {
     // ========================================================================
 
     pub fn list_blocks(&self, lecture_id: &str) -> Result<Vec<NoteBlock>, StorageError> {
+        self.read_blocks(lecture_id, false)
+    }
+
+    pub fn list_blocks_with_replacement_history(
+        &self,
+        lecture_id: &str,
+    ) -> Result<Vec<NoteBlock>, StorageError> {
+        self.read_blocks(lecture_id, true)
+    }
+
+    fn read_blocks(
+        &self,
+        lecture_id: &str,
+        include_replacement_history: bool,
+    ) -> Result<Vec<NoteBlock>, StorageError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT
-                id, lecture_id, sort_key, block_type, content_md, code_lang,
+                id, lecture_id, sort_key, block_type,
+                CASE WHEN status = 'retracted' THEN '' ELSE content_md END AS content_md,
+                code_lang,
                 callout_kind, audio_start_ms, audio_end_ms, status, superseded_by,
                 revision, updated_at
             FROM note_blocks
-            WHERE lecture_id = ?1 AND status != 'retracted'
+            WHERE lecture_id = ?1
+              AND (status != 'retracted' OR (?2 AND superseded_by IS NOT NULL))
             ORDER BY sort_key ASC, id ASC
             "#,
         )?;
-        let rows = stmt.query_map(params![lecture_id], map_block_row)?;
+        let rows = stmt.query_map(params![lecture_id, include_replacement_history], map_block_row)?;
         let mut blocks = Vec::new();
         for row in rows {
             blocks.push(row?);
@@ -1669,6 +1701,32 @@ mod tests {
         assert_eq!(blocks[1].id, "b_draft");
         assert_eq!(blocks[1].content_md, "Refined AI draft");
         assert_eq!(blocks[1].status, BlockStatus::Stable);
+
+        let replacement = NoteBlock {
+            id: "b_new".to_string(),
+            content_md: "Replacement".to_string(),
+            revision: 3,
+            ..blocks[1].clone()
+        };
+        engine
+            .reconcile_remote(
+                "l_1",
+                &[BlockDelta::Replace {
+                    retracted_block_id: "b_draft".to_string(),
+                    replacement,
+                    reason: None,
+                }],
+                1_700_000_300_000,
+            )
+            .expect("replace draft");
+        let blocks = engine
+            .list_blocks_with_replacement_history("l_1")
+            .expect("read replacement history");
+        let old = blocks.iter().find(|block| block.id == "b_draft").unwrap();
+        assert_eq!(old.status, BlockStatus::Retracted);
+        assert_eq!(old.superseded_by.as_deref(), Some("b_new"));
+        assert!(old.content_md.is_empty());
+        assert_eq!(engine.list_blocks("l_1").unwrap().len(), 2);
     }
 
     #[test]
@@ -1924,5 +1982,103 @@ mod tests {
 
         // Second call is an idempotent no-op
         assert_eq!(engine.mark_interrupted_recordings_paused().unwrap(), 0);
+    }
+
+    #[test]
+    fn fresh_database_seeds_default_gemini_flash_lite_model() {
+        let engine = StorageSyncEngine::open_in_memory().expect("open in-memory db");
+        let (theme, endpoint) = engine.get_theme_and_endpoint().expect("get endpoint");
+        assert_eq!(theme, AppTheme::Light);
+        assert_eq!(endpoint, EndpointConfig::default());
+        assert_eq!(endpoint.live_model, "gemini-flash-lite-latest");
+        assert_eq!(endpoint.consolidator_model, "gemini-flash-lite-latest");
+        assert_eq!(endpoint.base_url, "");
+    }
+
+    struct TempDbFile(std::path::PathBuf);
+
+    impl Drop for TempDbFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite3-wal"));
+            let _ = std::fs::remove_file(self.0.with_extension("sqlite3-shm"));
+        }
+    }
+
+    fn seed_legacy_endpoint_db(
+        label: &str,
+        theme: &str,
+        base_url: &str,
+        live_model: &str,
+        consolidator_model: &str,
+    ) -> TempDbFile {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "keyleaf-upgrade-{label}-{}-{nanos}.sqlite3",
+            std::process::id()
+        ));
+        let conn = Connection::open(&path).expect("open legacy sqlite db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE endpoint_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')),
+                base_url TEXT NOT NULL,
+                live_model TEXT NOT NULL,
+                consolidator_model TEXT NOT NULL,
+                cf_access_client_id TEXT NOT NULL
+            );
+            "#,
+        )
+        .expect("create legacy endpoint_config table");
+        conn.execute(
+            r#"
+            INSERT INTO endpoint_config (
+                id, theme, base_url, live_model, consolidator_model, cf_access_client_id
+            ) VALUES (1, ?1, ?2, ?3, ?4, '')
+            "#,
+            params![theme, base_url, live_model, consolidator_model],
+        )
+        .expect("seed legacy endpoint_config row");
+        drop(conn);
+        TempDbFile(path)
+    }
+
+    #[test]
+    fn upgrade_backfills_blank_untouched_endpoint_config_without_overwriting_custom_values() {
+        // 1. Pre-existing untouched DB migrates blank models to DEFAULT_AI_MODEL while preserving theme
+        let untouched = seed_legacy_endpoint_db("untouched", "dark", "", "", "");
+        let upgraded = StorageSyncEngine::open(&untouched.0).expect("open untouched legacy db");
+        let (theme, endpoint) = upgraded
+            .get_theme_and_endpoint()
+            .expect("read upgraded endpoint");
+        assert_eq!(theme, AppTheme::Dark);
+        assert_eq!(endpoint, EndpointConfig::default());
+        drop(upgraded);
+
+        // 2. Pre-existing DB with custom base_url preserves blank models untouched
+        let custom_base =
+            seed_legacy_endpoint_db("custom-base", "light", "https://api.example/v1", "", "");
+        let engine_base = StorageSyncEngine::open(&custom_base.0).expect("open custom-base db");
+        let (_, endpoint_base) = engine_base
+            .get_theme_and_endpoint()
+            .expect("read custom-base endpoint");
+        assert_eq!(endpoint_base.base_url, "https://api.example/v1");
+        assert_eq!(endpoint_base.live_model, "");
+        assert_eq!(endpoint_base.consolidator_model, "");
+        drop(engine_base);
+
+        // 3. Pre-existing DB with custom live_model preserves user-configured models untouched
+        let custom_model =
+            seed_legacy_endpoint_db("custom-model", "light", "", "custom-live-v1", "");
+        let engine_model = StorageSyncEngine::open(&custom_model.0).expect("open custom-model db");
+        let (_, endpoint_model) = engine_model
+            .get_theme_and_endpoint()
+            .expect("read custom-model endpoint");
+        assert_eq!(endpoint_model.live_model, "custom-live-v1");
+        assert_eq!(endpoint_model.consolidator_model, "");
     }
 }

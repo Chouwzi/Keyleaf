@@ -1,9 +1,12 @@
 import {
+  FRACTIONAL_INDEX_ALPHABET,
   FRACTIONAL_INDEX_MID_CHAR,
+  FRACTIONAL_INDEX_SOFT_MAX_LENGTH,
   FractionalIndex,
 } from '../shared/fractionalIndex';
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
+import { filterPrivateNotesForExport, persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   type AppTheme,
@@ -26,7 +29,11 @@ import {
   type VaultStatus,
   type WriteOnlySecrets,
 } from './hostLink';
-import type { AppSettings } from './types';
+import {
+  DEFAULT_CONSOLIDATOR_MODEL,
+  DEFAULT_LIVE_MODEL,
+  type AppSettings,
+} from './types';
 
 export const NOTEBOOK_SCHEMA_VERSION = 2;
 
@@ -99,15 +106,33 @@ export function foldVietnameseText(input: string): string {
 
 export function nextFractionalSortKey(lastKey: string | null): string {
   if (!lastKey) return FractionalIndex.initialKey();
-  return FractionalIndex.between(lastKey, null) ?? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`;
+  const next = FractionalIndex.between(lastKey, null, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
+  if (next) return next;
+  return lastKey.length < FRACTIONAL_INDEX_SOFT_MAX_LENGTH
+    ? `${lastKey}${FRACTIONAL_INDEX_MID_CHAR}`
+    : lastKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
 }
 
-export function betweenSortKey(afterKey: string, beforeKey: string | null): string {
+export function betweenSortKey(afterKey: string | null, beforeKey: string | null): string {
   if (!beforeKey) return nextFractionalSortKey(afterKey);
+  if (!afterKey) {
+    const candidate = FractionalIndex.between(null, beforeKey, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
+    if (candidate) return candidate;
+    const trimmed = beforeKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH);
+    for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+      const chIdx = FRACTIONAL_INDEX_ALPHABET.indexOf(trimmed[i]!);
+      if (chIdx > 1) {
+        return trimmed.slice(0, i) + FRACTIONAL_INDEX_ALPHABET[chIdx - 1]!;
+      }
+      if (chIdx === 1 && i + 2 <= FRACTIONAL_INDEX_SOFT_MAX_LENGTH) {
+        return `${trimmed.slice(0, i)}0${FRACTIONAL_INDEX_MID_CHAR}`;
+      }
+    }
+    return `${'0'.repeat(FRACTIONAL_INDEX_SOFT_MAX_LENGTH - 1)}1`;
+  }
   return (
-    FractionalIndex.between(afterKey, beforeKey) ??
-    FractionalIndex.between(afterKey, null) ??
-    `${afterKey}${FRACTIONAL_INDEX_MID_CHAR}`
+    FractionalIndex.between(afterKey, beforeKey, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
+    afterKey.slice(0, FRACTIONAL_INDEX_SOFT_MAX_LENGTH)
   );
 }
 
@@ -431,8 +456,8 @@ function clampRefinementProgress(progress: number): number {
 function defaultEndpointConfig(overrides?: Partial<EndpointConfig>): EndpointConfig {
   return {
     baseUrl: overrides?.baseUrl ?? '',
-    liveModel: overrides?.liveModel ?? 'gemini-4-hydrogen-low',
-    consolidatorModel: overrides?.consolidatorModel ?? 'gemini-4-hydrogen-medium',
+    liveModel: overrides?.liveModel ?? DEFAULT_LIVE_MODEL,
+    consolidatorModel: overrides?.consolidatorModel ?? DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: overrides?.cfAccessClientId ?? '',
   };
 }
@@ -472,6 +497,9 @@ export class NotebookStore {
       preferences: normalizeStudioPreferences(loaded.snapshot.preferences, defaults.preferences),
       vaultStatus: loaded.snapshot.vaultStatus === 'corrupted' ? 'corrupted' : 'ok',
     };
+    for (const [lectureId, blocks] of Object.entries(this.state.blocksByLecture)) {
+      persistPrivateNoteLineage(lectureId, blocks);
+    }
     this.secrets = {
       apiKey: loaded.secrets.apiKey,
       cfAccessClientSecret: loaded.secrets.cfAccessClientSecret,
@@ -785,6 +813,7 @@ export class NotebookStore {
   // ─── Block Mutations, Base-62 FractionalIndex & user_locked Preservation ───
 
   setBlocks(lectureId: string, blocks: NoteBlock[]): void {
+    persistPrivateNoteLineage(lectureId, blocks);
     this.state.blocksByLecture[lectureId] = [...blocks];
     this.state.revision += 1;
     this.persistSnapshot();
@@ -827,12 +856,13 @@ export class NotebookStore {
     calloutKind?: CalloutKind | null;
     audioStartMs?: number;
     audioEndMs?: number;
-  }): BlockDelta[] {
+  }, { prepend = false }: { prepend?: boolean } = {}): BlockDelta[] {
     const blocks = [...this.getBlocks(input.lectureId)];
     const now = this.clock();
     const afterIdx = input.afterBlockId ? blocks.findIndex((b) => b.id === input.afterBlockId) : -1;
-    const sortKey =
-      afterIdx >= 0
+    const sortKey = prepend
+      ? betweenSortKey(null, blocks.find((block) => block.sortKey)?.sortKey ?? null)
+      : afterIdx >= 0
         ? betweenSortKey(blocks[afterIdx]!.sortKey, blocks[afterIdx + 1]?.sortKey ?? null)
         : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
     const nextRevision = this.state.revision + 1;
@@ -851,7 +881,10 @@ export class NotebookStore {
       revision: nextRevision,
       updatedAt: now,
     };
-    if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
+    if (prepend) {
+      const position = blocks.findIndex((block) => block.sortKey.length > 0 && sortKey < block.sortKey);
+      blocks.splice(position >= 0 ? position : blocks.length, 0, created);
+    } else if (afterIdx >= 0) blocks.splice(afterIdx + 1, 0, created);
     else blocks.push(created);
     this.state.blocksByLecture[input.lectureId] = blocks;
     this.state.revision = nextRevision;
@@ -860,7 +893,7 @@ export class NotebookStore {
       {
         type: 'insert',
         block: created,
-        afterBlockId: afterIdx >= 0 ? blocks[afterIdx]!.id : null,
+        afterBlockId: !prepend && afterIdx >= 0 ? blocks[afterIdx]!.id : null,
       },
     ];
   }
@@ -926,8 +959,20 @@ export class NotebookStore {
                 ? betweenSortKey(current[idx]!.sortKey, current[idx + 1]?.sortKey ?? null)
                 : nextFractionalSortKey(current[current.length - 1]?.sortKey ?? null);
           const inserted: NoteBlock = { ...delta.block, sortKey };
-          if (idx >= 0) current.splice(idx + 1, 0, inserted);
-          else current.push(inserted);
+          if (idx >= 0) {
+            current.splice(idx + 1, 0, inserted);
+          } else if (current.length > 0 && inserted.sortKey.length > 0) {
+            const sortPos = current.findIndex(
+              (b) => b.sortKey.length > 0 && inserted.sortKey < b.sortKey,
+            );
+            if (sortPos >= 0) {
+              current.splice(sortPos, 0, inserted);
+            } else {
+              current.push(inserted);
+            }
+          } else {
+            current.push(inserted);
+          }
           if (inserted.status === 'user_locked') lockedIds.add(inserted.id);
           applied.push({ ...delta, block: inserted });
           break;
@@ -967,6 +1012,7 @@ export class NotebookStore {
     }
 
     if (applied.length > 0) {
+      persistPrivateNoteDeltas(lectureId, applied);
       this.state.blocksByLecture[lectureId] = current.filter((b) => b.status !== 'retracted');
       this.state.revision += 1;
       this.persistSnapshot();
@@ -1033,7 +1079,7 @@ export class NotebookStore {
   exportMarkdown(lectureId: string): string | null {
     const lecture = this.state.lectures.find((l) => l.id === lectureId);
     if (!lecture) return null;
-    return formatLectureMarkdown(lecture, this.getActiveBlocks(lectureId));
+    return formatLectureMarkdown(lecture, filterPrivateNotesForExport(lectureId, this.getBlocks(lectureId)));
   }
 
   setQaTurns(lectureId: string, turns: QaTurn[]): void {

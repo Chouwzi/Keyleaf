@@ -10,6 +10,7 @@ public protocol WebCanvasBridgeDelegate: AnyObject {
     func handleInboundIntentJSON(_ rawJSON: String) async -> (replyJSON: String, statePatchJSONs: [String])
     func openExternalURLInSafari(_ url: URL)
     func webCanvasDidAttachPushSink(_ pushSink: (@MainActor (String) -> Void)?)
+    func notePrivacyDidChange(lectureId: String) async
 }
 
 /// SwiftUI thin shell hosting `WKWebView` over the single inset seam:
@@ -51,6 +52,12 @@ public struct WebCanvasView: UIViewRepresentable {
             contentWorld: .page,
             name: KeyleafSharedConstants.hostLinkHandlerName
         )
+        configuration.userContentController.addScriptMessageHandler(
+            relay,
+            contentWorld: .page,
+            name: NotePrivacyStorage.handlerName
+        )
+        context.coordinator.refreshDocumentScripts(configuration.userContentController)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         // Single Inset Seam (Spec Section 3.5): web-canvas CSS env(safe-area-inset-*) owns insets exclusively.
@@ -80,6 +87,10 @@ public struct WebCanvasView: UIViewRepresentable {
             forName: KeyleafSharedConstants.hostLinkHandlerName,
             contentWorld: .page
         )
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: NotePrivacyStorage.handlerName,
+            contentWorld: .page
+        )
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         coordinator.detach()
@@ -107,6 +118,7 @@ public struct WebCanvasView: UIViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
+        private let notePrivacy = NotePrivacyStorage()
         private var loopbackOrigin: LoopbackOriginSpec
         private weak var bridgeDelegate: (any WebCanvasBridgeDelegate)?
         private weak var webView: WKWebView?
@@ -125,8 +137,21 @@ public struct WebCanvasView: UIViewRepresentable {
         }
 
         func update(loopbackOrigin: LoopbackOriginSpec, bridgeDelegate: (any WebCanvasBridgeDelegate)?) {
-            self.loopbackOrigin = loopbackOrigin
             self.bridgeDelegate = bridgeDelegate
+            guard self.loopbackOrigin != loopbackOrigin else { return }
+            self.loopbackOrigin = loopbackOrigin
+            if let controller = webView?.configuration.userContentController {
+                refreshDocumentScripts(controller)
+            }
+        }
+
+        fileprivate func refreshDocumentScripts(_ controller: WKUserContentController) {
+            controller.removeAllUserScripts()
+            if let script = notePrivacy.bootstrapScript(origin: loopbackOrigin) {
+                controller.addUserScript(
+                    WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+                )
+            }
         }
 
         func detach() {
@@ -154,7 +179,8 @@ public struct WebCanvasView: UIViewRepresentable {
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) async -> (Any?, String?) {
-            guard message.name == KeyleafSharedConstants.hostLinkHandlerName else {
+            guard message.name == KeyleafSharedConstants.hostLinkHandlerName
+                    || message.name == NotePrivacyStorage.handlerName else {
                 return (nil, HostErrorCode.permissionDenied.rawValue)
             }
 
@@ -171,6 +197,17 @@ public struct WebCanvasView: UIViewRepresentable {
             )
             guard trusted else {
                 return (nil, HostErrorCode.permissionDenied.rawValue)
+            }
+            if message.name == NotePrivacyStorage.handlerName {
+                guard let bridgeDelegate else {
+                    return (nil, HostErrorCode.internalError.rawValue)
+                }
+                guard let lectureId = notePrivacy.save(message.body) else {
+                    return (nil, HostErrorCode.validationError.rawValue)
+                }
+                refreshDocumentScripts(userContentController)
+                await bridgeDelegate.notePrivacyDidChange(lectureId: lectureId)
+                return (true, nil)
             }
 
             guard let rawJSON = message.body as? String else {

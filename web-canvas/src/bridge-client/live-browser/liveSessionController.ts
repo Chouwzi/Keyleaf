@@ -1,7 +1,8 @@
-import type { NoteCapturePreferences } from '../../shared/noteFormatting';
+import { stripHeadingMarkdown, type NoteCapturePreferences } from '../../shared/noteFormatting';
 import { validateImportedAudioFile } from '../audioImportValidation';
 import type { HostErrorCode } from '../hostLink';
 import type { NotebookStore } from '../notebookStore';
+import type { HostedSynthesisBridge } from '../pwa/hostedSynthesisBridge';
 import type { RefinementStatus } from '../transport';
 import type {
   AppSettings,
@@ -44,6 +45,7 @@ import {
   runIdleConsolidationTask,
   selectPostDrainPass2,
   type AiCircuitBreakerState,
+  type AiServiceFingerprintContext,
   type CancelableSleeper,
   type ClassifiedPipelineError,
 } from './pipelineRetry';
@@ -128,10 +130,19 @@ export interface LiveSessionHostDelegate {
   onPipelineNotice?(code: HostErrorCode, userMessage: string): void;
 }
 
+export interface HostedSessionAdapter {
+  isActive: () => boolean;
+  getServiceFingerprintContext: () => AiServiceFingerprintContext;
+  bridge: HostedSynthesisBridge;
+  onFallbackModel: (slot: 'fast' | 'deep', model: string | null) => void;
+  classifyError: (err: unknown) => ClassifiedPipelineError;
+}
+
 export interface LiveSessionControllerOptions {
   store: NotebookStore;
   audioSessionFactory: BrowserAudioSessionFactory;
   aiClient: PcAiClientLike;
+  hosted?: HostedSessionAdapter;
   enableWebSpeechPreview: boolean;
   clock: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -185,7 +196,9 @@ export class LiveSessionController {
   private readonly store: NotebookStore;
   private readonly audioSessionFactory: BrowserAudioSessionFactory;
   private readonly aiClient: PcAiClientLike;
+  private readonly hosted?: HostedSessionAdapter;
   private readonly synthesis: LiveNoteSynthesisEngine;
+  private readonly hostedTranscriptsByLecture = new Map<string, string[]>();
   private readonly enableWebSpeechPreview: boolean;
   private readonly clock: () => number;
   private readonly sleeper: CancelableSleeper;
@@ -238,6 +251,7 @@ export class LiveSessionController {
     this.store = options.store;
     this.audioSessionFactory = options.audioSessionFactory;
     this.aiClient = options.aiClient;
+    this.hosted = options.hosted;
     this.enableWebSpeechPreview = options.enableWebSpeechPreview;
     this.clock = options.clock;
     this.sleeper = createCancelableSleeper(options.sleep);
@@ -323,7 +337,36 @@ export class LiveSessionController {
   }
 
   getRecentTranscripts(lectureId: string): string[] {
-    return this.synthesis.getRecentTranscripts(lectureId).filter(isMeaningfulTranscriptLine);
+    const local = this.synthesis.getRecentTranscripts(lectureId).filter(isMeaningfulTranscriptLine);
+    const hosted = (this.hostedTranscriptsByLecture.get(lectureId) ?? []).filter(
+      isMeaningfulTranscriptLine,
+    );
+    return hosted.length > 0 ? hosted : local;
+  }
+
+  private recordHostedTranscript(lectureId: string, text: string): void {
+    const list = this.hostedTranscriptsByLecture.get(lectureId) ?? [];
+    list.push(text);
+    if (list.length > 24) {
+      list.splice(0, list.length - 24);
+    }
+    this.hostedTranscriptsByLecture.set(lectureId, list);
+  }
+
+  private isHostedModeActive(): boolean {
+    return Boolean(this.hosted?.isActive());
+  }
+
+  private classifyError(err: unknown): ClassifiedPipelineError {
+    return this.hosted ? this.hosted.classifyError(err) : classifyPipelineError(err);
+  }
+
+  commitHostedBlockDeltas(lectureId: string, deltas: readonly BlockDelta[]): number {
+    if (deltas.length === 0) return 0;
+    const applied = this.store.applyBlockDeltas(lectureId, deltas);
+    if (applied.length === 0) return 0;
+    this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), applied);
+    return applied.length;
   }
 
   getMeetingCaptionHints(lectureId: string): readonly string[] {
@@ -378,6 +421,7 @@ export class LiveSessionController {
     const prevQueueLen = this.chunkQueue.length;
     this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lectureId);
     this.synthesis.clearLecture(lectureId);
+    this.hostedTranscriptsByLecture.delete(lectureId);
     if (this.recordingLectureId === lectureId) {
       void this.stopRecordingSession(lectureId, false, true);
       return;
@@ -436,7 +480,10 @@ export class LiveSessionController {
 
     this.delegate.onNotebookReset(null);
     const settings = this.store.getInternalSettings();
-    if (settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0) {
+    const canAutoRebuild = this.isHostedModeActive()
+      ? true
+      : settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0;
+    if (canAutoRebuild) {
       void this.rebuildLectureFromAudio(lecture.id)
         .then((res) => {
           if (this.disposed) return;
@@ -672,7 +719,7 @@ export class LiveSessionController {
       );
       return { status: 'done', updated };
     } catch (err) {
-      const classified = classifyPipelineError(err);
+      const classified = this.classifyError(err);
       return {
         status: 'error',
         errorCode: classified.hostErrorCode,
@@ -753,13 +800,27 @@ export class LiveSessionController {
 
   private cancelConsolidationIfTargeting(lectureId: string, includeRebuild = false): void {
     this.bumpLectureConsolidationToken(lectureId);
+    if (
+      includeRebuild &&
+      this.consolidationKind === 'rebuild' &&
+      this.consolidationLectureId === lectureId
+    ) {
+      // Retain rebuild lock until executeRebuildFromAudio() unwinds so no concurrent
+      // rebuild/capture overlaps on the shared cancelable sleeper or synthesis pipeline.
+      this.consolidationCancelToken += 1;
+      this.pendingChunksOverride = null;
+      if (this.refinementLectureId === lectureId && this.refinementPhase !== 'idle') {
+        this.setRefinementStatus(null, 'idle', '', 0);
+      }
+      this.delegate.onCapturePendingChange(this.getPendingChunks());
+      this.sleeper.wake();
+      return;
+    }
+
     const isCancelableKind =
-      this.consolidationKind === 'master_review' ||
-      this.consolidationKind === 'pass2' ||
-      (includeRebuild && this.consolidationKind === 'rebuild');
+      this.consolidationKind === 'master_review' || this.consolidationKind === 'pass2';
 
     if (isCancelableKind && this.consolidationLectureId === lectureId) {
-      const wasRebuild = this.consolidationKind === 'rebuild';
       this.consolidationCancelToken += 1;
       this.consolidating = false;
       this.consolidationKind = 'none';
@@ -768,9 +829,6 @@ export class LiveSessionController {
       this.pendingChunksOverride = null;
       this.setRefinementStatus(null, 'idle', '', 0);
       this.delegate.onCapturePendingChange(this.getPendingChunks());
-      if (wasRebuild) {
-        this.sleeper.wake();
-      }
       return;
     }
 
@@ -817,10 +875,21 @@ export class LiveSessionController {
 
     const epoch = this.captureStateEpoch;
     const session = this.activeSession;
+    const repauseIfStillPaused = () => {
+      if (
+        !this.disposed &&
+        this.activeSession === session &&
+        this.recordingLectureId === lectureId &&
+        this.captureState === 'PAUSED'
+      ) {
+        session.pause();
+      }
+    };
     this.captureTransitionInFlight = true;
     try {
       await session.resume();
     } catch {
+      repauseIfStillPaused();
       return {
         ok: false,
         code: 'PERMISSION_DENIED',
@@ -836,6 +905,7 @@ export class LiveSessionController {
       this.recordingLectureId !== lectureId ||
       this.activeSession !== session
     ) {
+      repauseIfStillPaused();
       return {
         ok: false,
         code: 'CONFLICT',
@@ -1082,6 +1152,7 @@ export class LiveSessionController {
       await session.start();
       startSettled = true;
       if (micErrorMessage !== null) {
+        void session.stop().catch(() => undefined);
         return { ok: false, code: 'PERMISSION_DENIED', userMessage: micErrorMessage };
       }
       const currentCaptureState = this.getCaptureState();
@@ -1109,6 +1180,7 @@ export class LiveSessionController {
       startSettled = true;
       const msg = micErrorMessage ?? 'Allow microphone access to start recording.';
       rollbackFailedStart(false);
+      void session.stop().catch(() => undefined);
       return { ok: false, code: 'PERMISSION_DENIED', userMessage: msg };
     }
   }
@@ -1353,23 +1425,41 @@ export class LiveSessionController {
 
     const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
     try {
-      const updated = await this.synthesis.runMasterReview({
-        lectureId,
-        lectureTitle: lecture.title,
-        glossaryHint: course?.glossaryHint ?? '',
-        settings: this.store.getInternalSettings(),
-        preferences: prefs,
-        getCurrentBlocks: () => this.store.getBlocks(lectureId),
-        commitOps: (ops) => {
-          if (!isCancelled()) {
-            this.commitSanitizedOps(lectureId, ops);
-          }
-        },
-        isCancelled,
-        onProgress: (progressPercent) => {
-          this.reportMasterReviewProgress(lectureId, progressPercent, isCancelled);
-        },
-      });
+      let updated = 0;
+      if (this.isHostedModeActive() && this.hosted) {
+        const recentTranscripts = this.getRecentTranscripts(lectureId);
+        const polishRes = await this.hosted.bridge.polishLecture({
+          lectureId,
+          settings: this.store.getInternalSettings(),
+          preferences: prefs,
+          courseGlossary: course?.glossaryHint ?? '',
+          fullTranscript: recentTranscripts.length > 0 ? recentTranscripts.join('\n') : undefined,
+          existingBlocks: this.store.getBlocks(lectureId),
+          nextRevision: this.store.getRevision() + 1,
+        });
+        this.hosted.onFallbackModel('deep', polishRes.fallbackModelUsed);
+        if (!isCancelled()) {
+          updated = this.commitHostedBlockDeltas(lectureId, polishRes.deltas);
+        }
+      } else {
+        updated = await this.synthesis.runMasterReview({
+          lectureId,
+          lectureTitle: lecture.title,
+          glossaryHint: course?.glossaryHint ?? '',
+          settings: this.store.getInternalSettings(),
+          preferences: prefs,
+          getCurrentBlocks: () => this.store.getBlocks(lectureId),
+          commitOps: (ops) => {
+            if (!isCancelled()) {
+              this.commitSanitizedOps(lectureId, ops);
+            }
+          },
+          isCancelled,
+          onProgress: (progressPercent) => {
+            this.reportMasterReviewProgress(lectureId, progressPercent, isCancelled);
+          },
+        });
+      }
       return this.finalizeMasterReviewSuccess(lectureId, updated, emitToastResult, isCancelled);
     } catch (err) {
       return this.handleMasterReviewError(err, emitToastResult, rethrowOnError, isCancelled);
@@ -1391,7 +1481,7 @@ export class LiveSessionController {
         throw err;
       }
       if (emitToastResult) {
-        const classified = classifyPipelineError(err);
+        const classified = this.classifyError(err);
         this.delegate.onToast?.(
           false,
           classified.userMessage || 'Could not polish notes right now.',
@@ -1442,6 +1532,12 @@ export class LiveSessionController {
     const lectureId = lecture.id;
     const lecToken = this.getLectureConsolidationToken(lectureId);
     const { promise: activePromise, resolve: resolveConsolidation } = createDeferredVoid();
+    const isCancelled = () =>
+      this.disposed ||
+      this.activeConsolidation !== activePromise ||
+      this.getLectureConsolidationToken(lectureId) !== lecToken ||
+      !this.store.getLectures().some((l) => l.id === lectureId);
+
     this.consolidating = true;
     this.consolidationKind = 'rebuild';
     this.consolidationLectureId = lectureId;
@@ -1508,30 +1604,52 @@ export class LiveSessionController {
       this.store.setBlocks(lectureId, lockedBlocks);
       this.delegate.onNotebookReset(null);
 
+      const useHosted = this.isHostedModeActive() && Boolean(this.hosted);
       let committedOps = 0;
+      let reviewFailed = false;
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
-      const summary = await this.synthesis.rebuildFromSpeechChunks({
-        lectureId,
-        lectureTitle: lecture.title,
-        glossaryHint: course?.glossaryHint ?? '',
-        settings: this.store.getInternalSettings(),
-        getSettings: () => this.store.getInternalSettings(),
-        preferences: this.delegate.getCapturePreferences(),
-        speechChunks: decoded.chunks,
-        getCurrentBlocks: () => this.store.getBlocks(lectureId),
-        commitOps: (ops) => {
-          committedOps += this.commitSanitizedOps(lectureId, ops);
-        },
-        onPendingChunksChange: (pendingChunks) => {
-          this.pendingChunksOverride = pendingChunks;
-          this.delegate.onCapturePendingChange(pendingChunks);
-        },
-        sleep: (ms) => this.sleeper.sleep(ms),
-        isCancelled: () =>
-          this.disposed ||
-          this.getLectureConsolidationToken(lectureId) !== lecToken ||
-          !this.store.getLectures().some((l) => l.id === lectureId),
-      });
+
+      let summary: {
+        failedChunks: number;
+        fatalError: unknown;
+        lastError: unknown;
+      };
+      if (useHosted && this.hosted) {
+        const hostedSummary = await this.runHostedRebuildFromChunks(
+          lectureId,
+          course?.glossaryHint ?? '',
+          decoded.chunks,
+          isCancelled,
+        );
+        committedOps = hostedSummary.committedOps;
+        reviewFailed = hostedSummary.reviewFailed;
+        summary = hostedSummary;
+      } else {
+        summary = await this.synthesis.rebuildFromSpeechChunks({
+          lectureId,
+          lectureTitle: lecture.title,
+          glossaryHint: course?.glossaryHint ?? '',
+          settings: this.store.getInternalSettings(),
+          getSettings: () => this.store.getInternalSettings(),
+          preferences: this.delegate.getCapturePreferences(),
+          speechChunks: decoded.chunks,
+          getCurrentBlocks: () => this.store.getBlocks(lectureId),
+          commitOps: (ops) => {
+            if (this.activeConsolidation !== activePromise || isCancelled()) return;
+            committedOps += this.commitSanitizedOps(lectureId, ops);
+          },
+          onPendingChunksChange: (pendingChunks) => {
+            if (this.activeConsolidation !== activePromise || isCancelled()) return;
+            this.pendingChunksOverride = pendingChunks;
+            this.delegate.onCapturePendingChange(pendingChunks);
+          },
+          onReviewError: () => {
+            reviewFailed = true;
+          },
+          sleep: (ms) => this.sleeper.sleep(ms),
+          isCancelled,
+        });
+      }
 
       if (this.disposed) {
         return {
@@ -1556,7 +1674,8 @@ export class LiveSessionController {
         summary.failedChunks > 0 ||
         (committedOps === 0 && summary.lastError)
       ) {
-        const classified = classifyPipelineError(summary.fatalError ?? summary.lastError);
+        const err = summary.fatalError ?? summary.lastError;
+        const classified = useHosted ? this.classifyError(err) : classifyPipelineError(err);
         if (committedOps === 0) {
           const merged = mergeRebuildRollbackBlocks(
             previousBlocks,
@@ -1573,7 +1692,13 @@ export class LiveSessionController {
         };
       }
 
-      return { ok: true, message: 'Notes rebuilt from audio.', emitToast: true };
+      return {
+        ok: true,
+        message: reviewFailed
+          ? 'Notes rebuilt from audio, but final organization could not finish.'
+          : 'Notes rebuilt from audio.',
+        emitToast: true,
+      };
     } finally {
       if (this.activeConsolidation === activePromise) {
         this.consolidating = false;
@@ -1589,8 +1714,21 @@ export class LiveSessionController {
 
   // ─── Private Helpers: Chunk Queue Draining & Pass 2 Consolidation ─────────
 
+  private getServiceFingerprintContext(): AiServiceFingerprintContext | undefined {
+    return this.hosted?.getServiceFingerprintContext();
+  }
+
+  private buildHostedTranscriptHint(lectureId: string): string | undefined {
+    const recent = this.getRecentTranscripts(lectureId).slice(-3);
+    const meetCaptions = this.getMeetingCaptionHints(lectureId);
+    const parts: string[] = [];
+    if (recent.length > 0) parts.push(recent.join(' '));
+    if (meetCaptions.length > 0) parts.push(meetCaptions.join('\n'));
+    return parts.join('\n') || undefined;
+  }
+
   private getOpenCircuitBreaker(settings: AppSettings): AiCircuitBreakerState | null {
-    return this.recovery.getOpenBreaker(settings);
+    return this.recovery.getOpenBreaker(settings, this.getServiceFingerprintContext());
   }
 
   private emitPipelineNoticeOnce(
@@ -1638,7 +1776,8 @@ export class LiveSessionController {
       }
 
       const settings = this.store.getInternalSettings();
-      const configFingerprint = buildAiConfigFingerprint(settings);
+      const serviceContext = this.getServiceFingerprintContext();
+      const configFingerprint = buildAiConfigFingerprint(settings, serviceContext);
       if (this.getOpenCircuitBreaker(settings)) {
         this.bookmarkAndDropChunk(chunk, consumedCount);
         continue;
@@ -1646,6 +1785,45 @@ export class LiveSessionController {
 
       const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
       try {
+        if (this.isHostedModeActive() && this.hosted) {
+          const hostedResult = await this.hosted.bridge.synthesizeAudioChunk({
+            lectureId: chunk.lectureId,
+            wavBytes: chunk.wavBytes,
+            startMs: chunk.startMs,
+            endMs: chunk.endMs,
+            settings,
+            preferences: this.delegate.getCapturePreferences(),
+            courseGlossary: course?.glossaryHint ?? '',
+            transcriptHint: this.buildHostedTranscriptHint(chunk.lectureId),
+            existingBlocks: this.store.getBlocks(chunk.lectureId),
+            nextRevision: this.store.getRevision() + 1,
+          });
+          this.hosted.onFallbackModel('fast', hostedResult.fallbackModelUsed);
+          if (this.disposed || this.chunkQueue[0] !== headRef) {
+            this.delegate.onCapturePendingChange(this.getPendingChunks());
+            continue;
+          }
+
+          this.recovery.reset();
+
+          if (
+            hostedResult.verbatimTranscript &&
+            isMeaningfulTranscriptLine(hostedResult.verbatimTranscript)
+          ) {
+            const cleanedTranscript = hostedResult.verbatimTranscript.trim();
+            this.recordHostedTranscript(chunk.lectureId, cleanedTranscript);
+            this.sseCaptionLockUntilMs = this.clock() + 3500;
+            this.delegate.onLiveCaption(chunk.lectureId, cleanedTranscript, chunk.endMs);
+          }
+
+          if (hostedResult.deltas.length > 0) {
+            this.commitHostedBlockDeltas(chunk.lectureId, hostedResult.deltas);
+          }
+
+          this.finishProcessedChunk(chunk.lectureId, headRef, consumedCount);
+          continue;
+        }
+
         const result = await this.synthesis.processAudioChunk({
           lectureId: chunk.lectureId,
           glossaryHint: course?.glossaryHint ?? '',
@@ -1678,12 +1856,7 @@ export class LiveSessionController {
           this.commitSanitizedOps(chunk.lectureId, result.ops);
         }
 
-        if (this.chunkQueue[0] === headRef) {
-          this.chunkQueue.splice(0, consumedCount);
-        }
-        this.delegate.onCapturePendingChange(this.getPendingChunks());
-        this.delegate.onCaptureTelemetry();
-        this.maybeTriggerMidDrainConsolidation(chunk.lectureId);
+        this.finishProcessedChunk(chunk.lectureId, headRef, consumedCount);
       } catch (err) {
         const outcome = await handleQueuedChunkFailure({
           err,
@@ -1694,6 +1867,9 @@ export class LiveSessionController {
           consumedCount,
           configFingerprint,
           getSettings: () => this.store.getInternalSettings(),
+          getServiceContext: () =>
+            this.getServiceFingerprintContext() ?? { serviceMode: 'personal', cloudBaseUrl: '' },
+          classifyError: (error) => this.classifyError(error),
           recovery: this.recovery,
           clock: this.clock,
           sleeper: this.sleeper,
@@ -1726,6 +1902,108 @@ export class LiveSessionController {
         );
       }
     }
+  }
+
+  private finishProcessedChunk(
+    lectureId: string,
+    headRef: QueuedAudioChunk,
+    consumedCount: number,
+  ): void {
+    if (this.chunkQueue[0] === headRef) {
+      this.chunkQueue.splice(0, consumedCount);
+    }
+    this.delegate.onCapturePendingChange(this.getPendingChunks());
+    this.delegate.onCaptureTelemetry();
+    this.maybeTriggerMidDrainConsolidation(lectureId);
+  }
+
+  private async runHostedRebuildFromChunks(
+    lectureId: string,
+    glossaryHint: string,
+    chunks: ReadonlyArray<{ wavBytes: Uint8Array; startMs: number; endMs: number }>,
+    isCancelled: () => boolean,
+  ): Promise<{
+    committedOps: number;
+    failedChunks: number;
+    fatalError: unknown;
+    lastError: unknown;
+    reviewFailed: boolean;
+  }> {
+    const hosted = this.hosted!;
+    const transcripts: string[] = [];
+    let committedOps = 0;
+    let failedChunks = 0;
+    let fatalError: unknown = null;
+    let lastError: unknown = null;
+    let reviewFailed = false;
+    const totalChunks = chunks.length;
+
+    for (let i = 0; i < totalChunks; i += 1) {
+      if (isCancelled()) break;
+      const chunk = chunks[i]!;
+      this.pendingChunksOverride = totalChunks - i;
+      this.delegate.onCapturePendingChange(totalChunks - i);
+      try {
+        const res = await hosted.bridge.synthesizeAudioChunk({
+          lectureId,
+          wavBytes: chunk.wavBytes,
+          startMs: chunk.startMs,
+          endMs: chunk.endMs,
+          settings: this.store.getInternalSettings(),
+          preferences: this.delegate.getCapturePreferences(),
+          courseGlossary: glossaryHint,
+          transcriptHint: transcripts.slice(-3).join(' ') || undefined,
+          existingBlocks: this.store.getBlocks(lectureId),
+          nextRevision: this.store.getRevision() + 1,
+        });
+        hosted.onFallbackModel('fast', res.fallbackModelUsed);
+        if (res.verbatimTranscript && isMeaningfulTranscriptLine(res.verbatimTranscript)) {
+          const cleaned = res.verbatimTranscript.trim();
+          transcripts.push(cleaned);
+          this.recordHostedTranscript(lectureId, cleaned);
+        }
+        if (!isCancelled() && res.deltas.length > 0) {
+          committedOps += this.commitHostedBlockDeltas(lectureId, res.deltas);
+        }
+      } catch (err) {
+        lastError = err;
+        failedChunks += 1;
+        const classified = this.classifyError(err);
+        if (!classified.retryable) {
+          fatalError = err;
+          break;
+        }
+      }
+    }
+    if (!isCancelled()) {
+      this.pendingChunksOverride = 0;
+      this.delegate.onCapturePendingChange(0);
+    }
+
+    if (!isCancelled() && !fatalError && failedChunks === 0 && committedOps > 0) {
+      const prefs = this.delegate.getCapturePreferences();
+      if (prefs.finalReviewDepth !== 'off') {
+        try {
+          const rebuildRes = await hosted.bridge.rebuildLecture({
+            lectureId,
+            settings: this.store.getInternalSettings(),
+            preferences: prefs,
+            courseGlossary: glossaryHint,
+            fullTranscript: transcripts.join('\n') || undefined,
+            existingBlocks: this.store.getBlocks(lectureId),
+            nextRevision: this.store.getRevision() + 1,
+          });
+          hosted.onFallbackModel('deep', rebuildRes.fallbackModelUsed);
+          if (!isCancelled() && rebuildRes.deltas.length > 0) {
+            this.commitHostedBlockDeltas(lectureId, rebuildRes.deltas);
+          }
+        } catch {
+          reviewFailed = true;
+        }
+      }
+    }
+
+    return { committedOps, failedChunks, fatalError, lastError, reviewFailed };
   }
 
   private maybeTriggerMidDrainConsolidation(lectureId: string): void {
@@ -1777,6 +2055,7 @@ export class LiveSessionController {
 
     const glossaryHint =
       this.store.getCourses().find((c) => c.id === lecture.courseId)?.glossaryHint ?? '';
+    const hosted = this.isHostedModeActive() ? this.hosted : undefined;
     let ownedPromise: Promise<void> | null = null;
     await runIdleConsolidationTask({
       lectureId,
@@ -1792,7 +2071,25 @@ export class LiveSessionController {
         }
       },
       isCancelled,
-      consolidateWindow: (args) => this.synthesis.consolidateWindow(args),
+      consolidateWindow: hosted
+        ? async ({ isCancelled: cancelled }) => {
+            const recentTranscripts = this.getRecentTranscripts(lectureId);
+            const polishRes = await hosted.bridge.polishLecture({
+              lectureId,
+              settings,
+              preferences: this.delegate.getCapturePreferences(),
+              courseGlossary: glossaryHint,
+              fullTranscript:
+                recentTranscripts.length > 0 ? recentTranscripts.join('\n') : undefined,
+              existingBlocks: this.store.getBlocks(lectureId),
+              nextRevision: this.store.getRevision() + 1,
+            });
+            hosted.onFallbackModel('deep', polishRes.fallbackModelUsed);
+            if (!cancelled() && polishRes.deltas.length > 0) {
+              this.commitHostedBlockDeltas(lectureId, polishRes.deltas);
+            }
+          }
+        : (args) => this.synthesis.consolidateWindow(args),
       setActive: (promise) => {
         ownedPromise = promise;
         this.activeConsolidation = promise;
@@ -1883,13 +2180,7 @@ export class LiveSessionController {
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
     if (!lecture || !/^Session \d+$/i.test(lecture.title.trim())) return;
     const headingMd = inferHeadingTitleCandidate(existing, ops);
-    const cleanTitle =
-      headingMd
-        ?.replace(/\$\$?([^$]+)\$\$?/g, '$1')
-        .replace(/[*_`~#]+/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 72) ?? '';
+    const cleanTitle = headingMd ? stripHeadingMarkdown(headingMd).slice(0, 72).trim() : '';
     if (cleanTitle.length >= 3) {
       this.store.updateLecture(lectureId, { title: cleanTitle });
       this.delegate.onLectureListChanged();

@@ -18,7 +18,7 @@ import {
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { decodeMarkdownText } from '../shared/markdownText';
+import { stripHeadingMarkdown } from '../shared/noteFormatting';
 import {
   CustomButton,
   CustomSelect,
@@ -30,6 +30,7 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { usePrivateNotes } from './NotePrivacyControls';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -64,14 +65,7 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
     if (block.type !== 'h1' && block.type !== 'h2' && block.type !== 'h3') continue;
-    const rawTitle = block.contentMd
-      .replace(/\$\$?([^$]+)\$\$?/g, '$1')
-      .replace(/\\vec\{([^}]+)\}/g, '$1')
-      .replace(/\\[a-zA-Z]+/g, ' ')
-      .replace(/^[ \t]{0,3}#{1,6}(?=[ \t]|$)/gm, '')
-      .replace(/[*_`~]+/g, '')
-      .replace(/\s+/g, ' ');
-    const cleaned = decodeMarkdownText(rawTitle).trim();
+    const cleaned = stripHeadingMarkdown(block.contentMd);
     if (!cleaned) continue;
     items.push({
       id: block.id,
@@ -1135,11 +1129,12 @@ export function DesktopStudioRail({
     }
   }, [queuedQuestion]);
 
+  const { ids: privateIds } = usePrivateNotes(activeLecture?.id, blocks);
   if (activeLecture === null && !emptyMode) return null;
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRefiningActive = isRefiningLecture(refinementStatus, activeLecture);
-  const outlineItems = extractCleanOutlineItems(blocks);
+  const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = activeLecture !== null && Boolean(onAskQuestion && onClearQa);
   const showEmptyInspector = emptyMode && activeLecture === null;

@@ -367,6 +367,174 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     return '';
   };
 
+  const pauseActiveHandles = (): void => {
+    captureHandle?.setPaused(true);
+    speechPreview?.pause();
+    setActiveAcousticAnalyser(null);
+    if (mediaRecorder && mediaRecorder.state === 'recording') {
+      try {
+        mediaRecorder.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const abortFailedStart = async (): Promise<void> => {
+    stopped = true;
+    paused = true;
+    speechPreview?.stop();
+    speechPreview = null;
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try {
+        mediaRecorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    mediaRecorder = null;
+    await teardownGraphAndStreams();
+  };
+
+  const connectInputGraphNode = (
+    ctx: AudioContext,
+    mode: AudioCaptureMode,
+    displayStream: MediaStream | null,
+    micStream: MediaStream | null,
+  ): AudioNode => {
+    if (mode !== 'meeting' || !displayStream) {
+      fallbackRecordStream = micStream;
+      const micSource = ctx.createMediaStreamSource(micStream!);
+      sourceNodes.push(micSource);
+      return micSource;
+    }
+
+    const tabAudioTracks = displayStream.getAudioTracks();
+    let tabAudioOnlyStream: MediaStream = displayStream;
+    if (typeof MediaStream !== 'undefined') {
+      try {
+        tabAudioOnlyStream = new MediaStream(tabAudioTracks as MediaStreamTrack[]);
+      } catch {
+        tabAudioOnlyStream = displayStream;
+      }
+    }
+    fallbackRecordStream = tabAudioOnlyStream;
+
+    const tabSource = ctx.createMediaStreamSource(tabAudioOnlyStream);
+    sourceNodes.push(tabSource);
+    if (!micStream) return tabSource;
+
+    const mixBus = ctx.createGain();
+    mixBus.gain.value = 1;
+    sourceNodes.push(mixBus);
+    tabSource.connect(mixBus);
+
+    const micSource = ctx.createMediaStreamSource(micStream);
+    sourceNodes.push(micSource);
+    micSource.connect(mixBus);
+    return mixBus;
+  };
+
+  const startArchiveMediaRecorder = (): void => {
+    if (stopped || typeof MediaRecorder === 'undefined') return;
+    try {
+      recorderMime = pickSupportedMime();
+      const recordTargetStream = voiceGraph?.processedStream ?? fallbackRecordStream;
+      if (!recordTargetStream) return;
+      mediaRecorder = recorderMime
+        ? new MediaRecorder(recordTargetStream, { mimeType: recorderMime })
+        : new MediaRecorder(recordTargetStream);
+      mediaRecorder.ondataavailable = (ev) => {
+        if (!ev.data || ev.data.size <= 0) return;
+        recordedBlobs.push(ev.data);
+        chunksSinceCheckpoint += 1;
+        if (chunksSinceCheckpoint >= 5) {
+          chunksSinceCheckpoint = 0;
+          emitAudioCheckpoint();
+        }
+      };
+      mediaRecorder.start(1000);
+      if (paused && mediaRecorder.state === 'recording') {
+        try {
+          mediaRecorder.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      mediaRecorder = null;
+    }
+  };
+
+  const initializeAudioGraphAndRecorder = async (
+    mode: AudioCaptureMode,
+    displayStream: MediaStream | null,
+    micStream: MediaStream | null,
+  ): Promise<void> => {
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    audioCtx = new AudioContextCtor();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+    if (stopped) {
+      await teardownGraphAndStreams();
+      return;
+    }
+
+    const inputGraphNode = connectInputGraphNode(audioCtx, mode, displayStream, micStream);
+    voiceGraph = buildStudioVoiceGraph(audioCtx, inputGraphNode);
+
+    if (typeof audioCtx.createAnalyser === 'function') {
+      analyserNode = audioCtx.createAnalyser();
+      analyserNode.fftSize = 128;
+      analyserNode.smoothingTimeConstant = 0.74;
+      voiceGraph.outputNode.connect(analyserNode);
+      if (!paused && !stopped) {
+        setActiveAcousticAnalyser(analyserNode);
+      }
+    }
+
+    captureHandle = await attachAudioCaptureNode(audioCtx, voiceGraph.outputNode, (frame16k) => {
+      if (paused || stopped) return;
+      segmenter.pushFrame(frame16k);
+      const now = Date.now();
+      if (now - lastLevelEmitMs >= 180) {
+        lastLevelEmitMs = now;
+        callbacks.onLevel(computeRmsDb(frame16k), segmenter.getElapsedMs());
+      }
+    });
+    if (stopped) {
+      await teardownGraphAndStreams();
+      return;
+    }
+    if (paused) {
+      captureHandle.setPaused(true);
+      setActiveAcousticAnalyser(null);
+    }
+
+    if (callbacks.useBrowserSpeechPreview !== false && callbacks.onInterimSpeech) {
+      const sharedTrack =
+        (mode === 'mic' ? micStream?.getAudioTracks()[0] : null) ??
+        voiceGraph.processedStream?.getAudioTracks()[0] ??
+        micStream?.getAudioTracks()[0] ??
+        displayStream?.getAudioTracks()[0] ??
+        null;
+      speechPreview = startInstantSpeechPreview({
+        captureMode: mode,
+        sharedTrack,
+        onInterimSpeech: callbacks.onInterimSpeech,
+        initiallyPaused: paused,
+      });
+      if (paused) {
+        speechPreview.pause();
+      }
+    }
+
+    startArchiveMediaRecorder();
+  };
+
   return {
     async start(): Promise<void> {
       const mode: AudioCaptureMode = callbacks.captureMode ?? 'mic';
@@ -445,149 +613,20 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         return;
       }
 
-      const AudioContextCtor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      audioCtx = new AudioContextCtor();
-      if (audioCtx.state === 'suspended') {
-        await audioCtx.resume();
-      }
-      if (stopped) {
-        await teardownGraphAndStreams();
-        return;
-      }
-
-      let inputGraphNode: AudioNode;
-      if (mode === 'meeting' && displayStream) {
-        const tabAudioTracks = displayStream.getAudioTracks();
-        let tabAudioOnlyStream: MediaStream = displayStream;
-        if (typeof MediaStream !== 'undefined') {
-          try {
-            tabAudioOnlyStream = new MediaStream(tabAudioTracks as MediaStreamTrack[]);
-          } catch {
-            tabAudioOnlyStream = displayStream;
-          }
-        }
-        fallbackRecordStream = tabAudioOnlyStream;
-
-        const tabSource = audioCtx.createMediaStreamSource(tabAudioOnlyStream);
-        sourceNodes.push(tabSource);
-
-        if (micStream) {
-          const mixBus = audioCtx.createGain();
-          mixBus.gain.value = 1;
-          sourceNodes.push(mixBus);
-          tabSource.connect(mixBus);
-
-          const micSource = audioCtx.createMediaStreamSource(micStream);
-          sourceNodes.push(micSource);
-          micSource.connect(mixBus);
-          inputGraphNode = mixBus;
-        } else {
-          inputGraphNode = tabSource;
-        }
-      } else {
-        fallbackRecordStream = micStream;
-        const micSource = audioCtx.createMediaStreamSource(micStream!);
-        sourceNodes.push(micSource);
-        inputGraphNode = micSource;
-      }
-
-      voiceGraph = buildStudioVoiceGraph(audioCtx, inputGraphNode);
-
-      if (typeof audioCtx.createAnalyser === 'function') {
-        analyserNode = audioCtx.createAnalyser();
-        analyserNode.fftSize = 128;
-        analyserNode.smoothingTimeConstant = 0.74;
-        voiceGraph.outputNode.connect(analyserNode);
-        if (!paused && !stopped) {
-          setActiveAcousticAnalyser(analyserNode);
-        }
-      }
-
-      captureHandle = await attachAudioCaptureNode(audioCtx, voiceGraph.outputNode, (frame16k) => {
-        if (paused || stopped) return;
-        segmenter.pushFrame(frame16k);
-        const now = Date.now();
-        if (now - lastLevelEmitMs >= 180) {
-          lastLevelEmitMs = now;
-          callbacks.onLevel(computeRmsDb(frame16k), segmenter.getElapsedMs());
-        }
-      });
-      if (stopped) {
-        await teardownGraphAndStreams();
-        return;
-      }
-      if (paused) {
-        captureHandle.setPaused(true);
-        setActiveAcousticAnalyser(null);
-      }
-
-      if (callbacks.useBrowserSpeechPreview !== false && callbacks.onInterimSpeech) {
-        const sharedTrack =
-          (mode === 'mic' ? micStream?.getAudioTracks()[0] : null) ??
-          voiceGraph.processedStream?.getAudioTracks()[0] ??
-          micStream?.getAudioTracks()[0] ??
-          displayStream?.getAudioTracks()[0] ??
-          null;
-        speechPreview = startInstantSpeechPreview({
-          captureMode: mode,
-          sharedTrack,
-          onInterimSpeech: callbacks.onInterimSpeech,
-          initiallyPaused: paused,
-        });
-        if (paused) {
-          speechPreview.pause();
-        }
-      }
-
-      if (!stopped && typeof MediaRecorder !== 'undefined') {
-        try {
-          recorderMime = pickSupportedMime();
-          const recordTargetStream = voiceGraph.processedStream ?? fallbackRecordStream;
-          if (recordTargetStream) {
-            mediaRecorder = recorderMime
-              ? new MediaRecorder(recordTargetStream, { mimeType: recorderMime })
-              : new MediaRecorder(recordTargetStream);
-            mediaRecorder.ondataavailable = (ev) => {
-              if (ev.data && ev.data.size > 0) {
-                recordedBlobs.push(ev.data);
-                chunksSinceCheckpoint += 1;
-                if (chunksSinceCheckpoint >= 5) {
-                  chunksSinceCheckpoint = 0;
-                  emitAudioCheckpoint();
-                }
-              }
-            };
-            mediaRecorder.start(1000);
-            if (paused && mediaRecorder.state === 'recording') {
-              try {
-                mediaRecorder.pause();
-              } catch {
-                /* ignore */
-              }
-            }
-          }
-        } catch {
-          mediaRecorder = null;
-        }
+      try {
+        await initializeAudioGraphAndRecorder(mode, displayStream, micStream);
+      } catch (err) {
+        await abortFailedStart();
+        throw err;
       }
     },
 
     pause(): void {
-      if (paused) return;
+      const wasPaused = paused;
       paused = true;
-      captureHandle?.setPaused(true);
-      speechPreview?.pause();
-      setActiveAcousticAnalyser(null);
+      pauseActiveHandles();
+      if (wasPaused) return;
       segmenter.flushRemaining();
-      if (mediaRecorder && mediaRecorder.state === 'recording') {
-        try {
-          mediaRecorder.pause();
-        } catch {
-          /* ignore */
-        }
-      }
       if (recordedBlobs.length > 0 && callbacks.onAudioCheckpoint) {
         chunksSinceCheckpoint = 0;
         emitAudioCheckpoint();
@@ -595,11 +634,24 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     },
 
     async resume(): Promise<void> {
+      if (stopped) return;
       paused = false;
+      if (audioCtx && audioCtx.state === 'suspended') {
+        try {
+          await audioCtx.resume();
+        } catch (err) {
+          paused = true;
+          pauseActiveHandles();
+          throw err;
+        }
+      }
+      if (paused || stopped) {
+        pauseActiveHandles();
+        return;
+      }
       captureHandle?.setPaused(false);
       speechPreview?.resume();
       if (analyserNode) setActiveAcousticAnalyser(analyserNode);
-      if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
       if (mediaRecorder && mediaRecorder.state === 'paused') {
         try {
           mediaRecorder.resume();

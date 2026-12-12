@@ -942,8 +942,8 @@ class WebBridgeTest {
         val allowFirstSnapshot = CompletableDeferred<Unit>()
         var snapshotCount = 0
         val slowRepo = object : NotebookRepository by baseRepo {
-            override suspend fun getLectureSnapshot(lectureId: String) =
-                baseRepo.getLectureSnapshot(lectureId).also {
+            override suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean) =
+                baseRepo.getLectureSnapshot(lectureId, includeReplacementHistory).also {
                     snapshotCount++
                     if (snapshotCount == 1) {
                         firstSnapshotStarted.complete(Unit)

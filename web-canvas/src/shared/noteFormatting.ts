@@ -1,6 +1,7 @@
-import { buildWordDocument, type WordSection } from './wordDocument';
+import { buildWordDocument, type WordListItem, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
 import { decodeMarkdownText } from './markdownText';
+import { filterPrivateNotesForExport } from './notePrivacy';
 
 // ---------------------------------------------------------------------------
 // 1. Semantic Highlight Vocabulary
@@ -976,7 +977,223 @@ export function isValidVisualContent(kind: VisualBlockKind, content: string): bo
 }
 
 // ---------------------------------------------------------------------------
-// 5. Rich Formatted Answer Segment & Inline Parsing
+// 5. Canonical List Tree Parser, Continuous Numbering & Heading Cleanup
+// ---------------------------------------------------------------------------
+
+export interface ParsedListTreeItem {
+  text: string;
+  children: ParsedListTree[];
+}
+
+export interface ParsedListTree {
+  kind: 'bullet' | 'numbered';
+  explicitStart: number | null;
+  items: ParsedListTreeItem[];
+}
+
+export const MAX_LIST_NESTING_DEPTH = 6;
+
+const MAX_ORDERED_LIST_START = 1_000_000;
+const LIST_ORDERED_MARKER_RE = /^(\d+)[.)][ \t]/;
+const LIST_BULLET_MARKER_RE = /^[-*•][ \t]/;
+const LIST_ORDERED_LINE_RE = /^(\d+)[.)](?:[ \t]|$)/;
+const LIST_BULLET_LINE_RE = /^[-*•](?:[ \t]|$)/;
+const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
+const MARKDOWN_LINK_SAFE_RE =
+  /\[([^[\]\n]+)\]\(([^()\s\n]+(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g;
+const INLINE_PAREN_LATEX_RE = /\\\(((?:[^\\\n]|\\(?![()]))+)\\\)/g;
+const INLINE_DISPLAY_MATH_RE = /\$\$((?:[^$\n]|\$(?!\$))+)\$\$/g;
+const INLINE_SINGLE_MATH_RE =
+  /(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)((?:\\.|[^$\\\n])+?)(?<![\s(\[{])\$(?!\$|\d)/g;
+
+function measureLineIndent(line: string): number {
+  let cols = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') cols += 1;
+    else if (ch === '\t') cols += 2;
+    else break;
+  }
+  return cols;
+}
+
+function parseListLineMarker(trimmed: string): {
+  kind: 'bullet' | 'numbered' | null;
+  num: number | null;
+  text: string;
+} {
+  const orderedMatch = LIST_ORDERED_LINE_RE.exec(trimmed);
+  if (orderedMatch) {
+    const num = Number(orderedMatch[1]);
+    if (Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START) {
+      return {
+        kind: 'numbered',
+        num,
+        text: trimmed.slice(orderedMatch[0].length).trimStart(),
+      };
+    }
+  }
+  const bulletMatch = LIST_BULLET_LINE_RE.exec(trimmed);
+  if (bulletMatch) {
+    return {
+      kind: 'bullet',
+      num: null,
+      text: trimmed.slice(bulletMatch[0].length).trimStart(),
+    };
+  }
+  return { kind: null, num: null, text: trimmed };
+}
+
+function isOrderedListMarker(trimmed: string): boolean {
+  const match = LIST_ORDERED_MARKER_RE.exec(trimmed);
+  if (!match) return false;
+  const num = Number(match[1]);
+  return Number.isInteger(num) && num >= 1 && num <= MAX_ORDERED_LIST_START;
+}
+
+function isBulletListMarker(trimmed: string): boolean {
+  return LIST_BULLET_MARKER_RE.test(trimmed);
+}
+
+export function parseMarkdownListTree(
+  contentMd: string,
+  defaultKind: 'bullet' | 'numbered',
+): ParsedListTree {
+  const root: ParsedListTree = {
+    kind: defaultKind,
+    explicitStart: null,
+    items: [],
+  };
+
+  if (typeof contentMd !== 'string' || contentMd.length === 0) {
+    return root;
+  }
+
+  const rawLines = contentMd.split(/\r?\n/);
+  const nonEmpty: Array<{ rawIndent: number; trimmed: string }> = [];
+  let baseIndent = Number.POSITIVE_INFINITY;
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) continue;
+    const rawIndent = measureLineIndent(rawLine);
+    if (rawIndent < baseIndent) baseIndent = rawIndent;
+    nonEmpty.push({ rawIndent, trimmed });
+  }
+
+  if (nonEmpty.length === 0) {
+    return root;
+  }
+
+  interface ListStackFrame {
+    indent: number;
+    list: ParsedListTree;
+  }
+
+  const stack: ListStackFrame[] = [{ indent: 0, list: root }];
+
+  for (const entry of nonEmpty) {
+    const indent = entry.rawIndent - baseIndent;
+    const { kind, num, text } = parseListLineMarker(entry.trimmed);
+
+    while (stack.length > 1 && indent < stack[stack.length - 1]!.indent) {
+      stack.pop();
+    }
+
+    const top = stack[stack.length - 1]!;
+
+    if (
+      indent > top.indent &&
+      top.list.items.length > 0 &&
+      stack.length < MAX_LIST_NESTING_DEPTH
+    ) {
+      const parentItem = top.list.items[top.list.items.length - 1]!;
+      const childKind: 'bullet' | 'numbered' = kind ?? top.list.kind;
+      const lastChild = parentItem.children[parentItem.children.length - 1];
+      if (lastChild && lastChild.kind === childKind) {
+        lastChild.items.push({ text, children: [] });
+        stack.push({ indent, list: lastChild });
+      } else {
+        const childList: ParsedListTree = {
+          kind: childKind,
+          explicitStart: childKind === 'numbered' ? num : null,
+          items: [{ text, children: [] }],
+        };
+        parentItem.children.push(childList);
+        stack.push({ indent, list: childList });
+      }
+      continue;
+    }
+
+    if (
+      indent <= top.indent &&
+      stack.length > 1 &&
+      kind !== null &&
+      kind !== top.list.kind
+    ) {
+      stack.pop();
+      const parentFrame = stack[stack.length - 1]!;
+      const parentItem = parentFrame.list.items[parentFrame.list.items.length - 1];
+      if (parentItem) {
+        const siblingChild: ParsedListTree = {
+          kind,
+          explicitStart: kind === 'numbered' ? num : null,
+          items: [{ text, children: [] }],
+        };
+        parentItem.children.push(siblingChild);
+        stack.push({ indent, list: siblingChild });
+        continue;
+      }
+    }
+
+    if (top.list === root && root.items.length === 0 && defaultKind === 'numbered' && num !== null) {
+      root.explicitStart = num;
+    }
+    top.list.items.push({ text, children: [] });
+  }
+
+  return root;
+}
+
+export function resolveOrderedListStart(
+  prevWasNumbered: boolean,
+  runningNext: number,
+  explicitStart: number | null,
+): number {
+  if (prevWasNumbered) return runningNext;
+  return explicitStart !== null && explicitStart > 1 ? explicitStart : 1;
+}
+
+const COLORED_HIGHLIGHT_EXPORT_RE =
+  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
+
+function normalizeHighlightsForExport(text: string): string {
+  return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
+}
+
+function stripLeadingHeadingHashes(text: string): string {
+  return text.replace(LEADING_HEADING_HASHES_RE, '').replace(/\r?\n+/g, ' ').trim();
+}
+
+export function stripHeadingMarkdown(raw: string): string {
+  if (typeof raw !== 'string' || raw.length === 0) return '';
+  const cleaned = normalizeHighlightsForExport(stripLeadingHeadingHashes(raw))
+    .replace(/==([^=\n](?:[^=\n]|=(?!=))*)==/g, '$1')
+    .replace(/<\/?mark>/gi, '')
+    .replace(/<\/?u>/gi, '')
+    .replace(MARKDOWN_LINK_SAFE_RE, '$1')
+    .replace(INLINE_PAREN_LATEX_RE, '$1')
+    .replace(INLINE_DISPLAY_MATH_RE, '$1')
+    .replace(INLINE_SINGLE_MATH_RE, '$1')
+    .replace(/\\vec\{([^{}\n]+)\}/g, '$1')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ');
+  return decodeMarkdownText(cleaned).trim();
+}
+
+// ---------------------------------------------------------------------------
+// 6. Rich Formatted Answer Segment & Inline Parsing
 // ---------------------------------------------------------------------------
 
 export type FormattedInline =
@@ -992,22 +1209,25 @@ export type FormattedInline =
 export type FormattedAnswerSegment =
   | { kind: 'heading'; level: 2 | 3; inlines: FormattedInline[]; rawText?: string }
   | { kind: 'paragraph'; inlines: FormattedInline[]; rawText?: string }
-  | { kind: 'bullets'; items: FormattedInline[][]; rawItems?: string[] }
-  | { kind: 'numbered'; items: FormattedInline[][]; rawItems?: string[] }
+  | { kind: 'bullets'; items: FormattedInline[][]; rawItems?: string[]; tree?: ParsedListTree }
+  | { kind: 'numbered'; items: FormattedInline[][]; rawItems?: string[]; tree?: ParsedListTree }
   | { kind: 'code'; language: string; code: string }
   | { kind: 'math'; tex: string }
   | { kind: 'table'; table: ParsedMarkdownTable }
-  | { kind: 'visual'; visualKind: 'svg' | 'chart'; source: string };
+  | { kind: 'visual'; visualKind: 'svg' | 'chart'; source: string }
+  | { kind: 'divider' };
 
-const INLINE_HIGHLIGHT_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
+const INLINE_HIGHLIGHT_PREFIX_RE =
+  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
+
+const FORMATTED_INLINE_TOKEN_RE =
+  /(\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
 export function parseFormattedInlines(input: string): FormattedInline[] {
   const out: FormattedInline[] = [];
-  const pattern =
-    /(\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)(?:\\.|[^$\\])+(?<!\$)\$(?!\$)|\\\((?:[^\\\n]|\\(?!\)))+\\\)|`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
   let lastIndex = 0;
 
-  for (const match of input.matchAll(pattern)) {
+  for (const match of input.matchAll(FORMATTED_INLINE_TOKEN_RE)) {
     const idx = match.index ?? 0;
     if (idx > lastIndex) out.push({ kind: 'text', value: input.slice(lastIndex, idx) });
     const raw = match[0];
@@ -1019,9 +1239,11 @@ export function parseFormattedInlines(input: string): FormattedInline[] {
       out.push({ kind: 'math', tex: raw.slice(2, -2).trim(), display: false });
     } else if (raw.startsWith('`') && raw.endsWith('`')) {
       out.push({ kind: 'code', value: raw.slice(1, -1) });
-    } else if (raw.startsWith('**') && raw.endsWith('**')) {
+    } else if (raw.startsWith('***') && raw.endsWith('***') && raw.length > 6) {
+      out.push({ kind: 'strong', value: raw.slice(3, -3) });
+    } else if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
       out.push({ kind: 'strong', value: raw.slice(2, -2) });
-    } else if (raw.startsWith('*') && raw.endsWith('*')) {
+    } else if (raw.startsWith('*') && raw.endsWith('*') && raw.length > 2) {
       out.push({ kind: 'em', value: raw.slice(1, -1) });
     } else if (raw.startsWith('==') && raw.endsWith('==')) {
       const inner = raw.slice(2, -2);
@@ -1049,6 +1271,18 @@ export function parseFormattedInlines(input: string): FormattedInline[] {
 
   if (lastIndex < input.length) out.push({ kind: 'text', value: input.slice(lastIndex) });
   return out.length > 0 ? out : [{ kind: 'text', value: input }];
+}
+
+const QA_HEADING_PREFIX_RE = /^(#{1,6})[ \t]/;
+const QA_DIVIDER_RE = /^(?:-{3,}|\*{3,}|_{3,})$/;
+
+function matchQaHeading(trimmed: string): { level: 2 | 3; rawText: string } | null {
+  const match = QA_HEADING_PREFIX_RE.exec(trimmed);
+  if (!match) return null;
+  const rawText = trimmed.slice(match[0].length).trim();
+  if (!rawText) return null;
+  const level: 2 | 3 = match[1]!.length <= 2 ? 2 : 3;
+  return { level, rawText };
 }
 
 function hasMarkdownTableStartAt(lines: readonly string[], startIdx: number): boolean {
@@ -1083,9 +1317,10 @@ function tryConsumeMarkdownTable(
       candidate.startsWith('```') ||
       candidate.startsWith('$$') ||
       candidate.startsWith('\\[') ||
-      /^#{1,3}\s+/.test(candidate) ||
-      /^[-*]\s+/.test(candidate) ||
-      /^\d+[.)]\s+/.test(candidate)
+      matchQaHeading(candidate) !== null ||
+      QA_DIVIDER_RE.test(candidate) ||
+      isBulletListMarker(candidate) ||
+      isOrderedListMarker(candidate)
     ) {
       break;
     }
@@ -1106,7 +1341,8 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
   let i = 0;
 
   while (i < lines.length) {
-    const trimmed = (lines[i] ?? '').trim();
+    const rawLine = lines[i] ?? '';
+    const trimmed = rawLine.trim();
     if (!trimmed) {
       i += 1;
       continue;
@@ -1156,11 +1392,20 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
       continue;
     }
 
-    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    const headingMatch = matchQaHeading(trimmed);
     if (headingMatch) {
-      const level: 2 | 3 = headingMatch[1]!.length <= 2 ? 2 : 3;
-      const rawText = headingMatch[2]!;
-      segments.push({ kind: 'heading', level, inlines: parseFormattedInlines(rawText), rawText });
+      segments.push({
+        kind: 'heading',
+        level: headingMatch.level,
+        inlines: parseFormattedInlines(headingMatch.rawText),
+        rawText: headingMatch.rawText,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (QA_DIVIDER_RE.test(trimmed)) {
+      segments.push({ kind: 'divider' });
       i += 1;
       continue;
     }
@@ -1172,29 +1417,70 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
       continue;
     }
 
-    if (/^[-*]\s+/.test(trimmed)) {
-      const items: FormattedInline[][] = [];
-      const rawItems: string[] = [];
-      while (i < lines.length && /^[-*]\s+/.test((lines[i] ?? '').trim())) {
-        const rawItem = (lines[i] ?? '').trim().replace(/^[-*]\s+/, '');
-        rawItems.push(rawItem);
-        items.push(parseFormattedInlines(rawItem));
-        i += 1;
-      }
-      segments.push({ kind: 'bullets', items, rawItems });
-      continue;
-    }
+    const isStartBullet = isBulletListMarker(trimmed);
+    const isStartOrdered = !isStartBullet && isOrderedListMarker(trimmed);
+    if (isStartBullet || isStartOrdered) {
+      const listKind: 'bullet' | 'numbered' = isStartBullet ? 'bullet' : 'numbered';
+      const baseIndent = measureLineIndent(rawLine);
+      const collectedRaw: string[] = [rawLine];
+      i += 1;
 
-    if (/^\d+[.)]\s+/.test(trimmed)) {
-      const items: FormattedInline[][] = [];
-      const rawItems: string[] = [];
-      while (i < lines.length && /^\d+[.)]\s+/.test((lines[i] ?? '').trim())) {
-        const rawItem = (lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, '');
-        rawItems.push(rawItem);
-        items.push(parseFormattedInlines(rawItem));
-        i += 1;
+      while (i < lines.length) {
+        const curRaw = lines[i] ?? '';
+        const curTrimmed = curRaw.trim();
+        if (!curTrimmed) {
+          let peek = i + 1;
+          while (peek < lines.length && (lines[peek] ?? '').trim().length === 0) {
+            peek += 1;
+          }
+          if (peek < lines.length) {
+            const peekRaw = lines[peek] ?? '';
+            const peekTrimmed = peekRaw.trim();
+            const peekIndent = measureLineIndent(peekRaw);
+            if (
+              peekIndent > baseIndent &&
+              (isBulletListMarker(peekTrimmed) || isOrderedListMarker(peekTrimmed))
+            ) {
+              i = peek;
+              continue;
+            }
+          }
+          break;
+        }
+
+        const curIndent = measureLineIndent(curRaw);
+        const curIsBullet = isBulletListMarker(curTrimmed);
+        const curIsOrdered = !curIsBullet && isOrderedListMarker(curTrimmed);
+
+        if (curIndent > baseIndent) {
+          if (curIsBullet || curIsOrdered) {
+            collectedRaw.push(curRaw);
+            i += 1;
+            continue;
+          }
+          break;
+        }
+
+        if (
+          (listKind === 'bullet' && curIsBullet) ||
+          (listKind === 'numbered' && curIsOrdered)
+        ) {
+          collectedRaw.push(curRaw);
+          i += 1;
+          continue;
+        }
+        break;
       }
-      segments.push({ kind: 'numbered', items, rawItems });
+
+      const tree = parseMarkdownListTree(collectedRaw.join('\n'), listKind);
+      const rawItems = tree.items.map((item) => item.text);
+      const items = rawItems.map((rawItem) => parseFormattedInlines(rawItem));
+      segments.push({
+        kind: listKind === 'bullet' ? 'bullets' : 'numbered',
+        items,
+        rawItems,
+        tree,
+      });
       continue;
     }
 
@@ -1207,9 +1493,10 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
         next.startsWith('```') ||
         next.startsWith('$$') ||
         next.startsWith('\\[') ||
-        /^#{1,3}\s+/.test(next) ||
-        /^[-*]\s+/.test(next) ||
-        /^\d+[.)]\s+/.test(next) ||
+        matchQaHeading(next) !== null ||
+        QA_DIVIDER_RE.test(next) ||
+        isBulletListMarker(next) ||
+        isOrderedListMarker(next) ||
         hasMarkdownTableStartAt(lines, i)
       ) {
         break;
@@ -1224,14 +1511,59 @@ export function parseFormattedAnswerSegments(contentMd: string): FormattedAnswer
 }
 
 // ---------------------------------------------------------------------------
-// 6. Lecture Markdown Formatting & Browser Export
+// 7. Lecture Markdown Formatting & Browser Export
 // ---------------------------------------------------------------------------
 
-const COLORED_HIGHLIGHT_EXPORT_RE =
-  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
+function serializeListTreeLines(
+  tree: ParsedListTree,
+  depth: number,
+  startNumber: number,
+  firstItemPrefix: string,
+  formatItemText: (raw: string) => string,
+): string[] {
+  const out: string[] = [];
+  const indent = '  '.repeat(depth);
+  let num = startNumber;
+  for (let i = 0; i < tree.items.length; i += 1) {
+    const item = tree.items[i]!;
+    const marker = tree.kind === 'numbered' ? `${num}. ` : '- ';
+    const prefix = depth === 0 && i === 0 ? firstItemPrefix : '';
+    out.push(`${indent}${marker}${prefix}${formatItemText(item.text)}`);
+    if (tree.kind === 'numbered') {
+      num += 1;
+    }
+    for (const child of item.children) {
+      const childStart =
+        child.kind === 'numbered' && child.explicitStart !== null && child.explicitStart > 1
+          ? child.explicitStart
+          : 1;
+      out.push(
+        ...serializeListTreeLines(child, depth + 1, childStart, '', formatItemText),
+      );
+    }
+  }
+  return out;
+}
 
-function normalizeHighlightsForExport(text: string): string {
-  return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
+function serializeListTreeHtml(tree: ParsedListTree, startNumber: number): string {
+  const tag = tree.kind === 'bullet' ? 'ul' : 'ol';
+  const startAttr = tree.kind === 'numbered' && startNumber > 1 ? ` start="${startNumber}"` : '';
+  const itemsHtml = tree.items
+    .map((item) => {
+      const textHtml = escapeHtml(stripInlineFormatting(item.text));
+      const childrenHtml = item.children
+        .map((child) => {
+          const childStart =
+            child.kind === 'numbered' && child.explicitStart !== null && child.explicitStart > 1
+              ? child.explicitStart
+              : 1;
+          return serializeListTreeHtml(child, childStart);
+        })
+        .join('');
+      return `<li>${textHtml}${childrenHtml}</li>`;
+    })
+    .join('');
+  return `<${tag}${startAttr}>${itemsHtml}</${tag}>`;
 }
 
 export function formatLectureMarkdown(
@@ -1242,8 +1574,15 @@ export function formatLectureMarkdown(
   if (lecture) {
     lines.push(`# ${lecture.title}`, '');
   }
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
+    if (b.type !== 'numbered') {
+      prevWasNumbered = false;
+      runningNumber = 1;
+    }
     if (b.type === 'code') {
       lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
       continue;
@@ -1254,21 +1593,27 @@ export function formatLectureMarkdown(
       continue;
     }
     const normalizedMd = normalizeHighlightsForExport(b.contentMd);
-    if (b.type === 'h1') lines.push(`# ${normalizedMd}`, '');
-    else if (b.type === 'h2') lines.push(`## ${normalizedMd}`, '');
-    else if (b.type === 'h3') lines.push(`### ${normalizedMd}`, '');
+    if (b.type === 'h1') lines.push(`# ${stripLeadingHeadingHashes(normalizedMd)}`, '');
+    else if (b.type === 'h2') lines.push(`## ${stripLeadingHeadingHashes(normalizedMd)}`, '');
+    else if (b.type === 'h3') lines.push(`### ${stripLeadingHeadingHashes(normalizedMd)}`, '');
     else if (b.type === 'bullet') {
-      lines.push(
-        ...normalizedMd.split('\n').map((l) => (l.startsWith('- ') ? l : `- ${l}`)),
-        '',
-      );
+      const tree = parseMarkdownListTree(b.contentMd, 'bullet');
+      const bulletLines = serializeListTreeLines(tree, 0, 1, '', normalizeHighlightsForExport);
+      if (bulletLines.length > 0) lines.push(...bulletLines, '');
     } else if (b.type === 'numbered') {
+      const tree = parseMarkdownListTree(b.contentMd, 'numbered');
+      const start = resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart);
+      const numLines = serializeListTreeLines(tree, 0, start, '', normalizeHighlightsForExport);
+      if (numLines.length > 0) lines.push(...numLines, '');
+      runningNumber = start + Math.max(1, tree.items.length);
+      prevWasNumbered = true;
+    } else if (b.type === 'callout') {
+      const calloutLines = normalizedMd.split(/\r?\n/);
       lines.push(
-        ...normalizedMd.split('\n').map((l, idx) => `${idx + 1}. ${l.replace(/^\d+\.\s*/, '')}`),
+        `> **${b.calloutKind ?? 'Note'}:** ${calloutLines[0] ?? ''}`,
+        ...calloutLines.slice(1).map((line) => `> ${line}`),
         '',
       );
-    } else if (b.type === 'callout') {
-      lines.push(`> **${b.calloutKind ?? 'Note'}:** ${normalizedMd}`, '');
     } else if (b.type === 'divider') {
       lines.push('---', '');
     } else {
@@ -1354,14 +1699,16 @@ function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
 
 function stripInlineFormatting(text: string): string {
   const plain = normalizeHighlightsForExport(text)
-    .replace(/\[([^[\]\n]+)\]\(([^)\n]+)\)/g, '$1 ($2)')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
-    .replace(/==([^=]+)==/g, '$1')
+    .replace(MARKDOWN_LINK_SAFE_RE, '$1 ($2)')
+    .replace(/\*\*\*(?!\*|\s)((?:[^*\n]|\*(?!\*\*))+)(?<!\s)\*\*\*/g, '$1')
+    .replace(/\*\*(?!\*|\s)((?:[^*\n]|\*(?!\*))+)(?<!\s)\*\*/g, '$1')
+    .replace(/\*(?!\*|\s)([^*\n]+)(?<!\s)\*/g, '$1')
+    .replace(/~~([^~\n](?:[^~\n]|~(?!~))*)~~/g, '$1')
+    .replace(/==([^=\n](?:[^=\n]|=(?!=))*)==/g, '$1')
     .replace(/<\/?u>/gi, '')
     .replace(/<\/?mark>/gi, '')
-    .replace(/`([^`]+)`/g, '$1');
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(INLINE_PAREN_LATEX_RE, '$1');
   return decodeMarkdownText(plain);
 }
 
@@ -1394,12 +1741,20 @@ export function formatLectureExport(
     lines.push(`# ${lecture.title}`, '');
   }
 
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
     if (b.type === 'callout' && !opts.includeCallouts) continue;
     if (b.type === 'audio_bookmark') {
       if (opts.includeAudioMoments) audioMoments.push(b);
       continue;
+    }
+
+    if (b.type !== 'numbered') {
+      prevWasNumbered = false;
+      runningNumber = 1;
     }
 
     const tsChip = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}]` : '';
@@ -1418,33 +1773,44 @@ export function formatLectureExport(
 
     const normalized = normalizeHighlightsForExport(b.contentMd);
     if (b.type === 'h1') {
-      lines.push(tsChip ? `# ${normalized} ${tsChip}` : `# ${normalized}`, '');
+      const headingText = stripLeadingHeadingHashes(normalized);
+      lines.push(tsChip ? `# ${headingText} ${tsChip}` : `# ${headingText}`, '');
     } else if (b.type === 'h2') {
-      lines.push(tsChip ? `## ${normalized} ${tsChip}` : `## ${normalized}`, '');
+      const headingText = stripLeadingHeadingHashes(normalized);
+      lines.push(tsChip ? `## ${headingText} ${tsChip}` : `## ${headingText}`, '');
     } else if (b.type === 'h3') {
-      lines.push(tsChip ? `### ${normalized} ${tsChip}` : `### ${normalized}`, '');
+      const headingText = stripLeadingHeadingHashes(normalized);
+      lines.push(tsChip ? `### ${headingText} ${tsChip}` : `### ${headingText}`, '');
     } else if (b.type === 'bullet') {
-      const bulletLines = normalized
-        .split('\n')
-        .map((line, idx) => {
-          const item = line.startsWith('- ') ? line.slice(2) : line;
-          return idx === 0 && tsChip ? `- ${tsChip} ${item}` : `- ${item}`;
-        });
-      lines.push(...bulletLines, '');
+      const tree = parseMarkdownListTree(b.contentMd, 'bullet');
+      const bulletLines = serializeListTreeLines(
+        tree,
+        0,
+        1,
+        tsChip ? `${tsChip} ` : '',
+        normalizeHighlightsForExport,
+      );
+      if (bulletLines.length > 0) lines.push(...bulletLines, '');
     } else if (b.type === 'numbered') {
-      const numLines = normalized
-        .split('\n')
-        .map((line, idx) => {
-          const item = line.replace(/^\d+\.\s*/, '');
-          return idx === 0 && tsChip ? `${idx + 1}. ${tsChip} ${item}` : `${idx + 1}. ${item}`;
-        });
-      lines.push(...numLines, '');
+      const tree = parseMarkdownListTree(b.contentMd, 'numbered');
+      const start = resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart);
+      const numLines = serializeListTreeLines(
+        tree,
+        0,
+        start,
+        tsChip ? `${tsChip} ` : '',
+        normalizeHighlightsForExport,
+      );
+      if (numLines.length > 0) lines.push(...numLines, '');
+      runningNumber = start + Math.max(1, tree.items.length);
+      prevWasNumbered = true;
     } else if (b.type === 'callout') {
       const label = resolveCalloutLabel(b.calloutKind);
-      lines.push(
-        tsChip ? `> **${label}** ${tsChip}: ${normalized}` : `> **${label}:** ${normalized}`,
-        '',
-      );
+      const calloutLines = normalized.split(/\r?\n/);
+      const firstLine = tsChip
+        ? `> **${label}** ${tsChip}: ${calloutLines[0] ?? ''}`
+        : `> **${label}:** ${calloutLines[0] ?? ''}`;
+      lines.push(firstLine, ...calloutLines.slice(1).map((line) => `> ${line}`), '');
     } else if (b.type === 'divider') {
       lines.push('---', '');
     } else {
@@ -1478,12 +1844,20 @@ export function formatLecturePlainText(
     lines.push(lecture.title, '='.repeat(Math.min(60, Math.max(8, lecture.title.length))), '');
   }
 
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
     if (b.type === 'callout' && !opts.includeCallouts) continue;
     if (b.type === 'audio_bookmark') {
       if (opts.includeAudioMoments) audioMoments.push(b);
       continue;
+    }
+
+    if (b.type !== 'numbered') {
+      prevWasNumbered = false;
+      runningNumber = 1;
     }
 
     const tsPrefix = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}] ` : '';
@@ -1503,30 +1877,25 @@ export function formatLecturePlainText(
       continue;
     }
 
-    const plain = stripInlineFormatting(b.contentMd);
     if (b.type === 'h1' || b.type === 'h2' || b.type === 'h3') {
-      lines.push(`${tsPrefix}${plain}`, '');
+      const headingPlain = stripInlineFormatting(stripLeadingHeadingHashes(b.contentMd));
+      lines.push(`${tsPrefix}${headingPlain}`, '');
     } else if (b.type === 'bullet') {
-      lines.push(
-        ...plain.split('\n').map((l, idx) => {
-          const item = l.startsWith('- ') ? l.slice(2) : l;
-          return idx === 0 ? `- ${tsPrefix}${item}` : `- ${item}`;
-        }),
-        '',
-      );
+      const tree = parseMarkdownListTree(b.contentMd, 'bullet');
+      const bulletLines = serializeListTreeLines(tree, 0, 1, tsPrefix, stripInlineFormatting);
+      if (bulletLines.length > 0) lines.push(...bulletLines, '');
     } else if (b.type === 'numbered') {
-      lines.push(
-        ...plain.split('\n').map((l, idx) => {
-          const item = l.replace(/^\d+\.\s*/, '');
-          return idx === 0 ? `${idx + 1}. ${tsPrefix}${item}` : `${idx + 1}. ${item}`;
-        }),
-        '',
-      );
+      const tree = parseMarkdownListTree(b.contentMd, 'numbered');
+      const start = resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart);
+      const numLines = serializeListTreeLines(tree, 0, start, tsPrefix, stripInlineFormatting);
+      if (numLines.length > 0) lines.push(...numLines, '');
+      runningNumber = start + Math.max(1, tree.items.length);
+      prevWasNumbered = true;
     } else if (b.type === 'callout') {
       const label = resolveCalloutLabel(b.calloutKind);
-      lines.push(`${label.toUpperCase()}: ${tsPrefix}${plain}`, '');
+      lines.push(`${label.toUpperCase()}: ${tsPrefix}${stripInlineFormatting(b.contentMd)}`, '');
     } else {
-      lines.push(`${tsPrefix}${plain}`, '');
+      lines.push(`${tsPrefix}${stripInlineFormatting(b.contentMd)}`, '');
     }
   }
 
@@ -1557,12 +1926,20 @@ export function formatLecturePrintableHtml(
     bodyParts.push(`<h1 class="doc-title">${title}</h1>`);
   }
 
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
     if (b.type === 'callout' && !opts.includeCallouts) continue;
     if (b.type === 'audio_bookmark') {
       if (opts.includeAudioMoments) audioMoments.push(b);
       continue;
+    }
+
+    if (b.type !== 'numbered') {
+      prevWasNumbered = false;
+      runningNumber = 1;
     }
 
     const tsHtml = opts.includeTimestamps
@@ -1583,18 +1960,19 @@ export function formatLecturePrintableHtml(
       );
     } else if (b.type === 'h1' || b.type === 'h2' || b.type === 'h3') {
       const tag = b.type;
+      const headingText = stripInlineFormatting(stripLeadingHeadingHashes(b.contentMd));
       bodyParts.push(
-        `<${tag} class="heading">${escapeHtml(stripInlineFormatting(b.contentMd))} ${tsHtml}</${tag}>`,
+        `<${tag} class="heading">${escapeHtml(headingText)} ${tsHtml}</${tag}>`,
       );
-    } else if (b.type === 'bullet' || b.type === 'numbered') {
-      const tag = b.type === 'bullet' ? 'ul' : 'ol';
-      const items = stripInlineFormatting(b.contentMd)
-        .split('\n')
-        .map((line) => line.replace(/^(?:-\s+|\d+\.\s*)/, '').trim())
-        .filter(Boolean)
-        .map((item) => `<li>${escapeHtml(item)}</li>`)
-        .join('');
-      bodyParts.push(`<div class="block">${tsHtml}<${tag}>${items}</${tag}></div>`);
+    } else if (b.type === 'bullet') {
+      const tree = parseMarkdownListTree(b.contentMd, 'bullet');
+      bodyParts.push(`<div class="block">${tsHtml}${serializeListTreeHtml(tree, 1)}</div>`);
+    } else if (b.type === 'numbered') {
+      const tree = parseMarkdownListTree(b.contentMd, 'numbered');
+      const start = resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart);
+      bodyParts.push(`<div class="block">${tsHtml}${serializeListTreeHtml(tree, start)}</div>`);
+      runningNumber = start + Math.max(1, tree.items.length);
+      prevWasNumbered = true;
     } else if (b.type === 'callout') {
       const label = escapeHtml(resolveCalloutLabel(b.calloutKind));
       bodyParts.push(
@@ -1631,6 +2009,11 @@ export function formatLecturePrintableHtml(
     '.heading{margin:20px 0 8px;font-weight:600;}',
     '.para,.block{margin:0 0 12px;}',
     '.ts{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;color:#475569;background:#f1f5f9;border-radius:4px;padding:1px 6px;margin-right:8px;}',
+    'ul,ol{margin:0;padding-left:22px;}',
+    'ul ul,ol ul{list-style-type:circle;margin-top:4px;}',
+    'ul ul ul,ol ul ul,ul ol ul{list-style-type:square;}',
+    'ol ol,ul ol{list-style-type:lower-alpha;margin-top:4px;}',
+    'ol ol ol,ul ol ol,ol ul ol{list-style-type:lower-roman;}',
     '.callout{background:#f8fafc;border-left:3px solid #2563eb;border-radius:6px;padding:10px 14px;margin:12px 0;}',
     '.callout-head{margin-bottom:4px;font-size:13px;}',
     '.callout p{margin:0;}',
@@ -1646,6 +2029,76 @@ export function formatLecturePrintableHtml(
   ].join('\n');
 }
 
+function collectWordListItems(
+  tree: ParsedListTree,
+  depth: number,
+  out: WordListItem[],
+  nextOrderedSubKey: () => string,
+  listKey?: string,
+  start?: number,
+): void {
+  const ordered = tree.kind === 'numbered';
+  for (const item of tree.items) {
+    const cleanText = stripInlineFormatting(item.text).trim();
+    if (cleanText) {
+      out.push({
+        text: cleanText,
+        level: depth,
+        ordered,
+        ...(listKey ? { listKey } : {}),
+        ...(start !== undefined && start > 1 ? { start } : {}),
+      });
+    }
+    for (const child of item.children) {
+      if (child.kind === 'numbered') {
+        const childStart =
+          child.explicitStart !== null && child.explicitStart > 1 ? child.explicitStart : 1;
+        collectWordListItems(
+          child,
+          depth + 1,
+          out,
+          nextOrderedSubKey,
+          nextOrderedSubKey(),
+          childStart,
+        );
+      } else {
+        collectWordListItems(child, depth + 1, out, nextOrderedSubKey);
+      }
+    }
+  }
+}
+
+function buildDocxListSection(
+  raw: string,
+  ordered: boolean,
+  prevWasNumbered: boolean,
+  runningNumber: number,
+  nextOrderedSubKey: () => string,
+): {
+  section: Extract<WordSection, { kind: 'list' }>;
+  nextRunningNumber: number;
+  hasTopLevel: boolean;
+} | null {
+  const tree = parseMarkdownListTree(raw, ordered ? 'numbered' : 'bullet');
+  const start = ordered
+    ? resolveOrderedListStart(prevWasNumbered, runningNumber, tree.explicitStart)
+    : 1;
+  const items: WordListItem[] = [];
+  collectWordListItems(tree, 0, items, nextOrderedSubKey);
+  if (items.length === 0) return null;
+  const topLevelCount = items.reduce((count, item) => count + (item.level === 0 ? 1 : 0), 0);
+  return {
+    section: {
+      kind: 'list',
+      ordered,
+      ...(ordered && start > 1 ? { start } : {}),
+      items,
+    },
+    nextRunningNumber: start + topLevelCount,
+    hasTopLevel: topLevelCount > 0,
+  };
+}
+
 export function formatLectureDocx(
   lecture: Lecture,
   blocks: readonly NoteBlock[],
@@ -1654,12 +2107,20 @@ export function formatLectureDocx(
   const opts = resolveExportOptions(options);
   const sections: WordSection[] = [{ kind: 'heading', level: 1, text: lecture.title }];
   const moments: NoteBlock[] = [];
+  let prevWasNumbered = false;
+  let runningNumber = 1;
+  let subListSeq = 0;
+  const nextOrderedSubKey = () => `ol:${++subListSeq}`;
 
   for (const block of blocks) {
     if (block.status === 'retracted' || (block.type === 'callout' && !opts.includeCallouts)) continue;
     if (block.type === 'audio_bookmark') {
       if (opts.includeAudioMoments) moments.push(block);
       continue;
+    }
+    if (block.type !== 'numbered') {
+      prevWasNumbered = false;
+      runningNumber = 1;
     }
     if (block.type === 'divider') continue;
 
@@ -1671,19 +2132,22 @@ export function formatLectureDocx(
       case 'h2':
       case 'h3': {
         const level = block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3;
-        const heading = text.replace(/^\s*#{1,6}\s+/, '').trim();
-        sections.push({ kind: 'heading', level, text: timestamp ? `${heading} · ${timestamp}` : heading });
+        const heading = stripInlineFormatting(stripLeadingHeadingHashes(raw));
+        const headingText = [heading, timestamp].filter(Boolean).join(' · ');
+        if (headingText) sections.push({ kind: 'heading', level, text: headingText });
         break;
       }
       case 'bullet':
       case 'numbered': {
-        const items = raw.split(/\r?\n/).map((line) => ({
-          text: stripInlineFormatting(line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '')).trim(),
-          level: Math.min(8, Math.floor((line.match(/^[ \t]*/)?.[0].replace(/\t/g, '    ').length ?? 0) / 2)),
-        })).filter((item) => item.text);
-        if (items.length === 0) break;
+        const ordered = block.type === 'numbered';
+        const built = buildDocxListSection(raw, ordered, prevWasNumbered, runningNumber, nextOrderedSubKey);
+        if (!built) break;
         if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
-        sections.push({ kind: 'list', ordered: block.type === 'numbered', items });
+        sections.push(built.section);
+        if (ordered && built.hasTopLevel) {
+          runningNumber = built.nextRunningNumber;
+          prevWasNumbered = true;
+        }
         break;
       }
       case 'math': {
@@ -1785,7 +2249,7 @@ export async function exportPcLectureMarkdown(
   blocks: NoteBlock[],
   mode: 'clipboard' | 'file',
 ): Promise<ExportResultPayload> {
-  const markdown = formatLectureMarkdown(lecture, blocks);
+  const markdown = formatLectureMarkdown(lecture, filterPrivateNotesForExport(lecture?.id ?? blocks[0]?.lectureId, blocks));
 
   if (mode === 'clipboard') {
     try {
