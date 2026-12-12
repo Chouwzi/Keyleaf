@@ -501,6 +501,7 @@ export function LivingEditor({
     const menu = slashMenuRef.current;
     const context = slashMenuContextRef.current;
     if (!frame || !menu || !context) return;
+    const viewport = window.visualViewport;
 
     const updatePlacement = () => {
       if (editor.isDestroyed) return;
@@ -512,12 +513,19 @@ export function LivingEditor({
         return;
       }
       const frameRect = frame.getBoundingClientRect();
+      const width = viewport?.width ?? window.innerWidth;
+      menu.style.maxWidth = `${Math.max(0, width - 24)}px`;
       const menuRect = menu.getBoundingClientRect();
       const placement = placeSlashMenu(
         anchor,
         frameRect,
-        { width: Math.max(menuRect.width, 256), height: Math.max(menu.scrollHeight, menuRect.height) },
-        { width: window.innerWidth, height: window.innerHeight },
+        { width: menuRect.width, height: Math.max(menu.scrollHeight, menuRect.height) },
+        {
+          width,
+          height: viewport?.height ?? window.innerHeight,
+          left: viewport?.offsetLeft,
+          top: viewport?.offsetTop,
+        },
       );
       setSlashMenuPlacement(placement);
     };
@@ -539,6 +547,8 @@ export function LivingEditor({
     };
     window.addEventListener('resize', schedulePlacement);
     window.addEventListener('scroll', schedulePlacement, true);
+    viewport?.addEventListener('resize', schedulePlacement);
+    viewport?.addEventListener('scroll', schedulePlacement);
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
       : new ResizeObserver(schedulePlacement);
@@ -546,6 +556,8 @@ export function LivingEditor({
     return () => {
       window.removeEventListener('resize', schedulePlacement);
       window.removeEventListener('scroll', schedulePlacement, true);
+      viewport?.removeEventListener('resize', schedulePlacement);
+      viewport?.removeEventListener('scroll', schedulePlacement);
       resizeObserver?.disconnect();
       if (frameId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(frameId);

@@ -19,4 +19,13 @@ describe('slash menu placement', () => {
       { width: 390, height: 844 },
     )).toEqual({ left: -238, top: 398, maxHeight: 320, side: 'above' });
   });
+
+  it('fits above the keyboard inside a shifted visual viewport', () => {
+    expect(placeSlashMenu(
+      { top: 380, right: 100, bottom: 400, left: 80 },
+      { top: 120, left: 40 },
+      { width: 256, height: 320 },
+      { width: 390, height: 350, left: 90, top: 100 },
+    )).toEqual({ left: 62, top: -8, maxHeight: 260, side: 'above' });
+  });
 });
