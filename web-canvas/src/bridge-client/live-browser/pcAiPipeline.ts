@@ -9,6 +9,7 @@ import {
   type NoteCapturePreferences,
   type NoteSummaryStyle,
 } from '../../shared/noteFormatting';
+import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type {
   AppSettings,
   BlockDelta,
@@ -155,7 +156,8 @@ export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  const hint = glossaryHint.trim() ? `\nVOCAB (exact): ${glossaryHint.trim()}\n` : '';
+  const vocabulary = formatCourseVocabulary(glossaryHint);
+  const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const isMeeting = prefs?.summaryStyle === 'meeting';
   const styleBlock = buildStyleDirective(prefs);
   const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
@@ -186,7 +188,8 @@ export function buildConsolidationSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  const hint = glossaryHint.trim() ? `\nVOCAB:\n${glossaryHint.trim()}\n` : '';
+  const vocabulary = formatCourseVocabulary(glossaryHint);
+  const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
   const discussionBlock =
     prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
