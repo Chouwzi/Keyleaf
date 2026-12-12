@@ -113,7 +113,7 @@ export function CustomDialog({
         }}
       >
         <div
-          className="flex shrink-0 items-center justify-between gap-3 px-[22px] pt-[18px] pb-[14px]"
+          className="kl-dialog-header flex shrink-0 items-center justify-between gap-3 px-[22px] pt-[18px] pb-[14px]"
           style={{ borderBottom: '1px solid var(--border-subtle)' }}
         >
           <div className="min-w-0">
@@ -146,11 +146,11 @@ export function CustomDialog({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-[22px] py-[18px]">{children}</div>
+        <div className="kl-dialog-body flex-1 overflow-y-auto px-[22px] py-[18px]">{children}</div>
 
         {footer ? (
           <div
-            className="flex shrink-0 items-center justify-end gap-2 px-[22px] pt-[14px] pb-[18px]"
+            className="kl-dialog-footer flex shrink-0 items-center justify-end gap-2 px-[22px] pt-[14px] pb-[18px]"
             style={{
               backgroundColor: 'var(--bg-rail)',
               borderTop: '1px solid var(--border-subtle)',

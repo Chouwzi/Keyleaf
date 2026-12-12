@@ -1,0 +1,180 @@
+@media (max-width: 959px) {
+  html[data-android-ui] {
+    --android-gutter: 16px;
+    --android-heading: 22px;
+    --android-title: 17px;
+    --android-content: 16px;
+    --android-action: 15px;
+    --android-supporting: 14px;
+    --android-meta: 13px;
+    --android-target: 44px;
+  }
+
+  [data-android-ui] .kl-mobile-glass-header {
+    display: grid;
+    grid-template-columns: var(--android-target) minmax(0, 1fr) var(--android-target);
+    height: auto;
+    min-height: 58px;
+    padding: 6px var(--android-gutter);
+  }
+
+  [data-android-ui] .kl-mobile-glass-header > button {
+    justify-self: center;
+  }
+
+  [data-android-ui] .kl-lecture-title {
+    font-size: var(--android-title);
+    line-height: 1.3;
+  }
+
+  [data-android-ui] .kl-lecture-status,
+  [data-android-ui] .kl-lecture-details,
+  [data-android-ui] .kl-dock-player-time {
+    font-size: var(--android-meta);
+    line-height: 1.35;
+  }
+
+  [data-android-ui] .kl-lecture-bar {
+    padding: 8px var(--android-gutter);
+  }
+
+  [data-android-ui] .kl-floating-dock,
+  [data-android-ui] .kl-home-actions nav {
+    gap: 8px;
+    padding: 6px;
+    border-radius: 14px;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+  }
+
+  [data-android-ui] .kl-dock-primary,
+  [data-android-ui] .kl-dock-icon,
+  [data-android-ui] .kl-capture-pair > button,
+  [data-android-ui] .kl-home-actions button {
+    min-height: var(--android-target);
+    border-radius: 9px;
+    font-size: var(--android-action);
+  }
+
+  [data-android-ui] .kl-dock-icon {
+    width: var(--android-target);
+    background-color: var(--bg-subtle);
+  }
+
+  [data-android-ui] .kl-capture-pair {
+    display: grid;
+    flex: 1 1 auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  [data-android-ui] .kl-capture-pair > button {
+    padding-inline: 10px;
+  }
+
+  [data-android-ui] .kl-dock-player-track {
+    min-width: 0;
+  }
+
+  [data-android-ui] .kl-dock-player-time {
+    overflow-wrap: anywhere;
+  }
+
+  [data-android-ui] [data-view="home"] h1,
+  [data-android-ui] .vn-block-content h1 {
+    font-size: var(--android-heading);
+  }
+
+  [data-android-ui] [data-lecture-card] h2 {
+    font-size: var(--android-content);
+  }
+
+  [data-android-ui] .kl-home-count,
+  [data-android-ui] .kl-lecture-preview {
+    font-size: var(--android-supporting);
+    line-height: 1.45;
+  }
+
+  [data-android-ui] .kl-home-content {
+    padding: 18px var(--android-gutter) 12px;
+  }
+
+  [data-android-ui] .kl-home-actions {
+    position: static;
+    flex-shrink: 0;
+    padding: 8px var(--android-gutter) max(12px, env(safe-area-inset-bottom));
+    background-color: var(--bg-canvas);
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  [data-android-ui] .kl-home-actions nav {
+    max-width: 28rem;
+  }
+
+  [data-android-ui] .kl-home-actions button {
+    padding-inline: 10px;
+  }
+
+  [data-android-ui] .vn-editor-prose {
+    padding: 14px var(--android-gutter) 32px;
+    font-size: var(--android-content);
+    line-height: 1.6;
+  }
+
+  [data-android-ui] .vn-block-content h2 {
+    font-size: var(--android-title);
+  }
+
+  [data-android-ui] .vn-block-content h3 {
+    font-size: var(--android-content);
+  }
+
+  [data-android-ui] .vn-ts-chip {
+    font-size: var(--android-meta);
+  }
+
+  [data-android-ui] .kl-dialog-header,
+  [data-android-ui] .kl-dialog-body,
+  [data-android-ui] .kl-dialog-footer {
+    padding-inline: var(--android-gutter);
+  }
+
+  [data-android-ui] .kl-dialog-header h2 {
+    font-size: var(--android-title);
+  }
+
+  [data-android-ui] .kl-dialog-header p,
+  [data-android-ui] .kl-dialog-body label:not(.sr-only) {
+    font-size: var(--android-supporting);
+  }
+
+  [data-android-ui] .kl-dialog-body input:not([type="hidden"], [type="file"]),
+  [data-android-ui] .kl-dialog-body textarea {
+    font-size: var(--android-content);
+  }
+
+  [data-android-ui] .kl-dialog-body section > h3 {
+    font-size: var(--android-meta);
+    letter-spacing: 0.035em;
+  }
+
+  [data-android-ui] .kl-dialog-footer {
+    flex-wrap: wrap;
+  }
+
+  [data-android-ui] .kl-dialog-footer button {
+    min-height: var(--android-target);
+    font-size: var(--android-action);
+  }
+
+  [data-android-ui] .kl-settings-account {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  [data-android-ui] .kl-settings-account > div + div {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}

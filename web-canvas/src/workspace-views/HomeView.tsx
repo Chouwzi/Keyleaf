@@ -339,7 +339,7 @@ export function HomeView({
 
       {/* Scrollable Workspace Body */}
       <main
-        className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-[18px] pb-[104px]' : 'px-7 pt-9 pb-[72px]'}`}
+        className={`kl-home-content min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-[18px] pb-[104px]' : 'px-7 pt-9 pb-[72px]'}`}
       >
         <div className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-3.5' : 'max-w-[1040px] gap-6'}`}>
           {/* Header Row */}
@@ -356,7 +356,7 @@ export function HomeView({
                 My Lectures
               </h1>
               <p
-                className="m-0 mt-1 text-[13.5px]"
+                className="kl-home-count m-0 mt-1 text-[13.5px]"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 {isCompact
@@ -679,7 +679,7 @@ export function HomeView({
                           {lecture.title}
                         </h2>
                         <p
-                          className="m-0 line-clamp-2 text-[13px] leading-[1.55]"
+                          className="kl-lecture-preview m-0 line-clamp-2 text-[13px] leading-[1.55]"
                           style={{ color: 'var(--text-secondary)' }}
                         >
                           {summaryLine}
@@ -689,7 +689,7 @@ export function HomeView({
 
                     {/* Footer Metadata */}
                     <div
-                      className={`flex items-center justify-between gap-2 text-[11.5px] ${
+                      className={`kl-lecture-details flex items-center justify-between gap-2 text-[11.5px] ${
                         isCompact ? 'pt-2' : 'pt-2.5'
                       }`}
                       style={{
@@ -711,19 +711,15 @@ export function HomeView({
       {/* Mobile Floating 2-Button Dock */}
       {isCompact ? (
         <div
-          className="pointer-events-none fixed inset-x-4 flex justify-center"
-          style={{
-            bottom: 'max(16px, env(safe-area-inset-bottom))',
-            zIndex: 'var(--z-chrome)',
-          }}
+          className="kl-home-actions pointer-events-none fixed inset-x-4 bottom-[max(16px,env(safe-area-inset-bottom))] flex justify-center"
+          style={{ zIndex: 'var(--z-chrome)' }}
         >
           <nav
             aria-label="Home quick actions"
-            className="pointer-events-auto flex w-full max-w-[358px] items-center justify-between gap-2 rounded-full p-1.5 backdrop-blur-[16px]"
+            className="pointer-events-auto flex w-full max-w-[358px] items-center justify-between gap-2 rounded-full p-1.5 shadow-[var(--shadow-float)] backdrop-blur-[16px]"
             style={{
               backgroundColor: 'var(--bg-dock)',
               border: '1px solid var(--border-hairline)',
-              boxShadow: 'var(--shadow-float)',
             }}
           >
             <button

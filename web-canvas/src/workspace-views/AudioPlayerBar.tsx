@@ -77,6 +77,7 @@ export function AudioPlayerBar({
     scrubPositionMs !== null ? Math.min(duration, Math.max(0, scrubPositionMs)) : livePosition;
   const valueText = `${spokenTime(position)} of ${spokenTime(duration)}`;
 
+  const displayTime = formatExportTimestampMs(position) + ' / ' + formatExportTimestampMs(duration);
   const statusText =
     label ??
     `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatExportTimestampMs(position)} · Saved audio moment`;
@@ -125,7 +126,7 @@ export function AudioPlayerBar({
         </span>
       ) : null}
 
-      <div className={embedded ? 'min-w-10 flex-1' : 'min-w-[76px] flex-1'}>
+      <div className={embedded ? 'kl-dock-player-track min-w-10 flex-1' : 'min-w-[76px] flex-1'}>
         <CustomSlider
           value={position}
           min={0}
@@ -139,17 +140,18 @@ export function AudioPlayerBar({
           }}
           onCancel={() => setScrubPositionMs(null)}
         />
+        {embedded ? (
+          <span className="kl-dock-player-time block text-center font-mono text-[12px] tabular-nums text-[var(--text-secondary)]">
+            {displayTime}
+          </span>
+        ) : null}
       </div>
 
-      <span
-        className={[
-          'shrink-0 font-mono text-[12px] font-medium tabular-nums',
-          embedded ? 'hidden min-[375px]:inline' : '',
-        ].join(' ')}
-        style={{ color: 'var(--text-secondary)' }}
-      >
-        {formatExportTimestampMs(position)} / {formatExportTimestampMs(duration)}
-      </span>
+      {!embedded ? (
+        <span className="shrink-0 font-mono text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
+          {displayTime}
+        </span>
+      ) : null}
 
       <CustomSelect
         id="playback-speed-select"

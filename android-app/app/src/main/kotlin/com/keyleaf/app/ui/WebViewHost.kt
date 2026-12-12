@@ -81,7 +81,6 @@ class WebViewHost(
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                textZoom = textZoom * 9 / 10
                 allowFileAccess = false
                 allowContentAccess = false
                 setSupportZoom(false)
