@@ -83,6 +83,10 @@
   min-width: 0;
 }
 
+.vn-block[data-block-status='user_locked']:not([data-active-playback="true"]):not([data-search-highlight="true"]) {
+  border-left-color: var(--accent);
+}
+
 /* Always-visible margin timestamp (>= 44x44px hit target, zero hover-only dependency) */
 .vn-ts-chip {
   flex: 0 0 auto;

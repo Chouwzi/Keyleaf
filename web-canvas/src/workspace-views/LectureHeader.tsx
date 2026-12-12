@@ -31,6 +31,7 @@ export type LectureHeaderProps = Readonly<{
   theme: AppTheme;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
+  canEditNotes?: boolean;
   audioStatus: AudioStatusPayload | HeaderCaptureSummary;
   isOnline: boolean;
   editorMode: EditorMode;
@@ -360,6 +361,7 @@ function renderDesktopHeaderLeft({
 type DesktopHeaderRightParams = Readonly<{
   isCapturing: boolean;
   isEditing: boolean;
+  canEditNotes: boolean;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   fallbackElapsedMs?: number;
@@ -369,13 +371,15 @@ type DesktopHeaderRightParams = Readonly<{
 function renderDesktopHeaderRight({
   isCapturing,
   isEditing,
+  canEditNotes,
   activeCourse,
   activeLecture,
   fallbackElapsedMs,
   onChangeEditorMode,
 }: DesktopHeaderRightParams): ReactNode {
-  if (!isCapturing && activeLecture !== null) {
-    return (
+  return (
+    <>
+      {canEditNotes && activeLecture !== null ? (
       <button
         type="button"
         data-testid="edit-notes-toggle"
@@ -394,35 +398,28 @@ function renderDesktopHeaderRight({
           <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
         </span>
       </button>
-    );
-  }
-
-  if (isCapturing) {
-    return (
+      ) : null}
+      {isCapturing ? (
       <span
         className="font-mono text-[12px] tabular-nums"
         style={{ color: 'var(--text-secondary)' }}
       >
         <DesktopCaptureClock fallbackElapsedMs={fallbackElapsedMs} />
       </span>
-    );
-  }
-
-  if (activeCourse !== null && activeLecture === null) {
-    return (
+      ) : activeCourse !== null && activeLecture === null ? (
       <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
         No audio recorded
       </span>
-    );
-  }
-
-  return null;
+      ) : null}
+    </>
+  );
 }
 
 export function LectureHeader({
   isCompact = false,
   activeCourse,
   activeLecture,
+  canEditNotes,
   audioStatus,
   isOnline,
   editorMode,
@@ -448,6 +445,12 @@ export function LectureHeader({
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isEditing = editorMode === 'edit';
+  const showEditNotes =
+    canEditNotes ??
+    Boolean(
+      activeLecture &&
+        (isCapturing || activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED'),
+    );
   const isInterruptedPaused = !isCapturing && activeLecture?.status === 'PAUSED';
   const syncLabel = resolveSyncLabel(audioStatus, activeLecture, isOnline, refinementStatus);
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));
@@ -560,6 +563,7 @@ export function LectureHeader({
         {renderDesktopHeaderRight({
           isCapturing,
           isEditing,
+          canEditNotes: Boolean(activeLecture && showEditNotes),
           activeCourse,
           activeLecture,
           fallbackElapsedMs: audioStatus.elapsedMs,

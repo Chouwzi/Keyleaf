@@ -19,6 +19,7 @@ export interface LivingEditorProps {
   mode: EditorMode;
   theme: AppTheme;
   activePlaybackMs: number | null;
+  isCapturing?: boolean;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
   headerSlot?: ReactNode;
