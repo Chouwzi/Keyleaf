@@ -200,6 +200,350 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onSeek).toHaveBeenCalledTimes(1);
     expect(onSeek).toHaveBeenCalledWith('lec_drag', 70_000);
   });
+
+  it('accounts for repeated speed changes and uses the latest marked segments', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    const onTogglePlayPause = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (
+      isPlaying: boolean,
+      speed = 1,
+      segments = [10_000, 30_000],
+      reviewInterruptKey = 0,
+      isCompact = false,
+    ) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying, speed }}
+            reviewSegments={segments}
+            reviewInterruptKey={reviewInterruptKey}
+            isCompact={isCompact}
+            onTogglePlayPause={onTogglePlayPause}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar(false);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    expect(onSeek).toHaveBeenCalledWith('lec_review', 10_000);
+    expect(onTogglePlayPause).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersByTime(4_000));
+    renderBar(true);
+    act(() => vi.advanceTimersByTime(5_000));
+    renderBar(true, 2, [5_000, 10_000, 40_000]);
+    act(() => vi.advanceTimersByTime(2_000));
+    renderBar(true, 0.5, [5_000, 10_000, 40_000]);
+    act(() => vi.advanceTimersByTime(21_999));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(1));
+    expect(onSeek).toHaveBeenCalledWith('lec_review', 40_000);
+
+    renderBar(true, 2, [5_000, 10_000, 40_000], 0, true);
+    expect(container!.querySelector('[data-layout="mobile-two-row"]')?.classList.contains('flex-col')).toBe(true);
+    expect(container!.querySelectorAll('[data-audio-player-row]').length).toBe(2);
+    expect(container!.querySelector('[aria-label="Stop marked review clips"] svg')).toBeTruthy();
+    act(() => {
+      (container!.querySelector('[aria-label="Stop marked review clips"]') as HTMLButtonElement).click();
+    });
+    expect(onTogglePlayPause).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps marked review running across a brief playback buffering pause', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (isPlaying: boolean) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying, speed: 1 }}
+            reviewSegments={[10_000, 30_000]}
+            onTogglePlayPause={vi.fn()}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar(true);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+      vi.advanceTimersByTime(3_000);
+    });
+    renderBar(false);
+    act(() => vi.advanceTimersByTime(2_000));
+    renderBar(true);
+    act(() => vi.advanceTimersByTime(16_999));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(1));
+    expect(onSeek).toHaveBeenCalledWith('lec_review', 30_000);
+  });
+
+  it('stops the marked review if playback never starts after seeking', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <AudioPlayerBar
+          playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying: false, speed: 1 }}
+          reviewSegments={[10_000, 30_000]}
+          onTogglePlayPause={vi.fn()}
+          onSeek={onSeek}
+          onChangeSpeed={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+      vi.advanceTimersByTime(4_999);
+    });
+    expect(container!.querySelector('[aria-label="Stop marked review clips"]')).not.toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(container!.querySelector('[aria-label="Stop marked review clips"]')).toBeNull();
+    expect(onSeek).toHaveBeenCalledTimes(1);
+  });
+
+  it('rewinds by five seconds without going below zero and interrupts marked review', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <AudioPlayerBar
+          playback={{ lectureId: 'lec_review', positionMs: 3_000, durationMs: 100_000, isPlaying: true, speed: 1 }}
+          reviewSegments={[10_000, 30_000]}
+          onTogglePlayPause={vi.fn()}
+          onSeek={onSeek}
+          onChangeSpeed={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    expect(onSeek).toHaveBeenNthCalledWith(1, 'lec_review', 10_000);
+
+    act(() => {
+      (container!.querySelector('[aria-label="Rewind 5 seconds"]') as HTMLButtonElement).click();
+    });
+    expect(onSeek).toHaveBeenNthCalledWith(2, 'lec_review', 0);
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onSeek).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      root!.render(
+        <AudioPlayerBar
+          playback={{ lectureId: 'lec_review', positionMs: 12_000, durationMs: 100_000, isPlaying: true, speed: 1 }}
+          reviewSegments={[10_000, 30_000]}
+          onTogglePlayPause={vi.fn()}
+          onSeek={onSeek}
+          onChangeSpeed={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    act(() => {
+      (container!.querySelector('[aria-label="Rewind 5 seconds"]') as HTMLButtonElement).click();
+    });
+    expect(onSeek).toHaveBeenNthCalledWith(3, 'lec_review', 7_000);
+  });
+
+  it('offers both slower custom playback speeds', () => {
+    const onChangeSpeed = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <AudioPlayerBar
+          playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying: false, speed: 1 }}
+          reviewSegments={[10_000]}
+          onTogglePlayPause={vi.fn()}
+          onSeek={vi.fn()}
+          onChangeSpeed={onChangeSpeed}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    for (const [label, speed] of [['0.5x', 0.5], ['0.75x', 0.75]] as const) {
+      act(() => {
+        (container!.querySelector('[aria-label="Playback speed"]') as HTMLButtonElement).click();
+      });
+      const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+        (element) => element.textContent?.trim() === label,
+      ) as HTMLButtonElement;
+      expect(option).toBeDefined();
+      act(() => option.click());
+      expect(onChangeSpeed).toHaveBeenLastCalledWith(speed);
+    }
+  });
+
+  it('cancels the marked review when the audio player closes', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    const onClose = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <AudioPlayerBar
+          playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying: true, speed: 1 }}
+          reviewSegments={[10_000, 30_000]}
+          onTogglePlayPause={vi.fn()}
+          onSeek={onSeek}
+          onChangeSpeed={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+      (container!.querySelector('[aria-label="Close audio player"]') as HTMLButtonElement).click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops the sequence on an external seek or host pause', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (isPlaying: boolean, reviewInterruptKey = 0) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying, speed: 1 }}
+            reviewSegments={[10_000, 30_000]}
+            reviewInterruptKey={reviewInterruptKey}
+            onTogglePlayPause={vi.fn()}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar(true);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    renderBar(true, 1);
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+
+    renderBar(true);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    act(() => vi.advanceTimersByTime(1_000));
+    renderBar(false);
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onSeek).toHaveBeenCalledTimes(2);
+    expect(container!.querySelector('[aria-label="Stop marked review clips"]')).toBeNull();
+  });
+
+  it('pauses when stopped manually during playback and when the marked sequence finishes', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    const onTogglePlayPause = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (segments: number[]) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying: true, speed: 1 }}
+            reviewSegments={segments}
+            onTogglePlayPause={onTogglePlayPause}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar([10_000, 30_000]);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    act(() => {
+      (container!.querySelector('[aria-label="Stop marked review clips"]') as HTMLButtonElement).click();
+    });
+    expect(onTogglePlayPause).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+
+    renderBar([10_000]);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onTogglePlayPause).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels pending marked-review timers when the playback lecture changes', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (lectureId: string) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId, positionMs: 0, durationMs: 100_000, isPlaying: true, speed: 1 }}
+            reviewSegments={[10_000, 30_000]}
+            onTogglePlayPause={vi.fn()}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar('lec_old');
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    renderBar('lec_new');
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    expect(onSeek).toHaveBeenCalledWith('lec_old', 10_000);
+  });
 });
 
 function makeMemStore(): Storage {

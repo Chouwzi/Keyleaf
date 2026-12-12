@@ -64,6 +64,7 @@ import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
+import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
@@ -284,6 +285,7 @@ function WorkspaceShellInner() {
   const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
+  const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
   const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
@@ -312,6 +314,14 @@ function WorkspaceShellInner() {
   const questionSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
   const pendingCaptureOpRef = useRef<'start' | 'resume' | null>(null);
+
+  const seekFromWorkspace = useCallback(
+    (lectureId: string, positionMs: number) => {
+      setReviewInterruptKey((key) => key + 1);
+      return playback.seek(lectureId, positionMs);
+    },
+    [playback.seek],
+  );
 
   const {
     restoreAnchorBlockId,
@@ -1303,7 +1313,7 @@ function WorkspaceShellInner() {
         typeof citation.audioStartMs === 'number' &&
         capture.state.captureState === 'IDLE'
       ) {
-        void playback.seek(doc.state.activeLectureId, citation.audioStartMs);
+        void seekFromWorkspace(doc.state.activeLectureId, citation.audioStartMs);
       }
       if (askDialogOpen) {
         setAskDialogOpen(false);
@@ -1314,7 +1324,7 @@ function WorkspaceShellInner() {
       capture.state.captureState,
       doc.state.activeLectureId,
       handleSelectHeading,
-      playback,
+      seekFromWorkspace,
     ],
   );
 
@@ -1468,6 +1478,21 @@ function WorkspaceShellInner() {
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const showListeningEmpty =
     isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
+  const reviewSegments = useMemo(() => {
+    return selectReviewSegments(
+      doc.state.blocks,
+      doc.state.activeLectureId,
+      playback.state.lectureId,
+      playback.state.durationMs,
+      activeLecture?.durationMs,
+    );
+  }, [
+    activeLecture?.durationMs,
+    doc.state.activeLectureId,
+    doc.state.blocks,
+    playback.state.durationMs,
+    playback.state.lectureId,
+  ]);
   const showPlayer = playback.state.lectureId !== null;
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
@@ -1994,7 +2019,7 @@ function WorkspaceShellInner() {
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
                         onAnchorRestored={handleAnchorRestored}
-                        onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                        onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                         onEditBlock={(input) => void doc.editBlock(input)}
                         onLockBlock={(lectureId, blockId) =>
                           doc.markBlockLocallyLocked(lectureId, blockId)
@@ -2023,6 +2048,8 @@ function WorkspaceShellInner() {
                   playback={playback.state}
                   theme={vault.state.theme}
                   isCompact={isCompact}
+                  reviewSegments={reviewSegments}
+                  reviewInterruptKey={reviewInterruptKey}
                   onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
                   onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
                   onChangeSpeed={(speed) => void playback.setSpeed(speed)}
