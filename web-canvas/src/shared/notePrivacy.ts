@@ -4,13 +4,19 @@ export const PRIVATE_NOTES_CHANGED = 'keyleaf-private-notes-changed';
 const keyPrefix = 'keyleaf:private-notes:v1:';
 const emptyIds: ReadonlySet<string> = new Set();
 type BlockLineage = Pick<NoteBlock, 'id' | 'supersededBy'>;
-const pendingLineage = new Map<string, Map<string, BlockLineage>>();
+type PrivacySettings = { marked: Set<string>; publicIds: Set<string> };
+interface PendingLineage {
+  edges: ReadonlyMap<string, BlockLineage>;
+  inherited: ReadonlySet<string>;
+}
+const pendingLineage = new Map<string, PendingLineage>();
 interface NativeNotePrivacy {
   snapshots: Map<string, string>;
   save: (lectureId: string, settings: string | null) => Promise<boolean>;
 }
 
 let nativeWrite = Promise.resolve();
+let pendingNativeMark: { lectureId: string; blockId: string } | undefined;
 
 function getNativeNotePrivacy(): NativeNotePrivacy | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -43,10 +49,27 @@ function readStoredPrivateNoteSnapshot(lectureId: string | null | undefined): st
 
 export function readPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
   const stored = readStoredPrivateNoteSnapshot(lectureId);
-  const pending = lectureId ? pendingLineage.get(lectureId) : undefined;
-  if (!pending) return stored;
-  const { marked, publicIds } = parsePrivateNoteSettings(stored);
-  return serializePrivateNoteIds(privateBlockIds([...pending.values()], marked, publicIds), publicIds);
+  if (!lectureId) return stored;
+  const pending = pendingLineage.get(lectureId);
+  const marking = pendingNativeMark?.lectureId === lectureId ? pendingNativeMark.blockId : undefined;
+  if (!pending && !marking) return stored;
+  const settings = parsePrivateNoteSettings(stored);
+  if (marking) {
+    settings.marked.add(marking);
+    settings.publicIds.delete(marking);
+  }
+  applyLineage(settings, pending);
+  return serializePrivateNoteIds(settings.marked, settings.publicIds);
+}
+
+function applyLineage(settings: PrivacySettings, pending: PendingLineage | undefined): void {
+  if (!pending) return;
+  for (const id of pending.inherited) {
+    if (!settings.publicIds.has(id)) settings.marked.add(id);
+  }
+  for (const id of privateBlockIds([...pending.edges.values()], settings.marked, settings.publicIds)) {
+    settings.marked.add(id);
+  }
 }
 
 function parseIds(value: unknown): Set<string> {
@@ -88,14 +111,27 @@ export async function setPrivateNote(lectureId: string, blockId: string, private
     return;
   }
   await enqueueNativeWrite(async () => {
-    const settings = togglePrivateNote(lectureId, blockId, privateNote);
-    if (privateNote) writePrivateNoteIds(lectureId, settings.marked, settings.publicIds);
-    if (!await native.save(lectureId, serializePrivateNoteIds(settings.marked, settings.publicIds))) {
-      throw new Error('Could not save the privacy setting');
+    const pending = pendingLineage.get(lectureId);
+    if (privateNote) {
+      pendingNativeMark = { lectureId, blockId };
+      notifyPrivacyChanged();
     }
-    if (!privateNote) {
-      const latest = togglePrivateNote(lectureId, blockId, false);
-      writePrivateNoteIds(lectureId, latest.marked, latest.publicIds);
+    try {
+      const settings = togglePrivateNote(lectureId, blockId, privateNote);
+      const snapshot = serializePrivateNoteIds(settings.marked, settings.publicIds);
+      if (!await native.save(lectureId, snapshot)) throw new Error('Could not save the privacy setting');
+
+      const latest = pendingLineage.get(lectureId);
+      if (!privateNote && latest && latest !== pending) {
+        // Replacements created during the save still inherit the original privacy choice.
+        const inherited = togglePrivateNote(lectureId, blockId, false).marked;
+        pendingLineage.set(lectureId, { ...latest, inherited });
+      }
+      native.snapshots.set(lectureId, snapshot);
+      if (latest === pending) pendingLineage.delete(lectureId);
+    } finally {
+      pendingNativeMark = undefined;
+      notifyPrivacyChanged();
     }
   });
 }
@@ -105,28 +141,29 @@ function serializePrivateNoteIds(marked: ReadonlySet<string>, publicIds: Readonl
 }
 
 function writePrivateNoteIds(lectureId: string, marked: ReadonlySet<string>, publicIds = emptyIds): void {
-  const snapshot = marked.size || publicIds.size ? serializePrivateNoteIds(marked, publicIds) : null;
-  const native = getNativeNotePrivacy();
-  if (native) {
-    if (snapshot) native.snapshots.set(lectureId, snapshot);
-    else native.snapshots.delete(lectureId);
-  } else if (snapshot) {
-    window.localStorage.setItem(privateNoteKey(lectureId), snapshot);
+  if (marked.size || publicIds.size) {
+    window.localStorage.setItem(privateNoteKey(lectureId), serializePrivateNoteIds(marked, publicIds));
   } else {
     window.localStorage.removeItem(privateNoteKey(lectureId));
   }
   pendingLineage.delete(lectureId);
-  window.dispatchEvent(new Event(PRIVATE_NOTES_CHANGED));
+  notifyPrivacyChanged();
+}
+
+function notifyPrivacyChanged(): void {
+  window.dispatchEvent?.(new Event(PRIVATE_NOTES_CHANGED));
 }
 
 export function clearPrivateNotes(lectureId: string): void {
-  pendingLineage.delete(lectureId);
   if (typeof window === 'undefined') return;
   try {
     const native = getNativeNotePrivacy();
     if (native) {
       void enqueueNativeWrite(async () => {
-        if (await native.save(lectureId, null)) writePrivateNoteIds(lectureId, emptyIds);
+        if (!await native.save(lectureId, null)) return;
+        native.snapshots.delete(lectureId);
+        pendingLineage.delete(lectureId);
+        notifyPrivacyChanged();
       }).catch(() => {});
     } else {
       writePrivateNoteIds(lectureId, emptyIds);
@@ -159,20 +196,40 @@ export function privateBlockIds(
 export function persistPrivateNoteLineage(lectureId: string | null, blocks: readonly BlockLineage[]): void {
   if (!lectureId || typeof window === 'undefined' || !blocks.some(({ supersededBy }) => supersededBy)) return;
   const previous = pendingLineage.get(lectureId);
-  const lineage = previous ? [...previous.values(), ...blocks] : blocks;
+  const edges = new Map(previous?.edges);
+  for (const { id, supersededBy } of blocks) {
+    if (supersededBy) edges.set(JSON.stringify([id, supersededBy]), { id, supersededBy });
+  }
+  const pending = { edges, inherited: previous?.inherited ?? emptyIds };
+  pendingLineage.set(lectureId, pending);
   try {
+    const native = getNativeNotePrivacy();
+    if (native) {
+      // Filter replacements immediately. Serialize durable changes with manual privacy toggles.
+      notifyPrivacyChanged();
+      void enqueueNativeWrite(async () => {
+        const current = pendingLineage.get(lectureId);
+        if (!current) return;
+        const saved = parsePrivateNoteSettings(native.snapshots.get(lectureId) ?? null);
+        const previousSize = saved.marked.size;
+        applyLineage(saved, current);
+        if (saved.marked.size !== previousSize) {
+          const snapshot = serializePrivateNoteIds(saved.marked, saved.publicIds);
+          if (!await native.save(lectureId, snapshot)) return;
+          native.snapshots.set(lectureId, snapshot);
+        }
+        if (pendingLineage.get(lectureId) === current) pendingLineage.delete(lectureId);
+        notifyPrivacyChanged();
+      }).catch(() => {});
+      return;
+    }
     const { marked, publicIds } = parsePrivateNoteSettings(readStoredPrivateNoteSnapshot(lectureId));
-    const inherited = privateBlockIds(lineage, marked, publicIds);
+    const inherited = privateBlockIds([...edges.values()], marked, publicIds);
     if (inherited.size > marked.size) writePrivateNoteIds(lectureId, inherited, publicIds);
     else pendingLineage.delete(lectureId);
   } catch {
-    // Retain replacement edges for this tab if storage runs out of space.
-    const pending = previous ?? new Map<string, BlockLineage>();
-    for (const { id, supersededBy } of blocks) {
-      if (supersededBy) pending.set(JSON.stringify([id, supersededBy]), { id, supersededBy });
-    }
-    pendingLineage.set(lectureId, pending);
-    window.dispatchEvent?.(new Event(PRIVATE_NOTES_CHANGED));
+    // The pending edges keep replacements private if storage runs out of space.
+    notifyPrivacyChanged();
   }
 }
 

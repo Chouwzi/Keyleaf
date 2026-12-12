@@ -56,11 +56,7 @@ public struct WebCanvasView: UIViewRepresentable {
             contentWorld: .page,
             name: NotePrivacyStorage.handlerName
         )
-        if let script = context.coordinator.notePrivacy.bootstrapScript(origin: loopbackOrigin) {
-            configuration.userContentController.addUserScript(
-                WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-            )
-        }
+        context.coordinator.refreshDocumentScripts(configuration.userContentController)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         // Single Inset Seam (Spec Section 3.5): web-canvas CSS env(safe-area-inset-*) owns insets exclusively.
@@ -121,7 +117,7 @@ public struct WebCanvasView: UIViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
-        fileprivate let notePrivacy = NotePrivacyStorage()
+        private let notePrivacy = NotePrivacyStorage()
         private var loopbackOrigin: LoopbackOriginSpec
         private weak var bridgeDelegate: (any WebCanvasBridgeDelegate)?
         private weak var webView: WKWebView?
@@ -140,8 +136,21 @@ public struct WebCanvasView: UIViewRepresentable {
         }
 
         func update(loopbackOrigin: LoopbackOriginSpec, bridgeDelegate: (any WebCanvasBridgeDelegate)?) {
-            self.loopbackOrigin = loopbackOrigin
             self.bridgeDelegate = bridgeDelegate
+            guard self.loopbackOrigin != loopbackOrigin else { return }
+            self.loopbackOrigin = loopbackOrigin
+            if let controller = webView?.configuration.userContentController {
+                refreshDocumentScripts(controller)
+            }
+        }
+
+        fileprivate func refreshDocumentScripts(_ controller: WKUserContentController) {
+            controller.removeAllUserScripts()
+            if let script = notePrivacy.bootstrapScript(origin: loopbackOrigin) {
+                controller.addUserScript(
+                    WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+                )
+            }
         }
 
         func detach() {
@@ -189,9 +198,11 @@ public struct WebCanvasView: UIViewRepresentable {
                 return (nil, HostErrorCode.permissionDenied.rawValue)
             }
             if message.name == NotePrivacyStorage.handlerName {
-                return notePrivacy.save(message.body)
-                    ? (true, nil)
-                    : (nil, HostErrorCode.validationError.rawValue)
+                guard notePrivacy.save(message.body) else {
+                    return (nil, HostErrorCode.validationError.rawValue)
+                }
+                refreshDocumentScripts(userContentController)
+                return (true, nil)
             }
 
             guard let rawJSON = message.body as? String else {

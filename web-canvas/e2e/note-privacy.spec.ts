@@ -196,3 +196,76 @@ test('keeps inline formulas in private list notes out of copies and print', asyn
     await editor.getByRole('button', { name: 'Cancel' }).click();
   }
 });
+
+test('filters both text formats and printable notes before downloading', async ({ page }) => {
+  await page.route('**/protected-export-fixture', (route) => route.fulfill({
+    contentType: 'text/html',
+    body: '<iframe sandbox="allow-scripts allow-same-origin allow-downloads" src="/?live=1" title="Workspace" style="width:100%;height:95vh"></iframe>',
+  }));
+  await page.goto('/protected-export-fixture');
+  const workspace = page.frameLocator('iframe');
+  await workspace.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await workspace.getByRole('button', { name: 'Make private, note 1' }).click();
+  await workspace.getByRole('button', { name: 'Private Notes (1)', exact: true }).click();
+  for (const [format, action, extension] of [
+    [/Plain Text/, 'Save Note File', '.md'],
+    [/Formatted Notes/, 'Save Note File', '.txt'],
+    [/Printable Notes/, 'Download Printable Notes', '.html'],
+  ] as const) {
+    await workspace.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+    const dialog = workspace.getByRole('dialog', { name: /^Export & Share/ });
+    await dialog.getByRole('button', { name: 'Hide sensitive details' }).click();
+    await dialog.getByRole('radio', { name: format }).click();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'), dialog.getByRole('button', { name: action }).click(),
+    ]);
+    expect(download.suggestedFilename()).toBe('study-session' + extension);
+    const text = await readFile((await download.path())!, 'utf8');
+    expect(text).toContain('Keep the agenda');
+    expect(text).toContain('email hidden');
+    expect(text).not.toMatch(/Personal budget limit|name@example\.com|912 345 678|follow up on the price/);
+  }
+});
+
+test('offers the filtered clipboard on mobile apps that cannot download filtered files', async ({ page }) => {
+  await page.goto('/?live=1');
+  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await page.getByRole('button', { name: 'Make private, note 1' }).click();
+  await page.getByRole('button', { name: 'Private Notes (1)', exact: true }).click();
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'webkit', { configurable: true, value: {
+      messageHandlers: { keyleafHostLink: { postMessage() {} } },
+    } });
+  });
+  await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+  const dialog = page.getByRole('dialog', { name: /^Export & Share/ });
+  await expect(dialog.getByText('Use Copy Notes to export filtered notes on this device.')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Save Note File' })).toHaveCount(0);
+  await dialog.getByRole('radio', { name: /Word/ }).click();
+  await expect(dialog.getByRole('button', { name: 'Download Word' })).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Copy Notes' }).click();
+  const text = await page.evaluate(() => sessionStorage.getItem('privacy-test-clipboard'));
+  expect(text).toContain('Keep the agenda');
+  expect(text).not.toContain('Personal budget limit');
+});
+
+test('hides private headings from the outline and private snippets from search', async ({ page }, info) => {
+  test.skip(info.project.name !== 'tablet-landscape', 'Exercises the desktop outline and global search together.');
+  await page.goto('/?live=1');
+  await page.evaluate(() => {
+    const key = 'keyleaf:pc:notebook:v1';
+    const stored = JSON.parse(localStorage.getItem(key)!);
+    stored.blocksByLecture.lecture[0].type = 'h2';
+    localStorage.setItem(key, JSON.stringify(stored));
+  });
+  await page.reload();
+  await expect(page.getByRole('button', { name: /Personal budget limit/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await page.getByRole('button', { name: 'Make private, note 1' }).click();
+  await expect(page.getByRole('button', { name: /Personal budget limit/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Open global search' }).click();
+  const results = page.getByRole('dialog', { name: 'Global Search' });
+  await results.getByRole('textbox', { name: 'Search Keyleaf' }).fill('budget');
+  await expect(results).toContainText('Budget ratio');
+  await expect(results).not.toContainText('Personal budget limit');
+});

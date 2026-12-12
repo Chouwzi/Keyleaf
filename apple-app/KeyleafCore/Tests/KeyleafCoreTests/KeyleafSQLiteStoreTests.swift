@@ -18,7 +18,7 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
 
         let reopened = NotePrivacyStorage(defaults: defaults)
         let origin = LoopbackOriginSpec(port: 50123, launchToken: "another-token")
-        func snapshot() throws -> [String: String] {
+        func snapshot(at origin: LoopbackOriginSpec) throws -> [String: String] {
             let script = try XCTUnwrap(reopened.bootstrapScript(origin: origin))
             let encoded = try XCTUnwrap(script.components(separatedBy: "atob(\"").last?.split(separator: "\"").first)
             let bytes = try XCTUnwrap(Data(base64Encoded: String(encoded)))
@@ -26,12 +26,37 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
             XCTAssertEqual(payload["url"] as? String, origin.baseURL?.absoluteString)
             return try XCTUnwrap(payload["snapshots"] as? [String: String])
         }
-        let reopenedSettings = try XCTUnwrap(snapshot()["lecture"])
+        let reopenedSettings = try XCTUnwrap(snapshot(at: origin)["lecture"])
         let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reopenedSettings.utf8)) as? [String: Any])
         XCTAssertEqual(decoded["marked"] as? [String], ["previous"])
         XCTAssertNil(decoded["unrelated"])
+        XCTAssertTrue(reopened.save([
+            "lectureId": "lecture",
+            "settings": #"{"marked":["previous","replacement"],"publicIds":[]}"#,
+        ]))
+        let refreshedSettings = try XCTUnwrap(snapshot(at: origin)["lecture"])
+        let refreshed = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(refreshedSettings.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(refreshed["marked"] as? [String], ["previous", "replacement"])
+        let nextOrigin = LoopbackOriginSpec(port: 50124, launchToken: "next-token")
+        XCTAssertEqual(try snapshot(at: nextOrigin), try snapshot(at: origin))
         XCTAssertTrue(reopened.save(["lectureId": "lecture", "settings": NSNull()]))
-        XCTAssertTrue(try snapshot().isEmpty)
+        XCTAssertTrue(try snapshot(at: nextOrigin).isEmpty)
+    }
+
+    func testPrivacyStorageRejectsOversizedAdditionsAndStillAllowsDeletion() throws {
+        let suite = "keyleaf-note-privacy-limit-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = NotePrivacyStorage(defaults: defaults)
+        let halfway = String(repeating: "a", count: 550_000)
+        let settings = #"{"marked":["\#(halfway)"],"publicIds":[]}"#
+        XCTAssertTrue(storage.save(["lectureId": "first", "settings": settings]))
+        XCTAssertFalse(storage.save(["lectureId": "second", "settings": settings]))
+        XCTAssertFalse(storage.save(["lectureId": String(repeating: "x", count: 1025), "settings": settings]))
+        XCTAssertTrue(storage.save(["lectureId": "first", "settings": NSNull()]))
+        XCTAssertTrue(storage.save(["lectureId": "second", "settings": settings]))
     }
 
     private func seedCourseAndLecture(_ store: KeyleafSQLiteStore) throws {

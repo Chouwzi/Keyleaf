@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
 import {
   filterPrivateNotesForExport, parsePrivateNoteSettings, persistPrivateNoteDeltas,
-  privateBlockIds, redactNoteText, reviewNotePrivacy, setPrivateNote,
+  persistPrivateNoteLineage, privateBlockIds, redactNoteText, reviewNotePrivacy, setPrivateNote,
 } from './notePrivacy';
 
 const block = (id: string, contentMd: string, supersededBy: string | null = null): NoteBlock => ({
@@ -94,6 +94,73 @@ it('restores native privacy choices in a new window and waits for a successful u
     expect(filterPrivateNotesForExport('lecture', notes)).toEqual([]);
     await setPrivateNote('lecture', 'private', false);
     expect(filterPrivateNotesForExport('lecture', notes)).toEqual(notes);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['false', 'rejection'])('rolls back a native mark after %s and allows retry', async (failure) => {
+  const snapshots = new Map([['lecture', '{"marked":["other"],"publicIds":["first"]}']]);
+  const save = vi.fn(async (_lectureId: string, _settings: string | null) => true);
+  let finish!: () => void;
+  save.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = () => failure === 'false' ? resolve(false) : reject(new Error('Write failed'));
+  }));
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal('window', { dispatchEvent, __KEYLEAF_NOTE_PRIVACY__: { snapshots, save } });
+  const first = block('first', 'Keep this in the session');
+  const other = block('other', 'Another private note');
+  try {
+    const result = expect(setPrivateNote('lecture', first.id, true)).rejects.toThrow();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(filterPrivateNotesForExport('lecture', [first, other])).toEqual([]);
+    expect(parsePrivateNoteSettings(snapshots.get('lecture')!).publicIds).toEqual(new Set([first.id]));
+    finish();
+    await result;
+    expect(filterPrivateNotesForExport('lecture', [first, other])).toEqual([first]);
+    expect(dispatchEvent.mock.calls.map(([event]) => event.type)).toEqual([
+      'keyleaf-private-notes-changed', 'keyleaf-private-notes-changed',
+    ]);
+    await setPrivateNote('lecture', first.id, true);
+    expect(filterPrivateNotesForExport('lecture', [first, other])).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps concurrent replacements private and persists them after the native unmark', async () => {
+  const snapshots = new Map([['lecture', '{"marked":["first"],"publicIds":[]}']]);
+  const saved = new Map(snapshots);
+  let finishUnmark!: () => void;
+  let finishLineage!: () => void;
+  const save = vi.fn((_lectureId: string, snapshot: string) => new Promise<boolean>((resolve) => {
+    const finish = () => { saved.set('lecture', snapshot); resolve(true); };
+    if (save.mock.calls.length === 1) finishUnmark = finish;
+    else finishLineage = finish;
+  }));
+  const makeWindow = (cached: Map<string, string>) => ({
+    dispatchEvent: vi.fn(), __KEYLEAF_NOTE_PRIVACY__: { snapshots: cached, save },
+  });
+  vi.stubGlobal('window', makeWindow(snapshots));
+  const first = block('first', 'Original note');
+  const second = block('second', 'First replacement');
+  const third = block('third', 'Final replacement');
+  try {
+    const unmark = setPrivateNote('lecture', first.id, false);
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    persistPrivateNoteLineage('lecture', [block(first.id, '', second.id), block(second.id, '', third.id)]);
+    expect(filterPrivateNotesForExport('lecture', [first, second, third])).toEqual([]);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    finishUnmark();
+    await unmark;
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(filterPrivateNotesForExport('lecture', [first, second, third])).toEqual([first]);
+    finishLineage();
+    await vi.waitFor(() => expect(snapshots.get('lecture')).toBe(saved.get('lecture')));
+    vi.stubGlobal('window', makeWindow(new Map(saved)));
+    expect(filterPrivateNotesForExport('lecture', [first, second, third])).toEqual([first]);
+    expect(parsePrivateNoteSettings(saved.get('lecture')!).marked).toEqual(new Set([second.id, third.id]));
   } finally {
     vi.unstubAllGlobals();
   }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import type { NoteBlock } from '../bridge-client/types';
+import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { PrivateBlockIds } from '../living-editor/privateBlockIds';
 import {
   parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, setPrivateNote,
@@ -10,19 +10,21 @@ import './notePrivacy.css';
 const unreadable = Symbol('unreadable');
 const noPrivateNotes = { ids: new Set<string>(), unavailable: false };
 
+function subscribeToPrivacyChanges(notify: () => void, includesKey: (key: string) => boolean) {
+  const onStorage = (event: StorageEvent) => {
+    if (!event.key || includesKey(event.key)) notify();
+  };
+  window.addEventListener('storage', onStorage);
+  window.addEventListener(PRIVATE_NOTES_CHANGED, notify);
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener(PRIVATE_NOTES_CHANGED, notify);
+  };
+}
+
 export function usePrivateNotes(lectureId: string | null | undefined, blocks: readonly NoteBlock[]) {
   const snapshot = useSyncExternalStore(
-    useCallback((notify) => {
-      const onStorage = (event: StorageEvent) => {
-        if (!event.key || lectureId && event.key === privateNoteKey(lectureId)) notify();
-      };
-      window.addEventListener('storage', onStorage);
-      window.addEventListener(PRIVATE_NOTES_CHANGED, notify);
-      return () => {
-        window.removeEventListener('storage', onStorage);
-        window.removeEventListener(PRIVATE_NOTES_CHANGED, notify);
-      };
-    }, [lectureId]),
+    useCallback((notify) => subscribeToPrivacyChanges(notify, (key) => Boolean(lectureId && key === privateNoteKey(lectureId))), [lectureId]),
     () => {
       try { return readPrivateNoteSnapshot(lectureId); } catch { return unreadable; }
     },
@@ -40,6 +42,35 @@ export function usePrivateNotes(lectureId: string | null | undefined, blocks: re
     if (!settings.marked.size) return noPrivateNotes;
     return { ids: privateBlockIds(blocks, settings.marked, settings.publicIds), unavailable: false };
   }, [blocks, settings]);
+}
+
+export function usePublicSearchHits(hits: readonly SearchHit[], activeBlocks: readonly NoteBlock[]) {
+  const activeLectureId = activeBlocks[0]?.lectureId;
+  const { ids: activePrivateIds } = usePrivateNotes(activeLectureId, activeBlocks);
+  const lectureIds = useMemo(() => [...new Set(hits.map(({ lectureId }) => lectureId))], [hits]);
+  const snapshot = useSyncExternalStore(
+    useCallback((notify) => {
+      const keys = new Set(lectureIds.map(privateNoteKey));
+      return subscribeToPrivacyChanges(notify, (key) => keys.has(key));
+    }, [lectureIds]),
+    () => JSON.stringify(lectureIds.map((lectureId) => {
+      try {
+        return [...parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId)).marked];
+      } catch {
+        return null;
+      }
+    })),
+    () => '[]',
+  );
+  const publicHits = useMemo(() => {
+    const marked = JSON.parse(snapshot) as (string[] | null)[];
+    const privacyByLecture = new Map(lectureIds.map((id, index) => [id, marked[index] && new Set(marked[index])]));
+    return hits.filter(({ lectureId, blockId }) => {
+      const ids = privacyByLecture.get(lectureId);
+      return ids && !ids.has(blockId) && !(lectureId === activeLectureId && activePrivateIds.has(blockId));
+    });
+  }, [hits, lectureIds, snapshot, activeLectureId, activePrivateIds]);
+  return { publicHits, activePrivateIds };
 }
 
 export function NotePrivacyControls({ lectureId, blocks, children }: {

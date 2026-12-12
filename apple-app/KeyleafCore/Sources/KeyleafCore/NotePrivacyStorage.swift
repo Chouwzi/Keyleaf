@@ -4,6 +4,9 @@ import Foundation
 public struct NotePrivacyStorage {
     public static let handlerName = "keyleafNotePrivacy"
     private static let defaultsKey = "keyleaf.privateNotes.v1"
+    private static let maxLectureIDBytes = 1_024
+    private static let maxBlockIDs = 16_384
+    private static let maxSnapshotBytes = HostLinkRouter.maxInboundFrameBytes
     private let defaults: UserDefaults
 
     public init(defaults: UserDefaults = .standard) {
@@ -47,9 +50,18 @@ public struct NotePrivacyStorage {
             snapshots.removeValue(forKey: lectureId)
         } else {
             guard let raw = value as? String,
+                  lectureId.utf8.count <= Self.maxLectureIDBytes,
+                  raw.utf8.count <= Self.maxSnapshotBytes,
                   let settings = try? JSONDecoder().decode(Settings.self, from: Data(raw.utf8)),
+                  settings.marked.count + settings.publicIds.count <= Self.maxBlockIDs,
                   Set(settings.marked).isDisjoint(with: settings.publicIds),
                   let encoded = try? JSONEncoder().encode(settings) else { return false }
+            let otherSnapshotsBytes = snapshots.reduce(0) { size, entry in
+                entry.key == lectureId ? size : size + entry.key.utf8.count + entry.value.utf8.count
+            }
+            let previousBytes = snapshots[lectureId]?.utf8.count ?? 0
+            guard otherSnapshotsBytes + lectureId.utf8.count + encoded.count <= Self.maxSnapshotBytes
+                    || (previousBytes > 0 && encoded.count <= previousBytes) else { return false }
             snapshots[lectureId] = String(decoding: encoded, as: UTF8.self)
         }
         defaults.set(snapshots, forKey: Self.defaultsKey)

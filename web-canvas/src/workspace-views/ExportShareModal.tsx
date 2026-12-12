@@ -8,7 +8,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { hasAndroidHostLink } from '../bridge-client/androidHostLink';
 import type { Course, ExportMode, Lecture, NoteBlock } from '../bridge-client/types';
+import { hasWebKitHostLink } from '../bridge-client/webkitHostLink';
 import {
   DEFAULT_EXPORT_OPTIONS,
   formatExportTimestampMs,
@@ -192,6 +194,8 @@ export function ExportShareModal({
   const lectureTitleReview = useMemo(() => redactNoteText(lectureTitle), [lectureTitle]);
   const courseTitleReview = useMemo(() => redactNoteText(courseTitle), [courseTitle]);
   const protectedExport = privacy.privateCount > 0 || masked || unavailable;
+  const copyOnly = protectedExport && typeof window !== 'undefined'
+    && (hasAndroidHostLink(window) || hasWebKitHostLink(window));
   const hasSavedAudio = sourceHasAudio && !protectedExport;
   const lecture = useMemo(() => masked && sourceLecture
     ? { ...sourceLecture, title: lectureTitleReview.text } : sourceLecture, [masked, sourceLecture, lectureTitleReview]);
@@ -629,6 +633,7 @@ export function ExportShareModal({
   ) : null;
 
   const exportPrimaryAction = () => {
+    if (copyOnly) return null;
     const mobileClass = isCompact ? 'w-full' : undefined;
     const mobilePillClass = isCompact
       ? 'h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold'
@@ -865,6 +870,9 @@ export function ExportShareModal({
           }
         >
           <div className="mb-4">
+            {copyOnly && <p className="text-sm text-[var(--text-secondary)]">
+              Use Copy Notes to export filtered notes on this device.
+            </p>}
             <ExportPrivacyCheck
               privateCount={privacy.privateCount}
               phones={privacy.phones + lectureTitleReview.phones + courseTitleReview.phones}
