@@ -594,7 +594,13 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(quickMarkControls?.classList.contains('ml-auto')).toBe(true);
     expect(quickMarkControls?.classList.contains('border')).toBe(false);
     expect(quickMarkControls?.classList.contains('rounded-full')).toBe(false);
-    expect(quickMarkControls?.querySelector('[aria-label="Add quick mark"]')).not.toBeNull();
+    const quickMarkTrigger = quickMarkControls?.querySelector(
+      '[aria-label="Add quick mark"]',
+    ) as HTMLButtonElement | null;
+    expect(quickMarkTrigger).not.toBeNull();
+    expect(quickMarkTrigger?.className).toContain('bg-[var(--bg-dock)]');
+    expect(quickMarkTrigger?.className).toContain('backdrop-blur-lg');
+    expect(quickMarkTrigger?.style.boxShadow).toBe('var(--shadow-float)');
     expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
     act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
     const keyPointButton = Array.from(document.body.querySelectorAll('button'))
@@ -606,5 +612,23 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
       .toBe('key-point');
     expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '1', code: 'Digit1', repeat: true })))
       .toBeNull();
+
+    const input = document.createElement('input');
+    const inputEvent = new KeyboardEvent('keydown', {
+      altKey: true,
+      key: '!',
+      code: 'Digit1',
+      bubbles: true,
+    });
+    input.dispatchEvent(inputEvent);
+    expect(quickMarkForShortcut(inputEvent)).toBeNull();
+
+    const composingEvent = new KeyboardEvent('keydown', {
+      altKey: true,
+      key: '!',
+      code: 'Digit1',
+    });
+    Object.defineProperty(composingEvent, 'isComposing', { value: true });
+    expect(quickMarkForShortcut(composingEvent)).toBeNull();
   });
 });
