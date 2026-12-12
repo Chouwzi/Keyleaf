@@ -2694,6 +2694,18 @@ public struct SearchPayload: Sendable, Equatable, Codable {
     }
 }
 
+public struct SearchTasksPayload: Sendable, Equatable, Codable {
+    public init() {}
+
+    public init(from decoder: any Decoder) throws {
+        try rejectUnknownKeys(in: decoder, allowed: [], context: "SearchTasksPayload")
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        _ = encoder.container(keyedBy: AnyCodingKey.self)
+    }
+}
+
 public struct ExportMarkdownPayload: Sendable, Equatable, Codable {
     public let lectureId: String
     public let mode: ExportMode
@@ -3002,6 +3014,7 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
     case notebookCreateBlock(CreateBlockPayload)
     case notebookDeleteBlock(DeleteBlockPayload)
     case notebookSearch(SearchPayload)
+    case notebookSearchTasks(SearchTasksPayload)
     case notebookExportMarkdown(ExportMarkdownPayload)
     case notebookSaveAnchor(SaveAnchorPayload)
     case notebookRunAssistant(RunAssistantPayload)
@@ -3027,7 +3040,7 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
         switch self {
         case .notebookReady, .notebookSelectCourse, .notebookSaveCourse, .notebookDeleteCourse,
              .notebookSelectLecture, .notebookDeleteLecture, .notebookEditBlock, .notebookCreateBlock,
-             .notebookDeleteBlock, .notebookSearch, .notebookExportMarkdown, .notebookSaveAnchor,
+             .notebookDeleteBlock, .notebookSearch, .notebookSearchTasks, .notebookExportMarkdown, .notebookSaveAnchor,
              .notebookRunAssistant:
             return .notebook
         case .captureStart, .capturePause, .captureResume, .captureStop,
@@ -3052,6 +3065,7 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
         case .notebookCreateBlock: return "notebook.createBlock"
         case .notebookDeleteBlock: return "notebook.deleteBlock"
         case .notebookSearch: return "notebook.search"
+        case .notebookSearchTasks: return "notebook.searchTasks"
         case .notebookExportMarkdown: return "notebook.exportMarkdown"
         case .notebookSaveAnchor: return "notebook.saveAnchor"
         case .notebookRunAssistant: return "notebook.runAssistant"
@@ -3074,7 +3088,7 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
 
     public func validate() throws {
         switch self {
-        case .notebookReady, .notebookSearch, .captureRequestPermissions,
+        case .notebookReady, .notebookSearch, .notebookSearchTasks, .captureRequestPermissions,
              .playbackTogglePlayPause, .vaultSetTheme, .vaultReset:
             return
         case .notebookSelectCourse(let p), .notebookDeleteCourse(let p):
@@ -3180,6 +3194,8 @@ public struct IntentRequest: Sendable, Equatable, Codable, CustomStringConvertib
             decodedOp = .notebookDeleteBlock(try c.decode(DeleteBlockPayload.self, forKey: .payload))
         case (.notebook, "notebook.search"):
             decodedOp = .notebookSearch(try c.decode(SearchPayload.self, forKey: .payload))
+        case (.notebook, "notebook.searchTasks"):
+            decodedOp = .notebookSearchTasks(try c.decode(SearchTasksPayload.self, forKey: .payload))
         case (.notebook, "notebook.exportMarkdown"):
             decodedOp = .notebookExportMarkdown(try c.decode(ExportMarkdownPayload.self, forKey: .payload))
         case (.notebook, "notebook.saveAnchor"):
@@ -3241,6 +3257,7 @@ public struct IntentRequest: Sendable, Equatable, Codable, CustomStringConvertib
         case .notebookCreateBlock(let p): try c.encode(p, forKey: .payload)
         case .notebookDeleteBlock(let p): try c.encode(p, forKey: .payload)
         case .notebookSearch(let p): try c.encode(p, forKey: .payload)
+        case .notebookSearchTasks(let p): try c.encode(p, forKey: .payload)
         case .notebookExportMarkdown(let p): try c.encode(p, forKey: .payload)
         case .notebookSaveAnchor(let p): try c.encode(p, forKey: .payload)
         case .notebookRunAssistant(let p): try c.encode(p, forKey: .payload)

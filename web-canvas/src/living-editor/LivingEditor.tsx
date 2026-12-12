@@ -1,7 +1,7 @@
 import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { EditorContent, useEditor } from '@tiptap/react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import type { AppTheme, BlockDelta, BlockType, NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
@@ -38,9 +38,52 @@ import {
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
 import type { LivingEditorProps } from './types';
+import { placeSlashMenu, type RectEdges, type SlashMenuPlacement } from './slashMenuPlacement';
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
 const DEFERRED_COMPOSITION_FLUSH_RETRIES = 20;
+
+type SlashMenuContext = Readonly<{
+  anchorPos: number;
+  afterBlockId: string | null;
+  emptyTriggerPos: number | null;
+}>;
+
+function resolveSlashMenuContext(doc: ProseMirrorNode, position: number): SlashMenuContext {
+  const anchorPos = Math.max(0, Math.min(position, doc.content.size));
+  const resolved = doc.resolve(anchorPos);
+  const currentIndex = Math.min(resolved.index(0), Math.max(0, doc.childCount - 1));
+  const currentNode = doc.childCount > 0 ? doc.child(currentIndex) : null;
+  const currentId = currentNode?.attrs.blockId;
+  let afterBlockId = currentId ? String(currentId) : null;
+  for (let index = currentIndex - 1; !afterBlockId && index >= 0; index -= 1) {
+    const candidate = doc.child(index).attrs.blockId;
+    if (candidate) afterBlockId = String(candidate);
+  }
+  const emptyTriggerPos = resolved.depth > 0 && currentNode?.type.name === 'paragraph' &&
+    currentNode.content.size === 0 && !currentNode.attrs.blockId
+    ? anchorPos
+    : null;
+
+  return { anchorPos, afterBlockId, emptyTriggerPos };
+}
+
+function removeEmptySlashTrigger(editor: Editor, context: SlashMenuContext): void {
+  if (context.emptyTriggerPos === null || editor.isDestroyed) return;
+  const doc = editor.state.doc;
+  const position = Math.min(context.emptyTriggerPos, doc.content.size);
+  const resolved = doc.resolve(position);
+  if (resolved.depth === 0) return;
+  const node = resolved.node(1);
+  if (node.type.name !== 'paragraph' || node.content.size !== 0 || node.attrs.blockId) return;
+  if (doc.childCount <= 1) return;
+
+  editor.view.dispatch(
+    editor.state.tr
+      .delete(resolved.before(1), resolved.after(1))
+      .setMeta('addToHistory', false),
+  );
+}
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
   return `${lectureId ?? ''}:${blocks
@@ -241,17 +284,38 @@ export function LivingEditor({
   onAnchorRestored,
   onSeekAudio,
   onEditBlock,
+  onCreateBlock,
   onLockBlock,
   onSaveAnchor,
   onPatchConsumed,
   onVisualBlocksChange,
 }: LivingEditorProps) {
+  const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const proseHostRef = useRef<HTMLDivElement | null>(null);
   const diffEngineRef = useRef<DiffEngine | null>(null);
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);
 
   const [isPinned, setIsPinned] = useState(true);
+  const [slashMenuOpen, setSlashMenuOpen] = useState(false);
+  const slashMenuOpenRef = useRef(false);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
+  const slashMenuFirstItemRef = useRef<HTMLButtonElement | null>(null);
+  const slashMenuContextRef = useRef<SlashMenuContext | null>(null);
+  const [slashMenuActiveIndex, setSlashMenuActiveIndex] = useState(0);
+  const [slashMenuPlacement, setSlashMenuPlacement] = useState<SlashMenuPlacement>({
+    left: 16,
+    top: 64,
+    maxHeight: 320,
+    side: 'below',
+  });
+  const setSlashMenuVisible = useCallback((open: boolean) => {
+    slashMenuOpenRef.current = open;
+    if (!open) slashMenuContextRef.current = null;
+    setSlashMenuOpen(open);
+  }, []);
+  const canCreateBlockRef = useRef(false);
+  canCreateBlockRef.current = Boolean(lectureId && onCreateBlock);
   const lectureIdRef = useRef(lectureId);
   lectureIdRef.current = lectureId;
 
@@ -351,6 +415,25 @@ export function LivingEditor({
 
   const editor = useEditor({
     editable: mode === 'edit',
+    editorProps: {
+      handleKeyDown: (view, event) => {
+        if (!view.editable) return false;
+        if (event.key === '/' && !event.isComposing && canCreateBlockRef.current &&
+          view.state.selection.empty && view.state.selection.$from.parent.textContent.length === 0) {
+          slashMenuContextRef.current = resolveSlashMenuContext(
+            view.state.doc,
+            view.state.selection.from,
+          );
+          setSlashMenuVisible(true);
+          event.preventDefault();
+          return true;
+        } else if (slashMenuOpenRef.current && event.key === 'Escape') {
+          setSlashMenuVisible(false);
+          return true;
+        }
+        return false;
+      },
+    },
     content: noteBlocksToDoc(blocks),
     extensions: buildLivingEditorExtensions({
       onSeekAudio: (ms) => {
@@ -381,6 +464,106 @@ export function LivingEditor({
 
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
+
+  useEffect(() => setSlashMenuVisible(false), [lectureId, mode, setSlashMenuVisible]);
+
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    setSlashMenuActiveIndex(0);
+    slashMenuFirstItemRef.current?.focus();
+  }, [slashMenuOpen]);
+
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSlashMenuVisible(false);
+      editor?.commands.focus();
+    };
+    document.addEventListener('keydown', handleEscape, true);
+    return () => document.removeEventListener('keydown', handleEscape, true);
+  }, [editor, slashMenuOpen, setSlashMenuVisible]);
+
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const handleOutsidePointer = (event: PointerEvent) => {
+      if (!slashMenuRef.current?.contains(event.target as Node)) setSlashMenuVisible(false);
+    };
+    document.addEventListener('pointerdown', handleOutsidePointer, true);
+    return () => document.removeEventListener('pointerdown', handleOutsidePointer, true);
+  }, [slashMenuOpen, setSlashMenuVisible]);
+
+  useLayoutEffect(() => {
+    if (!slashMenuOpen || !editor || editor.isDestroyed) return;
+    const frame = editorFrameRef.current;
+    const menu = slashMenuRef.current;
+    const context = slashMenuContextRef.current;
+    if (!frame || !menu || !context) return;
+    const viewport = window.visualViewport;
+
+    const updatePlacement = () => {
+      if (editor.isDestroyed) return;
+      const position = Math.min(context.anchorPos, editor.state.doc.content.size);
+      let anchor: RectEdges;
+      try {
+        anchor = editor.view.coordsAtPos(position);
+      } catch {
+        return;
+      }
+      const frameRect = frame.getBoundingClientRect();
+      const width = viewport?.width ?? window.innerWidth;
+      menu.style.maxWidth = `${Math.max(0, width - 24)}px`;
+      const menuRect = menu.getBoundingClientRect();
+      const placement = placeSlashMenu(
+        anchor,
+        frameRect,
+        { width: menuRect.width, height: Math.max(menu.scrollHeight, menuRect.height) },
+        {
+          width,
+          height: viewport?.height ?? window.innerHeight,
+          left: viewport?.offsetLeft,
+          top: viewport?.offsetTop,
+        },
+      );
+      setSlashMenuPlacement(placement);
+    };
+    updatePlacement();
+
+    let frameId: number | null = null;
+    const schedulePlacement = () => {
+      if (frameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        frameId = requestAnimationFrame(() => {
+          frameId = null;
+          updatePlacement();
+        });
+      } else {
+        updatePlacement();
+      }
+    };
+    window.addEventListener('resize', schedulePlacement);
+    window.addEventListener('scroll', schedulePlacement, true);
+    viewport?.addEventListener('resize', schedulePlacement);
+    viewport?.addEventListener('scroll', schedulePlacement);
+    const resizeObserver = typeof ResizeObserver === 'undefined'
+      ? null
+      : new ResizeObserver(schedulePlacement);
+    resizeObserver?.observe(menu);
+    return () => {
+      window.removeEventListener('resize', schedulePlacement);
+      window.removeEventListener('scroll', schedulePlacement, true);
+      viewport?.removeEventListener('resize', schedulePlacement);
+      viewport?.removeEventListener('scroll', schedulePlacement);
+      resizeObserver?.disconnect();
+      if (frameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+      }
+    };
+  }, [editor, slashMenuOpen]);
 
   // Track active Vietnamese Telex/VNI IME composition window and flush deferred AI patches right after compositionend
   useEffect(() => {
@@ -1183,7 +1366,78 @@ export function LivingEditor({
   }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div ref={editorFrameRef} className="relative flex min-h-0 flex-1 flex-col">
+      {slashMenuOpen && editor?.isEditable ? (
+        <div
+          ref={slashMenuRef}
+          role="menu"
+          aria-label="Insert block"
+          tabIndex={-1}
+          data-side={slashMenuPlacement.side}
+          onBlurCapture={(event) => {
+            const next = event.relatedTarget;
+            if (next instanceof Node && !event.currentTarget.contains(next)) {
+              setSlashMenuVisible(false);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Tab') {
+              setSlashMenuVisible(false);
+              return;
+            }
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+            const current = items.indexOf(document.activeElement as HTMLButtonElement);
+            const next = current < 0
+              ? (event.key === 'ArrowUp' ? items.length - 1 : 0)
+              : event.key === 'ArrowDown'
+                ? (current + 1) % items.length
+                : (current - 1 + items.length) % items.length;
+            setSlashMenuActiveIndex(next);
+            items[next]?.focus();
+          }}
+          className="absolute z-50 grid w-64 max-w-[calc(100vw-24px)] gap-1 overflow-y-auto rounded-xl border p-2 shadow-lg"
+          style={{
+            left: slashMenuPlacement.left,
+            top: slashMenuPlacement.top,
+            maxHeight: slashMenuPlacement.maxHeight,
+            background: 'var(--bg-rail)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          {[
+            { label: 'Heading', type: 'h2' as const, contentMd: 'Heading' },
+            { label: 'Highlight box', type: 'callout' as const, contentMd: 'Note', calloutKind: 'note' as const },
+            { label: 'Table', type: 'paragraph' as const, contentMd: '| Column | Column |\n| --- | --- |\n|  |  |' },
+            { label: 'Formula', type: 'math' as const, contentMd: 'E = mc^2' },
+            { label: 'Code', type: 'code' as const, contentMd: '', codeLang: 'plaintext' },
+            { label: 'Chart', type: 'code' as const, contentMd: '{"chartType":"bar","labels":["A","B"],"series":[{"name":"Series 1","values":[1,2]}]}', codeLang: 'chart' },
+            { label: 'Task', type: 'paragraph' as const, contentMd: '- [ ] Task — Owner: [name] — Due: [date]' },
+          ].map(({ label, ...input }, index) => <button
+            key={label}
+            ref={index === 0 ? slashMenuFirstItemRef : undefined}
+            type="button"
+            role="menuitem"
+            tabIndex={index === slashMenuActiveIndex ? 0 : -1}
+            className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (!lectureId || !onCreateBlock) return;
+              const context = slashMenuContextRef.current ??
+                resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+              removeEmptySlashTrigger(editor, context);
+              onCreateBlock({
+                lectureId,
+                afterBlockId: context.afterBlockId,
+                ...input,
+              });
+              setSlashMenuVisible(false);
+              editor.commands.focus();
+            }}
+          >{label}</button>)}
+        </div>
+      ) : null}
       {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">

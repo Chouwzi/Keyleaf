@@ -421,6 +421,8 @@ class InMemoryNotebookRepository : NotebookRepository {
         return hits
     }
 
+    override suspend fun searchTaskBlocks(): List<SearchHit> = emptyList()
+
     override suspend fun exportLectureMarkdown(lectureId: String): String {
         val snap = getLectureSnapshot(lectureId)
         return "# ${snap.lecture.title}\n\n" + snap.blocks.joinToString("\n\n") { it.contentMd }

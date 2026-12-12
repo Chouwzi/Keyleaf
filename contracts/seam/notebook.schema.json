@@ -560,6 +560,18 @@
             "frame": { "const": "intent_req" },
             "intentId": { "type": "string", "minLength": 1 },
             "domain": { "const": "notebook" },
+            "op": { "const": "notebook.searchTasks" },
+            "payload": { "type": "object", "additionalProperties": false }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
             "op": { "const": "notebook.exportMarkdown" },
             "payload": {
               "type": "object",

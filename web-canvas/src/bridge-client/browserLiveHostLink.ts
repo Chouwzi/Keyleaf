@@ -612,6 +612,11 @@ export class BrowserLiveHostLink implements HostLink {
         return;
       }
 
+      case 'notebook.searchTasks': {
+        this.replyOk(frame.intentId, { hits: this.store.searchTasks() });
+        return;
+      }
+
       case 'notebook.exportMarkdown':
         this.handleExportMarkdown(frame);
         return;
