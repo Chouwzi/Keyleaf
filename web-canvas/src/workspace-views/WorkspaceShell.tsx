@@ -1479,7 +1479,7 @@ function WorkspaceShellInner() {
     activeLecture &&
       !showListeningEmpty &&
       capture.state.captureState !== 'FINALIZING' &&
-      (pendingCaptureOp === null || pendingCaptureOp === 'resume') &&
+      pendingCaptureOp === null &&
       (activeLecture.status === 'COMPLETED' ||
         activeLecture.status === 'PAUSED' ||
         isActiveLectureCapturing),
@@ -2017,9 +2017,6 @@ function WorkspaceShellInner() {
                         mode={canEditActiveLectureNotes ? editorMode : 'live'}
                         theme={vault.state.theme}
                         activePlaybackMs={null}
-                        isCapturing={
-                          isCapturing && capture.state.lectureId === doc.state.activeLectureId
-                        }
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}

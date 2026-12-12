@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
 import { escapeMarkdownText } from '../shared/markdownText';
 import { LivingEditor } from './LivingEditor';
+import { BlockEditSyncController } from './sync/useBlockEditSync';
 import {
   createLivingEditor,
   deleteBlockFromEditor,
@@ -43,7 +44,7 @@ function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
 
 function renderCaptureEditor(
   mode: EditorMode,
-  isCapturing: boolean,
+  _isCapturing: boolean,
   hydrateGeneration: number,
   blocks: NoteBlock[],
   onEditBlock: NonNullable<LivingEditorProps['onEditBlock']>,
@@ -62,7 +63,6 @@ function renderCaptureEditor(
         theme="light"
         activePlaybackMs={null}
         highlightedBlockId={null}
-        isCapturing={isCapturing}
         onSeekAudio={vi.fn()}
         onEditBlock={onEditBlock}
         onLockBlock={onLockBlock}
@@ -113,6 +113,42 @@ afterEach(() => {
 });
 
 describe('LivingEditor diff preservation, replace positioning, composing guard, and NodeView a11y', () => {
+  it('uses the current block type and language when a NodeView omits edit metadata', () => {
+    const block = makeBlock({
+      id: 'nodeview-edit-fallback',
+      type: 'code',
+      codeLang: 'cpp',
+      contentMd: 'int original = 1;',
+    });
+    const onEditBlock = vi.fn();
+    const editor = createLivingEditor({
+      element: document.createElement('div'),
+      blocks: [block],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    const controller = new BlockEditSyncController({
+      getLectureId: () => 'lec_1',
+      getHydratedLectureId: () => 'lec_1',
+      getMode: () => 'edit',
+      getOnEditBlock: () => onEditBlock,
+    });
+
+    controller.handleNodeViewEdit(editor, {
+      blockId: block.id,
+      contentMd: 'int updated = 2;',
+    });
+
+    expect(onEditBlock).toHaveBeenCalledWith({
+      lectureId: 'lec_1',
+      blockId: block.id,
+      type: 'code',
+      contentMd: 'int updated = 2;',
+      codeLang: 'cpp',
+    });
+    editor.destroy();
+  });
+
   beforeEach(() => {
     vi.useFakeTimers();
     Element.prototype.animate = vi.fn(() => {

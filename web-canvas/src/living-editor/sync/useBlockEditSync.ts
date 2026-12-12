@@ -395,26 +395,25 @@ export class BlockEditSyncController {
     if (!targetLectureId) return;
     if (this.deps.getHydratedLectureId() !== targetLectureId) return;
     if (this.retractingIds.has(input.blockId)) return;
-    if (!ed || ed.isDestroyed || findBlockRange(ed.state.doc, input.blockId) === null) return;
+    if (!ed || ed.isDestroyed) return;
+    const range = findBlockRange(ed.state.doc, input.blockId);
+    if (!range) return;
     this.cancelPendingForBlock(input.blockId);
     this.deps.getOnLockBlock?.()?.(targetLectureId, input.blockId);
     this.lockBlockNode(ed, input.blockId);
-    const payload = {
+    const extracted = extractBlockContentMd(range.node);
+    const payload: BlockEditPayload = {
       lectureId: targetLectureId,
-      ...input,
+      blockId: input.blockId,
+      type: input.type ?? extracted.type,
+      contentMd: input.contentMd,
+      codeLang: input.codeLang === undefined ? extracted.codeLang : input.codeLang,
     };
-    const range = findBlockRange(ed.state.doc, input.blockId);
     this.pendingLocalEdits.set(input.blockId, {
-      payload: {
-        lectureId: targetLectureId,
-        blockId: input.blockId,
-        type: input.type ?? range!.node.attrs.type,
-        contentMd: input.contentMd,
-        codeLang: input.codeLang ?? null,
-      },
+      payload,
       baseRevision:
         this.deps.getHostBlockRevision?.(targetLectureId, input.blockId) ??
-        (Number(range?.node.attrs.revision) || 0),
+        (Number(range.node.attrs.revision) || 0),
     });
     this.deps.getOnEditBlock()?.(payload);
   }

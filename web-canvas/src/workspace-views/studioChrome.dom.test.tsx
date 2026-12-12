@@ -432,7 +432,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     root = null;
     host = null;
 
-    const mobile = mount(
+    mount(
       <MobileStudioControlsSheet
         open={true}
         theme="light"
@@ -448,7 +448,26 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
       />,
     );
 
-    expect(mobile.querySelector('[data-testid="mobile-edit-toggle"]')).toBeNull();
+    expect(document.body.querySelector('[role="radiogroup"][aria-label="Note mode"]')).toBeNull();
+
+    act(() => {
+      root!.render(
+        <MobileStudioControlsSheet
+          open={true}
+          theme="light"
+          activeCourse={SAMPLE_COURSES[0]!}
+          activeLecture={SAMPLE_LECTURE}
+          isCapturing={true}
+          canEditNotes={true}
+          editorMode="live"
+          onClose={vi.fn()}
+          onChangeEditorMode={vi.fn()}
+          onSetTheme={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    expect(document.body.querySelector('[role="radiogroup"][aria-label="Note mode"]')).not.toBeNull();
   });
 
   it('DesktopStudioRail wraps FluidSoundVisualizer inside FluidDropletOrb, supports externalTab & emptyMode, and auto-submits queuedQuestion', async () => {
