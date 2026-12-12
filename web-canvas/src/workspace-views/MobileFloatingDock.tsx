@@ -222,7 +222,7 @@ export function MobileFloatingDock({
     <div className="kl-floating-dock-shell pointer-events-none">
       {isCapturing && onQuickMark ? (
         <div data-testid="mobile-quick-mark-controls" className="pointer-events-auto mb-2 ml-auto mr-2 flex w-fit items-center">
-          <QuickMarkBar compact onMark={onQuickMark} />
+          <QuickMarkBar onMark={onQuickMark} />
         </div>
       ) : null}
       <nav
