@@ -52,6 +52,9 @@ describe('study recap — hidden trigger turns a tutor turn into a recap build',
   it('keeps the course glossary visible inside the recap request', () => {
     const { messages } = buildTutorRequest({ ...baseContext, question: STUDY_RECAP_QUESTION });
     const system = messages[0]!.content;
-    expect(system).toContain('đạo hàm, tích phân, giá trị riêng');
+    // The glossary reaches the model as a JSON term list, one entry per term.
+    for (const term of ['đạo hàm', 'tích phân', 'giá trị riêng']) {
+      expect(system).toContain(term);
+    }
   });
 });
