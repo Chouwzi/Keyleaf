@@ -148,6 +148,14 @@ class LivePatchAndCasTest {
             )
             val b3Id = b3Res.idMappings.getValue("t3")
 
+            val projectionBlocks = repo.getLectureSnapshot(lec.id, includeReplacementHistory = true)
+                .blocks.associateBy { it.id }
+            assertEquals(b2Id, projectionBlocks.getValue(b1Id).supersededBy)
+            assertEquals(b3Id, projectionBlocks.getValue(b2Id).supersededBy)
+            assertEquals("", projectionBlocks.getValue(b1Id).contentMd)
+            assertEquals("", projectionBlocks.getValue(b2Id).contentMd)
+            assertEquals("v3", projectionBlocks.getValue(b3Id).contentMd)
+
             // Targeting b1 should follow b1 -> b2 -> b3
             val followRes = repo.commitLivePatchBatch(
                 lec.id,

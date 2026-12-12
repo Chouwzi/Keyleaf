@@ -634,18 +634,36 @@ impl StorageSyncEngine {
     // ========================================================================
 
     pub fn list_blocks(&self, lecture_id: &str) -> Result<Vec<NoteBlock>, StorageError> {
+        self.read_blocks(lecture_id, false)
+    }
+
+    pub fn list_blocks_with_replacement_history(
+        &self,
+        lecture_id: &str,
+    ) -> Result<Vec<NoteBlock>, StorageError> {
+        self.read_blocks(lecture_id, true)
+    }
+
+    fn read_blocks(
+        &self,
+        lecture_id: &str,
+        include_replacement_history: bool,
+    ) -> Result<Vec<NoteBlock>, StorageError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT
-                id, lecture_id, sort_key, block_type, content_md, code_lang,
+                id, lecture_id, sort_key, block_type,
+                CASE WHEN status = 'retracted' THEN '' ELSE content_md END AS content_md,
+                code_lang,
                 callout_kind, audio_start_ms, audio_end_ms, status, superseded_by,
                 revision, updated_at
             FROM note_blocks
-            WHERE lecture_id = ?1 AND status != 'retracted'
+            WHERE lecture_id = ?1
+              AND (status != 'retracted' OR (?2 AND superseded_by IS NOT NULL))
             ORDER BY sort_key ASC, id ASC
             "#,
         )?;
-        let rows = stmt.query_map(params![lecture_id], map_block_row)?;
+        let rows = stmt.query_map(params![lecture_id, include_replacement_history], map_block_row)?;
         let mut blocks = Vec::new();
         for row in rows {
             blocks.push(row?);
@@ -1683,6 +1701,32 @@ mod tests {
         assert_eq!(blocks[1].id, "b_draft");
         assert_eq!(blocks[1].content_md, "Refined AI draft");
         assert_eq!(blocks[1].status, BlockStatus::Stable);
+
+        let replacement = NoteBlock {
+            id: "b_new".to_string(),
+            content_md: "Replacement".to_string(),
+            revision: 3,
+            ..blocks[1].clone()
+        };
+        engine
+            .reconcile_remote(
+                "l_1",
+                &[BlockDelta::Replace {
+                    retracted_block_id: "b_draft".to_string(),
+                    replacement,
+                    reason: None,
+                }],
+                1_700_000_300_000,
+            )
+            .expect("replace draft");
+        let blocks = engine
+            .list_blocks_with_replacement_history("l_1")
+            .expect("read replacement history");
+        let old = blocks.iter().find(|block| block.id == "b_draft").unwrap();
+        assert_eq!(old.status, BlockStatus::Retracted);
+        assert_eq!(old.superseded_by.as_deref(), Some("b_new"));
+        assert!(old.content_md.is_empty());
+        assert_eq!(engine.list_blocks("l_1").unwrap().len(), 2);
     }
 
     #[test]
