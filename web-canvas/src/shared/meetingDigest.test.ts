@@ -75,6 +75,27 @@ describe('meeting digest — separating settled work from open questions', () =>
 
     expect(digest.sections['Đã chốt'][0]!.startMs).toBe(240_000);
   });
+
+  it('does not turn a table inside a code block into discussion rows', () => {
+    const digest = buildMeetingDigest([
+      block('h2', '## Đã chốt'),
+      block('code', '| a | b |\n| --- | --- |\n| 1 | 2 |'),
+      block('bullet', '- Chốt phương án A'),
+    ]);
+
+    expect(digest.discussionRows).toHaveLength(0);
+    expect(digest.sections['Đã chốt']).toHaveLength(1);
+  });
+
+  it('matches a heading that arrives in decomposed Vietnamese', () => {
+    const decomposed = 'Đã chốt'.normalize('NFD');
+    const digest = buildMeetingDigest([
+      block('h2', decomposed),
+      block('bullet', '- Chốt phương án A'),
+    ]);
+
+    expect(digest.sections['Đã chốt']).toHaveLength(1);
+  });
 });
 
 describe('meeting digest — one-tap copies', () => {

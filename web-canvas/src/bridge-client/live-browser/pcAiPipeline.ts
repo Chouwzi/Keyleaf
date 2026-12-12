@@ -164,7 +164,7 @@ export function buildLiveSystemPrompt(
   // Only a meeting note separates settled work from open questions; other
   // styles keep the shared rules unchanged.
   const meetingRule = meetingRuleFor(prefs)
-    ? `\n6. Meeting: ${MEETING_HEDGE_RULE}`
+    ? `\n7. Meeting: ${MEETING_HEDGE_RULE}`
     : '';
 
   return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).

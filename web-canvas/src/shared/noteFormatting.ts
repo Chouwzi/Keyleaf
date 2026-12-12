@@ -2332,7 +2332,7 @@ function digestHeadingKey(raw: string): MeetingDigestHeading | null {
       withoutBrackets += ch;
     }
   }
-  const normalized = withoutBrackets.replace(/\s+/g, ' ').trim().toLowerCase();
+  const normalized = withoutBrackets.replace(/\s+/g, ' ').trim().normalize('NFC').toLowerCase();
   if (!normalized) return null;
   return MEETING_DIGEST_HEADINGS.find((heading) => heading.toLowerCase() === normalized) ?? null;
 }
@@ -2409,6 +2409,17 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
 
+    const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
+    if (isHeading) {
+      current = digestHeadingKey(block.contentMd) ?? 'closed';
+      continue;
+    }
+
+    // Marks, dividers, code and math are not digest prose. This check must
+    // happen before table parsing so SVG/chart/code payloads cannot become
+    // discussion rows.
+    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
+
     if (isMarkdownTable(block.contentMd)) {
       const table = parseMarkdownTable(block.contentMd);
       if (table) {
@@ -2417,14 +2428,6 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
       continue;
     }
 
-    const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
-    if (isHeading) {
-      current = digestHeadingKey(block.contentMd) ?? 'closed';
-      continue;
-    }
-
-    // Marks, dividers, code and math are not digest prose.
-    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
     if (current === 'closed') continue;
 
     const heading: MeetingDigestHeading = current ?? 'Cần làm rõ thêm';

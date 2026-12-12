@@ -455,9 +455,11 @@ function MeetingQuickCopies({
 }) {
   const [copiedKind, setCopiedKind] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyGenerationRef = useRef(0);
 
   useEffect(
     () => () => {
+      copyGenerationRef.current += 1;
       if (timerRef.current !== null) clearTimeout(timerRef.current);
     },
     [],
@@ -465,11 +467,15 @@ function MeetingQuickCopies({
 
   // A "Copied" badge must not follow the reader into the next session.
   useEffect(() => {
+    copyGenerationRef.current += 1;
     setCopiedKind(null);
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    return () => {
+      copyGenerationRef.current += 1;
+    };
   }, [lecture?.id]);
 
   const isMeeting = useMemo(() => buildMeetingDigest(blocks).isMeeting, [blocks]);
@@ -501,12 +507,15 @@ function MeetingQuickCopies({
   const handleCopy = (kind: string, build: () => string) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
     const text = build();
+    const generation = copyGenerationRef.current;
     void navigator.clipboard
       .writeText(text)
       .then(() => {
+        if (generation !== copyGenerationRef.current) return;
         setCopiedKind(kind);
         if (timerRef.current !== null) clearTimeout(timerRef.current);
         timerRef.current = setTimeout(() => {
+          if (generation !== copyGenerationRef.current) return;
           setCopiedKind(null);
           timerRef.current = null;
         }, 1600);
@@ -529,6 +538,9 @@ function MeetingQuickCopies({
       <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
         Copy the session
       </span>
+      <span role="status" aria-live="polite" className="sr-only">
+        {copiedKind ? `Copied ${copiedKind}` : ''}
+      </span>
       {/* One row, not a column: three stacked buttons took 162px away from the
           transcript on a 1280x800 dialog and squeezed the reading area to 172px. */}
       <div className="grid grid-cols-3 gap-1">
@@ -537,7 +549,7 @@ function MeetingQuickCopies({
             key={copy.kind}
             variant="ghost"
             visualSize="sm"
-            aria-label={copy.label}
+            aria-label={copiedKind === copy.kind ? `${copy.label} — Copied` : copy.label}
             onClick={() => handleCopy(copy.kind, copy.build)}
             pillClassName="w-full justify-center gap-1 whitespace-nowrap px-1.5"
           >
