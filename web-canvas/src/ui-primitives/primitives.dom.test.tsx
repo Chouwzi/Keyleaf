@@ -45,6 +45,7 @@ afterEach(() => {
     container = null;
   }
   document.body.innerHTML = '';
+  vi.restoreAllMocks();
 });
 
 describe('ui-primitives', () => {
@@ -399,7 +400,7 @@ describe('ui-primitives', () => {
     expect(document.activeElement?.textContent).toBe('Keep Recording');
   });
 
-  it('centers an aligned Popover over its trigger', () => {
+  it('centers an aligned Popover over its trigger and supports focusing its first action', () => {
     const toRect = (left: number, top: number, width: number, height: number) => ({
       x: left,
       y: top,
@@ -428,6 +429,7 @@ describe('ui-primitives', () => {
             anchorRef={anchorRef}
             ariaLabel="Quick marks"
             align="center"
+            focusFirst
             className="w-[220px]"
           >
             <button type="button">Key Point</button>
@@ -438,6 +440,7 @@ describe('ui-primitives', () => {
 
     mount(<CenteredPopoverHarness />);
     expect(document.body.querySelector('[role="dialog"]')?.getAttribute('style')).toContain('left: 85px');
+    expect(document.activeElement?.textContent).toBe('Key Point');
   });
 
   it('CustomSelect inside Popover does not dismiss Popover when selecting an option', () => {
