@@ -15,6 +15,15 @@ enum class AppTheme {
 }
 
 @Serializable
+enum class ThinkingEffortMode {
+    @SerialName("model-default") MODEL_DEFAULT,
+    @SerialName("low") LOW,
+    @SerialName("medium") MEDIUM,
+    @SerialName("high") HIGH,
+    @SerialName("custom") CUSTOM,
+}
+
+@Serializable
 enum class VaultStatus {
     @SerialName("ok")
     OK,
@@ -33,6 +42,8 @@ data class AppSettings(
     val cfAccessClientId: String = "",
     val cfAccessClientSecret: String = "",
     val theme: AppTheme = AppTheme.LIGHT,
+    val thinkingEffortMode: ThinkingEffortMode = ThinkingEffortMode.MODEL_DEFAULT,
+    val customThinkingEffort: String = "",
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val hasApiKey: Boolean? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
@@ -101,6 +112,8 @@ data class AppSettings(
             cfAccessClientId = incoming.cfAccessClientId,
             cfAccessClientSecret = nextCfSecret,
             theme = incoming.theme,
+            thinkingEffortMode = incoming.thinkingEffortMode,
+            customThinkingEffort = incoming.customThinkingEffort,
             hasApiKey = nextVaultStatus != VaultStatus.CORRUPTED && nextApiKey.isNotBlank(),
             hasCfAccess = nextVaultStatus != VaultStatus.CORRUPTED && nextCfSecret.isNotBlank(),
             vaultStatus = nextVaultStatus,
@@ -176,7 +189,8 @@ data class AppSettings(
         return "AppSettings(baseUrl=$baseUrl, apiKey=$maskedApiKey, liveModel=$liveModel, " +
             "consolidatorModel=$consolidatorModel, cfAccessClientId=$cfAccessClientId, " +
             "cfAccessClientSecret=$maskedCfSecret, theme=$theme, hasApiKey=$hasApiKey, " +
-            "hasCfAccess=$hasCfAccess, vaultStatus=$vaultStatus)"
+            "hasCfAccess=$hasCfAccess, vaultStatus=$vaultStatus, " +
+            "thinkingEffortMode=$thinkingEffortMode, customThinkingEffort=$customThinkingEffort)"
     }
 
     companion object {

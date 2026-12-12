@@ -249,6 +249,23 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(dialog.textContent).toContain('Access Key');
     expect(dialog.textContent).toContain('Fast Note Mode');
     expect(dialog.textContent).toContain('Deep Summary Mode');
+    expect(dialog.textContent).toContain('AI thinking');
+    expect(dialog.textContent).toContain('Automatic');
+    const thinkingSelect = dialog.querySelector('#settings-thinking-effort') as HTMLButtonElement;
+    act(() => {
+      thinkingSelect.click();
+    });
+    const thinkingOptions = document.body.querySelector('[role="listbox"]') as HTMLElement;
+    expect(thinkingOptions.textContent).toContain('Fast');
+    expect(thinkingOptions.textContent).toContain('Balanced');
+    expect(thinkingOptions.textContent).toContain('Deep');
+    const customOption = Array.from(thinkingOptions.querySelectorAll('[role="option"]')).find(
+      (option) => option.textContent?.includes('Custom'),
+    ) as HTMLButtonElement;
+    act(() => {
+      customOption.click();
+    });
+    expect(dialog.textContent).toContain('Custom thinking level');
 
     const privateBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Private Access'),

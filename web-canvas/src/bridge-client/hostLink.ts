@@ -28,6 +28,7 @@ import {
   type PermissionStatus,
   type SearchHit,
   type StudioPreferences,
+  type ThinkingEffortMode,
   type VaultStatus,
 } from './types';
 
@@ -139,6 +140,8 @@ export interface EndpointConfig {
   liveModel: string;
   consolidatorModel: string;
   cfAccessClientId: string;
+  thinkingEffortMode?: ThinkingEffortMode;
+  customThinkingEffort?: string;
 }
 
 export type EndpointConfigPatch = Partial<EndpointConfig>;
@@ -974,14 +977,27 @@ function isStudioPreferencesPatch(v: unknown): v is StudioPreferencesPatch {
   );
 }
 
-const ENDPOINT_CONFIG_KEYS = new Set(['baseUrl', 'liveModel', 'consolidatorModel', 'cfAccessClientId']);
+const ENDPOINT_CONFIG_KEYS = new Set([
+  'baseUrl',
+  'liveModel',
+  'consolidatorModel',
+  'cfAccessClientId',
+  'thinkingEffortMode',
+  'customThinkingEffort',
+]);
 function isEndpointConfig(v: unknown): v is EndpointConfig {
   if (!isPlainObject(v) || !hasOnlyKeys(v, ENDPOINT_CONFIG_KEYS)) return false;
   return (
     isString(v.baseUrl) &&
     isString(v.liveModel) &&
     isString(v.consolidatorModel) &&
-    isString(v.cfAccessClientId)
+    isString(v.cfAccessClientId) &&
+    (v.thinkingEffortMode === undefined ||
+      isOneOf<ThinkingEffortMode>(
+        v.thinkingEffortMode,
+        new Set(['model-default', 'low', 'medium', 'high', 'custom']),
+      )) &&
+    (v.customThinkingEffort === undefined || isString(v.customThinkingEffort))
   );
 }
 

@@ -103,6 +103,8 @@ describe('bridge-client types contract', () => {
         consolidatorModel: 'gemini-4-hydrogen-medium',
         cfAccessClientId: '',
         cfAccessClientSecret: '',
+        thinkingEffortMode: 'model-default',
+        customThinkingEffort: '',
         theme: 'light',
       },
       audioStatus: {
@@ -516,6 +518,9 @@ describe('bridge-client types contract', () => {
   it('round-trips all canonical golden bridge vectors identically to Kotlin :core-model', () => {
     expect([...KOTLIN_MESSAGE_TYPES]).toEqual(bridgeRoundtripVectors.registries.kotlinMessageTypes);
     expect([...WEB_MESSAGE_TYPES]).toEqual(bridgeRoundtripVectors.registries.webMessageTypes);
+    expect(['model-default', 'low', 'medium', 'high', 'custom']).toEqual(
+      bridgeRoundtripVectors.registries.thinkingEffortModes,
+    );
 
     expect(bridgeRoundtripVectors.kotlinToWeb.length).toBeGreaterThanOrEqual(8);
     const coveredKotlinTypes = new Set<string>();

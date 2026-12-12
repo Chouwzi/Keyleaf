@@ -23,6 +23,7 @@ import com.google.crypto.tink.shaded.protobuf.InvalidProtocolBufferException
 import com.keyleaf.core.model.AppSettings
 import com.keyleaf.core.model.AppTheme
 import com.keyleaf.core.model.StudioPreferences
+import com.keyleaf.core.model.ThinkingEffortMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +60,8 @@ internal data class PlainSettingsConfig(
     val consolidatorModel: String,
     val cfAccessClientId: String,
     val theme: AppTheme,
+    val thinkingEffortMode: ThinkingEffortMode = ThinkingEffortMode.MODEL_DEFAULT,
+    val customThinkingEffort: String = "",
     val preferences: StudioPreferences = StudioPreferences(),
 ) {
     init {
@@ -77,6 +80,8 @@ internal data class PlainSettingsConfig(
         consolidatorModel = consolidatorModel,
         cfAccessClientId = cfAccessClientId,
         theme = theme,
+        thinkingEffortMode = thinkingEffortMode,
+        customThinkingEffort = customThinkingEffort,
         preferences = preferences,
     )
 
@@ -87,6 +92,8 @@ internal data class PlainSettingsConfig(
             consolidatorModel = settings.consolidatorModel,
             cfAccessClientId = settings.cfAccessClientId,
             theme = settings.theme,
+            thinkingEffortMode = settings.thinkingEffortMode,
+            customThinkingEffort = settings.customThinkingEffort,
             preferences = settings.preferences,
         )
     }
@@ -139,6 +146,7 @@ internal interface AeadProvider {
 private val settingsStorageJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
+    coerceInputValues = true
 }
 
 internal object PlainConfigSerializer : Serializer<PlainSettingsConfig?> {

@@ -1,6 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
+import { withThinkingEffort } from './pcThinkingOptions';
 
 export type PcAiErrorKind =
   | 'config'
@@ -548,6 +549,25 @@ function isEmptyOrHeaderOnlyWav(wavBytes: Uint8Array | null | undefined): boolea
     if (view.getUint32(40, true) === 0) return true;
   }
   return false;
+}
+
+function withoutThinkingOptions(payload: Record<string, unknown>): Record<string, unknown> {
+  const { reasoning_effort: _reasoningEffort, ...rest } = payload;
+  if (!isRecord(rest.extra_body)) return rest;
+  const { extra_body: extraBody, ...remaining } = rest;
+  const google = isRecord(extraBody.google) ? extraBody.google : null;
+  if (!google || !isRecord(google.thinking_config)) return rest;
+  const { google: _google, ...extraBodyRest } = extraBody;
+  const { thinking_config: _thinkingConfig, ...googleRest } = google;
+  const nextGoogle = Object.keys(googleRest).length ? { google: googleRest } : {};
+  const nextExtraBody = { ...extraBodyRest, ...nextGoogle };
+  return Object.keys(nextExtraBody).length
+    ? { ...remaining, extra_body: nextExtraBody }
+    : remaining;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isAbortLikeError(err: unknown): boolean {
@@ -1105,44 +1125,60 @@ export class PcAiClient implements PcAiClientLike {
       headers['CF-Access-Client-Secret'] = settings.cfAccessClientSecret.trim();
     }
 
-    const bodyStr = JSON.stringify(payload);
-
-    if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
-      let proxyRes: Response | null = null;
-      try {
-        proxyRes = await this.fetchImpl('/__ai_proxy', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
-          signal,
-        });
-      } catch (err) {
-        if (signal.aborted) throw err;
-        proxyRes = null;
-      }
-      if (signal.aborted) {
+    const requestPayload = withThinkingEffort(settings, payload);
+    const fetchRequest = async (bodyPayload: Record<string, unknown>): Promise<Response> => {
+      const bodyStr = JSON.stringify(bodyPayload);
+      if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+        let proxyRes: Response | null = null;
+        try {
+          proxyRes = await this.fetchImpl('/__ai_proxy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
+            signal,
+          });
+        } catch (err) {
+          if (signal.aborted) throw err;
+          proxyRes = null;
+        }
+        if (signal.aborted) {
+          cancelResponseBody(proxyRes);
+          throw createTimeoutError();
+        }
+        if (
+          proxyRes &&
+          (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
+        ) {
+          return proxyRes;
+        }
         cancelResponseBody(proxyRes);
+      }
+
+      if (signal.aborted) {
         throw createTimeoutError();
       }
-      if (
-        proxyRes &&
-        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
-      ) {
-        return proxyRes;
-      }
-      cancelResponseBody(proxyRes);
-    }
 
-    if (signal.aborted) {
-      throw createTimeoutError();
-    }
+      return this.fetchImpl(targetUrl, {
+        method: 'POST',
+        headers,
+        body: bodyStr,
+        signal,
+      });
+    };
 
-    return this.fetchImpl(targetUrl, {
-      method: 'POST',
-      headers,
-      body: bodyStr,
-      signal,
-    });
+    const response = await fetchRequest(requestPayload);
+    const extraBody = isRecord(requestPayload.extra_body) ? requestPayload.extra_body : null;
+    const google = extraBody && isRecord(extraBody.google) ? extraBody.google : null;
+    const hasThinkingOptions =
+      Object.prototype.hasOwnProperty.call(requestPayload, 'reasoning_effort') ||
+      Boolean(google && isRecord(google.thinking_config));
+    // Develop already retries a 400 after stripping response_format and stream,
+    // so only a 422 still means "this model rejects the thinking options".
+    if (response.status === 422 && hasThinkingOptions) {
+      cancelResponseBody(response);
+      return fetchRequest(withoutThinkingOptions(requestPayload));
+    }
+    return response;
   }
 
   private async sendWithHeaderTimeout(
@@ -1529,9 +1565,11 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     try {
+      // A health probe must not be reshaped by the user's thinking preference.
+      const healthSettings = { ...settings, thinkingEffortMode: 'model-default' as const };
       const result = await this.executeWithFormatFallback(
         url,
-        settings,
+        healthSettings,
         model,
         (_withFormat, withReasoning) => ({
           model,

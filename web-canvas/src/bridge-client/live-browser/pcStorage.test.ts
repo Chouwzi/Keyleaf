@@ -219,6 +219,23 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     });
   });
 
+  it('persists thinking effort settings across a new store instance', () => {
+    const local = makeMemoryStorage();
+    const session = makeMemoryStorage();
+    const store = new PcNotebookStore({ storage: local, secretStorage: session, isDevOrTest: false });
+    store.saveSettings({
+      ...createDefaultPcSettings(false),
+      thinkingEffortMode: 'custom',
+      customThinkingEffort: 'xhigh',
+    });
+
+    const reloaded = new PcNotebookStore({ storage: local, secretStorage: session, isDevOrTest: false });
+    expect(reloaded.getSettings()).toMatchObject({
+      thinkingEffortMode: 'custom',
+      customThinkingEffort: 'xhigh',
+    });
+  });
+
   it('empties default API key and loopback base URL in production builds while keeping dev/test defaults', () => {
     const prodDefaults = createDefaultPcSettings(false);
     expect(prodDefaults.baseUrl).toBe('');

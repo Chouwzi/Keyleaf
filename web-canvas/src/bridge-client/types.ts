@@ -159,6 +159,8 @@ export interface AppSettings {
   cfAccessClientId: string;
   cfAccessClientSecret: string;
   theme: AppTheme;
+  thinkingEffortMode?: ThinkingEffortMode;
+  customThinkingEffort?: string;
   hasApiKey?: boolean;
   hasCfAccess?: boolean;
   vaultStatus?: VaultStatus;
@@ -166,6 +168,8 @@ export interface AppSettings {
   clearCfAccessSecret?: boolean;
   preferences?: StudioPreferences;
 }
+
+export type ThinkingEffortMode = 'model-default' | 'low' | 'medium' | 'high' | 'custom';
 
 export interface PermissionStatus {
   microphoneGranted: boolean;
@@ -418,6 +422,13 @@ const CAPTURE_STATE_SET: ReadonlySet<string> = new Set([
   'PAUSED',
 ]);
 const APP_THEME_SET: ReadonlySet<string> = new Set(['light', 'dark']);
+const THINKING_EFFORT_MODE_SET: ReadonlySet<string> = new Set([
+  'model-default',
+  'low',
+  'medium',
+  'high',
+  'custom',
+]);
 const VAULT_STATUS_SET: ReadonlySet<string> = new Set(['ok', 'corrupted']);
 const EXPORT_MODE_SET: ReadonlySet<string> = new Set(['clipboard', 'file']);
 const NOTE_SUMMARY_STYLE_SET: ReadonlySet<string> = new Set([
@@ -554,6 +565,9 @@ function isAppSettings(value: unknown): value is AppSettings {
     isString(value.consolidatorModel) &&
     isString(value.cfAccessClientId) &&
     isString(value.cfAccessClientSecret) &&
+    (value.thinkingEffortMode === undefined ||
+      isOneOf<ThinkingEffortMode>(value.thinkingEffortMode, THINKING_EFFORT_MODE_SET)) &&
+    (value.customThinkingEffort === undefined || isString(value.customThinkingEffort)) &&
     isOneOf<AppTheme>(value.theme, APP_THEME_SET) &&
     isOptionalBoolean(value.hasApiKey) &&
     isOptionalBoolean(value.hasCfAccess) &&

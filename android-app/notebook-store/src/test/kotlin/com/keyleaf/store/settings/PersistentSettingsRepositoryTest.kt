@@ -13,6 +13,7 @@ import com.keyleaf.core.model.FinalReviewDepth
 import com.keyleaf.core.model.NoteSummaryStyle
 import com.keyleaf.core.model.StudioPreferences
 import com.keyleaf.core.model.StudioPreferencesPatch
+import com.keyleaf.core.model.ThinkingEffortMode
 import com.keyleaf.core.model.VaultStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -82,6 +83,8 @@ class PersistentSettingsRepositoryTest {
             cfAccessClientId = "cf-id-001",
             cfAccessClientSecret = "cf-secret-999",
             theme = AppTheme.DARK,
+            thinkingEffortMode = ThinkingEffortMode.CUSTOM,
+            customThinkingEffort = "xhigh",
         )
         repo1.saveSettings(updated)
 
@@ -117,6 +120,8 @@ class PersistentSettingsRepositoryTest {
         assertEquals("cf-id-001", loaded.cfAccessClientId)
         assertEquals("cf-secret-999", loaded.cfAccessClientSecret)
         assertEquals(AppTheme.DARK, loaded.theme)
+        assertEquals(ThinkingEffortMode.CUSTOM, loaded.thinkingEffortMode)
+        assertEquals("xhigh", loaded.customThinkingEffort)
         assertEquals(true, loaded.hasApiKey)
         assertEquals(true, loaded.hasCfAccess)
         assertEquals(VaultStatus.OK, loaded.vaultStatus)
@@ -318,6 +323,29 @@ class PersistentSettingsRepositoryTest {
         assertEquals("", loaded.apiKey)
         assertEquals(VaultStatus.OK, loaded.vaultStatus)
         repo.close()
+    }
+
+    @Test
+    fun nullOrUnknownThinkingModeUsesDefaultWithoutWipingExistingCredentials() = runTest {
+        val plainFile = File(tempFolder.root, "unknown_thinking_config.json")
+        val vaultFile = File(tempFolder.root, "unknown_thinking_vault.bin")
+        plainFile.writeText(
+            """{"baseUrl":"https://notes.example/v1","liveModel":"gemini-4-hydrogen-low","consolidatorModel":"gemini-4-hydrogen-medium","cfAccessClientId":"","theme":"light","thinkingEffortMode":"xhigh","customThinkingEffort":null}""",
+        )
+        val aeadProvider = JvmTinkAeadProvider()
+        val secretStorage = DataStoreTinkSecretVaultStorage(vaultFile, aeadProvider)
+        secretStorage.writeSecrets(SecretCredentials(apiKey = "keep-me"))
+        val repository = PersistentSettingsRepository(
+            plainStorage = DataStorePlainConfigStorage(plainFile),
+            secretStorage = secretStorage,
+            isDebugBuild = false,
+        )
+        val loaded = repository.getSettings()
+        assertEquals("https://notes.example/v1", loaded.baseUrl)
+        assertEquals("keep-me", loaded.apiKey)
+        assertEquals(ThinkingEffortMode.MODEL_DEFAULT, loaded.thinkingEffortMode)
+        assertEquals("", loaded.customThinkingEffort)
+        repository.close()
     }
 
     @Test

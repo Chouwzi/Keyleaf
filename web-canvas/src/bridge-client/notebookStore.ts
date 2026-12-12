@@ -458,6 +458,8 @@ function defaultEndpointConfig(overrides?: Partial<EndpointConfig>): EndpointCon
     liveModel: overrides?.liveModel ?? DEFAULT_LIVE_MODEL,
     consolidatorModel: overrides?.consolidatorModel ?? DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: overrides?.cfAccessClientId ?? '',
+    thinkingEffortMode: overrides?.thinkingEffortMode ?? 'model-default',
+    customThinkingEffort: overrides?.customThinkingEffort ?? '',
   };
 }
 
@@ -623,6 +625,8 @@ export class NotebookStore {
       cfAccessClientId: this.state.endpoint.cfAccessClientId,
       cfAccessClientSecret: ok ? this.secrets.cfAccessClientSecret : '',
       theme: this.state.theme,
+      thinkingEffortMode: this.state.endpoint.thinkingEffortMode ?? 'model-default',
+      customThinkingEffort: this.state.endpoint.customThinkingEffort ?? '',
       hasApiKey: this.hasApiKey(),
       hasCfAccess: this.hasCfAccess(),
       vaultStatus: this.state.vaultStatus,
@@ -1121,6 +1125,14 @@ export class NotebookStore {
         config.cfAccessClientId !== undefined
           ? config.cfAccessClientId
           : this.state.endpoint.cfAccessClientId,
+      thinkingEffortMode:
+        config.thinkingEffortMode !== undefined
+          ? config.thinkingEffortMode
+          : this.state.endpoint.thinkingEffortMode,
+      customThinkingEffort:
+        config.customThinkingEffort !== undefined
+          ? config.customThinkingEffort
+          : this.state.endpoint.customThinkingEffort,
     };
 
     let secretsChanged = false;
@@ -1227,6 +1239,8 @@ export class NotebookStore {
         liveModel: settings.liveModel,
         consolidatorModel: settings.consolidatorModel,
         cfAccessClientId: settings.cfAccessClientId,
+        thinkingEffortMode: settings.thinkingEffortMode ?? 'model-default',
+        customThinkingEffort: settings.customThinkingEffort ?? '',
       },
       Object.keys(writeOnlySecrets).length > 0 ? writeOnlySecrets : undefined,
     );

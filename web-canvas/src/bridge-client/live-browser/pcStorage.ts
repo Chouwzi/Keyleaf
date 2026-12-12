@@ -158,6 +158,8 @@ export function createDefaultPcSettings(
     cfAccessClientId: '',
     cfAccessClientSecret: '',
     theme: 'light',
+    thinkingEffortMode: 'model-default',
+    customThinkingEffort: '',
   };
 }
 
@@ -169,6 +171,8 @@ type NonSecretAppSettings = {
   consolidatorModel: string;
   cfAccessClientId: string;
   theme: 'light' | 'dark';
+  thinkingEffortMode: NonNullable<AppSettings['thinkingEffortMode']>;
+  customThinkingEffort: string;
 };
 
 interface StoredNotebookPayload {
@@ -359,6 +363,18 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                     typeof rawSettings.cfAccessClientId === 'string'
                       ? rawSettings.cfAccessClientId
                       : defaults.endpoint.cfAccessClientId,
+                  thinkingEffortMode:
+                    ['model-default', 'low', 'medium', 'high', 'custom'].includes(
+                      String(rawSettings.thinkingEffortMode),
+                    )
+                      ? (rawSettings.thinkingEffortMode as NonNullable<
+                          AppSettings['thinkingEffortMode']
+                        >)
+                      : 'model-default',
+                  customThinkingEffort:
+                    typeof rawSettings.customThinkingEffort === 'string'
+                      ? rawSettings.customThinkingEffort
+                      : '',
                 },
                 preferences: normalizeStudioPreferences(rawPrefs, defaultPreferences),
                 vaultStatus: 'ok',
@@ -422,6 +438,8 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
         liveModel: snapshot.endpoint.liveModel,
         consolidatorModel: snapshot.endpoint.consolidatorModel,
         cfAccessClientId: snapshot.endpoint.cfAccessClientId,
+        thinkingEffortMode: snapshot.endpoint.thinkingEffortMode ?? 'model-default',
+        customThinkingEffort: snapshot.endpoint.customThinkingEffort ?? '',
         theme: snapshot.theme,
       },
       preferences: { ...snapshot.preferences },
@@ -472,6 +490,8 @@ export class PcNotebookStore extends NotebookStore {
         liveModel: defaults.liveModel,
         consolidatorModel: defaults.consolidatorModel,
         cfAccessClientId: defaults.cfAccessClientId,
+        thinkingEffortMode: defaults.thinkingEffortMode ?? 'model-default',
+        customThinkingEffort: defaults.customThinkingEffort ?? '',
       },
       defaultSecrets: {
         apiKey: defaults.apiKey,
