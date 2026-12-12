@@ -16,6 +16,7 @@ import {
   useOptionalHostRuntime,
   usePlaybackFacet,
   useVaultFacet,
+  type AiServiceMode,
   type AppSettings,
   type AppTheme,
   type AudioStatusPayload,
@@ -34,9 +35,15 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import { LivingEditor, formatTimestampMs, type EditorMode } from '../living-editor';
+import {
+  LectureVisuals,
+  LivingEditor,
+  formatTimestampMs,
+  type EditorMode,
+} from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
+import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
   CustomDialog,
   Icon,
@@ -1375,6 +1382,45 @@ function WorkspaceShellInner() {
     [vault],
   );
 
+  const handleTestConnectionForMode = useCallback(
+    (candidate: AppSettings, serviceMode: AiServiceMode) => {
+      if (!runtime.testEndpointForMode) {
+        handleTestConnection(candidate);
+        return;
+      }
+      setTestConnectionResult(null);
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      void runtime
+        .testEndpointForMode(
+          writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+          serviceMode,
+        )
+        .then((health) => {
+          setTestConnectionResult(health);
+        })
+        .catch(() => {
+          setTestConnectionResult({
+            ok: false,
+            latencyMs: 0,
+            model: candidate.liveModel,
+            error: 'Could not reach server. Check the server address or Wi-Fi.',
+          });
+        });
+    },
+    [handleTestConnection, runtime],
+  );
+
+  const handleProbePersonalModels = useCallback(
+    (candidate: AppSettings, signal?: AbortSignal) => {
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      return runtime.probePersonalModels!(
+        writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+        signal,
+      );
+    },
+    [runtime],
+  );
+
   const handleVisualBlocksChange = useCallback((lectureId: string | null, hasBlocks: boolean) => {
     setEditorBlocksState((prev) => {
       if (prev.lectureId === lectureId && prev.hasBlocks === hasBlocks) {
@@ -1871,6 +1917,32 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
+              {activeCourse && runtime.addLectureVisualNote && (
+                <LectureVisuals key={activeCourse.id} courseId={activeCourse.id} lectureId={activeLecture?.id ?? null}
+                  recordingId={visualRecordingId(capture.state, activeLecture, activeCourse.id)}
+                  isCollectionAvailable={(id) => {
+                    const current = runtime.read().document;
+                    return id === 'next:' + activeCourse.id
+                      ? current.courses.some((course) => course.id === activeCourse.id)
+                      : current.lectures.some((lecture) => lecture.id === id && lecture.courseId === activeCourse.id);
+                  }}
+                  readRecordingMs={(id) => {
+                    const latest = capture.getLatestTelemetry();
+                    return latest?.lectureId === id ? latest.elapsedMs : 0;
+                  }}
+                  onSeek={(id, ms) => void playback.seek(id, ms)}
+                  onVocabulary={async (terms) => {
+                    const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
+                    if (!course) throw new Error('This course is no longer available.');
+                    const glossaryHint = mergeSlideVocabulary(course.glossaryHint, terms);
+                    if (glossaryHint === course.glossaryHint) return false;
+                    const reply = await doc.saveCourse({ ...course, glossaryHint });
+                    if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not save course vocabulary.');
+                    return true;
+                  }}
+                  onInsertNote={runtime.addLectureVisualNote}
+                />
+              )}
               <main className="flex min-h-0 flex-1 flex-col">
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
@@ -2177,6 +2249,8 @@ function WorkspaceShellInner() {
       <SettingsDialog
         open={settingsOpen}
         settings={redactedSettings}
+        capabilities={capabilities}
+        hasCloudAuth={runtime.hasCloudAuth?.()}
         theme={vault.state.theme}
         permissions={capture.state.permissions}
         studioPreferences={preferences}
@@ -2186,6 +2260,12 @@ function WorkspaceShellInner() {
         onSave={handleSaveSettings}
         onSaveStudioPreferences={savePreferences}
         onTestConnection={handleTestConnection}
+        onTestConnectionForMode={
+          runtime.testEndpointForMode ? handleTestConnectionForMode : undefined
+        }
+        probePersonalModels={
+          runtime.probePersonalModels ? handleProbePersonalModels : undefined
+        }
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onRequestPermission={(kind) => void capture.requestPermissions(kind)}
         onOpenAccount={() => {
