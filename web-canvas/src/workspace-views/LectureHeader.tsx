@@ -568,9 +568,10 @@ export function LectureHeader({
           fallbackElapsedMs: audioStatus.elapsedMs,
           onChangeEditorMode,
         })}
+        {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (
+          <QuickMarkBar compact onMark={onQuickMark} />
+        ) : null}
       </div>
-
-      {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? <QuickMarkBar onMark={onQuickMark} /> : null}
     </header>
   );
 }
