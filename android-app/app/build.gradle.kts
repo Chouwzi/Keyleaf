@@ -44,10 +44,15 @@ android {
 
     buildTypes {
         debug {
-            val layoutPreview = providers.gradleProperty("keyleafA13Layout").orNull == "true"
-            if (layoutPreview || providers.gradleProperty("keyleafA13").orNull == "true") {
-                applicationIdSuffix = if (layoutPreview) ".a13.layout" else ".a13"
-                resValue("string", "app_name", if (layoutPreview) "Keyleaf A13 UI" else "Keyleaf A13")
+            val preview = when {
+                providers.gradleProperty("keyleafA13Media").orNull == "true" -> ".a13.media" to "Keyleaf A13 Media"
+                providers.gradleProperty("keyleafA13Layout").orNull == "true" -> ".a13.layout" to "Keyleaf A13 UI"
+                providers.gradleProperty("keyleafA13").orNull == "true" -> ".a13" to "Keyleaf A13"
+                else -> null
+            }
+            if (preview != null) {
+                applicationIdSuffix = preview.first
+                resValue("string", "app_name", preview.second)
             }
         }
         release {

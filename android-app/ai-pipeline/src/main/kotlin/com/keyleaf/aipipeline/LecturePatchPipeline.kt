@@ -28,6 +28,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToLong
 
+data class SavedAudioPart(val file: File, val mimeType: String, val startMs: Long, val endMs: Long)
+
 class LecturePatchPipeline(
     private val repository: NotebookRepository,
     private val settingsRepository: SettingsRepository,
@@ -39,6 +41,7 @@ class LecturePatchPipeline(
     private val jsonRepairParser: JsonRepairParser = JsonRepairParser(),
     private val gatekeeper: AntiFlickerGatekeeper = AntiFlickerGatekeeper(),
     private val audioFileReader: (File) -> ByteArray = { it.readBytes() },
+    private val readSavedAudioParts: (suspend (File, suspend (SavedAudioPart) -> Unit) -> Unit)? = null,
 ) {
     private val _events = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<PipelineEvent> = _events.asSharedFlow()
@@ -92,8 +95,69 @@ class LecturePatchPipeline(
         val audio = File(lecture.audioPath)
         val length = audio.takeIf(File::isFile)?.length() ?: 0L
         if (length <= 0) throw AiAdapterException("No saved audio found for this lecture.")
-        if (length > MAX_SAVED_AUDIO_BYTES) throw AiAdapterException("Choose audio up to 10 MB to generate notes.")
-        val mimeType = when (audio.extension.lowercase()) {
+        val splitRecording = length > MAX_SAVED_AUDIO_BYTES
+        val glossary = repository.listCourses().firstOrNull { it.id == lecture.courseId }?.glossaryHint.orEmpty()
+        val systemPrompt = contextBuilder.buildLiveSystemPrompt(glossary)
+        val durationMs = lecture.durationMs.coerceAtLeast(0)
+        val notes = mutableListOf<SanitizedBlockMutation.AppendBlock>()
+        var verbatimHeard = ""
+        val summarize: suspend (SavedAudioPart) -> Unit = { part ->
+            val start = part.startMs.coerceIn(0, durationMs)
+            val end = part.endMs.coerceIn(start, durationMs)
+            val scope = if (splitRecording) "this excerpt of a longer recording" else "this complete recording"
+            val raw = aiPort.completeSavedAudio(
+                settings = settings,
+                systemPrompt = systemPrompt,
+                userContext = "Summarize $scope in the language spoken. " +
+                    "Use headings and short points to capture the main ideas in order. " +
+                    "If the speaker says there are numbered parts, preserve the parts actually explained. " +
+                    "Use timestamps relative to the supplied audio. " +
+                    "Do not invent missing details. Return append_block operations for each note.",
+                audioBytes = audioFileReader(part.file),
+                mimeType = part.mimeType,
+            )
+            val response = jsonRepairParser.parsePatchResponse(raw.rawContent)
+            if (!splitRecording) verbatimHeard = response.verbatimHeard
+            if (!response.noLectureContent) {
+                val partDuration = end - start
+                response.toSanitizedMutations(0, partDuration, BlockStatus.STABLE)
+                    .filterIsInstance<SanitizedBlockMutation.AppendBlock>()
+                    .filter { it.type != BlockType.AUDIO_BOOKMARK && it.contentMd.isNotBlank() }
+                    .mapTo(notes) {
+                        it.copy(
+                            tempId = if (splitRecording) null else it.tempId,
+                            audioStartMs = start + it.audioStartMs.coerceAtMost(partDuration),
+                            audioEndMs = start + it.audioEndMs.coerceAtMost(partDuration),
+                        )
+                    }
+            }
+        }
+        if (splitRecording) {
+            val readParts = readSavedAudioParts
+                ?: throw AiAdapterException("This audio format cannot be used to generate notes.")
+            readParts(audio, summarize)
+        } else {
+            summarize(SavedAudioPart(audio, savedAudioMimeType(audio), 0, durationMs))
+        }
+        val safeNotes = gatekeeper.sanitize(notes, snapshot.blocks)
+        if (safeNotes.isEmpty()) {
+            throw AiAdapterException("No clear speech detected in the saved recording.")
+        }
+        val pending = repository.listPendingChunks(lectureId)
+        val bookmarks = snapshot.blocks.filter {
+            it.type == BlockType.AUDIO_BOOKMARK && it.contentMd == AUDIO_BOOKMARK_TEXT && it.status == BlockStatus.STABLE
+        }
+        withContext(NonCancellable) {
+            val mutations = safeNotes + bookmarks.map { SanitizedBlockMutation.RetractBlock(it.id) }
+            repository.commitLivePatchBatch(lectureId, mutations, verbatimHeard)
+            repository.markChunksAcked(pending.map { it.id })
+            cleanupTransientChunkFiles(pending, masterAudioPath = lecture.audioPath)
+        }
+        true
+    }
+
+    private fun savedAudioMimeType(audio: File): String =
+        when (audio.extension.lowercase()) {
             "ogg", "oga" -> "audio/ogg"
             "opus" -> "audio/opus"
             "mp3" -> "audio/mpeg"
@@ -104,40 +168,6 @@ class LecturePatchPipeline(
             "webm" -> "audio/webm"
             else -> throw AiAdapterException("This audio format cannot be used to generate notes.")
         }
-        val glossary = repository.listCourses().firstOrNull { it.id == lecture.courseId }?.glossaryHint.orEmpty()
-        val raw = aiPort.completeSavedAudio(
-            settings = settings,
-            systemPrompt = contextBuilder.buildLiveSystemPrompt(glossary),
-            userContext = "Summarize this complete recording in the language spoken. " +
-                "Use headings and short points to capture the main ideas in order. " +
-                "If the speaker says there are numbered parts, preserve that structure and the parts actually explained. " +
-                "Do not invent missing details. Return append_block operations for each note.",
-            audioBytes = audioFileReader(audio),
-            mimeType = mimeType,
-        )
-        val response = jsonRepairParser.parsePatchResponse(raw.rawContent)
-        val notes = response.toSanitizedMutations(
-            defaultStartMs = 0,
-            defaultEndMs = lecture.durationMs.coerceAtLeast(0),
-            defaultStatus = BlockStatus.STABLE,
-        ).filterIsInstance<SanitizedBlockMutation.AppendBlock>()
-            .filter { it.type != BlockType.AUDIO_BOOKMARK && it.contentMd.isNotBlank() }
-        val safeNotes = gatekeeper.sanitize(notes, snapshot.blocks)
-        if (response.noLectureContent || safeNotes.isEmpty()) {
-            throw AiAdapterException("No clear speech detected in the saved recording.")
-        }
-        val pending = repository.listPendingChunks(lectureId)
-        val bookmarks = snapshot.blocks.filter {
-            it.type == BlockType.AUDIO_BOOKMARK && it.contentMd == AUDIO_BOOKMARK_TEXT && it.status == BlockStatus.STABLE
-        }
-        withContext(NonCancellable) {
-            val mutations = safeNotes + bookmarks.map { SanitizedBlockMutation.RetractBlock(it.id) }
-            repository.commitLivePatchBatch(lectureId, mutations, response.verbatimHeard)
-            repository.markChunksAcked(pending.map { it.id })
-            cleanupTransientChunkFiles(pending, masterAudioPath = lecture.audioPath)
-        }
-        true
-    }
 
     private suspend fun drainOutboxLocked(lectureId: String): DrainResult {
         var processedCount = 0

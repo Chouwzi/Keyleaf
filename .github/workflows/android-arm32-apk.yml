@@ -56,7 +56,7 @@ jobs:
           OPUS_SOURCE_DIR: ${{ runner.temp }}/opus
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug -PkeyleafAndroidAbi=armeabi-v7a -PkeyleafA13Layout=true --no-daemon --console=plain
+          ./gradlew :app:assembleDebug -PkeyleafAndroidAbi=armeabi-v7a -PkeyleafA13Media=true --no-daemon --console=plain
 
       - name: Verify and name the APK
         shell: bash
@@ -66,7 +66,7 @@ jobs:
           "$build_tools/apksigner" verify --verbose "$apk"
           "$build_tools/zipalign" -c -P 16 4 "$apk"
           badging="$("$build_tools/aapt" dump badging "$apk")"
-          grep -F "package: name='com.keyleaf.app.a13.layout'" <<< "$badging"
+          grep -F "package: name='com.keyleaf.app.a13.media'" <<< "$badging"
           grep -E "^native-code: 'armeabi-v7a'[[:space:]]*$" <<< "$badging"
           unzip -t "$apk" assets/web/index.html \
             lib/armeabi-v7a/libkeyleaf_opus.so \
@@ -74,12 +74,12 @@ jobs:
             lib/armeabi-v7a/libonnxruntime4j_jni.so \
             lib/armeabi-v7a/libsqliteJni.so \
             lib/armeabi-v7a/libdatastore_shared_counter.so
-          cp "$apk" "$RUNNER_TEMP/keyleaf-galaxy-a13-ui-arm32-debug.apk"
+          cp "$apk" "$RUNNER_TEMP/keyleaf-galaxy-a13-media-arm32-debug.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: keyleaf-galaxy-a13-ui-arm32-debug
-          path: ${{ runner.temp }}/keyleaf-galaxy-a13-ui-arm32-debug.apk
+          name: keyleaf-galaxy-a13-media-arm32-debug
+          path: ${{ runner.temp }}/keyleaf-galaxy-a13-media-arm32-debug.apk
           retention-days: 7
           if-no-files-found: error

@@ -1,5 +1,6 @@
 package com.keyleaf.app.bridge
 
+import com.keyleaf.app.ui.MediaImportException
 import com.keyleaf.aipipeline.AiAdapterException
 import com.keyleaf.core.model.BlockDelta
 import com.keyleaf.core.model.BlockStatus
@@ -163,25 +164,33 @@ internal class NotebookHostHandler(
 
     private suspend fun handleImportAudio(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<CourseIdPayload>(request.payload)
+        val previousLectureId = sessionStateStore.activeLectureId
+        val previousCourseId = sessionStateStore.activeCourseId
         val lecture = try {
             platformActions.importAudio(payload.courseId)
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
+        } catch (error: Exception) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
                     request.intentId,
                     HostErrorCode.VALIDATION_ERROR,
-                    "Could not import audio. Choose a playable audio file up to 100 MB.",
+                    (error as? MediaImportException)?.userMessage
+                        ?: "Could not read this audio or video file. Check available storage and try again.",
                 ),
             )
             return
         }
         if (lecture != null) {
-            sessionStateStore.activeCourseId = lecture.courseId
-            sessionStateStore.activeLectureId = lecture.id
+            val selectImportedLecture = captureController.activeLectureId() == null &&
+                sessionStateStore.activeLectureId == previousLectureId &&
+                sessionStateStore.activeCourseId == previousCourseId
+            if (selectImportedLecture) {
+                sessionStateStore.activeCourseId = lecture.courseId
+                sessionStateStore.activeLectureId = lecture.id
+            }
             emitter.emitNotebookReset()
-            emitter.emitPlaybackReset()
+            if (selectImportedLecture) emitter.emitPlaybackReset()
         }
         emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
             put("lectureId", lecture?.id)
