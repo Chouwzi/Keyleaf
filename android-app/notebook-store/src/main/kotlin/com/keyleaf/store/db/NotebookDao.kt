@@ -47,6 +47,13 @@ internal interface NotebookDao {
     @Query("SELECT * FROM blocks WHERE lecture_id = :lectureId AND status != 'retracted' ORDER BY sort_key ASC, id ASC")
     suspend fun listActiveBlocksForLecture(lectureId: String): List<BlockEntity>
 
+    @Query("""
+        SELECT * FROM blocks
+        WHERE lecture_id = :lectureId AND (status != 'retracted' OR superseded_by IS NOT NULL)
+        ORDER BY sort_key ASC, id ASC
+    """)
+    suspend fun listBlocksWithReplacementHistory(lectureId: String): List<BlockEntity>
+
     @Query("SELECT * FROM blocks WHERE id = :blockId AND lecture_id = :lectureId LIMIT 1")
     suspend fun getBlock(lectureId: String, blockId: String): BlockEntity?
 

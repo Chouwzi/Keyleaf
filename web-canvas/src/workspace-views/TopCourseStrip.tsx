@@ -4,11 +4,13 @@ import type {
   Course,
   ExportResultPayload,
   Lecture,
+  NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { decodeMarkdownText } from '../shared/markdownText';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
+import { usePublicSearchHits } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -20,6 +22,7 @@ export type TopCourseStripProps = Readonly<{
   theme: AppTheme;
   searchQuery: string;
   searchHits: readonly SearchHit[];
+  blocks?: readonly NoteBlock[];
   searchInputRef: RefObject<HTMLInputElement | null>;
   userProfile?: UserProfile;
   exportDisabled?: boolean;
@@ -85,6 +88,7 @@ export function TopCourseStrip({
   theme,
   searchQuery,
   searchHits,
+  blocks = [],
   searchInputRef,
   userProfile: _userProfile,
   exportDisabled = false,
@@ -109,6 +113,7 @@ export function TopCourseStrip({
   onSelectSearchHit,
 }: TopCourseStripProps) {
   const [localSearch, setLocalSearch] = useState(searchQuery);
+  const { publicHits } = usePublicSearchHits(searchHits, blocks);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -368,9 +373,9 @@ export function TopCourseStrip({
             </div>
           ) : null}
 
-          {searchHits.length > 0 ? (
+          {publicHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
-              {searchHits.map((hit) => {
+              {publicHits.map((hit) => {
                 const course = courses.find((c) => c.id === hit.courseId);
                 return (
                   <li key={`${hit.lectureId}-${hit.blockId}`}>

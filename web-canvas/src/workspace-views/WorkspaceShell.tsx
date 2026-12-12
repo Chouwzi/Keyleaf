@@ -37,6 +37,7 @@ import {
 } from '../bridge-client';
 import { LectureVisuals, LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
+import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
@@ -55,6 +56,7 @@ import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail, type StudioInspectorView } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
+import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
@@ -1017,7 +1019,9 @@ function WorkspaceShellInner() {
   const handleDeleteLecture = useCallback(
     (lectureId: string) => {
       clearAnchorForLecture(lectureId);
-      void doc.deleteLecture(lectureId);
+      void doc.deleteLecture(lectureId).then((reply) => {
+        if (reply.ok) clearPrivateNotes(lectureId);
+      });
     },
     [clearAnchorForLecture, doc],
   );
@@ -1025,7 +1029,10 @@ function WorkspaceShellInner() {
   const handleDeleteCourse = useCallback(
     (courseId: string) => {
       clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
-      void doc.deleteCourse(courseId);
+      const lectureIds = doc.state.lectures.filter((lecture) => lecture.courseId === courseId).map(({ id }) => id);
+      void doc.deleteCourse(courseId).then((reply) => {
+        if (reply.ok) lectureIds.forEach(clearPrivateNotes);
+      });
     },
     [clearAnchorsForCourse, doc],
   );
@@ -1323,6 +1330,20 @@ function WorkspaceShellInner() {
 
   const handleExportMarkdown = useCallback(
     (lectureId: string, mode: ExportMode) => {
+      try {
+        const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+        const { activeLectureId, blocks } = runtime.read().document;
+        const privateIds = privateBlockIds(blocks, marked, publicIds);
+        const needsPrivacyCheck = marked.size > 0 && (activeLectureId !== lectureId
+          || blocks.some(({ id, status }) => status !== 'retracted' && privateIds.has(id)));
+        if (needsPrivacyCheck) {
+          setExportModalOpen(true);
+          return;
+        }
+      } catch {
+        setExportModalOpen(true);
+        return;
+      }
       void doc.exportMarkdown(lectureId, mode).then((reply) => {
         if (reply.ok && isExportResultData(reply.data)) {
           setExportResult(reply.data);
@@ -1339,7 +1360,7 @@ function WorkspaceShellInner() {
         }
       });
     },
-    [doc],
+    [doc, runtime],
   );
 
   const handleSaveSettings = useCallback(
@@ -1438,6 +1459,9 @@ function WorkspaceShellInner() {
   }, []);
 
   const isCapturing = capture.state.captureState !== 'IDLE';
+  const showRecordingNotice = isCapturing || capture.state.captureSources.some(
+    (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
+  );
   const captureBusy =
     pendingCaptureOp !== null || capture.state.captureState === 'FINALIZING';
   const editorHasVisualBlocks =
@@ -1705,6 +1729,7 @@ function WorkspaceShellInner() {
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
               searchHits={doc.state.searchHits ?? []}
+              blocks={doc.state.blocks}
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}
@@ -1895,6 +1920,9 @@ function WorkspaceShellInner() {
                 />
               )}
               <main className="flex min-h-0 flex-1 flex-col">
+                {isCompact && showRecordingNotice && (
+                  <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
+                )}
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -1950,6 +1978,7 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
                         revision={doc.state.revision}
@@ -1973,11 +2002,15 @@ function WorkspaceShellInner() {
                         onSaveAnchor={handleSaveAnchor}
                         onVisualBlocksChange={handleVisualBlocksChange}
                       />
+                      </NotePrivacyControls>
                     </div>
                   </>
                 )}
               </main>
 
+              {!isCompact && showRecordingNotice && (
+                <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
+              )}
               <TranscriptStrip
                 visible={isCapturing && !showPlayer}
                 lectureId={doc.state.activeLectureId}
