@@ -1,3 +1,4 @@
+import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
 import type { StudyCard } from '../shared/study/studyModel';
 import {
@@ -493,6 +494,21 @@ export interface HostLink {
   askCourseQuestion?(request: CourseQaRequest): Promise<CourseQaAnswer>;
   suggestStudyCards?(lectureId: string): Promise<StudyCard[]>;
   suggestPracticeHints?(request: PracticeHintRequest): Promise<string[]>;
+  probePersonalModels?(
+    overrides: {
+      config?: EndpointConfigPatch;
+      writeOnlySecrets?: WriteOnlySecrets;
+    },
+    signal?: AbortSignal,
+  ): Promise<ProbePersonalModelsResult>;
+  testEndpointForMode?(
+    overrides: {
+      config?: EndpointConfigPatch;
+      writeOnlySecrets?: WriteOnlySecrets;
+    },
+    serviceMode?: AiServiceMode,
+  ): Promise<EndpointHealthResult>;
+  hasCloudAuth?(): boolean;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

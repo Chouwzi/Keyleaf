@@ -10,6 +10,7 @@ import {
   type VisualBlockKind,
 } from '../../shared/noteFormatting';
 import type { StudyCardSeed } from '../../shared/study/studyModel';
+import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type { QaAppliedEditSummary, QaCitation, QaTurn } from '../transport';
 import type { AppSettings, LectureStatus, NoteBlock } from '../types';
 import type { AskStreamEvent } from './pcAiClient';
@@ -253,7 +254,7 @@ export function buildTutorRequest(ctx: TutorPromptContext): {
     '7. CRITICAL FOR TRANSLATION & WHOLE-NOTE EDITS: Emit update_block for EVERY block that contains text needing changes. Even if a block already has some lines in the target language (e.g. a Vietnamese question/label on top and English bullets/sentences below), you MUST translate EVERY remaining foreign sentence, bullet, and label inside its entire multi-line content_md — never skip mixed-language blocks and never truncate lines. NEVER modify, overwrite, or retract any block marked [Visual (..., read-only): ...] unless the user explicitly asks to edit or redraw that diagram or chart.',
     '',
     `Course: ${ctx.courseTitle || 'General Study'}`,
-    ctx.glossaryHint.trim() ? `Key terms: ${ctx.glossaryHint.trim()}` : '',
+    formatCourseVocabulary(ctx.glossaryHint),
     `Session: ${ctx.lectureTitle || 'Current Session'} (${ctx.lectureStatus})`,
     '',
     'Captured session notes:',

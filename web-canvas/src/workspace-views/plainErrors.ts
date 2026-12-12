@@ -50,6 +50,16 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^Per-process application capture requires a newer version of Windows\.$/,
   /^Allow System Audio Recording for Keyleaf in System Settings, then try again\.$/,
   /^Could not capture audio from the selected source\. Please try again\.$/,
+  /^Please sign in again to continue\.$/,
+  /^You do not have access to this lecture\.$/,
+  /^This server address is not allowed\. Use a secure web address\.$/,
+  /^The note service is temporarily unavailable\. Please try again shortly\.$/,
+  /^The note service is busy right now\. Please try again shortly\.$/,
+  /^This account is currently paused\. Contact support for help\.$/,
+  /^Could not reach the cloud service\. Check your connection and try again\.$/,
+  /^Something went wrong\. Please try again shortly\.$/,
+  /^Could not load server modes\. Please try again\.$/,
+  /^Could not load mode list\. Enter a mode name directly\.$/,
 ];
 
 export function sanitizePlainError(
