@@ -210,9 +210,95 @@ export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   );
 }
 
-function sanitizeCustomInstruction(raw: string | undefined): string {
+const MAX_OUTLINE_HEADINGS = 20;
+const MAX_SYNTHESIS_MUTATIONS = 500;
+const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
+const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
+const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
+const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
+const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
+const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
+
+function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
-  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 600);
+  return raw.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, ' ').trim().slice(0, maxLength);
+}
+
+function sanitizeCustomInstruction(raw: string | undefined): string {
+  return sanitizePromptSegment(raw, 600);
+}
+
+function isHeadingBlockType(type: BlockType): boolean {
+  return type === 'h1' || type === 'h2' || type === 'h3';
+}
+
+function stripHeadingPrefix(raw: string): string {
+  return raw.replace(LINE_BREAK_RUN_RE, ' ').trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+}
+
+function measureLineIndent(line: string): number {
+  let indent = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') indent += 1;
+    else if (ch === '\t') indent += 2;
+    else break;
+  }
+  return indent;
+}
+
+function countTopLevelListItems(contentMd: string): number {
+  const nonBlank = contentMd.split(LINE_BREAK_RE).filter((line) => line.trim().length > 0);
+  if (nonBlank.length === 0) return 0;
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of nonBlank) {
+    const indent = measureLineIndent(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  let count = 0;
+  for (const line of nonBlank) {
+    if (measureLineIndent(line) === minIndent) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parseFirstOrderedNumber(contentMd: string): number | null {
+  const firstLine = contentMd
+    .split(LINE_BREAK_RE)
+    .find((line) => line.trim().length > 0)
+    ?.trim();
+  if (!firstLine) return null;
+  const match = ORDERED_LINE_PREFIX_RE.exec(firstLine);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1_000_000 ? parsed : null;
+}
+
+function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[]): {
+  outline: Array<{ id: string; type: BlockType; title: string }>;
+  blocksSinceHeading: number;
+} {
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  const outline: Array<{ id: string; type: BlockType; title: string }> = [];
+  let lastHeadingIdx = -1;
+  for (let i = 0; i < active.length; i += 1) {
+    const block = active[i]!;
+    if (isHeadingBlockType(block.type)) {
+      lastHeadingIdx = i;
+      outline.push({
+        id: block.id,
+        type: block.type,
+        title: stripHeadingPrefix(block.contentMd).replace(/\s+/g, ' ').slice(0, 80),
+      });
+    }
+  }
+  const cappedOutline =
+    outline.length > MAX_OUTLINE_HEADINGS ? outline.slice(-MAX_OUTLINE_HEADINGS) : outline;
+  const blocksSinceHeading =
+    lastHeadingIdx < 0 ? active.length : active.length - 1 - lastHeadingIdx;
+  return { outline: cappedOutline, blocksSinceHeading };
 }
 
 function buildSystemInstruction(
@@ -223,17 +309,27 @@ function buildSystemInstruction(
 ): string {
   const style = preferences?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
-  const glossary = courseGlossary?.trim().slice(0, 1000) ?? '';
+  const glossary = sanitizePromptSegment(courseGlossary, 1000);
   const lockedNote =
     lockedBlockIds.length > 0
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
       : 'No user-locked blocks.';
+
+  const actionNote =
+    action === 'polish' || action === 'rebuild'
+      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings.'
+      : action === 'ask'
+        ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
+        : '';
 
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
     `Style: ${style}.`,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
+    'Headings: start with h1/h2 when outline is empty; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
+    'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
+    actionNote,
     lockedNote,
     'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
   ];
@@ -286,12 +382,28 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
     return null;
   }
   const rawType = obj['type'];
-  const type: BlockType =
+  let type: BlockType =
     typeof rawType === 'string' && VALID_BLOCK_TYPES.has(rawType as BlockType)
       ? (rawType as BlockType)
       : 'paragraph';
 
-  const contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
+  let contentMd = typeof obj['contentMd'] === 'string' ? obj['contentMd'] : '';
+  if (type === 'paragraph' && !LINE_BREAK_RE.test(contentMd)) {
+    const trimmed = contentMd.trim();
+    const headingMatch = SINGLE_LINE_HEADING_PREFIX_RE.exec(trimmed);
+    if (headingMatch?.[1]) {
+      const title = trimmed.slice(headingMatch[0].length).trim();
+      if (title.length > 0) {
+        type = headingMatch[1].length === 1 ? 'h1' : headingMatch[1].length === 2 ? 'h2' : 'h3';
+        contentMd = title;
+      }
+    }
+  } else if (isHeadingBlockType(type)) {
+    contentMd = stripHeadingPrefix(contentMd);
+    if (contentMd.length === 0) {
+      return null;
+    }
+  }
   const codeLang =
     typeof obj['codeLang'] === 'string' && obj['codeLang'].trim().length > 0
       ? obj['codeLang'].trim().slice(0, 40)
@@ -342,15 +454,22 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
 export function sanitizeAiMutations(
   rawMutations: unknown,
   lockedBlockIds: ReadonlySet<string>,
-): { mutations: SanitizedBlockMutation[]; skippedLockedBlockIds: string[] } {
+): {
+  mutations: SanitizedBlockMutation[];
+  skippedLockedBlockIds: string[];
+  absorbedBlockIdMap: Record<string, string>;
+} {
   const mutations: SanitizedBlockMutation[] = [];
   const skippedLocked = new Set<string>();
+  const absorbedBlockIdMap: Record<string, string> = Object.create(null) as Record<string, string>;
 
   if (!Array.isArray(rawMutations)) {
-    return { mutations, skippedLockedBlockIds: [] };
+    return { mutations, skippedLockedBlockIds: [], absorbedBlockIdMap };
   }
 
-  for (const item of rawMutations) {
+  const boundedLength = Math.min(rawMutations.length, MAX_SYNTHESIS_MUTATIONS);
+  for (let idx = 0; idx < boundedLength; idx += 1) {
+    const item = rawMutations[idx];
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       continue;
     }
@@ -409,13 +528,109 @@ export function sanitizeAiMutations(
     }
   }
 
+  // O(M) single-pass bidirectional reference and duplicate-ID index so coalescing never
+  // absorbs a block referenced anywhere in the batch (including earlier retract.supersededBy)
+  // or mis-remaps citations when duplicate insert IDs exist.
+  const referencedIds = new Set<string>();
+  const insertIdCounts = new Map<string, number>();
+  const recordRef = (id: string | null | undefined) => {
+    if (id) referencedIds.add(id);
+  };
+  for (const m of mutations) {
+    if (m.type === 'insert') {
+      insertIdCounts.set(m.block.id, (insertIdCounts.get(m.block.id) ?? 0) + 1);
+      if (m.afterBlockId !== m.block.id) {
+        recordRef(m.afterBlockId);
+      }
+    } else if (m.type === 'update') {
+      recordRef(m.block.id);
+    } else if (m.type === 'retract') {
+      recordRef(m.blockId);
+      recordRef(m.supersededBy);
+    } else if (m.type === 'replace') {
+      recordRef(m.retractedBlockId);
+      recordRef(m.replacement.id);
+    }
+  }
+
+  interface CoalescedEntry {
+    mutation: SanitizedBlockMutation;
+    initialItemCount: number;
+    maxStartNumber: number;
+    lines: string[] | null;
+  }
+
+  const entries: CoalescedEntry[] = [];
+  for (let i = 0; i < mutations.length; i += 1) {
+    const curr = mutations[i]!;
+    const prevEntry = entries[entries.length - 1];
+    const prev = prevEntry?.mutation;
+    if (
+      prevEntry &&
+      prev?.type === 'insert' &&
+      curr.type === 'insert' &&
+      prev.block.type === 'numbered' &&
+      curr.block.type === 'numbered' &&
+      prev.block.status !== 'retracted' &&
+      prev.block.status === curr.block.status &&
+      ((prev.afterBlockId === null && curr.afterBlockId === null) ||
+        curr.afterBlockId === prev.block.id) &&
+      prev.block.sortKey === undefined &&
+      curr.block.sortKey === undefined &&
+      prev.block.contentMd.trim().length > 0 &&
+      curr.block.contentMd.trim().length > 0
+    ) {
+      const isReferencedOrDuplicated =
+        referencedIds.has(curr.block.id) || (insertIdCounts.get(curr.block.id) ?? 0) > 1;
+      const currFirstNum = parseFirstOrderedNumber(curr.block.contentMd);
+      const isExplicitRestart =
+        currFirstNum === 1 && (prevEntry.initialItemCount >= 2 || prevEntry.maxStartNumber >= 2);
+      if (!isReferencedOrDuplicated && !isExplicitRestart) {
+        if (!prevEntry.lines) {
+          prevEntry.lines = [prev.block.contentMd.trimEnd()];
+        }
+        prevEntry.lines.push(curr.block.contentMd.replace(LEADING_LINE_BREAKS_RE, '').trimEnd());
+        if (currFirstNum !== null && currFirstNum > prevEntry.maxStartNumber) {
+          prevEntry.maxStartNumber = currFirstNum;
+        }
+        prev.block = {
+          ...prev.block,
+          audioEndMs: Math.max(prev.block.audioEndMs, curr.block.audioEndMs),
+        };
+        absorbedBlockIdMap[curr.block.id] = prev.block.id;
+        continue;
+      }
+    }
+    const isNumberedInsert = curr.type === 'insert' && curr.block.type === 'numbered';
+    entries.push({
+      mutation: curr,
+      initialItemCount: isNumberedInsert ? countTopLevelListItems(curr.block.contentMd) : 0,
+      maxStartNumber: isNumberedInsert ? (parseFirstOrderedNumber(curr.block.contentMd) ?? 0) : 0,
+      lines: null,
+    });
+  }
+
+  const coalesced: SanitizedBlockMutation[] = entries.map((entry) => {
+    if (entry.lines && entry.mutation.type === 'insert') {
+      entry.mutation.block = {
+        ...entry.mutation.block,
+        contentMd: entry.lines.join('\n'),
+      };
+    }
+    return entry.mutation;
+  });
+
   return {
-    mutations,
+    mutations: coalesced,
     skippedLockedBlockIds: [...skippedLocked],
+    absorbedBlockIdMap,
   };
 }
 
-function sanitizeCitations(rawCitations: unknown): SynthesisCitation[] {
+function sanitizeCitations(
+  rawCitations: unknown,
+  absorbedBlockIdMap?: Readonly<Record<string, string>>,
+): SynthesisCitation[] {
   if (!Array.isArray(rawCitations)) return [];
   const out: SynthesisCitation[] = [];
   for (const item of rawCitations) {
@@ -423,7 +638,11 @@ function sanitizeCitations(rawCitations: unknown): SynthesisCitation[] {
     const obj = item as Record<string, unknown>;
     const label = typeof obj['label'] === 'string' ? obj['label'].trim().slice(0, 120) : '';
     if (!label) continue;
-    const blockId = isValidEntityId(obj['blockId']) ? obj['blockId'] : null;
+    const rawBlockId = isValidEntityId(obj['blockId']) ? obj['blockId'] : null;
+    const blockId =
+      rawBlockId && absorbedBlockIdMap && Object.hasOwn(absorbedBlockIdMap, rawBlockId)
+        ? absorbedBlockIdMap[rawBlockId]!
+        : rawBlockId;
     const audioStartMs =
       typeof obj['audioStartMs'] === 'number' &&
       Number.isFinite(obj['audioStartMs']) &&
@@ -729,12 +948,16 @@ export class NoteSynthesisModule {
       preferences,
     );
 
+    const { outline, blocksSinceHeading } = computeOutlineAndHeadingCadence(existingBlocks);
+
     const contextPayload = {
       action: input.action,
       lectureId: input.lectureId,
       question: input.question ?? null,
       transcriptHint: input.transcriptHint ?? null,
       fullTranscript: input.fullTranscript ?? null,
+      outline,
+      blocksSinceHeading,
       existingBlocks: existingBlocks.map((b) => ({
         id: b.id,
         sortKey: b.sortKey,
@@ -774,7 +997,7 @@ export class NoteSynthesisModule {
     audioBytes: number;
   }): SynthesisResult {
     const parsed = extractJsonObject(params.rawModelText);
-    const { mutations, skippedLockedBlockIds } = sanitizeAiMutations(
+    const { mutations, skippedLockedBlockIds, absorbedBlockIdMap } = sanitizeAiMutations(
       parsed['mutations'],
       params.lockedBlockIds,
     );
@@ -782,7 +1005,7 @@ export class NoteSynthesisModule {
     const verbatimTranscript =
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
     const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
-    const citations = sanitizeCitations(parsed['citations']);
+    const citations = sanitizeCitations(parsed['citations'], absorbedBlockIdMap);
 
     return {
       action: params.input.action,

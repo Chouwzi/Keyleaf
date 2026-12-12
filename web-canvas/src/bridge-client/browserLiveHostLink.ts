@@ -1,13 +1,24 @@
+import {
+  getCloudAuthTokenProvider,
+  probePersonalServerModels,
+  resolveEffectiveServiceMode,
+  resolveHostedCloudBaseUrl,
+  type AiServiceMode,
+  type CloudAuthTokenProvider,
+  type ProbePersonalModelsResult,
+} from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import { deleteLectureVisuals } from '../shared/lectureVisualStorage';
 import {
+  type BlockDelta,
   type CaptureIntentRequest,
   type CaptureProjection,
   type CaptureSourceOption,
   type CaptureTelemetryPayload,
+  type EndpointConfigPatch,
   type EndpointHealthResult,
   type HostCapabilities,
   type HostDomain,
@@ -22,6 +33,7 @@ import {
   type PlaybackTelemetryPayload,
   type StatePatch,
   type VaultIntentRequest,
+  type WriteOnlySecrets,
 } from './hostLink';
 import {
   type CaptureActionResult,
@@ -41,7 +53,14 @@ import {
   type PcNotebookStore,
 } from './live-browser/pcStorage';
 import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
+import {
+  classifyPipelineError,
+  type ClassifiedPipelineError,
+} from './live-browser/pipelineRetry';
 import { NotebookStore } from './notebookStore';
+import { CloudSyncClient, CloudSyncError } from './pwa/cloudSyncClient';
+import { HostedSynthesisBridge } from './pwa/hostedSynthesisBridge';
+import type { QaTurn } from './transport';
 import { isPlainObject, type NoteBlock } from './types';
 
 export const PINNED_MEET_EXTENSION_ID = 'cpdncineeejjkjfdemcaedklicmohkcl';
@@ -162,6 +181,11 @@ export interface BrowserLiveHostLinkOptions {
   enableWebSpeechPreview?: boolean;
   supportsMeetingAudio?: boolean;
   meetExtensionOriginOverride?: string | null;
+  cloudBaseUrl?: string | null;
+  cloudSyncClient?: CloudSyncClient;
+  getCloudAuthToken?: () => string | null | Promise<string | null>;
+  useCloudCookieAuth?: boolean;
+  serviceModeStorage?: Storage | null;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -190,6 +214,13 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly win: Window | undefined;
   private readonly clock: () => number;
   private readonly aiClient: PcAiClientLike;
+  private readonly cloudBaseUrl: string | null;
+  private readonly injectedCloudClient: CloudSyncClient | null;
+  private readonly explicitCloudAuthTokenProvider?: CloudAuthTokenProvider;
+  private readonly useCloudCookieAuth: boolean;
+  private readonly hostedBridge: HostedSynthesisBridge | null;
+  private readonly capabilities: HostCapabilities;
+  private readonly serviceModeStorage: Storage | null | undefined;
   private readonly allowedMeetOrigins: ReadonlySet<string>;
   private readonly captureSources: CaptureSourceOption[];
   private readonly player: PcAudioPlayerController;
@@ -237,6 +268,34 @@ export class BrowserLiveHostLink implements HostLink {
       preferMeet && supportsMeeting ? MEETING_CAPTURE_SOURCE.id : MIC_CAPTURE_SOURCE.id;
 
     this.aiClient = options.aiClient ?? new PcAiClient();
+    this.serviceModeStorage = options.serviceModeStorage;
+    this.explicitCloudAuthTokenProvider = options.getCloudAuthToken;
+    this.useCloudCookieAuth = options.useCloudCookieAuth ?? false;
+    this.injectedCloudClient = options.cloudSyncClient ?? null;
+    const resolvedCloudBaseUrl = options.cloudSyncClient
+      ? options.cloudSyncClient.baseUrl
+      : resolveHostedCloudBaseUrl(options.cloudBaseUrl);
+    this.cloudBaseUrl = resolvedCloudBaseUrl;
+    const cloudClient =
+      options.cloudSyncClient ??
+      (resolvedCloudBaseUrl
+        ? new CloudSyncClient({
+            baseUrl: resolvedCloudBaseUrl,
+            getAuthToken: () => {
+              const provider =
+                this.explicitCloudAuthTokenProvider ?? getCloudAuthTokenProvider();
+              return provider ? provider() : null;
+            },
+            useCookieAuth: this.useCloudCookieAuth,
+          })
+        : null);
+    this.hostedBridge = cloudClient
+      ? new HostedSynthesisBridge({ client: cloudClient, clock: this.clock })
+      : null;
+    this.capabilities = {
+      ...BROWSER_LIVE_CAPABILITIES,
+      cloudSync: Boolean(this.hostedBridge),
+    };
 
     this.player = new PcAudioPlayerController((progress) => {
       this.handlePlayerProgress(progress);
@@ -246,6 +305,21 @@ export class BrowserLiveHostLink implements HostLink {
       store: this.store,
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
+      hosted: this.hostedBridge
+        ? {
+            isActive: () => this.isHostedModeActive(),
+            getServiceFingerprintContext: () => {
+              const active = this.isHostedModeActive();
+              return {
+                serviceMode: active ? 'hosted' : 'personal',
+                cloudBaseUrl: active ? this.cloudBaseUrl ?? '' : '',
+              };
+            },
+            bridge: this.hostedBridge,
+            onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+            classifyError: (err) => this.classifyHostedOrPipelineError(err),
+          }
+        : undefined,
       enableWebSpeechPreview: Boolean(options.enableWebSpeechPreview),
       clock: this.clock,
       sleep: options.sleep,
@@ -352,6 +426,53 @@ export class BrowserLiveHostLink implements HostLink {
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {
     return this.sessionController.getAudioBlob(lectureId);
+  }
+
+  hasCloudAuth(): boolean {
+    if (this.injectedCloudClient) {
+      return this.injectedCloudClient.hasAuthConfigured();
+    }
+    return Boolean(
+      this.explicitCloudAuthTokenProvider || getCloudAuthTokenProvider() || this.useCloudCookieAuth,
+    );
+  }
+
+  probePersonalModels(
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    signal?: AbortSignal,
+  ): Promise<ProbePersonalModelsResult> {
+    const resolved = this.store.resolveSettingsForTest(overrides);
+    return probePersonalServerModels(resolved, { signal });
+  }
+
+  async testEndpointForMode(
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    serviceMode?: AiServiceMode,
+  ): Promise<EndpointHealthResult> {
+    const candidate = this.store.resolveSettingsForTest(overrides);
+    const useHosted =
+      serviceMode !== undefined
+        ? serviceMode === 'hosted' && Boolean(this.hostedBridge)
+        : this.isHostedModeActive() && Boolean(this.hostedBridge);
+    try {
+      if (useHosted && this.hostedBridge) {
+        return await this.hostedBridge.testConnection(candidate);
+      }
+      const payload = await this.aiClient.testConnection(candidate);
+      return {
+        ok: payload.ok,
+        latencyMs: payload.latencyMs,
+        model: payload.model,
+        error: payload.error,
+      };
+    } catch {
+      return {
+        ok: false,
+        latencyMs: 0,
+        model: candidate.liveModel,
+        error: 'Could not reach server. Check the address or Wi-Fi.',
+      };
+    }
   }
 
   async importLectureFile(
@@ -719,26 +840,9 @@ export class BrowserLiveHostLink implements HostLink {
   private handleTestEndpoint(
     frame: Extract<IntentRequest, { op: 'vault.testEndpoint' }>,
   ): void {
-    const candidate = this.store.resolveSettingsForTest(frame.payload);
-    void this.aiClient
-      .testConnection(candidate)
-      .then((payload) => {
-        const health: EndpointHealthResult = {
-          ok: payload.ok,
-          latencyMs: payload.latencyMs,
-          model: payload.model,
-          error: payload.error,
-        };
-        this.replyOk(frame.intentId, health);
-      })
-      .catch(() => {
-        this.replyOk(frame.intentId, {
-          ok: false,
-          latencyMs: 0,
-          model: candidate.liveModel,
-          error: 'Could not reach server. Check the address or Wi-Fi.',
-        } satisfies EndpointHealthResult);
-      });
+    void this.testEndpointForMode(frame.payload).then((health) => {
+      this.replyOk(frame.intentId, health);
+    });
   }
 
   private replyCaptureAction(intentId: string, result: CaptureActionResult): void {
@@ -840,6 +944,77 @@ export class BrowserLiveHostLink implements HostLink {
     try {
       switch (p.action) {
         case 'ask': {
+          if (this.isHostedModeActive() && this.hostedBridge) {
+            const lecture = this.store.getLectures().find((l) => l.id === p.lectureId);
+            if (!lecture) {
+              this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
+              return;
+            }
+            const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
+            const existingBlocks = this.store.getBlocks(p.lectureId);
+            const recentTranscripts = this.sessionController.getRecentTranscripts(p.lectureId);
+            const askRes = await this.hostedBridge.askQuestion({
+              lectureId: p.lectureId,
+              question: p.question,
+              settings: this.store.getInternalSettings(),
+              preferences: this.store.getPreferences(),
+              courseGlossary: course?.glossaryHint ?? '',
+              recentTranscripts,
+              existingBlocks,
+              nextRevision: this.store.getRevision() + 1,
+            });
+            this.syncHostedFallbackModel('deep', askRes.fallbackModelUsed);
+
+            const now = this.clock();
+            let appliedCount = 0;
+            let actionId: string | null = null;
+            if (askRes.deltas.length > 0) {
+              const snapshot = existingBlocks.map((b) => ({ ...b }));
+              appliedCount = this.commitHostedBlockDeltas(p.lectureId, askRes.deltas);
+              if (appliedCount > 0) {
+                actionId = `qa_edit_${now}_${Math.random().toString(36).slice(2, 6)}`;
+                this.qaUndoSnapshots.set(actionId, snapshot);
+              }
+            }
+
+            const prevTurns = this.store.getQaTurns(p.lectureId);
+            const userTurn: QaTurn = {
+              id: `qa_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              lectureId: p.lectureId,
+              role: 'user',
+              contentMd: p.question.trim(),
+              createdAt: now,
+            };
+            const assistantTurn: QaTurn = {
+              id: `qa_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
+              lectureId: p.lectureId,
+              role: 'assistant',
+              contentMd:
+                askRes.answerMd ||
+                (appliedCount > 0 ? 'Updated your lecture notes.' : 'No additional answer returned.'),
+              createdAt: now + 1,
+              citations: askRes.citations,
+              ...(actionId
+                ? {
+                    appliedEdit: {
+                      actionId,
+                      summary: `Updated ${appliedCount} note ${appliedCount === 1 ? 'section' : 'sections'}`,
+                      changedCount: appliedCount,
+                    },
+                  }
+                : {}),
+            };
+            const nextTurns = [...prevTurns, userTurn, assistantTurn];
+            this.store.setQaTurns(p.lectureId, nextTurns);
+            if (appliedCount > 0) {
+              this.emitNotebookReset();
+            } else {
+              this.emitNotebookDelta({ qaTurns: nextTurns });
+            }
+            this.replyOk(frame.intentId, { qaTurns: nextTurns });
+            return;
+          }
+
           let mutated = false;
           const turns = await runLiveLectureQaTurn({
             store: this.store as unknown as PcNotebookStore,
@@ -913,12 +1088,123 @@ export class BrowserLiveHostLink implements HostLink {
         }
       }
     } catch (err) {
+      if (err instanceof CloudSyncError) {
+        this.replyError(frame.intentId, err.hostErrorCode, err.userMessage);
+        return;
+      }
       const msg =
         err instanceof Error && err.message.trim().length > 0
           ? err.message
           : 'Could not complete assistant request.';
       this.replyError(frame.intentId, 'NETWORK_ERROR', msg);
     }
+  }
+
+  // ─── Hosted Mode Helpers ───────────────────────────────────────────────────
+
+  private isHostedModeActive(): boolean {
+    if (!this.hostedBridge) return false;
+    const settings = this.store.getInternalSettings();
+    const hasPersonalCredentials =
+      settings.baseUrl.trim().length > 0 &&
+      (settings.hasApiKey === true || settings.apiKey.trim().length > 0);
+    return (
+      resolveEffectiveServiceMode({
+        cloudSyncAvailable: this.capabilities.cloudSync,
+        hasPersonalCredentials,
+        hasCloudAuth: this.hasCloudAuth(),
+        storage: this.serviceModeStorage,
+      }) === 'hosted'
+    );
+  }
+
+  private syncHostedFallbackModel(slot: 'fast' | 'deep', model: string | null): void {
+    if (!model || this.disposed) return;
+    this.store.updateEndpoint(
+      slot === 'fast' ? { liveModel: model } : { consolidatorModel: model },
+    );
+    this.emitVaultReset();
+  }
+
+  private commitHostedBlockDeltas(lectureId: string, deltas: readonly BlockDelta[]): number {
+    return this.sessionController.commitHostedBlockDeltas(lectureId, deltas);
+  }
+
+  private classifyHostedOrPipelineError(err: unknown): ClassifiedPipelineError {
+    if (err instanceof CloudSyncError) {
+      switch (err.reason) {
+        case 'AUTH_REQUIRED':
+        case 'FORBIDDEN':
+        case 'USER_SUSPENDED':
+          return {
+            kind: 'auth',
+            retryable: false,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: true,
+            hostErrorCode: err.hostErrorCode,
+          };
+        case 'MODEL_NOT_ALLOWED':
+        case 'NOT_FOUND':
+          return {
+            kind: 'not_found',
+            retryable: false,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: true,
+            hostErrorCode: err.hostErrorCode,
+          };
+        case 'QUOTA_EXCEEDED':
+          return {
+            kind: 'quota_exhausted',
+            retryable: false,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: true,
+            hostErrorCode: err.hostErrorCode,
+          };
+        case 'RATE_LIMITED':
+          return {
+            kind: 'rate_limited',
+            retryable: true,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: false,
+            hostErrorCode: err.hostErrorCode,
+          };
+        case 'SERVICE_UNAVAILABLE':
+          return {
+            kind: 'server_overloaded',
+            retryable: true,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: false,
+            hostErrorCode: err.hostErrorCode,
+          };
+        case 'INVALID_AUDIO':
+        case 'AUDIO_TOO_LARGE':
+        case 'INVALID_INPUT':
+        case 'INVALID_SERVER_ADDRESS':
+          return {
+            kind: 'bad_request',
+            retryable: false,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: false,
+            hostErrorCode: err.hostErrorCode,
+          };
+        default:
+          return {
+            kind: 'network',
+            retryable: true,
+            retryAfterMs: null,
+            userMessage: err.userMessage,
+            openSettingsSuggested: false,
+            hostErrorCode: err.hostErrorCode,
+          };
+      }
+    }
+    return classifyPipelineError(err);
   }
 
   // ─── Playback & Frame Emitters ────────────────────────────────────────────
@@ -1057,7 +1343,7 @@ export class BrowserLiveHostLink implements HostLink {
       kind: 'reset',
       generation: this.generations.vault,
       domain: 'vault',
-      patch: this.store.getVaultProjection(BROWSER_LIVE_CAPABILITIES),
+      patch: this.store.getVaultProjection(this.capabilities),
     });
   }
 
