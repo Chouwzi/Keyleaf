@@ -75,7 +75,13 @@ export const DEFAULT_PC_AI_TIMEOUTS: PcAiTimeouts = {
 };
 
 const REASONING_REJECT_RE =
-  /reasoning_effort|thinking_(?:level|budget|config)|(?:does not support|not supported|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|unsupported|disabled|invalid)/i;
+  /reasoning_effort|thinking_(?:level|budget|config)|(?:does not support|not supported|not enabled|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|not enabled|unsupported|disabled|invalid)/i;
+
+const INVALID_API_KEY_400_RE =
+  /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:not valid|invalid|expired|missing|required)\b|\b(?:pass|provide|enter|invalid|missing)[^.\n]{0,25}\b(?:valid\s+)?api[\s_-]?key\b|\bapi_key_invalid\b/i;
+
+const MODEL_NOT_FOUND_400_RE =
+  /\bmodel\b[^.\n]{0,60}\b(?:not found|does not exist|doesn't exist|unknown|no longer available)\b|\b(?:unknown|invalid|nonexistent)\s+model(?:\s+id)?\b|\bis not a valid model(?:\s+id)?\b/i;
 
 const EXPLICIT_EFFORT_SUFFIX_RE = /-(?:none|minimal|low|medium|high|xhigh)$/i;
 const STREAM_REJECT_RE = /\b(?:stream(?:ing)?|sse)\b/i;
@@ -348,6 +354,43 @@ function isQuotaExhaustedError(
   return false;
 }
 
+function inferSpecificStatusFrom400(
+  errObj: Record<string, unknown> | null,
+  root: Record<string, unknown> | null,
+  errMessage: string,
+): 401 | 403 | 404 | null {
+  for (const field of [errObj?.code, errObj?.type]) {
+    if (typeof field !== 'string') continue;
+    const key = field.trim().toLowerCase();
+    if (!Object.hasOwn(STRING_ERROR_CODE_TO_HTTP, key)) continue;
+    const mapped = STRING_ERROR_CODE_TO_HTTP[key];
+    if (mapped === 401 || mapped === 403 || mapped === 404) {
+      return mapped;
+    }
+  }
+
+  let details: unknown[] = [];
+  if (Array.isArray(errObj?.details)) {
+    details = errObj.details;
+  } else if (Array.isArray(root?.details)) {
+    details = root.details;
+  }
+  for (const entry of details) {
+    if (!entry || typeof entry !== 'object') continue;
+    const reason = (entry as Record<string, unknown>).reason;
+    if (typeof reason !== 'string') continue;
+    const upper = reason.trim().toUpperCase();
+    if (upper === 'API_KEY_INVALID' || upper === 'API_KEY_EXPIRED') return 401;
+    if (upper === 'API_KEY_HTTP_REFERRER_BLOCKED' || upper === 'API_KEY_IP_ADDRESS_BLOCKED') {
+      return 403;
+    }
+  }
+
+  if (INVALID_API_KEY_400_RE.test(errMessage)) return 401;
+  if (MODEL_NOT_FOUND_400_RE.test(errMessage)) return 404;
+  return null;
+}
+
 export function classifyHttpErrorPayload(
   status: number,
   bodyTextOrJson?: string | unknown,
@@ -422,6 +465,25 @@ export function classifyHttpErrorPayload(
     });
   }
   if (effectiveStatus === 400) {
+    const specificStatus = inferSpecificStatusFrom400(errObj, root, errMessage);
+    if (specificStatus === 401) {
+      return new PcAiError('auth', 'Invalid access key.', {
+        status: 400,
+        retryable: false,
+      });
+    }
+    if (specificStatus === 403) {
+      return new PcAiError('auth', 'Access denied. Check your access key.', {
+        status: 400,
+        retryable: false,
+      });
+    }
+    if (specificStatus === 404) {
+      return new PcAiError('not_found', 'Selected note mode was not found on the server.', {
+        status: 400,
+        retryable: false,
+      });
+    }
     return new PcAiError('bad_request', 'Server returned an unexpected response.', {
       status: 400,
       retryable: false,

@@ -2712,5 +2712,112 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       expect(contentTexts.every((t) => !t.includes('<thi') && !t.includes('<TH'))).toBe(true);
       expect(contentTexts.at(-1)).toBe('Visible answer');
     });
+
+    it('classifies HTTP 400 Google invalid API key and invalid model payloads instead of generic unexpected response', () => {
+      const googleInvalidKey = classifyHttpErrorPayload(
+        400,
+        JSON.stringify([
+          {
+            error: {
+              code: 400,
+              message: 'Please pass a valid API key',
+              status: 'INVALID_ARGUMENT',
+            },
+          },
+        ]),
+      );
+      expect(googleInvalidKey.kind).toBe('auth');
+      expect(googleInvalidKey.retryable).toBe(false);
+      expect(googleInvalidKey.message).toBe('Invalid access key.');
+
+      const googleErrorInfoKey = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'API key not valid. Please pass a valid API key.',
+            status: 'INVALID_ARGUMENT',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                reason: 'API_KEY_INVALID',
+              },
+            ],
+          },
+        }),
+      );
+      expect(googleErrorInfoKey.kind).toBe('auth');
+      expect(googleErrorInfoKey.message).toBe('Invalid access key.');
+
+      const openAiCodeAuth = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({ error: { code: 'invalid_api_key', message: 'Bad key' } }),
+      );
+      expect(openAiCodeAuth.kind).toBe('auth');
+      expect(openAiCodeAuth.message).toBe('Invalid access key.');
+
+      const openRouterInvalidModel = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: { message: 'gemini-flash-lite-lastest is not a valid model ID' },
+        }),
+      );
+      expect(openRouterInvalidModel.kind).toBe('not_found');
+      expect(openRouterInvalidModel.retryable).toBe(false);
+      expect(openRouterInvalidModel.message).toBe('Selected note mode was not found on the server.');
+
+      const openAiCodeModelMissing = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: { code: 'model_not_found', message: 'The requested model does not exist' },
+        }),
+      );
+      expect(openAiCodeModelMissing.kind).toBe('not_found');
+      expect(openAiCodeModelMissing.message).toBe('Selected note mode was not found on the server.');
+
+      // Generic 400 without auth/model-not-found signals stays bad_request
+      const missingModelParam = classifyHttpErrorPayload(
+        400,
+        JSON.stringify([{ error: { code: 400, message: 'model is not specified', status: 'INVALID_ARGUMENT' } }]),
+      );
+      expect(missingModelParam.kind).toBe('bad_request');
+      expect(missingModelParam.message).toBe('Server returned an unexpected response.');
+    });
+
+    it('strips reasoning_effort and retries when Google returns "Thinking is not enabled for this model"', async () => {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fakeFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(parsed);
+        if (parsed.reasoning_effort !== undefined) {
+          return new Response(
+            JSON.stringify([
+              {
+                error: {
+                  code: 400,
+                  message: 'Thinking is not enabled for this model',
+                  status: 'INVALID_ARGUMENT',
+                },
+              },
+            ]),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: fakeFetch });
+      const health = await client.testConnection({
+        ...GOOGLE_SETTINGS,
+        liveModel: 'gemini-3.5-transcribe',
+      });
+      expect(health.ok).toBe(true);
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[0]?.reasoning_effort).toBe('low');
+      expect(sentBodies[1]?.reasoning_effort).toBeUndefined();
+    });
   });
 });

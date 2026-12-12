@@ -1,5 +1,4 @@
 import {
-  CLOUD_MODEL_ID_REGEX,
   CloudSyncClient,
   CloudSyncError,
   CLOUD_SYNC_USER_MESSAGES,
@@ -43,6 +42,8 @@ export interface ProbePersonalModelsResult {
 
 const MAX_PERSONAL_MODELS_RESPONSE_BYTES = 512 * 1024; // 512 KiB
 const DEFAULT_PERSONAL_PROBE_TIMEOUT_MS = 12_000;
+const PERSONAL_MODEL_ID_REGEX =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}(?:\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79})?$/;
 
 function getDefaultStorage(): Storage | null {
   try {
@@ -236,15 +237,26 @@ function parsePersonalModelsPayload(raw: unknown): PersonalDiscoveredModel[] {
 
     let rawId = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
     if (!rawId && typeof rec['name'] === 'string') {
-      rawId = rec['name'].trim().replace(/^models\//, '');
+      rawId = rec['name'].trim();
     }
-    if (!rawId || !CLOUD_MODEL_ID_REGEX.test(rawId) || seen.has(rawId)) {
+    rawId = rawId.replace(/^models\//, '');
+    if (
+      !rawId ||
+      rawId.length > 120 ||
+      rawId.includes('..') ||
+      !PERSONAL_MODEL_ID_REGEX.test(rawId) ||
+      seen.has(rawId)
+    ) {
       continue;
     }
     seen.add(rawId);
-    const displayName =
+    const rawDisplayName =
       typeof rec['displayName'] === 'string' && rec['displayName'].trim().length > 0
-        ? rec['displayName'].trim()
+        ? rec['displayName']
+        : rec['display_name'];
+    const displayName =
+      typeof rawDisplayName === 'string' && rawDisplayName.trim().length > 0
+        ? rawDisplayName.trim()
         : rawId;
     discovered.push({ id: rawId, displayName });
   }

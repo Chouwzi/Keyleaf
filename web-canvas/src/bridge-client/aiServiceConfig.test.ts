@@ -224,6 +224,52 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     expect(failedResult.ok).toBe(false);
     expect(failedResult.models).toEqual([]);
     expect(failedResult.error).toBe('Could not load mode list. Enter a mode name directly.');
+
+    // 4. Google OpenAI-compat /v1beta/openai/models returns id: "models/..." with snake_case display_name
+    //    and OpenRouter/Together returns single-slash "provider/model" IDs while traversal stays rejected.
+    const googleModelsFetch = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe('https://generativelanguage.googleapis.com/v1beta/openai/models');
+      return new Response(
+        JSON.stringify({
+          object: 'list',
+          data: [
+            {
+              id: 'models/gemini-3-flash-preview',
+              object: 'model',
+              owned_by: 'google',
+              display_name: 'Gemini 3 Flash Preview',
+            },
+            {
+              id: 'models/gemini-flash-lite-latest',
+              object: 'model',
+              owned_by: 'google',
+              display_name: 'Gemini Flash-Lite Latest',
+            },
+            { id: 'google/gemini-2.5-flash', display_name: 'Google: Gemini 2.5 Flash' },
+            { id: 'models/../evil-traversal' },
+            { id: 'provider/../../escape' },
+            { id: 'a/b/c' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const googleResult = await probePersonalServerModels(
+      {
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        apiKey: 'test-key',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+      },
+      { fetchFn: googleModelsFetch },
+    );
+    expect(googleResult.ok).toBe(true);
+    expect(googleResult.models).toEqual([
+      { id: 'gemini-flash-lite-latest', displayName: 'Gemini Flash-Lite Latest' },
+      { id: 'gemini-3-flash-preview', displayName: 'Gemini 3 Flash Preview' },
+      { id: 'google/gemini-2.5-flash', displayName: 'Google: Gemini 2.5 Flash' },
+    ]);
   });
 
   it('routes HostedSynthesisBridge and BrowserLiveHostLink hosted mode cleanly with MODEL_NOT_ALLOWED self-heal and user_locked preservation', async () => {
