@@ -70,7 +70,7 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
-import { TaskOverview } from './TaskOverview';
+import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
 import { toggleTaskLine } from './taskMarkdown';
 import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
@@ -298,7 +298,7 @@ function WorkspaceShellInner() {
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
-  const [allNoteTaskHits, setAllNoteTaskHits] = useState<SearchHit[]>([]);
+  const [allNoteSearch, setAllNoteSearch] = useState<AllNoteTaskSearch>({ status: 'idle' });
   const [exportResult, setExportResult] = useState<ExportResultPayload | null>(null);
   const [testConnectionResult, setTestConnectionResult] =
     useState<TestConnectionResultPayload | null>(null);
@@ -317,36 +317,38 @@ function WorkspaceShellInner() {
   const prevSilencedRef = useRef<boolean>(false);
   const pendingCaptureOpRef = useRef<'start' | 'resume' | null>(null);
 
-  const refreshAllNoteTaskHits = useCallback(async () => {
+  const refreshAllNoteTaskHits = useCallback(async (
+    lectureId: string | null,
+    showLoading = true,
+  ) => {
     const requestId = ++allNoteTaskSearchSeqRef.current;
-    let reply: Awaited<ReturnType<typeof doc.searchTasks>>;
+    if (showLoading) setAllNoteSearch({ status: 'loading', lectureId });
+    let hits: SearchHit[] | null = null;
     try {
-      reply = await doc.searchTasks();
+      const reply = await doc.searchTasks();
+      if (reply.ok) hits = Array.isArray(reply.data?.hits) ? reply.data.hits : [];
     } catch {
-      const current = requestId === allNoteTaskSearchSeqRef.current;
-      if (current) {
-        pushToast({ kind: 'error', title: 'Could not search for tasks' });
-      }
-      return { hits: [] as SearchHit[], ok: false, current };
+      // Rejected requests use the same error state as unsuccessful replies.
     }
-    const hits = reply.ok && Array.isArray(reply.data?.hits) ? reply.data.hits : [];
-    const current = requestId === allNoteTaskSearchSeqRef.current;
-    if (current) {
-      if (!reply.ok) pushToast({ kind: 'error', title: 'Could not search for tasks' });
-      else setAllNoteTaskHits(hits);
+    if (requestId !== allNoteTaskSearchSeqRef.current) return null;
+    if (!hits) {
+      setAllNoteSearch({ status: 'error', lectureId });
+      pushToast({ kind: 'error', title: 'Could not search for tasks' });
+      return null;
     }
-    return { hits, ok: reply.ok, current };
+    setAllNoteSearch({ status: 'ready', lectureId, hits });
+    return hits;
   }, [doc.searchTasks, pushToast]);
 
-  const loadAllNoteTasks = useCallback(async () => {
-    const result = await refreshAllNoteTaskHits();
-    return result.current ? result.ok : true;
-  }, [refreshAllNoteTaskHits]);
+  const cancelAllNoteTasks = useCallback(() => {
+    allNoteTaskSearchSeqRef.current++;
+    setAllNoteSearch({ status: 'idle' });
+  }, []);
 
   const handleRemoteTaskToggle = useCallback(async (hit: SearchHit, lineIndex: number) => {
-    const result = await refreshAllNoteTaskHits();
-    if (!result.ok || !result.current) return;
-    const hits = result.hits;
+    const lectureId = doc.state.activeLectureId;
+    const hits = await refreshAllNoteTaskHits(lectureId, false);
+    if (!hits) return;
     const latest = hits.find(({ lectureId, blockId }) => lectureId === hit.lectureId && blockId === hit.blockId);
     if (!latest || latest.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
       pushToast({ kind: 'info', title: 'This task changed. Check the updated list.' });
@@ -354,14 +356,15 @@ function WorkspaceShellInner() {
     }
     const contentMd = toggleTaskLine(latest.snippet, latest.blockType, lineIndex);
     if (contentMd === null) return;
+    const searchId = allNoteTaskSearchSeqRef.current;
     const reply = await doc.editBlock({
       lectureId: hit.lectureId,
       blockId: hit.blockId,
       contentMd,
     });
     if (!reply.ok) pushToast({ kind: 'error', title: 'Could not update task' });
-    await refreshAllNoteTaskHits();
-  }, [doc.editBlock, pushToast, refreshAllNoteTaskHits]);
+    if (searchId === allNoteTaskSearchSeqRef.current) await refreshAllNoteTaskHits(lectureId, false);
+  }, [doc.editBlock, doc.state.activeLectureId, pushToast, refreshAllNoteTaskHits]);
 
   const {
     restoreAnchorBlockId,
@@ -2030,10 +2033,11 @@ function WorkspaceShellInner() {
                     >
                       <TaskOverview
                         blocks={doc.state.blocks}
-                        remoteTaskHits={allNoteTaskHits}
+                        allNoteSearch={allNoteSearch}
                         activeLectureId={doc.state.activeLectureId}
                         hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
-                        onLoadAllNotes={loadAllNoteTasks}
+                        onLoadAllNotes={refreshAllNoteTaskHits}
+                        onCancelAllNotes={cancelAllNoteTasks}
                         onToggle={(block, lineIndex) => {
                           const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
                           if (contentMd !== null) void doc.editBlock({

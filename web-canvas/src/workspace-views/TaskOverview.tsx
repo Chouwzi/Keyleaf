@@ -4,6 +4,11 @@ import { CustomButton } from '../ui-primitives';
 import { collectTaskLines, type ParsedTaskLine } from './taskMarkdown';
 
 type Task = ParsedTaskLine & { block?: NoteBlock; hit?: SearchHit };
+export type AllNoteTaskSearch =
+  | { status: 'idle' }
+  | { status: 'loading' | 'error'; lectureId: string | null }
+  | { status: 'ready'; lectureId: string | null; hits: readonly SearchHit[] };
+
 function collectTasks(blocks: readonly NoteBlock[]): Task[] {
   return blocks.flatMap((block) =>
     collectTaskLines(block.contentMd, block.type).map((task) => ({ ...task, block })),
@@ -20,50 +25,42 @@ function collectRemoteTasks(hits: readonly SearchHit[], activeLectureId: string 
 
 export function TaskOverview({
   blocks,
-  remoteTaskHits,
+  allNoteSearch,
   activeLectureId,
   hasOtherLectures,
   onLoadAllNotes,
+  onCancelAllNotes,
   onToggle,
   onToggleRemote,
 }: {
   blocks: readonly NoteBlock[];
-  remoteTaskHits: readonly SearchHit[];
+  allNoteSearch: AllNoteTaskSearch;
   activeLectureId: string | null;
   hasOtherLectures: boolean;
-  onLoadAllNotes: () => Promise<boolean | void> | boolean | void;
+  onLoadAllNotes: (lectureId: string | null) => void;
+  onCancelAllNotes: () => void;
   onToggle: (block: NoteBlock, lineIndex: number) => void;
   onToggleRemote: (hit: SearchHit, lineIndex: number) => Promise<void> | void;
 }) {
   const [showCompleted, setShowCompleted] = useState(false);
-  const [showAllNotes, setShowAllNotes] = useState(false);
-  const [allNotesLoading, setAllNotesLoading] = useState(false);
-  const [allNotesLoaded, setAllNotesLoaded] = useState(false);
-  const [allNotesLoadFailed, setAllNotesLoadFailed] = useState(false);
+  const [allNotesSelected, setAllNotesSelected] = useState(false);
+  const showAllNotes = hasOtherLectures && allNotesSelected;
   const [savingRemoteTask, setSavingRemoteTask] = useState(false);
   useEffect(() => {
+    if (!hasOtherLectures) setAllNotesSelected(false);
+  }, [hasOtherLectures]);
+  useEffect(() => {
     if (!showAllNotes) return;
-    let active = true;
-    setAllNotesLoading(true);
-    setAllNotesLoaded(false);
-    setAllNotesLoadFailed(false);
-    void Promise.resolve(onLoadAllNotes())
-      .then((loaded) => {
-        if (active) setAllNotesLoadFailed(loaded === false);
-      })
-      .catch(() => {
-        if (active) setAllNotesLoadFailed(true);
-      })
-      .finally(() => {
-        if (!active) return;
-        setAllNotesLoading(false);
-        setAllNotesLoaded(true);
-      });
-    return () => { active = false; };
-  }, [activeLectureId, onLoadAllNotes, showAllNotes]);
+    onLoadAllNotes(activeLectureId);
+    return onCancelAllNotes;
+  }, [activeLectureId, onCancelAllNotes, onLoadAllNotes, showAllNotes]);
+  const currentSearch = showAllNotes && allNoteSearch.status !== 'idle' &&
+    allNoteSearch.lectureId === activeLectureId ? allNoteSearch : null;
+  const allNotesLoading = showAllNotes && (!currentSearch || currentSearch.status === 'loading');
+  const allNotesLoadFailed = currentSearch?.status === 'error';
   const tasks = [
     ...collectTasks(blocks),
-    ...(showAllNotes && allNotesLoaded ? collectRemoteTasks(remoteTaskHits, activeLectureId) : []),
+    ...(currentSearch?.status === 'ready' ? collectRemoteTasks(currentSearch.hits, activeLectureId) : []),
   ];
   if (tasks.length === 0 && !hasOtherLectures) return null;
   const openTasks = tasks.filter((task) => !task.done);
@@ -73,7 +70,7 @@ export function TaskOverview({
       <h2 className="text-sm font-semibold">Open tasks · {openTasks.length}</h2>
       <div className="flex flex-wrap gap-1">
         {hasOtherLectures ? <CustomButton variant={showAllNotes ? 'primary' : 'outline'} size="sm" aria-pressed={showAllNotes} onClick={() => {
-          setShowAllNotes((visible) => !visible);
+          setAllNotesSelected((visible) => !visible);
         }}>
           {showAllNotes ? 'Current note only' : 'Search all notes'}
         </CustomButton> : null}
@@ -110,7 +107,7 @@ export function TaskOverview({
     {!allNotesLoading && !allNotesLoadFailed && visibleTasks.length === 0 ? <p role="status" className="px-2 py-3 text-sm opacity-70">
       {tasks.length > 0
           ? 'No open tasks. Show completed tasks to review them.'
-          : showAllNotes && allNotesLoaded
+          : currentSearch?.status === 'ready'
             ? 'No tasks found in other notes.'
             : 'No tasks in this note. Search all notes to include tasks from other notes.'}
     </p> : null}

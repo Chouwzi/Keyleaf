@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SearchHit } from '../bridge-client/types';
-import { TaskOverview } from './TaskOverview';
+import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,69 +17,52 @@ afterEach(() => {
   container = null;
 });
 
+function mountTaskOverview() {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const onLoadAllNotes = vi.fn();
+  const onCancelAllNotes = vi.fn();
+  const onToggleRemote = vi.fn();
+  const onToggle = vi.fn();
+  const render = (
+    allNoteSearch: AllNoteTaskSearch = { status: 'idle' },
+    hasOtherLectures = true,
+  ) => act(() => root!.render(
+    <TaskOverview
+      blocks={[]}
+      allNoteSearch={allNoteSearch}
+      activeLectureId="lecture-current"
+      hasOtherLectures={hasOtherLectures}
+      onLoadAllNotes={onLoadAllNotes}
+      onCancelAllNotes={onCancelAllNotes}
+      onToggle={onToggle}
+      onToggleRemote={onToggleRemote}
+    />,
+  ));
+  const panel = container;
+  const findButton = (label: string) => Array.from(panel.querySelectorAll('button'))
+    .find((button) => button.textContent === label);
+  const click = (label: string) => act(() => findButton(label)!.click());
+  return { panel, render, findButton, click, onLoadAllNotes, onCancelAllNotes, onToggleRemote };
+}
+
 describe('TaskOverview', () => {
-  it('shows load errors instead of reporting an empty remote task list', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    act(() => root!.render(
-      <TaskOverview
-        blocks={[]}
-        remoteTaskHits={[]}
-        activeLectureId="lecture-current"
-        hasOtherLectures
-        onLoadAllNotes={async () => false}
-        onToggle={vi.fn()}
-        onToggleRemote={vi.fn()}
-      />,
-    ));
-
-    await act(async () => {
-      container!.querySelector('button[aria-pressed="false"]')?.dispatchEvent(
-        new MouseEvent('click', { bubbles: true }),
-      );
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(container.textContent).toContain('Could not load tasks from other notes.');
-    expect(container.textContent).not.toContain('No tasks found in other notes.');
-  });
-
-  it('distinguishes selected scope controls and explains empty task states', async () => {
-    const onLoadAllNotes = vi.fn(async () => undefined);
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    act(() => root!.render(
-      <TaskOverview
-        blocks={[]}
-        remoteTaskHits={[]}
-        activeLectureId="lecture-current"
-        hasOtherLectures
-        onLoadAllNotes={onLoadAllNotes}
-        onToggle={vi.fn()}
-        onToggleRemote={vi.fn()}
-      />,
-    ));
-
-    expect(container.textContent).toContain('No tasks in this note.');
-    const searchAllNotes = [...container.querySelectorAll<HTMLButtonElement>('button')]
-      .find((button) => button.textContent === 'Search all notes')!;
+  it('distinguishes selected scope controls and explains empty task states', () => {
+    const { panel, render, findButton, click, onLoadAllNotes } = mountTaskOverview();
+    render();
+    expect(panel.textContent).toContain('No tasks in this note.');
+    const searchAllNotes = findButton('Search all notes')!;
     expect(searchAllNotes.getAttribute('aria-pressed')).toBe('false');
     expect(searchAllNotes.className).toContain('transition-');
 
-    await act(async () => {
-      searchAllNotes.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      await Promise.resolve();
-    });
-    const currentNoteOnly = [...container.querySelectorAll<HTMLButtonElement>('button')]
-      .find((button) => button.textContent === 'Current note only')!;
+    click('Search all notes');
+    render({ status: 'ready', lectureId: 'lecture-current', hits: [] });
+    const currentNoteOnly = findButton('Current note only')!;
     expect(currentNoteOnly.getAttribute('aria-pressed')).toBe('true');
     expect(currentNoteOnly.style.backgroundColor).toBe('var(--accent)');
-    expect(container.textContent).toContain('No tasks found in other notes.');
-    expect(onLoadAllNotes).toHaveBeenCalledOnce();
+    expect(panel.textContent).toContain('No tasks found in other notes.');
+    expect(onLoadAllNotes).toHaveBeenCalledExactlyOnceWith('lecture-current');
   });
 
   it('shows open tasks from other lectures and routes completion to their source note', async () => {
@@ -94,37 +77,25 @@ describe('TaskOverview', () => {
       audioStartMs: 0,
       rank: 1,
     };
-    const onToggleRemote = vi.fn();
-    const onLoadAllNotes = vi.fn();
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    act(() => root!.render(
-      <TaskOverview
-        blocks={[]}
-        remoteTaskHits={[hit]}
-        activeLectureId="lecture-current"
-        hasOtherLectures
-        onLoadAllNotes={onLoadAllNotes}
-        onToggle={vi.fn()}
-        onToggleRemote={onToggleRemote}
-      />,
-    ));
-
-    await act(async () => {
-      container!.querySelector('button[aria-pressed="false"]')?.dispatchEvent(
-        new MouseEvent('click', { bubbles: true }),
-      );
-    });
-    expect(onLoadAllNotes).toHaveBeenCalledOnce();
-    expect(container.textContent).toContain('Prepare exam notes');
-    expect(container.textContent).toContain('Previous lecture');
-    await act(async () => {
-      container!.querySelector('[aria-label="Complete task"]')?.dispatchEvent(
-        new MouseEvent('click', { bubbles: true }),
-      );
-    });
+    const { panel, render, findButton, click, onLoadAllNotes, onCancelAllNotes, onToggleRemote } = mountTaskOverview();
+    render();
+    click('Search all notes');
+    render({ status: 'ready', lectureId: 'lecture-current', hits: [hit] });
+    expect(panel.textContent).toContain('Prepare exam notes');
+    expect(panel.textContent).toContain('Previous lecture');
+    await act(async () => findButton('Complete')!.click());
     expect(onToggleRemote).toHaveBeenCalledWith(hit, 1);
+
+    render({ status: 'error', lectureId: 'lecture-current' });
+    expect(panel.textContent).toContain('Could not load tasks from other notes.');
+    expect(panel.textContent).not.toContain('Prepare exam notes');
+    expect(panel.textContent).not.toContain('No tasks found in other notes.');
+
+    render({ status: 'ready', lectureId: 'lecture-current', hits: [hit] }, false);
+    expect(onCancelAllNotes).toHaveBeenCalledOnce();
+    expect(panel.textContent).toBe('');
+    render();
+    expect(findButton('Search all notes')?.getAttribute('aria-pressed')).toBe('false');
+    expect(onLoadAllNotes).toHaveBeenCalledOnce();
   });
 });
