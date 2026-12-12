@@ -24,6 +24,7 @@ export interface BlockEditSyncDeps {
   getLectureId: () => string | null;
   getHydratedLectureId: () => string | null | undefined;
   getMode: () => 'live' | 'edit';
+  getHostBlockRevision?: (lectureId: string, blockId: string) => number | undefined;
   getOnEditBlock: () =>
     | ((payload: {
         lectureId: string;
@@ -175,11 +176,11 @@ export class BlockEditSyncController {
     for (const [blockId, pending] of this.pendingLocalEdits) {
       const current = currentBlocks.get(blockId);
       if (
-        !current ||
-        (current.type === pending.payload.type &&
-          current.contentMd === pending.payload.contentMd &&
-          current.codeLang === pending.payload.codeLang) ||
-        current.revision > pending.baseRevision
+        current &&
+        current.revision > pending.baseRevision &&
+        current.type === pending.payload.type &&
+        current.contentMd === pending.payload.contentMd &&
+        current.codeLang === pending.payload.codeLang
       ) {
         this.pendingLocalEdits.delete(blockId);
       }
@@ -249,7 +250,9 @@ export class BlockEditSyncController {
       const range = findBlockRange(ed.state.doc, live.blockId);
       this.pendingLocalEdits.set(live.blockId, {
         payload: live,
-        baseRevision: Number(range?.node.attrs.revision) || 0,
+        baseRevision:
+          this.deps.getHostBlockRevision?.(live.lectureId, live.blockId) ??
+          (Number(range?.node.attrs.revision) || 0),
       });
       if (!ed.view.composing) {
         this.lockBlockNode(ed, live.blockId);
@@ -409,7 +412,9 @@ export class BlockEditSyncController {
         contentMd: input.contentMd,
         codeLang: input.codeLang ?? null,
       },
-      baseRevision: Number(range?.node.attrs.revision) || 0,
+      baseRevision:
+        this.deps.getHostBlockRevision?.(targetLectureId, input.blockId) ??
+        (Number(range?.node.attrs.revision) || 0),
     });
     this.deps.getOnEditBlock()?.(payload);
   }

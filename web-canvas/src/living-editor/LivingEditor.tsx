@@ -308,6 +308,7 @@ export function LivingEditor({
   const pendingDeferredInsertsRef = useRef<Map<string, DeferredInsertEntry>>(new Map());
   const replacedDeferredRef = useRef<Map<string, string | null>>(new Map());
   const isComposingRef = useRef<boolean>(false);
+  const staleCompositionClearedRef = useRef<boolean>(false);
   const composingBlockIdRef = useRef<string | null>(null);
   const deferredCompositionPatchesRef = useRef<Array<{ lectureId: string; delta: BlockDelta }>>([]);
   const deferredCompositionIdsRef = useRef<Set<string>>(new Set());
@@ -318,7 +319,14 @@ export function LivingEditor({
   const editorAttachmentRef = useRef<EditorAttachmentHandle | null>(null);
   const pendingCompositionEndedBlockRef = useRef<string | undefined>(undefined);
   const applyMutationsRef = useRef<
-    ((ed: Editor, targetLectureId: string, mutations: readonly BlockDelta[]) => void) | null
+    (
+      (
+        ed: Editor,
+        targetLectureId: string,
+        mutations: readonly BlockDelta[],
+        allowStaleComposition?: boolean,
+      ) => void
+    ) | null
   >(null);
 
   const clearDeferredCompositionPatches = () => {
@@ -342,8 +350,9 @@ export function LivingEditor({
     appliedPatchRevisionsRef.current.clear();
   };
 
-  const getActiveComposingBlockId = (ed: Editor): string | null => {
+  const getActiveComposingBlockId = (ed: Editor, allowStaleComposition = false): string | null => {
     if (ed.isDestroyed) return null;
+    if (allowStaleComposition || staleCompositionClearedRef.current) return null;
     if (!isComposingRef.current && !ed.view.composing) return null;
     return composingBlockIdRef.current ?? resolveSelectionBlockId(ed);
   };
@@ -352,6 +361,8 @@ export function LivingEditor({
     getLectureId: () => lectureIdRef.current,
     getHydratedLectureId: () => hydratedLectureRef.current,
     getMode: () => modeRef.current,
+    getHostBlockRevision: (_targetLectureId, blockId) =>
+      blocksRef.current.find((block) => block.id === blockId)?.revision,
     getOnEditBlock: () => onEditRef.current,
     getOnLockBlock: () => onLockRef.current,
   });
@@ -447,6 +458,7 @@ export function LivingEditor({
     const flushOrRetry = (attempt = 0) => {
       if (editor.isDestroyed) {
         clearDeferredCompositionPatches();
+        staleCompositionClearedRef.current = false;
         return;
       }
       if (isComposingRef.current || editor.view.composing) {
@@ -454,6 +466,7 @@ export function LivingEditor({
           if (isComposingRef.current || modeRef.current === 'edit') return;
           const endedBlockId = pendingCompositionEndedBlockRef.current;
           pendingCompositionEndedBlockRef.current = undefined;
+          staleCompositionClearedRef.current = true;
           editSync.flushAll(editor, true);
           editorAttachmentRef.current?.notifyCompositionEnd(endedBlockId);
           const activeLecture = lectureIdRef.current;
@@ -463,7 +476,7 @@ export function LivingEditor({
           deferredCompositionPatchesRef.current = [];
           deferredCompositionIdsRef.current.clear();
           if (activeLecture && matching.length > 0) {
-            applyMutationsRef.current?.(editor, activeLecture, matching);
+            applyMutationsRef.current?.(editor, activeLecture, matching, true);
           }
           applyPendingHydrateSyncRef.current?.(editor, true);
           return;
@@ -514,6 +527,7 @@ export function LivingEditor({
     scheduleFlushDeferredPatchesRef.current = scheduleFlushDeferredPatches;
 
     const handleCompositionStart = () => {
+      staleCompositionClearedRef.current = false;
       isComposingRef.current = true;
       composingBlockIdRef.current = resolveSelectionBlockId(editor);
       if (deferredFlushTimerRef.current !== null) {
@@ -547,6 +561,7 @@ export function LivingEditor({
       dom.removeEventListener('compositionend', handleCompositionEnd);
       dom.removeEventListener('blur', handleBlur);
       scheduleFlushDeferredPatchesRef.current = null;
+      staleCompositionClearedRef.current = false;
       isComposingRef.current = false;
       composingBlockIdRef.current = null;
       clearDeferredCompositionPatches();
@@ -559,7 +574,8 @@ export function LivingEditor({
     const isEditing = mode === 'edit';
     if (!isEditing) {
       editSync.flushAll(editor);
-      if (isComposingRef.current || editor.view.composing) {
+      const wasComposing = isComposingRef.current || editor.view.composing;
+      if (wasComposing) {
         pendingCompositionEndedBlockRef.current =
           composingBlockIdRef.current ?? resolveSelectionBlockId(editor) ?? undefined;
         isComposingRef.current = false;
@@ -570,14 +586,10 @@ export function LivingEditor({
         applyPendingHydrateSyncRef.current?.(editor);
       } else if (
         !pendingHydrateSyncRef.current &&
-        (deferredCompositionPatchesRef.current.length > 0 || isComposingRef.current)
+        !wasComposing &&
+        deferredCompositionPatchesRef.current.length > 0
       ) {
-        if (deferredCompositionPatchesRef.current.length > 0) {
-          scheduleFlushDeferredPatchesRef.current?.(editor.view.composing);
-        } else if (deferredFlushTimerRef.current !== null) {
-          clearTimeout(deferredFlushTimerRef.current);
-          deferredFlushTimerRef.current = null;
-        }
+        scheduleFlushDeferredPatchesRef.current?.(editor.view.composing);
       }
     }
     editor.setEditable(isEditing, false);
@@ -755,6 +767,7 @@ export function LivingEditor({
     targetEditor: Editor,
     targetLectureId: string,
     mutations: readonly BlockDelta[],
+    allowStaleComposition = false,
   ) => {
     const engine = diffEngineRef.current;
     const retractBatch: RetractRequest[] = [];
@@ -794,7 +807,10 @@ export function LivingEditor({
     const isBlockUserProtected = (blockId: string): boolean =>
       isNodeUserLocked(targetEditor.state.doc, blockId) || editSync.isBlockPendingEdit(blockId);
 
-    const activeComposingBlockId = getActiveComposingBlockId(targetEditor);
+    const activeComposingBlockId = getActiveComposingBlockId(
+      targetEditor,
+      allowStaleComposition,
+    );
 
     for (const delta of mutations) {
       if (
@@ -1078,7 +1094,10 @@ export function LivingEditor({
     const handle = attachEditor({
       isComposingBlock: (blockId: string) => {
         if (editor.isDestroyed) return false;
-        const activeComposing = getActiveComposingBlockId(editor);
+        const activeComposing = getActiveComposingBlockId(
+          editor,
+          staleCompositionClearedRef.current,
+        );
         return activeComposing !== null && activeComposing === blockId;
       },
       applyBlockDeltas: (payload) => {

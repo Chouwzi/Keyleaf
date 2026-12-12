@@ -48,6 +48,7 @@ function renderCaptureEditor(
   blocks: NoteBlock[],
   onEditBlock: NonNullable<LivingEditorProps['onEditBlock']>,
   onLockBlock: NonNullable<LivingEditorProps['onLockBlock']>,
+  pendingPatch: ApplyPatchOpsPayload | null = null,
 ) {
   act(() => {
     root!.render(
@@ -56,6 +57,7 @@ function renderCaptureEditor(
         revision={hydrateGeneration}
         hydrateGeneration={hydrateGeneration}
         blocks={blocks}
+        pendingPatch={pendingPatch}
         mode={mode}
         theme="light"
         activePlaybackMs={null}
@@ -480,17 +482,51 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     ).toBe('user_locked');
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
 
-    const hydratedBlocks = [
-      makeBlock({ ...block, contentMd: 'Hydrated server text' }),
-      makeBlock({ ...serverBlock, contentMd: 'Updated by server' }),
+    const optimisticBlocks = [
+      makeBlock({
+        ...block,
+        contentMd: 'Edited Typed during capture',
+        status: 'user_locked',
+      }),
+      serverBlock,
     ];
-    renderCaptureEditor('edit', true, 2, hydratedBlocks, onEditBlock, onLockBlock);
+    renderCaptureEditor('edit', true, 2, optimisticBlocks, onEditBlock, onLockBlock);
+    expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
+
+    const hydratedBlocks = [
+      makeBlock({
+        ...block,
+        contentMd: 'Hydrated server text',
+        revision: block.revision + 1,
+      }),
+      makeBlock({ ...serverBlock, contentMd: 'Updated by server', revision: serverBlock.revision + 1 }),
+    ];
+    renderCaptureEditor('edit', true, 3, hydratedBlocks, onEditBlock, onLockBlock);
     expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
     expect(editor.state.doc.textContent).toContain('Before hydrate');
 
-    renderCaptureEditor('live', false, 2, hydratedBlocks, onEditBlock, onLockBlock);
-    expect(editor.state.doc.textContent).toContain('Edited Typed during capture');
-    expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
+    const acknowledgedBlocks = [
+      makeBlock({
+        ...block,
+        contentMd: 'Edited Typed during capture',
+        status: 'user_locked',
+        revision: block.revision + 2,
+      }),
+      hydratedBlocks[1]!,
+    ];
+    renderCaptureEditor('edit', true, 4, acknowledgedBlocks, onEditBlock, onLockBlock);
+    const laterHydrate = [
+      makeBlock({
+        ...block,
+        contentMd: 'New AI content after acknowledgement',
+        revision: block.revision + 3,
+        status: 'stable',
+      }),
+      hydratedBlocks[1]!,
+    ];
+    renderCaptureEditor('live', false, 5, laterHydrate, onEditBlock, onLockBlock);
+    expect(editor.state.doc.textContent).toContain('New AI content after acknowledgement');
+    expect(editor.state.doc.textContent).not.toContain('Edited Typed during capture');
     expect(editor.state.doc.textContent).toContain('Updated by server');
     expect(onLockBlock.mock.invocationCallOrder[0]).toBeLessThan(onEditBlock.mock.invocationCallOrder[0]!);
   });
@@ -540,6 +576,41 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(onLockBlock).toHaveBeenCalledWith('lec_1', 'capture-ime-timeout');
     expect(editor.state.doc.textContent).toContain('Xin chao Viet');
     expect(editor.state.doc.textContent).not.toContain('Hydrated server text');
+  });
+
+  it('applies queued AI patches after the stale WebView composition timeout', async () => {
+    const block = makeBlock({ id: 'stale-composition', contentMd: 'Before AI update' });
+    const fixture = mountCaptureEditor([block], 'edit');
+    const view = fixture.editor.view;
+    Object.defineProperty(view, 'composing', { configurable: true, value: true });
+    view.dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+
+    const updatedBlock = makeBlock({
+      ...block,
+      contentMd: 'AI update after timeout',
+      revision: block.revision + 1,
+    });
+    renderCaptureEditor(
+      'live',
+      false,
+      2,
+      [updatedBlock],
+      fixture.onEditBlock,
+      fixture.onLockBlock,
+      {
+        lectureId: 'lec_1',
+        revision: 2,
+        mutations: [{ type: 'update', block: updatedBlock }],
+      },
+    );
+    expect(view.dom.textContent).toContain('Before AI update');
+
+    await act(async () => {
+      vi.advanceTimersByTime(3_100);
+      await Promise.resolve();
+    });
+
+    expect(view.dom.textContent).toContain('AI update after timeout');
   });
 
   it('preserves position and latest content when update(replacement.id) arrives during replace retract window', () => {
