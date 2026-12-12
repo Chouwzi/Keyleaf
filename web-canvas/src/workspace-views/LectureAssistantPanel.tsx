@@ -1,12 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
-import type { AppTheme } from '../bridge-client/types';
+import type { AppTheme, Lecture, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe, RichInlineText } from '../living-editor';
 import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
 import {
+  buildMeetingDigest,
   extractVisualTitle,
+  formatMeetingChatRecap,
+  formatMeetingClientEmail,
+  formatMeetingTaskList,
   parseFormattedAnswerSegments,
   type ParsedListTree,
   type ParsedMarkdownTable,
@@ -55,6 +59,10 @@ export interface LectureAssistantPanelProps {
   streamState?: QaStreamState | null;
   queuedQuestion?: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
+  /** The open session, so the panel can offer copies built from its notes. */
+  lecture?: Lecture | null;
+  /** Notes of the open session, used by the meeting copies. */
+  blocks?: readonly NoteBlock[];
   className?: string;
 }
 
@@ -431,6 +439,129 @@ function FormattedAnswerBody({
   );
 }
 
+/**
+ * One-tap copies of a finished session. Each button builds its text from the
+ * notes at the moment it is pressed, so it always reflects the latest edits.
+ * The copies only make sense for a meeting note — on a lecture they would
+ * hand the reader an empty client email — so the whole block is gated on the
+ * digest actually finding meeting content.
+ */
+function MeetingQuickCopies({
+  lecture,
+  blocks,
+}: {
+  lecture: Lecture | null;
+  blocks: readonly NoteBlock[];
+}) {
+  const [copiedKind, setCopiedKind] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyGenerationRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      copyGenerationRef.current += 1;
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  // A "Copied" badge must not follow the reader into the next session.
+  useEffect(() => {
+    copyGenerationRef.current += 1;
+    setCopiedKind(null);
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    return () => {
+      copyGenerationRef.current += 1;
+    };
+  }, [lecture?.id]);
+
+  const isMeeting = useMemo(() => buildMeetingDigest(blocks).isMeeting, [blocks]);
+
+  const copies = useMemo(
+    () => [
+      {
+        kind: 'chat',
+        short: 'Chat',
+        label: 'Copy recap for chat',
+        build: () => formatMeetingChatRecap(lecture ?? undefined, blocks),
+      },
+      {
+        kind: 'email',
+        short: 'Email',
+        label: 'Copy client email',
+        build: () => formatMeetingClientEmail(lecture ?? undefined, blocks),
+      },
+      {
+        kind: 'tasks',
+        short: 'Tasks',
+        label: 'Copy task list',
+        build: () => formatMeetingTaskList(lecture ?? undefined, blocks),
+      },
+    ],
+    [lecture, blocks],
+  );
+
+  const handleCopy = (kind: string, build: () => string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    const text = build();
+    const generation = copyGenerationRef.current;
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        if (generation !== copyGenerationRef.current) return;
+        setCopiedKind(kind);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          if (generation !== copyGenerationRef.current) return;
+          setCopiedKind(null);
+          timerRef.current = null;
+        }, 1600);
+      })
+      .catch(() => {
+        // Clipboard access can be refused; nothing to report here.
+      });
+  };
+
+  if (!isMeeting) return null;
+
+  return (
+    <div
+      className="mt-2 flex shrink-0 flex-col gap-1.5 pt-2.5"
+      // A divider keeps the scrolled messages from running into the label with
+      // no gap at all, which is what a bare stack of buttons looked like.
+      style={{ borderTop: '1px solid var(--border-hairline)' }}
+      data-testid="meeting-quick-copies"
+    >
+      <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+        Copy the session
+      </span>
+      <span role="status" aria-live="polite" className="sr-only">
+        {copiedKind ? `Copied ${copiedKind}` : ''}
+      </span>
+      {/* One row, not a column: three stacked buttons took 162px away from the
+          transcript on a 1280x800 dialog and squeezed the reading area to 172px. */}
+      <div className="grid grid-cols-3 gap-1">
+        {copies.map((copy) => (
+          <CustomButton
+            key={copy.kind}
+            variant="ghost"
+            visualSize="sm"
+            aria-label={copiedKind === copy.kind ? `${copy.label} — Copied` : copy.label}
+            onClick={() => handleCopy(copy.kind, copy.build)}
+            pillClassName="w-full justify-center gap-1 whitespace-nowrap px-1.5"
+          >
+            <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
+            <span className="truncate">{copiedKind === copy.kind ? 'Copied' : copy.short}</span>
+          </CustomButton>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function LectureAssistantPanel({
   lectureId,
   isCapturing,
@@ -442,6 +573,8 @@ export function LectureAssistantPanel({
   streamState,
   queuedQuestion = null,
   onQueuedQuestionConsumed,
+  lecture = null,
+  blocks = [],
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
@@ -715,6 +848,10 @@ export function LectureAssistantPanel({
           </>
         )}
       </div>
+
+      {/* Outside the scroll area: the copies stay reachable after the reader
+          has scrolled through the whole transcript. */}
+      <MeetingQuickCopies lecture={lecture} blocks={blocks} />
 
       {errorText ? (
         <p

@@ -2289,3 +2289,275 @@ export async function exportPcLectureMarkdown(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Meeting digest: three fixed sections and one-tap copies
+// ---------------------------------------------------------------------------
+
+/** The three headings a meeting note is split into, in display order. */
+export const MEETING_DIGEST_HEADINGS = ['Đã chốt', 'Việc cần làm', 'Cần làm rõ thêm'] as const;
+export type MeetingDigestHeading = (typeof MEETING_DIGEST_HEADINGS)[number];
+
+export interface MeetingDigestBlock {
+  blockId: string;
+  heading: MeetingDigestHeading;
+  text: string;
+  startMs: number;
+}
+
+export interface MeetingDigest {
+  /** Blocks under each of the three headings, in note order. */
+  sections: Record<MeetingDigestHeading, MeetingDigestBlock[]>;
+  /** Rows of the group-discussion comparison table, if the note has one. */
+  discussionRows: readonly string[][];
+  /** Whether the note is a meeting note at all (has any of the three sections). */
+  isMeeting: boolean;
+}
+
+// A digest heading is written as a heading block, so the leading `#` is already
+// implied by the block type and must not be required — the model often stores
+// just "Đã chốt" in an h2 block.
+function digestHeadingKey(raw: string): MeetingDigestHeading | null {
+  // Bracketed timestamps/labels are dropped by a linear scan rather than a
+  // regex: `\[[^\]]*\]` is flagged as super-linear backtracking by the analyzer.
+  const stripped = stripInlineFormatting(raw).replace(/^#{1,6}\s*/, '');
+  let withoutBrackets = '';
+  let insideBracket = false;
+  for (const ch of stripped) {
+    if (ch === '[') {
+      insideBracket = true;
+    } else if (ch === ']') {
+      insideBracket = false;
+      withoutBrackets += ' ';
+    } else if (!insideBracket) {
+      withoutBrackets += ch;
+    }
+  }
+  const normalized = withoutBrackets.replace(/\s+/g, ' ').trim().normalize('NFC').toLowerCase();
+  if (!normalized) return null;
+  return MEETING_DIGEST_HEADINGS.find((heading) => heading.toLowerCase() === normalized) ?? null;
+}
+
+const INLINE_TIMESTAMP_RE = /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g;
+
+/** Block types that carry prose. Anything else is a mark, a rule, or code. */
+const DIGEST_TEXT_BLOCK_TYPES: ReadonlySet<NoteBlock['type']> = new Set<NoteBlock['type']>([
+  'paragraph',
+  'bullet',
+  'numbered',
+  'callout',
+]);
+
+function digestTimestampMs(raw: string): number {
+  const parts = raw.split(':').map((v) => Number.parseInt(v, 10));
+  if (parts.some((v) => !Number.isFinite(v) || v < 0)) return 0;
+  if (parts.length === 3) return (parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000;
+  if (parts.length === 2) return (parts[0]! * 60 + parts[1]!) * 1000;
+  return 0;
+}
+
+/**
+ * Splits a line into its text and its moment. The timestamp is usually a prefix
+ * but the model sometimes writes it mid-line or at the end, so any bracketed
+ * [MM:SS] counts and every one is removed from the text — otherwise a line
+ * would render as "[06:30] gửi báo giá [00:00]".
+ */
+export function splitDigestLine(line: string): { text: string; startMs: number | null } {
+  let startMs: number | null = null;
+  for (const match of line.matchAll(INLINE_TIMESTAMP_RE)) {
+    if (startMs === null) startMs = digestTimestampMs(match[1]!);
+  }
+  const text = line.replace(INLINE_TIMESTAMP_RE, ' ').replace(/\s+/g, ' ').trim();
+  return { text, startMs };
+}
+
+// Strip only a real list marker. A blanket `[-*\d.]+` would eat the number in a
+// line like "3.5 triệu" or "2026 kế hoạch", silently corrupting the digest text.
+const LIST_MARKER_RE = /^\s*(?:[-*•]\s+|\d+[.)]\s+)/;
+
+function bodyLines(block: NoteBlock): string[] {
+  return stripInlineFormatting(block.contentMd)
+    .split('\n')
+    .map((line) => line.replace(LIST_MARKER_RE, '').trim())
+    .filter((line) => line.length > 0);
+}
+
+/**
+ * Splits a meeting note into its three fixed sections, keeping the moment each
+ * line was said. Lines before the first heading fall under "Cần làm rõ thêm",
+ * because an untagged statement cannot be counted as settled.
+ *
+ * A heading that is not one of the three closes the section outright, and prose
+ * under it is dropped rather than attributed: an agenda or a discussion is not
+ * an open question, and letting it fall into the fallback bucket would push it
+ * into the client email.
+ */
+export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
+  const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
+    'Đã chốt': [],
+    'Việc cần làm': [],
+    'Cần làm rõ thêm': [],
+  };
+  const discussionRows: string[][] = [];
+  // null = no heading seen yet (ungrouped preamble), 'closed' = under an
+  // unrelated heading whose prose must not be attributed to any section.
+  let current: MeetingDigestHeading | 'closed' | null = null;
+  // A heading only opens a section; the section counts as real once a prose
+  // line lands in it. Tracking that per heading keeps `isMeeting` tied to
+  // actual meeting content instead of a stray line in the fallback bucket.
+  const filledFromHeading = new Set<MeetingDigestHeading>();
+
+  for (const block of blocks) {
+    if (block.status === 'retracted') continue;
+
+    const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
+    if (isHeading) {
+      current = digestHeadingKey(block.contentMd) ?? 'closed';
+      continue;
+    }
+
+    // Marks, dividers, code and math are not digest prose. This check must
+    // happen before table parsing so SVG/chart/code payloads cannot become
+    // discussion rows.
+    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
+
+    if (isMarkdownTable(block.contentMd)) {
+      const table = parseMarkdownTable(block.contentMd);
+      if (table) {
+        for (const row of table.rows) discussionRows.push(row.map((cell) => cell.trim()));
+      }
+      continue;
+    }
+
+    if (current === 'closed') continue;
+
+    const heading: MeetingDigestHeading = current ?? 'Cần làm rõ thêm';
+    for (const line of bodyLines(block)) {
+      const { text, startMs } = splitDigestLine(line);
+      if (!text) continue;
+      sections[heading].push({
+        blockId: block.id,
+        heading,
+        text,
+        startMs: startMs ?? block.audioStartMs,
+      });
+      if (current !== null) filledFromHeading.add(heading);
+    }
+  }
+
+  return { sections, discussionRows, isMeeting: filledFromHeading.size > 0 };
+}
+
+/**
+ * The three digest buckets for a note, destructured in one place so every copy
+ * builder reads the same shape.
+ */
+function meetingDigestSections(blocks: readonly NoteBlock[]) {
+  const digest = buildMeetingDigest(blocks);
+  return {
+    digest,
+    decided: digest.sections['Đã chốt'],
+    actions: digest.sections['Việc cần làm'],
+    open: digest.sections['Cần làm rõ thêm'],
+  };
+}
+
+/**
+ * A 4-5 line recap for pasting into the team chat: what still needs an answer,
+ * the next action, and what was settled.
+ */
+export function formatMeetingChatRecap(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { decided, actions, open } = meetingDigestSections(blocks);
+
+  // The recap has a five-line budget, so one line each for the settled point,
+  // the next action, and whatever still needs an answer. The open question is
+  // reserved first: it is the line a reader must not lose.
+  const lines: string[] = [`**Tóm tắt: ${lecture?.title ?? 'cuộc họp'}**`];
+  if (open.length > 0) lines.push(`Cần làm rõ: ${open[0]!.text}`);
+  if (actions.length > 0) lines.push(`Việc tiếp theo: ${actions[0]!.text} [${formatExportTimestampMs(actions[0]!.startMs)}]`);
+  if (decided.length > 0) lines.push(`Đã chốt: ${decided[0]!.text} [${formatExportTimestampMs(decided[0]!.startMs)}]`);
+  if (lines.length <= 1) {
+    lines.push('Chưa có nội dung nào được ghi lại cho buổi này.');
+  }
+  return `${lines.slice(0, 4).join('\n')}\n`;
+}
+
+/** A polite email a client can read without seeing the room's internal hedges. */
+export function formatMeetingClientEmail(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { digest, decided, actions } = meetingDigestSections(blocks);
+  const title = lecture?.title ?? 'cuộc họp';
+
+  const lines: string[] = [
+    'Kính gửi Anh/Chị,',
+    '',
+    `Cảm ơn Anh/Chị đã dành thời gian tham gia cuộc họp "${title}".`,
+    '',
+  ];
+  if (decided.length > 0) {
+    lines.push('Các nội dung hai bên đã thống nhất:');
+    lines.push(...decided.map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  if (actions.length > 0) {
+    lines.push('Các bước tiếp theo:');
+    lines.push(...actions.map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  if (digest.sections['Cần làm rõ thêm'].length > 0) {
+    lines.push('Một số nội dung chúng tôi sẽ xác nhận lại với Anh/Chị trong thời gian sớm nhất:');
+    lines.push(...digest.sections['Cần làm rõ thêm'].map((item) => `- ${item.text}`));
+    lines.push('');
+  }
+  lines.push('Rất mong nhận được phản hồi của Anh/Chị.', '', 'Trân trọng.');
+  return `${lines.join('\n')}\n`;
+}
+
+/** A checklist ready to paste into a task list, one item per line. */
+export function formatMeetingTaskList(
+  lecture: Lecture | undefined,
+  blocks: readonly NoteBlock[],
+): string {
+  const { actions } = meetingDigestSections(blocks);
+  const lines: string[] = [`Việc cần làm — ${lecture?.title ?? 'cuộc họp'}`];
+  if (actions.length === 0) {
+    lines.push('(Chưa có việc nào được phân công trong buổi này.)');
+  } else {
+    lines.push('');
+    for (const item of actions) {
+      lines.push(`- [ ] ${item.text} [${formatExportTimestampMs(item.startMs)}]`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** The group-discussion comparison table, as markdown. */
+export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): string | null {
+  const digest = buildMeetingDigest(blocks);
+  if (digest.discussionRows.length === 0) return null;
+
+  const header = ['Phương án', 'Ưu điểm', 'Nhược điểm', 'Kết luận'];
+  const rows = digest.discussionRows
+    .filter((row) => row.some((cell) => cell.length > 0))
+    .map((row) => {
+      const padded = [...row];
+      while (padded.length < header.length) padded.push('');
+      return padded.slice(0, header.length);
+    });
+  if (rows.length === 0) return null;
+
+  // Build the table structure directly and let tableToMarkdown escape each cell:
+  // it knows to leave inline code and math spans alone, which a blind `|` replace
+  // would corrupt (e.g. `$|x| = 5$`).
+  const table: ParsedMarkdownTable = {
+    headers: header,
+    alignments: header.map(() => 'left' as const),
+    rows,
+  };
+  return tableToMarkdown(table);
+}

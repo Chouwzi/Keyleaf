@@ -69,6 +69,8 @@ function mountPanel(props: Partial<Parameters<typeof LectureAssistantPanel>[0]> 
         onClearChat={props.onClearChat ?? vi.fn()}
         onUndoEdit={props.onUndoEdit}
         onSelectCitation={props.onSelectCitation}
+        lecture={props.lecture}
+        blocks={props.blocks}
       />,
     );
   });
@@ -441,6 +443,106 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
     // Malformed chart JSON degrades safely to fallback + raw source without throwing
     expect(el.textContent).toContain('Could not preview this visual.');
     expect(el.textContent).toContain('{ broken chart json');
+  });
+
+  it('offers one-tap meeting copies that build their text from the current notes', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'd1', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'd2', type: 'bullet', contentMd: '- [02:15] Chốt ngân sách 120 triệu' }),
+      makeBlock({ id: 'd3', type: 'h2', contentMd: '## Việc cần làm' }),
+      makeBlock({ id: 'd4', type: 'bullet', contentMd: '- [05:10] Lan gửi báo giá trước 20/9' }),
+      makeBlock({ id: 'd5', type: 'h2', contentMd: '## Cần làm rõ thêm' }),
+      makeBlock({ id: 'd6', type: 'bullet', contentMd: '- [08:00] Để sau xem lại phần nhân sự' }),
+    ];
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_vis',
+        courseId: 'c1',
+        title: 'Họp kế hoạch quý 3',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      blocks,
+    });
+
+    const group = el.querySelector('[data-testid="meeting-quick-copies"]');
+    expect(group).not.toBeNull();
+    const buttons = Array.from(group!.querySelectorAll('button'));
+    expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Copy recap for chat',
+      'Copy client email',
+      'Copy task list',
+    ]);
+
+    await act(async () => {
+      buttons[0]!.click();
+    });
+    const recap = writeText.mock.calls[0]![0] as string;
+    expect(recap).toContain('Họp kế hoạch quý 3');
+    expect(recap).toContain('Chốt ngân sách 120 triệu');
+    expect(recap).toContain('Cần làm rõ:');
+    expect(buttons[0]!.textContent).toContain('Copied');
+
+    await act(async () => {
+      buttons[1]!.click();
+    });
+    expect(writeText.mock.calls[1]![0]).toContain('Kính gửi Anh/Chị');
+
+    await act(async () => {
+      buttons[2]!.click();
+    });
+    expect(writeText.mock.calls[2]![0]).toContain('- [ ] Lan gửi báo giá trước 20/9');
+  });
+
+  it('keeps the copy row to one line so it cannot squeeze the transcript', () => {
+    const blocks = [
+      makeBlock({ id: 'r1', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'r2', type: 'bullet', contentMd: '- Chốt ngân sách 120 triệu' }),
+    ];
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_row',
+        courseId: 'c1',
+        title: 'Họp kế hoạch quý 3',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      blocks,
+    });
+
+    const group = el.querySelector('[data-testid="meeting-quick-copies"]') as HTMLElement;
+    expect(group).not.toBeNull();
+    // Three stacked buttons once took 162px out of a 1280x800 dialog. The copies
+    // are a single row now, and the block cannot be shrunk by the flex column.
+    expect(group.className).toMatch(/shrink-0/);
+    expect(group.className).toMatch(/pt-2\.5/);
+    expect(group.getAttribute('style')).toContain('border-top');
+    const row = group.querySelector('div');
+    expect(row?.className).toMatch(/grid-cols-3/);
+    expect(group.querySelectorAll('button')).toHaveLength(3);
+    // Short labels keep three buttons on one line at 390px; the full text stays
+    // in the accessible name.
+    for (const button of Array.from(group.querySelectorAll('button'))) {
+      expect(button.textContent?.trim()).toMatch(/^(Chat|Email|Tasks|Copied)$/);
+      expect(button.getAttribute('aria-label')).toMatch(/^Copy /);
+    }
+  });
+
+  it('hides the meeting copies when a session has no notes yet', () => {
+    const el = mountPanel({ lecture: null, blocks: [] });
+    expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
   });
 });
 
