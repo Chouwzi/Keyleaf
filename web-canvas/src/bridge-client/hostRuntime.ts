@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { LectureFileImporter } from '../shared/fileSummary';
+import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
@@ -60,6 +61,7 @@ export interface SubmitOptions {
 
 export interface HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly addLectureVisualNote?: VisualNoteWriter;
   readonly probePersonalModels?: (
     overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
     signal?: AbortSignal,
@@ -101,6 +103,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 
 export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly addLectureVisualNote?: VisualNoteWriter;
   readonly probePersonalModels?: (
     overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
     signal?: AbortSignal,
@@ -122,6 +125,7 @@ export class DefaultHostRuntime implements HostRuntime {
     this.link = link;
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
+      this.addLectureVisualNote = link.addLectureVisualNote.bind(link);
     }
     if (link.probePersonalModels) {
       this.probePersonalModels = link.probePersonalModels.bind(link);

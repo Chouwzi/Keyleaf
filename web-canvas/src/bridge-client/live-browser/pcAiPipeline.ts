@@ -9,6 +9,7 @@ import {
   type NoteCapturePreferences,
   type NoteSummaryStyle,
 } from '../../shared/noteFormatting';
+import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type {
   AppSettings,
   BlockDelta,
@@ -118,7 +119,8 @@ export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  const hint = glossaryHint.trim() ? `\nVOCAB (exact): ${glossaryHint.trim()}\n` : '';
+  const vocabulary = formatCourseVocabulary(glossaryHint);
+  const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
 
   return `Real-time synthesizer for lectures, meetings, Q&A, discussions. Strict JSON patches (Vietnamese diacritics + English technical terms).
@@ -143,7 +145,8 @@ export function buildConsolidationSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  const hint = glossaryHint.trim() ? `\nVOCAB:\n${glossaryHint.trim()}\n` : '';
+  const vocabulary = formatCourseVocabulary(glossaryHint);
+  const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
 
   return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and retroactive correction.

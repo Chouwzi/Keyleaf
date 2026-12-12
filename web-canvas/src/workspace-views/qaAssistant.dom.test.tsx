@@ -157,7 +157,8 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
 
     expect(messages[0]!.role).toBe('system');
     expect(messages[0]!.content).toContain('Data Structures & Algorithms');
-    expect(messages[0]!.content).toContain('AVL tree, rotation, balance factor');
+    expect(messages[0]!.content).toContain('Use entries only to preserve spelling and accents.');
+    expect(messages[0]!.content).toContain(JSON.stringify(['AVL tree', 'rotation', 'balance factor']));
     expect(messages[0]!.content).toContain('[01:08]');
     expect(messages[0]!.content).not.toContain('Right rotation restores height balance');
     expect(messages.at(-1)!.role).toBe('user');
