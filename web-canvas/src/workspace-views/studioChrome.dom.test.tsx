@@ -16,6 +16,7 @@ import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
+import { quickMarkForShortcut } from './QuickMarkBar';
 import { TopCourseStrip } from './TopCourseStrip';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -566,5 +567,68 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     });
     const disabledExportBtn = el.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
     expect(disabledExportBtn.disabled).toBe(true);
+  });
+
+  it('keeps quick marks in a compact row while capture is paused and maps physical Alt number keys', () => {
+    const onQuickMark = vi.fn();
+    const el = mount(
+      <MobileFloatingDock
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: SAMPLE_LECTURE.id, captureState: 'PAUSED' }}
+        exportResult={null}
+        supportsLectureQa={true}
+        onOpenOutline={vi.fn()}
+        onOpenAsk={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onExport={vi.fn()}
+        onQuickMark={onQuickMark}
+      />,
+    );
+
+    const quickMarkControls = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
+    expect(quickMarkControls).not.toBeNull();
+    expect(quickMarkControls?.classList.contains('ml-auto')).toBe(true);
+    expect(quickMarkControls?.classList.contains('border')).toBe(false);
+    expect(quickMarkControls?.classList.contains('rounded-full')).toBe(false);
+    const quickMarkTrigger = quickMarkControls?.querySelector(
+      '[aria-label="Add quick mark"]',
+    ) as HTMLButtonElement | null;
+    expect(quickMarkTrigger).not.toBeNull();
+    expect(quickMarkTrigger?.className).toContain('bg-[var(--bg-dock)]');
+    expect(quickMarkTrigger?.className).toContain('backdrop-blur-lg');
+    expect(quickMarkTrigger?.style.boxShadow).toBe('var(--shadow-float)');
+    expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
+    act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
+    const keyPointButton = Array.from(document.body.querySelectorAll('button'))
+      .find((button) => button.textContent?.includes('Key Point')) as HTMLButtonElement;
+    act(() => keyPointButton.click());
+    expect(onQuickMark).toHaveBeenCalledWith('key-point');
+
+    expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '!', code: 'Digit1' })))
+      .toBe('key-point');
+    expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '1', code: 'Digit1', repeat: true })))
+      .toBeNull();
+
+    const input = document.createElement('input');
+    const inputEvent = new KeyboardEvent('keydown', {
+      altKey: true,
+      key: '!',
+      code: 'Digit1',
+      bubbles: true,
+    });
+    input.dispatchEvent(inputEvent);
+    expect(quickMarkForShortcut(inputEvent)).toBeNull();
+
+    const composingEvent = new KeyboardEvent('keydown', {
+      altKey: true,
+      key: '!',
+      code: 'Digit1',
+    });
+    Object.defineProperty(composingEvent, 'isComposing', { value: true });
+    expect(quickMarkForShortcut(composingEvent)).toBeNull();
   });
 });

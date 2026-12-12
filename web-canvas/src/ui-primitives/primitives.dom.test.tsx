@@ -45,6 +45,7 @@ afterEach(() => {
     container = null;
   }
   document.body.innerHTML = '';
+  vi.restoreAllMocks();
 });
 
 describe('ui-primitives', () => {
@@ -397,6 +398,49 @@ describe('ui-primitives', () => {
     const alertDialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
     expect(alertDialog).not.toBeNull();
     expect(document.activeElement?.textContent).toBe('Keep Recording');
+  });
+
+  it('centers an aligned Popover over its trigger and supports focusing its first action', () => {
+    const toRect = (left: number, top: number, width: number, height: number) => ({
+      x: left,
+      y: top,
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+      toJSON: () => ({}),
+    }) as DOMRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('data-testid') === 'popover-anchor') return toRect(173, 200, 44, 44);
+      if (this.getAttribute('role') === 'dialog') return toRect(0, 0, 220, 160);
+      return toRect(0, 0, 0, 0);
+    });
+
+    function CenteredPopoverHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <>
+          <button ref={anchorRef} data-testid="popover-anchor" type="button">Quick mark</button>
+          <Popover
+            open
+            onClose={vi.fn()}
+            anchorRef={anchorRef}
+            ariaLabel="Quick marks"
+            align="center"
+            focusFirst
+            className="w-[220px]"
+          >
+            <button type="button">Key Point</button>
+          </Popover>
+        </>
+      );
+    }
+
+    mount(<CenteredPopoverHarness />);
+    expect(document.body.querySelector('[role="dialog"]')?.getAttribute('style')).toContain('left: 85px');
+    expect(document.activeElement?.textContent).toBe('Key Point');
   });
 
   it('CustomSelect inside Popover does not dismiss Popover when selecting an option', () => {

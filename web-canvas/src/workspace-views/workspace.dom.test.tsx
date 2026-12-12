@@ -1773,6 +1773,82 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
   });
 
+  it('timestamps quick marks only from the active capture and handles an empty selected course', async () => {
+    vi.useFakeTimers();
+    const { el, runtime: rt, link } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const startButton = Array.from(el.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startButton.click();
+      await Promise.resolve();
+    });
+    const recordingLectureId = rt.read().capture.lectureId!;
+    (link as unknown as { emit: (frame: HostToWebFrame) => void }).emit({
+      frame: 'telemetry',
+      kind: 'capture',
+      payload: {
+        lectureId: 'previous-lecture',
+        captureState: 'RECORDING',
+        elapsedMs: 120_000,
+        rmsDb: -20,
+        pendingChunks: 0,
+        isSilenced: false,
+      },
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(rt.read().document.blocks.some((block) =>
+      block.lectureId === recordingLectureId && block.contentMd === 'Key Point · 00:00',
+    )).toBe(true);
+
+    let emptyCourseId = '';
+    await act(async () => {
+      const saved = await rt.submit('notebook.saveCourse', {
+        title: 'Empty course',
+        colorHex: '#2563EB',
+      });
+      if (!saved.ok) throw new Error('Expected the empty test course to save.');
+      emptyCourseId = (saved.data as { courseId: string }).courseId;
+      await rt.submit('notebook.selectCourse', { courseId: emptyCourseId });
+    });
+    expect(rt.read().document.activeLectureId).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const recordingBlocks = () =>
+      (link as unknown as { store: { getBlocks: (lectureId: string) => NoteBlock[] } }).store.getBlocks(recordingLectureId);
+    expect(recordingBlocks().some((block) =>
+      block.lectureId === recordingLectureId && block.contentMd.startsWith('Need Review ·'),
+    )).toBe(true);
+    expect(el.textContent).toContain('Marker added to the recording. Current notes stay open.');
+
+    const markerCount = recordingBlocks().filter((block) =>
+      block.lectureId === recordingLectureId && block.type === 'callout',
+    ).length;
+    await act(async () => {
+      await rt.submit('capture.stop', { lectureId: recordingLectureId });
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', code: 'Digit3', altKey: true, bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(recordingBlocks().filter((block) =>
+      block.lectureId === recordingLectureId && block.type === 'callout',
+    )).toHaveLength(markerCount);
+  });
+
   it('cross-lecture SearchHit click scrolls target offscreen block into view once async HydrateState renders it', async () => {
     const scrollIntoViewMock = vi.fn();
     Element.prototype.scrollIntoView = scrollIntoViewMock;
