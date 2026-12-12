@@ -71,6 +71,7 @@ export function QuickMarkBar({
               variant="ghost"
               aria-keyshortcuts={`Alt+${mark.shortcut}`}
               className="w-full justify-between"
+              style={{ justifyContent: 'space-between' }}
               onClick={() => {
                 setOpen(false);
                 onMark(mark.kind);

@@ -689,6 +689,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     const menu = document.body.querySelector('[role="dialog"][aria-label="Quick marks"]') as HTMLElement;
     expect(menu.style.top).toBe('150px');
     expect(menu.style.left).toBe('304px');
+    expect((menu.querySelector('button') as HTMLButtonElement).style.justifyContent).toBe('space-between');
     expect(document.activeElement?.textContent).toContain('Key Point');
     expect(el.querySelectorAll('[data-studio-header="desktop"] > *')).toHaveLength(2);
   });
