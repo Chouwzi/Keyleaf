@@ -42,6 +42,7 @@ android {
         }
     }
 
+    val androidPreview = providers.gradleProperty("keyleafAndroidPreview").orNull == "true"
     buildTypes {
         debug {
             val preview = when {
@@ -62,7 +63,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (releaseKeystorePath.isNotEmpty()) {
+            if (androidPreview) {
+                applicationIdSuffix = ".preview"
+                resValue("string", "app_name", "Keyleaf Preview")
+                signingConfig = signingConfigs.getByName("debug")
+            } else if (releaseKeystorePath.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }

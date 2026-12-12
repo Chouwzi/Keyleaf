@@ -45,6 +45,7 @@ export type SettingsDialogProps = Readonly<{
   open: boolean;
   settings: AppSettings;
   capabilities?: HostCapabilities;
+  showGeminiSetup?: boolean;
   theme: AppTheme;
   permissions: PermissionStatus;
   studioPreferences?: StudioPreferences;
@@ -73,6 +74,7 @@ export function SettingsDialog({
   open,
   settings,
   capabilities,
+  showGeminiSetup = false,
   theme,
   permissions,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
@@ -628,6 +630,7 @@ export function SettingsDialog({
         <NoteServerSettingsSection
           open={open}
           settingsForm={settingsForm}
+          showGeminiSetup={showGeminiSetup}
           capabilities={capabilities}
           userProfile={userProfile}
           isVaultCorrupted={isVaultCorrupted}

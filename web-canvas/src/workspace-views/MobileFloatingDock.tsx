@@ -16,6 +16,7 @@ export type MobileFloatingDockProps = Readonly<{
   exportResult: ExportResultPayload | null;
   supportsLectureQa: boolean;
   captureBusy?: boolean;
+  canContinueSavedRecording?: boolean;
   player?: ReactNode;
   onPlaySavedAudio?: () => void;
   onOpenOutline?: () => void;
@@ -59,6 +60,7 @@ type DockCaptureControlsParams = Readonly<{
   activeLecture: Lecture | null;
   audioStatus: AudioStatusPayload;
   captureBusy: boolean;
+  canContinueSavedRecording: boolean;
   isInterrupted: boolean;
   onStartLecture: (courseId: string) => void;
   onPauseLecture: (lectureId: string) => void;
@@ -71,6 +73,7 @@ function renderDockCaptureControls({
   activeLecture,
   audioStatus,
   captureBusy,
+  canContinueSavedRecording,
   isInterrupted,
   onStartLecture,
   onPauseLecture,
@@ -140,7 +143,7 @@ function renderDockCaptureControls({
 
   if (activeCourse === null) return null;
 
-  if (activeLecture !== null) {
+  if (activeLecture !== null && canContinueSavedRecording) {
     const continueWeightClass = isInterrupted ? 'font-semibold' : 'font-medium';
     const recordWeightClass = isInterrupted ? 'font-medium' : 'font-semibold';
     return (
@@ -193,6 +196,7 @@ export function MobileFloatingDock({
   exportResult,
   supportsLectureQa,
   captureBusy = false,
+  canContinueSavedRecording = true,
   player,
   onPlaySavedAudio,
   onOpenOutline,
@@ -258,6 +262,7 @@ export function MobileFloatingDock({
           activeLecture,
           audioStatus,
           captureBusy,
+          canContinueSavedRecording,
           isInterrupted,
           onStartLecture,
           onPauseLecture,

@@ -1919,6 +1919,7 @@ function WorkspaceShellInner() {
                   activeLecture={activeLecture}
                   audioStatus={dockAudioStatus}
                   captureBusy={captureBusy}
+                  canContinueSavedRecording={!isAndroid}
                   player={showPlayer ? renderAudioPlayer(true) : null}
                   onPlaySavedAudio={
                     activeLecture?.status === 'COMPLETED' && activeLecture.audioPath
@@ -2124,7 +2125,7 @@ function WorkspaceShellInner() {
                 isMeetingSource={activeCaptureSource?.kind === 'meeting'}
                 onStartLecture={handleStartLecture}
                 onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-                onResumeLecture={handleResumeLecture}
+                onResumeLecture={isAndroid && !isCapturing ? undefined : handleResumeLecture}
                 onRequestStopLecture={(lectureId, requiresConfirm) => {
                   if (requiresConfirm) {
                     setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -2270,6 +2271,7 @@ function WorkspaceShellInner() {
         open={settingsOpen}
         settings={redactedSettings}
         capabilities={capabilities}
+        showGeminiSetup={isAndroid}
         hasCloudAuth={runtime.hasCloudAuth?.()}
         theme={vault.state.theme}
         permissions={capture.state.permissions}
