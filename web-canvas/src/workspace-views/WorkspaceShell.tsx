@@ -21,16 +21,20 @@ import {
   type AppTheme,
   type AudioStatusPayload,
   type Course,
+  type CourseQaAnswer,
+  type CourseQaSource,
   type EndpointConfigPatch,
   type ExportMode,
   type ExportResultPayload,
   type HostRuntime,
   type IntentReply,
   type Lecture,
+  type PracticeHintRequest,
   type QaCitation,
   type QaTurn,
   type RefinementStatus,
   type SearchHit,
+  type StudyCard,
   type TestConnectionResultPayload,
   type VaultProjection,
   type WriteOnlySecrets,
@@ -48,6 +52,8 @@ import {
   useToast,
 } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
+import { AskCoursePanel } from './study/AskCoursePanel';
+import { StudyPanel } from './study/StudyPanel';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
 import { CourseDetailView } from './CourseDetailView';
 import { CourseDialog } from './CourseDialog';
@@ -274,6 +280,8 @@ function WorkspaceShellInner() {
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [askDialogOpen, setAskDialogOpen] = useState(false);
+  const [askCourseId, setAskCourseId] = useState<string | null>(null);
+  const [mobileStudyOpen, setMobileStudyOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [globalSearchInitialQuery, setGlobalSearchInitialQuery] = useState<string | undefined>(
     undefined,
@@ -433,6 +441,14 @@ function WorkspaceShellInner() {
     }
   }, [isWide, doc.state.activeLectureId]);
 
+  // The study dialog is a compact-only overlay: on a wide screen the rail owns
+  // Study, so leaving it open would draw a mobile sheet over the rail.
+  useEffect(() => {
+    if (isWide || !doc.state.activeLectureId) {
+      setMobileStudyOpen(false);
+    }
+  }, [isWide, doc.state.activeLectureId]);
+
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -506,6 +522,11 @@ function WorkspaceShellInner() {
     }
     return activeCourse ?? doc.state.courses[0] ?? null;
   }, [viewingCourseId, doc.state.courses, activeCourse]);
+
+  const askCourse = useMemo(
+    () => (askCourseId ? doc.state.courses.find((c) => c.id === askCourseId) ?? null : null),
+    [askCourseId, doc.state.courses],
+  );
 
   // Fall back safely if the viewed course is deleted while on Course Detail
   useEffect(() => {
@@ -1158,8 +1179,8 @@ function WorkspaceShellInner() {
         return;
       }
       const docSnap = runtime.read().document;
-      const latest = findLatestLectureForCourse(docSnap.lectures, courseId);
-      if (!latest) {
+      const courseLecturesInScope = docSnap.lectures.filter((l) => l.courseId === courseId);
+      if (courseLecturesInScope.length === 0) {
         void doc.selectCourse(courseId);
         setActiveView('lecture');
         pushToast({
@@ -1169,16 +1190,27 @@ function WorkspaceShellInner() {
         });
         return;
       }
-      void doc.selectLecture(latest.id);
-      setEditorMode('live');
-      setActiveView('lecture');
-      if (isWide) {
-        setStudioExternalTab('ask');
-      } else {
-        setAskDialogOpen(true);
+      setAskCourseId(courseId);
+    },
+    [doc, pushToast, runtime, supportsLectureQa],
+  );
+
+  const handleAskCourseQuestion = useCallback(
+    async (courseId: string, question: string): Promise<CourseQaAnswer> => {
+      try {
+        return await runtime.askCourseQuestion({ courseId, question });
+      } catch (err) {
+        const fallback = 'Could not answer right now. Please try again.';
+        const rawMsg = err instanceof Error ? err.message : fallback;
+        pushToast({
+          kind: 'error',
+          title: 'Could not answer right now',
+          description: sanitizePlainError(rawMsg, fallback),
+        });
+        throw err;
       }
     },
-    [doc, isWide, pushToast, runtime, supportsLectureQa],
+    [pushToast, runtime],
   );
 
   const handleOpenExportForCourse = useCallback(
@@ -1261,6 +1293,16 @@ function WorkspaceShellInner() {
     setStudioExternalTab(null);
   }, []);
 
+  const handleRequestStudyCards = useCallback(
+    (lectureId: string): Promise<StudyCard[]> => runtime.suggestStudyCards(lectureId),
+    [runtime],
+  );
+
+  const handleRequestPracticeHints = useCallback(
+    (request: PracticeHintRequest): Promise<string[]> => runtime.suggestPracticeHints(request),
+    [runtime],
+  );
+
   const handleSelectHeading = useCallback((blockId: string) => {
     if (!blockId) return;
     if (highlightTimerRef.current) {
@@ -1273,6 +1315,21 @@ function WorkspaceShellInner() {
       setHighlightedBlockId((curr) => (curr === blockId ? null : curr));
     }, 1500);
   }, []);
+
+  const handleOpenCourseCitation = useCallback(
+    (citation: CourseQaSource) => {
+      setAskCourseId(null);
+      setActiveView('lecture');
+      void doc.selectLecture(citation.lectureId);
+      if (citation.blockId) {
+        handleSelectHeading(citation.blockId);
+      }
+      if (capture.state.captureState === 'IDLE' && citation.audioStartMs >= 0) {
+        void playback.seek(citation.lectureId, citation.audioStartMs);
+      }
+    },
+    [capture.state.captureState, doc, handleSelectHeading, playback],
+  );
 
   const handleSelectSearchHit = useCallback(
     (hit: SearchHit) => {
@@ -2081,6 +2138,9 @@ function WorkspaceShellInner() {
                 onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
                 onClearQa={supportsLectureQa ? handleClearQa : undefined}
                 onSelectCitation={handleSelectCitation}
+                onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                onRequestStudyCards={supportsLectureQa ? handleRequestStudyCards : undefined}
+                onRequestPracticeHints={supportsLectureQa ? handleRequestPracticeHints : undefined}
               />
             ) : null}
           </div>
@@ -2105,6 +2165,7 @@ function WorkspaceShellInner() {
         onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenStudy={activeLecture ? () => setMobileStudyOpen(true) : undefined}
       />
 
       <CustomDialog
@@ -2132,6 +2193,44 @@ function WorkspaceShellInner() {
             queuedQuestion={queuedQuestion}
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
+          />
+        ) : null}
+      </CustomDialog>
+
+      <CustomDialog
+        open={askCourseId !== null && supportsLectureQa && askCourse !== null}
+        onClose={() => setAskCourseId(null)}
+        title="Ask across this course"
+        description="Answers combine notes from every session and cite each source moment."
+        maxWidthClass="max-w-[640px]"
+      >
+        {askCourse ? (
+          <AskCoursePanel
+            course={askCourse}
+            lectures={doc.state.lectures}
+            onAskCourse={handleAskCourseQuestion}
+            onOpenCitation={handleOpenCourseCitation}
+            className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.7)]"
+          />
+        ) : null}
+      </CustomDialog>
+
+      <CustomDialog
+        open={mobileStudyOpen && !isWide && activeLecture !== null && activeView === 'lecture'}
+        onClose={() => setMobileStudyOpen(false)}
+        title="Study this session"
+        description="Cover the notes, review cards, and practise with hints."
+        maxWidthClass="max-w-[560px]"
+      >
+        {activeLecture ? (
+          <StudyPanel
+            lectureId={activeLecture.id}
+            lectureTitle={activeLecture.title}
+            blocks={doc.state.blocks}
+            onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
+            onRequestCards={supportsLectureQa ? handleRequestStudyCards : undefined}
+            onRequestHints={supportsLectureQa ? handleRequestPracticeHints : undefined}
+            className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.7)]"
           />
         ) : null}
       </CustomDialog>

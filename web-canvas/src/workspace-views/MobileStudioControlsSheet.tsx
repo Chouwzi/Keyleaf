@@ -38,6 +38,8 @@ export type MobileStudioControlsSheetProps = Readonly<{
   onSelectSource?: (sourceId: string) => void;
   onSetTheme: (theme: AppTheme) => void;
   onOpenSettings: () => void;
+  /** Opens the study panel; absent when the host cannot build cards or hints. */
+  onOpenStudy?: () => void;
 }>;
 
 export function MobileStudioControlsSheet({
@@ -58,6 +60,7 @@ export function MobileStudioControlsSheet({
   onSelectSource,
   onSetTheme,
   onOpenSettings,
+  onOpenStudy,
 }: MobileStudioControlsSheetProps) {
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
@@ -178,9 +181,23 @@ export function MobileStudioControlsSheet({
         </div>
 
         <div
-          className="pt-2"
+          className="flex flex-col gap-2 pt-2"
           style={{ borderTop: '1px solid var(--border-hairline)' }}
         >
+          {onOpenStudy && activeLecture && !isCapturing ? (
+            <CustomButton
+              variant="secondary"
+              className="w-full justify-center"
+              aria-label="Study this session"
+              onClick={() => {
+                onClose();
+                onOpenStudy();
+              }}
+            >
+              <Icon name="book" size={16} />
+              <span>Study this lecture</span>
+            </CustomButton>
+          ) : null}
           <CustomButton
             variant="secondary"
             className="w-full justify-center"

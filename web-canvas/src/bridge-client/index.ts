@@ -349,6 +349,13 @@ export {
   type QaStreamState,
 } from './live-browser/pcTutorChat';
 export type {
+  CourseQaAnswer,
+  CourseQaRequest,
+  CourseQaSource,
+  PracticeHintRequest,
+} from './hostLink';
+export type { StudyCard, StudyCardSeed, StudyReviewGrade } from '../shared/study/studyModel';
+export type {
   AudioCaptureMode,
   QaCitation,
   QaTurn,

@@ -247,6 +247,10 @@ export function MobileFloatingDock({
           </button>
         ) : null}
 
+        {/* Study lives in the Studio Controls sheet: at 360px a fourth labelled
+            action squeezed the primary Record button under its 44px target and
+            clipped its label. The sheet keeps it one tap away on every width. */}
+
         {renderDockCaptureControls({
           activeCourse,
           activeLecture,

@@ -61,6 +61,11 @@ export function renderKatexSafe(tex: string, displayMode: boolean): KatexRenderR
       displayMode,
       throwOnError: true,
       strict: false,
+      trust: false,
+      // Keep very large TeX from blowing up layout: forbid infinite stretch and
+      // cap expansion, matching the renderer's no-execution stance.
+      maxSize: 10,
+      maxExpand: 1000,
       output: 'htmlAndMathml',
     });
     return { ok: true, html };

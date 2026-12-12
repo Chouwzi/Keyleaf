@@ -1,5 +1,6 @@
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
+import type { StudyCard } from '../shared/study/studyModel';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   isPlainObject,
@@ -450,6 +451,38 @@ export type HostLinkFrame = IntentRequest | HostToWebFrame;
 
 // ─── HostLink Transport Interface ────────────────────────────────────────────
 
+/**
+ * One place in the notes that a course-wide answer leaned on.
+ * `audioStartMs` lets the UI jump straight back to the spoken moment.
+ */
+export interface CourseQaSource {
+  lectureId: string;
+  lectureTitle: string;
+  blockId: string | null;
+  audioStartMs: number;
+  snippet: string;
+}
+
+export interface CourseQaAnswer {
+  answerMd: string;
+  sources: CourseQaSource[];
+  /** Lectures whose notes were actually read for this answer. */
+  lectureIds: string[];
+}
+
+export interface CourseQaRequest {
+  courseId: string;
+  question: string;
+}
+
+/** One failed practice attempt that deserves a hint ladder. */
+export interface PracticeHintRequest {
+  lectureId: string;
+  question: string;
+  answer: string;
+  attempt: string;
+}
+
 export interface HostLink {
   send(frame: IntentRequest): void;
   subscribe(listener: (frame: HostToWebFrame) => void): () => void;
@@ -458,6 +491,9 @@ export interface HostLink {
   createBlankLecture?(courseId: string, title?: string): string | null;
   importAudioFile?(courseId: string, file: File): Promise<string | null>;
   getAudioBlob?(lectureId: string): Promise<Blob | null>;
+  askCourseQuestion?(request: CourseQaRequest): Promise<CourseQaAnswer>;
+  suggestStudyCards?(lectureId: string): Promise<StudyCard[]>;
+  suggestPracticeHints?(request: PracticeHintRequest): Promise<string[]>;
   probePersonalModels?(
     overrides: {
       config?: EndpointConfigPatch;

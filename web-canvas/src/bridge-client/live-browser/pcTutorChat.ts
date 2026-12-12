@@ -9,6 +9,7 @@ import {
   type FormattedInline,
   type VisualBlockKind,
 } from '../../shared/noteFormatting';
+import type { StudyCardSeed } from '../../shared/study/studyModel';
 import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type { QaAppliedEditSummary, QaCitation, QaTurn } from '../transport';
 import type { AppSettings, LectureStatus, NoteBlock } from '../types';
@@ -329,6 +330,169 @@ export function extractAnswerCitations(
     if (citations.length >= 5) break;
   }
   return citations;
+}
+
+// ─── Study tools: card generation, stepwise hints, course-wide answers ───────
+
+const STUDY_SYSTEM_PROMPT = [
+  'You build compact study material from lecture notes.',
+  'Rules:',
+  '1. Work only from the supplied notes. Never invent facts.',
+  '2. Reply with a single JSON object and nothing else.',
+  '3. Keep every card about the essence of the idea or one concrete example.',
+  '4. Write the question and answer in the language of the notes.',
+].join('\n');
+
+/** Caps that keep a study request inside a comfortable prompt size. */
+export const STUDY_PROMPT_CHAR_BUDGET = 48_000;
+
+function formatStudyBlocks(blocks: readonly NoteBlock[]): string {
+  const lines: string[] = [];
+  let remaining = STUDY_PROMPT_CHAR_BUDGET;
+  for (const block of blocks) {
+    if (block.status === 'retracted') continue;
+    if (block.type === 'divider' || block.type === 'audio_bookmark') continue;
+    const text = block.contentMd.replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const stamp = formatCitationTimestamp(block.audioStartMs);
+    const entry = `[${stamp}] (${block.type}) ${text}`;
+    if (entry.length > remaining) break;
+    remaining -= entry.length;
+    lines.push(entry);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Asks the assistant for a small, high-value deck instead of a flood of
+ * fragments: 5 to 12 cards, each anchored to a timestamp in the notes.
+ */
+export function buildStudyCardMessages(
+  lectureTitle: string,
+  blocks: readonly NoteBlock[],
+): TutorChatMessage[] {
+  const notes = formatStudyBlocks(blocks);
+  const system = [
+    STUDY_SYSTEM_PROMPT,
+    '',
+    `Reply with: {"cards":[{"front":"...","back":"...","at":"mm:ss","tag":"concept|definition|example|formula|exam"}]}`,
+    'Give between 5 and 12 cards. "at" must copy one of the timestamps from the notes.',
+  ].join('\n');
+  const user = [
+    `Session: ${lectureTitle || 'Untitled session'}`,
+    '',
+    'Notes:',
+    notes || '(no saved notes yet)',
+  ].join('\n');
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+function parseStudyTimestamp(value: unknown): number {
+  if (typeof value !== 'string') return 0;
+  const ms = parseCitationTimestampMs(value.trim());
+  return ms ?? 0;
+}
+
+/**
+ * Reads the assistant's card suggestions. Broken entries are skipped rather
+ * than failing the whole deck, so a partial answer still produces cards.
+ */
+export function parseStudyCardResponse(raw: string): StudyCardSeed[] {
+  const text = cleanTutorAnswer(raw);
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object') return [];
+  const list = (parsed as { cards?: unknown }).cards;
+  if (!Array.isArray(list)) return [];
+
+  const seeds: StudyCardSeed[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const card = entry as Record<string, unknown>;
+    const front = typeof card.front === 'string' ? card.front.trim() : '';
+    const back = typeof card.back === 'string' ? card.back.trim() : '';
+    if (!front || !back) continue;
+    const tag = typeof card.tag === 'string' && card.tag.trim() ? card.tag.trim() : 'concept';
+    seeds.push({ front, back, startMs: parseStudyTimestamp(card.at), tag });
+    if (seeds.length >= 12) break;
+  }
+  return seeds;
+}
+
+/**
+ * Builds the hint ladder used when a practice answer is wrong: the assistant
+ * is told to nudge with a question first, then narrow down, and only reveal
+ * the full solution at the last step.
+ */
+export function buildPracticeHintMessages(params: {
+  lectureTitle: string;
+  question: string;
+  answer: string;
+  attempt: string;
+  blocks: readonly NoteBlock[];
+}): TutorChatMessage[] {
+  const notes = formatStudyBlocks(params.blocks);
+  const system = [
+    'You are a patient tutor helping a student recall a lecture.',
+    'The student already attempted the question and got it wrong.',
+    'Rules:',
+    '1. Never state the full answer in the first two steps.',
+    '2. Step 1 points to where in the session the answer lives.',
+    '3. Step 2 names the idea or term to think about, still without the answer.',
+    '4. Step 3 only summarises what the student should have concluded.',
+    '5. Reply with a single JSON object: {"hints":["...","...","..."]} and nothing else.',
+    '6. Use the language of the question.',
+  ].join('\n');
+  const user = [
+    `Session: ${params.lectureTitle || 'Untitled session'}`,
+    '',
+    `Question: ${params.question}`,
+    `Expected answer: ${params.answer}`,
+    `Student attempt: ${params.attempt || '(left blank)'}`,
+    '',
+    'Notes:',
+    notes || '(no saved notes yet)',
+  ].join('\n');
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+/** Reads the hint ladder, keeping at most three ordered nudges. */
+export function parsePracticeHintsResponse(raw: string): string[] {
+  const text = cleanTutorAnswer(raw);
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object') return [];
+  const list = (parsed as { hints?: unknown }).hints;
+  if (!Array.isArray(list)) return [];
+  const hints: string[] = [];
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue;
+    const hint = entry.trim();
+    if (!hint) continue;
+    hints.push(hint);
+    if (hints.length >= 3) break;
+  }
+  return hints;
 }
 
 export function synthesizeMockTutorAnswer(
