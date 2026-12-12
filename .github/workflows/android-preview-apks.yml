@@ -12,8 +12,6 @@ jobs:
   android:
     name: Build ARM64 and ARM32 APKs
     runs-on: ubuntu-latest
-    env:
-      OPUS_SOURCE_DIR: ${{ runner.temp }}/opus
     timeout-minutes: 40
     steps:
       - name: Checkout Android preview branch
@@ -50,7 +48,9 @@ jobs:
             "ndk;27.0.12077973" "cmake;3.22.1"
 
       - name: Fetch Opus v1.5.2
-        run: git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git "$RUNNER_TEMP/opus"
+        run: |
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git "$RUNNER_TEMP/opus"
+          printf 'OPUS_SOURCE_DIR=%s/opus\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Run Android verification
         shell: bash
@@ -97,7 +97,7 @@ jobs:
             "$build_tools/zipalign" -c -P 16 4 "$apk"
             badging="$("$build_tools/aapt" dump badging "$apk")"
             grep -F "package: name='com.keyleaf.app.preview'" <<< "$badging"
-            grep -Fx "native-code: '$abi'" <<< "$badging"
+            grep -E "^native-code: '$abi'[[:space:]]*$" <<< "$badging"
             if grep -Fx 'application-debuggable' <<< "$badging"; then
               exit 1
             fi
