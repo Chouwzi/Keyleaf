@@ -1,3 +1,4 @@
+import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -457,6 +458,21 @@ export interface HostLink {
   createBlankLecture?(courseId: string, title?: string): string | null;
   importAudioFile?(courseId: string, file: File): Promise<string | null>;
   getAudioBlob?(lectureId: string): Promise<Blob | null>;
+  probePersonalModels?(
+    overrides: {
+      config?: EndpointConfigPatch;
+      writeOnlySecrets?: WriteOnlySecrets;
+    },
+    signal?: AbortSignal,
+  ): Promise<ProbePersonalModelsResult>;
+  testEndpointForMode?(
+    overrides: {
+      config?: EndpointConfigPatch;
+      writeOnlySecrets?: WriteOnlySecrets;
+    },
+    serviceMode?: AiServiceMode,
+  ): Promise<EndpointHealthResult>;
+  hasCloudAuth?(): boolean;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────
