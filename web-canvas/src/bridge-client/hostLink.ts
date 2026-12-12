@@ -417,6 +417,24 @@ export interface PlaybackTelemetryPayload {
 
 export type CaptionSource = 'live_audio' | 'meet_caption';
 
+/**
+ * One persisted, verbatim spoken line. `startMs`/`endMs` are offsets into the
+ * saved recording, so tapping a line can jump straight to that audio moment.
+ *
+ * `lineId` is the caption provider's own id. A live caption is re-sent every
+ * few hundred milliseconds as the sentence grows, so this is what lets the
+ * store rewrite one line instead of storing a dozen near-copies of it.
+ */
+export interface VerbatimTranscriptLine {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speaker: string | null;
+  text: string;
+  source: CaptionSource;
+  lineId?: string | null;
+}
+
 export interface CaptionTelemetryPayload {
   lectureId: string | null;
   lineId?: string | null;

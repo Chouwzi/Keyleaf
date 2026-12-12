@@ -924,6 +924,20 @@ export class BrowserLiveHostLink implements HostLink {
       },
     });
 
+    // Persist the verbatim line against the recording offset so it survives a
+    // reload and can be tapped to replay that exact moment. `lineId` is what
+    // makes a re-sent caption rewrite its line instead of adding a near-copy.
+    if (targetLectureId) {
+      this.store.appendTranscriptSegment(targetLectureId, {
+        startMs: parsed.timestampMs,
+        endMs: parsed.timestampMs,
+        speaker: parsed.speaker,
+        text: parsed.text,
+        source: 'meet_caption',
+        lineId: parsed.lineId,
+      });
+    }
+
     // Attach speaker-attributed context hint ONLY during active RECORDING;
     // NEVER trigger standalone caption-only synthesis when IDLE or PAUSED.
     if (this.sessionController.getCaptureState() === 'RECORDING' && recordingId) {

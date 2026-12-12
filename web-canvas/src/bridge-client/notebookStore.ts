@@ -26,6 +26,7 @@ import {
   type StudioPreferencesPatch,
   type VaultProjection,
   type VaultStatus,
+  type VerbatimTranscriptLine,
   type WriteOnlySecrets,
 } from './hostLink';
 import {
@@ -34,7 +35,15 @@ import {
   type AppSettings,
 } from './types';
 
-export const NOTEBOOK_SCHEMA_VERSION = 2;
+export const NOTEBOOK_SCHEMA_VERSION = 3;
+
+/** Schema version that introduced base-62 sort keys (never re-run on later bumps). */
+export const BASE62_SORT_KEY_SCHEMA_VERSION = 2;
+
+/** Maximum verbatim transcript lines retained per lecture (oldest lines roll off first). */
+export const MAX_TRANSCRIPT_SEGMENTS_PER_LECTURE = 4000;
+const MAX_TRANSCRIPT_SEGMENT_CHARS = 1200;
+const MAX_TRANSCRIPT_DUPLICATE_WINDOW_MS = 3000;
 
 const VALID_STYLES: ReadonlySet<string> = new Set(['auto', 'study', 'meeting', 'concise', 'custom']);
 const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
@@ -45,12 +54,25 @@ export interface NotebookStoredSecrets {
   cfAccessClientSecret: string;
 }
 
+/**
+ * A persisted verbatim transcript line. Kept structurally identical to the
+ * transport-facing `VerbatimTranscriptLine` so the UI can read it through
+ * `HostRuntime` with zero conversions.
+ */
+export type NotebookTranscriptSegment = VerbatimTranscriptLine;
+
+export type TranscriptSegmentsByLecture = Record<string, NotebookTranscriptSegment[]>;
+
+/** Shared empty list so snapshot reads stay referentially stable for React subscribers. */
+export const EMPTY_TRANSCRIPT_SEGMENTS: readonly NotebookTranscriptSegment[] = Object.freeze([]);
+
 export interface NotebookPersistedSnapshot {
   schemaVersion: number;
   courses: Course[];
   lectures: Lecture[];
   blocksByLecture: Record<string, NoteBlock[]>;
   qaByLecture: Record<string, QaTurn[]>;
+  transcriptsByLecture: TranscriptSegmentsByLecture;
   activeCourseId: string | null;
   activeLectureId: string | null;
   theme: AppTheme;
@@ -188,6 +210,110 @@ export function migrateBlocksToBase62(
     }));
   }
   return migrated;
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** Clamps a stored transcript time offset into a sane, ordered range. */
+export function clampTranscriptMs(value: unknown): number {
+  return isFiniteNonNegative(value) ? Math.floor(value) : 0;
+}
+
+/**
+ * Normalizes a single stored transcript line, rejecting anything unusable so a
+ * corrupted payload can never break reload or search.
+ */
+export function normalizeTranscriptSegment(raw: unknown): NotebookTranscriptSegment | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = raw as Partial<Record<keyof NotebookTranscriptSegment, unknown>>;
+  const text = typeof src.text === 'string' ? src.text.replace(/\s+/g, ' ').trim() : '';
+  if (!text) return null;
+  const startMs = clampTranscriptMs(src.startMs);
+  const endMs = Math.max(startMs, clampTranscriptMs(src.endMs));
+  const speaker = typeof src.speaker === 'string' && src.speaker.trim().length > 0
+    ? src.speaker.replace(/\s+/g, ' ').trim().slice(0, 80)
+    : null;
+  const id = typeof src.id === 'string' && src.id.trim().length > 0 ? src.id.trim() : null;
+  if (!id) return null;
+  const source = src.source === 'meet_caption' ? 'meet_caption' : 'live_audio';
+  const lineId =
+    typeof src.lineId === 'string' && src.lineId.trim().length > 0
+      ? src.lineId.trim().slice(0, 80)
+      : null;
+  return {
+    id,
+    startMs,
+    endMs,
+    speaker,
+    text: text.slice(0, MAX_TRANSCRIPT_SEGMENT_CHARS),
+    source,
+    ...(lineId ? { lineId } : {}),
+  };
+}
+
+/** Normalizes the whole per-lecture transcript map from persisted storage. */
+export function normalizeTranscriptsByLecture(raw: unknown): TranscriptSegmentsByLecture {
+  const out: TranscriptSegmentsByLecture = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [lectureId, lines] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof lectureId !== 'string' || !lectureId.trim() || !Array.isArray(lines)) continue;
+    const normalized: NotebookTranscriptSegment[] = [];
+    const seenIds = new Set<string>();
+    for (const line of lines) {
+      const seg = normalizeTranscriptSegment(line);
+      if (!seg || seenIds.has(seg.id)) continue;
+      seenIds.add(seg.id);
+      normalized.push(seg);
+      if (normalized.length >= MAX_TRANSCRIPT_SEGMENTS_PER_LECTURE) break;
+    }
+    if (normalized.length > 0) {
+      normalized.sort((a, b) => a.startMs - b.startMs);
+      out[lectureId] = normalized;
+    }
+  }
+  return out;
+}
+
+/** Returns the next monotonic transcript sequence number for a lecture. */
+function nextTranscriptSequence(lines: readonly NotebookTranscriptSegment[]): number {
+  let max = 0;
+  for (const line of lines) {
+    // Read the trailing digits by scanning backwards: `/(\d+)$/` makes the
+    // analyser assume quadratic backtracking on a long id.
+    let end = line.id.length;
+    let start = end;
+    while (start > 0) {
+      const code = line.id.charCodeAt(start - 1);
+      if (code < 48 || code > 57) break;
+      start -= 1;
+    }
+    if (start === end) continue;
+    const value = Number.parseInt(line.id.slice(start, end), 10);
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  return max + 1;
+}
+
+/**
+ * Marker prefix distinguishing verbatim transcript search hits from saved audio
+ * bookmarks inside the shared `SearchHit` wire shape.
+ */
+export const TRANSCRIPT_HIT_ID_PREFIX = 'transcript:';
+
+export function transcriptSearchBlockId(segmentId: string): string {
+  return `${TRANSCRIPT_HIT_ID_PREFIX}${segmentId}`;
+}
+
+export function isTranscriptSearchBlockId(blockId: string): boolean {
+  return blockId.startsWith(TRANSCRIPT_HIT_ID_PREFIX);
+}
+
+export function transcriptSegmentIdFromHit(blockId: string): string | null {
+  if (!isTranscriptSearchBlockId(blockId)) return null;
+  const id = blockId.slice(TRANSCRIPT_HIT_ID_PREFIX.length);
+  return id.length > 0 ? id : null;
 }
 
 export function createDemoNotebookDataset(now: number = Date.now()): {
@@ -407,6 +533,43 @@ export function createDemoNotebookDataset(now: number = Date.now()): {
   };
 }
 
+/**
+ * A short, plausible verbatim transcript for the demo workspace so the
+ * Full Transcript panel and global transcript search are non-empty on first run.
+ */
+export function createDemoTranscriptsByLecture(
+  _now: number = Date.now(),
+): TranscriptSegmentsByLecture {
+  const mk = (
+    lectureId: string,
+    index: number,
+    startMs: number,
+    text: string,
+  ): NotebookTranscriptSegment => ({
+    id: `trn_${lectureId}_${index}`,
+    startMs,
+    endMs: startMs + 6_000,
+    speaker: null,
+    text,
+    source: 'live_audio',
+  });
+
+  return {
+    lec_avl: [
+      mk('lec_avl', 1, 0, 'Hôm nay chúng ta sẽ tìm hiểu về cây tìm kiếm cân bằng AVL.'),
+      mk('lec_avl', 2, 14_000, 'Mỗi nút lưu chiều cao và hệ số cân bằng trong khoảng trừ một đến một.'),
+      mk('lec_avl', 3, 42_000, 'Khi cây lệch về bên trái thì ta xoay phải đơn để cân bằng lại.'),
+      mk('lec_avl', 4, 95_000, 'Với trường hợp lệch trái phải ta cần xoay kép trái rồi phải.'),
+      mk('lec_avl', 5, 190_000, 'Chiều cao của cây AVL luôn là O log n nên tìm kiếm rất nhanh.'),
+    ],
+    lec_sched: [
+      mk('lec_sched', 1, 0, 'Chúng ta bắt đầu với bộ lập lịch vòng tròn round robin.'),
+      mk('lec_sched', 2, 15_000, 'Mỗi tiến trình được chạy một lượng tử thời gian cố định.'),
+      mk('lec_sched', 3, 30_000, 'Khi hết lượng tử thì tiến trình quay lại cuối hàng đợi.'),
+    ],
+  };
+}
+
 export class InMemoryNotebookPersistence implements NotebookPersistenceAdapter {
   private snapshot: NotebookPersistedSnapshot | null = null;
   private secrets: NotebookStoredSecrets | null = null;
@@ -419,6 +582,7 @@ export class InMemoryNotebookPersistence implements NotebookPersistenceAdapter {
         lectures: [],
         blocksByLecture: {},
         qaByLecture: {},
+        transcriptsByLecture: {},
         activeCourseId: null,
         activeLectureId: null,
         theme: defaults.theme,
@@ -474,6 +638,7 @@ export class NotebookStore {
   };
   private searchQuery = '';
   private searchHits: SearchHit[] = [];
+  private readonly transcriptListeners = new Set<() => void>();
 
   constructor(options: NotebookStoreOptions = {}) {
     this.persistence = options.persistence ?? new InMemoryNotebookPersistence();
@@ -495,6 +660,9 @@ export class NotebookStore {
       endpoint: { ...loaded.snapshot.endpoint },
       preferences: normalizeStudioPreferences(loaded.snapshot.preferences, defaults.preferences),
       vaultStatus: loaded.snapshot.vaultStatus === 'corrupted' ? 'corrupted' : 'ok',
+      transcriptsByLecture: normalizeTranscriptsByLecture(
+        loaded.snapshot.transcriptsByLecture,
+      ),
     };
     this.secrets = {
       apiKey: loaded.secrets.apiKey,
@@ -519,6 +687,7 @@ export class NotebookStore {
       lectures: this.state.lectures,
       blocksByLecture: this.state.blocksByLecture,
       qaByLecture: this.state.qaByLecture,
+      transcriptsByLecture: this.state.transcriptsByLecture,
       activeCourseId: this.state.activeCourseId,
       activeLectureId: this.state.activeLectureId,
       theme: this.state.theme,
@@ -576,6 +745,125 @@ export class NotebookStore {
   getQaTurns(lectureId: string | null): QaTurn[] {
     if (!lectureId) return [];
     return this.state.qaByLecture[lectureId] ?? [];
+  }
+
+  /** Verbatim transcript lines for a lecture, ordered by audio offset. */
+  getTranscriptSegments(lectureId: string | null): readonly NotebookTranscriptSegment[] {
+    if (!lectureId) return EMPTY_TRANSCRIPT_SEGMENTS;
+    return this.state.transcriptsByLecture[lectureId] ?? EMPTY_TRANSCRIPT_SEGMENTS;
+  }
+
+  /**
+   * Subscribes to verbatim transcript changes (new speech, rebuilds, deletes).
+   * Used by `HostRuntime` so the transcript panel can re-render live.
+   */
+  observeTranscripts(listener: () => void): () => void {
+    this.transcriptListeners.add(listener);
+    return () => {
+      this.transcriptListeners.delete(listener);
+    };
+  }
+
+  private notifyTranscriptsChanged(): void {
+    for (const listener of this.transcriptListeners) listener();
+  }
+
+  /**
+   * Appends one verbatim transcript line and persists it immediately so a page
+   * reload never loses speech that was already heard.
+   *
+   * A live caption is re-sent every few hundred milliseconds as the sentence
+   * grows; `lineId` identifies that caption, so a re-send rewrites the stored
+   * line in place instead of filling the transcript (and its 4 000-line cap)
+   * with near-copies and pushing out the start of the session.
+   *
+   * Returns the stored line, or null when the input was empty, a duplicate of the
+   * previous line, or the lecture is unknown.
+   */
+  appendTranscriptSegment(
+    lectureId: string,
+    input: {
+      startMs: number;
+      endMs?: number | null;
+      speaker?: string | null;
+      text: string;
+      source?: NotebookTranscriptSegment['source'];
+      lineId?: string | null;
+    },
+  ): NotebookTranscriptSegment | null {
+    if (!this.state.lectures.some((l) => l.id === lectureId)) return null;
+    const text = typeof input.text === 'string' ? input.text.replace(/\s+/g, ' ').trim() : '';
+    if (!text) return null;
+
+    const lines = [...(this.state.transcriptsByLecture[lectureId] ?? [])];
+    const startMs = clampTranscriptMs(input.startMs);
+    const endMs = Math.max(startMs, clampTranscriptMs(input.endMs ?? startMs));
+    const source: NotebookTranscriptSegment['source'] =
+      input.source === 'meet_caption' ? 'meet_caption' : 'live_audio';
+    const speaker =
+      typeof input.speaker === 'string' && input.speaker.trim().length > 0
+        ? input.speaker.replace(/\s+/g, ' ').trim().slice(0, 80)
+        : null;
+    const lineId =
+      typeof input.lineId === 'string' && input.lineId.trim().length > 0
+        ? input.lineId.trim().slice(0, 80)
+        : null;
+
+    // Same caption, later version of the sentence: keep the earlier moment (that
+    // is when the speaker started) and write the longer text in place.
+    if (lineId) {
+      const existingIndex = lines.findIndex((line) => line.lineId === lineId);
+      if (existingIndex >= 0) {
+        const existing = lines[existingIndex]!;
+        const nextText = text.slice(0, MAX_TRANSCRIPT_SEGMENT_CHARS);
+        if (existing.text === nextText && existing.speaker === speaker) return null;
+        const updated: NotebookTranscriptSegment = {
+          ...existing,
+          speaker,
+          text: nextText,
+          endMs: Math.max(existing.startMs, endMs),
+          ...(lineId ? { lineId } : {}),
+        };
+        lines[existingIndex] = updated;
+        this.state.transcriptsByLecture[lectureId] = lines;
+        this.persistSnapshot();
+        this.notifyTranscriptsChanged();
+        return updated;
+      }
+    }
+
+    const previous = lines[lines.length - 1];
+    if (previous) {
+      const sameText =
+        foldVietnameseText(previous.text) === foldVietnameseText(text) &&
+        Math.abs(previous.startMs - startMs) <= MAX_TRANSCRIPT_DUPLICATE_WINDOW_MS;
+      if (sameText) return null;
+    }
+
+    const segment: NotebookTranscriptSegment = {
+      id: `trn_${lectureId}_${nextTranscriptSequence(lines)}`,
+      startMs,
+      endMs,
+      speaker,
+      text: text.slice(0, MAX_TRANSCRIPT_SEGMENT_CHARS),
+      source,
+      ...(lineId ? { lineId } : {}),
+    };
+    lines.push(segment);
+    if (lines.length > MAX_TRANSCRIPT_SEGMENTS_PER_LECTURE) {
+      lines.splice(0, lines.length - MAX_TRANSCRIPT_SEGMENTS_PER_LECTURE);
+    }
+    this.state.transcriptsByLecture[lectureId] = lines;
+    this.persistSnapshot();
+    this.notifyTranscriptsChanged();
+    return segment;
+  }
+
+  clearTranscriptSegments(lectureId: string): void {
+    if (!this.state.transcriptsByLecture[lectureId]) return;
+    delete this.state.transcriptsByLecture[lectureId];
+    this.persistSnapshot();
+    this.notifyTranscriptsChanged();
   }
 
   getRefinement(): RefinementStatus {
@@ -730,6 +1018,7 @@ export class NotebookStore {
     for (const id of removedLectureIds) {
       delete this.state.blocksByLecture[id];
       delete this.state.qaByLecture[id];
+      delete this.state.transcriptsByLecture[id];
       if (this.refinement.lectureId === id) {
         this.refinement = { lectureId: null, phase: 'idle', label: '', progress: 0 };
       }
@@ -743,6 +1032,7 @@ export class NotebookStore {
     }
     this.state.revision += 1;
     this.persistSnapshot();
+    if (removedLectureIds.length > 0) this.notifyTranscriptsChanged();
     return removedLectureIds;
   }
 
@@ -794,6 +1084,7 @@ export class NotebookStore {
     this.state.lectures = this.state.lectures.filter((l) => l.id !== lectureId);
     delete this.state.blocksByLecture[lectureId];
     delete this.state.qaByLecture[lectureId];
+    delete this.state.transcriptsByLecture[lectureId];
     if (this.refinement.lectureId === lectureId) {
       this.refinement = { lectureId: null, phase: 'idle', label: '', progress: 0 };
     }
@@ -803,6 +1094,7 @@ export class NotebookStore {
     }
     this.state.revision += 1;
     this.persistSnapshot();
+    this.notifyTranscriptsChanged();
     return true;
   }
 
@@ -1050,6 +1342,23 @@ export class NotebookStore {
         }
       }
 
+      // Verbatim transcript lines are searchable with the same diacritic-insensitive
+      // folding, so "dien tu" finds "điện từ" exactly as typed speech was heard.
+      for (const line of this.getTranscriptSegments(lec.id)) {
+        if (!foldVietnameseText(line.text).includes(q)) continue;
+        hits.push({
+          blockId: transcriptSearchBlockId(line.id),
+          lectureId: lec.id,
+          lectureTitle: lec.title,
+          courseId: lec.courseId,
+          courseTitle: course?.title ?? 'Course',
+          blockType: 'audio_bookmark',
+          snippet: line.speaker ? `${line.speaker}: ${line.text}` : line.text,
+          audioStartMs: line.startMs,
+          rank: hits.length + 1,
+        });
+      }
+
       if (titleMatched && !matchedBlockInLecture) {
         hits.push({
           blockId: blocks[0]?.id ?? lec.id,
@@ -1240,6 +1549,7 @@ export class NotebookStore {
     this.state.lectures = demo.lectures;
     this.state.blocksByLecture = demo.blocksByLecture;
     this.state.qaByLecture = {};
+    this.state.transcriptsByLecture = createDemoTranscriptsByLecture(this.clock());
     this.state.activeCourseId = demo.courses[0]?.id ?? null;
     this.state.activeLectureId = demo.lectures[0]?.id ?? null;
     this.state.revision = Math.max(1, this.state.revision);
@@ -1247,6 +1557,7 @@ export class NotebookStore {
     this.searchQuery = '';
     this.searchHits = [];
     this.persistSnapshot();
+    this.notifyTranscriptsChanged();
   }
 
   resetEmptyState(): void {
@@ -1254,6 +1565,7 @@ export class NotebookStore {
     this.state.lectures = [];
     this.state.blocksByLecture = {};
     this.state.qaByLecture = {};
+    this.state.transcriptsByLecture = {};
     this.state.activeCourseId = null;
     this.state.activeLectureId = null;
     this.state.revision = 0;
@@ -1261,6 +1573,7 @@ export class NotebookStore {
     this.searchQuery = '';
     this.searchHits = [];
     this.persistSnapshot();
+    this.notifyTranscriptsChanged();
   }
 
   replaceDocumentState(input: {

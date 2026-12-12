@@ -59,6 +59,7 @@ class InMemoryWebSqliteDatabase {
   readonly lectures = new Map<string, SqlRow>();
   readonly blocks = new Map<string, SqlRow>();
   readonly qaTurns = new Map<string, SqlRow>();
+  readonly transcriptSegments = new Map<string, SqlRow>();
   studioPreferences: SqlRow | null = null;
   endpointConfig: SqlRow | null = null;
   workspaceMeta: SqlRow | null = null;
@@ -152,6 +153,23 @@ class InMemoryWebSqliteDatabase {
       this.qaTurns.delete(String(params[0]));
       return;
     }
+    if (normalized.startsWith('INSERT INTO transcript_segments')) {
+      const id = String(params[0]);
+      this.transcriptSegments.set(id, {
+        id,
+        lecture_id: params[1] ?? '',
+        start_ms: params[2] ?? 0,
+        end_ms: params[3] ?? 0,
+        speaker: params[4] ?? null,
+        text: params[5] ?? '',
+        source: params[6] ?? 'live_audio',
+      });
+      return;
+    }
+    if (normalized.startsWith('DELETE FROM transcript_segments')) {
+      this.transcriptSegments.delete(String(params[0]));
+      return;
+    }
     if (normalized.startsWith('INSERT INTO studio_preferences')) {
       this.studioPreferences = {
         summary_style: params[0] ?? 'auto',
@@ -238,6 +256,15 @@ class InMemoryWebSqliteDatabase {
     }
     if (normalized.includes('FROM qa_turns')) {
       return [...this.qaTurns.values()];
+    }
+    if (normalized.includes('FROM transcript_segments')) {
+      return [...this.transcriptSegments.values()].sort((a, b) => {
+        const lectureCmp = String(a['lecture_id']).localeCompare(String(b['lecture_id']));
+        if (lectureCmp !== 0) return lectureCmp;
+        const startCmp = Number(a['start_ms']) - Number(b['start_ms']);
+        if (startCmp !== 0) return startCmp;
+        return String(a['id']).localeCompare(String(b['id']));
+      });
     }
     if (normalized.includes('FROM studio_preferences')) {
       return this.studioPreferences ? [this.studioPreferences] : [];
@@ -604,6 +631,76 @@ describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () =>
     expect(reloadedStore.getPreferences().micSensitivity).toBe(82);
     expect(reloadedStore.hasApiKey()).toBe(false);
     expect(reloadedStore.hasCfAccess()).toBe(false);
+
+    await reopened.close();
+  });
+
+  it('round-trips verbatim transcript lines through the transcript_segments table and deletes them with their lecture', async () => {
+    const db = new InMemoryWebSqliteDatabase();
+    const factory: WebSqliteDriverFactory = {
+      async open(vfs) {
+        return db.createDriver(vfs);
+      },
+    };
+
+    const persistence = new PwaSqliteNotebookPersistence({
+      driverFactory: factory,
+      targetDocument: null,
+      targetWindow: null,
+    });
+    await persistence.init(DEFAULT_PERSISTENCE_DEFAULTS);
+
+    const store = new NotebookStore({
+      persistence,
+      defaultEndpoint: DEFAULT_PERSISTENCE_DEFAULTS.endpoint,
+      clock: () => 1_700_000_002_000,
+    });
+    const course = store.saveCourse({ title: 'Vật lý đại cương', colorHex: '#4338CA' });
+    const lecture = store.createLecture(course.id, 'Định luật Faraday');
+    store.appendTranscriptSegment(lecture.id, {
+      startMs: 5_000,
+      endMs: 9_000,
+      text: 'Điện từ trường lan truyền trong chân không.',
+      source: 'live_audio',
+    });
+    store.appendTranscriptSegment(lecture.id, {
+      startMs: 14_000,
+      endMs: 20_000,
+      speaker: 'Cô Lan',
+      text: 'Suất điện động tỷ lệ với tốc độ biến thiên từ thông.',
+      source: 'meet_caption',
+    });
+    await persistence.flush();
+
+    expect(db.transcriptSegments.size).toBe(2);
+    const stored = [...db.transcriptSegments.values()].sort(
+      (a, b) => Number(a['start_ms']) - Number(b['start_ms']),
+    );
+    expect(stored[0]).toMatchObject({ start_ms: 5_000, source: 'live_audio', speaker: null });
+    expect(stored[1]).toMatchObject({ start_ms: 14_000, speaker: 'Cô Lan' });
+
+    await persistence.close();
+
+    // Reload on a fresh persistence instance over the same tables
+    const reopened = new PwaSqliteNotebookPersistence({
+      driverFactory: factory,
+      targetDocument: null,
+      targetWindow: null,
+    });
+    await reopened.init(DEFAULT_PERSISTENCE_DEFAULTS);
+    const reloadedStore = new NotebookStore({
+      persistence: reopened,
+      defaultEndpoint: DEFAULT_PERSISTENCE_DEFAULTS.endpoint,
+    });
+    const restored = reloadedStore.getTranscriptSegments(lecture.id);
+    expect(restored).toHaveLength(2);
+    expect(restored[1]).toMatchObject({ startMs: 14_000, speaker: 'Cô Lan' });
+    expect(restored[1]!.text).toBe('Suất điện động tỷ lệ với tốc độ biến thiên từ thông.');
+
+    // Deleting the lecture removes its spoken lines from storage
+    reloadedStore.deleteLecture(lecture.id);
+    await reopened.flush();
+    expect(db.transcriptSegments.size).toBe(0);
 
     await reopened.close();
   });

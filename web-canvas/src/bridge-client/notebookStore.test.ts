@@ -269,6 +269,123 @@ describe('NotebookStore', () => {
     expect(markdown).toContain('Suất điện động tỷ lệ với tốc độ biến thiên từ thông.');
   });
 
+  it('keeps verbatim transcript lines verbatim, suppressing only true near-duplicates and capping growth', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Giải tích 1', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'Tuần 1');
+
+    const first = store.appendTranscriptSegment(lecture.id, {
+      startMs: 1_000,
+      text: '  Định   nghĩa   giới hạn  ',
+    });
+    expect(first).toMatchObject({
+      startMs: 1_000,
+      endMs: 1_000,
+      speaker: null,
+      source: 'live_audio',
+      text: 'Định nghĩa giới hạn',
+    });
+
+    // Same words within the duplicate window are dropped, not stored twice.
+    expect(
+      store.appendTranscriptSegment(lecture.id, {
+        startMs: 2_400,
+        text: 'Định nghĩa giới hạn',
+      }),
+    ).toBeNull();
+    // Same words much later are real speech and must survive.
+    expect(
+      store.appendTranscriptSegment(lecture.id, {
+        startMs: 90_000,
+        text: 'Định nghĩa giới hạn',
+      }),
+    ).not.toBeNull();
+
+    // Empty text and unknown lectures are rejected without side effects.
+    expect(store.appendTranscriptSegment(lecture.id, { startMs: 5_000, text: '   ' })).toBeNull();
+    expect(store.appendTranscriptSegment('lec_missing', { startMs: 5_000, text: 'Xin chào' })).toBeNull();
+
+    const lines = store.getTranscriptSegments(lecture.id);
+    expect(lines.map((line) => line.startMs)).toEqual([1_000, 90_000]);
+    expect(lines[0]!.id).toBe('trn_' + lecture.id + '_1');
+
+    // Deleting the lecture clears its spoken lines with the rest of its data.
+    store.deleteLecture(lecture.id);
+    expect(store.getTranscriptSegments(lecture.id)).toHaveLength(0);
+  });
+
+  it('rewrites a re-sent live caption in place instead of storing near-copies', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Giải tích 1', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'Tuần 1');
+
+    // Meet sends the same caption every ~250ms as the sentence grows.
+    store.appendTranscriptSegment(lecture.id, {
+      startMs: 1_000,
+      endMs: 1_250,
+      text: 'Giới hạn của',
+      source: 'meet_caption',
+      lineId: 'cap-1',
+    });
+    store.appendTranscriptSegment(lecture.id, {
+      startMs: 1_250,
+      endMs: 1_500,
+      text: 'Giới hạn của hàm số',
+      source: 'meet_caption',
+      lineId: 'cap-1',
+    });
+    const last = store.appendTranscriptSegment(lecture.id, {
+      startMs: 1_500,
+      endMs: 1_750,
+      text: 'Giới hạn của hàm số tại một điểm',
+      source: 'meet_caption',
+      lineId: 'cap-1',
+    });
+
+    const lines = store.getTranscriptSegments(lecture.id);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.text).toBe('Giới hạn của hàm số tại một điểm');
+    // The line keeps when the speaker started, not when the caption last grew.
+    expect(lines[0]!.startMs).toBe(1_000);
+    expect(lines[0]!.endMs).toBe(1_750);
+    expect(last?.lineId).toBe('cap-1');
+  });
+
+  it('keeps two different captions separate and survives a reload', () => {
+    const persistence = new InMemoryNotebookPersistence();
+    const store = new NotebookStore({ persistence });
+    const course = store.saveCourse({ title: 'Giải tích 1', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'Tuần 1');
+
+    store.appendTranscriptSegment(lecture.id, {
+      startMs: 1_000,
+      text: 'Một',
+      source: 'meet_caption',
+      lineId: 'cap-1',
+    });
+    store.appendTranscriptSegment(lecture.id, {
+      startMs: 9_000,
+      text: 'Hai',
+      source: 'meet_caption',
+      lineId: 'cap-2',
+    });
+
+    const reloaded = new NotebookStore({ persistence });
+    const lines = reloaded.getTranscriptSegments(lecture.id);
+    expect(lines).toHaveLength(2);
+    expect(lines.map((line) => line.lineId)).toEqual(['cap-1', 'cap-2']);
+  });
+
+  it('does not treat two lines without a caption id as the same caption', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Giải tích 1', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'Tuần 1');
+
+    store.appendTranscriptSegment(lecture.id, { startMs: 1_000, text: 'Ý thứ nhất' });
+    store.appendTranscriptSegment(lecture.id, { startMs: 40_000, text: 'Ý thứ nhất' });
+    expect(store.getTranscriptSegments(lecture.id)).toHaveLength(2);
+  });
+
   it('enforces redacted VaultProjection, partial-secret merge, corrupted recovery, and 8 StudioPreferences across persistence adapters', () => {
     // 1. InMemory persistence
     const memStore = new NotebookStore({

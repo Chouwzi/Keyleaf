@@ -1602,6 +1602,8 @@ export class LiveSessionController {
       const previousBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
       const lockedBlocks = previousBlocks.filter((b) => b.status === 'user_locked');
       this.store.setBlocks(lectureId, lockedBlocks);
+      // A rebuild re-hears the whole recording, so it replaces the saved speech too.
+      this.store.clearTranscriptSegments(lectureId);
       this.delegate.onNotebookReset(null);
 
       const useHosted = this.isHostedModeActive() && Boolean(this.hosted);
@@ -1637,6 +1639,15 @@ export class LiveSessionController {
           commitOps: (ops) => {
             if (this.activeConsolidation !== activePromise || isCancelled()) return;
             committedOps += this.commitSanitizedOps(lectureId, ops);
+          },
+          onTranscriptLine: ({ startMs, endMs, text }) => {
+            if (this.activeConsolidation !== activePromise || isCancelled()) return;
+            this.store.appendTranscriptSegment(lectureId, {
+              startMs,
+              endMs,
+              text,
+              source: 'live_audio',
+            });
           },
           onPendingChunksChange: (pendingChunks) => {
             if (this.activeConsolidation !== activePromise || isCancelled()) return;
@@ -1850,6 +1861,12 @@ export class LiveSessionController {
         if (result.displayTranscript && isMeaningfulTranscriptLine(result.displayTranscript)) {
           this.sseCaptionLockUntilMs = this.clock() + 3500;
           this.delegate.onLiveCaption(chunk.lectureId, result.displayTranscript, chunk.endMs);
+          this.store.appendTranscriptSegment(chunk.lectureId, {
+            startMs: chunk.startMs,
+            endMs: chunk.endMs,
+            text: result.displayTranscript,
+            source: 'live_audio',
+          });
         }
 
         if (result.ops.length > 0) {
