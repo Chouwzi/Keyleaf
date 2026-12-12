@@ -1364,7 +1364,7 @@ export function LivingEditor({
           data-side={slashMenuPlacement.side}
           onBlurCapture={(event) => {
             const next = event.relatedTarget;
-            if (!(next instanceof Node) || !event.currentTarget.contains(next)) {
+            if (next instanceof Node && !event.currentTarget.contains(next)) {
               setSlashMenuVisible(false);
             }
           }}
@@ -1409,6 +1409,7 @@ export function LivingEditor({
             role="menuitem"
             tabIndex={index === slashMenuActiveIndex ? 0 : -1}
             className="min-h-11 rounded px-3 text-left hover:bg-[var(--bg-hover)]"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               if (!lectureId || !onCreateBlock) return;
               const context = slashMenuContextRef.current ??
