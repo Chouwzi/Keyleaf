@@ -82,6 +82,49 @@ class LecturePatchPipelineTest {
     }
 
     @Test
+    fun summarizesLargeSavedAudioOnePartAtATimeWithRecordingTimestamps() = runTest {
+        val course = repo.createCourse("Lecture topics", "#2563EB", "")
+        val master = File(tempDir, "long.m4a")
+        java.io.RandomAccessFile(master, "rw").use { it.setLength(12_000_000L) }
+        val lecture = repo.createLecture(course.id, "Long recording", master.absolutePath)
+        repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 360_000L)
+        val receivedParts = mutableListOf<String>()
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onAudio = { _, _, audio ->
+                val topic = audio.decodeToString()
+                receivedParts.add(topic)
+                AiRawResponse(
+                    rawContent = """{"ops":[{"op":"append_block","type":"paragraph","content_md":"$topic","audio_start_ms":1000,"audio_end_ms":4000}]}""",
+                    model = "fixture-model",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("Saved audio should use the part reader.") },
+            audioFileReader = { file ->
+                check(file != master) { "The complete recording must not be loaded into memory." }
+                file.readBytes()
+            },
+            readSavedAudioParts = { file, consume ->
+                assertEquals(master, file)
+                val first = File(tempDir, "first.m4a").apply { writeText("Introduction and definitions") }
+                consume(SavedAudioPart(first, "audio/m4a", 0L, 180_000L))
+                assertEquals(1, receivedParts.size)
+                val second = File(tempDir, "second.m4a").apply { writeText("Exercises for the next class") }
+                consume(SavedAudioPart(second, "audio/m4a", 180_000L, 360_000L))
+            },
+        )
+
+        assertTrue(pipeline.summarizeSavedAudio(lecture.id))
+        val blocks = repo.getLectureSnapshot(lecture.id).blocks
+        assertEquals(receivedParts, blocks.map { it.contentMd })
+        assertEquals(listOf(1_000L, 181_000L), blocks.map { it.audioStartMs })
+        assertEquals(listOf(4_000L, 184_000L), blocks.map { it.audioEndMs })
+        assertEquals(12_000_000L, master.length())
+    }
+
+    @Test
     fun drainsOutboxInStrictFifoOrderAndBypassesCoalescerFor4OrFewerChunks() = runTest {
         val course = repo.createCourse("Algorithms", "#2563EB", "BST, AVL")
         val lecture = repo.createLecture(course.id, "Lecture 1", File(tempDir, "master.ogg").absolutePath)

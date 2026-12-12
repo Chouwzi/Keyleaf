@@ -267,6 +267,7 @@ function WorkspaceShellInner() {
   const isWide = useMediaMinWidth(960, true);
   const isCompact = !isWide;
 
+  const [androidImporting, setAndroidImporting] = useState(false);
   const [activeView, setActiveView] = useState<WorkspaceView>(readInitialViewFromLocation);
   const [viewingCourseId, setViewingCourseId] = useState<string | null>(
     readInitialCourseIdFromLocation,
@@ -772,7 +773,10 @@ function WorkspaceShellInner() {
       errorTitle: string,
       errorFallback: string,
     ): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action, lectureId });
+      const reply =
+        isAndroid && action === 'rebuild'
+          ? await runtime.submit('notebook.runAssistant', { action, lectureId }, { timeoutMs: 30 * 60_000 })
+          : await doc.runAssistant({ action, lectureId });
       if (!reply.ok) {
         pushToast({
           kind: 'error',
@@ -784,7 +788,7 @@ function WorkspaceShellInner() {
       const data = reply.data as { updated?: boolean } | undefined;
       return data?.updated ?? true;
     },
-    [doc, pushToast],
+    [doc, isAndroid, pushToast, runtime],
   );
 
   const handlePolishLecture = useCallback(
@@ -1094,25 +1098,33 @@ function WorkspaceShellInner() {
 
   const handlePickAndroidAudio = useCallback(
     async (courseId: string) => {
-      const reply = await runtime.submit<'notebook.importAudio', NotebookImportAudioResult>(
-        'notebook.importAudio',
-        { courseId },
-        { timeoutMs: 300_000 },
-      );
-      if (!reply.ok) {
-        pushToast({
-          kind: 'error',
-          title: 'Could not import audio',
-          description: 'Choose a playable audio file up to 100 MB.',
-        });
-      } else if (reply.data?.lectureId) {
-        setSidebarOpen(false);
-        setEditorMode('live');
-        setActiveView('lecture');
-        pushToast({ kind: 'success', title: 'Audio imported' });
+      if (androidImporting) return;
+      setAndroidImporting(true);
+      try {
+        const reply = await runtime.submit<'notebook.importAudio', NotebookImportAudioResult>(
+          'notebook.importAudio',
+          { courseId },
+          { timeoutMs: 30 * 60_000 },
+        );
+        if (!reply.ok) {
+          pushToast({
+            kind: 'error',
+            title: 'Could not import media',
+            description: sanitizePlainError(reply.error?.userMessage, 'Choose a playable audio or video file up to 2 GB.'),
+          });
+        } else if (reply.data?.lectureId) {
+          if (runtime.read().document.activeLectureId === reply.data.lectureId) {
+            setSidebarOpen(false);
+            setEditorMode('live');
+            setActiveView('lecture');
+          }
+          pushToast({ kind: 'success', title: 'Media imported' });
+        }
+      } finally {
+        setAndroidImporting(false);
       }
     },
-    [runtime, pushToast],
+    [androidImporting, runtime, pushToast],
   );
 
   const handleToggleStarred = useCallback(
@@ -1689,6 +1701,7 @@ function WorkspaceShellInner() {
           onStartNewLecture={handleStartLecture}
           onNewBlankNote={handleCreateBlankNote}
           onPickAudioFile={isAndroid ? handlePickAndroidAudio : undefined}
+          importingMedia={androidImporting}
           onImportAudioFile={(courseId, file) => {
             void handleImportAudioFile(courseId, file);
           }}

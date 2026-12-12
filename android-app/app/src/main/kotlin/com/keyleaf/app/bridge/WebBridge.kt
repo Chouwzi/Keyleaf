@@ -302,7 +302,8 @@ class WebBridge(
         if (
             request.op == HostIntentOp.VAULT_TEST_ENDPOINT ||
             request.op == HostIntentOp.NOTEBOOK_SEARCH ||
-            request.op == HostIntentOp.NOTEBOOK_RUN_ASSISTANT
+            request.op == HostIntentOp.NOTEBOOK_RUN_ASSISTANT ||
+            request.op == HostIntentOp.NOTEBOOK_IMPORT_AUDIO
         ) {
             scope.launch {
                 runCatching {

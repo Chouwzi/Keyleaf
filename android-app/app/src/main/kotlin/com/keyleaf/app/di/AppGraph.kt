@@ -7,6 +7,7 @@ import com.keyleaf.aipipeline.LecturePatchPipeline
 import com.keyleaf.aipipeline.OggCoalescer
 import com.keyleaf.aipipeline.OkHttpAiAdapter
 import com.keyleaf.app.BuildConfig
+import com.keyleaf.app.ui.readSavedAudioParts
 import com.keyleaf.core.model.AppSettings
 import com.keyleaf.app.bridge.SessionStateStore
 import com.keyleaf.app.bridge.SharedPrefsKeyValueStorage
@@ -125,6 +126,7 @@ class AppGraph(context: Context) {
             settingsRepository = settingsRepository,
             aiPort = aiPort,
             oggCoalescer = oggCoalescer,
+            readSavedAudioParts = { audio, consume -> readSavedAudioParts(audio, appContext.cacheDir, consume) },
         )
     }
 
