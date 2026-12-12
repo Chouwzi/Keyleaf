@@ -16,6 +16,7 @@ import {
   useOptionalHostRuntime,
   usePlaybackFacet,
   useVaultFacet,
+  type AiServiceMode,
   type AppSettings,
   type AppTheme,
   type AudioStatusPayload,
@@ -34,9 +35,11 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import { LivingEditor, type EditorMode } from '../living-editor';
+import { LectureVisuals, LivingEditor, type EditorMode } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
+import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
+import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
   CustomDialog,
   Icon,
@@ -53,6 +56,7 @@ import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail, type StudioInspectorView } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
+import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
@@ -1018,7 +1022,9 @@ function WorkspaceShellInner() {
   const handleDeleteLecture = useCallback(
     (lectureId: string) => {
       clearAnchorForLecture(lectureId);
-      void doc.deleteLecture(lectureId);
+      void doc.deleteLecture(lectureId).then((reply) => {
+        if (reply.ok) clearPrivateNotes(lectureId);
+      });
     },
     [clearAnchorForLecture, doc],
   );
@@ -1026,7 +1032,10 @@ function WorkspaceShellInner() {
   const handleDeleteCourse = useCallback(
     (courseId: string) => {
       clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
-      void doc.deleteCourse(courseId);
+      const lectureIds = doc.state.lectures.filter((lecture) => lecture.courseId === courseId).map(({ id }) => id);
+      void doc.deleteCourse(courseId).then((reply) => {
+        if (reply.ok) lectureIds.forEach(clearPrivateNotes);
+      });
     },
     [clearAnchorsForCourse, doc],
   );
@@ -1324,6 +1333,20 @@ function WorkspaceShellInner() {
 
   const handleExportMarkdown = useCallback(
     (lectureId: string, mode: ExportMode) => {
+      try {
+        const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+        const { activeLectureId, blocks } = runtime.read().document;
+        const privateIds = privateBlockIds(blocks, marked, publicIds);
+        const needsPrivacyCheck = marked.size > 0 && (activeLectureId !== lectureId
+          || blocks.some(({ id, status }) => status !== 'retracted' && privateIds.has(id)));
+        if (needsPrivacyCheck) {
+          setExportModalOpen(true);
+          return;
+        }
+      } catch {
+        setExportModalOpen(true);
+        return;
+      }
       void doc.exportMarkdown(lectureId, mode).then((reply) => {
         if (reply.ok && isExportResultData(reply.data)) {
           setExportResult(reply.data);
@@ -1340,7 +1363,7 @@ function WorkspaceShellInner() {
         }
       });
     },
-    [doc],
+    [doc, runtime],
   );
 
   const handleSaveSettings = useCallback(
@@ -1377,6 +1400,45 @@ function WorkspaceShellInner() {
     [vault],
   );
 
+  const handleTestConnectionForMode = useCallback(
+    (candidate: AppSettings, serviceMode: AiServiceMode) => {
+      if (!runtime.testEndpointForMode) {
+        handleTestConnection(candidate);
+        return;
+      }
+      setTestConnectionResult(null);
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      void runtime
+        .testEndpointForMode(
+          writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+          serviceMode,
+        )
+        .then((health) => {
+          setTestConnectionResult(health);
+        })
+        .catch(() => {
+          setTestConnectionResult({
+            ok: false,
+            latencyMs: 0,
+            model: candidate.liveModel,
+            error: 'Could not reach server. Check the server address or Wi-Fi.',
+          });
+        });
+    },
+    [handleTestConnection, runtime],
+  );
+
+  const handleProbePersonalModels = useCallback(
+    (candidate: AppSettings, signal?: AbortSignal) => {
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      return runtime.probePersonalModels!(
+        writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+        signal,
+      );
+    },
+    [runtime],
+  );
+
   const handleVisualBlocksChange = useCallback((lectureId: string | null, hasBlocks: boolean) => {
     setEditorBlocksState((prev) => {
       if (prev.lectureId === lectureId && prev.hasBlocks === hasBlocks) {
@@ -1400,6 +1462,9 @@ function WorkspaceShellInner() {
   }, []);
 
   const isCapturing = capture.state.captureState !== 'IDLE';
+  const showRecordingNotice = isCapturing || capture.state.captureSources.some(
+    (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
+  );
   const captureBusy =
     pendingCaptureOp !== null || capture.state.captureState === 'FINALIZING';
   const editorHasVisualBlocks =
@@ -1679,6 +1744,7 @@ function WorkspaceShellInner() {
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
               searchHits={doc.state.searchHits ?? []}
+              blocks={doc.state.blocks}
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}
@@ -1843,7 +1909,36 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
+              {activeCourse && runtime.addLectureVisualNote && (
+                <LectureVisuals key={activeCourse.id} courseId={activeCourse.id} lectureId={activeLecture?.id ?? null}
+                  recordingId={visualRecordingId(capture.state, activeLecture, activeCourse.id)}
+                  isCollectionAvailable={(id) => {
+                    const current = runtime.read().document;
+                    return id === 'next:' + activeCourse.id
+                      ? current.courses.some((course) => course.id === activeCourse.id)
+                      : current.lectures.some((lecture) => lecture.id === id && lecture.courseId === activeCourse.id);
+                  }}
+                  readRecordingMs={(id) => {
+                    const latest = capture.getLatestTelemetry();
+                    return latest?.lectureId === id ? latest.elapsedMs : 0;
+                  }}
+                  onSeek={(id, ms) => void playback.seek(id, ms)}
+                  onVocabulary={async (terms) => {
+                    const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
+                    if (!course) throw new Error('This course is no longer available.');
+                    const glossaryHint = mergeSlideVocabulary(course.glossaryHint, terms);
+                    if (glossaryHint === course.glossaryHint) return false;
+                    const reply = await doc.saveCourse({ ...course, glossaryHint });
+                    if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not save course vocabulary.');
+                    return true;
+                  }}
+                  onInsertNote={runtime.addLectureVisualNote}
+                />
+              )}
               <main className="flex min-h-0 flex-1 flex-col">
+                {isCompact && showRecordingNotice && (
+                  <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
+                )}
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -1899,6 +1994,7 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
                         revision={doc.state.revision}
@@ -1925,11 +2021,15 @@ function WorkspaceShellInner() {
                         onSaveAnchor={handleSaveAnchor}
                         onVisualBlocksChange={handleVisualBlocksChange}
                       />
+                      </NotePrivacyControls>
                     </div>
                   </>
                 )}
               </main>
 
+              {!isCompact && showRecordingNotice && (
+                <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
+              )}
               <TranscriptStrip
                 visible={isCapturing && !showPlayer}
                 lectureId={doc.state.activeLectureId}
@@ -2152,6 +2252,8 @@ function WorkspaceShellInner() {
       <SettingsDialog
         open={settingsOpen}
         settings={redactedSettings}
+        capabilities={capabilities}
+        hasCloudAuth={runtime.hasCloudAuth?.()}
         theme={vault.state.theme}
         permissions={capture.state.permissions}
         studioPreferences={preferences}
@@ -2161,6 +2263,12 @@ function WorkspaceShellInner() {
         onSave={handleSaveSettings}
         onSaveStudioPreferences={savePreferences}
         onTestConnection={handleTestConnection}
+        onTestConnectionForMode={
+          runtime.testEndpointForMode ? handleTestConnectionForMode : undefined
+        }
+        probePersonalModels={
+          runtime.probePersonalModels ? handleProbePersonalModels : undefined
+        }
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onRequestPermission={(kind) => void capture.requestPermissions(kind)}
         onOpenAccount={() => {

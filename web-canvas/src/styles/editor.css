@@ -418,7 +418,10 @@
 
 .vn-edit-toolbar-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
+  max-width: 100%;
   gap: 2px;
   padding: 2px 4px;
   border-radius: 10px;

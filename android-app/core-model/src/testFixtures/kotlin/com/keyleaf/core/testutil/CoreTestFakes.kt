@@ -182,13 +182,14 @@ class InMemoryNotebookRepository : NotebookRepository {
     override suspend fun listLectures(courseId: String): List<Lecture> =
         lectures.values.filter { it.courseId == courseId }
 
-    override suspend fun getLectureSnapshot(lectureId: String): LectureSnapshot {
+    override suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean): LectureSnapshot {
         val lecture = lectures.getValue(lectureId)
-        val active = blocksByLecture.getValue(lectureId)
-            .filter { it.status != BlockStatus.RETRACTED }
+        val blocks = blocksByLecture.getValue(lectureId)
+            .filter { it.status != BlockStatus.RETRACTED || (includeReplacementHistory && it.supersededBy != null) }
+            .map { if (it.status == BlockStatus.RETRACTED) it.copy(contentMd = "") else it }
             .sortedBy { it.sortKey }
         val pending = listPendingChunks(lectureId).size
-        return LectureSnapshot(lecture, active, revisionsByLecture.getValue(lectureId), pending)
+        return LectureSnapshot(lecture, blocks, revisionsByLecture.getValue(lectureId), pending)
     }
 
     override suspend fun enqueueAudioChunk(

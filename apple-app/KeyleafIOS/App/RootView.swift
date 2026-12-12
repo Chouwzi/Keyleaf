@@ -42,6 +42,8 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
     private var loopbackAdapter: LoopbackAssetAdapter?
     private var router: HostLinkRouter?
     private var storage: KeyleafSQLiteStore?
+    private let notePrivacy = NotePrivacyStorage()
+    private var spotlightUpdate: Task<Void, Never>?
     private var pushSink: (@MainActor (String) -> Void)?
     private var bootstrapped = false
     private var lastLiveActivityUpdateSec: Int = -1
@@ -103,6 +105,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             self.canvasURL = baseURL
             self.startupErrorMessage = nil
 
+            await refreshPrivateSpotlightEntries()
             await drainAppGroupHandoffs()
         } catch {
             self.startupErrorMessage = NativeCopyCatalog.startupFailed
@@ -126,6 +129,10 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
 
     public func openExternalURLInSafari(_ url: URL) {
         externalSafariURL = url
+    }
+
+    public func notePrivacyDidChange(lectureId: String) async {
+        await indexLectureInSpotlight(lectureId: lectureId, removePrevious: true)
     }
 
     public func handleInboundIntentJSON(_ rawJSON: String) async -> (replyJSON: String, statePatchJSONs: [String]) {
@@ -166,8 +173,15 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             )
         }
 
+        // The course deletion removes its lectures from storage before the native side effects run.
+        let courseLectureIds: [String]
+        if case .notebookDeleteCourse(let payload) = intent.op, let storage {
+            courseLectureIds = (try? storage.listLectures(courseId: payload.courseId).map(\.id)) ?? []
+        } else {
+            courseLectureIds = []
+        }
         let (reply, patches) = await router.handleIntent(intent)
-        await applyNativeSideEffects(for: intent, reply: reply, patches: patches)
+        await applyNativeSideEffects(for: intent, reply: reply, courseLectureIds: courseLectureIds)
 
         let replyJSON = (try? HostLinkCodec.encode(HostToWebFrame.intentRes(reply))) ?? "{}"
         let patchJSONs = patches.compactMap { try? HostLinkCodec.encode(HostToWebFrame.statePatch($0)) }
@@ -217,7 +231,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                         op: .captureStop(LectureIdPayload(lectureId: activeId))
                     )
                     let (reply, patches) = await router.handleIntent(stopIntent)
-                    await applyNativeSideEffects(for: stopIntent, reply: reply, patches: patches)
+                    await applyNativeSideEffects(for: stopIntent, reply: reply, courseLectureIds: [])
                     for patch in patches {
                         if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                             pushSink?(json)
@@ -251,7 +265,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
                     if reply.isOk {
                         // Replace placeholder Live Activity created in extension with active capture lecture.
                         await liveActivity.end()
-                        await applyNativeSideEffects(for: startIntent, reply: reply, patches: patches)
+                        await applyNativeSideEffects(for: startIntent, reply: reply, courseLectureIds: [])
                         for patch in patches {
                             if let json = try? HostLinkCodec.encode(HostToWebFrame.statePatch(patch)) {
                                 pushSink?(json)
@@ -366,7 +380,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
     private func applyNativeSideEffects(
         for intent: IntentRequest,
         reply: IntentReply,
-        patches: [StatePatch]
+        courseLectureIds: [String]
     ) async {
         guard reply.isOk else {
             haptics.actionFailed()
@@ -438,8 +452,16 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             haptics.noteSaved()
             await indexLectureInSpotlight(lectureId: payload.lectureId)
 
+        case .notebookDeleteBlock(let payload):
+            await indexLectureInSpotlight(lectureId: payload.lectureId, removePrevious: true)
+
         case .notebookDeleteLecture(let payload):
-            try? await spotlight.removeLecture(lectureId: payload.lectureId)
+            await indexLectureInSpotlight(lectureId: payload.lectureId, removePrevious: true)
+
+        case .notebookDeleteCourse:
+            for lectureId in courseLectureIds {
+                await indexLectureInSpotlight(lectureId: lectureId, removePrevious: true)
+            }
 
         case .notebookExportMarkdown(let payload):
             if payload.mode == .clipboard,
@@ -488,18 +510,33 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
         default:
             break
         }
-
-        _ = patches
     }
 
-    private func indexLectureInSpotlight(lectureId: String) async {
-        guard let storage,
-              let (lecture, _) = try? storage.getLecture(lectureId) else {
+    private func refreshPrivateSpotlightEntries() async {
+        guard let lectureIds = notePrivacy.savedLectureIDs() else {
+            try? await spotlight.removeAllLectures()
             return
         }
-        let courseTitle = (try? storage.getCourse(lecture.courseId))?.title ?? ""
-        let blocks = (try? storage.listBlocks(lectureId: lectureId)) ?? []
-        try? await spotlight.indexLecture(lecture, courseTitle: courseTitle, blocks: blocks)
+        for lectureId in lectureIds {
+            await indexLectureInSpotlight(lectureId: lectureId, removePrevious: true)
+        }
+    }
+
+    private func indexLectureInSpotlight(lectureId: String, removePrevious: Bool = false) async {
+        // A running update must finish before replacing or removing that searchable entry.
+        let preceding = spotlightUpdate
+        let update = Task { @MainActor [weak self] in
+            await preceding?.value
+            guard let self else { return }
+            if removePrevious { try? await spotlight.removeLecture(lectureId: lectureId) }
+            guard let storage, let (lecture, _) = try? storage.getLecture(lectureId) else { return }
+            let courseTitle = (try? storage.getCourse(lecture.courseId))?.title ?? ""
+            let blocks = (try? storage.listBlocks(lectureId: lectureId, includeReplacementHistory: true)) ?? []
+            let visible = notePrivacy.publicBlocks(for: lectureId, from: blocks)
+            try? await spotlight.indexLecture(lecture, courseTitle: courseTitle, blocks: visible)
+        }
+        spotlightUpdate = update
+        await update.value
     }
 
     private static func resolveLocalAudioURL(relativePath: String) -> URL? {
