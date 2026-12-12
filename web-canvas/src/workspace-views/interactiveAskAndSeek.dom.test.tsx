@@ -514,6 +514,43 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onTogglePlayPause).toHaveBeenCalledTimes(2);
   });
 
+  it('uses the latest playback callbacks throughout a marked-review sequence', () => {
+    vi.useFakeTimers();
+    const firstSeek = vi.fn();
+    const latestSeek = vi.fn();
+    const firstToggle = vi.fn();
+    const latestToggle = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const renderBar = (onSeek: typeof firstSeek, onTogglePlayPause: typeof firstToggle) => {
+      act(() => {
+        root!.render(
+          <AudioPlayerBar
+            playback={{ lectureId: 'lec_review', positionMs: 0, durationMs: 100_000, isPlaying: true, speed: 1 }}
+            reviewSegments={[10_000]}
+            onTogglePlayPause={onTogglePlayPause}
+            onSeek={onSeek}
+            onChangeSpeed={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderBar(firstSeek, firstToggle);
+    act(() => {
+      (container!.querySelector('[aria-label="Play marked review clips"]') as HTMLButtonElement).click();
+    });
+    renderBar(latestSeek, latestToggle);
+    act(() => vi.advanceTimersByTime(20_000));
+
+    expect(firstSeek).toHaveBeenCalledWith('lec_review', 10_000);
+    expect(latestSeek).not.toHaveBeenCalled();
+    expect(firstToggle).not.toHaveBeenCalled();
+    expect(latestToggle).toHaveBeenCalledWith('lec_review');
+  });
+
   it('cancels pending marked-review timers when the playback lecture changes', () => {
     vi.useFakeTimers();
     const onSeek = vi.fn();

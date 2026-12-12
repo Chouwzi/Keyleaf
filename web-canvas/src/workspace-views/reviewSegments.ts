@@ -9,7 +9,10 @@ export function selectReviewSegments(
 ): number[] {
   if (!activeLectureId || activeLectureId !== playbackLectureId) return [];
 
-  const knownDurationMs = Math.max(playbackDurationMs, lectureDurationMs);
+  const knownDurationMs = Math.max(
+    Number.isFinite(playbackDurationMs) ? playbackDurationMs : 0,
+    Number.isFinite(lectureDurationMs) ? lectureDurationMs : 0,
+  );
   return Array.from(
     new Set(
       blocks

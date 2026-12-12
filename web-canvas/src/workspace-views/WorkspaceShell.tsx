@@ -1931,7 +1931,7 @@ function WorkspaceShellInner() {
                     const latest = capture.getLatestTelemetry();
                     return latest?.lectureId === id ? latest.elapsedMs : 0;
                   }}
-                  onSeek={(id, ms) => void playback.seek(id, ms)}
+                  onSeek={(id, ms) => void seekFromWorkspace(id, ms)}
                   onVocabulary={async (terms) => {
                     const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
                     if (!course) throw new Error('This course is no longer available.');

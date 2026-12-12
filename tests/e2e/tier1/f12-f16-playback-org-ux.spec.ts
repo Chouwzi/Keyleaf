@@ -191,6 +191,7 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     const player = page.getByRole('region', { name: 'Audio player' });
     await expect(player).toHaveAttribute('data-layout', 'mobile-two-row');
     await expect(player.getByRole('button', { name: 'Play marked review clips' })).toBeVisible();
+    await assertTouchTargets(page);
     const bounds = await player.evaluate((element) => ({
       width: element.clientWidth,
       scrollWidth: element.scrollWidth,

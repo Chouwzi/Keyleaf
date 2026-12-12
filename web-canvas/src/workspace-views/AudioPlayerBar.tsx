@@ -60,7 +60,12 @@ export function AudioPlayerBar({
   const [isReviewingMarks, setIsReviewingMarks] = useState(false);
   const isPlayingRef = useRef(playback.isPlaying);
   const wasPlayingRef = useRef(playback.isPlaying);
-  const reviewInputsRef = useRef({ speed: playback.speed, segments: reviewSegments });
+  const reviewInputsRef = useRef({
+    speed: playback.speed,
+    segments: reviewSegments,
+    onSeek,
+    onTogglePlayPause,
+  });
   const reviewClipRef = useRef<{
     startMs: number;
     startedAt: number;
@@ -75,7 +80,12 @@ export function AudioPlayerBar({
   const reviewGenerationRef = useRef(0);
   const reviewInterruptKeyRef = useRef(reviewInterruptKey);
   isPlayingRef.current = playback.isPlaying;
-  reviewInputsRef.current = { speed: playback.speed, segments: reviewSegments };
+  reviewInputsRef.current = {
+    speed: playback.speed,
+    segments: reviewSegments,
+    onSeek,
+    onTogglePlayPause,
+  };
 
   const scheduleReviewClip = useCallback((clip: NonNullable<typeof reviewClipRef.current>) => {
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
@@ -185,16 +195,21 @@ export function AudioPlayerBar({
     if (reviewTimerRef.current) clearTimeout(reviewTimerRef.current);
     const playAt = (index: number, activeGeneration = generation) => {
       if (activeGeneration !== reviewGenerationRef.current) return;
-      const { segments, speed } = reviewInputsRef.current;
+      const {
+        segments,
+        speed,
+        onSeek: seek,
+        onTogglePlayPause: togglePlayPause,
+      } = reviewInputsRef.current;
       if (index >= segments.length) {
         setIsReviewingMarks(false);
         reviewTimerRef.current = null;
         reviewClipRef.current = null;
-        if (lectureId && isPlayingRef.current) onTogglePlayPause(lectureId);
+        if (lectureId && isPlayingRef.current) togglePlayPause(lectureId);
         return;
       }
       if (!lectureId) return;
-      onSeek(lectureId, segments[index]!);
+      seek(lectureId, segments[index]!);
       const waitingForPlayback = !isPlayingRef.current;
       const clip = {
         startMs: segments[index]!,

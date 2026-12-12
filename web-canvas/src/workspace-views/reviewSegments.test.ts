@@ -53,4 +53,13 @@ describe('selectReviewSegments', () => {
     expect(selectReviewSegments(blocks, 'lec_review', 'lec_review', 0)).toEqual([90_000]);
     expect(selectReviewSegments(blocks, 'lec_other', 'lec_review', 100_000)).toEqual([]);
   });
+
+  it('uses the finite duration when the other duration is invalid', () => {
+    const blocks = [
+      makeBlock('in-range', 'audio_bookmark', 90_000),
+      makeBlock('out-of-range', 'audio_bookmark', 120_000),
+    ];
+    expect(selectReviewSegments(blocks, 'lec_review', 'lec_review', Number.NaN, 100_000)).toEqual([90_000]);
+    expect(selectReviewSegments(blocks, 'lec_review', 'lec_review', 100_000, Number.NaN)).toEqual([90_000]);
+  });
 });
