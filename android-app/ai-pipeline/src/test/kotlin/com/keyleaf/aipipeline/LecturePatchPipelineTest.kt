@@ -84,7 +84,7 @@ class LecturePatchPipelineTest {
     @Test
     fun summarizesLargeSavedAudioOnePartAtATimeWithRecordingTimestamps() = runTest {
         val course = repo.createCourse("Lecture topics", "#2563EB", "")
-        val master = File(tempDir, "long.m4a")
+        val master = File(tempDir, "long.ogg")
         java.io.RandomAccessFile(master, "rw").use { it.setLength(12_000_000L) }
         val lecture = repo.createLecture(course.id, "Long recording", master.absolutePath)
         repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 360_000L)
@@ -108,11 +108,11 @@ class LecturePatchPipelineTest {
             },
             readSavedAudioParts = { file, consume ->
                 assertEquals(master, file)
-                val first = File(tempDir, "first.m4a").apply { writeText("Introduction and definitions") }
-                consume(SavedAudioPart(first, "audio/m4a", 0L, 180_000L))
+                val first = File(tempDir, "first.ogg").apply { writeText("Introduction and definitions") }
+                consume(SavedAudioPart(first, "audio/ogg", 0L, 180_000L))
                 assertEquals(1, receivedParts.size)
-                val second = File(tempDir, "second.m4a").apply { writeText("Exercises for the next class") }
-                consume(SavedAudioPart(second, "audio/m4a", 180_000L, 360_000L))
+                val second = File(tempDir, "second.ogg").apply { writeText("Exercises for the next class") }
+                consume(SavedAudioPart(second, "audio/ogg", 180_000L, 360_000L))
             },
         )
 
