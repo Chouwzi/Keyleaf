@@ -1,13 +1,13 @@
 import { CustomButton } from '../ui-primitives';
 
-export function ExportPrivacyCheck({ privateCount, phones, emails, asides, masked, unavailable, onMask }: {
+export function ExportPrivacyCheck({ privateCount, phones, emails, asides, masked, unavailable, onToggleMask }: {
   privateCount: number;
   phones: number;
   emails: number;
   asides: number;
   masked: boolean;
   unavailable: boolean;
-  onMask: () => void;
+  onToggleMask: () => void;
 }) {
   const findings = [
     phones && (phones === 1 ? '1 phone number' : phones + ' phone numbers'),
@@ -15,7 +15,7 @@ export function ExportPrivacyCheck({ privateCount, phones, emails, asides, maske
     asides && (asides === 1 ? '1 private aside' : asides + ' private asides'),
   ].filter(Boolean);
   return (
-    <section aria-label="Privacy Check" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] px-3 py-2">
+    <section aria-label="Privacy Check" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-hairline)] px-3 py-2">
       <div className="min-w-0">
         <h3 className="text-sm font-semibold">Privacy Check</h3>
         <p className="text-xs text-[var(--text-secondary)]" role="status">
@@ -25,8 +25,10 @@ export function ExportPrivacyCheck({ privateCount, phones, emails, asides, maske
           ].filter(Boolean).join(' ')}
         </p>
       </div>
-      {!unavailable && !masked && findings.length ? (
-        <CustomButton variant="secondary" size="sm" onClick={onMask}>Hide sensitive details</CustomButton>
+      {!unavailable && (masked || findings.length > 0) ? (
+        <CustomButton variant="secondary" size="sm" aria-pressed={masked} onClick={onToggleMask}>
+          {masked ? 'Show sensitive details' : 'Hide sensitive details'}
+        </CustomButton>
       ) : null}
     </section>
   );

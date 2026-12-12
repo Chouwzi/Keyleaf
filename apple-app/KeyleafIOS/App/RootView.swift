@@ -173,8 +173,15 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             )
         }
 
+        // The course deletion removes its lectures from storage before the native side effects run.
+        let courseLectureIds: [String]
+        if case .notebookDeleteCourse(let payload) = intent.op, let storage {
+            courseLectureIds = (try? storage.listLectures(courseId: payload.courseId).map(\.id)) ?? []
+        } else {
+            courseLectureIds = []
+        }
         let (reply, patches) = await router.handleIntent(intent)
-        await applyNativeSideEffects(for: intent, reply: reply, patches: patches)
+        await applyNativeSideEffects(for: intent, reply: reply, courseLectureIds: courseLectureIds)
 
         let replyJSON = (try? HostLinkCodec.encode(HostToWebFrame.intentRes(reply))) ?? "{}"
         let patchJSONs = patches.compactMap { try? HostLinkCodec.encode(HostToWebFrame.statePatch($0)) }
@@ -373,7 +380,7 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
     private func applyNativeSideEffects(
         for intent: IntentRequest,
         reply: IntentReply,
-        patches: [StatePatch]
+        courseLectureIds: [String]
     ) async {
         guard reply.isOk else {
             haptics.actionFailed()
@@ -445,8 +452,16 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             haptics.noteSaved()
             await indexLectureInSpotlight(lectureId: payload.lectureId)
 
+        case .notebookDeleteBlock(let payload):
+            await indexLectureInSpotlight(lectureId: payload.lectureId, removePrevious: true)
+
         case .notebookDeleteLecture(let payload):
             await indexLectureInSpotlight(lectureId: payload.lectureId, removePrevious: true)
+
+        case .notebookDeleteCourse:
+            for lectureId in courseLectureIds {
+                await indexLectureInSpotlight(lectureId: lectureId, removePrevious: true)
+            }
 
         case .notebookExportMarkdown(let payload):
             if payload.mode == .clipboard,
@@ -496,7 +511,6 @@ public final class KeyleafAppRuntime: ObservableObject, WebCanvasBridgeDelegate 
             break
         }
 
-        _ = patches
     }
 
     private func refreshPrivateSpotlightEntries() async {

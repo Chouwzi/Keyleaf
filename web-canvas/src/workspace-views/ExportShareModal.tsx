@@ -60,6 +60,7 @@ interface FormatOption {
   badge: string;
   name: string;
   description: string;
+  disabled?: boolean;
 }
 
 interface ShareModeOption {
@@ -85,6 +86,23 @@ const SHARE_MODE_OPTIONS: ReadonlyArray<ShareModeOption> = [
     description: 'Full structured notes with headings and key callouts',
   },
 ];
+
+function isMediaFormat(format: ExportFileFormat): boolean {
+  return format === 'audio' || format === 'vtt' || format === 'srt';
+}
+
+function handleRadioKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+  const forward = event.key === 'ArrowRight' || event.key === 'ArrowDown';
+  const backward = event.key === 'ArrowLeft' || event.key === 'ArrowUp';
+  if (!forward && !backward) return;
+  event.preventDefault();
+  const radios = [...(event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('button[role="radio"]:enabled') ?? [])];
+  const current = radios.indexOf(event.currentTarget);
+  if (current < 0) return;
+  const target = radios[(current + (forward ? 1 : -1) + radios.length) % radios.length];
+  target?.focus();
+  target?.click();
+}
 
 function isDefaultExportOptions(options: LectureExportOptions): boolean {
   return (
@@ -180,7 +198,7 @@ export function ExportShareModal({
   const [activeTab, setActiveTab] = useState<ExportShareTab>('export');
   const [preferredFormat, setSelectedFormat] = useState<ExportFileFormat>('note_file');
   const [options, setOptions] = useState<LectureExportOptions>({ ...DEFAULT_EXPORT_OPTIONS });
-  const [shareMode, setShareMode] = useState<ShareAccessMode>('view_only');
+  const [preferredShareMode, setShareMode] = useState<ShareAccessMode>('view_only');
   const [shareIncludeTimestamps, setShareIncludeTimestamps] = useState<boolean>(true);
   const [shareAllowCopy, setShareAllowCopy] = useState<boolean>(true);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
@@ -196,7 +214,8 @@ export function ExportShareModal({
   const protectedExport = privacy.privateCount > 0 || masked || unavailable;
   const copyOnly = protectedExport && typeof window !== 'undefined'
     && (hasAndroidHostLink(window) || hasWebKitHostLink(window));
-  const selectedFormat = copyOnly && preferredFormat !== 'formatted' ? 'note_file' : preferredFormat;
+  const selectedFormat = (copyOnly && preferredFormat !== 'formatted') || (protectedExport && isMediaFormat(preferredFormat))
+    ? 'note_file' : preferredFormat;
   const hasSavedAudio = sourceHasAudio && !protectedExport;
   const lecture = useMemo(() => masked && sourceLecture
     ? { ...sourceLecture, title: lectureTitleReview.text } : sourceLecture, [masked, sourceLecture, lectureTitleReview]);
@@ -313,11 +332,16 @@ export function ExportShareModal({
         id: 'srt', badge: 'SRT', name: 'Captions (.srt)',
         description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
       },
-    ] satisfies FormatOption[]).filter(({ id }) => !copyOnly || id === 'formatted' || id === 'note_file'),
-    [copyOnly, embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles],
+    ] satisfies FormatOption[])
+      .filter(({ id }) => !copyOnly || id === 'formatted' || id === 'note_file')
+      .map((format) => protectedExport && isMediaFormat(format.id)
+        ? { ...format, disabled: true, description: 'Blocked by Privacy Check' }
+        : format),
+    [copyOnly, embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles, protectedExport],
   );
 
   const shareUrl = useMemo(() => protectedExport ? '' : buildLocalShareUrl(course, lecture), [course, lecture, protectedExport]);
+  const shareMode = preferredShareMode === 'view_only' && !shareUrl ? 'summary' : preferredShareMode;
 
   const shareSummaryText = useMemo(() => {
     const shareOpts: LectureExportOptions = {
@@ -576,39 +600,6 @@ export function ExportShareModal({
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
       event.preventDefault();
       setActiveTab((prev) => (prev === 'export' ? 'share' : 'export'));
-    }
-  };
-
-  const handleFormatKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
-    const total = formatOptions.length;
-    let nextIdx: number | null = null;
-    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-      nextIdx = (currentIdx + 1) % total;
-    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-      nextIdx = (currentIdx - 1 + total) % total;
-    }
-    if (nextIdx !== null) {
-      event.preventDefault();
-      const target = formatOptions[nextIdx];
-      if (target) setSelectedFormat(target.id);
-    }
-  };
-
-  const handleShareModeKeyDown = (
-    event: ReactKeyboardEvent<HTMLButtonElement>,
-    currentIdx: number,
-  ) => {
-    const total = SHARE_MODE_OPTIONS.length;
-    let nextIdx: number | null = null;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
-      nextIdx = (currentIdx + 1) % total;
-    } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
-      nextIdx = (currentIdx - 1 + total) % total;
-    }
-    if (nextIdx !== null) {
-      event.preventDefault();
-      const target = SHARE_MODE_OPTIONS[nextIdx];
-      if (target) setShareMode(target.id);
     }
   };
 
@@ -881,7 +872,7 @@ export function ExportShareModal({
               asides={privacy.asides}
               masked={masked}
               unavailable={unavailable}
-              onMask={() => setMaskedLecture(sourceLecture?.id ?? null)}
+              onToggleMask={() => setMaskedLecture((current) => current === sourceLecture?.id ? null : sourceLecture?.id ?? null)}
             />
           </div>
           {activeTab === 'export' ? (
@@ -905,7 +896,7 @@ export function ExportShareModal({
                   aria-label="Export format"
                   className={isCompact ? 'grid grid-cols-2 gap-[9px]' : 'grid grid-cols-2 gap-2.5'}
                 >
-                  {formatOptions.map((fmt, idx) => {
+                  {formatOptions.map((fmt) => {
                     const selected = selectedFormat === fmt.id;
                     return (
                       <button
@@ -913,13 +904,14 @@ export function ExportShareModal({
                         type="button"
                         role="radio"
                         aria-checked={selected}
+                        disabled={fmt.disabled}
                         data-selected={selected ? 'true' : 'false'}
                         onClick={() => setSelectedFormat(fmt.id)}
-                        onKeyDown={(e) => handleFormatKeyDown(e, idx)}
+                        onKeyDown={handleRadioKeyDown}
                         className={
                           isCompact
-                            ? 'flex min-h-[44px] min-w-[44px] flex-col items-start gap-[3px] rounded-[12px] p-3 text-left transition-colors duration-150'
-                            : 'flex min-h-[44px] min-w-[44px] items-center gap-2.5 rounded-[10px] px-[13px] py-3 text-left transition-colors duration-150'
+                            ? 'flex min-h-[44px] min-w-[44px] flex-col items-start gap-[3px] rounded-[12px] p-3 text-left transition-colors duration-150 disabled:cursor-not-allowed'
+                            : 'flex min-h-[44px] min-w-[44px] items-center gap-2.5 rounded-[10px] px-[13px] py-3 text-left transition-colors duration-150 disabled:cursor-not-allowed'
                         }
                         style={{
                           backgroundColor: selected
@@ -950,13 +942,13 @@ export function ExportShareModal({
                                 ? 'block text-[13.5px] font-semibold leading-[1.3]'
                                 : 'block truncate text-[13px] font-semibold leading-[1.3]'
                             }
-                            style={{ color: 'var(--text-primary)' }}
+                            style={{ color: fmt.disabled ? 'var(--text-secondary)' : 'var(--text-primary)' }}
                           >
                             {fmt.name}
                           </span>
                           <span
                             className={
-                              isCompact
+                              isCompact || fmt.disabled
                                 ? 'mt-0.5 block text-[11.5px] leading-[1.35]'
                                 : 'mt-0.5 block truncate text-[11.5px] leading-[1.35]'
                             }
@@ -1076,7 +1068,7 @@ export function ExportShareModal({
                   }}
                 >
                   <Icon name="info" size={16} className="shrink-0" />
-                  <span>{protectedExport ? 'Audio cannot be filtered by Privacy Check.' : 'No audio track has been saved for this lecture yet.'}</span>
+                  <span>No audio track has been saved for this lecture yet.</span>
                 </div>
               ) : null}
             </div>
@@ -1099,17 +1091,19 @@ export function ExportShareModal({
                   aria-label="Share access mode"
                   className="flex flex-col gap-1.5"
                 >
-                  {SHARE_MODE_OPTIONS.map((modeOpt, idx) => {
+                  {SHARE_MODE_OPTIONS.map((modeOpt) => {
                     const selected = shareMode === modeOpt.id;
+                    const disabled = modeOpt.id === 'view_only' && !shareUrl;
                     return (
                       <button
                         key={modeOpt.id}
                         type="button"
                         role="radio"
                         aria-checked={selected}
+                        disabled={disabled}
                         onClick={() => setShareMode(modeOpt.id)}
-                        onKeyDown={(e) => handleShareModeKeyDown(e, idx)}
-                        className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-colors duration-150"
+                        onKeyDown={handleRadioKeyDown}
+                        className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-colors duration-150 disabled:cursor-not-allowed"
                         style={{
                           backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-rail)',
                           border: `1px solid ${selected ? 'var(--accent)' : 'var(--border-hairline)'}`,
@@ -1118,7 +1112,7 @@ export function ExportShareModal({
                         <span className="min-w-0">
                           <span
                             className="block text-[13.5px] font-medium"
-                            style={{ color: 'var(--text-primary)' }}
+                            style={{ color: disabled ? 'var(--text-secondary)' : 'var(--text-primary)' }}
                           >
                             {modeOpt.label}
                           </span>
@@ -1126,7 +1120,7 @@ export function ExportShareModal({
                             className="block text-[12px]"
                             style={{ color: 'var(--text-secondary)' }}
                           >
-                            {modeOpt.description}
+                            {disabled ? (protectedExport ? 'Blocked by Privacy Check' : 'No study link available') : modeOpt.description}
                           </span>
                         </span>
                         <span

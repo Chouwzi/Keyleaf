@@ -133,6 +133,10 @@ test('persists private notes and filters clipboard, files and sharing without ch
   };
   const clipboard = () => page.evaluate(() => sessionStorage.getItem('privacy-test-clipboard'));
   let dialog = await maskedExport();
+  await dialog.getByRole('button', { name: 'Show sensitive details' }).click();
+  await expect(dialog.getByRole('region', { name: 'Privacy Check' })).toContainText('2 private notes excluded.');
+  await expect(dialog.getByRole('radio', { name: /Audio Track/ })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Hide sensitive details' }).click();
   await dialog.getByRole('button', { name: 'Copy Notes' }).click();
   checkFiltered(await clipboard());
   dialog = await maskedExport();
@@ -226,6 +230,66 @@ test('filters both text formats and printable notes before downloading', async (
     expect(text).toContain('email hidden');
     expect(text).not.toMatch(/Personal budget limit|name@example\.com|912 345 678|follow up on the price/);
   }
+});
+
+test('reverses masking and keeps blocked export and share choices out of keyboard navigation', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/?live=1');
+  const disclosure = page.getByRole('button', { name: 'Private Notes', exact: true });
+  const chevron = disclosure.locator('svg');
+  await expect(chevron).toBeVisible();
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+  await disclosure.press('Enter');
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(chevron).toHaveCSS('rotate', '180deg');
+  expect(await chevron.evaluate((icon) => parseFloat(getComputedStyle(icon).transitionDuration))).toBeLessThanOrEqual(0.01);
+  await disclosure.press('Space');
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+
+  await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
+  const dialog = page.getByRole('dialog', { name: /^Export & Share/ });
+  const privacy = dialog.getByRole('region', { name: 'Privacy Check' });
+  const hide = privacy.getByRole('button', { name: 'Hide sensitive details' });
+  const show = privacy.getByRole('button', { name: 'Show sensitive details' });
+  const audio = dialog.getByRole('radio', { name: /^Audio Track|^M4A Audio Track/ });
+  await audio.click();
+  await expect(hide).toHaveAttribute('aria-pressed', 'false');
+  await hide.press('Enter');
+  await expect(show).toHaveAttribute('aria-pressed', 'true');
+  await expect(show).toBeFocused();
+  await expect(dialog.getByRole('radio', { name: /Plain Text/ })).toHaveAttribute('aria-checked', 'true');
+  for (const format of [audio, ...await dialog.getByRole('radio', { name: /Captions/ }).all()]) {
+    await expect(format).toBeDisabled();
+    await expect(format).toContainText('Blocked by Privacy Check');
+    await expect(format).toHaveAttribute('aria-checked', 'false');
+  }
+  await expect(dialog.getByRole('radio', { name: /Captions/ })).toHaveCount(2);
+  await dialog.getByRole('radio', { name: /Printable PDF/ }).press('ArrowRight');
+  const word = dialog.getByRole('radio', { name: /Word/ });
+  await expect(word).toBeFocused();
+  await expect(word).toHaveAttribute('aria-checked', 'true');
+
+  await dialog.getByRole('tab', { name: /Share Link/ }).click();
+  const link = dialog.getByRole('radio', { name: /Read-only study link/ });
+  const summary = dialog.getByRole('radio', { name: /Formatted study summary/ });
+  const portable = dialog.getByRole('radio', { name: /Portable note copy/ });
+  await expect(link).toBeDisabled();
+  await expect(link).toHaveAttribute('aria-checked', 'false');
+  await expect(summary).toHaveAttribute('aria-checked', 'true');
+  await expect(dialog.getByRole('button', { name: 'Copy Link', exact: true })).toHaveCount(0);
+  await summary.press('ArrowLeft');
+  await expect(portable).toBeFocused();
+  await expect(portable).toHaveAttribute('aria-checked', 'true');
+  await show.press('Space');
+  await expect(hide).toHaveAttribute('aria-pressed', 'false');
+  await expect(hide).toBeFocused();
+  await expect(link).toBeEnabled();
+  await expect(dialog.getByRole('button', { name: 'Copy Link', exact: true })).toBeVisible();
+
+  await dialog.getByRole('tab', { name: 'Export File' }).click();
+  await expect(audio).toBeEnabled();
+  await dialog.getByRole('button', { name: 'Copy Notes' }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('privacy-test-clipboard'))).toContain('name@example.com');
 });
 
 test('offers the filtered clipboard on mobile apps that cannot download filtered files', async ({ page }) => {

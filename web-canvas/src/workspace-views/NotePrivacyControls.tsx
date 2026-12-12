@@ -5,7 +5,7 @@ import {
   parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, setPrivateNote,
 } from '../shared/notePrivacy';
 import { getVisualBlockKind, stripHeadingMarkdown } from '../shared/noteFormatting';
-import { CustomButton, useToast } from '../ui-primitives';
+import { CustomButton, Icon, useToast } from '../ui-primitives';
 import './notePrivacy.css';
 
 const unreadable = Symbol('unreadable');
@@ -174,8 +174,10 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
       {lectureId && visibleBlocks.length ? (
         <div data-private-note-controls className="mx-4 mt-2 rounded-lg border border-[var(--border-subtle)] px-3">
           <button type="button" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}
-            className="flex min-h-[44px] w-full cursor-pointer items-center text-sm font-medium">
-            Private Notes{privateCount ? ` (${privateCount})` : ''}
+            className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 text-sm font-medium">
+            <span>Private Notes{privateCount ? ` (${privateCount})` : ''}</span>
+            <Icon name="chevron-down" aria-hidden="true" size={16}
+              className={`shrink-0 text-[var(--text-secondary)] motion-safe:transition-transform motion-safe:duration-150${expanded ? ' rotate-180' : ''}`} />
           </button>
           {expanded ? <div className="max-h-52 overflow-y-auto pb-2">
             <p className="pb-2 text-xs text-[var(--text-secondary)]">
