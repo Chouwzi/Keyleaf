@@ -34,3 +34,4 @@ export {
 export { DiffEngine, type DiffEngineOptions } from './motion/diffEngine';
 export { ScrollAnchorController, type ScrollAnchorOptions } from './scroll/scrollAnchor';
 export { formatTimestampMs, type EditorMode, type LivingEditorProps } from './types';
+export { LectureVisuals } from './LectureVisuals';

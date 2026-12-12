@@ -1,12 +1,19 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import { CustomButton, CustomTextarea, Popover } from '../../ui-primitives';
 import { renderKatexSafe } from '../math/katexGate';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 import { useEditorEditable } from './useEditorEditable';
 
-function InlineMathView({ node, editor, updateAttributes }: NodeViewProps) {
+function InlineMathView({ node, editor, getPos, updateAttributes }: NodeViewProps) {
+  const privateIds = useContext(PrivateBlockIds);
+  const position = getPos();
+  const resolved = typeof position === 'number' && position >= 0 && position <= editor.state.doc.content.size
+    ? editor.state.doc.resolve(position) : null;
+  const block = resolved && resolved.depth >= 1 ? resolved.node(1) : null;
+  const isPrivate = privateIds.has(String(block?.attrs.blockId ?? ''));
   const latex = String(node.attrs.latex ?? '');
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [draft, setDraft] = useState(latex);
@@ -56,7 +63,7 @@ function InlineMathView({ node, editor, updateAttributes }: NodeViewProps) {
         anchorRef={spanRef}
         ariaLabel="Edit Math Formula"
         align="start"
-        className="w-[340px]"
+        className={isPrivate ? 'w-[340px] vn-private-note-surface' : 'w-[340px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Math Formula</h3>

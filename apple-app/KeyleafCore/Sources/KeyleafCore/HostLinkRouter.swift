@@ -627,7 +627,7 @@ public actor HostLinkRouter {
         let revision: UInt64
         if let lid = resolvedLectureId {
             revision = (try? storage.getLecture(lid))?.1 ?? 0
-            blocks = (try? storage.listBlocks(lectureId: lid)) ?? []
+            blocks = (try? storage.listBlocks(lectureId: lid, includeReplacementHistory: true)) ?? []
         } else {
             revision = 0
             blocks = []

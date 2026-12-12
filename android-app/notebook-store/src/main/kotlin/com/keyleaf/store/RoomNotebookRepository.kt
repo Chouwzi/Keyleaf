@@ -127,11 +127,19 @@ class RoomNotebookRepository(
     override suspend fun listLectures(courseId: String): List<Lecture> =
         dao.listLecturesByCourse(courseId).map { it.toDomain() }
 
-    override suspend fun getLectureSnapshot(lectureId: String): LectureSnapshot =
+    override suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean): LectureSnapshot =
         database.useReaderConnection {
             val lecture = dao.getLectureById(lectureId)
                 ?: throw IllegalArgumentException("Lecture not found: $lectureId")
-            val blocks = dao.listActiveBlocksForLecture(lectureId).map { it.toDomain() }
+            val rows = if (includeReplacementHistory) {
+                dao.listBlocksWithReplacementHistory(lectureId)
+            } else {
+                dao.listActiveBlocksForLecture(lectureId)
+            }
+            val blocks = rows.map { row ->
+                val block = row.toDomain()
+                if (block.status == BlockStatus.RETRACTED) block.copy(contentMd = "") else block
+            }
             val pendingCount = dao.countPendingChunks(lectureId)
             LectureSnapshot(
                 lecture = lecture.toDomain(),
