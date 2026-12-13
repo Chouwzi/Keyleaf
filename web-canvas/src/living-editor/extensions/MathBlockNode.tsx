@@ -120,6 +120,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
           <CustomTextarea
             id={`math-formula-${blockId}`}
             label="Formula"
+            autoFocus
             monospace
             rows={3}
             value={draft}

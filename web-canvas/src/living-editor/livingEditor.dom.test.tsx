@@ -307,6 +307,85 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(editor.state.selection.$from.parentOffset).toBe('Heading'.length);
   });
 
+  it.each([
+    { label: 'Formula', type: 'math' as const, contentMd: 'E = mc^2', codeLang: null },
+    { label: 'Code', type: 'code' as const, contentMd: '', codeLang: 'plaintext' },
+    {
+      label: 'Chart', type: 'code' as const,
+      contentMd: '{"chartType":"bar","labels":["A"],"series":[{"name":"Series 1","values":[1]}]}',
+      codeLang: 'chart',
+    },
+    {
+      label: 'Table', type: 'paragraph' as const,
+      contentMd: '| Column | Column |\n| --- | --- |\n|  |  |', codeLang: null,
+    },
+  ])('opens the saved $label editor after slash insertion', async ({ label, type, contentMd, codeLang }) => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const prior = makeBlock({ id: 'prior-block', contentMd: 'Existing text' });
+    const saved = makeBlock({
+      id: 'created-atom',
+      sortKey: 'a1',
+      type,
+      contentMd,
+      codeLang,
+      revision: 2,
+    });
+    const onCreateBlock = vi.fn().mockResolvedValue({
+      frame: 'intent_res', intentId: 'created', ok: true,
+      data: { blockId: saved.id, revision: saved.revision },
+    });
+    const patch: ApplyPatchOpsPayload = {
+      lectureId: prior.lectureId,
+      revision: 2,
+      mutations: [{ type: 'insert', afterBlockId: prior.id, block: saved }],
+    };
+    const view = (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null = null) => <LivingEditor
+      lectureId={prior.lectureId}
+      revision={pendingPatch?.revision ?? 1}
+      blocks={blocks}
+      pendingPatch={pendingPatch}
+      mode="edit"
+      theme="light"
+      activePlaybackMs={null}
+      highlightedBlockId={null}
+      onSeekAudio={vi.fn()}
+      onCreateBlock={onCreateBlock}
+      onEditBlock={vi.fn()}
+    />;
+    act(() => root!.render(view([prior])));
+    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
+    const editor = body.editor;
+    vi.spyOn(editor.view, 'hasFocus').mockReturnValue(true);
+    act(() => {
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      editor.commands.splitBlock();
+      body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    });
+    const item = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      .find((button) => button.textContent === label)!;
+    await act(async () => item.click());
+    expect(onCreateBlock).toHaveBeenCalled();
+    await act(async () => root!.render(view([prior, saved], patch)));
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+      await Promise.resolve();
+    });
+    const expectedEditButton = label === 'Formula' ? 'Edit math formula'
+      : label === 'Code' ? 'Edit code block'
+        : label === 'Chart' ? 'Edit visual' : 'Edit table';
+    const editButton = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label^="Edit "]')]
+      .find((button) => button.getAttribute('aria-label') === expectedEditButton);
+    expect(editButton).toBeDefined();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(editor.state.selection.constructor.name).not.toBe('NodeSelection');
+    const fieldId = label === 'Formula' ? 'math-formula-created-atom'
+      : label === 'Code' ? 'code-body-created-atom'
+        : label === 'Chart' ? 'visual-source-created-atom' : 'table-body-created-atom';
+    expect(document.activeElement).toBe(document.getElementById(fieldId));
+  });
+
   it('hydrates only HTTP and HTTPS link marks in saved Markdown', () => {
     container = document.createElement('div');
     document.body.appendChild(container);

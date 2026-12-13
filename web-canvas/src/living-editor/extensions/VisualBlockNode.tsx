@@ -473,6 +473,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
           <CustomTextarea
             id={`visual-source-${blockId}`}
             label={kind === 'chart' ? 'Chart data' : 'Diagram markup (SVG)'}
+            autoFocus
             monospace
             rows={7}
             spellCheck={false}

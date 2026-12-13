@@ -168,6 +168,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
           <CustomTextarea
             id={`code-body-${blockId}`}
             label="Code"
+            autoFocus
             monospace
             rows={6}
             spellCheck={false}

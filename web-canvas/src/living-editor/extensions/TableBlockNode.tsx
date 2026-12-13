@@ -223,6 +223,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
           <CustomTextarea
             id={`table-body-${blockId}`}
             label="Table source"
+            autoFocus
             monospace
             rows={6}
             spellCheck={false}

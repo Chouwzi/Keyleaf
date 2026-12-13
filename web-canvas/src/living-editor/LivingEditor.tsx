@@ -1,6 +1,6 @@
 import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
-import { NodeSelection, TextSelection } from '@tiptap/pm/state';
+import { TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
@@ -59,6 +59,8 @@ type SlashMenuContext = Readonly<{
 
 type SlashSelection = {
   lectureId: string;
+  attempts?: number;
+  retryScheduled?: boolean;
   target?: { revision: number; blockId?: string };
 };
 
@@ -117,22 +119,34 @@ export function commitSlashMenuInsertion(
   onInsert(context.afterBlockId, replaceBlockId);
 }
 
-function selectSlashBlock(editor: Editor, target: NonNullable<SlashSelection['target']>): boolean {
-  const { doc, tr } = editor.state;
+function selectSlashBlock(
+  editor: Editor,
+  target: NonNullable<SlashSelection['target']>,
+): boolean | null {
+  const { doc } = editor.state;
   let position = 0;
   for (let index = 0; index < doc.childCount; index += 1) {
     const node = doc.child(index);
     if (node.attrs.blockId && node.attrs.revision === target.revision &&
         (!target.blockId || node.attrs.blockId === target.blockId)) {
-      const selection = node.isTextblock
-        ? TextSelection.create(doc, position + node.nodeSize - 1)
-        : NodeSelection.create(doc, position);
-      editor.view.dispatch(tr.setSelection(selection).scrollIntoView());
+      if (node.isTextblock) {
+        editor.view.dispatch(editor.state.tr
+          .setSelection(TextSelection.create(doc, position + node.nodeSize - 1))
+          .scrollIntoView());
+        return true;
+      }
+      const nodeView = editor.view.nodeDOM(position);
+      if (!(nodeView instanceof HTMLElement)) return false;
+      const editButton = nodeView.querySelector<HTMLButtonElement>('button[aria-label^="Edit "]');
+      if (!editButton) return false;
+      nodeView.scrollIntoView({ block: 'nearest' });
+      editButton.focus();
+      editButton.click();
       return true;
     }
     position += node.nodeSize;
   }
-  return false;
+  return null;
 }
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
@@ -472,7 +486,18 @@ export function LivingEditor({
       slashSelectionRef.current = null;
       return;
     }
-    if (selectSlashBlock(ed, pending.target)) slashSelectionRef.current = null;
+    const result = selectSlashBlock(ed, pending.target);
+    if (result === true) {
+      slashSelectionRef.current = null;
+    } else if (result === false && (pending.attempts ?? 0) < 125 && !pending.retryScheduled) {
+      pending.attempts = (pending.attempts ?? 0) + 1;
+      pending.retryScheduled = true;
+      window.setTimeout(() => {
+        if (slashSelectionRef.current !== pending) return;
+        pending.retryScheduled = false;
+        applySlashSelection(ed);
+      }, 16);
+    }
   };
 
   const editor = useEditor({
