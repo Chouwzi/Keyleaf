@@ -1173,6 +1173,7 @@ export function LivingEditor({
   };
 
   useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
     const latestTel = getLatestPlaybackTelemetry?.();
     const initialMs =
       activePlaybackMs !== null
@@ -1180,8 +1181,12 @@ export function LivingEditor({
         : latestTel && latestTel.lectureId !== null && latestTel.lectureId === lectureId
           ? latestTel.positionMs
           : null;
-    syncDomHighlights(initialMs);
-  }, [blocks, activePlaybackMs, highlightedBlockId, lectureId, getLatestPlaybackTelemetry]);
+    const frame = requestAnimationFrame(() => {
+      if (editor.isDestroyed) return;
+      syncDomHighlights(initialMs);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editor, blocks, activePlaybackMs, highlightedBlockId, lectureId, getLatestPlaybackTelemetry]);
 
   useEffect(() => {
     if (!observePlaybackTelemetry) return;
