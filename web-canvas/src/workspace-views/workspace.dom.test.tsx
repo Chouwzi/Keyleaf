@@ -115,9 +115,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     };
 
-    clickButton('Search all notes');
-    clickButton('Current note only');
-    clickButton('Search all notes');
+    clickButton('All notes');
+    clickButton('All notes');
+    clickButton('All notes');
     expect(pendingSearches).toHaveLength(2);
 
     await act(async () => {

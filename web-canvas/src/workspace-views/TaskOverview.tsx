@@ -73,17 +73,17 @@ export function TaskOverview({
   if (tasks.length === 0 && !hasOtherLectures) return null;
   const openTasks = tasks.filter((task) => !task.done);
   const visibleTasks = showCompleted ? tasks : openTasks;
-  return <section aria-label="Open tasks" className="mx-3 my-3 max-h-56 w-[calc(100%-24px)] max-w-[760px] overflow-y-auto rounded-xl border p-3 sm:mx-auto sm:w-full sm:p-4" style={{ borderColor: 'var(--border-hairline)', background: 'var(--bg-rail)' }}>
+  return <section aria-label="Open tasks" className="mx-auto my-3 max-h-56 w-[calc(100%-24px)] max-w-[760px] overflow-y-auto rounded-xl border p-3 sm:p-4" style={{ borderColor: 'var(--border-hairline)', background: 'var(--bg-rail)' }}>
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
       <h2 className="text-sm font-semibold">Open tasks · {openTasks.length}</h2>
       <div className="flex flex-wrap gap-1">
         {hasOtherLectures ? <CustomButton variant={showAllNotes ? 'primary' : 'outline'} size="sm" aria-pressed={showAllNotes} onClick={() => {
           setAllNotesSelected((visible) => !visible);
         }}>
-          {showAllNotes ? 'Current note only' : 'Search all notes'}
+          All notes
         </CustomButton> : null}
         <CustomButton variant={showCompleted ? 'primary' : 'outline'} size="sm" aria-pressed={showCompleted} onClick={() => setShowCompleted((visible) => !visible)}>
-          {showCompleted ? 'Open tasks only' : 'Show completed'}
+          Show completed
         </CustomButton>
       </div>
     </div>
@@ -104,7 +104,7 @@ export function TaskOverview({
         </CustomButton>
         <div className="min-w-0 break-words">
           <span className={task.done ? 'line-through opacity-60' : ''}>{task.text}</span>
-          {task.hit ? <span className="ml-2 inline-block max-w-full whitespace-normal rounded-full border px-2 py-0.5 text-xs text-[var(--text-secondary)]">{task.hit.lectureTitle}</span> : null}
+          {task.hit ? <span className="ml-2 inline-block max-w-full whitespace-normal rounded-full border border-[var(--border-hairline)] px-2 py-0.5 text-xs text-[var(--text-secondary)]">{task.hit.lectureTitle}</span> : null}
         </div>
       </li>)}
     </ul>
@@ -117,7 +117,7 @@ export function TaskOverview({
           ? 'No open tasks. Show completed tasks to review them.'
           : currentSearch?.status === 'ready'
             ? 'No tasks found in other notes.'
-            : 'No tasks in this note. Search all notes to include tasks from other notes.'}
+            : 'No tasks in this note. Turn on All notes to include tasks from other notes.'}
     </p> : null}
   </section>;
 }

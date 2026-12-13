@@ -56,15 +56,15 @@ describe('TaskOverview', () => {
     const { panel, render, findButton, click, onLoadAllNotes } = mountTaskOverview();
     render();
     expect(panel.textContent).toContain('No tasks in this note.');
-    const searchAllNotes = findButton('Search all notes')!;
-    expect(searchAllNotes.getAttribute('aria-pressed')).toBe('false');
-    expect(searchAllNotes.className).toContain('transition-');
+    const allNotes = findButton('All notes')!;
+    expect(allNotes.getAttribute('aria-pressed')).toBe('false');
+    expect(allNotes.className).toContain('transition-');
 
-    click('Search all notes');
+    click('All notes');
     render({ status: 'ready', lectureId: 'lecture-current', hits: [] });
-    const currentNoteOnly = findButton('Current note only')!;
-    expect(currentNoteOnly.getAttribute('aria-pressed')).toBe('true');
-    expect(currentNoteOnly.style.backgroundColor).toBe('var(--accent)');
+    expect(findButton('All notes')).toBe(allNotes);
+    expect(allNotes.getAttribute('aria-pressed')).toBe('true');
+    expect(allNotes.style.backgroundColor).toBe('var(--accent)');
     expect(panel.textContent).toContain('No tasks found in other notes.');
     expect(onLoadAllNotes).toHaveBeenCalledExactlyOnceWith('lecture-current');
   });
@@ -83,7 +83,7 @@ describe('TaskOverview', () => {
     };
     const { panel, render, findButton, click, onLoadAllNotes, onCancelAllNotes, onToggleRemote } = mountTaskOverview();
     render();
-    click('Search all notes');
+    click('All notes');
     render({ status: 'ready', lectureId: 'lecture-current', hits: [hit] });
     expect(panel.textContent).toContain('Prepare exam notes');
     expect(panel.textContent).toContain('Previous lecture');
@@ -91,10 +91,15 @@ describe('TaskOverview', () => {
     const lectureBadge = [...panel.querySelectorAll('span')]
       .find((span) => span.textContent === 'Previous lecture');
     expect(lectureBadge?.className).toContain('rounded-full');
+    expect(lectureBadge?.className).toContain('border-[var(--border-hairline)]');
     await act(async () => findButton('Complete')!.click());
     expect(onToggleRemote).toHaveBeenCalledWith(hit, 1);
 
+    const showCompleted = findButton('Show completed')!;
+    expect(showCompleted.getAttribute('aria-pressed')).toBe('false');
     click('Show completed');
+    expect(findButton('Show completed')).toBe(showCompleted);
+    expect(showCompleted.getAttribute('aria-pressed')).toBe('true');
     render({
       status: 'ready',
       lectureId: 'lecture-current',
@@ -117,7 +122,7 @@ describe('TaskOverview', () => {
     expect(onCancelAllNotes).toHaveBeenCalledOnce();
     expect(panel.textContent).toBe('');
     render();
-    expect(findButton('Search all notes')?.getAttribute('aria-pressed')).toBe('false');
+    expect(findButton('All notes')?.getAttribute('aria-pressed')).toBe('false');
     expect(onLoadAllNotes).toHaveBeenCalledOnce();
   });
 
