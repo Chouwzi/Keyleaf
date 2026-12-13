@@ -60,7 +60,6 @@ import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
-import { STUDY_RECAP_PROMPT } from './StudyRecapPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
@@ -756,10 +755,17 @@ function WorkspaceShellInner() {
    */
   const applyStudyRecapThroughBlocks = useCallback(
     async (lectureId: string): Promise<QaTurn[]> => {
+      // The user can switch lectures while this rebuild is awaiting host replies;
+      // every read/write below must be re-checked against the *current* lecture so
+      // recap blocks never land in (or retract blocks from) the wrong note.
+      const isActiveLecture = () => runtime.read().document.activeLectureId === lectureId;
+      if (!isActiveLecture()) return runtime.read().document.qaTurns;
+
       const snapshot = runtime.read();
       const lecture = snapshot.document.lectures.find((item) => item.id === lectureId) ?? null;
       const plan = planStudyRecapBlocks(snapshot.document.blocks, lecture?.title ?? 'this session');
       for (const blockId of plan.retractIds) {
+        if (!isActiveLecture()) return runtime.read().document.qaTurns;
         await doc.deleteBlock(lectureId, blockId);
       }
       let afterBlockId =
@@ -768,6 +774,7 @@ function WorkspaceShellInner() {
           .document.blocks.filter((b) => b.status !== 'retracted')
           .at(-1)?.id ?? null;
       for (const spec of plan.blocks) {
+        if (!isActiveLecture()) return runtime.read().document.qaTurns;
         const reply = await doc.createBlock({
           lectureId,
           afterBlockId,
@@ -791,12 +798,12 @@ function WorkspaceShellInner() {
       if (studyRecapBuildingLectureId !== null) return runtime.read().document.qaTurns;
       setStudyRecapBuildingLectureId(lectureId);
       try {
-        const before = runtime.read().document.blocks.filter((b) => b.status !== 'retracted').length;
-        const turns = await handleAskQuestion(lectureId, STUDY_RECAP_PROMPT);
-        // A host that cannot write blocks through the assistant returns prose
-        // only; detect that by the note not growing and write the recap here.
-        const after = runtime.read().document.blocks.filter((b) => b.status !== 'retracted').length;
-        if (after > before) return turns;
+        // The recap is a deterministic client-side summary of the note's bookmarks,
+        // callouts and open questions - it never needed the model. It used to be
+        // requested with the `[STUDY_RECAP]` token through the assistant, but hosts
+        // that do not implement that command (Desktop Tauri, Android, and the hosted
+        // cloud route) forwarded the bare token to the model, which replied with
+        // prose and wrote no blocks. Write the blocks directly instead.
         await applyStudyRecapThroughBlocks(lectureId);
         pushToast({
           kind: 'success',

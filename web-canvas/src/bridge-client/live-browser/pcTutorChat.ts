@@ -1054,6 +1054,9 @@ export function planStudyRecapBlocks(
   let insideOldRecap = false;
   for (const b of blocks) {
     if (b.status === 'retracted') continue;
+    // A block the user pinned is never retracted, even inside an old recap: the
+    // reader locked it deliberately, and the recap rebuild would silently drop it.
+    if (b.status === 'user_locked') continue;
     if ((b.type === 'h1' || b.type === 'h2') && stripInlineFormatting(b.contentMd).toLowerCase().includes(rootTitle)) {
       insideOldRecap = true;
       retractIds.push(b.id);

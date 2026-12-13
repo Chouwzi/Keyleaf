@@ -44,6 +44,23 @@ describe('planStudyRecapBlocks — the recap a block-only host applies', () => {
     expect(plan.blocks.length).toBeGreaterThan(0);
   });
 
+  it('never retracts a user_locked block, even inside an old recap', () => {
+    const oldRoot = makeNoteBlock('h2', '## Ôn tập sau giờ giảng', { lectureId: 'l1' });
+    const lockedLine = {
+      ...makeNoteBlock('bullet', '- Dòng người dùng đã ghim', { lectureId: 'l1' }),
+      status: 'user_locked' as const,
+    };
+    const plainLine = makeNoteBlock('bullet', '- Bản cũ', { lectureId: 'l1' });
+    const plan = planStudyRecapBlocks(
+      [makeAnchorBlock('l1'), oldRoot, lockedLine, plainLine],
+      'Buổi 1',
+    );
+    // The heading and the ordinary old line go, but the pinned block survives the
+    // rebuild - the reader locked it deliberately.
+    expect(plan.retractIds).toEqual([oldRoot.id, plainLine.id]);
+    expect(plan.retractIds).not.toContain(lockedLine.id);
+  });
+
   it('never carries the internal trigger token into the note', () => {
     const plan = planStudyRecapBlocks([makeAnchorBlock('l1')], 'Buổi 1');
     const all = plan.blocks.map((b) => b.contentMd).join('\n');
