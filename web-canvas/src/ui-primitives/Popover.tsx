@@ -5,6 +5,7 @@ import { cn } from './cn';
 export interface PopoverProps {
   open: boolean;
   onClose: () => void;
+  onEscapeDismiss?: () => void;
   anchorRef: RefObject<HTMLElement | null>;
   ariaLabel: string;
   align?: 'start' | 'center' | 'end';
@@ -17,6 +18,7 @@ export interface PopoverProps {
 export function Popover({
   open,
   onClose,
+  onEscapeDismiss,
   anchorRef,
   ariaLabel,
   align = 'end',
@@ -77,6 +79,7 @@ export function Popover({
         event.preventDefault();
         onClose();
         anchorRef.current?.focus();
+        onEscapeDismiss?.();
       }
     };
 
@@ -100,7 +103,7 @@ export function Popover({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [open, onClose, anchorRef]);
+  }, [open, onClose, onEscapeDismiss, anchorRef]);
 
   if (!open || typeof document === 'undefined') return null;
 

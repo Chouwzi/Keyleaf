@@ -24,6 +24,7 @@ export type VisualBlockKind = 'svg' | 'chart';
 
 export interface VisualBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   getTheme: () => AppTheme;
   onEditBlock?: (input: {
     blockId: string;
@@ -164,6 +165,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as VisualBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
   const theme = useEditorTheme(editor, opts.getTheme);
   const editable = useEditorEditable(editor);
   const reactId = useId();
@@ -461,6 +463,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel={kind === 'chart' ? 'Edit Chart' : 'Edit Diagram'}
         align="end"
@@ -473,6 +476,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
           <CustomTextarea
             id={`visual-source-${blockId}`}
             label={kind === 'chart' ? 'Chart data' : 'Diagram markup (SVG)'}
+            autoFocus
             monospace
             rows={7}
             spellCheck={false}
@@ -496,14 +500,20 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
             )}
           </div>
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
             <CustomButton
               variant="primary"
               size="sm"
               disabled={!previewRendered?.ok}
-              onClick={handleSave}
+              onClick={() => {
+                handleSave();
+                dismissSlashPopover();
+              }}
             >
               Done
             </CustomButton>

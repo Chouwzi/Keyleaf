@@ -43,6 +43,7 @@ import {
   type WriteOnlySecrets,
 } from './hostLink';
 import { InMemoryHostLink } from './inMemoryHostLink';
+import type { TaskSearchResults } from './types';
 import {
   ProjectionCore,
   type EditorAttachmentHandle,
@@ -340,6 +341,7 @@ export interface DocumentFacet {
   }): Promise<IntentReply>;
   deleteBlock(lectureId: string, blockId: string): Promise<IntentReply>;
   search(query: string): Promise<IntentReply>;
+  searchTasks(): Promise<IntentReply<TaskSearchResults>>;
   exportMarkdown(lectureId: string, mode: ExportMode): Promise<IntentReply>;
   saveAnchor(lectureId: string, blockId: string | null): Promise<IntentReply>;
   runAssistant(payload: RunAssistantPayload): Promise<IntentReply>;
@@ -523,6 +525,7 @@ export function useDocumentFacet(): DocumentFacet {
       deleteBlock: (lectureId: string, blockId: string) =>
         runtime.submit('notebook.deleteBlock', { lectureId, blockId }),
       search: (query: string) => runtime.submit('notebook.search', { query }),
+      searchTasks: () => runtime.submit<'notebook.searchTasks', TaskSearchResults>('notebook.searchTasks', {}),
       exportMarkdown: (lectureId: string, mode: ExportMode) =>
         runtime.submit('notebook.exportMarkdown', { lectureId, mode }),
       saveAnchor: (lectureId: string, blockId: string | null) =>

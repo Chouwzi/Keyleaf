@@ -24,6 +24,7 @@ import { useEditorTheme } from './useEditorTheme';
 
 export interface CodeBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   getTheme: () => AppTheme;
   onEditBlock?: (input: {
     blockId: string;
@@ -41,6 +42,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as CodeBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
   const theme = useEditorTheme(editor, opts.getTheme);
 
   const [copied, setCopied] = useState(false);
@@ -151,6 +153,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel="Edit Code"
         align="end"
@@ -168,6 +171,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
           <CustomTextarea
             id={`code-body-${blockId}`}
             label="Code"
+            autoFocus
             monospace
             rows={6}
             spellCheck={false}
@@ -176,10 +180,16 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
             onChange={(e) => setDraftCode(e.target.value)}
           />
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
-            <CustomButton variant="primary" size="sm" onClick={handleSave}>
+            <CustomButton variant="primary" size="sm" onClick={() => {
+              handleSave();
+              dismissSlashPopover();
+            }}>
               Done
             </CustomButton>
           </div>

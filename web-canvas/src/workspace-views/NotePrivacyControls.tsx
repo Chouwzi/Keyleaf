@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { PrivateBlockIds } from '../living-editor/privateBlockIds';
 import {
-  parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, setPrivateNote,
+  parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, readPrivateSearchMarkers, setPrivateNote,
 } from '../shared/notePrivacy';
 import { getVisualBlockKind, stripHeadingMarkdown } from '../shared/noteFormatting';
 import { CustomButton, Icon, useToast } from '../ui-primitives';
@@ -54,13 +54,7 @@ export function usePublicSearchHits(hits: readonly SearchHit[], activeBlocks: re
       const keys = new Set(lectureIds.map(privateNoteKey));
       return subscribeToPrivacyChanges(notify, (key) => keys.has(key));
     }, [lectureIds]),
-    () => JSON.stringify(lectureIds.map((lectureId) => {
-      try {
-        return [...parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId)).marked];
-      } catch {
-        return null;
-      }
-    })),
+    () => JSON.stringify(lectureIds.map(readPrivateSearchMarkers)),
     () => '[]',
   );
   const publicHits = useMemo(() => {

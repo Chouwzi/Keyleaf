@@ -42,7 +42,7 @@ import {
   type EditorMode,
 } from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
-import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot } from '../shared/notePrivacy';
+import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
@@ -77,6 +77,8 @@ import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { TopCourseStrip, formatLectureShortMeta } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
+import { toggleTaskLine } from '../shared/taskMarkdown';
 import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
@@ -305,6 +307,7 @@ function WorkspaceShellInner() {
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
+  const [allNoteSearch, setAllNoteSearch] = useState<AllNoteTaskSearch>({ status: 'idle' });
   const [exportResult, setExportResult] = useState<ExportResultPayload | null>(null);
   const [testConnectionResult, setTestConnectionResult] =
     useState<TestConnectionResultPayload | null>(null);
@@ -314,14 +317,66 @@ function WorkspaceShellInner() {
   }>({ lectureId: null, hasBlocks: false });
 
   const shellRootRef = useRef<HTMLDivElement | null>(null);
+  const mobileDockRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deepLinkAppliedRef = useRef<boolean>(false);
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
+  const allNoteTaskSearchSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
   const pendingCaptureOpRef = useRef<'start' | 'resume' | null>(null);
 
+  const refreshAllNoteTaskHits = useCallback(async (
+    lectureId: string | null,
+    showLoading = true,
+  ) => {
+    const requestId = ++allNoteTaskSearchSeqRef.current;
+    if (showLoading) setAllNoteSearch({ status: 'loading', lectureId });
+    let hits: SearchHit[] | null = null;
+    try {
+      const reply = await doc.searchTasks();
+      if (reply.ok) hits = Array.isArray(reply.data?.hits) ? reply.data.hits : [];
+    } catch {
+      // Rejected requests use the same error state as unsuccessful replies.
+    }
+    if (requestId !== allNoteTaskSearchSeqRef.current) return null;
+    if (!hits) {
+      setAllNoteSearch({ status: 'error', lectureId });
+      pushToast({ kind: 'error', title: 'Could not search for tasks' });
+      return null;
+    }
+    setAllNoteSearch({ status: 'ready', lectureId, hits });
+    return hits;
+  }, [doc.searchTasks, pushToast]);
+
+  const cancelAllNoteTasks = useCallback(() => {
+    allNoteTaskSearchSeqRef.current++;
+    setAllNoteSearch({ status: 'idle' });
+  }, []);
+
+  const handleRemoteTaskToggle = useCallback(async (hit: SearchHit, lineIndex: number) => {
+    const lectureId = doc.state.activeLectureId;
+    const hits = await refreshAllNoteTaskHits(lectureId, false);
+    if (!hits) return;
+    // Inactive search results lack the full replacement history.
+    if (readPrivateSearchMarkers(hit.lectureId)?.length !== 0) return;
+    const latest = hits.find(({ lectureId, blockId }) => lectureId === hit.lectureId && blockId === hit.blockId);
+    if (!latest || latest.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
+      pushToast({ kind: 'info', title: 'This task changed. Check the updated list.' });
+      return;
+    }
+    const contentMd = toggleTaskLine(latest.snippet, latest.blockType, lineIndex);
+    if (contentMd === null) return;
+    const searchId = allNoteTaskSearchSeqRef.current;
+    const reply = await doc.editBlock({
+      lectureId: hit.lectureId,
+      blockId: hit.blockId,
+      contentMd,
+    });
+    if (!reply.ok) pushToast({ kind: 'error', title: 'Could not update task' });
+    if (searchId === allNoteTaskSearchSeqRef.current) await refreshAllNoteTaskHits(lectureId, false);
+  }, [doc.editBlock, doc.state.activeLectureId, pushToast, refreshAllNoteTaskHits]);
   const seekFromWorkspace = useCallback(
     (lectureId: string, positionMs: number) => {
       setReviewInterruptKey((key) => key + 1);
@@ -2079,6 +2134,23 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      <TaskOverview
+                        blocks={doc.state.blocks}
+                        allNoteSearch={allNoteSearch}
+                        activeLectureId={doc.state.activeLectureId}
+                        hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
+                        onLoadAllNotes={refreshAllNoteTaskHits}
+                        onCancelAllNotes={cancelAllNoteTasks}
+                        onToggle={(block, lineIndex) => {
+                          const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+                          if (contentMd !== null) void doc.editBlock({
+                            lectureId: block.lectureId,
+                            blockId: block.id,
+                            contentMd,
+                          });
+                        }}
+                        onToggleRemote={handleRemoteTaskToggle}
+                      />
                       <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
@@ -2094,9 +2166,23 @@ function WorkspaceShellInner() {
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
+                        bottomOverlayRef={mobileDockRef}
                         onAnchorRestored={handleAnchorRestored}
                         onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                         onEditBlock={(input) => void doc.editBlock(input)}
+                        onCreateBlock={async (input, replaceBlockId) => {
+                          const reply = replaceBlockId
+                            ? await doc.editBlock({
+                              lectureId: input.lectureId,
+                              blockId: replaceBlockId,
+                              type: input.type,
+                              contentMd: input.contentMd,
+                              codeLang: input.codeLang,
+                            })
+                            : await doc.createBlock(input);
+                          if (!reply.ok) pushToast({ kind: 'error', title: 'Could not insert into this note' });
+                          return reply;
+                        }}
                         onLockBlock={(lectureId, blockId) =>
                           doc.markBlockLocallyLocked(lectureId, blockId)
                         }
@@ -2135,6 +2221,7 @@ function WorkspaceShellInner() {
 
               {isCompact && (activeLecture !== null || activeCourse !== null) ? (
                 <MobileFloatingDock
+                  dockRef={mobileDockRef}
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
                   audioStatus={dockAudioStatus}

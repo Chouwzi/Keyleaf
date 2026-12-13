@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useRef, useState, type CSSProperties, type ReactNode, type Ref } from 'react';
 import type {
   AudioStatusPayload,
   Course,
@@ -17,6 +17,7 @@ export type MobileFloatingDockProps = Readonly<{
   exportResult: ExportResultPayload | null;
   supportsLectureQa: boolean;
   captureBusy?: boolean;
+  dockRef?: Ref<HTMLDivElement>;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
   onStartLecture: (courseId: string) => void;
@@ -193,6 +194,7 @@ export function MobileFloatingDock({
   exportResult,
   supportsLectureQa,
   captureBusy = false,
+  dockRef,
   onOpenOutline,
   onOpenAsk,
   onStartLecture,
@@ -219,7 +221,7 @@ export function MobileFloatingDock({
   const exportIconName = exportResult?.ok ? 'check' : 'export';
 
   return (
-    <div className="kl-floating-dock-shell pointer-events-none">
+    <div ref={dockRef} className="kl-floating-dock-shell pointer-events-none">
       {isCapturing && onQuickMark ? (
         <div data-testid="mobile-quick-mark-controls" className="pointer-events-auto mb-2 ml-auto mr-2 flex w-fit items-center">
           <QuickMarkBar onMark={onQuickMark} />
