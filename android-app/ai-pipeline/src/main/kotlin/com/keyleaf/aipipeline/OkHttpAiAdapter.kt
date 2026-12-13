@@ -263,17 +263,24 @@ class OkHttpAiAdapter(
             .build()
 
         val firstAttempt = executeSingleRequest(client, url, settings, payloadBuilder(true))
+        // Track whether `response_format` had to be dropped so the later thinking
+        // retry does not silently re-send a format the host already rejected.
+        var wantsResponseFormat = true
         var finalResult = if (
             firstAttempt.code == 400 &&
             firstAttempt.body.contains("response_format", ignoreCase = true)
         ) {
+            wantsResponseFormat = false
             executeSingleRequest(client, url, settings, payloadBuilder(false))
         } else {
             firstAttempt
         }
         if (finalResult.code == 400 || finalResult.code == 422) {
-            val withoutThinking = removeThinkingOptions(payloadBuilder(false))
-            if (withoutThinking != payloadBuilder(false)) {
+            // Strip only the thinking options from the payload that just failed,
+            // keeping whatever `response_format` state the previous attempt settled on.
+            val base = payloadBuilder(wantsResponseFormat)
+            val withoutThinking = removeThinkingOptions(base)
+            if (withoutThinking != base) {
                 finalResult = executeSingleRequest(client, url, settings, withoutThinking)
             }
         }
@@ -372,7 +379,9 @@ class OkHttpAiAdapter(
         } ?: return
 
         val isGeminiApi = settings.baseUrl.trim().toHttpUrlOrNull()?.host == "generativelanguage.googleapis.com"
-        val normalizedModel = model.removePrefix("models/")
+        // Mirror `pcThinkingOptions.ts`: trim, lowercase and then drop a `models/` prefix so
+        // `Models/gemini-2.5-flash` and `models/gemini-2.5-flash` select the same branch.
+        val normalizedModel = model.trim().lowercase().removePrefix("models/")
         if (isGeminiApi) {
             if (normalizedModel.startsWith("gemini-2.5-", ignoreCase = true) && level.matches(Regex("-?\\d+"))) {
                 val budget = level.toIntOrNull()?.takeIf { it in -1..24576 } ?: return
@@ -477,12 +486,16 @@ class OkHttpAiAdapter(
                         val extra = value as? JsonObject ?: return@forEach
                         val google = extra["google"] as? JsonObject
                         val nextGoogle = google?.filterKeys { it != "thinking_config" }
-                        put("extra_body", buildJsonObject {
+                        val nextExtra = buildJsonObject {
                             extra.forEach { (extraKey, extraValue) ->
                                 if (extraKey != "google") put(extraKey, extraValue)
                             }
                             if (!nextGoogle.isNullOrEmpty()) put("google", JsonObject(nextGoogle))
-                        })
+                        }
+                        // Dropping the whole key matters: a provider that does not accept
+                        // `extra_body` rejects it even when the object is empty, which is what
+                        // the TypeScript `withoutThinkingOptions` avoids by deleting the key.
+                        if (nextExtra.isNotEmpty()) put("extra_body", nextExtra)
                     }
                     else -> put(key, value)
                 }

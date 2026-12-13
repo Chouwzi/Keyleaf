@@ -985,6 +985,8 @@ const ENDPOINT_CONFIG_KEYS = new Set([
   'thinkingEffortMode',
   'customThinkingEffort',
 ]);
+// Matches `pcThinkingOptions.ts` (`.slice(0, 48)`) and the Android adapter (`take(48)`).
+const MAX_CUSTOM_THINKING_EFFORT_LENGTH = 48;
 function isEndpointConfig(v: unknown): v is EndpointConfig {
   if (!isPlainObject(v) || !hasOnlyKeys(v, ENDPOINT_CONFIG_KEYS)) return false;
   return (
@@ -1007,7 +1009,17 @@ function isEndpointConfigPatch(v: unknown): v is EndpointConfigPatch {
     (v.baseUrl === undefined || isString(v.baseUrl)) &&
     (v.liveModel === undefined || isString(v.liveModel)) &&
     (v.consolidatorModel === undefined || isString(v.consolidatorModel)) &&
-    (v.cfAccessClientId === undefined || isString(v.cfAccessClientId))
+    (v.cfAccessClientId === undefined || isString(v.cfAccessClientId)) &&
+    // `ENDPOINT_CONFIG_KEYS` already accepts these two, so the patch guard must
+    // validate them the same way `isEndpointConfig` does; otherwise an out-of-range
+    // mode or a 10 MB custom instruction reaches the host unchecked.
+    (v.thinkingEffortMode === undefined ||
+      isOneOf<ThinkingEffortMode>(
+        v.thinkingEffortMode,
+        new Set(['model-default', 'low', 'medium', 'high', 'custom']),
+      )) &&
+    (v.customThinkingEffort === undefined ||
+      (isString(v.customThinkingEffort) && v.customThinkingEffort.length <= MAX_CUSTOM_THINKING_EFFORT_LENGTH))
   );
 }
 

@@ -105,6 +105,49 @@ describe('4-frame HostLink v2 contract & golden vectors', () => {
       }),
     ).toBeNull();
 
+    // The patch guard must validate the thinking fields it already allows through
+    // ENDPOINT_CONFIG_KEYS, so an unknown mode or an over-long instruction is rejected.
+    for (const thinkingEffortMode of ['turbo', '', 3, null]) {
+      expect(
+        parseHostLinkFrame({
+          frame: 'intent_req',
+          intentId: 'op_bad_mode',
+          domain: 'vault',
+          op: 'vault.updateEndpoint',
+          payload: {
+            config: { baseUrl: 'https://notes.example.com/v1', thinkingEffortMode },
+          },
+        }),
+      ).toBeNull();
+    }
+    expect(
+      parseHostLinkFrame({
+        frame: 'intent_req',
+        intentId: 'op_long_effort',
+        domain: 'vault',
+        op: 'vault.updateEndpoint',
+        payload: {
+          config: { baseUrl: 'https://notes.example.com/v1', customThinkingEffort: 'x'.repeat(49) },
+        },
+      }),
+    ).toBeNull();
+    // The valid shapes still pass, including the 48-character boundary.
+    for (const config of [
+      { baseUrl: 'https://notes.example.com/v1', thinkingEffortMode: 'high' },
+      { baseUrl: 'https://notes.example.com/v1', thinkingEffortMode: 'custom', customThinkingEffort: 'x'.repeat(48) },
+      { baseUrl: 'https://notes.example.com/v1', customThinkingEffort: '' },
+    ]) {
+      expect(
+        parseHostLinkFrame({
+          frame: 'intent_req',
+          intentId: 'op_ok_thinking',
+          domain: 'vault',
+          op: 'vault.updateEndpoint',
+          payload: { config },
+        }),
+      ).not.toBeNull();
+    }
+
     // IntentReply ok:true with extra unknown field rejected
     expect(
       parseHostLinkFrame({
