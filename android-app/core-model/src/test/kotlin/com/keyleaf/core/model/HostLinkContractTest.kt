@@ -19,6 +19,16 @@ import kotlin.test.assertTrue
 
 class HostLinkContractTest {
 
+    @Test
+    fun endpointThinkingEffortSurvivesProjectionAndPartialUpdate() {
+        val settings = AppSettings(thinkingEffortMode = ThinkingEffortMode.HIGH, customThinkingEffort = "xhigh")
+        assertEquals(ThinkingEffortMode.HIGH, settings.toVaultProjection().endpoint.thinkingEffortMode)
+        val updated = settings.mergeEndpointUpdate(EndpointConfigPatch(baseUrl = "https://example.com/v1"), null)
+        assertEquals(ThinkingEffortMode.HIGH, updated.thinkingEffortMode)
+        assertEquals("xhigh", updated.customThinkingEffort)
+        assertFails { EndpointConfigPatch(customThinkingEffort = "x".repeat(49)) }
+    }
+
     private val json = HostLinkCodec.strictJson
 
     private fun locateHostLinkGoldenFile(): File {

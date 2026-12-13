@@ -224,7 +224,11 @@ data class EndpointConfig(
     val liveModel: String = AppSettings.DEFAULT_LIVE_MODEL,
     val consolidatorModel: String = AppSettings.DEFAULT_CONSOLIDATOR_MODEL,
     val cfAccessClientId: String = "",
-)
+    val thinkingEffortMode: ThinkingEffortMode = ThinkingEffortMode.MODEL_DEFAULT,
+    val customThinkingEffort: String = "",
+) {
+    init { require(customThinkingEffort.length <= 48) }
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -237,7 +241,13 @@ data class EndpointConfigPatch(
     val consolidatorModel: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val cfAccessClientId: String? = null,
-)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val thinkingEffortMode: ThinkingEffortMode? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val customThinkingEffort: String? = null,
+) {
+    init { require(customThinkingEffort == null || customThinkingEffort.length <= 48) }
+}
 
 sealed interface SecretUpdate {
     data object Preserve : SecretUpdate
@@ -1161,10 +1171,14 @@ object HostLinkCodec {
                 HostIntentOp.VAULT_SET_THEME -> strictJson.decodeFromJsonElement<VaultSetThemePayload>(req.payload)
                 HostIntentOp.VAULT_UPDATE_PREFERENCES ->
                     strictJson.decodeFromJsonElement<StudioPreferencesPatch>(req.payload)
-                HostIntentOp.VAULT_UPDATE_ENDPOINT ->
+                HostIntentOp.VAULT_UPDATE_ENDPOINT -> {
+                    (req.payload["config"] as? JsonObject)?.let(::validateEndpointThinkingKeys)
                     strictJson.decodeFromJsonElement<VaultUpdateEndpointPayload>(req.payload)
-                HostIntentOp.VAULT_TEST_ENDPOINT ->
+                }
+                HostIntentOp.VAULT_TEST_ENDPOINT -> {
+                    (req.payload["config"] as? JsonObject)?.let(::validateEndpointThinkingKeys)
                     strictJson.decodeFromJsonElement<VaultTestEndpointPayload>(req.payload)
+                }
                 HostIntentOp.VAULT_RESET -> strictJson.decodeFromJsonElement<VaultResetPayload>(req.payload)
                 else -> throw IllegalArgumentException("Unknown vault op: ${req.op}")
             }
@@ -1372,6 +1386,7 @@ object HostLinkCodec {
     private fun validateVaultNestedKeys(obj: JsonObject) {
         (obj["endpoint"] as? JsonObject)?.let { ep ->
             requireKeys(ep, "EndpointConfig", "baseUrl", "liveModel", "consolidatorModel", "cfAccessClientId")
+            validateEndpointThinkingKeys(ep)
         }
         (obj["preferences"] as? JsonObject)?.let { prefs ->
             requireKeys(
@@ -1389,6 +1404,15 @@ object HostLinkCodec {
         }
         (obj["capabilities"] as? JsonObject)?.let { caps ->
             requireKeys(caps, "HostCapabilities", "cloudSync", "byokMode", "assistantAvailable")
+        }
+    }
+
+    private fun validateEndpointThinkingKeys(endpoint: JsonObject) {
+        require(endpoint["thinkingEffortMode"] != JsonNull || !endpoint.containsKey("thinkingEffortMode")) {
+            "thinkingEffortMode must not be null"
+        }
+        require(endpoint["customThinkingEffort"] != JsonNull || !endpoint.containsKey("customThinkingEffort")) {
+            "customThinkingEffort must not be null"
         }
     }
 

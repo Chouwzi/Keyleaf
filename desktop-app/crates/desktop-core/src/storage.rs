@@ -245,7 +245,9 @@ impl StorageSyncEngine {
                 base_url TEXT NOT NULL,
                 live_model TEXT NOT NULL,
                 consolidator_model TEXT NOT NULL,
-                cf_access_client_id TEXT NOT NULL
+                cf_access_client_id TEXT NOT NULL,
+                thinking_effort_mode TEXT NOT NULL DEFAULT 'model-default',
+                custom_thinking_effort TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -258,6 +260,24 @@ impl StorageSyncEngine {
             );
             "#,
         )?;
+
+        let endpoint_columns: Vec<String> = self
+            .conn
+            .prepare("PRAGMA table_info(endpoint_config)")?
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<_, _>>()?;
+        if !endpoint_columns
+            .iter()
+            .any(|column| column == "thinking_effort_mode")
+        {
+            self.conn.execute("ALTER TABLE endpoint_config ADD COLUMN thinking_effort_mode TEXT NOT NULL DEFAULT 'model-default'", [])?;
+        }
+        if !endpoint_columns
+            .iter()
+            .any(|column| column == "custom_thinking_effort")
+        {
+            self.conn.execute("ALTER TABLE endpoint_config ADD COLUMN custom_thinking_effort TEXT NOT NULL DEFAULT ''", [])?;
+        }
 
         let default_prefs = StudioPreferences::default();
         self.conn.execute(
@@ -663,7 +683,10 @@ impl StorageSyncEngine {
             ORDER BY sort_key ASC, id ASC
             "#,
         )?;
-        let rows = stmt.query_map(params![lecture_id, include_replacement_history], map_block_row)?;
+        let rows = stmt.query_map(
+            params![lecture_id, include_replacement_history],
+            map_block_row,
+        )?;
         let mut blocks = Vec::new();
         for row in rows {
             blocks.push(row?);
@@ -1309,7 +1332,7 @@ impl StorageSyncEngine {
     pub fn get_theme_and_endpoint(&self) -> Result<(AppTheme, EndpointConfig), StorageError> {
         let out = self.conn.query_row(
             r#"
-            SELECT theme, base_url, live_model, consolidator_model, cf_access_client_id
+            SELECT theme, base_url, live_model, consolidator_model, cf_access_client_id, thinking_effort_mode, custom_thinking_effort
             FROM endpoint_config
             WHERE id = 1
             "#,
@@ -1330,6 +1353,8 @@ impl StorageSyncEngine {
                         live_model: row.get(2)?,
                         consolidator_model: row.get(3)?,
                         cf_access_client_id: row.get(4)?,
+                        thinking_effort_mode: row.get(5)?,
+                        custom_thinking_effort: row.get(6)?,
                     },
                 ))
             },
@@ -1351,13 +1376,16 @@ impl StorageSyncEngine {
     ) -> Result<EndpointConfig, StorageError> {
         let (_, current) = self.get_theme_and_endpoint()?;
         let next = current.apply_patch(patch);
+        next.validate()?;
         self.conn.execute(
             r#"
             UPDATE endpoint_config
             SET base_url = ?1,
                 live_model = ?2,
                 consolidator_model = ?3,
-                cf_access_client_id = ?4
+                cf_access_client_id = ?4,
+                thinking_effort_mode = ?5,
+                custom_thinking_effort = ?6
             WHERE id = 1
             "#,
             params![
@@ -1365,6 +1393,8 @@ impl StorageSyncEngine {
                 next.live_model,
                 next.consolidator_model,
                 next.cf_access_client_id,
+                next.thinking_effort_mode,
+                next.custom_thinking_effort,
             ],
         )?;
         Ok(next)
@@ -1993,6 +2023,27 @@ mod tests {
         assert_eq!(endpoint.live_model, "gemini-flash-lite-latest");
         assert_eq!(endpoint.consolidator_model, "gemini-flash-lite-latest");
         assert_eq!(endpoint.base_url, "");
+    }
+
+    #[test]
+    fn endpoint_thinking_effort_survives_partial_update() {
+        let mut engine = StorageSyncEngine::open_in_memory().expect("open db");
+        engine
+            .update_endpoint_config(&EndpointConfigPatch {
+                thinking_effort_mode: Some("high".to_string()),
+                custom_thinking_effort: Some("xhigh".to_string()),
+                ..Default::default()
+            })
+            .expect("save thinking effort");
+        engine
+            .update_endpoint_config(&EndpointConfigPatch {
+                base_url: Some("https://example.com/v1".to_string()),
+                ..Default::default()
+            })
+            .expect("partial update");
+        let (_, endpoint) = engine.get_theme_and_endpoint().expect("reload endpoint");
+        assert_eq!(endpoint.thinking_effort_mode, "high");
+        assert_eq!(endpoint.custom_thinking_effort, "xhigh");
     }
 
     struct TempDbFile(std::path::PathBuf);

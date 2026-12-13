@@ -204,7 +204,9 @@
         "payload": {
           "config": {
             "baseUrl": "https://notes-gateway.example.com/v1",
-            "liveModel": "gemini-4-hydrogen-low"
+            "liveModel": "gemini-4-hydrogen-low",
+            "thinkingEffortMode": "high",
+            "customThinkingEffort": ""
           },
           "writeOnlySecrets": {
             "cfAccessClientSecret": null
@@ -452,7 +454,9 @@
             "baseUrl": "https://notes-gateway.example.com/v1",
             "liveModel": "gemini-4-hydrogen-low",
             "consolidatorModel": "gemini-4-hydrogen-medium",
-            "cfAccessClientId": "svc-id-123"
+            "cfAccessClientId": "svc-id-123",
+            "thinkingEffortMode": "high",
+            "customThinkingEffort": ""
           },
           "hasApiKey": true,
           "hasCfAccess": true,
@@ -544,6 +548,39 @@
     }
   ],
   "invalidFrames": [
+    {
+      "id": "reject_invalid_endpoint_thinking_mode",
+      "reason": "Endpoint thinking mode must use the shared enum",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_bad_thinking",
+        "domain": "vault",
+        "op": "vault.updateEndpoint",
+        "payload": { "config": { "thinkingEffortMode": "xhigh" } }
+      }
+    },
+    {
+      "id": "reject_long_custom_thinking_effort",
+      "reason": "Custom thinking effort is limited to 48 characters",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_long_thinking",
+        "domain": "vault",
+        "op": "vault.updateEndpoint",
+        "payload": { "config": { "customThinkingEffort": "1234567890123456789012345678901234567890123456789" } }
+      }
+    },
+    {
+      "id": "reject_null_endpoint_thinking_mode",
+      "reason": "Optional endpoint fields may be omitted but not null",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_null_thinking",
+        "domain": "vault",
+        "op": "vault.updateEndpoint",
+        "payload": { "config": { "thinkingEffortMode": null } }
+      }
+    },
     {
       "id": "reject_raw_secret_in_vault_projection",
       "reason": "VaultProjection must never emit raw apiKey",
