@@ -1,9 +1,10 @@
 import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
-import type { AppTheme, BlockDelta, BlockType, NoteBlock } from '../bridge-client/types';
+import { isPlainObject, type AppTheme, type BlockDelta, type BlockType, type NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
@@ -53,7 +54,13 @@ type SlashMenuContext = Readonly<{
   anchorPos: number;
   afterBlockId: string | null;
   emptyTriggerPos: number | null;
+  replaceBlockId?: string;
 }>;
+
+type SlashSelection = {
+  lectureId: string;
+  target?: { revision: number; blockId?: string };
+};
 
 export function resolveSlashMenuContext(doc: ProseMirrorNode, position: number): SlashMenuContext {
   const anchorPos = Math.max(0, Math.min(position, doc.content.size));
@@ -68,10 +75,14 @@ export function resolveSlashMenuContext(doc: ProseMirrorNode, position: number):
     const candidate = doc.child(index).attrs.blockId;
     if (candidate) afterBlockId = String(candidate);
   }
-  const emptyTriggerPos = resolved.depth > 0 && currentNode?.type.name === 'paragraph' &&
-    currentNode.content.size === 0 && (!currentId || isSplitCopy)
+  const emptyParagraph = resolved.depth > 0 && currentNode?.type.name === 'paragraph' &&
+    currentNode.content.size === 0;
+  const emptyTriggerPos = emptyParagraph && (!currentId || isSplitCopy)
     ? anchorPos
     : null;
+  if (emptyParagraph && doc.childCount === 1 && typeof currentId === 'string') {
+    return { anchorPos, afterBlockId, emptyTriggerPos, replaceBlockId: currentId };
+  }
 
   return { anchorPos, afterBlockId, emptyTriggerPos };
 }
@@ -96,10 +107,32 @@ function removeEmptySlashTrigger(editor: Editor, context: SlashMenuContext): voi
 export function commitSlashMenuInsertion(
   editor: Editor,
   context: SlashMenuContext,
-  onInsert: (afterBlockId: string | null) => void,
+  onInsert: (afterBlockId: string | null, replaceBlockId?: string) => void,
 ): void {
+  const current = resolveSlashMenuContext(editor.state.doc, context.anchorPos);
+  const replaceBlockId = context.replaceBlockId === current.replaceBlockId
+    ? context.replaceBlockId
+    : undefined;
   removeEmptySlashTrigger(editor, context);
-  onInsert(context.afterBlockId);
+  onInsert(context.afterBlockId, replaceBlockId);
+}
+
+function selectSlashBlock(editor: Editor, target: NonNullable<SlashSelection['target']>): boolean {
+  const { doc, tr } = editor.state;
+  let position = 0;
+  for (let index = 0; index < doc.childCount; index += 1) {
+    const node = doc.child(index);
+    if (node.attrs.blockId && node.attrs.revision === target.revision &&
+        (!target.blockId || node.attrs.blockId === target.blockId)) {
+      const selection = node.isTextblock
+        ? TextSelection.create(doc, position + node.nodeSize - 1)
+        : NodeSelection.create(doc, position);
+      editor.view.dispatch(tr.setSelection(selection).scrollIntoView());
+      return true;
+    }
+    position += node.nodeSize;
+  }
+  return false;
 }
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
@@ -320,6 +353,7 @@ export function LivingEditor({
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const slashMenuFirstItemRef = useRef<HTMLButtonElement | null>(null);
   const slashMenuContextRef = useRef<SlashMenuContext | null>(null);
+  const slashSelectionRef = useRef<SlashSelection | null>(null);
   const [slashMenuActiveIndex, setSlashMenuActiveIndex] = useState(0);
   const [slashMenuPlacement, setSlashMenuPlacement] = useState<SlashMenuPlacement>({
     left: 16,
@@ -431,11 +465,22 @@ export function LivingEditor({
     onVisualBlocksChangeRef.current?.(currentLectureId, hasBlocks);
   };
 
+  const applySlashSelection = (ed: Editor) => {
+    const pending = slashSelectionRef.current;
+    if (!pending?.target || ed.isDestroyed) return;
+    if (pending.lectureId !== lectureIdRef.current || modeRef.current !== 'edit' || !ed.view.hasFocus()) {
+      slashSelectionRef.current = null;
+      return;
+    }
+    if (selectSlashBlock(ed, pending.target)) slashSelectionRef.current = null;
+  };
+
   const editor = useEditor({
     editable: mode === 'edit',
     editorProps: {
       handleKeyDown: (view, event) => {
         if (!view.editable) return false;
+        slashSelectionRef.current = null;
         if (event.key === '/' && !event.isComposing && !event.ctrlKey && !event.metaKey &&
           !event.altKey && canCreateBlockRef.current &&
           view.state.selection.empty && view.state.selection.$from.parent.textContent.length === 0) {
@@ -465,8 +510,11 @@ export function LivingEditor({
         editSync.handleNodeViewEdit(editorRef.current, input);
       },
     }),
-    onTransaction: ({ editor: ed }) => {
+    onTransaction: ({ editor: ed, transaction }) => {
       syncVisualBlocks(ed);
+      if (transaction.docChanged && slashSelectionRef.current?.target) {
+        queueMicrotask(() => applySlashSelection(ed));
+      }
     },
     onUpdate: ({ editor: ed, transaction }) => {
       editSync.handleUpdate(ed, transaction);
@@ -484,7 +532,10 @@ export function LivingEditor({
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
 
-  useEffect(() => setSlashMenuVisible(false), [lectureId, mode, setSlashMenuVisible]);
+  useEffect(() => {
+    slashSelectionRef.current = null;
+    setSlashMenuVisible(false);
+  }, [lectureId, mode, setSlashMenuVisible]);
 
   useEffect(() => {
     if (!slashMenuOpen) return;
@@ -1475,13 +1526,28 @@ export function LivingEditor({
               if (!lectureId || !onCreateBlock) return;
               const context = slashMenuContextRef.current ??
                 resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
-              commitSlashMenuInsertion(editor, context, (afterBlockId) => onCreateBlock({
-                lectureId,
-                afterBlockId,
-                ...input,
-              }));
               setSlashMenuVisible(false);
-              editor.commands.focus();
+              editor.view.focus();
+              commitSlashMenuInsertion(editor, context, (afterBlockId, replaceBlockId) => {
+                const pending: SlashSelection = { lectureId };
+                slashSelectionRef.current = pending;
+                const payload = { lectureId, afterBlockId, ...input };
+                const reply = replaceBlockId
+                  ? onCreateBlock(payload, replaceBlockId)
+                  : onCreateBlock(payload);
+                void Promise.resolve(reply).then((result) => {
+                  if (slashSelectionRef.current !== pending) return;
+                  if (!result?.ok || !isPlainObject(result.data) || typeof result.data.revision !== 'number') {
+                    slashSelectionRef.current = null;
+                    return;
+                  }
+                  const blockId = typeof result.data.blockId === 'string' ? result.data.blockId : replaceBlockId;
+                  pending.target = { revision: result.data.revision, blockId };
+                  applySlashSelection(editor);
+                }, () => {
+                  if (slashSelectionRef.current === pending) slashSelectionRef.current = null;
+                });
+              });
             }}
           >{label}</button>)}
         </div>

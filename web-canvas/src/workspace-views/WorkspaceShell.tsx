@@ -2070,9 +2070,18 @@ function WorkspaceShellInner() {
                         onAnchorRestored={handleAnchorRestored}
                         onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
                         onEditBlock={(input) => void doc.editBlock(input)}
-                        onCreateBlock={async (input) => {
-                          const reply = await doc.createBlock(input);
+                        onCreateBlock={async (input, replaceBlockId) => {
+                          const reply = replaceBlockId
+                            ? await doc.editBlock({
+                              lectureId: input.lectureId,
+                              blockId: replaceBlockId,
+                              type: input.type,
+                              contentMd: input.contentMd,
+                              codeLang: input.codeLang,
+                            })
+                            : await doc.createBlock(input);
                           if (!reply.ok) pushToast({ kind: 'error', title: 'Could not insert into this note' });
+                          return reply;
                         }}
                         onLockBlock={(lectureId, blockId) =>
                           doc.markBlockLocallyLocked(lectureId, blockId)

@@ -165,7 +165,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       afterBlockId: 'b1',
       type: 'paragraph',
       contentMd: '- [ ] Task — Owner: [name] — Due: [date]',
-    });
+    }, 'b1');
     expect(container.querySelector('[role="menu"]')).toBeNull();
 
     openMenu();
@@ -238,7 +238,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     host.remove();
   });
 
-  it('keeps an existing persisted empty paragraph distinct from a slash trigger', () => {
+  it('uses the sole saved empty paragraph as the replacement target', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const editor = createLivingEditor({
@@ -251,9 +251,60 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     expect(editor.state.doc.child(0).attrs.blockId).toBe('persisted-empty');
     expect(context.afterBlockId).toBe('persisted-empty');
     expect(context.emptyTriggerPos).toBeNull();
+    const insert = vi.fn();
+    commitSlashMenuInsertion(editor, context, insert);
+    expect(insert).toHaveBeenCalledWith('persisted-empty', 'persisted-empty');
+
+    editor.commands.insertContent('Text added after opening the menu');
+    commitSlashMenuInsertion(editor, context, insert);
+    expect(insert).toHaveBeenLastCalledWith('persisted-empty', undefined);
 
     editor.destroy();
     host.remove();
+  });
+
+  it('selects the newly saved block after an acknowledged slash insertion is projected', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const first = makeBlock({ id: 'task', contentMd: '- [ ] Task', status: 'user_locked' });
+    const heading = makeBlock({
+      id: 'heading', sortKey: 'a1', type: 'h2', contentMd: 'Heading', revision: 2, status: 'user_locked',
+    });
+    const onCreateBlock = vi.fn().mockResolvedValue({ frame: 'intent_res', intentId: 'created', ok: true, data: { revision: 2 } });
+    const view = (pendingPatch?: ApplyPatchOpsPayload) => <LivingEditor
+      lectureId={first.lectureId}
+      revision={pendingPatch?.revision ?? 1}
+      blocks={pendingPatch ? [first, heading] : [first]}
+      pendingPatch={pendingPatch}
+      mode="edit"
+      theme="light"
+      activePlaybackMs={null}
+      highlightedBlockId={null}
+      onSeekAudio={vi.fn()}
+      onCreateBlock={onCreateBlock}
+    />;
+    act(() => root!.render(view()));
+    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
+    const editor = body.editor;
+    vi.spyOn(editor.view, 'hasFocus').mockReturnValue(true);
+    act(() => {
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      editor.commands.splitBlock();
+      body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    });
+    await act(async () => container!.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+    expect(onCreateBlock).toHaveBeenCalledWith(expect.objectContaining({ afterBlockId: 'task' }));
+    expect(editor.state.doc.lastChild?.attrs.blockId).toBe('task');
+
+    await act(async () => root!.render(view({
+      lectureId: first.lectureId,
+      revision: 2,
+      mutations: [{ type: 'insert', afterBlockId: 'task', block: heading }],
+    })));
+    expect(editor.state.doc.childCount).toBe(2);
+    expect(editor.state.selection.$from.parent.attrs.blockId).toBe('heading');
+    expect(editor.state.selection.$from.parentOffset).toBe('Heading'.length);
   });
 
   it('hydrates only HTTP and HTTPS link marks in saved Markdown', () => {
