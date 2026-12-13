@@ -224,6 +224,92 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     expect(failedResult.ok).toBe(false);
     expect(failedResult.models).toEqual([]);
     expect(failedResult.error).toBe('Could not load mode list. Enter a mode name directly.');
+
+    // 4. Google OpenAI-compat /v1beta/openai/models returns id: "models/..." with snake_case display_name
+    //    and OpenRouter/Together returns single-slash "provider/model" IDs while traversal stays rejected.
+    const googleModelsFetch = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe('https://generativelanguage.googleapis.com/v1beta/openai/models');
+      return new Response(
+        JSON.stringify({
+          object: 'list',
+          data: [
+            {
+              id: 'models/gemini-3-flash-preview',
+              object: 'model',
+              owned_by: 'google',
+              display_name: 'Gemini 3 Flash Preview',
+            },
+            {
+              id: 'models/gemini-flash-lite-latest',
+              object: 'model',
+              owned_by: 'google',
+              display_name: 'Gemini Flash-Lite Latest',
+            },
+            { id: 'google/gemini-2.5-flash', display_name: 'Google: Gemini 2.5 Flash' },
+            { id: 'models/../evil-traversal' },
+            { id: 'provider/../../escape' },
+            { id: 'a/b/c' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const googleResult = await probePersonalServerModels(
+      {
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        apiKey: 'test-key',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+      },
+      { fetchFn: googleModelsFetch },
+    );
+    expect(googleResult.ok).toBe(true);
+    expect(googleResult.models).toEqual([
+      { id: 'gemini-flash-lite-latest', displayName: 'Gemini Flash-Lite Latest' },
+      { id: 'gemini-3-flash-preview', displayName: 'Gemini 3 Flash Preview' },
+      { id: 'google/gemini-2.5-flash', displayName: 'Google: Gemini 2.5 Flash' },
+    ]);
+  });
+
+  it('keeps Ollama-style colon-tagged model IDs (llama3.2:latest, qwen2.5:7b) in discovery results', async () => {
+    const ollamaFetch = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe('http://127.0.0.1:11434/v1/models');
+      return new Response(
+        JSON.stringify({
+          object: 'list',
+          data: [
+            { id: 'llama3.2:latest' },
+            { id: 'qwen2.5:7b' },
+            { id: 'meta-llama/llama3.2:latest' },
+            { id: 'still-not/allowed:tag' },
+            { id: 'a/b/c' },
+            { id: 'bad id with spaces' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await probePersonalServerModels(
+      {
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        apiKey: '',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+      },
+      { fetchFn: ollamaFetch },
+    );
+
+    const ids = result.models.map((m) => m.id);
+    expect(result.ok).toBe(true);
+    expect(ids).toContain('llama3.2:latest');
+    expect(ids).toContain('qwen2.5:7b');
+    expect(ids).toContain('meta-llama/llama3.2:latest');
+    // Traversal, multi-slash, and whitespace IDs are still rejected.
+    expect(ids).not.toContain('a/b/c');
+    expect(ids).not.toContain('bad id with spaces');
+    expect(ids.every((id) => !id.includes('..'))).toBe(true);
   });
 
   it('routes HostedSynthesisBridge and BrowserLiveHostLink hosted mode cleanly with MODEL_NOT_ALLOWED self-heal and user_locked preservation', async () => {
