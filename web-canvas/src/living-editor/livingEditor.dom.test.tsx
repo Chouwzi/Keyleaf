@@ -238,6 +238,91 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     host.remove();
   });
 
+  it('places slash insertions after every transient piece of a split saved block', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [
+        makeBlock({ id: 'split-block', contentMd: 'abcdef' }),
+        makeBlock({ id: 'following-block', sortKey: 'a1', contentMd: 'Following' }),
+      ],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+
+    editor.commands.setTextSelection(4);
+    editor.commands.splitBlock();
+    expect(editor.state.doc.child(0).textContent).toBe('abc');
+    expect(editor.state.doc.child(1).textContent).toBe('def');
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('split-block');
+    expect(editor.state.doc.child(1).attrs.blockId).toBe('split-block');
+
+    const suffixEnd = editor.state.doc.child(0).nodeSize + editor.state.doc.child(1).nodeSize - 1;
+    editor.commands.setTextSelection(suffixEnd);
+    editor.commands.splitBlock();
+    const context = resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+    expect(context.afterBlockId).toBe('split-block');
+    expect(context.emptyTriggerPos).not.toBeNull();
+
+    commitSlashMenuInsertion(editor, context, (afterBlockId) => {
+      insertBlockIntoEditor(
+        editor,
+        makeBlock({ id: 'inserted-after-split', sortKey: 'a0', contentMd: 'Inserted' }),
+        afterBlockId,
+      );
+    });
+
+    const blocks = editor.state.doc.content.content;
+    expect(blocks.map((block) => block.attrs.blockId)).toEqual([
+      'split-block',
+      'split-block',
+      'inserted-after-split',
+      'following-block',
+    ]);
+    expect(blocks[0]?.textContent).toBe('abc');
+    expect(blocks[1]?.textContent).toBe('def');
+    editor.destroy();
+    host.remove();
+  });
+
+  it('anchors a non-adjacent split copy after the nearest saved predecessor and removes only its blank trigger', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [
+        makeBlock({ id: 'task-block', contentMd: '- [ ] Existing task' }),
+        makeBlock({ id: 'heading-block', sortKey: 'a1', type: 'h2', contentMd: 'Heading' }),
+      ],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    const doc = editor.state.doc;
+    const transientBlank = doc.child(0).type.create(doc.child(0).attrs);
+    editor.view.dispatch(editor.state.tr.insert(doc.content.size, transientBlank));
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+
+    const context = resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+    expect(context.afterBlockId).toBe('heading-block');
+    expect(context.emptyTriggerPos).not.toBeNull();
+    commitSlashMenuInsertion(editor, context, (afterBlockId) => {
+      insertBlockIntoEditor(
+        editor,
+        makeBlock({ id: 'formula-block', sortKey: 'a2', type: 'math', contentMd: 'x = 1' }),
+        afterBlockId,
+      );
+    });
+
+    expect(editor.state.doc.content.content.map((block) => block.attrs.blockId)).toEqual([
+      'task-block', 'heading-block', 'formula-block',
+    ]);
+    expect(editor.state.doc.child(0).textContent).toContain('Existing task');
+    expect(editor.state.doc.child(1).textContent).toBe('Heading');
+    editor.destroy();
+    host.remove();
+  });
+
   it('uses the sole saved empty paragraph as the replacement target', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

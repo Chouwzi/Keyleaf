@@ -70,16 +70,22 @@ export function resolveSlashMenuContext(doc: ProseMirrorNode, position: number):
   const currentIndex = Math.min(resolved.index(0), Math.max(0, doc.childCount - 1));
   const currentNode = doc.childCount > 0 ? doc.child(currentIndex) : null;
   const currentId = currentNode?.attrs.blockId;
-  const isSplitCopy = currentId && currentIndex > 0 &&
-    doc.child(currentIndex - 1).attrs.blockId === currentId;
-  let afterBlockId = currentId ? String(currentId) : null;
-  for (let index = currentIndex - 1; !afterBlockId && index >= 0; index -= 1) {
+  const seenBlockIds = new Set<string>();
+  let hasEarlierCopy = false;
+  let afterBlockId: string | null = null;
+  for (let index = 0; index <= currentIndex; index += 1) {
     const candidate = doc.child(index).attrs.blockId;
-    if (candidate) afterBlockId = String(candidate);
+    if (typeof candidate !== 'string' || !candidate) continue;
+    if (seenBlockIds.has(candidate)) {
+      if (index === currentIndex && candidate === currentId) hasEarlierCopy = true;
+      continue;
+    }
+    seenBlockIds.add(candidate);
+    afterBlockId = candidate;
   }
   const emptyParagraph = resolved.depth > 0 && currentNode?.type.name === 'paragraph' &&
     currentNode.content.size === 0;
-  const emptyTriggerPos = emptyParagraph && (!currentId || isSplitCopy)
+  const emptyTriggerPos = emptyParagraph && (!currentId || hasEarlierCopy)
     ? anchorPos
     : null;
   if (emptyParagraph && doc.childCount === 1 && typeof currentId === 'string') {
