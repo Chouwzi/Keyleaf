@@ -1048,8 +1048,8 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(resumeFrames).toHaveLength(1);
       expect(resumeFrames[0]!.payload).toEqual({ lectureId: COMPLETED_LECTURE.id });
 
-      // Editor switches out of edit mode back to live immediately upon clicking Continue Recording
-      expect(editToggle!.getAttribute('aria-pressed')).toBe('false');
+      // Editing controls hide and the editor returns to Read mode while resume is pending.
+      expect(el.querySelector('[data-testid="edit-notes-toggle"]')).toBeNull();
       expect(el.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('false');
 
       expect(pendingResume).not.toBeNull();

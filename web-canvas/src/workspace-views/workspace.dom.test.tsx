@@ -977,6 +977,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       await Promise.resolve();
     });
     expect(el.textContent).toContain('Listening for speech...');
+    expect(el.querySelector('[data-testid="edit-notes-toggle"]')).toBeNull();
 
     // First insert b1 hides Listening for speech... and leaves 0 empty <p>
     await act(async () => {
@@ -1013,6 +1014,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(el.textContent).not.toContain('Listening for speech...');
     expect(Array.from(el.querySelectorAll('[data-block-id]')).map((n) => n.getAttribute('data-block-id'))).toEqual(['b1']);
+    const editNotesButton = el.querySelector('[data-testid="edit-notes-toggle"]') as HTMLButtonElement;
+    expect(editNotesButton).not.toBeNull();
+    act(() => editNotesButton.click());
+    expect(editNotesButton.getAttribute('aria-pressed')).toBe('true');
+    expect(el.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('true');
+    act(() => editNotesButton.click());
+    expect(editNotesButton.getAttribute('aria-pressed')).toBe('false');
     const emptyPs = Array.from(el.querySelectorAll('.ProseMirror p')).filter(
       (p) => !p.closest('[data-block-id]') && (p.textContent ?? '').trim() === '',
     );
