@@ -38,7 +38,13 @@ import {
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
 import type { LivingEditorProps } from './types';
-import { placeSlashMenu, type RectEdges, type SlashMenuPlacement } from './slashMenuPlacement';
+import {
+  measureSlashMenuNaturalHeight,
+  placeSlashMenu,
+  resolveSlashMenuAnchor,
+  type RectEdges,
+  type SlashMenuPlacement,
+} from './slashMenuPlacement';
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
 const DEFERRED_COMPOSITION_FLUSH_RETRIES = 20;
@@ -530,13 +536,27 @@ export function LivingEditor({
         return;
       }
       const frameRect = frame.getBoundingClientRect();
+      const contentTop = scrollContainerRef.current?.getBoundingClientRect().top;
+      if (anchor.top === 0 && anchor.bottom === 0 && anchor.left === 0 && anchor.right === 0) {
+        anchor = resolveSlashMenuAnchor(
+          editor.view.dom.getBoundingClientRect(),
+          proseHostRef.current?.getBoundingClientRect(),
+          frameRect,
+        );
+      }
       const width = viewport?.width ?? window.innerWidth;
       menu.style.maxWidth = `${Math.max(0, width - 24)}px`;
       const menuRect = menu.getBoundingClientRect();
+      const naturalHeight = measureSlashMenuNaturalHeight(
+        menu.scrollHeight,
+        menu.offsetHeight,
+        menu.clientHeight,
+        menuRect.height,
+      );
       const placement = placeSlashMenu(
         anchor,
-        frameRect,
-        { width: menuRect.width, height: Math.max(menu.scrollHeight, menuRect.height) },
+        { top: frameRect.top, left: frameRect.left, bottom: frameRect.bottom, contentTop },
+        { width: menuRect.width, height: naturalHeight },
         {
           width,
           height: viewport?.height ?? window.innerHeight,

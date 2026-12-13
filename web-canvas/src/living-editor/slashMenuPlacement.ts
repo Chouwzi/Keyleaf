@@ -12,9 +12,36 @@ export type SlashMenuPlacement = Readonly<{
   side: 'above' | 'below';
 }>;
 
+export function resolveSlashMenuAnchor(
+  editorRect: Pick<DOMRect, 'top' | 'left' | 'width' | 'height'>,
+  proseRect: Pick<DOMRect, 'top' | 'left' | 'width' | 'height'> | undefined,
+  frameRect: Pick<DOMRect, 'top' | 'left'>,
+): RectEdges {
+  const fallback = editorRect.width > 0 && editorRect.height > 0
+    ? editorRect
+    : proseRect && proseRect.width > 0 && proseRect.height > 0
+      ? proseRect
+      : frameRect;
+  return {
+    top: fallback.top,
+    bottom: fallback.top + 1,
+    left: fallback.left,
+    right: fallback.left + 1,
+  };
+}
+
+export function measureSlashMenuNaturalHeight(
+  scrollHeight: number,
+  offsetHeight: number,
+  clientHeight: number,
+  rectHeight: number,
+): number {
+  return Math.max(scrollHeight + offsetHeight - clientHeight, rectHeight);
+}
+
 export function placeSlashMenu(
   anchor: RectEdges,
-  frame: Pick<RectEdges, 'top' | 'left'> & Partial<Pick<RectEdges, 'bottom'>>,
+  frame: Pick<RectEdges, 'top' | 'left'> & { bottom?: number; contentTop?: number },
   menu: Readonly<{ width: number; height: number }>,
   viewport: Readonly<{ width: number; height: number; left?: number; top?: number }>,
 ): SlashMenuPlacement {
@@ -24,7 +51,7 @@ export function placeSlashMenu(
   const topEdge = viewport.top ?? 0;
   const minLeft = leftEdge + margin;
   const viewportBottom = topEdge + viewport.height;
-  const minTop = Math.max(topEdge, frame.top) + margin;
+  const minTop = Math.max(topEdge, frame.top, frame.contentTop ?? frame.top) + margin;
   const bottomEdge = Math.min(viewportBottom, frame.bottom ?? viewportBottom) - margin;
   const maxLeft = Math.max(minLeft, leftEdge + viewport.width - margin - menu.width);
   const viewportLeft = Math.min(maxLeft, Math.max(minLeft, anchor.left));
