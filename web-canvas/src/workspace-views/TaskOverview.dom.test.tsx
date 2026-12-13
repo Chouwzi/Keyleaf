@@ -87,8 +87,22 @@ describe('TaskOverview', () => {
     render({ status: 'ready', lectureId: 'lecture-current', hits: [hit] });
     expect(panel.textContent).toContain('Prepare exam notes');
     expect(panel.textContent).toContain('Previous lecture');
+    expect(findButton('Complete')?.className).toContain('min-w-[88px]');
+    const lectureBadge = [...panel.querySelectorAll('span')]
+      .find((span) => span.textContent === 'Previous lecture');
+    expect(lectureBadge?.className).toContain('rounded-full');
     await act(async () => findButton('Complete')!.click());
     expect(onToggleRemote).toHaveBeenCalledWith(hit, 1);
+
+    click('Show completed');
+    render({
+      status: 'ready',
+      lectureId: 'lecture-current',
+      hits: [{ ...hit, snippet: hit.snippet.replace('[ ]', '[x]') }],
+    });
+    expect(findButton('Done')?.className).toContain('min-w-[88px]');
+    expect(panel.querySelector('.line-through')?.textContent).toContain('Prepare exam notes');
+    expect(panel.querySelector('.line-through')?.textContent).not.toContain('Previous lecture');
 
     await act(async () => setPrivateNote(hit.lectureId, hit.blockId, true));
     expect(panel.textContent).not.toContain('Prepare exam notes');

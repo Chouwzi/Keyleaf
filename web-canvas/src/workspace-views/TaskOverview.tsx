@@ -89,7 +89,7 @@ export function TaskOverview({
     </div>
     <ul className="grid gap-1">
       {visibleTasks.map((task) => <li key={JSON.stringify([task.block?.lectureId ?? task.hit?.lectureId, task.block?.id ?? task.hit?.blockId, task.lineIndex])} className="flex items-center gap-2">
-        <CustomButton variant={task.done ? 'secondary' : 'outline'} size="sm" aria-label={task.done ? 'Mark task incomplete' : 'Complete task'} aria-pressed={task.done} disabled={Boolean(task.hit && savingRemoteTask)} onClick={async () => {
+        <CustomButton variant={task.done ? 'secondary' : 'outline'} size="sm" aria-label={task.done ? 'Mark task incomplete' : 'Complete task'} aria-pressed={task.done} className="min-w-[88px] shrink-0" disabled={Boolean(task.hit && savingRemoteTask)} onClick={async () => {
           if (task.block) onToggle(task.block, task.lineIndex);
           else if (task.hit) {
             setSavingRemoteTask(true);
@@ -102,10 +102,10 @@ export function TaskOverview({
         }}>
           {task.done ? 'Done' : 'Complete'}
         </CustomButton>
-        <span className={task.done ? 'line-through opacity-60' : ''}>
-          {task.text}
-          {task.hit ? <span className="ml-2 text-xs opacity-70">{task.hit.lectureTitle}</span> : null}
-        </span>
+        <div className="min-w-0 break-words">
+          <span className={task.done ? 'line-through opacity-60' : ''}>{task.text}</span>
+          {task.hit ? <span className="ml-2 inline-block max-w-full whitespace-normal rounded-full border px-2 py-0.5 text-xs text-[var(--text-secondary)]">{task.hit.lectureTitle}</span> : null}
+        </div>
       </li>)}
     </ul>
     {showAllNotes && allNotesLoading ? <p role="status" className="px-2 py-3 text-sm opacity-70">Searching other notes…</p> : null}
