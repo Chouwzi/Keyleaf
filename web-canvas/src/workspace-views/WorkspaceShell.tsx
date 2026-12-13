@@ -35,7 +35,12 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import { LectureVisuals, LivingEditor, type EditorMode } from '../living-editor';
+import {
+  LectureVisuals,
+  LivingEditor,
+  formatTimestampMs,
+  type EditorMode,
+} from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
 import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
@@ -62,8 +67,10 @@ import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
+import { quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
+import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
@@ -287,6 +294,7 @@ function WorkspaceShellInner() {
   const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
+  const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
   const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
@@ -369,6 +377,13 @@ function WorkspaceShellInner() {
     if (!reply.ok) pushToast({ kind: 'error', title: 'Could not update task' });
     if (searchId === allNoteTaskSearchSeqRef.current) await refreshAllNoteTaskHits(lectureId, false);
   }, [doc.editBlock, doc.state.activeLectureId, pushToast, refreshAllNoteTaskHits]);
+  const seekFromWorkspace = useCallback(
+    (lectureId: string, positionMs: number) => {
+      setReviewInterruptKey((key) => key + 1);
+      return playback.seek(lectureId, positionMs);
+    },
+    [playback.seek],
+  );
 
   const {
     restoreAnchorBlockId,
@@ -1362,7 +1377,7 @@ function WorkspaceShellInner() {
         typeof citation.audioStartMs === 'number' &&
         capture.state.captureState === 'IDLE'
       ) {
-        void playback.seek(doc.state.activeLectureId, citation.audioStartMs);
+        void seekFromWorkspace(doc.state.activeLectureId, citation.audioStartMs);
       }
       if (askDialogOpen) {
         setAskDialogOpen(false);
@@ -1373,7 +1388,7 @@ function WorkspaceShellInner() {
       capture.state.captureState,
       doc.state.activeLectureId,
       handleSelectHeading,
-      playback,
+      seekFromWorkspace,
     ],
   );
 
@@ -1549,6 +1564,21 @@ function WorkspaceShellInner() {
       setEditorMode('live');
     }
   }, [activeLecture, canEditActiveLectureNotes, capture.state.captureState, editorMode]);
+  const reviewSegments = useMemo(() => {
+    return selectReviewSegments(
+      doc.state.blocks,
+      doc.state.activeLectureId,
+      playback.state.lectureId,
+      playback.state.durationMs,
+      activeLecture?.durationMs,
+    );
+  }, [
+    activeLecture?.durationMs,
+    doc.state.activeLectureId,
+    doc.state.blocks,
+    playback.state.durationMs,
+    playback.state.lectureId,
+  ]);
   const showPlayer = playback.state.lectureId !== null;
 
   // Cold-only AudioStatus projection for MobileFloatingDock (does not subscribe to hot RMS/elapsed ticks).
@@ -1573,6 +1603,48 @@ function WorkspaceShellInner() {
   const showDesktopInspector =
     isWide && (activeLecture !== null || doc.state.courses.length > 0);
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
+  const handleQuickMark = useCallback(async (kind: QuickMarkKind) => {
+    const current = runtime.read();
+    const lectureId = current.capture.lectureId;
+    if (!lectureId || !['RECORDING', 'PAUSED'].includes(current.capture.captureState)) return;
+    const labels = {
+      'key-point': 'Key Point',
+      'need-review': 'Need Review',
+      'exam-hint': 'Exam Hint',
+      'follow-up': 'Follow-Up',
+    };
+    const wasViewingOtherLecture = current.document.activeLectureId !== lectureId;
+    const captureTelemetry = runtime.getLatestTelemetry('capture');
+    const elapsedMs = captureTelemetry?.lectureId === lectureId ? captureTelemetry.elapsedMs : 0;
+    const reply = await runtime.submit('notebook.createBlock', {
+      lectureId,
+      afterBlockId: null,
+      type: 'callout',
+      calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
+      contentMd: `${labels[kind]} · ${formatTimestampMs(elapsedMs)}`,
+    });
+    if (!reply.ok) {
+      pushToast({ kind: 'error', title: 'Could not add marker to the recording' });
+    } else if (wasViewingOtherLecture) {
+      pushToast({ kind: 'info', title: 'Marker added to the recording. Current notes stay open.' });
+    }
+  }, [pushToast, runtime]);
+
+  useEffect(() => {
+    if (activeView !== 'lecture') return;
+    const handleQuickMarkKeyDown = (event: KeyboardEvent) => {
+      const kind = quickMarkForShortcut(event);
+      if (
+        !kind ||
+        !['RECORDING', 'PAUSED'].includes(capture.state.captureState) ||
+        document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
+      ) return;
+      event.preventDefault();
+      void handleQuickMark(kind);
+    };
+    window.addEventListener('keydown', handleQuickMarkKeyDown);
+    return () => window.removeEventListener('keydown', handleQuickMarkKeyDown);
+  }, [activeView, capture.state.captureState, handleQuickMark]);
 
   const renderDesktopMetaBar = () => (
     <LectureHeader
@@ -1615,6 +1687,7 @@ function WorkspaceShellInner() {
       onOpenAsk={() => setAskDialogOpen(true)}
       onExport={handleExportMarkdown}
       onClearExportResult={() => setExportResult(null)}
+      onQuickMark={handleQuickMark}
     />
   );
 
@@ -1989,7 +2062,7 @@ function WorkspaceShellInner() {
                     const latest = capture.getLatestTelemetry();
                     return latest?.lectureId === id ? latest.elapsedMs : 0;
                   }}
-                  onSeek={(id, ms) => void playback.seek(id, ms)}
+                  onSeek={(id, ms) => void seekFromWorkspace(id, ms)}
                   onVocabulary={async (terms) => {
                     const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
                     if (!course) throw new Error('This course is no longer available.');
@@ -2095,7 +2168,7 @@ function WorkspaceShellInner() {
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
                         bottomOverlayRef={mobileDockRef}
                         onAnchorRestored={handleAnchorRestored}
-                        onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                        onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                         onEditBlock={(input) => void doc.editBlock(input)}
                         onCreateBlock={async (input, replaceBlockId) => {
                           const reply = replaceBlockId
@@ -2137,6 +2210,8 @@ function WorkspaceShellInner() {
                   playback={playback.state}
                   theme={vault.state.theme}
                   isCompact={isCompact}
+                  reviewSegments={reviewSegments}
+                  reviewInterruptKey={reviewInterruptKey}
                   onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
                   onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
                   onChangeSpeed={(speed) => void playback.setSpeed(speed)}
@@ -2176,6 +2251,7 @@ function WorkspaceShellInner() {
                   }}
                   onExport={handleExportMarkdown}
                   onOpenExportModal={() => setExportModalOpen(true)}
+                  onQuickMark={handleQuickMark}
                 />
               ) : null}
             </div>

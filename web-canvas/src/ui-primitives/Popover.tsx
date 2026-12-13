@@ -8,8 +8,9 @@ export interface PopoverProps {
   onEscapeDismiss?: () => void;
   anchorRef: RefObject<HTMLElement | null>;
   ariaLabel: string;
-  align?: 'start' | 'end';
+  align?: 'start' | 'center' | 'end';
   placement?: 'bottom' | 'top';
+  focusFirst?: boolean;
   className?: string;
   children: ReactNode;
 }
@@ -22,6 +23,7 @@ export function Popover({
   ariaLabel,
   align = 'end',
   placement = 'bottom',
+  focusFirst = false,
   className,
   children,
 }: PopoverProps) {
@@ -47,10 +49,24 @@ export function Popover({
     }
     top = Math.max(margin, Math.min(top, vh - height - margin));
 
-    let left = align === 'end' ? anchorRect.right - width : anchorRect.left;
+    let left =
+      align === 'center'
+        ? anchorRect.left + (anchorRect.width - width) / 2
+        : align === 'end'
+          ? anchorRect.right - width
+          : anchorRect.left;
     left = Math.max(margin, Math.min(left, vw - width - margin));
     setCoords({ top, left });
   }, [open, anchorRef, align, placement]);
+
+  useLayoutEffect(() => {
+    if (!open || !focusFirst) return;
+    panelRef.current
+      ?.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )
+      ?.focus();
+  }, [open, focusFirst]);
 
   useEffect(() => {
     if (!open) return;
@@ -96,6 +112,7 @@ export function Popover({
       ref={panelRef}
       role="dialog"
       aria-label={ariaLabel}
+      tabIndex={-1}
       className={cn('fixed rounded-xl p-3', className)}
       style={{
         top: `${coords.top}px`,

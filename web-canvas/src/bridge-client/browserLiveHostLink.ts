@@ -589,13 +589,24 @@ export class BrowserLiveHostLink implements HostLink {
         );
         return;
 
-      case 'notebook.createBlock':
+      case 'notebook.createBlock': {
+        // A block typed while the lecture is recording or paused still belongs to
+        // the moment in the audio, so keep stamping until capture actually ends.
+        const captureState = this.sessionController.getCaptureState();
+        const isRecordingLecture =
+          this.sessionController.getRecordingLectureId() === frame.payload.lectureId &&
+          (captureState === 'RECORDING' || captureState === 'PAUSED');
+        const elapsedMs = this.sessionController.getCaptureSnapshot().elapsedMs;
         this.emitBlockMutationResult(
           frame.intentId,
           frame.payload.lectureId,
-          this.store.applyUserCreateBlock(frame.payload),
+          this.store.applyUserCreateBlock({
+            ...frame.payload,
+            ...(isRecordingLecture ? { audioStartMs: elapsedMs, audioEndMs: elapsedMs } : {}),
+          }),
         );
         return;
+      }
 
       case 'notebook.deleteBlock':
         this.emitBlockMutationResult(
