@@ -143,6 +143,9 @@ function renderDockCaptureControls({
     const continueWeightClass = isInterrupted ? 'font-semibold' : 'font-medium';
     const recordWeightClass = isInterrupted ? 'font-medium' : 'font-semibold';
     return (
+      // `min-w-0` plus a non-shrinking icon and a truncating label keeps both
+      // targets at the 44px touch minimum on a 360px dock; the old `flex-1` pair
+      // squeezed them to ~86px and cut the words.
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <button
           type="button"
@@ -153,7 +156,10 @@ function renderDockCaptureControls({
           style={isInterrupted ? PRIMARY_ACTION_STYLE : SUBTLE_ACTION_STYLE}
         >
           <Icon name={isInterrupted ? 'play' : 'mic'} size={14} className="shrink-0" />
-          <span className="min-w-0 truncate">Continue</span>
+          {/* Below 400px five dock controls leave ~86px per capture button, which cut
+              "Continue" to "Contin...". The icon plus `aria-label` carries the meaning
+              at that width, matching how the Ask button already drops its label. */}
+          <span className="hidden min-w-0 truncate min-[400px]:inline">Continue</span>
         </button>
         <button
           type="button"
@@ -164,7 +170,7 @@ function renderDockCaptureControls({
           style={isInterrupted ? SUBTLE_ACTION_STYLE : PRIMARY_ACTION_STYLE}
         >
           <Icon name="play" size={14} className="shrink-0" />
-          <span className="min-w-0 truncate">Record</span>
+          <span className="hidden min-w-0 truncate min-[400px]:inline">Record</span>
         </button>
       </div>
     );

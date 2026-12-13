@@ -927,7 +927,9 @@ export class BrowserLiveHostLink implements HostLink {
     // Persist the verbatim line against the recording offset so it survives a
     // reload and can be tapped to replay that exact moment. `lineId` is what
     // makes a re-sent caption rewrite its line instead of adding a near-copy.
-    if (targetLectureId) {
+    // Gating on RECORDING keeps off-mic chatter during PAUSED from being stored
+    // as if it belonged to the note.
+    if (targetLectureId && this.sessionController.getCaptureState() === 'RECORDING') {
       this.store.appendTranscriptSegment(targetLectureId, {
         startMs: parsed.timestampMs,
         endMs: parsed.timestampMs,

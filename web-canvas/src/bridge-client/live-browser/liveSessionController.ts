@@ -1603,6 +1603,9 @@ export class LiveSessionController {
       const lockedBlocks = previousBlocks.filter((b) => b.status === 'user_locked');
       this.store.setBlocks(lectureId, lockedBlocks);
       // A rebuild re-hears the whole recording, so it replaces the saved speech too.
+      // Keep a copy: a rebuild that produces no committed ops rolls both back, and
+      // clearing without restoring would lose the transcript the note already had.
+      const previousTranscript = this.store.getTranscriptSegments(lectureId).map((s) => ({ ...s }));
       this.store.clearTranscriptSegments(lectureId);
       this.delegate.onNotebookReset(null);
 
@@ -1693,6 +1696,12 @@ export class LiveSessionController {
             this.store.getBlocks(lectureId),
           );
           this.store.setBlocks(lectureId, merged);
+          // Restore the transcript as well, otherwise a failed rebuild returns the
+          // note to its old blocks with no speech history at all.
+          this.store.clearTranscriptSegments(lectureId);
+          for (const segment of previousTranscript) {
+            this.store.appendTranscriptSegment(lectureId, segment);
+          }
           this.delegate.onNotebookReset(null);
         }
         return {

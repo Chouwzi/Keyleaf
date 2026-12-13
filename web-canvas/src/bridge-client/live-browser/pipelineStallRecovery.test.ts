@@ -1898,6 +1898,12 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
       makeBlock(hl.id, 'b_locked_edit', 'a1', 'user_locked', 'Old locked text', 2),
       makeBlock(hl.id, 'b_locked_del', 'a2', 'user_locked', 'User will delete me', 3),
     ]);
+    // Pre-existing speech history, which a failed rebuild must not swallow.
+    hostStore.appendTranscriptSegment(hl.id, {
+      startMs: 0, endMs: 1000, text: 'Pre-rebuild transcript line', source: 'live_audio',
+    });
+    const seededTranscript = hostStore.getTranscriptSegments(hl.id).map((s) => ({ ...s }));
+    expect(seededTranscript).toHaveLength(1);
     await seedAudioForLecture(hl.id);
 
     const chunk1Started = makeDeferred<void>();
@@ -1962,6 +1968,10 @@ describe('7. Differential review hardening — rollback merge, concurrency locks
     expect(
       finalHostBlocks.some((b) => b.contentMd === 'Brand new user block mid-rebuild'),
     ).toBe(true);
+    // The rebuild cleared the saved transcript up front; a zero-committed-ops
+    // rollback has to put the pre-rebuild speech back or the note keeps its old
+    // blocks with no history at all.
+    expect(hostStore.getTranscriptSegments(hl.id)).toEqual(seededTranscript);
     runtime.dispose();
 
     // Adapter parity

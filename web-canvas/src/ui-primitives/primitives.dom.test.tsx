@@ -321,6 +321,38 @@ describe('ui-primitives', () => {
     expect(radios[1]?.getAttribute('aria-checked')).toBe('true');
   });
 
+  it('SegmentedControl moves DOM focus with arrow selection and roves the tabindex', () => {
+    function SegHarness() {
+      const [mode, setMode] = useState<'read' | 'edit'>('read');
+      return (
+        <SegmentedControl
+          ariaLabel="View mode"
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: 'read', label: 'Read' },
+            { value: 'edit', label: 'Edit' },
+          ]}
+        />
+      );
+    }
+
+    const el = mount(<SegHarness />);
+    const radios = el.querySelectorAll('button[role="radio"]');
+    // Roving tabindex: only the checked item is tabbable.
+    expect((radios[0] as HTMLButtonElement).tabIndex).toBe(0);
+    expect((radios[1] as HTMLButtonElement).tabIndex).toBe(-1);
+
+    act(() => {
+      (radios[0] as HTMLButtonElement).dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
+      );
+    });
+    expect(document.activeElement).toBe(radios[1]);
+    expect((radios[1] as HTMLButtonElement).tabIndex).toBe(0);
+    expect((radios[0] as HTMLButtonElement).tabIndex).toBe(-1);
+  });
+
   it('CustomDialog traps Tab, closes on Escape, and CustomAlertDialog defaults focus to safe Cancel button', () => {
     function DialogHarness() {
       const [openDialog, setOpenDialog] = useState(false);
