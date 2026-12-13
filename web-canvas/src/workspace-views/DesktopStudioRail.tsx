@@ -29,6 +29,7 @@ import {
   SegmentedControl,
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
+import { FullTranscriptPanel } from './FullTranscriptPanel';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { usePrivateNotes } from './NotePrivacyControls';
 import { formatLectureShortMeta } from './TopCourseStrip';
@@ -77,7 +78,7 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   return items;
 }
 
-export type StudioInspectorView = 'outline' | 'ask';
+export type StudioInspectorView = 'outline' | 'ask' | 'transcript';
 
 export type DesktopStudioRailProps = Readonly<{
   theme: AppTheme;
@@ -119,6 +120,9 @@ export type DesktopStudioRailProps = Readonly<{
   onUndoQaEdit?: (lectureId: string, actionId: string) => boolean;
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  onSeekAudio?: (lectureId: string, positionMs: number) => void;
+  /** Verbatim line to highlight in the transcript view (e.g. a search result). */
+  highlightTranscriptLineId?: string | null;
 }>;
 
 type StudioVoiceMonitorProps = Readonly<{
@@ -1111,6 +1115,8 @@ export function DesktopStudioRail({
   onUndoQaEdit,
   onClearQa,
   onSelectCitation,
+  onSeekAudio,
+  highlightTranscriptLineId = null,
 }: DesktopStudioRailProps) {
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
@@ -1219,6 +1225,11 @@ export function DesktopStudioRail({
               label: 'Ask AI',
               ariaLabel: 'Ask',
             },
+            {
+              value: 'transcript',
+              label: 'Transcript',
+              ariaLabel: 'Transcript',
+            },
           ]}
         />
 
@@ -1231,7 +1242,7 @@ export function DesktopStudioRail({
           >
             {renderOutlineTabPanel(outlineItems, highlightedBlockId, onSelectHeading)}
           </div>
-        ) : (
+        ) : studioTab === 'ask' ? (
           <div
             id="inspector-panel-ask"
             role="tabpanel"
@@ -1250,6 +1261,20 @@ export function DesktopStudioRail({
               queuedQuestion,
               onQueuedQuestionConsumed,
             })}
+          </div>
+        ) : (
+          <div
+            id="inspector-panel-transcript"
+            role="tabpanel"
+            aria-labelledby="inspector-tab-transcript"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <FullTranscriptPanel
+              lectureId={activeLecture?.id ?? null}
+              isCapturing={isCapturing}
+              onSeekAudio={onSeekAudio ?? (() => {})}
+              highlightLineId={highlightTranscriptLineId}
+            />
           </div>
         )}
       </section>

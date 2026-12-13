@@ -317,6 +317,56 @@ describe('GlobalSearchModal', () => {
     expect(onClose).toHaveBeenCalledTimes(3);
   });
 
+  it('groups verbatim transcript lines under Transcripts with their timestamp and passes the hit through unchanged', () => {
+    const onSelectHit = vi.fn();
+    const transcriptHit: SearchHit = {
+      blockId: 'transcript:trn_lec_avl_3',
+      lectureId: 'lec_avl',
+      courseId: 'c_cs301',
+      lectureTitle: 'Balanced Search Trees & Shortest Paths',
+      courseTitle: 'Data Structures & Algorithms',
+      blockType: 'audio_bookmark',
+      snippet: 'Cô Lan: Suất điện động tỷ lệ với tốc độ biến thiên từ thông.',
+      audioStartMs: 425_000,
+      rank: 1,
+    };
+
+    mount(
+      <GlobalSearchModal
+        open
+        isCompact={false}
+        theme="light"
+        courses={SAMPLE_COURSES}
+        lectures={SAMPLE_LECTURES}
+        activeBlocks={[]}
+        searchQuery="suat dien dong"
+        searchHits={[transcriptHit]}
+        supportsLectureQa
+        onClose={vi.fn()}
+        onSearchChange={vi.fn()}
+        onSelectHit={onSelectHit}
+        onSelectCourse={vi.fn()}
+        onAskAiWithQuery={vi.fn()}
+        onToggleTheme={vi.fn()}
+      />,
+    );
+
+    const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    const transcriptSection = dialog.querySelector(
+      'section[aria-label="Audio Transcripts and Saved Moments"]',
+    );
+    expect(transcriptSection).not.toBeNull();
+    expect(transcriptSection!.textContent).toContain('07:05');
+    expect(transcriptSection!.textContent).toContain('Suất điện động');
+    expect(dialog.querySelector('section[aria-label="Lecture Notes"]')).toBeNull();
+
+    const row = transcriptSection!.querySelector('button[data-selected], button') as HTMLButtonElement;
+    act(() => {
+      row.click();
+    });
+    expect(onSelectHit).toHaveBeenCalledWith(transcriptHit);
+  });
+
   it('supports mobile full-screen search, diacritic-insensitive highlighting, course selection, clear query, and zero-results state', () => {
     const onClose = vi.fn();
     const onSearchChange = vi.fn();

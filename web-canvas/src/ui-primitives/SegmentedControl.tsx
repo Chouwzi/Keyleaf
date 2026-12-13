@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from 'react';
+import { useRef, type KeyboardEvent } from 'react';
 import { cn } from './cn';
 
 export interface SegmentedOption<T extends string> {
@@ -48,6 +48,7 @@ export function SegmentedControl<T extends string>({
   className,
 }: SegmentedControlProps<T>) {
   const isFullWidth = fullWidth || Boolean(className?.includes('w-full'));
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
     if (options.length === 0) return;
     let nextIndex: number | null = null;
@@ -55,12 +56,20 @@ export function SegmentedControl<T extends string>({
       nextIndex = (currentIndex + 1) % options.length;
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
       nextIndex = (currentIndex - 1 + options.length) % options.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = options.length - 1;
     }
     if (nextIndex !== null) {
       event.preventDefault();
       const target = options[nextIndex];
       if (target) {
         onChange(target.value);
+        // An ARIA radiogroup must move DOM focus with the selection. Without this
+        // the next Tab press fell back to the document start, so switching the
+        // Studio tab with the keyboard threw the reader out of the panel.
+        itemRefs.current[nextIndex]?.focus();
       }
     }
   };
@@ -91,6 +100,12 @@ export function SegmentedControl<T extends string>({
             role="radio"
             aria-checked={active}
             aria-label={opt.ariaLabel}
+            // Roving tabindex: only the checked item is in the tab order, so Tab
+            // enters the group once and the arrow keys move inside it.
+            tabIndex={active ? 0 : -1}
+            ref={(node) => {
+              itemRefs.current[idx] = node;
+            }}
             onClick={() => onChange(opt.value)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
             className={cn(

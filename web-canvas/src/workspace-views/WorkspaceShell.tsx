@@ -16,6 +16,7 @@ import {
   useOptionalHostRuntime,
   usePlaybackFacet,
   useVaultFacet,
+  transcriptSegmentIdFromHit,
   type AiServiceMode,
   type AppSettings,
   type AppTheme,
@@ -58,6 +59,7 @@ import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
 import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
+import { FullTranscriptPanel } from './FullTranscriptPanel';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
@@ -288,6 +290,8 @@ function WorkspaceShellInner() {
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
   const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
   const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
+  const [highlightedTranscriptLineId, setHighlightedTranscriptLineId] = useState<string | null>(null);
+  const [transcriptDialogOpen, setTranscriptDialogOpen] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
   const [dismissedInterruptedIds, setDismissedInterruptedIds] = useState<ReadonlySet<string>>(
@@ -1299,11 +1303,34 @@ function WorkspaceShellInner() {
       setEditorMode('live');
       setActiveView('lecture');
       void doc.selectLecture(hit.lectureId);
+      // Verbatim transcript hits carry a marker id rather than a real note block.
+      const transcriptLineId = transcriptSegmentIdFromHit(hit.blockId);
+      if (transcriptLineId) {
+        setHighlightedTranscriptLineId(transcriptLineId);
+        if (isWide) {
+          setStudioExternalTab('transcript');
+        } else {
+          setTranscriptDialogOpen(true);
+        }
+        if (capture.state.captureState === 'IDLE' && typeof hit.audioStartMs === 'number') {
+          void playback.seek(hit.lectureId, hit.audioStartMs);
+        }
+        return;
+      }
+      setHighlightedTranscriptLineId(null);
       if (hit.blockId) {
         handleSelectHeading(hit.blockId);
       }
+      // Saved audio moments jump straight back to the audio they were saved from.
+      if (
+        hit.blockType === 'audio_bookmark' &&
+        typeof hit.audioStartMs === 'number' &&
+        capture.state.captureState === 'IDLE'
+      ) {
+        void playback.seek(hit.lectureId, hit.audioStartMs);
+      }
     },
-    [doc, handleSelectHeading],
+    [capture.state.captureState, doc, handleSelectHeading, isWide, playback],
   );
 
   const handleSelectCitation = useCallback(
@@ -2093,6 +2120,7 @@ function WorkspaceShellInner() {
                   supportsLectureQa={supportsLectureQa}
                   captureBusy={captureBusy}
                   onOpenOutline={() => setSidebarOpen(true)}
+                  onOpenTranscript={() => setTranscriptDialogOpen(true)}
                   onOpenAsk={() => {
                     if (activeLecture) {
                       setAskDialogOpen(true);
@@ -2160,6 +2188,12 @@ function WorkspaceShellInner() {
                 }
                 onPolishLecture={supportsLectureQa ? handlePolishLecture : undefined}
                 onRebuildFromAudio={supportsLectureQa ? handleRebuildFromAudio : undefined}
+                onSeekAudio={(lectureId, ms) => {
+                  if (capture.state.captureState === 'IDLE') {
+                    void playback.seek(lectureId, ms);
+                  }
+                }}
+                highlightTranscriptLineId={highlightedTranscriptLineId}
                 studioPreferences={preferences}
                 onSaveStudioPreferences={savePreferences}
                 refinementStatus={displayRefinement}
@@ -2220,6 +2254,28 @@ function WorkspaceShellInner() {
             queuedQuestion={queuedQuestion}
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
+          />
+        ) : null}
+      </CustomDialog>
+
+      <CustomDialog
+        open={transcriptDialogOpen && !isWide && activeView === 'lecture' && activeLecture !== null}
+        onClose={() => setTranscriptDialogOpen(false)}
+        title="Full transcript"
+        description="Tap any line to jump to that moment in the recording."
+        maxWidthClass="max-w-[560px]"
+      >
+        {activeLecture ? (
+          <FullTranscriptPanel
+            lectureId={activeLecture.id}
+            isCapturing={isCapturing}
+            onSeekAudio={(lectureId, ms) => {
+              if (capture.state.captureState === 'IDLE') {
+                void playback.seek(lectureId, ms);
+              }
+            }}
+            highlightLineId={highlightedTranscriptLineId}
+            className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.6)]"
           />
         ) : null}
       </CustomDialog>

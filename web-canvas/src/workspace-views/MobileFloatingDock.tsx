@@ -18,6 +18,7 @@ export type MobileFloatingDockProps = Readonly<{
   captureBusy?: boolean;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
+  onOpenTranscript?: () => void;
   onStartLecture: (courseId: string) => void;
   onPauseLecture: (lectureId: string) => void;
   onResumeLecture: (lectureId: string) => void;
@@ -142,6 +143,9 @@ function renderDockCaptureControls({
     const continueWeightClass = isInterrupted ? 'font-semibold' : 'font-medium';
     const recordWeightClass = isInterrupted ? 'font-medium' : 'font-semibold';
     return (
+      // `min-w-0` plus a non-shrinking icon and a truncating label keeps both
+      // targets at the 44px touch minimum on a 360px dock; the old `flex-1` pair
+      // squeezed them to ~86px and cut the words.
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <button
           type="button"
@@ -152,7 +156,10 @@ function renderDockCaptureControls({
           style={isInterrupted ? PRIMARY_ACTION_STYLE : SUBTLE_ACTION_STYLE}
         >
           <Icon name={isInterrupted ? 'play' : 'mic'} size={14} className="shrink-0" />
-          <span className="min-w-0 truncate">Continue</span>
+          {/* Below 400px five dock controls leave ~86px per capture button, which cut
+              "Continue" to "Contin...". The icon plus `aria-label` carries the meaning
+              at that width, matching how the Ask button already drops its label. */}
+          <span className="hidden min-w-0 truncate min-[400px]:inline">Continue</span>
         </button>
         <button
           type="button"
@@ -163,7 +170,7 @@ function renderDockCaptureControls({
           style={isInterrupted ? SUBTLE_ACTION_STYLE : PRIMARY_ACTION_STYLE}
         >
           <Icon name="play" size={14} className="shrink-0" />
-          <span className="min-w-0 truncate">Record</span>
+          <span className="hidden min-w-0 truncate min-[400px]:inline">Record</span>
         </button>
       </div>
     );
@@ -193,6 +200,7 @@ export function MobileFloatingDock({
   captureBusy = false,
   onOpenOutline,
   onOpenAsk,
+  onOpenTranscript,
   onStartLecture,
   onPauseLecture,
   onResumeLecture,
@@ -244,6 +252,18 @@ export function MobileFloatingDock({
           >
             <Icon name="sparkles" size={15} className="shrink-0" />
             <span className="hidden min-[420px]:inline">Ask</span>
+          </button>
+        ) : null}
+
+        {onOpenTranscript && activeLecture ? (
+          <button
+            type="button"
+            aria-label="Full transcript"
+            onClick={onOpenTranscript}
+            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Icon name="file-text" size={18} />
           </button>
         ) : null}
 

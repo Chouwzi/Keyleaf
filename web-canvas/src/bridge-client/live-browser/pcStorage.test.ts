@@ -144,7 +144,7 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     expect(afterAppend[4]!.sortKey > afterAppend[3]!.sortKey).toBe(true);
     expect(FractionalIndex.isValidKey(afterAppend[4]!.sortKey)).toBe(true);
 
-    // Persisted JSON has schemaVersion: 2 and ZERO legacy secrets
+    // Persisted JSON is stamped with the current schema version and ZERO legacy secrets
     const rawPersisted = local.getItem(PC_NOTEBOOK_STORAGE_KEY) ?? '';
     expect(rawPersisted).not.toContain('sk-legacy-leak');
     expect(rawPersisted).not.toContain('cf-legacy-secret');
@@ -153,7 +153,7 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
       settings?: Record<string, unknown>;
     };
     expect(persistedJson.schemaVersion).toBe(PC_NOTEBOOK_SCHEMA_VERSION);
-    expect(persistedJson.schemaVersion).toBe(2);
+    expect(persistedJson.schemaVersion).toBeGreaterThanOrEqual(2);
     expect(persistedJson.settings).not.toHaveProperty('apiKey');
     expect(persistedJson.settings).not.toHaveProperty('cfAccessClientSecret');
 
@@ -167,6 +167,43 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     expect(reloaded.getBlocks('lec_1').map((b) => b.sortKey)).toEqual(
       afterAppend.map((b) => b.sortKey),
     );
+  });
+
+  it('round-trips verbatim transcript lines through localStorage so a page reload keeps them', () => {
+    const local = makeMemoryStorage();
+    const session = makeMemoryStorage();
+
+    const first = new PcNotebookStore({ storage: local, secretStorage: session, isDevOrTest: false });
+    const course = first.saveCourse({ title: 'Giải tích 1', colorHex: '#2563EB' });
+    const lecture = first.createLecture(course.id, 'Tuần 1: Giới hạn');
+    first.appendTranscriptSegment(lecture.id, {
+      startMs: 9_000,
+      endMs: 14_000,
+      text: 'Giới hạn của hàm số tại một điểm.',
+      source: 'live_audio',
+    });
+    first.appendTranscriptSegment(lecture.id, {
+      startMs: 31_000,
+      endMs: 35_000,
+      speaker: 'Thầy Hùng',
+      text: 'Định nghĩa epsilon-delta rất quan trọng.',
+      source: 'meet_caption',
+    });
+
+    const raw = local.getItem(PC_NOTEBOOK_STORAGE_KEY) ?? '';
+    expect(raw).toContain('Giới hạn của hàm số tại một điểm.');
+
+    // Fresh store instance == page reload
+    const second = new PcNotebookStore({ storage: local, secretStorage: session, isDevOrTest: false });
+    const restored = second.getTranscriptSegments(lecture.id);
+    expect(restored).toHaveLength(2);
+    expect(restored[0]).toMatchObject({ startMs: 9_000, endMs: 14_000, speaker: null });
+    expect(restored[1]).toMatchObject({ startMs: 31_000, speaker: 'Thầy Hùng' });
+    expect(restored[1]!.text).toBe('Định nghĩa epsilon-delta rất quan trọng.');
+
+    // Search after reload still finds the spoken line without diacritics
+    const hits = second.search('dinh nghia epsilon-delta');
+    expect(hits.some((hit) => hit.audioStartMs === 31_000)).toBe(true);
   });
 
   it('keeps apiKey and cfAccessClientSecret out of localStorage and clears them in a fresh session', () => {

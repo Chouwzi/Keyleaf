@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { isTranscriptSearchBlockId } from '../bridge-client';
 import type {
   AppTheme,
   Course,
@@ -272,7 +273,8 @@ export function GlobalSearchModal({
     if (trimmedQuery.length > 0) {
       for (const hit of publicHits) {
         const course = courseById.get(hit.courseId);
-        const isTranscript = hit.blockType === 'audio_bookmark';
+        const isTranscript =
+          isTranscriptSearchBlockId(hit.blockId) || hit.blockType === 'audio_bookmark';
         const key = `${isTranscript ? 'tr' : 'note'}:${hit.lectureId}:${hit.blockId || hit.audioStartMs}`;
         if (seenBlockKeys.has(key)) continue;
         seenBlockKeys.add(key);

@@ -385,6 +385,17 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
     expect(captionFrames[2]?.kind === 'caption' && captionFrames[2].payload.speaker).toBe('Student An');
     expect(ai.completeAudioChunk).toHaveBeenCalledTimes(0);
 
+    // Meeting speech heard while RECORDING is also saved verbatim with speaker labels
+    const recordedTranscript = runtime.getTranscriptLines(lectureId);
+    expect(recordedTranscript.map((line) => line.text)).toEqual([
+      'Learning rate alpha controls step size.',
+      'Does momentum reduce oscillation?',
+    ]);
+    expect(recordedTranscript[0]).toMatchObject({
+      speaker: 'Prof. Minh',
+      source: 'meet_caption',
+    });
+
     // 5. While PAUSED: caption emits TelemetryFrame, MUST NOT attach context hint or call AI
     await runtime.submit('capture.pause', { lectureId });
     expect(runtime.read().capture.captureState).toBe('PAUSED');
