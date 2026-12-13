@@ -61,4 +61,18 @@ describe('slash menu placement', () => {
       { width: 390, height: 350, left: 90, top: 100 },
     )).toEqual({ left: 62, top: 12, maxHeight: 240, side: 'above' });
   });
+
+  it('leaves room for overlapping actions at the bottom of a compact editor', () => {
+    const top = 120;
+    const dockTop = 766;
+    const placement = placeSlashMenu(
+      { top: 650, bottom: 670, left: 20, right: 20 },
+      { top, left: 0, bottom: dockTop, contentTop: 160 },
+      { width: 256, height: 350 },
+      { width: 390, height: 844 },
+    );
+    expect(placement.side).toBe('above');
+    expect(placement.maxHeight).toBe(350);
+    expect(top + placement.top + placement.maxHeight).toBeLessThan(dockTop);
+  });
 });

@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useRef, useState, type CSSProperties, type ReactNode, type Ref } from 'react';
 import type {
   AudioStatusPayload,
   Course,
@@ -16,6 +16,7 @@ export type MobileFloatingDockProps = Readonly<{
   exportResult: ExportResultPayload | null;
   supportsLectureQa: boolean;
   captureBusy?: boolean;
+  dockRef?: Ref<HTMLDivElement>;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
   onStartLecture: (courseId: string) => void;
@@ -191,6 +192,7 @@ export function MobileFloatingDock({
   exportResult,
   supportsLectureQa,
   captureBusy = false,
+  dockRef,
   onOpenOutline,
   onOpenAsk,
   onStartLecture,
@@ -216,7 +218,7 @@ export function MobileFloatingDock({
   const exportIconName = exportResult?.ok ? 'check' : 'export';
 
   return (
-    <div className="kl-floating-dock-shell pointer-events-none">
+    <div ref={dockRef} className="kl-floating-dock-shell pointer-events-none">
       <nav
         aria-label="Lecture quick actions"
         className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[420px] items-center justify-between gap-1.5 rounded-full p-1.5"

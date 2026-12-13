@@ -298,6 +298,7 @@ export function LivingEditor({
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
+  bottomOverlayRef,
   onAnchorRestored,
   onSeekAudio,
   onEditBlock,
@@ -536,6 +537,10 @@ export function LivingEditor({
         return;
       }
       const frameRect = frame.getBoundingClientRect();
+      const overlay = bottomOverlayRef?.current?.getBoundingClientRect();
+      const bottom = overlay && overlay.height > 0
+        ? Math.min(frameRect.bottom, overlay.top)
+        : frameRect.bottom;
       const contentTop = scrollContainerRef.current?.getBoundingClientRect().top;
       if (anchor.top === 0 && anchor.bottom === 0 && anchor.left === 0 && anchor.right === 0) {
         anchor = resolveSlashMenuAnchor(
@@ -555,7 +560,7 @@ export function LivingEditor({
       );
       const placement = placeSlashMenu(
         anchor,
-        { top: frameRect.top, left: frameRect.left, bottom: frameRect.bottom, contentTop },
+        { top: frameRect.top, left: frameRect.left, bottom, contentTop },
         { width: menuRect.width, height: naturalHeight },
         {
           width,
@@ -596,6 +601,7 @@ export function LivingEditor({
       : new ResizeObserver(schedulePlacement);
     resizeObserver?.observe(menu);
     resizeObserver?.observe(frame);
+    if (bottomOverlayRef?.current) resizeObserver?.observe(bottomOverlayRef.current);
     return () => {
       window.removeEventListener('resize', schedulePlacement);
       window.removeEventListener('scroll', schedulePlacement, true);
@@ -606,7 +612,7 @@ export function LivingEditor({
         cancelAnimationFrame(frameId);
       }
     };
-  }, [editor, slashMenuOpen]);
+  }, [editor, slashMenuOpen, bottomOverlayRef]);
 
   // Track active Vietnamese Telex/VNI IME composition window and flush deferred AI patches right after compositionend
   useEffect(() => {

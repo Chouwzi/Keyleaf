@@ -308,6 +308,7 @@ function WorkspaceShellInner() {
   }>({ lectureId: null, hasBlocks: false });
 
   const shellRootRef = useRef<HTMLDivElement | null>(null);
+  const mobileDockRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deepLinkAppliedRef = useRef<boolean>(false);
@@ -2065,6 +2066,7 @@ function WorkspaceShellInner() {
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
+                        bottomOverlayRef={mobileDockRef}
                         onAnchorRestored={handleAnchorRestored}
                         onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
                         onEditBlock={(input) => void doc.editBlock(input)}
@@ -2108,6 +2110,7 @@ function WorkspaceShellInner() {
 
               {isCompact && (activeLecture !== null || activeCourse !== null) ? (
                 <MobileFloatingDock
+                  dockRef={mobileDockRef}
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
                   audioStatus={dockAudioStatus}
