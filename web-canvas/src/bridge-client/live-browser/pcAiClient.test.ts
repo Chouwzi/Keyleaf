@@ -2712,5 +2712,222 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       expect(contentTexts.every((t) => !t.includes('<thi') && !t.includes('<TH'))).toBe(true);
       expect(contentTexts.at(-1)).toBe('Visible answer');
     });
+
+    it('classifies HTTP 400 Google invalid API key and invalid model payloads instead of generic unexpected response', () => {
+      const googleInvalidKey = classifyHttpErrorPayload(
+        400,
+        JSON.stringify([
+          {
+            error: {
+              code: 400,
+              message: 'Please pass a valid API key',
+              status: 'INVALID_ARGUMENT',
+            },
+          },
+        ]),
+      );
+      expect(googleInvalidKey.kind).toBe('auth');
+      expect(googleInvalidKey.retryable).toBe(false);
+      expect(googleInvalidKey.message).toBe('Invalid access key.');
+
+      const googleErrorInfoKey = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'API key not valid. Please pass a valid API key.',
+            status: 'INVALID_ARGUMENT',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                reason: 'API_KEY_INVALID',
+              },
+            ],
+          },
+        }),
+      );
+      expect(googleErrorInfoKey.kind).toBe('auth');
+      expect(googleErrorInfoKey.message).toBe('Invalid access key.');
+
+      const openAiCodeAuth = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({ error: { code: 'invalid_api_key', message: 'Bad key' } }),
+      );
+      expect(openAiCodeAuth.kind).toBe('auth');
+      expect(openAiCodeAuth.message).toBe('Invalid access key.');
+
+      const openRouterInvalidModel = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: { message: 'gemini-flash-lite-lastest is not a valid model ID' },
+        }),
+      );
+      expect(openRouterInvalidModel.kind).toBe('not_found');
+      expect(openRouterInvalidModel.retryable).toBe(false);
+      expect(openRouterInvalidModel.message).toBe('Selected note mode was not found on the server.');
+
+      const openAiCodeModelMissing = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: { code: 'model_not_found', message: 'The requested model does not exist' },
+        }),
+      );
+      expect(openAiCodeModelMissing.kind).toBe('not_found');
+      expect(openAiCodeModelMissing.message).toBe('Selected note mode was not found on the server.');
+
+      // Generic 400 without auth/model-not-found signals stays bad_request
+      const missingModelParam = classifyHttpErrorPayload(
+        400,
+        JSON.stringify([{ error: { code: 400, message: 'model is not specified', status: 'INVALID_ARGUMENT' } }]),
+      );
+      expect(missingModelParam.kind).toBe('bad_request');
+      expect(missingModelParam.message).toBe('Server returned an unexpected response.');
+    });
+
+    it('classifies HTTP 400 model-not-found payloads whose model name carries dots or a models/ prefix', () => {
+      const cases: Array<[string, string]> = [
+        ['model gemini-2.5-flash does not exist', 'The model gemini-2.5-flash does not exist'],
+        ['model_versioned', 'model gpt-4.1 was not found'],
+        ['model_ollama_tag', 'model llama3.2:latest not found'],
+        ['models_prefix', 'models/gemini-2.5-flash is not found'],
+        ['model_rpc_not_found', 'The model `gemini-3-pro` does not exist or you do not have access to it.'],
+      ];
+      for (const [label, message] of cases) {
+        const err = classifyHttpErrorPayload(400, JSON.stringify({ error: { message } }));
+        expect(err.kind, label).toBe('not_found');
+        expect(err.retryable, label).toBe(false);
+        expect(err.message, label).toBe('Selected note mode was not found on the server.');
+      }
+
+      // A bare `model_not_found` code with no prose is still resolved through the code table.
+      const codeOnly = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: { code: 'model_not_found', message: 'Bad Request', status: 'INVALID_ARGUMENT' },
+        }),
+      );
+      expect(codeOnly.kind).toBe('not_found');
+
+      // Sentence boundary is respected: the failure phrase must describe the model, not a later clause.
+      const unrelated = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({ error: { message: 'The model is fine. Not found elsewhere.' } }),
+      );
+      expect(unrelated.kind).toBe('bad_request');
+    });
+
+    it('maps every Google API_KEY_*_BLOCKED reason on HTTP 400 to a permission error, not a generic 400', () => {
+      for (const reason of [
+        'API_KEY_HTTP_REFERRER_BLOCKED',
+        'API_KEY_IP_ADDRESS_BLOCKED',
+        'API_KEY_SERVICE_BLOCKED',
+        'API_KEY_ANDROID_APP_BLOCKED',
+        'API_KEY_IOS_APP_BLOCKED',
+      ]) {
+        const err = classifyHttpErrorPayload(
+          400,
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'Requests from this API key are blocked.',
+              status: 'PERMISSION_DENIED',
+              details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }],
+            },
+          }),
+        );
+        expect(err.kind, reason).toBe('auth');
+        expect(err.status, reason).toBe(400);
+        expect(err.retryable, reason).toBe(false);
+        expect(err.message, reason).toBe('Access denied. Check your access key.');
+      }
+    });
+
+    it('strips reasoning_effort and retries when Google returns "Thinking is not enabled for this model"', async () => {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fakeFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(parsed);
+        if (parsed.reasoning_effort !== undefined) {
+          return new Response(
+            JSON.stringify([
+              {
+                error: {
+                  code: 400,
+                  message: 'Thinking is not enabled for this model',
+                  status: 'INVALID_ARGUMENT',
+                },
+              },
+            ]),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: fakeFetch });
+      const health = await client.testConnection({
+        ...GOOGLE_SETTINGS,
+        liveModel: 'gemini-3.5-transcribe',
+      });
+      expect(health.ok).toBe(true);
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[0]?.reasoning_effort).toBe('low');
+      expect(sentBodies[1]?.reasoning_effort).toBeUndefined();
+    });
+
+    it('classifies auth and model-not-found 400s on the streaming note path too', async () => {
+      const streamingCases: Array<[string, Record<string, unknown>, string, string]> = [
+        [
+          'blocked key -> permission error',
+          {
+            error: {
+              code: 400,
+              message: 'Requests from this API key are blocked.',
+              status: 'PERMISSION_DENIED',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'API_KEY_SERVICE_BLOCKED',
+                },
+              ],
+            },
+          },
+          'auth',
+          'Access denied. Check your access key.',
+        ],
+        [
+          'invalid key -> auth error',
+          { error: { code: 400, message: 'API key not valid. Please pass a valid API key.' } },
+          'auth',
+          'Invalid access key.',
+        ],
+        [
+          'dotted model name -> not found',
+          { error: { message: 'The model gemini-2.5-flash does not exist' } },
+          'not_found',
+          'Selected note mode was not found on the server.',
+        ],
+      ];
+
+      for (const [label, payload, kind, message] of streamingCases) {
+        const fakeFetch = vi.fn(
+          async () =>
+            new Response(JSON.stringify(payload), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        ) as unknown as typeof fetch;
+        const client = new PcAiClient({ fetchImpl: fakeFetch });
+        await expect(client.completeAudioChunk(GOOGLE_SETTINGS, 'sys', 'ctx', SAMPLE_WAV), label).rejects.toMatchObject({
+          kind,
+          message,
+        });
+        // These payloads carry no capability-rejection words, so no fallback round trip is needed.
+        expect(fakeFetch, label).toHaveBeenCalledTimes(1);
+      }
+    });
   });
 });
