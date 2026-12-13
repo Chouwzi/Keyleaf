@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NoteBlock } from '../bridge-client/types';
+import type { PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import { TableBlockNode } from './extensions/TableBlockNode';
 import { VisualBlockNode } from './extensions/VisualBlockNode';
@@ -65,6 +66,10 @@ async function renderAudioBookmark(
   bookmark: NoteBlock,
   onSeekAudio: (lectureId: string, positionMs: number) => void,
   activePlaybackMs: number | null = null,
+  telemetry?: {
+    observe?: (cb: (p: PlaybackTelemetryPayload) => void) => () => void;
+    getLatest?: () => PlaybackTelemetryPayload | null;
+  },
 ): Promise<HTMLElement> {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -82,12 +87,27 @@ async function renderAudioBookmark(
         activePlaybackMs={activePlaybackMs}
         highlightedBlockId={null}
         onSeekAudio={onSeekAudio}
+        observePlaybackTelemetry={telemetry?.observe}
+        getLatestPlaybackTelemetry={telemetry?.getLatest}
         onEditBlock={vi.fn()}
       />,
     );
     await Promise.resolve();
   });
   return container;
+}
+
+/** Flushes queued `requestAnimationFrame` callbacks deterministically (no timer-order races). */
+async function flushAnimationFrames(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve());
+    });
+  });
+}
+
+function makeTelemetry(positionMs: number, lectureId: string | null = 'lec_1'): PlaybackTelemetryPayload {
+  return { lectureId, positionMs, durationMs: 600_000, isPlaying: true, speed: 1 };
 }
 
 afterEach(() => {
@@ -139,15 +159,97 @@ describe('AudioBookmarkNode', () => {
     });
 
     await renderAudioBookmark(bookmark, vi.fn(), 45_000);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
+    await flushAnimationFrames();
 
     expect(
       container!
         .querySelector('[data-block-id="audio-bookmark-active-playback"]')
         ?.getAttribute('data-active-playback'),
     ).toBe('true');
+  });
+
+  it('keeps the highlight when playback telemetry advances before the first animation frame', async () => {
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-telemetry-race',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+    // Mirrors WorkspaceShell: `activePlaybackMs` stays null and positions arrive only through the
+    // telemetry subscription, so no React re-render happens and the pending rAF is never cancelled.
+    let latest = makeTelemetry(41_000);
+    let pushTelemetry: ((p: PlaybackTelemetryPayload) => void) | null = null;
+    await renderAudioBookmark(bookmark, vi.fn(), null, {
+      observe: (cb) => {
+        pushTelemetry = cb;
+        return () => {};
+      },
+      getLatest: () => latest,
+    });
+    const blockEl = container!.querySelector('[data-block-id="audio-bookmark-telemetry-race"]');
+
+    // A telemetry push newer than the one the effect captured must survive the frame callback.
+    latest = makeTelemetry(51_000);
+    await flushAnimationFrames();
+    expect(blockEl?.getAttribute('data-active-playback')).toBe('true');
+
+    // Once playback leaves the interval the subscription removes the highlight.
+    latest = makeTelemetry(60_000);
+    act(() => pushTelemetry?.(makeTelemetry(60_000)));
+    expect(blockEl?.hasAttribute('data-active-playback')).toBe(false);
+
+    // Re-entering the interval from the same push path restores it.
+    latest = makeTelemetry(44_000);
+    act(() => pushTelemetry?.(makeTelemetry(44_000)));
+    expect(blockEl?.getAttribute('data-active-playback')).toBe('true');
+  });
+
+  it('re-reads telemetry inside the deferred frame instead of replaying a stale snapshot', async () => {
+    const bookmark = makeBlock({
+      id: 'audio-bookmark-stale-snapshot',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip',
+      audioStartMs: 40_000,
+      audioEndMs: 52_000,
+    });
+    // Hold every frame callback so the effect's captured snapshot is still pending when telemetry
+    // moves. The effect captures 58_000 (outside the 40_000-52_000 clip); telemetry then pushes
+    // 44_000 (inside it) before the frame runs. Replaying the captured value would clear the
+    // attribute; re-reading telemetry keeps it.
+    const pendingFrames: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(globalThis, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        pendingFrames.push(cb);
+        return pendingFrames.length;
+      });
+
+    let latest = makeTelemetry(58_000);
+    let pushTelemetry: ((p: PlaybackTelemetryPayload) => void) | null = null;
+    try {
+      await renderAudioBookmark(bookmark, vi.fn(), null, {
+        observe: (cb) => {
+          pushTelemetry = cb;
+          return () => {};
+        },
+        getLatest: () => latest,
+      });
+      const blockEl = container!.querySelector('[data-block-id="audio-bookmark-stale-snapshot"]');
+      expect(blockEl?.hasAttribute('data-active-playback')).toBe(false);
+
+      latest = makeTelemetry(44_000);
+      act(() => pushTelemetry?.(makeTelemetry(44_000)));
+      expect(blockEl?.getAttribute('data-active-playback')).toBe('true');
+
+      // Now the deferred frame runs with the newer telemetry available.
+      await act(async () => {
+        for (const cb of pendingFrames.splice(0)) cb(0);
+      });
+      expect(blockEl?.getAttribute('data-active-playback')).toBe('true');
+    } finally {
+      rafSpy.mockRestore();
+    }
   });
 });
 

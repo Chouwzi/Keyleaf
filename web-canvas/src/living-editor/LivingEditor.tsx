@@ -1110,16 +1110,22 @@ export function LivingEditor({
 
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
-    const latestTel = getLatestPlaybackTelemetry?.();
-    const initialMs =
-      activePlaybackMs !== null
+    const resolveInitialMs = () => {
+      const latestTel = getLatestPlaybackTelemetry?.();
+      return activePlaybackMs !== null
         ? activePlaybackMs
         : latestTel && latestTel.lectureId !== null && latestTel.lectureId === lectureId
           ? latestTel.positionMs
           : null;
+    };
+    // Sync immediately: `observePlaybackTelemetry` pushes positions without a React re-render, so a
+    // position that arrives before the next frame would otherwise be overwritten by a stale
+    // `initialMs` captured at effect time, dropping the highlight for a frame or more.
+    syncDomHighlights(resolveInitialMs());
     const frame = requestAnimationFrame(() => {
       if (editor.isDestroyed) return;
-      syncDomHighlights(initialMs);
+      // Re-read telemetry inside the frame so the newest position wins over the effect-time snapshot.
+      syncDomHighlights(resolveInitialMs());
     });
     return () => cancelAnimationFrame(frame);
   }, [editor, blocks, activePlaybackMs, highlightedBlockId, lectureId, getLatestPlaybackTelemetry]);
