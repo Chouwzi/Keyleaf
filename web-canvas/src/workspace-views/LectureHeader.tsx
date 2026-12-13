@@ -15,6 +15,7 @@ import {
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
+import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
 
 export interface HeaderCaptureSummary {
   lectureId: string | null;
@@ -57,6 +58,7 @@ export type LectureHeaderProps = Readonly<{
   onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onClearExportResult: () => void;
+  onQuickMark?: (kind: QuickMarkKind) => void;
 }>;
 
 export function resolveSyncLabel(
@@ -440,6 +442,7 @@ export function LectureHeader({
   onToggleStarred,
   onChangeEditorMode,
   onClearExportResult,
+  onQuickMark,
 }: LectureHeaderProps) {
   useEffect(() => {
     if (exportResult === null) return;
@@ -576,6 +579,14 @@ export function LectureHeader({
           fallbackElapsedMs: audioStatus.elapsedMs,
           onChangeEditorMode,
         })}
+        {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (
+          <QuickMarkBar
+            onMark={onQuickMark}
+            placement="bottom"
+            align="end"
+            floating={false}
+          />
+        ) : null}
       </div>
     </header>
   );
