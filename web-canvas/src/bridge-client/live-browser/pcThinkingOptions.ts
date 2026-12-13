@@ -9,7 +9,7 @@ const VALID_MODES: ReadonlySet<string> = new Set([
 ]);
 
 export function resolveThinkingEffort(settings: AppSettings): string | null {
-  const mode = VALID_MODES.has(String(settings.thinkingEffortMode))
+  const mode = typeof settings.thinkingEffortMode === 'string' && VALID_MODES.has(settings.thinkingEffortMode)
     ? (settings.thinkingEffortMode as ThinkingEffortMode)
     : 'model-default';
   if (mode === 'model-default') return null;
@@ -27,7 +27,7 @@ export function withThinkingEffort(
 
   const isGeminiApi = (() => {
     try {
-      return new URL(settings.baseUrl).hostname === 'generativelanguage.googleapis.com';
+      return new URL(settings.baseUrl).hostname.replace(/\.$/, '') === 'generativelanguage.googleapis.com';
     } catch {
       return false;
     }
@@ -35,7 +35,7 @@ export function withThinkingEffort(
 
   if (!isGeminiApi) return { ...payload, reasoning_effort: level };
 
-  const model = String(payload.model ?? '').toLowerCase().replace(/^models\//, '');
+  const model = String(payload.model ?? '').trim().toLowerCase().replace(/^models\//, '');
   if (model.startsWith('gemini-2.5-')) {
     if (/^-?\d+$/.test(level)) {
       const budget = Number(level);
@@ -57,8 +57,9 @@ function withGeminiThinkingConfig(
   const currentThinking = isRecord(currentGoogle.thinking_config)
     ? currentGoogle.thinking_config
     : {};
+  const { reasoning_effort: _reasoningEffort, ...rest } = payload;
   return {
-    ...payload,
+    ...rest,
     extra_body: {
       ...currentExtraBody,
       google: {

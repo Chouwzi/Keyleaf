@@ -1198,6 +1198,10 @@ export class NotebookStore {
         cfg.consolidatorModel !== undefined ? cfg.consolidatorModel : base.consolidatorModel,
       cfAccessClientId:
         cfg.cfAccessClientId !== undefined ? cfg.cfAccessClientId : base.cfAccessClientId,
+      thinkingEffortMode:
+        cfg.thinkingEffortMode !== undefined ? cfg.thinkingEffortMode : base.thinkingEffortMode,
+      customThinkingEffort:
+        cfg.customThinkingEffort !== undefined ? cfg.customThinkingEffort : base.customThinkingEffort,
       apiKey,
       cfAccessClientSecret,
       hasApiKey: apiKey.trim().length > 0,

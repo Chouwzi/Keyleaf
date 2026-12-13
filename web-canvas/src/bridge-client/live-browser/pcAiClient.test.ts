@@ -2973,8 +2973,55 @@ describe('PcAiClient thinking options sent from the settings draft', () => {
     expect(
       JSON.parse(String(first?.[1]?.body)).extra_body.google.thinking_config.thinking_budget,
     ).toBe(-1);
+    expect(JSON.parse(String(first?.[1]?.body))).not.toHaveProperty('reasoning_effort');
     expect(JSON.parse(String(second?.[1]?.body))).not.toHaveProperty('extra_body');
     expect(JSON.parse(String(second?.[1]?.body))).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('removes Gemini thinking on HTTP 400 without reintroducing it on retry', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: { message: 'extra_body is unsupported' } }, 400))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }));
+    const client = new PcAiClient({ fetchImpl });
+    await expect(client.consolidateDrafts(thinkingSettings, 'summarize', '[]')).resolves.toMatchObject({ rawContent: '{"ok":true}' });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toHaveProperty('extra_body');
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))).not.toHaveProperty('extra_body');
+  });
+
+  it('keeps thinking disabled after a 422 retry followed by a format rejection', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: 'thinking_config unsupported' }, 422))
+      .mockResolvedValueOnce(jsonResponse({ error: 'response_format unsupported' }, 400))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }));
+    const client = new PcAiClient({ fetchImpl });
+    await expect(client.consolidateDrafts(thinkingSettings, 'summarize', '[]')).resolves.toMatchObject({ rawContent: '{"ok":true}' });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    for (const call of fetchImpl.mock.calls.slice(1)) {
+      expect(JSON.parse(String(call[1]?.body))).not.toHaveProperty('extra_body');
+    }
+  });
+
+  it('removes non-Google reasoning on HTTP 400', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: { message: 'reasoning_effort unsupported' } }, 400))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }));
+    const client = new PcAiClient({ fetchImpl });
+    await expect(client.consolidateDrafts({ ...thinkingSettings, baseUrl: 'https://example.com/v1' }, 'summarize', '[]'))
+      .resolves.toMatchObject({ rawContent: '{"ok":true}' });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('tries a changed custom effort after an earlier level was rejected', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: 'thinking_config unsupported' }, 422))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }));
+    const client = new PcAiClient({ fetchImpl });
+    await client.consolidateDrafts(thinkingSettings, 'summarize', '[]');
+    await client.consolidateDrafts({ ...thinkingSettings, customThinkingEffort: '1024' }, 'summarize', '[]');
+    expect(JSON.parse(String(fetchImpl.mock.calls[2]?.[1]?.body)).extra_body.google.thinking_config.thinking_budget).toBe(1024);
   });
 
   it('keeps the draft thinking level off quick connection checks', async () => {

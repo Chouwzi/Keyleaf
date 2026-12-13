@@ -214,9 +214,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
   });
 
-  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', { timeout: 15_000 }, () => {
+  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', { timeout: 15_000 }, async () => {
     vi.useFakeTimers();
-    const { el } = mountShell(true);
+    const { el, link } = mountShell(true);
 
     const searchInput = el.querySelector('#sidebar-search') as HTMLInputElement;
     act(() => {
@@ -266,8 +266,20 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       customOption.click();
     });
     expect(dialog.textContent).toContain('Custom thinking level');
+    const customThinkingInput = dialog.querySelector('#settings-custom-thinking-effort') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(customThinkingInput, 'xhigh');
+      customThinkingInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const saveButton = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Save') as HTMLButtonElement;
+    await act(async () => { saveButton.click(); });
+    expect(link.store.getInternalSettings()).toMatchObject({ thinkingEffortMode: 'custom', customThinkingEffort: 'xhigh' });
+    act(() => { settingsBtn.click(); });
+    expect((document.body.querySelector('#settings-custom-thinking-effort') as HTMLInputElement).value).toBe('xhigh');
+    const reopenedDialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
 
-    const privateBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+    const privateBtn = Array.from(reopenedDialog.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Private Access'),
     );
     expect(privateBtn?.getAttribute('aria-expanded')).toBe('false');
@@ -275,8 +287,8 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       privateBtn!.click();
     });
     expect(privateBtn?.getAttribute('aria-expanded')).toBe('true');
-    expect(dialog.textContent).toContain('Service ID');
-    expect(dialog.textContent).toContain('Service Secret');
+    expect(reopenedDialog.textContent).toContain('Service ID');
+    expect(reopenedDialog.textContent).toContain('Service Secret');
 
     // Plain error mapping
     expect(sanitizePlainError('HTTP 401 Unauthorized: invalid bearer token')).toBe(

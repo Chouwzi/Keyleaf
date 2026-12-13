@@ -999,7 +999,8 @@ function isEndpointConfig(v: unknown): v is EndpointConfig {
         v.thinkingEffortMode,
         new Set(['model-default', 'low', 'medium', 'high', 'custom']),
       )) &&
-    (v.customThinkingEffort === undefined || isString(v.customThinkingEffort))
+    (v.customThinkingEffort === undefined ||
+      (isString(v.customThinkingEffort) && v.customThinkingEffort.length <= MAX_CUSTOM_THINKING_EFFORT_LENGTH))
   );
 }
 
