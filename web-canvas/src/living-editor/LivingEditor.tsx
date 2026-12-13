@@ -49,19 +49,21 @@ type SlashMenuContext = Readonly<{
   emptyTriggerPos: number | null;
 }>;
 
-function resolveSlashMenuContext(doc: ProseMirrorNode, position: number): SlashMenuContext {
+export function resolveSlashMenuContext(doc: ProseMirrorNode, position: number): SlashMenuContext {
   const anchorPos = Math.max(0, Math.min(position, doc.content.size));
   const resolved = doc.resolve(anchorPos);
   const currentIndex = Math.min(resolved.index(0), Math.max(0, doc.childCount - 1));
   const currentNode = doc.childCount > 0 ? doc.child(currentIndex) : null;
   const currentId = currentNode?.attrs.blockId;
+  const isSplitCopy = currentId && currentIndex > 0 &&
+    doc.child(currentIndex - 1).attrs.blockId === currentId;
   let afterBlockId = currentId ? String(currentId) : null;
   for (let index = currentIndex - 1; !afterBlockId && index >= 0; index -= 1) {
     const candidate = doc.child(index).attrs.blockId;
     if (candidate) afterBlockId = String(candidate);
   }
   const emptyTriggerPos = resolved.depth > 0 && currentNode?.type.name === 'paragraph' &&
-    currentNode.content.size === 0 && !currentNode.attrs.blockId
+    currentNode.content.size === 0 && (!currentId || isSplitCopy)
     ? anchorPos
     : null;
 
@@ -74,8 +76,8 @@ function removeEmptySlashTrigger(editor: Editor, context: SlashMenuContext): voi
   const position = Math.min(context.emptyTriggerPos, doc.content.size);
   const resolved = doc.resolve(position);
   if (resolved.depth === 0) return;
-  const node = resolved.node(1);
-  if (node.type.name !== 'paragraph' || node.content.size !== 0 || node.attrs.blockId) return;
+  const current = resolveSlashMenuContext(doc, position);
+  if (current.emptyTriggerPos === null || current.afterBlockId !== context.afterBlockId) return;
   if (doc.childCount <= 1) return;
 
   editor.view.dispatch(
@@ -83,6 +85,15 @@ function removeEmptySlashTrigger(editor: Editor, context: SlashMenuContext): voi
       .delete(resolved.before(1), resolved.after(1))
       .setMeta('addToHistory', false),
   );
+}
+
+export function commitSlashMenuInsertion(
+  editor: Editor,
+  context: SlashMenuContext,
+  onInsert: (afterBlockId: string | null) => void,
+): void {
+  removeEmptySlashTrigger(editor, context);
+  onInsert(context.afterBlockId);
 }
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
@@ -1438,12 +1449,11 @@ export function LivingEditor({
               if (!lectureId || !onCreateBlock) return;
               const context = slashMenuContextRef.current ??
                 resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
-              removeEmptySlashTrigger(editor, context);
-              onCreateBlock({
+              commitSlashMenuInsertion(editor, context, (afterBlockId) => onCreateBlock({
                 lectureId,
-                afterBlockId: context.afterBlockId,
+                afterBlockId,
                 ...input,
-              });
+              }));
               setSlashMenuVisible(false);
               editor.commands.focus();
             }}

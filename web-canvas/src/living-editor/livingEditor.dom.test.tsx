@@ -7,9 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
 import { escapeMarkdownText } from '../shared/markdownText';
 import { parseMarkdownTable } from '../shared/noteFormatting';
-import { LivingEditor } from './LivingEditor';
 import {
+  LivingEditor,
+  commitSlashMenuInsertion,
   createLivingEditor,
+  resolveSlashMenuContext,
+} from './LivingEditor';
+import { insertBlockIntoEditor } from './sync/blockMapper';
+import {
   deleteBlockFromEditor,
   extractBlockContentMd,
   parseInlineMarkdown,
@@ -170,6 +175,85 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     openMenu();
     renderEditor('edit', 'lec_3');
     expect(container.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it('identifies a split blank paragraph with a copied ID as a slash trigger', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [makeBlock({ id: 'task-block', contentMd: '- [ ] Existing task' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+    editor.commands.splitBlock();
+
+    expect(editor.state.doc.childCount).toBe(2);
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('task-block');
+    expect(editor.state.doc.child(1).attrs.blockId).toBe('task-block');
+    const context = resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+    expect(context.afterBlockId).toBe('task-block');
+    expect(context.emptyTriggerPos).not.toBeNull();
+
+    editor.destroy();
+    host.remove();
+  });
+
+  it('keeps consecutive slash insertions in order after Enter-created trigger paragraphs', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [makeBlock({ id: 'task-block', contentMd: '- [ ] Existing task' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    const insertedAfter: Array<string | null> = [];
+
+    const splitAndInsert = (id: string, contentMd: string) => {
+      const lastBlockId = String(editor.state.doc.lastChild?.attrs.blockId);
+      const end = editor.state.doc.content.size - 1;
+      editor.commands.setTextSelection(end);
+      editor.commands.splitBlock();
+      const context = resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+      expect(context.afterBlockId).toBe(lastBlockId);
+      commitSlashMenuInsertion(editor, context, (afterBlockId) => {
+        insertedAfter.push(afterBlockId);
+        insertBlockIntoEditor(
+          editor,
+          makeBlock({ id, sortKey: `a${insertedAfter.length}`, contentMd }),
+          afterBlockId,
+        );
+      });
+    };
+
+    splitAndInsert('inserted-one', 'First inserted block');
+    splitAndInsert('inserted-two', 'Second inserted block');
+
+    const blockIds = editor.state.doc.content.content.map((block) => block.attrs.blockId);
+    expect(insertedAfter).toEqual(['task-block', 'inserted-one']);
+    expect(blockIds).toEqual(['task-block', 'inserted-one', 'inserted-two']);
+    editor.destroy();
+    host.remove();
+  });
+
+  it('keeps an existing persisted empty paragraph distinct from a slash trigger', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [makeBlock({ id: 'persisted-empty', contentMd: '' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    const context = resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('persisted-empty');
+    expect(context.afterBlockId).toBe('persisted-empty');
+    expect(context.emptyTriggerPos).toBeNull();
+
+    editor.destroy();
+    host.remove();
   });
 
   it('hydrates only HTTP and HTTPS link marks in saved Markdown', () => {
