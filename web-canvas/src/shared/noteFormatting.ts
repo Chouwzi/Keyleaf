@@ -2392,7 +2392,10 @@ function bodyLines(block: NoteBlock): string[] {
  * an open question, and letting it fall into the fallback bucket would push it
  * into the client email.
  */
-export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest {
+export function buildMeetingDigest(
+  blocks: readonly NoteBlock[],
+  excludedIds?: ReadonlySet<string>,
+): MeetingDigest {
   const sections: Record<MeetingDigestHeading, MeetingDigestBlock[]> = {
     'Đã chốt': [],
     'Việc cần làm': [],
@@ -2409,6 +2412,13 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
 
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
+    // Private Notes (and any other caller-supplied block) must drop out
+    // entirely - including its headings - so a locked heading cannot open a
+    // bucket that public prose then lands in.
+    if (excludedIds?.has(block.id)) {
+      if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') current = 'closed';
+      continue;
+    }
 
     const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
     if (isHeading) {
@@ -2421,11 +2431,11 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
     // discussion rows.
     if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
 
-    if (isMarkdownTable(block.contentMd)) {
-      const table = parseMarkdownTable(block.contentMd);
-      if (table) {
-        for (const row of table.rows) discussionRows.push(row.map((cell) => cell.trim()));
-      }
+    // Parse once instead of calling isMarkdownTable() and parseMarkdownTable() back
+    // to back, which ran the same scan over every text block.
+    const table = parseMarkdownTable(block.contentMd);
+    if (table) {
+      for (const row of table.rows) discussionRows.push(row.map((cell) => cell.trim()));
       continue;
     }
 
@@ -2450,10 +2460,12 @@ export function buildMeetingDigest(blocks: readonly NoteBlock[]): MeetingDigest 
 
 /**
  * The three digest buckets for a note, destructured in one place so every copy
- * builder reads the same shape.
+ * builder reads the same shape. `excludedIds` keeps private blocks out of the
+ * builders instead of filtering them afterwards, so a private heading cannot
+ * re-bucket the prose that follows it.
  */
-function meetingDigestSections(blocks: readonly NoteBlock[]) {
-  const digest = buildMeetingDigest(blocks);
+function meetingDigestSections(blocks: readonly NoteBlock[], excludedIds?: ReadonlySet<string>) {
+  const digest = buildMeetingDigest(blocks, excludedIds);
   return {
     digest,
     decided: digest.sections['Đã chốt'],
@@ -2469,8 +2481,9 @@ function meetingDigestSections(blocks: readonly NoteBlock[]) {
 export function formatMeetingChatRecap(
   lecture: Lecture | undefined,
   blocks: readonly NoteBlock[],
+  excludedIds?: ReadonlySet<string>,
 ): string {
-  const { decided, actions, open } = meetingDigestSections(blocks);
+  const { decided, actions, open } = meetingDigestSections(blocks, excludedIds);
 
   // The recap has a five-line budget, so one line each for the settled point,
   // the next action, and whatever still needs an answer. The open question is
@@ -2489,8 +2502,9 @@ export function formatMeetingChatRecap(
 export function formatMeetingClientEmail(
   lecture: Lecture | undefined,
   blocks: readonly NoteBlock[],
+  excludedIds?: ReadonlySet<string>,
 ): string {
-  const { digest, decided, actions } = meetingDigestSections(blocks);
+  const { digest, decided, actions } = meetingDigestSections(blocks, excludedIds);
   const title = lecture?.title ?? 'cuộc họp';
 
   const lines: string[] = [
@@ -2522,8 +2536,9 @@ export function formatMeetingClientEmail(
 export function formatMeetingTaskList(
   lecture: Lecture | undefined,
   blocks: readonly NoteBlock[],
+  excludedIds?: ReadonlySet<string>,
 ): string {
-  const { actions } = meetingDigestSections(blocks);
+  const { actions } = meetingDigestSections(blocks, excludedIds);
   const lines: string[] = [`Việc cần làm — ${lecture?.title ?? 'cuộc họp'}`];
   if (actions.length === 0) {
     lines.push('(Chưa có việc nào được phân công trong buổi này.)');

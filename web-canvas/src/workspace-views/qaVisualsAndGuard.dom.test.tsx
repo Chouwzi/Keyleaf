@@ -14,6 +14,7 @@ import {
 } from '../bridge-client/live-browser/pcTutorChat';
 import type { QaTurn } from '../bridge-client/transport';
 import type { NoteBlock } from '../bridge-client/types';
+import { privateNoteKey, setPrivateNote } from '../shared/notePrivacy';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -87,6 +88,9 @@ afterEach(() => {
   container?.remove();
   container = null;
   document.body.innerHTML = '';
+  // Private-note state lives in localStorage and would otherwise leak into the
+  // next test, making these cases pass or fail depending on execution order.
+  window.localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -542,6 +546,99 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
 
   it('hides the meeting copies when a session has no notes yet', () => {
     const el = mountPanel({ lecture: null, blocks: [] });
+    expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
+  });
+
+  it('keeps private blocks and private headings out of every one-tap copy', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+
+    // `p_heading` is a private heading: if only its prose were filtered, the heading
+    // would still open a bucket and the leak would move rather than close.
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'pub_h', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'pub_body', type: 'bullet', contentMd: '- [02:15] Chốt ngân sách 120 triệu' }),
+      makeBlock({ id: 'p_heading', type: 'h2', contentMd: '## Việc cần làm' }),
+      makeBlock({ id: 'p_body', type: 'bullet', contentMd: '- [05:10] Lan báo giá nội bộ 95 triệu' }),
+      makeBlock({ id: 'p_old', type: 'bullet', contentMd: '- Ghi chú riêng cũ', supersededBy: 'p_new' }),
+      makeBlock({ id: 'p_new', type: 'bullet', contentMd: '- Ghi chú riêng đã đổi tên' }),
+    ];
+    await act(async () => {
+      await setPrivateNote('lec_vis', 'p_heading', true);
+      await setPrivateNote('lec_vis', 'p_body', true);
+      await setPrivateNote('lec_vis', 'p_old', true);
+    });
+
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_vis', courseId: 'c1', title: 'Họp kế hoạch quý 3',
+        startedAt: 1, endedAt: 2, durationMs: 1000, audioPath: '', status: 'COMPLETED',
+      },
+      blocks,
+    });
+
+    const buttons = Array.from(
+      el.querySelector('[data-testid="meeting-quick-copies"]')!.querySelectorAll('button'),
+    );
+    for (const index of [0, 1, 2]) {
+      writeText.mockClear();
+      await act(async () => buttons[index]!.click());
+      const copied = writeText.mock.calls[0]?.[0] as string;
+      expect(copied, `copy ${index}`).not.toContain('nội bộ');
+      expect(copied, `copy ${index}`).not.toContain('Ghi chú riêng');
+      expect(copied, `copy ${index}`).not.toContain('95 triệu');
+    }
+    // The public decision still reaches the recap, so filtering did not gut the copy.
+    writeText.mockClear();
+    await act(async () => buttons[0]!.click());
+    expect(writeText.mock.calls[0]?.[0]).toContain('Chốt ngân sách 120 triệu');
+  });
+
+  it('fails closed and disables the copies when private notes cannot be read', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    // An unparsable snapshot is the `unavailable` path: the panel cannot know which
+    // blocks are private, so it must refuse to copy instead of assuming none are.
+    window.localStorage.setItem(privateNoteKey('lec_vis'), '{"wrong":true}');
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'u_h', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'u_b', type: 'bullet', contentMd: '- Chốt ngân sách 120 triệu' }),
+    ];
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_vis', courseId: 'c1', title: 'Họp kế hoạch quý 3',
+        startedAt: 1, endedAt: 2, durationMs: 1000, audioPath: '', status: 'COMPLETED',
+      },
+      blocks,
+    });
+
+    const group = el.querySelector('[data-testid="meeting-quick-copies"]') as HTMLElement;
+    const buttons = Array.from(group.querySelectorAll('button'));
+    expect(buttons).toHaveLength(3);
+    for (const button of buttons) expect(button.disabled).toBe(true);
+    expect(group.textContent).toContain('Copies are off until private notes can be checked');
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('does not show a copy bar when every meeting note in the session is private', async () => {
+    // Both the heading and its prose are private, so the filtered digest has no
+    // section at all - the bar must disappear rather than offer an empty recap.
+    await act(async () => {
+      await setPrivateNote('lec_vis', 'only_h', true);
+      await setPrivateNote('lec_vis', 'only_b', true);
+    });
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'only_h', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'only_b', type: 'bullet', contentMd: '- Chốt ngân sách 120 triệu' }),
+    ];
+    const el = mountPanel({
+      lecture: {
+        id: 'lec_vis', courseId: 'c1', title: 'Họp', startedAt: 1, endedAt: 2,
+        durationMs: 1000, audioPath: '', status: 'COMPLETED',
+      },
+      blocks,
+    });
     expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
   });
 });
