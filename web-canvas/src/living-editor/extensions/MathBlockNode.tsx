@@ -12,6 +12,7 @@ import { useEditorEditable } from './useEditorEditable';
 
 export interface MathBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   onEditBlock?: (input: {
     blockId: string;
     type?: BlockType | null;
@@ -27,6 +28,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as MathBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
 
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [draft, setDraft] = useState(latex);
@@ -110,6 +112,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel="Edit Math Formula"
         align="end"
@@ -146,10 +149,16 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
             ) : null}
           </div>
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
-            <CustomButton variant="primary" size="sm" disabled={!canSave} onClick={handleSave}>
+            <CustomButton variant="primary" size="sm" disabled={!canSave} onClick={() => {
+              handleSave();
+              dismissSlashPopover();
+            }}>
               Done
             </CustomButton>
           </div>

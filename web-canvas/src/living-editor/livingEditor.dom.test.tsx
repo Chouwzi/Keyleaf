@@ -293,6 +293,33 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     host.remove();
   });
 
+  it('reuses a persisted empty continuation at the end when slash is opened again', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const atom = makeBlock({ id: 'formula', type: 'math', contentMd: 'E = mc^2' });
+    const continuation = makeBlock({
+      id: 'continuation', sortKey: 'a1', contentMd: '', revision: 2,
+    });
+    const editor = createLivingEditor({
+      element: host,
+      blocks: [atom, continuation],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+    const context = resolveSlashMenuContext(editor.state.doc, editor.state.selection.from);
+    const insert = vi.fn();
+
+    expect(context.atEnd).toBe(true);
+    expect(context.replaceBlockId).toBe(continuation.id);
+    commitSlashMenuInsertion(editor, context, insert);
+    expect(insert).toHaveBeenCalledWith(continuation.id, continuation.id);
+    expect(editor.state.doc.childCount).toBe(2);
+
+    editor.destroy();
+    host.remove();
+  });
+
   it('keeps consecutive slash insertions in order after Enter-created trigger paragraphs', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -516,20 +543,22 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     const onCreateBlock = vi.fn()
       .mockResolvedValueOnce({
         frame: 'intent_res', intentId: 'created', ok: true,
-        data: { blockId: saved.id, revision: saved.revision },
+        data: { revision: saved.revision },
       })
       .mockResolvedValueOnce({
         frame: 'intent_res', intentId: 'continuation', ok: true,
         data: { blockId: continuation.id, revision: continuation.revision },
       });
     const onEditBlock = vi.fn();
-    const patch: ApplyPatchOpsPayload = {
+    const atomPatch: ApplyPatchOpsPayload = {
+      lectureId: prior.lectureId,
+      revision: 2,
+      mutations: [{ type: 'insert', afterBlockId: prior.id, block: saved }],
+    };
+    const continuationPatch: ApplyPatchOpsPayload = {
       lectureId: prior.lectureId,
       revision: 3,
-      mutations: [
-        { type: 'insert', afterBlockId: prior.id, block: saved },
-        { type: 'insert', afterBlockId: saved.id, block: continuation },
-      ],
+      mutations: [{ type: 'insert', afterBlockId: saved.id, block: continuation }],
     };
     const view = (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null = null) => <LivingEditor
       lectureId={prior.lectureId}
@@ -557,11 +586,17 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       .find((button) => button.textContent === label)!;
     await act(async () => item.click());
     expect(onCreateBlock).toHaveBeenCalled();
+    expect(onCreateBlock).toHaveBeenCalledTimes(1);
+    await act(async () => root!.render(view([prior, saved], atomPatch)));
+    await act(async () => {
+      vi.advanceTimersByTime(16);
+      await Promise.resolve();
+    });
     expect(onCreateBlock).toHaveBeenCalledTimes(2);
     expect(onCreateBlock).toHaveBeenNthCalledWith(2, expect.objectContaining({
       lectureId: prior.lectureId, afterBlockId: saved.id, type: 'paragraph', contentMd: '',
     }));
-    await act(async () => root!.render(view([prior, saved, continuation], patch)));
+    await act(async () => root!.render(view([prior, saved, continuation], continuationPatch)));
     await act(async () => {
       vi.advanceTimersByTime(1100);
       await Promise.resolve();

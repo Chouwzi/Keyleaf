@@ -53,6 +53,7 @@ const MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS = 100;
 type SlashMenuContext = Readonly<{
   anchorPos: number;
   afterBlockId: string | null;
+  atEnd: boolean;
   emptyTriggerPos: number | null;
   replaceBlockId?: string;
 }>;
@@ -68,6 +69,8 @@ export function resolveSlashMenuContext(doc: ProseMirrorNode, position: number):
   const anchorPos = Math.max(0, Math.min(position, doc.content.size));
   const resolved = doc.resolve(anchorPos);
   const currentIndex = Math.min(resolved.index(0), Math.max(0, doc.childCount - 1));
+  const atEnd = doc.childCount > 0 && currentIndex === doc.childCount - 1 &&
+    anchorPos >= doc.content.size - 1;
   const currentNode = doc.childCount > 0 ? doc.child(currentIndex) : null;
   const currentId = currentNode?.attrs.blockId;
   const seenBlockIds = new Set<string>();
@@ -88,11 +91,11 @@ export function resolveSlashMenuContext(doc: ProseMirrorNode, position: number):
   const emptyTriggerPos = emptyParagraph && (!currentId || hasEarlierCopy)
     ? anchorPos
     : null;
-  if (emptyParagraph && doc.childCount === 1 && typeof currentId === 'string') {
-    return { anchorPos, afterBlockId, emptyTriggerPos, replaceBlockId: currentId };
+  if (emptyParagraph && atEnd && !hasEarlierCopy && typeof currentId === 'string') {
+    return { anchorPos, afterBlockId, atEnd, emptyTriggerPos: null, replaceBlockId: currentId };
   }
 
-  return { anchorPos, afterBlockId, emptyTriggerPos };
+  return { anchorPos, afterBlockId, atEnd, emptyTriggerPos };
 }
 
 function removeEmptySlashTrigger(editor: Editor, context: SlashMenuContext): void {
@@ -153,6 +156,31 @@ function selectSlashBlock(
     position += node.nodeSize;
   }
   return null;
+}
+
+function waitForProjectedBlockId(editor: Editor, revision: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    let attempts = 0;
+    const check = () => {
+      if (editor.isDestroyed) {
+        resolve(null);
+        return;
+      }
+      for (let index = 0; index < editor.state.doc.childCount; index += 1) {
+        const node = editor.state.doc.child(index);
+        if (node.attrs.revision === revision && typeof node.attrs.blockId === 'string') {
+          resolve(node.attrs.blockId);
+          return;
+        }
+      }
+      if (attempts++ >= 125) {
+        resolve(null);
+        return;
+      }
+      window.setTimeout(check, 16);
+    };
+    check();
+  });
 }
 
 function computeBlocksSignature(lectureId: string | null, blocks: NoteBlock[]): string {
@@ -292,12 +320,14 @@ export interface CreateLivingEditorOptions {
     contentMd: string;
     codeLang?: string | null;
   }) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
 }
 
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
   getTheme: () => AppTheme;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
+  onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
 }) {
   return [
     createStarterExtension(),
@@ -310,11 +340,13 @@ export function buildLivingEditorExtensions(options: {
     MathBlockNode.configure({
       onSeekAudio: options.onSeekAudio,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     CodeBlockNode.configure({
       onSeekAudio: options.onSeekAudio,
       getTheme: options.getTheme,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     CalloutNode.configure({
       onSeekAudio: options.onSeekAudio,
@@ -325,11 +357,13 @@ export function buildLivingEditorExtensions(options: {
     TableBlockNode.configure({
       onSeekAudio: options.onSeekAudio,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     VisualBlockNode.configure({
       onSeekAudio: options.onSeekAudio,
       getTheme: options.getTheme,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
   ];
 }
@@ -343,6 +377,7 @@ export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
       onSeekAudio: options.onSeekAudio,
       getTheme: () => options.theme ?? 'light',
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
   });
 }
@@ -384,6 +419,13 @@ export function LivingEditor({
   const slashMenuFirstItemRef = useRef<HTMLButtonElement | null>(null);
   const slashMenuContextRef = useRef<SlashMenuContext | null>(null);
   const slashSelectionRef = useRef<SlashSelection | null>(null);
+  const slashContinuationRef = useRef(new Map<string, {
+    lectureId: string;
+    blockId?: string;
+    revision: number;
+  }>());
+  const dismissedSlashAtomRef = useRef<string | null>(null);
+  const restoreSlashContinuationRef = useRef<(atomBlockId: string) => void>(() => {});
   const [slashMenuActiveIndex, setSlashMenuActiveIndex] = useState(0);
   const [slashMenuPlacement, setSlashMenuPlacement] = useState<SlashMenuPlacement>({
     left: 16,
@@ -422,6 +464,13 @@ export function LivingEditor({
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const prevModeRef = useRef(mode);
+  const slashContinuationContextRef = useRef({ lectureId, mode });
+  if (slashContinuationContextRef.current.lectureId !== lectureId ||
+      slashContinuationContextRef.current.mode !== mode) {
+    slashContinuationRef.current.clear();
+    dismissedSlashAtomRef.current = null;
+    slashContinuationContextRef.current = { lectureId, mode };
+  }
 
   const editorRef = useRef<Editor | null>(null);
   const hydratedLectureRef = useRef<string | null | undefined>(undefined);
@@ -574,6 +623,7 @@ export function LivingEditor({
       onEditBlock: (input) => {
         editSync.handleNodeViewEdit(editorRef.current, input);
       },
+      onSlashPopoverDismiss: (blockId) => restoreSlashContinuationRef.current(blockId),
     }),
     onTransaction: ({ editor: ed, transaction }) => {
       syncVisualBlocks(ed);
@@ -593,6 +643,54 @@ export function LivingEditor({
     },
   });
   editorRef.current = editor;
+
+  restoreSlashContinuationRef.current = (atomBlockId) => {
+    const continuation = slashContinuationRef.current.get(atomBlockId);
+    if (!continuation) return;
+    slashContinuationRef.current.delete(atomBlockId);
+    dismissedSlashAtomRef.current = atomBlockId;
+    let attempts = 0;
+    const restore = () => {
+      if (dismissedSlashAtomRef.current !== atomBlockId || !editor || editor.isDestroyed ||
+          lectureIdRef.current !== continuation.lectureId ||
+          modeRef.current !== 'edit') return;
+      const activeElement = document.activeElement;
+      const insidePopover = activeElement instanceof Element && Boolean(activeElement.closest('[role="dialog"]'));
+      const atomTrigger = activeElement instanceof HTMLElement &&
+        activeElement.closest<HTMLElement>('[data-block-id]')?.dataset.blockId === atomBlockId;
+      if (activeElement !== document.body && !insidePopover && !atomTrigger && !editor.view.dom.contains(activeElement)) {
+        dismissedSlashAtomRef.current = null;
+        return;
+      }
+      let range = continuation?.blockId
+        ? findBlockRange(editor.state.doc, continuation.blockId)
+        : null;
+      if (!range && continuation) {
+        let position = 0;
+        for (let index = 0; index < editor.state.doc.childCount; index += 1) {
+          const node = editor.state.doc.child(index);
+          const previous = index > 0 ? editor.state.doc.child(index - 1) : null;
+          if (node.attrs.revision === continuation.revision && node.isTextblock &&
+              previous?.attrs.blockId === atomBlockId) {
+            range = { pos: position, end: position + node.nodeSize, node };
+            break;
+          }
+          position += node.nodeSize;
+        }
+      }
+      if (range && range.node.isTextblock) {
+        editor.view.dispatch(editor.state.tr
+          .setSelection(TextSelection.create(editor.state.doc, range.pos + 1))
+          .scrollIntoView());
+        editor.view.focus();
+        dismissedSlashAtomRef.current = null;
+        return;
+      }
+      if (attempts++ < 125) window.setTimeout(restore, 16);
+      else dismissedSlashAtomRef.current = null;
+    };
+    restore();
+  };
 
   const applyPendingHydrateSyncRef = useRef<
     ((targetEditor: Editor, allowStaleComposition?: boolean) => void) | null
@@ -1621,13 +1719,46 @@ export function LivingEditor({
                 const reply = replaceBlockId
                   ? onCreateBlock(payload, replaceBlockId)
                   : onCreateBlock(payload);
-                void Promise.resolve(reply).then((result) => {
+                const isAtomBlock = input.type === 'math' || input.type === 'code' ||
+                  (input.type === 'paragraph' && input.contentMd.startsWith('|'));
+                void Promise.resolve(reply).then(async (result) => {
                   if (slashSelectionRef.current !== pending) return;
                   if (!result?.ok || !isPlainObject(result.data) || typeof result.data.revision !== 'number') {
                     slashSelectionRef.current = null;
                     return;
                   }
-                  const blockId = typeof result.data.blockId === 'string' ? result.data.blockId : replaceBlockId;
+                  let blockId = typeof result.data.blockId === 'string' ? result.data.blockId : replaceBlockId;
+                  if (!blockId && context.atEnd && isAtomBlock) {
+                    blockId = await waitForProjectedBlockId(editor, result.data.revision) ?? undefined;
+                  }
+                  if (slashSelectionRef.current !== pending || lectureIdRef.current !== lectureId) return;
+                  if (context.atEnd && isAtomBlock && blockId) {
+                    try {
+                      const continuationReply = await onCreateBlock({
+                        lectureId,
+                        afterBlockId: blockId,
+                        type: 'paragraph',
+                        contentMd: '',
+                      });
+                      const continuationData = continuationReply?.ok && isPlainObject(continuationReply.data)
+                        ? continuationReply.data
+                        : null;
+                      if (typeof continuationData?.revision === 'number') {
+                        slashContinuationRef.current.set(blockId, {
+                          lectureId,
+                          blockId: typeof continuationData.blockId === 'string'
+                            ? continuationData.blockId : undefined,
+                          revision: continuationData.revision,
+                        });
+                        if (dismissedSlashAtomRef.current === blockId) {
+                          restoreSlashContinuationRef.current(blockId);
+                        }
+                      }
+                    } catch {
+                      // Keep the inserted block editable when the host cannot save its continuation.
+                    }
+                  }
+                  if (slashSelectionRef.current !== pending || lectureIdRef.current !== lectureId) return;
                   pending.target = { revision: result.data.revision, blockId };
                   applySlashSelection(editor);
                 }, () => {
