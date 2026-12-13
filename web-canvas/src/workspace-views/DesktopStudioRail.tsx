@@ -30,6 +30,7 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { usePrivateNotes } from './NotePrivacyControls';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -1128,11 +1129,12 @@ export function DesktopStudioRail({
     }
   }, [queuedQuestion]);
 
+  const { ids: privateIds } = usePrivateNotes(activeLecture?.id, blocks);
   if (activeLecture === null && !emptyMode) return null;
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRefiningActive = isRefiningLecture(refinementStatus, activeLecture);
-  const outlineItems = extractCleanOutlineItems(blocks);
+  const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = activeLecture !== null && Boolean(onAskQuestion && onClearQa);
   const showEmptyInspector = emptyMode && activeLecture === null;

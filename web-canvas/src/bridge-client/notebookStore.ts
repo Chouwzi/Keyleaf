@@ -6,6 +6,7 @@ import {
 } from '../shared/fractionalIndex';
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
+import { filterPrivateNotesForExport, persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   type AppTheme,
@@ -498,6 +499,9 @@ export class NotebookStore {
       preferences: normalizeStudioPreferences(loaded.snapshot.preferences, defaults.preferences),
       vaultStatus: loaded.snapshot.vaultStatus === 'corrupted' ? 'corrupted' : 'ok',
     };
+    for (const [lectureId, blocks] of Object.entries(this.state.blocksByLecture)) {
+      persistPrivateNoteLineage(lectureId, blocks);
+    }
     this.secrets = {
       apiKey: loaded.secrets.apiKey,
       cfAccessClientSecret: loaded.secrets.cfAccessClientSecret,
@@ -813,6 +817,7 @@ export class NotebookStore {
   // ─── Block Mutations, Base-62 FractionalIndex & user_locked Preservation ───
 
   setBlocks(lectureId: string, blocks: NoteBlock[]): void {
+    persistPrivateNoteLineage(lectureId, blocks);
     this.state.blocksByLecture[lectureId] = [...blocks];
     this.state.revision += 1;
     this.persistSnapshot();
@@ -1011,6 +1016,7 @@ export class NotebookStore {
     }
 
     if (applied.length > 0) {
+      persistPrivateNoteDeltas(lectureId, applied);
       this.state.blocksByLecture[lectureId] = current.filter((b) => b.status !== 'retracted');
       this.state.revision += 1;
       this.persistSnapshot();
@@ -1077,7 +1083,7 @@ export class NotebookStore {
   exportMarkdown(lectureId: string): string | null {
     const lecture = this.state.lectures.find((l) => l.id === lectureId);
     if (!lecture) return null;
-    return formatLectureMarkdown(lecture, this.getActiveBlocks(lectureId));
+    return formatLectureMarkdown(lecture, filterPrivateNotesForExport(lectureId, this.getBlocks(lectureId)));
   }
 
   setQaTurns(lectureId: string, turns: QaTurn[]): void {

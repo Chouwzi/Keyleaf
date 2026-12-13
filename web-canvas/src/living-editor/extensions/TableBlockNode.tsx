@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { BlockType } from '../../bridge-client/types';
 import { CustomButton, CustomTextarea, Icon, Popover } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
@@ -57,6 +58,7 @@ function renderDataTable(table: ParsedMarkdownTable) {
 function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewProps) {
   const markdown = String(node.attrs.markdown ?? '');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as TableBlockNodeOptions;
@@ -95,6 +97,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
   const formattedTs = formatTimestampMs(audioStartMs);
 
   const triggerCopy = (kind: 'csv' | 'md', text: string) => {
+    if (isPrivate) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).catch(() => {});
     }
@@ -213,7 +216,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
         anchorRef={editTriggerRef}
         ariaLabel="Edit Table"
         align="end"
-        className="w-[520px]"
+        className={isPrivate ? 'w-[520px] vn-private-note-surface' : 'w-[520px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Table</h3>

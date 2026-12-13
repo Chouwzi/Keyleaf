@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { AppTheme, BlockType } from '../../bridge-client/types';
 import {
   CustomButton,
@@ -36,6 +37,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const code = String(node.attrs.code ?? '');
   const language = String(node.attrs.language ?? 'plaintext');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as CodeBlockNodeOptions;
@@ -62,6 +64,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const editable = useEditorEditable(editor);
 
   const handleCopy = () => {
+    if (isPrivate) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(code).catch(() => {});
     }
@@ -151,7 +154,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
         anchorRef={editTriggerRef}
         ariaLabel="Edit Code"
         align="end"
-        className="w-[420px]"
+        className={isPrivate ? 'w-[420px] vn-private-note-surface' : 'w-[420px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Code</h3>

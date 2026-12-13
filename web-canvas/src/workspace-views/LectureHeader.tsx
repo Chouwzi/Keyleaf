@@ -15,6 +15,7 @@ import {
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
+import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
 
 export interface HeaderCaptureSummary {
   lectureId: string | null;
@@ -31,6 +32,7 @@ export type LectureHeaderProps = Readonly<{
   theme: AppTheme;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
+  canEditNotes?: boolean;
   audioStatus: AudioStatusPayload | HeaderCaptureSummary;
   isOnline: boolean;
   editorMode: EditorMode;
@@ -56,6 +58,7 @@ export type LectureHeaderProps = Readonly<{
   onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onClearExportResult: () => void;
+  onQuickMark?: (kind: QuickMarkKind) => void;
 }>;
 
 export function resolveSyncLabel(
@@ -214,7 +217,17 @@ function useHeaderCaptureTelemetry(fallbackElapsedMs?: number, fallbackRmsDb?: n
 
 function DesktopCaptureClock({ fallbackElapsedMs }: Readonly<{ fallbackElapsedMs?: number }>) {
   const { elapsedMs } = useHeaderCaptureTelemetry(fallbackElapsedMs, -60);
-  return <>Capturing audio · {formatTimestampMs(elapsedMs)}</>;
+  return (
+    <span
+      role="timer"
+      aria-label="Capture elapsed time"
+      title="Capture elapsed time"
+      className="font-mono text-[12px] tabular-nums"
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {formatTimestampMs(elapsedMs)}
+    </span>
+  );
 }
 
 function CompactCaptureSubtitle({
@@ -254,8 +267,10 @@ function renderDesktopCourseCrumb(
         className="size-[7px] shrink-0 rounded-full"
         style={{ backgroundColor: activeCourse.colorHex }}
       />
-      <span className="max-w-[260px] truncate">{activeCourse.title}</span>
-      {shortMeta ? <span className="shrink-0 tabular-nums">· {shortMeta}</span> : null}
+      <span className="max-w-[260px] truncate" title={activeCourse.title}>
+        {activeCourse.title}
+      </span>
+      {shortMeta ? <span className="shrink-0 whitespace-nowrap tabular-nums">· {shortMeta}</span> : null}
     </>
   );
 
@@ -275,7 +290,7 @@ function renderDesktopCourseCrumb(
 
   return (
     <span
-      className="inline-flex items-center gap-1.5 text-[12.5px] font-medium"
+      className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium"
       style={{ color: 'var(--text-secondary)' }}
     >
       {crumbContent}
@@ -360,6 +375,7 @@ function renderDesktopHeaderLeft({
 type DesktopHeaderRightParams = Readonly<{
   isCapturing: boolean;
   isEditing: boolean;
+  canEditNotes: boolean;
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   fallbackElapsedMs?: number;
@@ -369,13 +385,15 @@ type DesktopHeaderRightParams = Readonly<{
 function renderDesktopHeaderRight({
   isCapturing,
   isEditing,
+  canEditNotes,
   activeCourse,
   activeLecture,
   fallbackElapsedMs,
   onChangeEditorMode,
 }: DesktopHeaderRightParams): ReactNode {
-  if (!isCapturing && activeLecture !== null) {
-    return (
+  return (
+    <>
+      {canEditNotes && activeLecture !== null ? (
       <button
         type="button"
         data-testid="edit-notes-toggle"
@@ -394,35 +412,23 @@ function renderDesktopHeaderRight({
           <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
         </span>
       </button>
-    );
-  }
-
-  if (isCapturing) {
-    return (
-      <span
-        className="font-mono text-[12px] tabular-nums"
-        style={{ color: 'var(--text-secondary)' }}
-      >
+      ) : null}
+      {isCapturing ? (
         <DesktopCaptureClock fallbackElapsedMs={fallbackElapsedMs} />
-      </span>
-    );
-  }
-
-  if (activeCourse !== null && activeLecture === null) {
-    return (
+      ) : activeCourse !== null && activeLecture === null ? (
       <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
         No audio recorded
       </span>
-    );
-  }
-
-  return null;
+      ) : null}
+    </>
+  );
 }
 
 export function LectureHeader({
   isCompact = false,
   activeCourse,
   activeLecture,
+  canEditNotes,
   audioStatus,
   isOnline,
   editorMode,
@@ -436,6 +442,7 @@ export function LectureHeader({
   onToggleStarred,
   onChangeEditorMode,
   onClearExportResult,
+  onQuickMark,
 }: LectureHeaderProps) {
   useEffect(() => {
     if (exportResult === null) return;
@@ -448,6 +455,12 @@ export function LectureHeader({
   const isCapturing = audioStatus.captureState !== 'IDLE';
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isEditing = editorMode === 'edit';
+  const showEditNotes =
+    canEditNotes ??
+    Boolean(
+      activeLecture &&
+        (isCapturing || activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED'),
+    );
   const isInterruptedPaused = !isCapturing && activeLecture?.status === 'PAUSED';
   const syncLabel = resolveSyncLabel(audioStatus, activeLecture, isOnline, refinementStatus);
   const clampedProgress = Math.min(1, Math.max(0, scrollProgress));
@@ -539,9 +552,9 @@ export function LectureHeader({
   return (
     <header
       data-studio-header="desktop"
-      className="kl-doc-meta-bar flex flex-wrap items-center justify-between gap-3 pb-3 mb-3.5"
+      className="kl-doc-meta-bar mb-3.5 pb-3"
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
         {renderDesktopHeaderLeft({
           activeCourse,
           activeLecture,
@@ -556,15 +569,24 @@ export function LectureHeader({
         })}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
         {renderDesktopHeaderRight({
           isCapturing,
           isEditing,
+          canEditNotes: Boolean(activeLecture && showEditNotes),
           activeCourse,
           activeLecture,
           fallbackElapsedMs: audioStatus.elapsedMs,
           onChangeEditorMode,
         })}
+        {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (
+          <QuickMarkBar
+            onMark={onQuickMark}
+            placement="bottom"
+            align="end"
+            floating={false}
+          />
+        ) : null}
       </div>
     </header>
   );

@@ -25,6 +25,8 @@ import {
   useFocusRestore,
 } from '../ui-primitives';
 
+import { usePublicSearchHits } from './NotePrivacyControls';
+
 export type GlobalSearchScope = 'all' | 'notes' | 'transcripts' | 'courses';
 
 export type GlobalSearchModalProps = Readonly<{
@@ -258,6 +260,7 @@ export function GlobalSearchModal({
 
   const trimmedQuery = localQuery.trim();
   const foldedQuery = useMemo(() => foldForMatch(trimmedQuery), [trimmedQuery]);
+  const { publicHits, activePrivateIds } = usePublicSearchHits(searchHits, activeBlocks);
 
   const { noteItems, transcriptItems, courseItems } = useMemo(() => {
     const notes: HitSearchItem[] = [];
@@ -267,7 +270,7 @@ export function GlobalSearchModal({
 
     // 1. Live search hits returned by the notebook store
     if (trimmedQuery.length > 0) {
-      for (const hit of searchHits) {
+      for (const hit of publicHits) {
         const course = courseById.get(hit.courseId);
         const isTranscript = hit.blockType === 'audio_bookmark';
         const key = `${isTranscript ? 'tr' : 'note'}:${hit.lectureId}:${hit.blockId || hit.audioStartMs}`;
@@ -294,7 +297,7 @@ export function GlobalSearchModal({
 
       // 2. Local active blocks matching the query when not yet represented in searchHits
       for (const block of activeBlocks) {
-        if (block.status === 'retracted') continue;
+        if (block.status === 'retracted' || activePrivateIds.has(block.id)) continue;
         const cleaned = cleanSnippetText(block.contentMd);
         if (!cleaned) continue;
         if (!foldForMatch(cleaned).includes(foldedQuery)) continue;
@@ -404,7 +407,7 @@ export function GlobalSearchModal({
       }
 
       for (const block of activeBlocks) {
-        if (block.status === 'retracted' || block.type !== 'audio_bookmark') continue;
+        if (block.status === 'retracted' || block.type !== 'audio_bookmark' || activePrivateIds.has(block.id)) continue;
         const lec = lectureById.get(block.lectureId);
         const course = lec ? courseById.get(lec.courseId) : undefined;
         const cleaned = cleanSnippetText(block.contentMd) || 'Saved audio moment';
@@ -467,7 +470,7 @@ export function GlobalSearchModal({
       transcriptItems: transcripts,
       courseItems: matchedCourses,
     };
-  }, [trimmedQuery, foldedQuery, searchHits, activeBlocks, lectures, courses, courseById, lectureById]);
+  }, [trimmedQuery, foldedQuery, publicHits, activeBlocks, activePrivateIds, lectures, courses, courseById, lectureById]);
 
   const totalAllCount = noteItems.length + transcriptItems.length + courseItems.length;
 

@@ -309,14 +309,24 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                 ? rawSettings.cfAccessClientSecret
                 : '';
 
+            const resolvedBaseUrl =
+              typeof rawSettings.baseUrl === 'string'
+                ? rawSettings.baseUrl
+                : defaults.endpoint.baseUrl;
+            const allowDefaultDevSecrets =
+              resolvedBaseUrl.trim() === defaults.endpoint.baseUrl.trim();
+            const defaultApiKey = allowDefaultDevSecrets ? defaults.secrets.apiKey : '';
+            const defaultCfSecret = allowDefaultDevSecrets
+              ? defaults.secrets.cfAccessClientSecret
+              : '';
             const resolvedApiKey =
               sessionSecrets.apiKey !== undefined
                 ? sessionSecrets.apiKey
-                : legacyApiKey || defaults.secrets.apiKey;
+                : legacyApiKey || defaultApiKey;
             const resolvedCfSecret =
               sessionSecrets.cfAccessClientSecret !== undefined
                 ? sessionSecrets.cfAccessClientSecret
-                : legacyCfSecret || defaults.secrets.cfAccessClientSecret;
+                : legacyCfSecret || defaultCfSecret;
 
             const needsSaveSecrets =
               migratedSecrets ||
@@ -347,10 +357,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                     ? rawSettings.theme
                     : defaults.theme,
                 endpoint: {
-                  baseUrl:
-                    typeof rawSettings.baseUrl === 'string'
-                      ? rawSettings.baseUrl
-                      : defaults.endpoint.baseUrl,
+                  baseUrl: resolvedBaseUrl,
                   liveModel:
                     typeof rawSettings.liveModel === 'string'
                       ? rawSettings.liveModel

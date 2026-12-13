@@ -98,7 +98,9 @@ internal class NotebookHostHandler(
         sessionStateStore.activeLectureId = activeLectureId
 
         val snapshot = if (activeLectureId != null) {
-            runCatching { repository.getLectureSnapshot(activeLectureId) }.getOrNull()
+            runCatching {
+                repository.getLectureSnapshot(activeLectureId, includeReplacementHistory = true)
+            }.getOrNull()
         } else {
             null
         }

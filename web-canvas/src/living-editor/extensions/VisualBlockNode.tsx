@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { AppTheme, BlockType } from '../../bridge-client/types';
 import {
   CustomButton,
@@ -159,6 +160,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   const kind: VisualBlockKind = node.attrs.kind === 'chart' ? 'chart' : 'svg';
   const source = String(node.attrs.source ?? '');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as VisualBlockNodeOptions;
@@ -232,6 +234,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   const formattedTs = formatTimestampMs(audioStartMs);
 
   const handleCopy = () => {
+    if (isPrivate) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(source).catch(() => {});
     }
@@ -246,6 +249,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   };
 
   const handleDownloadSvg = () => {
+    if (isPrivate) return;
     if (!rendered.ok) return;
     const standalone = buildStandaloneSvgExport(rendered.svgHtml, theme);
     const blob = new Blob([standalone], { type: 'image/svg+xml;charset=utf-8' });
@@ -253,6 +257,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   };
 
   const handleDownloadPng = () => {
+    if (isPrivate) return;
     if (!rendered.ok) return;
     const standalone = buildStandaloneSvgExport(rendered.svgHtml, theme);
     downloadStandalonePng(standalone, buildVisualFilename(kind, displayTitle, 'png'));
@@ -309,7 +314,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
                 options={VIEW_MODE_OPTIONS}
                 onChange={setViewMode}
               />
-              {rendered.ok ? (
+              {rendered.ok && !isPrivate ? (
                 <>
                   <CustomButton
                     variant="icon"
@@ -410,7 +415,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
       </button>
 
       <CustomDialog
-        open={lightboxOpen && Boolean(lightboxRendered?.ok)}
+        open={!isPrivate && lightboxOpen && Boolean(lightboxRendered?.ok)}
         onClose={() => setLightboxOpen(false)}
         title={displayTitle ?? badgeLabel}
         maxWidthClass="max-w-[920px]"
@@ -459,7 +464,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
         anchorRef={editTriggerRef}
         ariaLabel={kind === 'chart' ? 'Edit Chart' : 'Edit Diagram'}
         align="end"
-        className="w-[520px]"
+        className={isPrivate ? 'w-[520px] vn-private-note-surface' : 'w-[520px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">

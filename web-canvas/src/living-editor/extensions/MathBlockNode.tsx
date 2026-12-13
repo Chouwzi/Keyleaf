@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { BlockType } from '../../bridge-client/types';
 import { CustomButton, CustomTextarea, Icon, Popover } from '../../ui-primitives';
 import { renderKatexSafe } from '../math/katexGate';
@@ -22,6 +23,7 @@ export interface MathBlockNodeOptions {
 function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewProps) {
   const latex = String(node.attrs.latex ?? '');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as MathBlockNodeOptions;
@@ -111,7 +113,7 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
         anchorRef={editTriggerRef}
         ariaLabel="Edit Math Formula"
         align="end"
-        className="w-[380px]"
+        className={isPrivate ? 'w-[380px] vn-private-note-surface' : 'w-[380px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Math Formula</h3>

@@ -1,6 +1,7 @@
 import { buildWordDocument, type WordListItem, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
 import { decodeMarkdownText } from './markdownText';
+import { filterPrivateNotesForExport } from './notePrivacy';
 
 // ---------------------------------------------------------------------------
 // 1. Semantic Highlight Vocabulary
@@ -2248,7 +2249,7 @@ export async function exportPcLectureMarkdown(
   blocks: NoteBlock[],
   mode: 'clipboard' | 'file',
 ): Promise<ExportResultPayload> {
-  const markdown = formatLectureMarkdown(lecture, blocks);
+  const markdown = formatLectureMarkdown(lecture, filterPrivateNotesForExport(lecture?.id ?? blocks[0]?.lectureId, blocks));
 
   if (mode === 'clipboard') {
     try {
