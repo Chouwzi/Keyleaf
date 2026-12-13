@@ -103,6 +103,7 @@ export class BrowserLiveAdapter implements TransportPort {
           }
         },
         onToast: (ok, message) => this.emitToast(ok, message),
+        onCaptureError: (message) => this.emitToast(false, message),
         onPipelineNotice: (_code, userMessage) => this.emitToast(false, userMessage),
       },
     });

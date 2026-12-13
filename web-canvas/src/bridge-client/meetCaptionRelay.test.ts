@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BrowserLiveHostLink,
   parseMeetCaptionMessage,
@@ -170,6 +170,12 @@ function createStubAiClient() {
 }
 
 describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    Object.defineProperty(navigator, 'webdriver', { value: undefined, configurable: true });
+  });
+
   it.each([false, true])('finalizes new browser recordings with local audio backup %s', async (saveLocalAudioBackup) => {
     const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
     const course = store.saveCourse({ title: 'Backup Test', colorHex: '#15803D' });
@@ -612,6 +618,106 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
 
     expect(await loadPcAudioBlob(lectureId)).toBeNull();
     expect(ai.completeAudioChunk).toHaveBeenCalledTimes(0);
+
+    runtime.dispose();
+  });
+
+  /**
+   * Starts a production host link on a fresh notebook with a fake audio session,
+   * so a case only has to say what the model should answer. Capture is started
+   * and the start reply is asserted, after which `session.current` is live.
+   */
+  async function startHostLink(
+    title: string,
+    colorHex: string,
+    aiClient: PcAiClientLike,
+  ): Promise<{
+    runtime: ReturnType<typeof createHostRuntime>;
+    session: { current: BrowserAudioSessionCallbacks | null };
+  }> {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    store.saveCourse({ title, colorHex });
+    store.updateEndpoint({ liveModel: 'deepseek-chat' }, { apiKey: 'sk-test' });
+    const session: { current: BrowserAudioSessionCallbacks | null } = { current: null };
+    const audioSessionFactory: BrowserAudioSessionFactory = (cb) => {
+      session.current = cb;
+      return {
+        async start() {},
+        pause() {},
+        async resume() {},
+        async stop() {
+          return null;
+        },
+      };
+    };
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory,
+      aiClient,
+      targetWindow: createMockMessageWindow() as unknown as Window,
+      enableWebSpeechPreview: false,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    const courseId = runtime.read().document.courses[0]!.id;
+    const reply = await runtime.submit('capture.start', { courseId });
+    expect(reply.ok).toBe(true);
+    return { runtime, session };
+  }
+
+  it('structures browser speech into notes through the production host link', async () => {
+    vi.stubGlobal('SpeechRecognition', class {});
+    Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
+
+    const seenTranscripts: string[] = [];
+    const completeTextChunk = vi.fn(
+      async (_s: unknown, _sys: string, _ctx: string, transcript: string) => {
+        seenTranscripts.push(transcript);
+        return {
+          rawContent: JSON.stringify({
+            verbatim_heard: transcript,
+            no_lecture_content: false,
+            ops: [{ op: 'append_block', type: 'bullet', content_md: 'Ghi chú từ lời giảng.' }],
+          }),
+          latencyMs: 20,
+        };
+      },
+    );
+    const { runtime, session } = await startHostLink('Giải tích', '#2563EB', {
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
+      completeAudioChunk: vi.fn(),
+      completeTextChunk,
+      consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 5 })),
+    } as unknown as PcAiClientLike);
+    await vi.waitFor(() => expect(session.current?.onSpeechResult).toBeTruthy());
+
+    const speech = Array.from({ length: 40 }, (_, i) => `mệnh đề ${i}`).join(' ');
+    session.current!.onSpeechResult!(speech, true);
+
+    await vi.waitFor(() => expect(completeTextChunk).toHaveBeenCalledTimes(1));
+    expect(seenTranscripts[0]).toContain('mệnh đề 0');
+    await vi.waitFor(() => expect(runtime.read().document.blocks.length).toBeGreaterThan(0));
+
+    runtime.dispose();
+  });
+
+  it('surfaces a speech failure that happens after capture started as an error notice', async () => {
+    const { runtime, session } = await startHostLink('Hoá học', '#0F766E', {
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'deepseek-chat' })),
+      completeAudioChunk: vi.fn(),
+      completeTextChunk: vi.fn(),
+      consolidateDrafts: vi.fn(),
+    } as unknown as PcAiClientLike);
+    const noticesBefore = runtime.read().notices.length;
+
+    // The start intent is already answered; the shell must still learn that
+    // transcription cannot run, so the lecture does not silently stop making notes.
+    session.current!.onMicError('Microphone access was lost.');
+
+    await vi.waitFor(() => expect(runtime.read().notices.length).toBeGreaterThan(noticesBefore));
+    const notices = runtime.read().notices;
+    expect(notices[notices.length - 1]!.message).toContain('Microphone');
 
     runtime.dispose();
   });

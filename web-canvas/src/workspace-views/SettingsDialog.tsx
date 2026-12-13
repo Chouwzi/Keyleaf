@@ -30,6 +30,12 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
+import {
+  DEFAULT_TRANSCRIPT_LANGUAGE,
+  readStoredTranscriptLanguage,
+  TRANSCRIPT_LANGUAGES,
+  writeStoredTranscriptLanguage,
+} from '../shared/transcriptLanguage';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import {
   type CapturePace,
@@ -112,6 +118,7 @@ export function SettingsDialog({
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
   const [vaultResetPending, setVaultResetPending] = useState(false);
+  const [spokenLanguage, setSpokenLanguage] = useState<string>(DEFAULT_TRANSCRIPT_LANGUAGE);
 
   const settingsFormRef = useRef<AppSettings>(settingsForm);
   settingsFormRef.current = settingsForm;
@@ -163,6 +170,7 @@ export function SettingsDialog({
     setClearApiKey(false);
     setClearCfAccessSecret(false);
     setVaultResetPending(false);
+    setSpokenLanguage(readStoredTranscriptLanguage());
   }, [
     open,
     settings,
@@ -312,6 +320,7 @@ export function SettingsDialog({
   };
 
   const handleSave = () => {
+    writeStoredTranscriptLanguage(spokenLanguage);
     if (cloudSyncAvailable) {
       saveStoredServiceMode(draftServiceMode, serviceModeStorage);
     }
@@ -435,6 +444,17 @@ export function SettingsDialog({
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, noiseSuppression: checked }))
             }
+          />
+
+          <CustomSelect
+            id="settings-spoken-language"
+            label="Spoken language"
+            value={spokenLanguage}
+            options={TRANSCRIPT_LANGUAGES.map((lang) => ({
+              value: lang.value,
+              label: lang.label,
+            }))}
+            onChange={(val) => setSpokenLanguage(val)}
           />
         </section>
 

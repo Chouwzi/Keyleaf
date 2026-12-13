@@ -702,6 +702,55 @@ describe('SettingsDialog (Stitch redesign + contract preservation)', () => {
     expect(document.body.textContent).toContain('Settings saved');
   });
 
+  it('remembers the spoken language on this device when settings are saved', () => {
+    window.localStorage.clear();
+    const onSavePrefs = vi.fn();
+    mount(
+      <SettingsDialog
+        open
+        settings={BASE_SETTINGS}
+        theme="light"
+        permissions={{
+          microphoneGranted: true,
+          notificationsGranted: true,
+          batteryUnrestricted: true,
+        }}
+        testConnectionResult={null}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        onSaveStudioPreferences={onSavePrefs}
+        onTestConnection={vi.fn()}
+        onSetTheme={vi.fn()}
+        onRequestPermission={vi.fn()}
+      />,
+    );
+
+    const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    const trigger = dialog.querySelector('#settings-spoken-language') as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    expect(trigger.textContent).toContain('Vietnamese');
+
+    act(() => {
+      trigger.click();
+    });
+    const japanese = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).find((opt) => opt.textContent?.includes('Japanese'));
+    expect(japanese).toBeDefined();
+    act(() => {
+      japanese!.click();
+    });
+
+    const saveBtn = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === 'Save',
+    );
+    act(() => {
+      saveBtn!.click();
+    });
+
+    expect(window.localStorage.getItem('keyleaf_transcript_language_v1')).toBe('ja-JP');
+  });
+
   it('renders signed-in Academic profile with Manage and Sign out actions', () => {
     const onOpenAccount = vi.fn();
     const onSignOut = vi.fn();

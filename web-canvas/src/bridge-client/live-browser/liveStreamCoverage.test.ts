@@ -156,6 +156,102 @@ describe('1. Vite /__ai_proxy zero-buffering SSE pass-through vs JSON compatibil
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer mock-provider');
   });
 
+  it('refuses an oversized request envelope and an oversized decoded body before calling upstream', async () => {
+    // Envelope guard: the raw request body may not grow past the cap.
+    const fakeFetch = vi.fn(async () => new Response('ok', { status: 200 }));
+    const oversized = makeMockProxyPair();
+    handleAiProxyRequest(
+      oversized.req,
+      oversized.res,
+      vi.fn(),
+      fakeFetch as unknown as typeof fetch,
+    );
+    const nineMb = Buffer.alloc(9 * 1024 * 1024, 0x61);
+    oversized.reqEmitter.emit('data', nineMb);
+    oversized.reqEmitter.emit('data', nineMb);
+    await vi.waitFor(() => expect(oversized.state.resEnded).toBe(true));
+    expect(oversized.res.statusCode).toBe(413);
+    expect(fakeFetch).not.toHaveBeenCalled();
+
+    // Decoded guard: base64 audio that would expand past the upstream limit.
+    const decodedFetch = vi.fn(async () => new Response('ok', { status: 200 }));
+    const bigClip = makeMockProxyPair({
+      origin: 'http://127.0.0.1:5173',
+      'sec-fetch-site': 'same-origin',
+    });
+    handleAiProxyRequest(
+      bigClip.req,
+      bigClip.res,
+      vi.fn(),
+      decodedFetch as unknown as typeof fetch,
+    );
+    const audio = Buffer.alloc(12 * 1024 * 1024 + 16, 0x00);
+    bigClip.reqEmitter.emit(
+      'data',
+      Buffer.from(
+        JSON.stringify({
+          targetUrl: 'http://127.0.0.1:8045/v1/audio/transcriptions',
+          bodyBase64: audio.toString('base64'),
+        }),
+      ),
+    );
+    bigClip.reqEmitter.emit('end');
+    await vi.waitFor(() => expect(bigClip.state.resEnded).toBe(true));
+    expect(bigClip.res.statusCode).toBe(413);
+    expect(decodedFetch).not.toHaveBeenCalled();
+  });
+
+  it('forwards a base64 audio body decoded to bytes once it fits the limit', async () => {
+    const fakeFetch = vi.fn(async () => new Response(
+      JSON.stringify({ text: 'ok' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )) as unknown as typeof fetch;
+
+    const { reqEmitter, req, res, writtenChunks } = makeMockProxyPair({
+      origin: 'http://127.0.0.1:5173', 'sec-fetch-site': 'same-origin',
+    });
+    handleAiProxyRequest(req, res, vi.fn(), fakeFetch);
+    const audio = Buffer.from([1, 2, 3, 4, 5]);
+    reqEmitter.emit('data', Buffer.from(JSON.stringify({
+      targetUrl: 'http://127.0.0.1:8045/v1/audio/transcriptions',
+      headers: { 'Content-Type': 'multipart/form-data; boundary=x', Authorization: 'Bearer mock' },
+      bodyBase64: audio.toString('base64'),
+    })));
+    reqEmitter.emit('end');
+
+    await vi.waitFor(() => expect(writtenChunks.join('')).toContain('"text":"ok"'));
+    const [, init] = vi.mocked(fakeFetch).mock.calls[0]!;
+    expect(new Uint8Array(init?.body as Uint8Array)).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
+  });
+
+  it('refuses an upstream answer that grows past the response cap', async () => {
+    // A server that answers with a huge body must not be able to exhaust the
+    // dev process, and the caller must see a clear failure rather than a
+    // half-cut body that no longer parses.
+    const huge = new Uint8Array(12 * 1024 * 1024 + 32);
+    const fakeFetch = vi.fn(async () => new Response(huge, { status: 200 })) as unknown as typeof fetch;
+
+    const { reqEmitter, req, res, state, writtenChunks } = makeMockProxyPair({
+      origin: 'http://127.0.0.1:5173',
+      'sec-fetch-site': 'same-origin',
+    });
+    handleAiProxyRequest(req, res, vi.fn(), fakeFetch);
+    reqEmitter.emit(
+      'data',
+      Buffer.from(
+        JSON.stringify({
+          targetUrl: 'http://127.0.0.1:8045/v1/audio/transcriptions',
+          bodyBase64: Buffer.from([1, 2, 3]).toString('base64'),
+        }),
+      ),
+    );
+    reqEmitter.emit('end');
+
+    await vi.waitFor(() => expect(state.resEnded).toBe(true));
+    expect(res.statusCode).toBe(502);
+    expect(writtenChunks.join('')).toContain('too large');
+  });
+
   it('rejects non-http(s) schemes, embedded credentials, and cloud metadata/link-local hosts without calling fetch', async () => {
     const blockedSchemes = [
       'file:///etc/passwd',
