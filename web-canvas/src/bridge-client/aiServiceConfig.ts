@@ -42,8 +42,11 @@ export interface ProbePersonalModelsResult {
 
 const MAX_PERSONAL_MODELS_RESPONSE_BYTES = 512 * 1024; // 512 KiB
 const DEFAULT_PERSONAL_PROBE_TIMEOUT_MS = 12_000;
+// Single model ID, optionally namespaced as `provider/model`. `:` is allowed in the bare segment so
+// Ollama-style tags (`llama3.2:latest`, `qwen2.5:7b`) survive discovery - the desktop shell's
+// `validate_model_name` accepts `:` as well. Exactly one `/` is allowed (no multi-slash paths).
 const PERSONAL_MODEL_ID_REGEX =
-  /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}(?:\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79})?$/;
+  /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/)?[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 
 function getDefaultStorage(): Storage | null {
   try {

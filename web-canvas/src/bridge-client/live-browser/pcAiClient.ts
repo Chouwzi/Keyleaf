@@ -80,8 +80,11 @@ const REASONING_REJECT_RE =
 const INVALID_API_KEY_400_RE =
   /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:not valid|invalid|expired|missing|required)\b|\b(?:pass|provide|enter|invalid|missing)[^.\n]{0,25}\b(?:valid\s+)?api[\s_-]?key\b|\bapi_key_invalid\b/i;
 
+// Model names routinely contain dots (`gemini-2.5-flash`, `gpt-4.1`, `llama3.2:latest`), so the
+// gap between `model(s)` and the failure phrase must allow `.` and only stop at a real sentence
+// boundary (dot followed by whitespace or end of string). `models/<id>` prefixes are matched too.
 const MODEL_NOT_FOUND_400_RE =
-  /\bmodel\b[^.\n]{0,60}\b(?:not found|does not exist|doesn't exist|unknown|no longer available)\b|\b(?:unknown|invalid|nonexistent)\s+model(?:\s+id)?\b|\bis not a valid model(?:\s+id)?\b/i;
+  /\bmodels?\b(?:[^\n.]|\.(?!\s|$)){0,60}\b(?:not found|does not exist|doesn't exist|unknown|no longer available)\b|\b(?:unknown|invalid|nonexistent)\s+models?(?:\s+id)?\b|\bis not a valid models?(?:\s+id)?\b/i;
 
 const EXPLICIT_EFFORT_SUFFIX_RE = /-(?:none|minimal|low|medium|high|xhigh)$/i;
 const STREAM_REJECT_RE = /\b(?:stream(?:ing)?|sse)\b/i;
@@ -123,6 +126,16 @@ const STRING_ERROR_CODE_TO_HTTP: Record<string, number> = {
   request_timeout: 504,
   deadline_exceeded: 504,
 };
+
+// Google `google.rpc.ErrorInfo.reason` values that mean "key is valid but not permitted to call".
+// The Gemini OpenAI-compatible endpoint reports all of these as HTTP 400, not 403.
+const API_KEY_BLOCKED_REASONS: ReadonlySet<string> = new Set([
+  'API_KEY_HTTP_REFERRER_BLOCKED',
+  'API_KEY_IP_ADDRESS_BLOCKED',
+  'API_KEY_SERVICE_BLOCKED',
+  'API_KEY_ANDROID_APP_BLOCKED',
+  'API_KEY_IOS_APP_BLOCKED',
+]);
 
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
@@ -381,9 +394,9 @@ function inferSpecificStatusFrom400(
     if (typeof reason !== 'string') continue;
     const upper = reason.trim().toUpperCase();
     if (upper === 'API_KEY_INVALID' || upper === 'API_KEY_EXPIRED') return 401;
-    if (upper === 'API_KEY_HTTP_REFERRER_BLOCKED' || upper === 'API_KEY_IP_ADDRESS_BLOCKED') {
-      return 403;
-    }
+    // Google returns every one of these as HTTP 400 INVALID_ARGUMENT; they all mean the key is
+    // authentic but not allowed to make this call, so map them together to a permission error.
+    if (API_KEY_BLOCKED_REASONS.has(upper)) return 403;
   }
 
   if (INVALID_API_KEY_400_RE.test(errMessage)) return 401;
