@@ -152,12 +152,11 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
 
-    // Tapping bookmark seeks ExoPlayer playback to 01:32 (with optional 80ms pre-roll)
+    // The timestamp on the saved clip requests playback from 01:30.
     await driver.tapTimestampUi('01:32');
     const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
-    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(91_920);
-    expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(92_000);
+    expect(seekMsg.payload.positionMs).toBe(90_000);
 
     await driver.injectFrames([
       makePlaybackReset({
@@ -169,7 +168,7 @@ test.describe('Tier 4 Workload 7: Interrupted Capture & Dead-Letter Audio Recove
       }),
       makePlaybackTelemetry({
         lectureId: lecture.id,
-        positionMs: 91_920,
+        positionMs: 89_920,
         durationMs: 180_000,
         isPlaying: true,
         speed: 1.0,

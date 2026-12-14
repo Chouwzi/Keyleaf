@@ -42,7 +42,7 @@ import {
 test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Settings & UX Baselines', () => {
   // ── F12: Audio Timestamp Sync & Floating Player (5 tests) ──────────────────
 
-  test('F12: block [mm:ss] timestamp is visible without hover and tapping emits playback.seek', async ({
+  test('F12: block [mm:ss] timestamp is visible without hover and tapping seeks two seconds early', async ({
     page,
   }) => {
     const driver = new BridgeDriver(page);
@@ -66,7 +66,17 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
-        blocks: [blk],
+        blocks: [
+          makeNoteBlock({
+            id: 'blk_intro',
+            lectureId: lecture.id,
+            sortKey: 'a-1',
+            audioStartMs: 1_000,
+            audioEndMs: 6_000,
+            status: 'stable',
+          }),
+          blk,
+        ],
       }),
     ]);
 
@@ -83,7 +93,11 @@ test.describe('Tier 1 — F12..F16 Playback, Search, Organization, Export, Setti
     await driver.tapTimestampUi('00:12');
     const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
-    expect(seek.payload.positionMs).toBe(12_000);
+    expect(seek.payload.positionMs).toBe(10_000);
+
+    await driver.tapTimestampUi('00:01');
+    const seekNearStart = await driver.waitForIntent('playback.seek');
+    expect(seekNearStart.payload.positionMs).toBe(0);
   });
 
   test('F12: playback reset and telemetry render custom Audio Player Bar and highlight matching active block', async ({
