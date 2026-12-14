@@ -17,6 +17,7 @@ import com.keyleaf.core.model.NotebookDeltaPatch
 import com.keyleaf.core.model.NotebookEditBlockPayload
 import com.keyleaf.core.model.NotebookExportMarkdownPayload
 import com.keyleaf.core.model.NotebookReadyPayload
+import com.keyleaf.core.model.NotebookRenameLecturePayload
 import com.keyleaf.core.model.NotebookSaveAnchorPayload
 import com.keyleaf.core.model.NotebookSearchPayload
 import com.keyleaf.core.model.CourseIdPayload

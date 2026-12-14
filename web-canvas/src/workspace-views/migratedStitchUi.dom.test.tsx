@@ -166,7 +166,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       '[role="toolbar"][aria-label="Recorder controls"]',
     ) as HTMLElement | null;
     expect(pill).not.toBeNull();
-    expect(pill!.querySelector('button[aria-label="Start recording"]')).not.toBeNull();
+    expect(pill!.querySelector('button[aria-label="Start Lecture"]')).not.toBeNull();
     expect(pill!.querySelector('button[aria-label="Open editing toolbar"]')).not.toBeNull();
 
     // Ask and the outline now live in the studio rail sheet opened from the header

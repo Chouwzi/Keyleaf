@@ -951,7 +951,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
 .kl-pill {
   display: inline-flex;
   align-items: center;
-  height: 48px;
+  height: 56px;
   padding: 4px;
   border-radius: 9999px;
   background-color: var(--bg-dock);
@@ -964,8 +964,10 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
 }
 
 @keyframes kl-pill-grow {
-  from { transform: scale(0.6); opacity: 0; }
-  to { transform: scale(1); opacity: 1; }
+  /* No scale: the pill's entrance must never shrink the 44x44 touch targets
+     inside it (the UX-6 audit measures real bounding boxes mid-animation). */
+  from { transform: translateY(6px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
 }
 
 .kl-pill-tools {
@@ -982,7 +984,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
 .kl-pill[data-open='false'] .kl-pill-tools {
   grid-template-columns: 0fr;
   opacity: 0;
-  transform: scale(0.5);
+  transform: translateX(-6px);
   pointer-events: none;
   visibility: hidden;
   transition-property: grid-template-columns, opacity, transform, visibility;
@@ -1034,8 +1036,9 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 48px;
+  /* UX-6: the record button is the primary action, so its hit box is 44x44. */
+  width: 44px;
+  height: 44px;
   border-radius: 9999px;
   transition: transform 150ms ease;
 }
