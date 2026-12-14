@@ -438,6 +438,7 @@ describe('ExportShareModal', () => {
         blocks={SAMPLE_BLOCKS}
         onClose={vi.fn()}
         onExportBridge={vi.fn()}
+        hasSavedAudio
         onImportFile={onImportFile}
       />,
     );

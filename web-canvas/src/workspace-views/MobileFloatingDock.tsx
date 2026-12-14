@@ -333,7 +333,6 @@ export function MobileFloatingDock({
             variant="icon"
             className="kl-dock-icon"
             aria-label="Import File"
-            title="Import File"
             loading={importingFile}
             disabled={importingFile}
             onClick={onImportFile}

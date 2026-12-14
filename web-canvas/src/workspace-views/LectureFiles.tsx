@@ -92,7 +92,7 @@ export function LectureFiles({
       <ul className="m-0 list-none p-0">
         {files.map((file) => (
           <li key={file.id} className="border-t border-[var(--border-hairline)] py-2">
-            <p className="m-0 break-words text-sm font-medium" title={file.title}>{file.title}</p>
+            <p className="m-0 break-words text-sm font-medium">{file.title}</p>
             {file.durationMs !== null ? (
               <p className="m-0 text-xs text-[var(--text-secondary)]">
                 {formatExportTimestampMs(file.durationMs)}
