@@ -249,7 +249,8 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     const dock = el.querySelector('nav[aria-label="Lecture quick actions"]');
     expect(dock?.querySelector('button[aria-label="Lecture outline"]')).toBeNull();
     expect(dock?.querySelector('button[aria-label="Start Lecture"]')).not.toBeNull();
-    expect(dock?.querySelector('button[aria-label="Export"]')).not.toBeNull();
+    expect(dock?.querySelector('button[aria-label="Export & Share"]')).not.toBeNull();
+    expect(dock?.querySelector('button[aria-label="Import File"]')).toBeNull();
 
     const menu = el.querySelector<HTMLButtonElement>('button[aria-label="Show sidebar"]');
     expect(menu).not.toBeNull();

@@ -413,7 +413,7 @@ describe('LectureFiles', () => {
         onRefresh={onRefresh}
       />,
     );
-    const buttons = [...el.querySelectorAll('li button')];
+    const buttons = [...el.querySelectorAll<HTMLButtonElement>('li button')];
     expect(buttons.map((button) => button.textContent?.trim())).toEqual(['Open file', 'Generate notes']);
     await act(async () => buttons[1]!.click());
     expect(submit).toHaveBeenCalledWith(
