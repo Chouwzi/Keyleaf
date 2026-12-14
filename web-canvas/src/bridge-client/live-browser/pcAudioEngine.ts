@@ -556,7 +556,9 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
             },
           });
         } catch {
-          callbacks.onMicError('Share a browser tab with audio enabled to capture your meeting.');
+          callbacks.onMicError(
+            'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.',
+          );
           throw new Error('Display capture permission denied');
         }
 

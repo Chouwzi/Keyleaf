@@ -272,6 +272,46 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     ]);
   });
 
+  it('keeps Ollama-style colon-tagged model IDs (llama3.2:latest, qwen2.5:7b) in discovery results', async () => {
+    const ollamaFetch = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe('http://127.0.0.1:11434/v1/models');
+      return new Response(
+        JSON.stringify({
+          object: 'list',
+          data: [
+            { id: 'llama3.2:latest' },
+            { id: 'qwen2.5:7b' },
+            { id: 'meta-llama/llama3.2:latest' },
+            { id: 'still-not/allowed:tag' },
+            { id: 'a/b/c' },
+            { id: 'bad id with spaces' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await probePersonalServerModels(
+      {
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        apiKey: '',
+        cfAccessClientId: '',
+        cfAccessClientSecret: '',
+      },
+      { fetchFn: ollamaFetch },
+    );
+
+    const ids = result.models.map((m) => m.id);
+    expect(result.ok).toBe(true);
+    expect(ids).toContain('llama3.2:latest');
+    expect(ids).toContain('qwen2.5:7b');
+    expect(ids).toContain('meta-llama/llama3.2:latest');
+    // Traversal, multi-slash, and whitespace IDs are still rejected.
+    expect(ids).not.toContain('a/b/c');
+    expect(ids).not.toContain('bad id with spaces');
+    expect(ids.every((id) => !id.includes('..'))).toBe(true);
+  });
+
   it('routes HostedSynthesisBridge and BrowserLiveHostLink hosted mode cleanly with MODEL_NOT_ALLOWED self-heal and user_locked preservation', async () => {
     const validWav = createValidWavBytes();
 

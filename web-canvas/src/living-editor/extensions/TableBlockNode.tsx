@@ -13,6 +13,7 @@ import { useEditorEditable } from './useEditorEditable';
 
 export interface TableBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   onEditBlock?: (input: {
     blockId: string;
     type?: BlockType | null;
@@ -62,6 +63,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as TableBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
   const editable = useEditorEditable(editor);
 
   const [copiedKind, setCopiedKind] = useState<'csv' | 'md' | null>(null);
@@ -213,6 +215,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel="Edit Table"
         align="end"
@@ -223,6 +226,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
           <CustomTextarea
             id={`table-body-${blockId}`}
             label="Table source"
+            autoFocus
             monospace
             rows={6}
             spellCheck={false}
@@ -246,14 +250,20 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
             )}
           </div>
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
             <CustomButton
               variant="primary"
               size="sm"
               disabled={!previewParsed}
-              onClick={handleSave}
+              onClick={() => {
+                handleSave();
+                dismissSlashPopover();
+              }}
             >
               Done
             </CustomButton>

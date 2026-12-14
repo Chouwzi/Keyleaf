@@ -209,6 +209,7 @@ export interface NotebookIntentPayloads {
   };
   'notebook.deleteBlock': { lectureId: string; blockId: string };
   'notebook.search': { query: string };
+  'notebook.searchTasks': Record<string, never>;
   'notebook.exportMarkdown': { lectureId: string; mode: ExportMode };
   'notebook.saveAnchor': { lectureId: string; blockId: string | null };
   'notebook.runAssistant': RunAssistantPayload;
@@ -1190,6 +1191,8 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
         );
       case 'notebook.search':
         return hasOnlyKeys(payload, SEARCH_KEYS) && isString(payload.query);
+      case 'notebook.searchTasks':
+        return hasOnlyKeys(payload, EMPTY_KEYS);
       case 'notebook.exportMarkdown':
         return (
           hasOnlyKeys(payload, EXPORT_KEYS) &&

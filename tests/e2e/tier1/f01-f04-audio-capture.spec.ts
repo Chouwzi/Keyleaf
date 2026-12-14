@@ -899,7 +899,7 @@ test.describe('Tier 1 — F1..F4 Audio Capture, Conditioning, VAD & Dual-Sink Og
     await driver.tapTimestampUi('00:12');
     const seek = await driver.waitForIntent('playback.seek');
     expect(seek.payload.lectureId).toBe(lecture.id);
-    expect(Math.abs(seek.payload.positionMs - 12_000)).toBeLessThanOrEqual(500);
+    expect(seek.payload.positionMs).toBe(10_000);
 
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);

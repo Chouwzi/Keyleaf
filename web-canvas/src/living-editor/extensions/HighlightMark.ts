@@ -1,24 +1,28 @@
 import { Mark, mergeAttributes } from '@tiptap/core';
+import {
+  isCustomHighlightHex,
+  isHighlightColor,
+  isPresetHighlightColor,
+  normalizeHighlightColor,
+  PRESET_HIGHLIGHT_COLORS,
+  resolveHighlightCssColors,
+  type CustomHighlightHex,
+  type HighlightColor,
+  type PresetHighlightColor,
+} from '../../shared/colorUtils';
 
-export type HighlightColor = 'amber' | 'blue' | 'green' | 'rose' | 'purple';
+export {
+  isCustomHighlightHex,
+  isHighlightColor,
+  isPresetHighlightColor,
+  normalizeHighlightColor,
+  resolveHighlightCssColors,
+  type CustomHighlightHex,
+  type HighlightColor,
+  type PresetHighlightColor,
+};
 
-export const HIGHLIGHT_COLORS: readonly HighlightColor[] = [
-  'amber',
-  'blue',
-  'green',
-  'rose',
-  'purple',
-] as const;
-
-const HIGHLIGHT_COLOR_SET: ReadonlySet<string> = new Set(HIGHLIGHT_COLORS);
-
-export function isHighlightColor(value: unknown): value is HighlightColor {
-  return typeof value === 'string' && HIGHLIGHT_COLOR_SET.has(value);
-}
-
-export function normalizeHighlightColor(value: unknown): HighlightColor {
-  return isHighlightColor(value) ? value : 'amber';
-}
+export const HIGHLIGHT_COLORS: readonly PresetHighlightColor[] = PRESET_HIGHLIGHT_COLORS;
 
 export interface HighlightMarkOptions {
   HTMLAttributes: Record<string, unknown>;
@@ -61,11 +65,18 @@ export const HighlightMark = Mark.create<HighlightMarkOptions>({
 
   renderHTML({ HTMLAttributes }) {
     const color = normalizeHighlightColor(HTMLAttributes['data-hl-color']);
+    const customStyle = isCustomHighlightHex(color)
+      ? (() => {
+          const css = resolveHighlightCssColors(color);
+          return `background-color: ${css.bg};`;
+        })()
+      : undefined;
     return [
       'mark',
       mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, {
         class: 'vn-hl',
         'data-hl-color': color,
+        ...(customStyle ? { style: customStyle } : {}),
       }),
       0,
     ];

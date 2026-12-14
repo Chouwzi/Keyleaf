@@ -62,6 +62,14 @@ export function readPrivateNoteSnapshot(lectureId: string | null | undefined): s
   return serializePrivateNoteIds(settings.marked, settings.publicIds);
 }
 
+export function readPrivateSearchMarkers(lectureId: string): string[] | null {
+  try {
+    return [...parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId)).marked];
+  } catch {
+    return null;
+  }
+}
+
 function applyLineage(settings: PrivacySettings, pending: PendingLineage | undefined): void {
   if (!pending) return;
   for (const id of pending.inherited) {

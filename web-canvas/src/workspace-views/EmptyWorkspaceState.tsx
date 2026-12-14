@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AppTheme, Course } from '../bridge-client/types';
+import type { AppTheme, CaptureSourceKind, Course } from '../bridge-client/types';
 import { CustomButton, FluidDropletOrb, Icon, KeyleafLogo } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 
@@ -8,6 +8,7 @@ export interface EmptyWorkspaceStateProps {
   theme?: AppTheme;
   rmsDb?: number;
   isRecordingActive?: boolean;
+  pendingCaptureSourceKind?: CaptureSourceKind | null;
   activeCourse?: Course | null;
   isCompact?: boolean;
   onNewCourse?: () => void;
@@ -31,6 +32,7 @@ export function EmptyWorkspaceState({
   theme = 'light',
   rmsDb = -54,
   isRecordingActive = true,
+  pendingCaptureSourceKind = null,
   activeCourse = null,
   isCompact = false,
   onNewCourse,
@@ -52,7 +54,7 @@ export function EmptyWorkspaceState({
         return;
       }
       const key = event.key.toLowerCase();
-      if (key === 'r' && onStartLecture) {
+      if (key === 'r' && onStartLecture && pendingCaptureSourceKind === null) {
         event.preventDefault();
         onStartLecture();
       } else if (key === 'n' && onNewBlankNote) {
@@ -63,7 +65,7 @@ export function EmptyWorkspaceState({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [variant, isCompact, onStartLecture, onNewBlankNote]);
+  }, [variant, isCompact, onStartLecture, onNewBlankNote, pendingCaptureSourceKind]);
 
   const audioLevel = Math.min(1, Math.max(0, (rmsDb + 60) / 50));
 
@@ -195,13 +197,29 @@ export function EmptyWorkspaceState({
           >
             {onStartLecture ? (
               <CustomButton
-                variant="primary"
+                variant={pendingCaptureSourceKind !== null ? 'secondary' : 'primary'}
                 visualSize={isCompact ? undefined : 'md'}
                 className={isCompact ? 'w-full rounded-[10px]' : undefined}
+                loading={pendingCaptureSourceKind !== null}
                 onClick={onStartLecture}
               >
-                <Icon name="play" size={14} />
-                <span>Start Lecture</span>
+                <Icon
+                  name={
+                    pendingCaptureSourceKind === 'meeting'
+                      ? 'monitor'
+                      : pendingCaptureSourceKind !== null
+                        ? 'mic'
+                        : 'play'
+                  }
+                  size={14}
+                />
+                <span>
+                  {pendingCaptureSourceKind === 'meeting'
+                    ? 'Choose screen to start...'
+                    : pendingCaptureSourceKind !== null
+                      ? 'Waiting for permission...'
+                      : 'Start Lecture'}
+                </span>
               </CustomButton>
             ) : null}
 
@@ -251,19 +269,18 @@ export function EmptyWorkspaceState({
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto px-6 py-6 md:px-10 md:py-7">
-      {!isCompact ? (
-        <header data-studio-header="desktop" className="kl-empty-meta-bar">
-          <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-            Keyleaf · Lecture Studio
-          </span>
-        </header>
-      ) : null}
       <section className="kl-empty-stage">
         <div className="mb-4">
           <FluidDropletOrb size={isCompact ? 'md' : 'lg'} theme={theme} showRipples interactive />
         </div>
 
-        <KeyleafLogo size={26} className="mb-3" />
+        {!isCompact ? (
+          <header className="mb-3 flex items-center justify-center">
+            <KeyleafLogo size={26} />
+          </header>
+        ) : (
+          <KeyleafLogo size={26} className="mb-3" />
+        )}
 
         <h1
           className="m-0 text-[22px] font-semibold leading-[1.25] tracking-[-0.02em] text-balance md:text-[24px]"

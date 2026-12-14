@@ -11,12 +11,12 @@ import { normalizeHighlightColor, type HighlightColor } from '../extensions/High
 import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 
 const HIGHLIGHT_COLOR_PREFIX_RE =
-  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([\s\S]+)$/;
+  /^\[(amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([\s\S]+)$/;
 
 const MAX_INLINE_NESTING_DEPTH = 6;
 
@@ -341,7 +341,7 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
   } else if (token.startsWith('==') && token.endsWith('==') && token.length > 4) {
     const rawInner = token.slice(2, -2);
     const colorMatch = rawInner.match(HIGHLIGHT_COLOR_PREFIX_RE);
-    const color: HighlightColor = colorMatch ? (colorMatch[1] as HighlightColor) : 'amber';
+    const color: HighlightColor = colorMatch ? normalizeHighlightColor(colorMatch[1]) : 'amber';
     const inner = colorMatch ? colorMatch[2]! : rawInner;
     const mark: InlineMark = { type: 'highlight', attrs: { color } };
     if (depth < MAX_INLINE_NESTING_DEPTH) {
@@ -830,6 +830,24 @@ export function findBlockRange(
   return null;
 }
 
+function findLastAdjacentBlockRange(
+  doc: ProseMirrorNode,
+  blockId: string,
+): { pos: number; end: number; node: ProseMirrorNode } | null {
+  let offset = 0;
+  let range: { pos: number; end: number; node: ProseMirrorNode } | null = null;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    if (child.attrs.blockId === blockId) {
+      range = { pos: offset, end: offset + child.nodeSize, node: child };
+    } else if (range) {
+      break;
+    }
+    offset += child.nodeSize;
+  }
+  return range;
+}
+
 export function findPrecedingBlockId(
   doc: ProseMirrorNode,
   blockId: string,
@@ -889,7 +907,7 @@ export function insertBlockIntoEditor(
 
   let insertPos: number | null = null;
   if (afterBlockId) {
-    const anchor = findBlockRange(doc, afterBlockId);
+    const anchor = findLastAdjacentBlockRange(doc, afterBlockId);
     if (anchor) {
       insertPos = anchor.end;
     }

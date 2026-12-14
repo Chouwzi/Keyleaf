@@ -235,7 +235,7 @@ export class InMemoryHostLink implements HostLink {
     this.store.applyUserCreateBlock({
       lectureId: lecture.id,
       type: 'audio_bookmark',
-      contentMd: 'Audio saved — tap to listen',
+      contentMd: 'Audio saved - tap to listen',
     });
     this.importedAudioBlobs.set(lecture.id, file);
     this.emitNotebookReset();
@@ -401,6 +401,11 @@ export class InMemoryHostLink implements HostLink {
         const hits = this.store.search(frame.payload.query);
         this.emitNotebookDelta({ searchQuery: frame.payload.query, searchHits: hits });
         this.replyOk(frame.intentId, { query: frame.payload.query, hits });
+        return;
+      }
+
+      case 'notebook.searchTasks': {
+        this.replyOk(frame.intentId, { hits: this.store.searchTasks() });
         return;
       }
 

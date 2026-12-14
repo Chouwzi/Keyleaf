@@ -15,6 +15,7 @@ export type SegmentedControlProps<T extends string> = Readonly<{
   value: T;
   options: ReadonlyArray<SegmentedOption<T>>;
   onChange: (value: T) => void;
+  disabled?: boolean;
   fullWidth?: boolean;
   size?: SegmentedControlSize;
   className?: string;
@@ -43,13 +44,14 @@ export function SegmentedControl<T extends string>({
   value,
   options,
   onChange,
+  disabled = false,
   fullWidth = false,
   size = 'sm',
   className,
 }: SegmentedControlProps<T>) {
   const isFullWidth = fullWidth || Boolean(className?.includes('w-full'));
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    if (options.length === 0) return;
+    if (disabled || options.length === 0) return;
     let nextIndex: number | null = null;
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
       nextIndex = (currentIndex + 1) % options.length;
@@ -69,10 +71,12 @@ export function SegmentedControl<T extends string>({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
+      aria-disabled={disabled ? 'true' : undefined}
       className={cn(
         isFullWidth ? 'grid w-full items-center' : 'inline-flex items-center',
         'gap-0.5',
         TRACK_SIZE_CLASS[size],
+        disabled && 'opacity-60',
         className,
       )}
       style={{
@@ -89,12 +93,16 @@ export function SegmentedControl<T extends string>({
             key={opt.value}
             type="button"
             role="radio"
+            disabled={disabled}
             aria-checked={active}
             aria-label={opt.ariaLabel}
-            onClick={() => onChange(opt.value)}
+            onClick={() => {
+              if (!disabled) onChange(opt.value);
+            }}
             onKeyDown={(e) => handleKeyDown(e, idx)}
             className={cn(
-              'group inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0',
+              'group inline-flex min-h-[44px] min-w-[44px] items-center justify-center border-0 bg-transparent p-0',
+              disabled ? 'cursor-not-allowed' : 'cursor-pointer',
               HIT_MARGIN_CLASS[size],
               isFullWidth ? 'w-full' : undefined,
             )}
