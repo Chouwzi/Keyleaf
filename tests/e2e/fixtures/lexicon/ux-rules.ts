@@ -58,7 +58,7 @@ interface RawUxRulesFile {
     readonly exportButton: 'Export';
     readonly copyNotes: 'Copy Notes';
     readonly saveNoteFile: 'Save Note File';
-    readonly missedAudioCard: 'Audio saved — tap to listen';
+    readonly missedAudioCard: 'Audio saved - tap to listen';
   };
 }
 

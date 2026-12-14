@@ -88,7 +88,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
   return (
     <CustomDialog
       open
-      title="Up File and Video"
+      title="Import File & Video"
       description={'Add a Vietnamese summary to ' + lecture.title + '.'}
       onClose={close}
       footer={

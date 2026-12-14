@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Course } from '../bridge-client/types';
-import { CustomButton, CustomDialog, CustomInput, Icon } from '../ui-primitives';
+import {
+  ColorPicker,
+  CustomButton,
+  CustomDialog,
+  CustomInput,
+  Icon,
+  Popover,
+  Tooltip,
+} from '../ui-primitives';
 
 export const COURSE_SWATCHES = [
   { hex: '#2563EB', label: 'Blue' },
@@ -33,14 +41,20 @@ export function CourseDialog({
   const [colorHex, setColorHex] = useState<string>(COURSE_SWATCHES[0].hex);
   const [keywords, setKeywords] = useState('');
   const [nameError, setNameError] = useState<string | undefined>(undefined);
+  const [customColorOpen, setCustomColorOpen] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const customColorBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setCustomColorOpen(false);
+      return;
+    }
     setTitle(editingCourse?.title ?? '');
     setColorHex(editingCourse?.colorHex ?? COURSE_SWATCHES[0].hex);
     setKeywords(editingCourse?.glossaryHint ?? '');
     setNameError(undefined);
+    setCustomColorOpen(false);
   }, [open, editingCourse]);
 
   const handleSubmit = () => {
@@ -103,30 +117,93 @@ export function CourseDialog({
           >
             Color
           </span>
-          <div role="radiogroup" aria-label="Course color" className="flex flex-wrap items-center gap-2">
+          <div
+            role="radiogroup"
+            aria-label="Course color"
+            className="flex flex-wrap items-center gap-1.5 select-none"
+            style={{ caretColor: 'transparent' }}
+          >
             {COURSE_SWATCHES.map((swatch) => {
               const selected = swatch.hex.toLowerCase() === colorHex.toLowerCase();
               return (
-                <button
-                  key={swatch.hex}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  aria-label={swatch.label}
-                  onClick={() => setColorHex(swatch.hex)}
-                  className="inline-flex size-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-full transition-transform duration-150 active:scale-95"
-                  style={{
-                    backgroundColor: swatch.hex,
-                    color: '#ffffff',
-                    outline: selected ? '2px solid var(--accent-text)' : 'none',
-                    outlineOffset: '2px',
-                  }}
-                >
-                  {selected ? <Icon name="check" size={18} /> : null}
-                </button>
+                <Tooltip key={swatch.hex} content={swatch.label} placement="top">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={swatch.label}
+                    onClick={() => {
+                      setColorHex(swatch.hex);
+                      setCustomColorOpen(false);
+                    }}
+                    className="kl-swatch-trigger inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 focus:outline-none focus-visible:outline-none"
+                  >
+                    <span
+                      className="kl-swatch-dot inline-flex size-8 items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: swatch.hex,
+                        color: '#ffffff',
+                        boxShadow: selected
+                          ? `0 0 0 2px var(--bg-elevated), 0 0 0 4px ${swatch.hex}`
+                          : undefined,
+                      }}
+                    >
+                      {selected ? <Icon name="check" size={16} /> : null}
+                    </span>
+                  </button>
+                </Tooltip>
               );
             })}
+
+            {(() => {
+              const isCustomCourseColor = !COURSE_SWATCHES.some(
+                (swatch) => swatch.hex.toLowerCase() === colorHex.toLowerCase(),
+              );
+              return (
+                <Tooltip content="Custom color" placement="top" disabled={customColorOpen}>
+                  <button
+                    ref={customColorBtnRef}
+                    type="button"
+                    aria-label="Custom course color"
+                    aria-haspopup="dialog"
+                    aria-expanded={customColorOpen}
+                    onClick={() => setCustomColorOpen((prev) => !prev)}
+                    className="kl-swatch-trigger inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 focus:outline-none focus-visible:outline-none"
+                  >
+                    <span
+                      className="kl-swatch-dot kl-swatch-rainbow inline-flex size-8 items-center justify-center rounded-full"
+                      style={{
+                        color: '#ffffff',
+                        boxShadow: isCustomCourseColor
+                          ? `inset 0 0 0 1px rgba(15, 23, 42, 0.08), 0 0 0 2px var(--bg-elevated), 0 0 0 4px ${colorHex}`
+                          : 'inset 0 0 0 1px rgba(15, 23, 42, 0.1)',
+                      }}
+                    >
+                      {isCustomCourseColor ? <Icon name="check" size={16} /> : null}
+                    </span>
+                  </button>
+                </Tooltip>
+              );
+            })()}
           </div>
+
+          <Popover
+            open={open && customColorOpen}
+            onClose={() => setCustomColorOpen(false)}
+            anchorRef={customColorBtnRef}
+            ariaLabel="Course Color Picker"
+            align="center"
+            placement="top"
+            showArrow
+            floating
+            className="w-auto p-3.5"
+          >
+            <ColorPicker
+              value={colorHex}
+              onChange={(hex) => setColorHex(hex)}
+              showAlpha={false}
+            />
+          </Popover>
         </div>
 
         <CustomInput

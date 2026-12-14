@@ -10,6 +10,7 @@ import {
   Icon,
   Popover,
   SegmentedControl,
+  Tooltip,
 } from '../../ui-primitives';
 import { highlightCodeSync } from '../code/shikiHighlighter';
 import { formatTimestampMs } from '../types';
@@ -318,24 +319,26 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
               />
               {rendered.ok && !isPrivate ? (
                 <>
-                  <CustomButton
-                    variant="icon"
-                    size="sm"
-                    aria-label="Expand visual"
-                    title="Expand"
-                    onClick={openLightbox}
-                  >
-                    <Icon name="maximize" size={16} />
-                  </CustomButton>
-                  <CustomButton
-                    variant="icon"
-                    size="sm"
-                    aria-label="Download SVG"
-                    title="Download SVG"
-                    onClick={handleDownloadSvg}
-                  >
-                    <Icon name="download" size={16} />
-                  </CustomButton>
+                  <Tooltip content="Expand">
+                    <CustomButton
+                      variant="icon"
+                      size="sm"
+                      aria-label="Expand visual"
+                      onClick={openLightbox}
+                    >
+                      <Icon name="maximize" size={16} />
+                    </CustomButton>
+                  </Tooltip>
+                  <Tooltip content="Download SVG">
+                    <CustomButton
+                      variant="icon"
+                      size="sm"
+                      aria-label="Download SVG"
+                      onClick={handleDownloadSvg}
+                    >
+                      <Icon name="download" size={16} />
+                    </CustomButton>
+                  </Tooltip>
                 </>
               ) : null}
               <CustomButton

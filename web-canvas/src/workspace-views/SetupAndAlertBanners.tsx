@@ -1,5 +1,6 @@
 import type {
   AbnormalTerminationInfo,
+  CaptureSourceKind,
   PermissionKind,
   PermissionStatus,
 } from '../bridge-client';
@@ -9,6 +10,9 @@ export type SetupAndAlertBannersProps = Readonly<{
   permissions: PermissionStatus;
   lectureId: string | null;
   isSilenced: boolean;
+  isMeetingSource?: boolean;
+  pendingCaptureSourceKind?: CaptureSourceKind | null;
+  meetingCaptureNotice?: string | null;
   lastAbnormalTermination?: AbnormalTerminationInfo | null;
   batteryDismissed: boolean;
   interruptedLecture?: Readonly<{ id: string; title: string }> | null;
@@ -18,6 +22,8 @@ export type SetupAndAlertBannersProps = Readonly<{
   onDismissBattery: () => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onResumeLecture: (lectureId: string) => void;
+  onRetryMeetingCapture?: () => void;
+  onDismissMeetingCaptureNotice?: () => void;
 }>;
 
 function renderInterruptedBanner(params: Readonly<{
@@ -97,6 +103,9 @@ export function SetupAndAlertBanners({
   permissions,
   lectureId,
   isSilenced,
+  isMeetingSource = false,
+  pendingCaptureSourceKind = null,
+  meetingCaptureNotice = null,
   lastAbnormalTermination = null,
   batteryDismissed,
   interruptedLecture = null,
@@ -106,10 +115,14 @@ export function SetupAndAlertBanners({
   onDismissBattery,
   onRequestPermission,
   onResumeLecture,
+  onRetryMeetingCapture,
+  onDismissMeetingCaptureNotice,
 }: SetupAndAlertBannersProps) {
   const showSilenced = isSilenced && lectureId !== null;
   const showInterrupted = !showSilenced && interruptedLecture !== null;
-  const showMicPrompt = !permissions.microphoneGranted;
+  const showPendingCapture = pendingCaptureSourceKind !== null;
+  const showMeetingCaptureNotice = !showPendingCapture && Boolean(meetingCaptureNotice);
+  const showMicPrompt = !permissions.microphoneGranted && !showPendingCapture && !isMeetingSource;
   const showBatteryPrompt =
     permissions.microphoneGranted &&
     !permissions.batteryUnrestricted &&
@@ -117,12 +130,86 @@ export function SetupAndAlertBanners({
     lastAbnormalTermination !== null &&
     lastAbnormalTermination.oemGuidanceAvailable;
 
-  if (!showSilenced && !showInterrupted && !showMicPrompt && !showBatteryPrompt) {
+  if (
+    !showSilenced &&
+    !showInterrupted &&
+    !showPendingCapture &&
+    !showMeetingCaptureNotice &&
+    !showMicPrompt &&
+    !showBatteryPrompt
+  ) {
     return null;
   }
 
   return (
     <div className="flex shrink-0 flex-col gap-2 px-4 pt-3">
+      {showPendingCapture ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="pending-capture-banner"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          style={{
+            backgroundColor: 'var(--warning-bg)',
+            color: 'var(--warning-text)',
+            borderLeft: '3px solid var(--warning-border)',
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon
+              name={pendingCaptureSourceKind === 'meeting' ? 'monitor' : 'mic'}
+              size={18}
+              className="mt-0.5 shrink-0"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-[14px] font-medium">
+                {pendingCaptureSourceKind === 'meeting'
+                  ? 'Not recording yet - choose a screen or tab to start'
+                  : 'Not recording yet - allow microphone access to start'}
+              </div>
+              <div className="text-[12.5px] opacity-90">
+                {pendingCaptureSourceKind === 'meeting'
+                  ? 'Select your meeting window or browser tab with audio enabled in the browser prompt.'
+                  : 'Confirm the browser permission prompt to begin capturing audio.'}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showMeetingCaptureNotice && meetingCaptureNotice ? (
+        <div
+          role="alert"
+          data-testid="meeting-capture-notice"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          style={{
+            backgroundColor: 'var(--warning-bg)',
+            color: 'var(--warning-text)',
+            borderLeft: '3px solid var(--warning-border)',
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon name="monitor" size={18} className="mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[14px] font-medium">Meeting recording did not start</div>
+              <div className="text-[12.5px] opacity-90">{meetingCaptureNotice}</div>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {onDismissMeetingCaptureNotice ? (
+              <CustomButton variant="ghost" size="sm" onClick={onDismissMeetingCaptureNotice}>
+                Dismiss
+              </CustomButton>
+            ) : null}
+            {onRetryMeetingCapture ? (
+              <CustomButton variant="primary" size="sm" onClick={onRetryMeetingCapture}>
+                Choose Screen
+              </CustomButton>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       {showSilenced && lectureId !== null ? (
         <div
           role="alert"

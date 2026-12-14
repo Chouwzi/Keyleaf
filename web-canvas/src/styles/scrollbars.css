@@ -1,0 +1,156 @@
+/* Unified Apple-Standard Scrollbar System
+ *
+ * Automatically styles every scrollable container across Keyleaf (canvas,
+ * sidebars, popovers, dialogs, dropdowns, rails, code/math blocks) with a
+ * translucent macOS-style floating pill scrollbar in Light & Dark modes.
+ *
+ * Utility modifiers:
+ *   .kl-scroll-subtle  - compact 8px floating pill for popovers, menus, sidebars & rails
+ *   .kl-scroll-smooth  - opt-in smooth anchor scrolling (respects prefers-reduced-motion)
+ *   .kl-scroll-none    - hides scrollbar visually while preserving wheel/touch scroll
+ *
+ * Browser strategy:
+ *   - Blink / WebKit (Chrome, Edge, Safari, WebView2, WKWebView, Android WebView):
+ *     uses ::-webkit-scrollbar with transparent inset border (zero arrows, zero
+ *     layout shift on hover expansion, symmetric integer pixel sizing).
+ *   - Gecko (Firefox): gated behind @supports not selector(::-webkit-scrollbar) so
+ *     Chromium 121+ never falls back away from the custom ::-webkit-scrollbar pill.
+ */
+
+:root,
+[data-theme="light"] {
+  --kl-scrollbar-size: 10px;
+  --kl-scrollbar-size-compact: 8px;
+  --kl-scrollbar-inset: 3px;
+  --kl-scrollbar-inset-hover: 2px;
+  --kl-scrollbar-inset-compact: 2px;
+  --kl-scrollbar-inset-compact-hover: 1px;
+  --kl-scrollbar-min-thumb: 36px;
+  --kl-scrollbar-radius: 9999px;
+  --kl-scrollbar-track: transparent;
+  --kl-scrollbar-thumb-rest: rgba(15, 23, 42, 0.14);
+  --kl-scrollbar-thumb-subtle: rgba(15, 23, 42, 0.11);
+  --kl-scrollbar-thumb-surface-hover: rgba(15, 23, 42, 0.26);
+  --kl-scrollbar-thumb-hover: rgba(15, 23, 42, 0.44);
+  --kl-scrollbar-thumb-active: rgba(15, 23, 42, 0.60);
+}
+
+[data-theme="dark"] {
+  --kl-scrollbar-track: transparent;
+  --kl-scrollbar-thumb-rest: rgba(241, 245, 249, 0.16);
+  --kl-scrollbar-thumb-subtle: rgba(241, 245, 249, 0.13);
+  --kl-scrollbar-thumb-surface-hover: rgba(241, 245, 249, 0.30);
+  --kl-scrollbar-thumb-hover: rgba(241, 245, 249, 0.48);
+  --kl-scrollbar-thumb-active: rgba(241, 245, 249, 0.66);
+}
+
+/* Global Apple pill scrollbar for Blink / WebKit surfaces */
+*::-webkit-scrollbar {
+  width: var(--kl-scrollbar-size);
+  height: var(--kl-scrollbar-size);
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track-piece,
+*::-webkit-scrollbar-corner {
+  background: var(--kl-scrollbar-track);
+}
+
+*::-webkit-scrollbar-thumb {
+  min-width: var(--kl-scrollbar-min-thumb);
+  min-height: var(--kl-scrollbar-min-thumb);
+  border-radius: var(--kl-scrollbar-radius);
+  border: var(--kl-scrollbar-inset) solid transparent;
+  background-color: var(--kl-scrollbar-thumb-rest);
+  background-clip: content-box;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background-color: var(--kl-scrollbar-thumb-surface-hover);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  border-width: var(--kl-scrollbar-inset-hover);
+  background-color: var(--kl-scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  border-width: var(--kl-scrollbar-inset-hover);
+  background-color: var(--kl-scrollbar-thumb-active);
+}
+
+/* Firefox fallback (isolated so Chromium 121+ keeps custom ::-webkit-scrollbar) */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--kl-scrollbar-thumb-rest) var(--kl-scrollbar-track);
+  }
+
+  *:hover {
+    scrollbar-color: var(--kl-scrollbar-thumb-surface-hover) var(--kl-scrollbar-track);
+  }
+}
+
+/* Reusable scroll modifiers */
+.kl-scroll-subtle {
+  --kl-scrollbar-size: var(--kl-scrollbar-size-compact);
+  --kl-scrollbar-inset: var(--kl-scrollbar-inset-compact);
+  --kl-scrollbar-inset-hover: var(--kl-scrollbar-inset-compact-hover);
+  --kl-scrollbar-thumb-rest: var(--kl-scrollbar-thumb-subtle);
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.kl-scroll-smooth {
+  scroll-behavior: smooth;
+  -webkit-overflow-scrolling: touch;
+}
+
+.kl-scroll-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.kl-scroll-none::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Accessibility: stronger thumb affordance in high-contrast preference */
+@media (prefers-contrast: more) {
+  :root,
+  [data-theme="light"] {
+    --kl-scrollbar-thumb-rest: rgba(15, 23, 42, 0.36);
+    --kl-scrollbar-thumb-subtle: rgba(15, 23, 42, 0.32);
+    --kl-scrollbar-thumb-surface-hover: rgba(15, 23, 42, 0.52);
+    --kl-scrollbar-thumb-hover: rgba(15, 23, 42, 0.68);
+    --kl-scrollbar-thumb-active: rgba(15, 23, 42, 0.84);
+  }
+
+  [data-theme="dark"] {
+    --kl-scrollbar-thumb-rest: rgba(241, 245, 249, 0.38);
+    --kl-scrollbar-thumb-subtle: rgba(241, 245, 249, 0.34);
+    --kl-scrollbar-thumb-surface-hover: rgba(241, 245, 249, 0.54);
+    --kl-scrollbar-thumb-hover: rgba(241, 245, 249, 0.72);
+    --kl-scrollbar-thumb-active: rgba(241, 245, 249, 0.88);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kl-scroll-smooth {
+    scroll-behavior: auto;
+  }
+}
+
+@media print {
+  *::-webkit-scrollbar {
+    display: none;
+  }
+}

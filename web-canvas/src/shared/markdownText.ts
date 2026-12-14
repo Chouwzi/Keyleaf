@@ -8,6 +8,44 @@ export function decodeMarkdownText(text: string): string {
     String.fromCharCode(Number(entity.slice(2, -1))));
 }
 
+/**
+ * Strip Markdown syntax and LaTeX math delimiters for clean plain-text UI
+ * previews (Outline headings, search snippets) WITHOUT corrupting literal
+ * symbols like `A*` or `h*(n)`.
+ */
+export function stripMarkdownForPreview(raw: string): string {
+  const text = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^[ \t]{0,3}#{1,6}(?=[ \t]|$)/gm, '')
+    .replace(
+      /==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\)))?([^=\n](?:[^=\n]|=(?!=))*)==/g,
+      '$1',
+    )
+    .replace(/<mark>([\s\S]*?)<\/mark>/gi, '$1')
+    .replace(/<u>([\s\S]*?)<\/u>/gi, '$1')
+    .replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+)\)/g, '$1')
+    .replace(/\\\(((?:[^\\\n]|\\(?![()]))+)\\\)/g, '$1')
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_, math: string) => math)
+    .replace(
+      /(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)((?:\\.|[^$\\\n])+?)(?<![\s(\[{])\$(?!\$|\d)/g,
+      (_, math: string) => math,
+    )
+    .replace(/\\vec\{([^}]+)\}/g, '$1')
+    .replace(/\\text\{([^}]+)\}/g, '$1')
+    .replace(/\\(?:quad|qquad|le|ge|ne|approx|times|cdot)\b/g, ' ')
+    .replace(/\\([a-zA-Z]+)/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    // Only strip paired italic *text* / _text_, preserving standalone `A*` and `h*(n)`
+    .replace(/(^|[\s([{"'])\*([^*\s](?:[^*\n]*[^*\s])?)\*(?=$|[\s.,;:!?)\]}"'])/g, '$1$2')
+    .replace(/(^|[\s([{"'])_([^_\s](?:[^_\n]*[^_\s])?)_(?=$|[\s.,;:!?)\]}"'])/g, '$1$2')
+    .replace(/\s+/g, ' ');
+  return decodeMarkdownText(text).trim();
+}
+
 export function toSafeHttpHref(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const href = raw.trim();

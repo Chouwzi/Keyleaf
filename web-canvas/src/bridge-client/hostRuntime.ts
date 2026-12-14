@@ -576,8 +576,16 @@ export function useCaptureFacet(): CaptureFacet {
 
   const methods = useMemo(
     () => ({
-      start: (input: { courseId: string; title?: string | null; sourceId?: string | null }) =>
-        runtime.submit('capture.start', input),
+      start: (input: { courseId: string; title?: string | null; sourceId?: string | null }) => {
+        const captureSnap = runtime.read().capture;
+        const resolvedSourceId = input.sourceId ?? captureSnap.activeSourceId;
+        const sourceKind = captureSnap.captureSources.find((s) => s.id === resolvedSourceId)?.kind;
+        return runtime.submit(
+          'capture.start',
+          input,
+          sourceKind === 'meeting' ? { timeoutMs: 0 } : undefined,
+        );
+      },
       pause: (lectureId: string) => runtime.submit('capture.pause', { lectureId }),
       resume: (lectureId: string) => runtime.submit('capture.resume', { lectureId }),
       stop: (lectureId: string) => runtime.submit('capture.stop', { lectureId }),

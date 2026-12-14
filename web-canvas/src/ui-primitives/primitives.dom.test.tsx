@@ -3,6 +3,7 @@ import { StrictMode, act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ColorPicker,
   CustomAlertDialog,
   CustomButton,
   CustomDialog,
@@ -16,6 +17,7 @@ import {
   KeyleafLogo,
   Popover,
   SegmentedControl,
+  Tooltip,
 } from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -486,6 +488,34 @@ describe('ui-primitives', () => {
     expect(combo.textContent).toContain('Python');
   });
 
+  it('Popover with showArrow renders a non-rotated SVG arrow that cannot host a stray text caret', () => {
+    function ArrowHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <div>
+          <button ref={anchorRef} type="button">
+            Anchor
+          </button>
+          <Popover
+            open
+            onClose={() => {}}
+            anchorRef={anchorRef}
+            ariaLabel="Arrow Popover"
+            showArrow
+          >
+            <div>Body</div>
+          </Popover>
+        </div>
+      );
+    }
+
+    mount(<ArrowHarness />);
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="Arrow Popover"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    expect(dialog.querySelector('.rotate-45')).toBeNull();
+  });
+
   it('CustomSelect inside CustomDialog elevates listbox z-index above --z-modal', () => {
     mount(
       <CustomDialog open={true} onClose={() => {}} title="Modal Select">
@@ -662,5 +692,129 @@ describe('ui-primitives', () => {
     expect(document.activeElement).not.toBe(openerBtn);
     expect(alertDialog.contains(document.activeElement)).toBe(true);
     expect(document.activeElement?.textContent?.trim()).toBe('Keep Recording');
+  });
+
+  it('Tooltip renders a custom portal tooltip on hover/focus and dismisses on mouseleave or Escape', async () => {
+    vi.useFakeTimers();
+    try {
+      const el = mount(
+        <Tooltip content="Green highlight" delayMs={100}>
+          <button type="button" data-testid="tt-btn">
+            Swatch
+          </button>
+        </Tooltip>,
+      );
+      const trigger = el.querySelector('[data-testid="tt-btn"]') as HTMLButtonElement;
+      expect(trigger.getAttribute('title')).toBeNull();
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.parentElement!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(110);
+      });
+      const bubble = document.body.querySelector('[role="tooltip"]') as HTMLElement;
+      expect(bubble).not.toBeNull();
+      expect(bubble.textContent).toBe('Green highlight');
+      expect(bubble.className).toContain('kl-tooltip');
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.focus();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Green highlight');
+
+      act(() => {
+        trigger.blur();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Tooltip preserves child DOM node identity and immediately hides when disabled or content toggles', () => {
+    function ToggleTooltipHarness() {
+      const [disabled, setDisabled] = useState(false);
+      const [content, setContent] = useState<string | null>('Highlight color');
+      return (
+        <div>
+          <Tooltip content={content} disabled={disabled} delayMs={0}>
+            <button type="button" data-testid="stable-child" onClick={() => setDisabled((v) => !v)}>
+              Toggle
+            </button>
+          </Tooltip>
+          <button type="button" data-testid="clear-content" onClick={() => setContent(null)}>
+            Clear
+          </button>
+        </div>
+      );
+    }
+
+    const el = mount(<ToggleTooltipHarness />);
+    const childBefore = el.querySelector('[data-testid="stable-child"]') as HTMLButtonElement;
+    const clearBtn = el.querySelector('[data-testid="clear-content"]') as HTMLButtonElement;
+
+    act(() => {
+      childBefore.focus();
+    });
+    expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Highlight color');
+
+    // Toggling disabled hides tooltip immediately without unmounting child
+    act(() => {
+      childBefore.click();
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+    expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
+
+    // Re-enabling and clearing content also preserves child DOM identity
+    act(() => {
+      childBefore.click();
+    });
+    expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
+
+    act(() => {
+      clearBtn.click();
+    });
+    expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
+  });
+
+  it('ColorPicker updates color via HEX, RGB inputs, hue slider, and opacity slider', () => {
+    const onChange = vi.fn();
+    const el = mount(<ColorPicker value="#5823CD" onChange={onChange} showAlpha />);
+
+    const hexInput = el.querySelector('input[aria-label="Hex color"]') as HTMLInputElement;
+    const redInput = el.querySelector('input[aria-label="Red"]') as HTMLInputElement;
+    const greenInput = el.querySelector('input[aria-label="Green"]') as HTMLInputElement;
+    const blueInput = el.querySelector('input[aria-label="Blue"]') as HTMLInputElement;
+    const opacitySlider = el.querySelector('[role="slider"][aria-label="Opacity"]') as HTMLElement;
+
+    expect(hexInput.value).toBe('#5823CD');
+    expect(redInput.value).toBe('88');
+    expect(greenInput.value).toBe('35');
+    expect(blueInput.value).toBe('205');
+    expect(opacitySlider.getAttribute('aria-valuenow')).toBe('100');
+
+    // Edit HEX input -> updates RGB and invokes onChange
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(hexInput, '#10B981');
+      hexInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(onChange).toHaveBeenLastCalledWith('#10B981');
+    expect(redInput.value).toBe('16');
+    expect(greenInput.value).toBe('185');
+    expect(blueInput.value).toBe('129');
+
+    // Adjust opacity slider via ArrowLeft -> includes alpha suffix in hex
+    act(() => {
+      opacitySlider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(opacitySlider.getAttribute('aria-valuenow')).toBe('95');
+    const lastEmitted = onChange.mock.calls.at(-1)?.[0] as string;
+    expect(lastEmitted).toMatch(/^#10B981[0-9A-F]{2}$/);
   });
 });

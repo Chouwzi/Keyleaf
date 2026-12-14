@@ -188,6 +188,55 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     expect(el.querySelector('[data-view="home"]')).not.toBeNull();
   });
 
+  it('preserves Home, Course Detail, and Lecture views across F5 reload without bouncing Home back to lecture detail', () => {
+    const first = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
+    expect(first.el.querySelector('[data-workspace-view="lecture"]')).not.toBeNull();
+
+    // Navigate to Home
+    const homeBtn = first.el.querySelector('button[aria-label="Keyleaf home"]') as HTMLButtonElement;
+    act(() => {
+      homeBtn.click();
+    });
+    expect(first.el.querySelector('[data-view="home"]')).not.toBeNull();
+
+    // Simulate F5 reload on Home (unmount + remount keeping localStorage and current URL)
+    unmountShell();
+    const afterHomeReload = mountIntegratedShell({
+      seedDemo: true,
+      widthPx: 1440,
+      searchQuery: window.location.search.replace(/^\?/, ''),
+    });
+    expect(afterHomeReload.el.querySelector('[data-view="home"]')).not.toBeNull();
+    expect(afterHomeReload.el.querySelector('[data-workspace-view="lecture"]')).toBeNull();
+
+    // Also verify F5 stays on Home even when URL has no ?view= param (restored from saved lastActiveView)
+    unmountShell();
+    const afterCleanUrlReload = mountIntegratedShell({
+      seedDemo: true,
+      widthPx: 1440,
+      searchQuery: '',
+    });
+    expect(afterCleanUrlReload.el.querySelector('[data-view="home"]')).not.toBeNull();
+
+    // Navigate Home -> Lecture, then simulate F5 -> stays on Lecture (does not bounce back to Home)
+    const openLectureBtn = Array.from(
+      afterCleanUrlReload.el.querySelectorAll<HTMLButtonElement>('[data-lecture-card] button'),
+    ).find((b) => b.textContent?.includes('Balanced Search Trees'));
+    expect(openLectureBtn).toBeDefined();
+    act(() => {
+      openLectureBtn!.click();
+    });
+    expect(afterCleanUrlReload.el.querySelector('[data-workspace-view="lecture"]')).not.toBeNull();
+
+    unmountShell();
+    const afterLectureReload = mountIntegratedShell({
+      seedDemo: true,
+      widthPx: 1440,
+      searchQuery: window.location.search.replace(/^\?/, ''),
+    });
+    expect(afterLectureReload.el.querySelector('[data-workspace-view="lecture"]')).not.toBeNull();
+  });
+
   it('opens Global Search via Ctrl+K, searches notes, and routes an Ask Keyleaf AI prompt into the assistant', async () => {
     const { el, runtime } = mountIntegratedShell({ seedDemo: true, widthPx: 1440 });
     const submitSpy = vi.spyOn(runtime, 'submit');

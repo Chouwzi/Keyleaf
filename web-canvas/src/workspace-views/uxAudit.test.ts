@@ -70,6 +70,9 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
       expect(content, `window.alert/confirm/prompt in ${rel}`).not.toMatch(
         /\bwindow\.(alert|confirm|prompt)\b/,
       );
+      expect(content, `Native HTML title tooltip found in ${rel}`).not.toMatch(
+        /<(?:button|span|div|a|CustomButton)\b[^>]*\btitle=/,
+      );
 
       // Extract user-visible string literals from JSX text & UI label/aria/placeholder props
       const uiLiterals = [
@@ -80,6 +83,10 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
       ].map((m) => m[1] ?? '');
 
       for (const literal of uiLiterals) {
+        expect(
+          literal,
+          `Em-dash found in user-facing UI string in ${rel}: "${literal}"`,
+        ).not.toContain('—');
         expect(
           literal,
           `Legacy VoiceNote branding in ${rel}: "${literal}"`,
@@ -107,5 +114,18 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
     const reducedBlock = reducedBlockMatch?.[1] ?? '';
     expect(reducedBlock).toMatch(/\.vn-wave-bar[\s\S]*animation:\s*none\s*!important/);
     expect(reducedBlock).toMatch(/\.vn-wave-bar[\s\S]*transform:\s*none\s*!important/);
+  });
+
+  it('applies unified Apple pill scrollbars globally while isolating Firefox scrollbar-width fallback', () => {
+    const mainTsx = fs.readFileSync(path.join(SRC_ROOT, 'main.tsx'), 'utf8');
+    expect(mainTsx).toContain("import './styles/scrollbars.css';");
+
+    const scrollbarsCss = fs.readFileSync(path.join(SRC_ROOT, 'styles', 'scrollbars.css'), 'utf8');
+    expect(scrollbarsCss).toContain('--kl-scrollbar-thumb-rest:');
+    expect(scrollbarsCss).toContain('[data-theme="dark"]');
+    expect(scrollbarsCss).toMatch(/\*::-webkit-scrollbar-button[\s\S]*display:\s*none/);
+    expect(scrollbarsCss).toMatch(/\*::-webkit-scrollbar-thumb[\s\S]*background-clip:\s*content-box/);
+    expect(scrollbarsCss).toMatch(/@supports\s+not\s+selector\(::-webkit-scrollbar\)[\s\S]*scrollbar-width:\s*thin/);
+    expect(scrollbarsCss).toMatch(/@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)[\s\S]*\.kl-scroll-smooth[\s\S]*scroll-behavior:\s*auto/);
   });
 });

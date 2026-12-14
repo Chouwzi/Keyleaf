@@ -524,10 +524,8 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     expect(highlightBtn.style.backgroundColor).toBe('var(--hl-blue-bg)');
     expect(highlightBtn.style.color).toBe('var(--text-primary)');
 
-    // Remove highlight via popover button
-    act(() => {
-      colorTrigger.click();
-    });
+    // Popover stays open after switching colors so users can compare highlights freely
+    expect(document.body.querySelector('[role="dialog"][aria-label="Highlight colors"]')).not.toBeNull();
     const removeBtn = document.body.querySelector(
       'button[aria-label="Remove highlight"]',
     ) as HTMLButtonElement;
@@ -846,6 +844,149 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     expect(editorCss).toContain('list-style-type: lower-alpha');
     expect(editorCss).toContain('list-style-type: lower-roman');
     expect(editorCss).not.toMatch(/gradient\(/i);
+
+    act(() => {
+      barRoot.unmount();
+    });
+    barHost.remove();
+    editor.destroy();
+    editorHost.remove();
+  });
+
+  it('supports circular swatches with same-color selection ring, custom Tooltip, and ColorPicker custom hex/alpha highlights round-trip', async () => {
+    const editorHost = document.createElement('div');
+    document.body.appendChild(editorHost);
+    const editor = createLivingEditor({
+      element: editorHost,
+      blocks: [makeBlock({ id: 'b_custom_hl', contentMd: 'Select custom color text' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    editor.commands.setTextSelection({ from: 1, to: 14 });
+
+    const barHost = document.createElement('div');
+    document.body.appendChild(barHost);
+    const barRoot = createRoot(barHost);
+    act(() => {
+      barRoot.render(<EditFormattingBar editor={editor} />);
+    });
+
+    // Zero native HTML title tooltips on formatting toolbar
+    expect(barHost.querySelector('[title]')).toBeNull();
+
+    // Open highlight popover
+    const colorTrigger = barHost.querySelector(
+      'button[aria-label="Highlight color"]',
+    ) as HTMLButtonElement;
+    act(() => {
+      colorTrigger.click();
+    });
+
+    // Select Green -> popover stays open and ring matches green (NOT var(--accent-text))
+    const greenSwatchBtn = document.body.querySelector(
+      'button[aria-label="Green highlight"]',
+    ) as HTMLButtonElement;
+    expect(greenSwatchBtn).not.toBeNull();
+    expect(greenSwatchBtn.getAttribute('title')).toBeNull();
+    act(() => {
+      greenSwatchBtn.click();
+    });
+    expect(document.body.querySelector('[role="dialog"][aria-label="Highlight colors"]')).not.toBeNull();
+    const activeGreenDot = document.body.querySelector(
+      'button[aria-label="Green highlight"] .vn-hl-swatch',
+    ) as HTMLElement;
+    expect(activeGreenDot.style.boxShadow).toContain('var(--hl-green-border)');
+    expect(activeGreenDot.style.boxShadow).not.toContain('var(--accent-text)');
+
+    // Solid filled rainbow swatch (no hollow inner cutout)
+    const customDot = document.body.querySelector(
+      'button[aria-label="Custom highlight color"] .kl-swatch-rainbow',
+    ) as HTMLElement;
+    expect(customDot).not.toBeNull();
+    expect(customDot.childElementCount).toBe(0);
+
+    // Switching to another preset color keeps popover open
+    const roseSwatchBtn = document.body.querySelector(
+      'button[aria-label="Rose highlight"]',
+    ) as HTMLButtonElement;
+    act(() => {
+      roseSwatchBtn.click();
+    });
+    expect(document.body.querySelector('[role="dialog"][aria-label="Highlight colors"]')).not.toBeNull();
+    expect(editor.isActive('highlight', { color: 'rose' })).toBe(true);
+
+    // Open nested Color Picker via 6th rainbow swatch and apply #14B8A6
+    const customBtn = document.body.querySelector(
+      'button[aria-label="Custom highlight color"]',
+    ) as HTMLButtonElement;
+    expect(customBtn).not.toBeNull();
+    act(() => {
+      customBtn.click();
+    });
+
+    const colorPickerDialog = document.body.querySelector(
+      '[role="dialog"][aria-label="Color Picker"]',
+    ) as HTMLElement;
+    expect(colorPickerDialog).not.toBeNull();
+    const hexInput = colorPickerDialog.querySelector(
+      'input[aria-label="Hex color"]',
+    ) as HTMLInputElement;
+    act(() => {
+      hexInput.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(hexInput, '#14B8A6');
+      hexInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Typing in Hex color input must NOT lose focus to editor
+    expect(document.activeElement).toBe(hexInput);
+
+    const customMark = editorHost.querySelector(
+      'mark.vn-hl[data-hl-color="#14b8a6"]',
+    ) as HTMLElement;
+    expect(customMark).not.toBeNull();
+    expect(customMark.style.backgroundColor).toContain('rgba(20, 184, 166');
+    expect(customMark.style.borderBottomColor).toBe('');
+
+    // Round-trip serialization and parsing for custom hex & alpha highlights
+    const serialized = extractBlockContentMd(editor.state.doc.firstChild!).contentMd;
+    expect(serialized).toContain('==[#14b8a6]Select custom==');
+    const reparsed = parseInlineMarkdown('Before ==[#5823cd80]translucent== after');
+    expect(reparsed).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'text',
+          text: 'translucent',
+          marks: [{ type: 'highlight', attrs: { color: '#5823cd80' } }],
+        }),
+      ]),
+    );
+
+    // Markdown export strips custom hex prefix cleanly
+    let exported = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          exported = text;
+        }),
+      },
+    });
+    const res = await exportPcLectureMarkdown(
+      {
+        id: 'lec_custom_hl',
+        courseId: 'c1',
+        title: 'Custom Highlight',
+        startedAt: 1000,
+        endedAt: 2000,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      [makeBlock({ id: 'b1', contentMd: 'Note ==[#5823cd]vivid== and ==[#5823cd80]soft==.' })],
+      'clipboard',
+    );
+    expect(res.ok).toBe(true);
+    expect(exported).toContain('Note ==vivid== and ==soft==.');
 
     act(() => {
       barRoot.unmount();
@@ -1715,5 +1856,225 @@ describe('Task 2: Rich inline formatting, HighlightMark, RichInlineText, EditFor
     } finally {
       fixture.cleanup();
     }
+  });
+
+  it('activates highlighter brush mode when clicking Highlight with empty selection and paints text on drag release', () => {
+    const editorHost = document.createElement('div');
+    document.body.appendChild(editorHost);
+    const editor = createLivingEditor({
+      element: editorHost,
+      blocks: [makeBlock({ id: 'b_brush', contentMd: 'Drag across words to paint highlights' })],
+      editable: true,
+      onSeekAudio: vi.fn(),
+    });
+    // Collapsed cursor (no text selected)
+    editor.commands.setTextSelection(1);
+
+    const barHost = document.createElement('div');
+    document.body.appendChild(barHost);
+    const barRoot = createRoot(barHost);
+    act(() => {
+      barRoot.render(<EditFormattingBar editor={editor} />);
+    });
+
+    const highlightBtn = barHost.querySelector(
+      'button[aria-label="Highlight"]',
+    ) as HTMLButtonElement;
+    expect(highlightBtn).not.toBeNull();
+
+    // Clicking Highlight with empty selection turns on highlighter brush mode
+    act(() => {
+      highlightBtn.click();
+    });
+    expect(highlightBtn.getAttribute('data-brush-active')).toBe('true');
+    expect(editor.view.dom.classList.contains('vn-brush-mode')).toBe(true);
+
+    // Drag across "Drag across" -> releasing pointer applies Amber highlight and collapses selection
+    const pEl = editor.view.dom.querySelector('p') as HTMLElement;
+    act(() => {
+      pEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      editor.commands.setTextSelection({ from: 1, to: 12 });
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    });
+    expect(editorHost.querySelector('mark.vn-hl[data-hl-color="amber"]')?.textContent).toBe(
+      'Drag across',
+    );
+    expect(editor.state.selection.empty).toBe(true);
+    expect(highlightBtn.getAttribute('data-brush-active')).toBe('true');
+
+    // Switch color to Green while in brush mode and drag across "paint"
+    const colorTrigger = barHost.querySelector(
+      'button[aria-label="Highlight color"]',
+    ) as HTMLButtonElement;
+    act(() => {
+      colorTrigger.click();
+    });
+    const greenSwatch = document.body.querySelector(
+      'button[aria-label="Green highlight"]',
+    ) as HTMLButtonElement;
+    act(() => {
+      greenSwatch.click();
+    });
+    act(() => {
+      pEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      editor.commands.setTextSelection({ from: 22, to: 27 });
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    });
+    expect(editorHost.querySelector('mark.vn-hl[data-hl-color="green"]')?.textContent).toBe('paint');
+    expect(editor.state.selection.empty).toBe(true);
+
+    // Close swatches popover, then Escape exits brush mode cleanly
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(highlightBtn.getAttribute('data-brush-active')).toBeNull();
+    expect(editor.view.dom.classList.contains('vn-brush-mode')).toBe(false);
+
+    act(() => {
+      barRoot.unmount();
+    });
+    barHost.remove();
+    editor.destroy();
+    editorHost.remove();
+  });
+
+  it('opens Word-style Apple EditorContextMenu on right-click in edit mode, applies formatting/block/clipboard actions, and stays closed in live mode', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const blocks: NoteBlock[] = [
+      makeBlock({ id: 'b_ctx', sortKey: 'a0', contentMd: 'Right click formatted line' }),
+    ];
+
+    // Live mode: right-click must NOT open custom context menu
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_ctx"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="live"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={vi.fn()}
+          onLockBlock={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const liveProse = container.querySelector('.ProseMirror') as HTMLElement;
+    act(() => {
+      liveProse.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 180, clientY: 200 }),
+      );
+    });
+    expect(document.body.querySelector('[data-testid="editor-context-menu"]')).toBeNull();
+
+    // Switch to Edit mode
+    const setEditableSpy = vi.spyOn(Editor.prototype, 'setEditable');
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_ctx"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={blocks}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={vi.fn()}
+          onLockBlock={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const capturedEditor = setEditableSpy.mock.instances[0] as Editor;
+    expect(capturedEditor).toBeDefined();
+    capturedEditor.commands.setTextSelection({ from: 1, to: 12 });
+
+    let copied = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          copied = text;
+        }),
+        readText: vi.fn(async () => 'Pasted'),
+      },
+    });
+
+    const editProse = container.querySelector('.ProseMirror') as HTMLElement;
+
+    // Shift+Right-Click leaves native browser menu untouched
+    act(() => {
+      editProse.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          shiftKey: true,
+          clientX: 180,
+          clientY: 200,
+        }),
+      );
+    });
+    expect(document.body.querySelector('[data-testid="editor-context-menu"]')).toBeNull();
+
+    // Regular right-click opens custom Word-style Apple context menu
+    act(() => {
+      editProse.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 180, clientY: 200 }),
+      );
+    });
+    const menu = document.body.querySelector('[data-testid="editor-context-menu"]') as HTMLElement;
+    expect(menu).not.toBeNull();
+
+    // Apply Bold and Green highlight right from the context menu
+    const boldItem = menu.querySelector('button[aria-label="Bold"]') as HTMLButtonElement;
+    const greenItem = menu.querySelector('button[aria-label="Green highlight"]') as HTMLButtonElement;
+    act(() => {
+      boldItem.click();
+      greenItem.click();
+    });
+    expect(capturedEditor.isActive('bold')).toBe(true);
+    expect(capturedEditor.isActive('highlight', { color: 'green' })).toBe(true);
+
+    // Copy selected text via context menu -> copies and closes menu
+    const copyBtn = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find(
+      (b) => b.textContent?.includes('Copy'),
+    );
+    expect(copyBtn).toBeDefined();
+    await act(async () => {
+      copyBtn!.click();
+      await Promise.resolve();
+    });
+    expect(copied).toBe('Right click');
+    expect(document.body.querySelector('[data-testid="editor-context-menu"]')).toBeNull();
+
+    // Re-open menu and transform block to Heading 2
+    act(() => {
+      editProse.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 180, clientY: 200 }),
+      );
+    });
+    const menu2 = document.body.querySelector('[data-testid="editor-context-menu"]') as HTMLElement;
+    const h2Btn = menu2.querySelector('button[aria-label="Heading 2"]') as HTMLButtonElement;
+    act(() => {
+      h2Btn.click();
+    });
+    expect(capturedEditor.isActive('heading', { level: 2 })).toBe(true);
+    expect(document.body.querySelector('[data-testid="editor-context-menu"]')).toBeNull();
   });
 });
