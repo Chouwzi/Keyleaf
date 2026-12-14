@@ -248,8 +248,7 @@ test.describe('Tier 3: Course Keywords, AI Synthesis & FTS5 Search (T3-03, T3-12
 
     const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lec2.id);
-    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(74_920);
-    expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(75_000);
+    expect(seekMsg.payload.positionMs).toBe(73_000);
 
     await driver.injectFrames([
       makePlaybackReset({

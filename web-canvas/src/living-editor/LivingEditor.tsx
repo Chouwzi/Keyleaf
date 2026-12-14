@@ -47,6 +47,7 @@ import {
   type SlashMenuPlacement,
 } from './slashMenuPlacement';
 
+const TIMESTAMP_LEAD_IN_MS = 2_000;
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
 const MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS = 100;
 
@@ -329,38 +330,42 @@ export function buildLivingEditorExtensions(options: {
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
   onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
 }) {
+  const onSeekTimestamp = (timestampMs: number) =>
+    options.onSeekAudio(Math.max(0, timestampMs - TIMESTAMP_LEAD_IN_MS));
+
   return [
     createStarterExtension(),
     HighlightMark,
     BlockSchemaExtension.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
     }),
     TelexGuardExtension,
     InlineMathNode,
     MathBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       onEditBlock: options.onEditBlock,
       onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     CodeBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       getTheme: options.getTheme,
       onEditBlock: options.onEditBlock,
       onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     CalloutNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
     }),
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
+      onSeekTimestamp,
     }),
     TableBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       onEditBlock: options.onEditBlock,
       onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     VisualBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       getTheme: options.getTheme,
       onEditBlock: options.onEditBlock,
       onSlashPopoverDismiss: options.onSlashPopoverDismiss,

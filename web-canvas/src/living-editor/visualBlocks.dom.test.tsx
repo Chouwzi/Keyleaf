@@ -343,7 +343,7 @@ describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & c
     act(() => {
       tsChip.click();
     });
-    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 92_000);
+    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 90_000);
 
     // Copy CSV (RFC-4180 escaped quotes & commas)
     const copyCsvBtn = tableCard!.querySelector('button[aria-label="Copy CSV"]') as HTMLButtonElement;
@@ -576,7 +576,7 @@ describe('Task 3: Interactive TableBlockNode & VisualBlockNode (SVG diagrams & c
     act(() => {
       tsChip.click();
     });
-    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 120_000);
+    expect(onSeekAudio).toHaveBeenCalledWith('lec_1', 118_000);
 
     // Lightbox footer has Download SVG and Download PNG buttons
     const lightboxButtons = Array.from(lightbox!.querySelectorAll('button')).map((b) =>
