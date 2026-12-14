@@ -9,7 +9,7 @@ import { DonutRingChart } from '../components/charts/DonutRingChart';
 import { HorizontalBarChart } from '../components/charts/HorizontalBarChart';
 import { Sparkline } from '../components/charts/Sparkline';
 import { StackedBarChart } from '../components/charts/StackedBarChart';
-import { Badge, CustomButton, Icon, SegmentedControl } from '../ui';
+import { Badge, CustomButton, Icon, InfoTooltip, SegmentedControl } from '../ui';
 import {
   formatBytes,
   formatCompactNumber,
@@ -240,6 +240,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
     },
     {
       label: 'Audio Storage',
+      tooltip: 'Stored lecture recordings in cloud object storage. Unreferenced files have no linked lecture.',
       value: formatBytes(kpis.r2StorageBytes),
       sub:
         kpis.orphanAudioCount > 0
@@ -252,6 +253,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
     },
     {
       label: 'Error & Limit Rate',
+      tooltip: 'Share of failed or rate-limited calls and 95th-percentile server response time (P95).',
       value: `${kpis.errorRatePct.toFixed(2)}%`,
       sub: `P95 ${formatNumber(kpis.p95ResponseMs)} ms · ${formatNumber(kpis.rateLimitedCount)} limited`,
       delta: kpis.errorRateDeltaPct,
@@ -263,6 +265,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
     },
     {
       label: 'Hosted vs Free Personal',
+      tooltip: 'Active account share using Keyleaf Hosted synthesis versus their own personal service.',
       value: `${hostedSharePct}% Hosted`,
       sub: `${100 - hostedSharePct}% Free Personal Service`,
       delta: hostedShareDeltaPct,
@@ -304,13 +307,13 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
       {/* Architectural 6-metric Hairline KPI Ledger Strip */}
       <section
         aria-label="Key operational metrics"
-        className="grid grid-cols-1 overflow-hidden rounded-[10px] sm:grid-cols-2 xl:grid-cols-3"
+        className="grid grid-cols-1 gap-px overflow-hidden rounded-[10px] sm:grid-cols-2 xl:grid-cols-3"
         style={{
-          backgroundColor: 'var(--bg-card)',
+          backgroundColor: 'var(--border-hairline)',
           border: '1px solid var(--border-hairline)',
         }}
       >
-        {kpiCells.map((cell, idx) => {
+        {kpiCells.map((cell) => {
           const isPositive = cell.delta >= 0;
           const isGood = cell.goodWhenPositive ? isPositive : !isPositive;
           return (
@@ -318,13 +321,18 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
               key={cell.label}
               className="flex flex-col justify-between gap-3 p-4"
               style={{
-                borderBottom: idx < 3 ? '1px solid var(--border-hairline)' : undefined,
-                borderRight: idx % 3 !== 2 ? '1px solid var(--border-hairline)' : undefined,
+                backgroundColor: 'var(--bg-card)',
               }}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  {cell.label}
+                <span
+                  className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span className="truncate">{cell.label}</span>
+                  {'tooltip' in cell && cell.tooltip ? (
+                    <InfoTooltip label={`About ${cell.label}`} content={cell.tooltip} />
+                  ) : null}
                 </span>
                 <Badge tone={isGood ? 'success' : 'warning'} mono>
                   {formatDelta(cell.delta)}
@@ -366,13 +374,14 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
           }}
         >
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="m-0 text-[15px] font-semibold leading-[1.3]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
                 Daily Active Usage & AI Requests
               </h2>
-              <p className="m-0 mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Hover or use arrow keys to inspect daily volume across the selected window
-              </p>
+              <InfoTooltip
+                label="About daily usage scaling"
+                content="Active Users series is scaled x10 so it reads clearly alongside daily AI request volume."
+              />
             </div>
             <SegmentedControl<DailyMetricView>
               ariaLabel="Daily usage series"
@@ -400,13 +409,14 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             border: '1px solid var(--border-hairline)',
           }}
         >
-          <div className="mb-3">
-            <h2 className="m-0 text-[15px] font-semibold leading-[1.3]">
+          <div className="mb-3 flex items-center gap-1.5">
+            <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
               Hosted Server vs Free Personal Mode
             </h2>
-            <p className="m-0 mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-              Account distribution between Keyleaf Hosted and personal service keys
-            </p>
+            <InfoTooltip
+              label="About service modes"
+              content="Hosted runs on Keyleaf servers. Free Personal lets users attach their own access key. Hybrid uses both."
+            />
           </div>
 
           <DonutRingChart
@@ -467,13 +477,14 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
           }}
         >
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="m-0 text-[15px] font-semibold leading-[1.3]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
                 Requests & Estimated Spend by Model
               </h2>
-              <p className="m-0 mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Click any model row to manage defaults and pricing in the catalog
-              </p>
+              <InfoTooltip
+                label="About model usage units"
+                content="Usage Units measure total input and output AI units processed by each model. Select a row to manage it."
+              />
             </div>
             <SegmentedControl<ModelMetricView>
               ariaLabel="Model chart metric"
@@ -501,15 +512,10 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             border: '1px solid var(--border-hairline)',
           }}
         >
-          <div className="mb-3 flex items-start justify-between gap-2">
-            <div>
-              <h2 className="m-0 text-[15px] font-semibold leading-[1.3]">
-                Audio Storage Growth
-              </h2>
-              <p className="m-0 mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Cumulative stored lecture recordings and daily new uploads
-              </p>
-            </div>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
+              Audio Storage Growth
+            </h2>
             <CustomButton
               variant="ghost"
               visualSize="xs"
@@ -554,14 +560,15 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             border: '1px solid var(--border-hairline)',
           }}
         >
-          <div className="mb-3 flex items-start justify-between gap-2">
-            <div>
-              <h2 className="m-0 text-[15px] font-semibold leading-[1.3]">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
                 Request Outcomes & Error Breakdown
               </h2>
-              <p className="m-0 mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Daily count of rate-limited requests, sign-in denials, and service errors
-              </p>
+              <InfoTooltip
+                label="About outcome categories"
+                content="Tracks rate-limited (429), invalid client (4xx), sign-in denied, and server (5xx) responses."
+              />
             </div>
             <CustomButton
               variant="ghost"
@@ -602,14 +609,9 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
           }}
         >
           <div className="mb-3 flex items-center justify-between gap-2">
-            <div>
-              <h2 className="m-0 text-[15px] font-semibold leading-[1.3]">
-                Operational Alerts
-              </h2>
-              <p className="m-0 mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Items requiring review across quotas, models, and storage
-              </p>
-            </div>
+            <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
+              Operational Alerts
+            </h2>
             <Badge tone={recentAlerts.length > 0 ? 'warning' : 'success'} mono>
               {recentAlerts.length}
             </Badge>
@@ -623,9 +625,9 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
               <span style={{ color: 'var(--success-text)' }}>
                 <Icon name="check-circle" size={24} />
               </span>
-              <div className="mt-2 text-[13.5px] font-medium">All systems clear</div>
+              <div className="mt-2 text-[13.5px] font-medium">All clear</div>
               <div className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                No near-quota accounts, disabled defaults, or unreferenced audio detected.
+                No active alerts.
               </div>
             </div>
           ) : (

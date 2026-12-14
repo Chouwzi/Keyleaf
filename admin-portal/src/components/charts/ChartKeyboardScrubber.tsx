@@ -32,7 +32,7 @@ export function ChartKeyboardScrubber({
       onKeyDown={handleKeyDown}
       onFocus={() => onSelectIndex((prev) => (prev === null ? Math.max(0, count - 1) : prev))}
       aria-label={ariaLabel}
-      className="sr-only focus:not-sr-only focus:mb-2 focus:inline-flex focus:rounded-[6px] focus:px-2 focus:py-1 focus:text-[11.5px]"
+      className="sr-only focus:not-sr-only focus:mb-2 focus:inline-flex focus:min-h-[44px] focus:items-center focus:rounded-[6px] focus:px-3 focus:py-1 focus:text-[12px]"
       style={{
         backgroundColor: 'var(--bg-subtle)',
         color: 'var(--text-primary)',

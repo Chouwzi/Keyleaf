@@ -6,6 +6,7 @@ import {
   findButtonByText,
   flushMicrotasks,
   mountTestPortal,
+  setFieldValue,
   unmountTestPortal,
 } from './testHelpers';
 
@@ -24,9 +25,10 @@ afterEach(() => {
 });
 
 describe('Keyleaf Admin Portal pages and CRUD flows', () => {
-  it('enters Preview Mode from Login screen and renders Overview with all 5 SVG charts', async () => {
+  it('enters Preview Mode from Login screen and renders Overview with condensed admin copy and all 5 SVG charts', async () => {
     const el = await mountPortal('signed_out');
     expect(el.textContent).toContain('Sign in to Operations Studio');
+    expect(el.textContent).not.toContain('Evaluating locally without a live server');
 
     const previewBtn = findButton(el, /Preview with Sample Data/i);
     await act(async () => {
@@ -36,6 +38,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
 
     expect(el.textContent).toContain('Preview Mode');
     expect(el.textContent).toContain('Daily Active Usage & AI Requests');
+    expect(el.textContent).not.toContain('Hover or use arrow keys to inspect daily volume');
     expect(el.textContent).toContain('Hosted Server vs Free Personal Mode');
     expect(el.textContent).toContain('Requests & Estimated Spend by Model');
     expect(el.textContent).toContain('Audio Storage Growth');
@@ -138,8 +141,8 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     expect(el.textContent).toContain('Allowed Web Origins');
     expect(el.textContent).toContain('Free Personal Service Mode');
 
-    // Switch to Provider Health and run health check
-    const providersTab = findButton(el, /Provider Health/i);
+    // Switch to Providers and run health check
+    const providersTab = findButton(el, /Providers/i);
     await act(async () => {
       providersTab.click();
     });
@@ -168,5 +171,129 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     expect(document.body.textContent).toContain('Audit State Snapshot');
     expect(document.body.textContent).toContain('Before');
     expect(document.body.textContent).toContain('After');
+  });
+
+  it('supports CustomTooltip hover, focus, mobile tap toggle, outside click, and Escape dismiss', async () => {
+    const el = await mountPortal('preview', '/');
+    const infoBtn = el.querySelector<HTMLButtonElement>('button[aria-label="About Error & Limit Rate"]');
+    expect(infoBtn).toBeTruthy();
+
+    // Tap toggle open
+    await act(async () => {
+      infoBtn!.click();
+    });
+    await flush();
+    const tooltip = document.body.querySelector('[role="tooltip"]');
+    expect(tooltip?.textContent).toContain('P95');
+    expect(infoBtn!.getAttribute('aria-describedby')).toBe(tooltip?.id);
+
+    // Escape dismisses tooltip cleanly
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // Keyboard focus opens tooltip immediately
+    await act(async () => {
+      infoBtn!.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      infoBtn!.focus();
+    });
+    await flush();
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // Outside pointerdown dismisses tooltip
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it('opens and closes mobile navigation drawer with dialog semantics, Escape, and body scroll lock', async () => {
+    const el = await mountPortal('preview', '/');
+    const menuBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Open navigation menu"]');
+    expect(menuBtn).toBeTruthy();
+
+    await act(async () => {
+      menuBtn!.click();
+    });
+    await flush();
+
+    const drawer = el.querySelector('[role="dialog"][aria-modal="true"][aria-label="Navigation menu"]');
+    expect(drawer).toBeTruthy();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    await flush();
+
+    expect(el.querySelector('[role="dialog"][aria-label="Navigation menu"]')).toBeNull();
+    expect(document.body.style.overflow).toBe('');
+  });
+
+  it('manages Gemini Key Pool rotation mode, health reset, env read-only guards, and Bulk Add Keys', async () => {
+    const el = await mountPortal('preview', '/system');
+    const keyPoolTab = findButton(el, /Key Pool/i);
+    await act(async () => {
+      keyPoolTab.click();
+    });
+    await flush();
+
+    expect(el.textContent).toContain('Primary Studio Key');
+    expect(el.textContent).toContain('Exam Peak Pool #2');
+    expect(el.textContent).toContain('Worker Env Secret #1');
+
+    // Env key edit and delete controls are disabled
+    const envDeleteBtn = el.querySelector<HTMLButtonElement>(
+      'button[aria-label="Delete Worker Env Secret #1"]',
+    );
+    expect(envDeleteBtn?.disabled).toBe(true);
+
+    // Switch rotation mode to Round Robin
+    const rrBtn = findButton(el, /^Round Robin$/i);
+    await act(async () => {
+      rrBtn.click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Rotation mode updated');
+
+    // Reset health on cooldown key
+    const resetBtn = findButton(el, /^Reset$/i);
+    await act(async () => {
+      resetBtn.click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Key health reset');
+
+    // Bulk add 2 keys and confirm secrets are masked & never leaked
+    const addKeysBtn = findButton(el, /Add Keys/i);
+    await act(async () => {
+      addKeysBtn.click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Add Gemini Keys');
+
+    const bulkArea = document.body.querySelector<HTMLTextAreaElement>('#gemini-bulk-keys')!;
+    const taDescriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    await act(async () => {
+      taDescriptor?.set?.call(
+        bulkArea,
+        'Lab Pool A, AIzaSyTestSecretOne9988\nLab Pool B, AIzaSyTestSecretTwo7766',
+      );
+      bulkArea.dispatchEvent(new Event('input', { bubbles: true }));
+      bulkArea.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setFieldValue(document.body.querySelector<HTMLInputElement>('#gemini-key-weight')!, '4');
+    await act(async () => {
+      findButton(document.body, /Add 2 Keys/i).click();
+    });
+    await flush();
+
+    expect(el.textContent).toContain('Lab Pool A');
+    expect(el.textContent).toContain('Lab Pool B');
+    expect(el.textContent).toContain('AIza...9988');
+    expect(el.textContent).not.toContain('AIzaSyTestSecretOne9988');
   });
 });

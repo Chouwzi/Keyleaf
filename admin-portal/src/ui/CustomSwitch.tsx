@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, type ReactNode } from 'react';
 import { cn } from './cn';
 
 export type CustomSwitchProps = Readonly<{
@@ -6,6 +6,7 @@ export type CustomSwitchProps = Readonly<{
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   label: string;
+  labelSuffix?: ReactNode;
   description?: string;
   hideLabel?: boolean;
   disabled?: boolean;
@@ -17,6 +18,7 @@ export function CustomSwitch({
   checked,
   onCheckedChange,
   label,
+  labelSuffix,
   description,
   hideLabel = false,
   disabled = false,
@@ -29,13 +31,16 @@ export function CustomSwitch({
     <div className={cn('flex items-center justify-between gap-3', className)}>
       {!hideLabel ? (
         <div className="flex min-w-0 flex-col">
-          <span
-            id={labelId}
-            className="text-[13.5px] font-medium leading-[1.35]"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {label}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span
+              id={labelId}
+              className="text-[13.5px] font-medium leading-[1.35]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {label}
+            </span>
+            {labelSuffix}
+          </div>
           {description ? (
             <span
               className="mt-0.5 text-[12px] leading-[1.35]"

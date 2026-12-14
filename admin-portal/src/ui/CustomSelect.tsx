@@ -123,7 +123,7 @@ export function CustomSelect({
             aria-label={label ? undefined : ariaLabel}
             aria-activedescendant={`${id}-opt-${cursor}`}
             onKeyDown={onMenuKey}
-            className="fixed max-h-[264px] overflow-y-auto rounded-[10px] p-1 outline-none"
+            className="kl-scroll-subtle fixed max-h-[264px] overflow-y-auto rounded-[10px] p-1 outline-none"
             style={{
               top: `${coords.top}px`,
               left: `${coords.left}px`,

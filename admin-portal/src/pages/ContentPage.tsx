@@ -20,6 +20,7 @@ import {
   CustomSelect,
   CustomSwitch,
   Icon,
+  InfoTooltip,
   SegmentedControl,
   useToast,
 } from '../ui';
@@ -47,7 +48,16 @@ const LECTURE_COLUMNS: readonly AdminTableColumn[] = [
   { key: 'lecture', label: 'Lecture & Course' },
   { key: 'owner', label: 'Owner' },
   { key: 'status', label: 'Status & Duration' },
-  { key: 'order', label: 'Order Health' },
+  {
+    key: 'order',
+    label: 'Order Health',
+    tooltip: (
+      <InfoTooltip
+        label="About order rebalance"
+        content="Rebalance compacts deep fractional block sort keys and increments the epoch to keep editing fast."
+      />
+    ),
+  },
   { key: 'audio', label: 'Audio' },
   { key: 'actions', label: 'Actions', className: 'text-right' },
 ];
@@ -57,7 +67,16 @@ const AUDIO_COLUMNS: readonly AdminTableColumn[] = [
   { key: 'lecture', label: 'Linked Lecture' },
   { key: 'owner', label: 'Owner' },
   { key: 'size', label: 'Size' },
-  { key: 'state', label: 'State' },
+  {
+    key: 'state',
+    label: 'State',
+    tooltip: (
+      <InfoTooltip
+        label="About storage states"
+        content="Linked belongs to an active lecture; Orphan has no linked lecture; Missing means the media file is absent."
+      />
+    ),
+  },
   { key: 'actions', label: 'Actions', className: 'text-right' },
 ];
 
@@ -394,8 +413,8 @@ export function ContentPage() {
       {/* TAB 1: COURSES */}
       {tab === 'courses' ? (
         <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="w-full min-w-[220px] max-w-[320px]">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="w-full sm:max-w-[300px]">
               <CustomInput
                 id="courses-search"
                 label="Search courses"
@@ -427,6 +446,45 @@ export function ContentPage() {
             pagination={coursesPagination}
             itemLabel="courses"
             onPageChange={setCoursesPage}
+            mobileCards={courses.map((course) => (
+              <div key={`${course.userId}:${course.id}`} className="flex flex-col gap-2.5 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="size-2.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: course.colorHex }}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                        <span className="truncate">{course.title}</span>
+                        {course.deletedAt !== null ? <Badge tone="danger">Deleted</Badge> : null}
+                      </div>
+                      <div className="truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        {course.ownerEmail}
+                      </div>
+                    </div>
+                  </div>
+                  <CustomButton
+                    variant="danger-soft"
+                    visualSize="xs"
+                    onClick={() => setDeleteCourseTarget(course)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>Delete</span>
+                  </CustomButton>
+                </div>
+                <div
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11.5px] tabular-nums"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span>{formatNumber(course.lectureCount)} lectures</span>
+                  <span>{formatNumber(course.blockCount)} blocks</span>
+                  <span>{formatBytes(course.audioBytes)}</span>
+                  <span>{formatTimestamp(course.updatedAt)}</span>
+                </div>
+              </div>
+            ))}
           >
             {courses.map((course) => (
               <tr
@@ -457,17 +515,17 @@ export function ContentPage() {
                 <td className="px-3 py-3.5" style={{ color: 'var(--text-secondary)' }}>
                   {course.ownerEmail}
                 </td>
-                <td className="px-3 py-3.5 font-mono tabular-nums">
+                <td className="px-3 py-3.5 font-mono whitespace-nowrap tabular-nums">
                   {formatNumber(course.lectureCount)}
                 </td>
-                <td className="px-3 py-3.5 font-mono tabular-nums">
+                <td className="px-3 py-3.5 font-mono whitespace-nowrap tabular-nums">
                   {formatNumber(course.blockCount)}
                 </td>
-                <td className="px-3 py-3.5 font-mono tabular-nums">
+                <td className="px-3 py-3.5 font-mono whitespace-nowrap tabular-nums">
                   {formatBytes(course.audioBytes)}
                 </td>
                 <td
-                  className="px-3 py-3.5 font-mono text-[12px] tabular-nums"
+                  className="px-3 py-3.5 font-mono text-[12px] whitespace-nowrap tabular-nums"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {formatTimestamp(course.updatedAt)}
@@ -491,9 +549,9 @@ export function ContentPage() {
       {/* TAB 2: LECTURES */}
       {tab === 'lectures' ? (
         <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-              <div className="w-full min-w-[220px] max-w-[300px]">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center">
+              <div className="w-full sm:max-w-[280px]">
                 <CustomInput
                   id="lectures-search"
                   label="Search lectures"
@@ -542,6 +600,83 @@ export function ContentPage() {
             pagination={lecturesPagination}
             itemLabel="lectures"
             onPageChange={setLecturesPage}
+            mobileCards={lectures.map((lec) => (
+              <div key={`${lec.userId}:${lec.id}`} className="flex flex-col gap-2.5 p-4">
+                <div className="min-w-0">
+                  <div className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {lec.title}
+                  </div>
+                  <div className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                    {lec.courseTitle} · {lec.ownerEmail}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge
+                    tone={
+                      lec.status === 'RECORDING'
+                        ? 'accent'
+                        : lec.status === 'COMPLETED'
+                          ? 'success'
+                          : 'warning'
+                    }
+                    dot
+                  >
+                    {lec.status === 'RECORDING'
+                      ? 'Recording'
+                      : lec.status === 'COMPLETED'
+                        ? 'Completed'
+                        : 'Paused'}
+                  </Badge>
+                  {lec.needsRebalance ? (
+                    <Badge tone="warning" dot>
+                      Needs rebalance
+                    </Badge>
+                  ) : (
+                    <Badge tone="success">Balanced</Badge>
+                  )}
+                  <span className="font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                    {formatDurationMs(lec.durationMs)} · {lec.audioObject ? formatBytes(lec.audioObject.sizeBytes) : 'No audio'}
+                  </span>
+                </div>
+                <div className="font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  {lec.blockCount} blocks ({lec.lockedBlockCount} edited) · Epoch {lec.rebalanceEpoch} · key {lec.maxSortKeyLength}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <CustomButton
+                    variant={lec.needsRebalance ? 'primary' : 'outline'}
+                    visualSize="xs"
+                    loading={rebalancingId === lec.id}
+                    onClick={() => {
+                      void handleRebalance(lec);
+                    }}
+                  >
+                    <Icon name="rotate-ccw" size={13} />
+                    <span>Rebalance Order</span>
+                  </CustomButton>
+                  {lec.audioObject ? (
+                    <CustomButton
+                      variant="ghost"
+                      visualSize="xs"
+                      onClick={() =>
+                        setDeleteLectureTarget({ lecture: lec, audioOnly: true })
+                      }
+                    >
+                      Delete Audio
+                    </CustomButton>
+                  ) : null}
+                  <CustomButton
+                    variant="icon"
+                    visualSize="xs"
+                    aria-label={`Delete lecture ${lec.title}`}
+                    onClick={() =>
+                      setDeleteLectureTarget({ lecture: lec, audioOnly: false })
+                    }
+                  >
+                    <Icon name="trash" size={14} />
+                  </CustomButton>
+                </div>
+              </div>
+            ))}
           >
             {lectures.map((lec) => (
               <tr
@@ -584,7 +719,7 @@ export function ContentPage() {
                           : 'Paused'}
                     </Badge>
                     <span
-                      className="font-mono text-[12px] tabular-nums"
+                      className="font-mono text-[12px] whitespace-nowrap tabular-nums"
                       style={{ color: 'var(--text-secondary)' }}
                     >
                       {formatDurationMs(lec.durationMs)}
@@ -602,15 +737,15 @@ export function ContentPage() {
                       <Badge tone="success">Balanced</Badge>
                     )}
                     <span
-                      className="font-mono text-[11.5px] tabular-nums"
+                      className="font-mono text-[11.5px] whitespace-nowrap tabular-nums"
                       style={{ color: 'var(--text-secondary)' }}
                     >
-                      Epoch {lec.rebalanceEpoch} · max key {lec.maxSortKeyLength}
+                      Epoch {lec.rebalanceEpoch} · key {lec.maxSortKeyLength}
                     </span>
                   </div>
                 </td>
 
-                <td className="px-3 py-3.5 align-top font-mono text-[12px] tabular-nums">
+                <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
                   {lec.audioObject ? (
                     <span>{formatBytes(lec.audioObject.sizeBytes)}</span>
                   ) : (
@@ -619,7 +754,7 @@ export function ContentPage() {
                 </td>
 
                 <td className="px-4 py-3.5 align-top">
-                  <div className="flex flex-wrap items-center justify-end gap-1">
+                  <div className="flex flex-nowrap items-center justify-end gap-1">
                     <CustomButton
                       variant={lec.needsRebalance ? 'primary' : 'outline'}
                       visualSize="xs"
@@ -665,44 +800,52 @@ export function ContentPage() {
         <div className="flex flex-col gap-4">
           <section
             aria-label="Audio storage summary"
-            className="grid grid-cols-2 overflow-hidden rounded-[10px] sm:grid-cols-4"
-            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+            className="grid grid-cols-2 gap-px overflow-hidden rounded-[10px] sm:grid-cols-4"
+            style={{ backgroundColor: 'var(--border-hairline)', border: '1px solid var(--border-hairline)' }}
           >
             {[
               {
-                label: 'Stored Audio Objects',
+                label: 'Stored Objects',
                 value: formatNumber(audioData?.summary.totalObjects ?? 0),
               },
               {
-                label: 'Total Audio Size',
+                label: 'Total Size',
                 value: formatBytes(audioData?.summary.totalBytes ?? 0),
               },
               {
                 label: 'Orphan Objects',
+                tooltip: 'Stored audio objects not referenced by any active lecture.',
                 value: `${formatNumber(audioData?.summary.orphanR2Count ?? 0)} (${formatBytes(audioData?.summary.orphanR2Bytes ?? 0)})`,
               },
               {
                 label: 'Missing Media Files',
+                tooltip: 'Lectures referencing an audio key whose file is absent from storage.',
                 value: formatNumber(audioData?.summary.missingBlobCount ?? 0),
               },
-            ].map((item, idx) => (
+            ].map((item) => (
               <div
                 key={item.label}
                 className="px-4 py-3.5"
-                style={{ borderRight: idx < 3 ? '1px solid var(--border-hairline)' : undefined }}
+                style={{ backgroundColor: 'var(--bg-card)' }}
               >
-                <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                  {item.label}
+                <div
+                  className="inline-flex items-center gap-1.5 text-[12px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span>{item.label}</span>
+                  {item.tooltip ? (
+                    <InfoTooltip label={`About ${item.label}`} content={item.tooltip} />
+                  ) : null}
                 </div>
-                <div className="mt-1 font-mono text-[18px] font-semibold tabular-nums">
+                <div className="mt-1 font-mono text-[17px] font-semibold tabular-nums sm:text-[18px]">
                   {item.value}
                 </div>
               </div>
             ))}
           </section>
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="w-full min-w-[220px] max-w-[320px]">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="w-full sm:max-w-[300px]">
               <CustomInput
                 id="audio-search"
                 label="Search audio files"
@@ -734,6 +877,46 @@ export function ContentPage() {
             pagination={audioData?.pagination}
             itemLabel="audio objects"
             onPageChange={setAudioPage}
+            mobileCards={(audioData?.items ?? []).map((obj) => (
+              <div key={obj.r2Key} className="flex flex-col gap-2.5 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-mono text-[12px] break-all" style={{ color: 'var(--text-primary)' }}>
+                      {obj.r2Key}
+                    </div>
+                    <div className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      {obj.lectureTitle ?? 'Unlinked recording'} · {obj.ownerEmail ?? 'Unknown'}
+                    </div>
+                  </div>
+                  {obj.state === 'orphan_r2' ? (
+                    <Badge tone="warning" dot>
+                      Orphan
+                    </Badge>
+                  ) : obj.state === 'missing_blob' ? (
+                    <Badge tone="danger" dot>
+                      Missing
+                    </Badge>
+                  ) : (
+                    <Badge tone="success" dot>
+                      Linked
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                    {formatBytes(obj.sizeBytes)}
+                  </span>
+                  <CustomButton
+                    variant="danger-soft"
+                    visualSize="xs"
+                    onClick={() => setDeleteAudioTarget(obj)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>Delete File</span>
+                  </CustomButton>
+                </div>
+              </div>
+            ))}
           >
             {(audioData?.items ?? []).map((obj) => (
               <tr
@@ -753,7 +936,7 @@ export function ContentPage() {
                 <td className="px-3 py-3.5" style={{ color: 'var(--text-secondary)' }}>
                   {obj.ownerEmail ?? 'Unknown'}
                 </td>
-                <td className="px-3 py-3.5 font-mono tabular-nums">
+                <td className="px-3 py-3.5 font-mono whitespace-nowrap tabular-nums">
                   {formatBytes(obj.sizeBytes)}
                 </td>
                 <td className="px-3 py-3.5">
@@ -849,7 +1032,6 @@ export function ContentPage() {
         open={cleanupOpen}
         onClose={() => setCleanupOpen(false)}
         title="Orphan Audio Scan & Cleanup"
-        description="Preview unreferenced audio recordings before removing them from storage."
         footer={
           <>
             <CustomButton variant="outline" onClick={() => setCleanupOpen(false)}>
@@ -914,7 +1096,7 @@ export function ContentPage() {
                   Matched files to remove:
                 </div>
                 <div
-                  className="max-h-[220px] overflow-y-auto rounded-[8px] p-2.5 font-mono text-[12px]"
+                  className="kl-scroll-subtle max-h-[220px] overflow-y-auto rounded-[8px] p-2.5 font-mono text-[12px] break-all"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     border: '1px solid var(--border-hairline)',

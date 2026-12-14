@@ -75,10 +75,21 @@ describe('admin-portal mechanical UX invariants', () => {
       expect(content, `${rel} uses window.alert/confirm/prompt`).not.toMatch(
         /\bwindow\.(alert|confirm|prompt)\s*\(/,
       );
+      if (filePath.endsWith('.tsx')) {
+        expect(content, `${rel} uses native HTML title= tooltip instead of CustomTooltip`).not.toMatch(
+          /<(?:button|a|span|div|td|th|input|label|p|h[1-6]|CustomButton)\b[^>]*\stitle=/s,
+        );
+      }
     }
 
     const tokensCss = fs.readFileSync(path.join(SRC_ROOT, 'styles/tokens.css'), 'utf8');
     expect(tokensCss).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(tokensCss).toContain('::-webkit-scrollbar');
+    expect(tokensCss).toContain('::-webkit-scrollbar-track');
+    expect(tokensCss).toContain('::-webkit-scrollbar-thumb');
+    expect(tokensCss).toContain('::-webkit-scrollbar-thumb:hover');
+    expect(tokensCss).toContain('scrollbar-width: thin');
+    expect(tokensCss).toContain('scrollbar-color:');
 
     const headersPath = path.resolve(SRC_ROOT, '../public/_headers');
     expect(fs.existsSync(headersPath), 'admin-portal/public/_headers must exist').toBe(true);
@@ -91,15 +102,35 @@ describe('admin-portal mechanical UX invariants', () => {
     expect(headersText).toContain("script-src 'self'");
   });
 
-  it('Login screen and every authenticated page render zero banned jargon and zero emojis', async () => {
+  it('Login screen and every authenticated page render zero banned jargon, zero emojis, and zero native HTML title= attributes', async () => {
     const loginEl = await mountApp('signed_out');
     assertNoBannedCopy(loginEl.textContent ?? '', 'LoginPage');
+    expect(loginEl.querySelectorAll('[title]').length, 'LoginPage native title=').toBe(0);
     unmountApp();
 
     const routes: AdminRoutePath[] = ['/', '/models', '/users', '/content', '/system'];
     for (const route of routes) {
       const el = await mountApp('preview', route);
       assertNoBannedCopy(el.textContent ?? '', `Route ${route}`);
+      expect(el.querySelectorAll('[title]').length, `Route ${route} native title=`).toBe(0);
+
+      // Audit visible InfoTooltip popovers on each route too
+      const infoButtons = Array.from(
+        el.querySelectorAll<HTMLButtonElement>('button[aria-label^="About "]'),
+      );
+      for (const infoBtn of infoButtons.slice(0, 4)) {
+        await act(async () => {
+          infoBtn.click();
+        });
+        await flushMicrotasks();
+        const tooltipEl = document.body.querySelector('[role="tooltip"]');
+        if (tooltipEl) {
+          assertNoBannedCopy(tooltipEl.textContent ?? '', `Route ${route} tooltip "${infoBtn.getAttribute('aria-label')}"`);
+        }
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+      }
 
       // Also click through segmented tabs on /content and /system so hidden tabs are audited too
       if (route === '/content' || route === '/system') {
@@ -113,6 +144,27 @@ describe('admin-portal mechanical UX invariants', () => {
             el.textContent ?? '',
             `Route ${route} tab "${radio.textContent?.trim()}"`,
           );
+          expect(
+            el.querySelectorAll('[title]').length,
+            `Route ${route} tab "${radio.textContent?.trim()}" native title=`,
+          ).toBe(0);
+
+          if (route === '/system' && /Key Pool/i.test(radio.textContent ?? '')) {
+            const addBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+              /Add Keys/i.test(b.textContent ?? ''),
+            );
+            if (addBtn) {
+              await act(async () => {
+                addBtn.click();
+              });
+              await flushMicrotasks();
+              assertNoBannedCopy(document.body.textContent ?? '', 'Add Gemini Keys modal');
+              await act(async () => {
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+              });
+              await flushMicrotasks();
+            }
+          }
         }
       }
 

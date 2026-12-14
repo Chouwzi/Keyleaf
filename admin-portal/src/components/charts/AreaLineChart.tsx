@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatShortDate } from '../../utils/format';
 import { ChartKeyboardScrubber } from './ChartKeyboardScrubber';
 
@@ -35,24 +35,43 @@ export function AreaLineChart({
   height = 232,
   yAxisFormat = (v) => String(Math.round(v)),
 }: AreaLineChartProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [measuredWidth, setMeasuredWidth] = useState<number>(640);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-  const width = 640;
-  const padLeft = 52;
-  const padRight = 18;
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+    const syncWidth = () => {
+      const w = node.getBoundingClientRect().width;
+      if (w > 120) setMeasuredWidth(Math.round(w));
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const isCompact = measuredWidth < 460;
+  const width = Math.max(300, Math.min(720, measuredWidth));
+  const chartHeight = isCompact ? Math.max(190, Math.min(height, 210)) : height;
+  const padLeft = isCompact ? 46 : 52;
+  const padRight = isCompact ? 12 : 18;
   const padTop = 14;
   const padBottom = 30;
   const plotW = width - padLeft - padRight;
-  const plotH = height - padTop - padBottom;
+  const plotH = chartHeight - padTop - padBottom;
+  const axisFontSize = isCompact ? '11' : '11';
 
   const count = dates.length;
   if (count === 0 || series.length === 0) {
     return (
       <div
         className="flex items-center justify-center rounded-[8px] text-[13px]"
-        style={{ height, color: 'var(--text-muted)', backgroundColor: 'var(--bg-subtle)' }}
+        style={{ height: chartHeight, color: 'var(--text-muted)', backgroundColor: 'var(--bg-subtle)' }}
       >
-        No data recorded for this period.
+        No data for this period.
       </div>
     );
   }
@@ -67,28 +86,30 @@ export function AreaLineChart({
     count <= 1 ? padLeft + plotW / 2 : padLeft + (idx / (count - 1)) * plotW;
   const yAt = (val: number) => padTop + plotH - (Math.max(0, val) / maxVal) * plotH;
 
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({
+  const ticks = (isCompact ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1]).map((ratio) => ({
     ratio,
     value: maxVal * ratio,
     y: padTop + plotH - ratio * plotH,
   }));
 
-  const labelStep = Math.max(1, Math.ceil(count / 6));
+  const targetXLabels = isCompact ? 4 : 6;
+  const labelStep = Math.max(1, Math.ceil(count / targetXLabels));
   const activeIdx = hoverIdx !== null && hoverIdx < count ? hoverIdx : null;
 
   return (
     <div
-      className="relative select-none"
+      ref={containerRef}
+      className="relative min-w-0 select-none"
       onMouseLeave={() => setHoverIdx(null)}
     >
       <ChartKeyboardScrubber
         ariaLabel={`${ariaLabel}. Use left and right arrow keys to inspect daily points.`}
         count={count}
-        buttonText="Inspect daily points with arrow keys"
+        buttonText="Inspect points with arrow keys"
         onSelectIndex={setHoverIdx}
       />
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           {series.map((s) => (
             <div key={s.id} className="inline-flex items-center gap-1.5 text-[12px]">
               <span
@@ -104,7 +125,7 @@ export function AreaLineChart({
               <span
                 aria-hidden="true"
                 className="inline-block size-2.5 rounded-[2px]"
-                style={{ backgroundColor: barOverlay.color, opacity: 0.4 }}
+                style={{ backgroundColor: barOverlay.color, opacity: 0.45 }}
               />
               <span style={{ color: 'var(--text-secondary)' }}>{barOverlay.label}</span>
             </div>
@@ -112,13 +133,13 @@ export function AreaLineChart({
         </div>
         {activeIdx !== null ? (
           <div
-            className="flex flex-wrap items-center gap-3 rounded-[6px] px-2.5 py-1 text-[11.5px]"
+            className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-[6px] px-2.5 py-1 text-[11.5px]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               border: '1px solid var(--border-hairline)',
             }}
           >
-            <span className="font-mono tabular-nums font-medium" style={{ color: 'var(--text-primary)' }}>
+            <span className="font-mono font-medium tabular-nums" style={{ color: 'var(--text-primary)' }}>
               {formatShortDate(dates[activeIdx]!)}
             </span>
             {series.map((s) => (
@@ -139,7 +160,7 @@ export function AreaLineChart({
       </div>
 
       <svg
-        viewBox={`0 0 ${width} ${height}`}
+        viewBox={`0 0 ${width} ${chartHeight}`}
         className="block h-auto w-full"
         role="img"
         aria-label={ariaLabel}
@@ -158,11 +179,11 @@ export function AreaLineChart({
               strokeWidth={1}
             />
             <text
-              x={padLeft - 8}
+              x={padLeft - 7}
               y={t.y + 3.5}
               textAnchor="end"
               fill="var(--text-muted)"
-              fontSize="10.5"
+              fontSize={axisFontSize}
               fontFamily="var(--font-mono)"
             >
               {yAxisFormat(t.value)}
@@ -213,15 +234,17 @@ export function AreaLineChart({
         })}
 
         {dates.map((d, idx) => {
-          if (idx % labelStep !== 0 && idx !== count - 1) return null;
+          const isLast = idx === count - 1;
+          if (idx % labelStep !== 0 && !isLast) return null;
+          if (!isLast && count - 1 - idx < Math.max(1, Math.floor(labelStep * 0.55))) return null;
           return (
             <text
               key={d}
               x={xAt(idx)}
-              y={height - 8}
-              textAnchor={idx === 0 ? 'start' : idx === count - 1 ? 'end' : 'middle'}
+              y={chartHeight - 8}
+              textAnchor={idx === 0 ? 'start' : isLast ? 'end' : 'middle'}
               fill="var(--text-muted)"
-              fontSize="10.5"
+              fontSize={axisFontSize}
               fontFamily="var(--font-mono)"
             >
               {formatShortDate(d)}
@@ -266,6 +289,7 @@ export function AreaLineChart({
               height={plotH}
               fill="transparent"
               onMouseEnter={() => setHoverIdx(idx)}
+              onClick={() => setHoverIdx((prev) => (prev === idx ? null : idx))}
               onFocus={() => setHoverIdx(idx)}
               style={{ cursor: 'crosshair' }}
             />

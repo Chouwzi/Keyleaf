@@ -342,9 +342,9 @@ describe('SystemPage validation, unsaved-config preservation, confirmations, and
     expect(listAuditSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 2 }), expect.anything());
     expect(getConfigSpy).toHaveBeenCalledTimes(1);
 
-    // Return to Service Settings -> unsaved "77" edit is still preserved!
+    // Return to Settings -> unsaved "77" edit is still preserved!
     await act(async () => {
-      findButtonByText(el, /Service Settings/i).click();
+      findButtonByText(el, /^Settings$/i).click();
     });
     await flushMicrotasks();
     expect(el.querySelector<HTMLInputElement>('#rl-synth-min')?.value).toBe('77');

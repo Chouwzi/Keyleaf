@@ -1,4 +1,4 @@
-import { forwardRef, useState, type InputHTMLAttributes } from 'react';
+import { forwardRef, useState, type InputHTMLAttributes, type ReactNode } from 'react';
 import { cn } from './cn';
 import { FieldWrapper } from './FieldWrapper';
 import { Icon } from './Icon';
@@ -6,6 +6,7 @@ import { Icon } from './Icon';
 export interface CustomInputProps extends InputHTMLAttributes<HTMLInputElement> {
   id: string;
   label: string;
+  labelSuffix?: ReactNode;
   helperText?: string;
   error?: string;
   revealToggle?: boolean;
@@ -19,6 +20,7 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
     {
       id,
       label,
+      labelSuffix,
       helperText,
       error,
       revealToggle = false,
@@ -38,6 +40,7 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
       <FieldWrapper
         id={id}
         label={label}
+        labelSuffix={labelSuffix}
         helperText={helperText}
         error={error}
         hideLabelVisually={hideLabelVisually}

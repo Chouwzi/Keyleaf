@@ -1,6 +1,8 @@
 import { normalizeRoute } from '../router';
 import { normalizeHexColor, validateAdminApiBase } from '../utils/url';
 import type {
+  AddGeminiKeyEntry,
+  AddGeminiKeysResponse,
   AdminAudioRow,
   AdminAuditLogRow,
   AdminCourseRow,
@@ -8,6 +10,7 @@ import type {
   AdminLectureRow,
   AdminMeResponse,
   AdminModelRecord,
+  AdminProviderKeyRecord,
   AdminRange,
   AdminSystemConfig,
   AdminUserRecord,
@@ -16,6 +19,9 @@ import type {
   CreateModelInput,
   CreateUserInput,
   ErrorSeverity,
+  GeminiKeyPoolResponse,
+  GeminiKeyTestResult,
+  KeyPoolStrategy,
   LectureStatus,
   LoginResponse,
   ModelProvider,
@@ -25,8 +31,11 @@ import type {
   OverviewResponse,
   PaginationMeta,
   ProviderHealthCheckResult,
+  ProviderKeySource,
+  ProviderKeyStatus,
   ProviderStatusSummary,
   SystemConfigPatch,
+  UpdateGeminiKeyPatch,
   UpdateModelInput,
   UpdateUserInput,
   UserDetailResponse,
@@ -116,6 +125,11 @@ function normalizeLectureStatus(raw: unknown): LectureStatus {
   return 'COMPLETED';
 }
 
+function normalizeKeyPoolStrategy(raw: unknown): KeyPoolStrategy {
+  if (raw === 'round_robin' || raw === 'least_loaded') return raw;
+  return 'smart';
+}
+
 function normalizeProviderSummary(raw: Record<string, unknown>): ProviderStatusSummary {
   const id = raw.id === 'openai' || raw.provider === 'openai' ? 'openai' : 'gemini';
   const configured = Boolean(raw.secretConfigured ?? raw.configured);
@@ -137,6 +151,86 @@ function normalizeProviderSummary(raw: Record<string, unknown>): ProviderStatusS
     secretHint: typeof raw.secretHint === 'string' ? raw.secretHint : null,
     enabledModelCount: toNumber(raw.enabledModelCount),
     status,
+    keyCount: typeof raw.keyCount === 'number' ? raw.keyCount : undefined,
+    healthyKeyCount: typeof raw.healthyKeyCount === 'number' ? raw.healthyKeyCount : undefined,
+    strategy: typeof raw.strategy === 'string' ? normalizeKeyPoolStrategy(raw.strategy) : undefined,
+  };
+}
+
+export function normalizeProviderKeyRecord(raw: Record<string, unknown>): AdminProviderKeyRecord {
+  const source: ProviderKeySource = raw.source === 'env' ? 'env' : 'db';
+  const rawStatus = raw.status;
+  const status: ProviderKeyStatus =
+    rawStatus === 'cooldown' || rawStatus === 'invalid' || rawStatus === 'disabled'
+      ? rawStatus
+      : 'healthy';
+  const toNullableNumber = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const toNullableTimestamp = (value: unknown): number | string | null =>
+    value === null || value === undefined || value === '' ? null : toTimestamp(value);
+
+  return {
+    id: String(raw.id ?? ''),
+    provider: 'gemini',
+    label: String(raw.label ?? raw.maskedHint ?? 'Gemini Key'),
+    maskedHint: String(raw.maskedHint ?? '****'),
+    source,
+    enabled: raw.enabled === undefined ? status !== 'disabled' : Boolean(raw.enabled),
+    weight: Math.max(1, Math.min(10, Math.round(toNumber(raw.weight, 1)))),
+    status,
+    cooldownUntil: toNullableTimestamp(raw.cooldownUntil),
+    consecutiveErrors: toNumber(raw.consecutiveErrors),
+    lastErrorCode: typeof raw.lastErrorCode === 'string' && raw.lastErrorCode ? raw.lastErrorCode : null,
+    lastUsedAt: toNullableTimestamp(raw.lastUsedAt),
+    lastLatencyMs: toNullableNumber(raw.lastLatencyMs),
+    ewmaLatencyMs: toNullableNumber(raw.ewmaLatencyMs),
+    totalRequests: toNumber(raw.totalRequests),
+    totalErrors: toNumber(raw.totalErrors),
+    rpmWindowCount: toNumber(raw.rpmWindowCount),
+    createdAt: toTimestamp(raw.createdAt),
+    updatedAt: toTimestamp(raw.updatedAt),
+  };
+}
+
+export function normalizeGeminiKeyPoolResponse(raw: Record<string, unknown>): GeminiKeyPoolResponse {
+  const items = Array.isArray(raw.items)
+    ? raw.items.map((item) => normalizeProviderKeyRecord(item as Record<string, unknown>))
+    : [];
+  const rawSummary = (raw.summary ?? {}) as Record<string, unknown>;
+  return {
+    strategy: normalizeKeyPoolStrategy(raw.strategy),
+    summary: {
+      total: toNumber(rawSummary.total, items.length),
+      active: toNumber(rawSummary.active, items.filter((k) => k.enabled).length),
+      healthy: toNumber(rawSummary.healthy, items.filter((k) => k.status === 'healthy').length),
+      cooldown: toNumber(rawSummary.cooldown, items.filter((k) => k.status === 'cooldown').length),
+      invalid: toNumber(rawSummary.invalid, items.filter((k) => k.status === 'invalid').length),
+      disabled: toNumber(rawSummary.disabled, items.filter((k) => k.status === 'disabled').length),
+      totalRequests: toNumber(
+        rawSummary.totalRequests,
+        items.reduce((acc, k) => acc + k.totalRequests, 0),
+      ),
+      totalErrors: toNumber(
+        rawSummary.totalErrors,
+        items.reduce((acc, k) => acc + k.totalErrors, 0),
+      ),
+      avgLatencyMs:
+        typeof rawSummary.avgLatencyMs === 'number' && Number.isFinite(rawSummary.avgLatencyMs)
+          ? rawSummary.avgLatencyMs
+          : null,
+    },
+    items,
+  };
+}
+
+export function normalizeGeminiKeyTestResult(raw: Record<string, unknown>): GeminiKeyTestResult {
+  return {
+    keyId: String(raw.keyId ?? ''),
+    ok: Boolean(raw.ok),
+    status: String(raw.status ?? (raw.ok ? 'healthy' : 'error')),
+    latencyMs: toNumber(raw.latencyMs ?? raw.responseMs),
+    checkedAt: toTimestamp(raw.checkedAt),
+    summary: String(raw.summary ?? ''),
   };
 }
 
@@ -664,6 +758,13 @@ export interface AdminDataSource {
   updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }>;
   runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult>;
 
+  listGeminiKeys(signal?: AbortSignal): Promise<GeminiKeyPoolResponse>;
+  addGeminiKeys(keys: AddGeminiKeyEntry[]): Promise<AddGeminiKeysResponse>;
+  updateGeminiKey(keyId: string, patch: UpdateGeminiKeyPatch): Promise<{ key: AdminProviderKeyRecord }>;
+  testGeminiKey(keyId: string): Promise<GeminiKeyTestResult>;
+  deleteGeminiKey(keyId: string): Promise<{ deleted: true; id: string }>;
+  updateGeminiKeyStrategy(strategy: KeyPoolStrategy): Promise<{ strategy: KeyPoolStrategy }>;
+
   listAuditLogs(
     filters?: {
       action?: string;
@@ -1156,6 +1257,63 @@ export class AdminApiClient implements AdminDataSource {
       `/v1/admin/system/providers/${encodeURIComponent(providerId)}/health-check`,
       {},
     );
+  }
+
+  async listGeminiKeys(signal?: AbortSignal): Promise<GeminiKeyPoolResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      'GET',
+      '/v1/admin/providers/gemini/keys',
+      undefined,
+      true,
+      signal,
+    );
+    return normalizeGeminiKeyPoolResponse(raw);
+  }
+
+  async addGeminiKeys(keys: AddGeminiKeyEntry[]): Promise<AddGeminiKeysResponse> {
+    const payload = keys.length === 1 ? keys[0] : { keys };
+    const raw = await this.request<{
+      created?: Record<string, unknown>[];
+      skippedDuplicates?: number;
+    }>('POST', '/v1/admin/providers/gemini/keys', payload);
+    return {
+      created: Array.isArray(raw.created) ? raw.created.map(normalizeProviderKeyRecord) : [],
+      skippedDuplicates: toNumber(raw.skippedDuplicates),
+    };
+  }
+
+  async updateGeminiKey(
+    keyId: string,
+    patch: UpdateGeminiKeyPatch,
+  ): Promise<{ key: AdminProviderKeyRecord }> {
+    const raw = await this.request<{ key?: Record<string, unknown> } & Record<string, unknown>>(
+      'PATCH',
+      `/v1/admin/providers/gemini/keys/${encodeURIComponent(keyId)}`,
+      patch,
+    );
+    return { key: normalizeProviderKeyRecord((raw.key ?? raw) as Record<string, unknown>) };
+  }
+
+  async testGeminiKey(keyId: string): Promise<GeminiKeyTestResult> {
+    const raw = await this.request<Record<string, unknown>>(
+      'POST',
+      `/v1/admin/providers/gemini/keys/${encodeURIComponent(keyId)}/test`,
+      {},
+    );
+    return normalizeGeminiKeyTestResult(raw);
+  }
+
+  deleteGeminiKey(keyId: string): Promise<{ deleted: true; id: string }> {
+    return this.request('DELETE', `/v1/admin/providers/gemini/keys/${encodeURIComponent(keyId)}`);
+  }
+
+  async updateGeminiKeyStrategy(strategy: KeyPoolStrategy): Promise<{ strategy: KeyPoolStrategy }> {
+    const raw = await this.request<{ strategy?: string }>(
+      'PATCH',
+      '/v1/admin/providers/gemini/strategy',
+      { strategy },
+    );
+    return { strategy: normalizeKeyPoolStrategy(raw.strategy ?? strategy) };
   }
 
   async listAuditLogs(

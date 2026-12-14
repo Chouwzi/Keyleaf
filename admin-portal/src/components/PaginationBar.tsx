@@ -12,7 +12,7 @@ export function PaginationBar({ pagination, itemLabel, onPageChange }: Paginatio
 
   return (
     <div
-      className="flex items-center justify-between px-4 py-2.5 text-[12.5px]"
+      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12.5px]"
       style={{ borderTop: '1px solid var(--border-hairline)', color: 'var(--text-secondary)' }}
     >
       <span className="font-mono tabular-nums">

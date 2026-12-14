@@ -9,6 +9,7 @@ import {
   normalizeAdminUser,
   normalizeAuditLogRow,
   normalizeErrorLogRow,
+  normalizeGeminiKeyPoolResponse,
   normalizeModelTestResult,
   normalizeOverviewResponse,
   normalizeSystemConfig,
@@ -557,5 +558,123 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
     });
     await expect(failingClient.getMe()).rejects.toMatchObject({ status: 401 });
     expect(unauthSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls locked /v1/admin/providers/gemini/* endpoints with exact methods and normalizes responses', async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          strategy: 'smart',
+          summary: { total: 1, active: 1, healthy: 1, cooldown: 0, invalid: 0, disabled: 0, totalRequests: 12, totalErrors: 0, avgLatencyMs: 220 },
+          items: [
+            {
+              id: 'k1',
+              provider: 'gemini',
+              label: 'Primary',
+              maskedHint: 'AIza...1234',
+              source: 'db',
+              enabled: true,
+              weight: 3,
+              status: 'healthy',
+              cooldownUntil: null,
+              consecutiveErrors: 0,
+              lastErrorCode: null,
+              lastUsedAt: 1765450000000,
+              lastLatencyMs: 210,
+              ewmaLatencyMs: 220,
+              totalRequests: 12,
+              totalErrors: 0,
+              rpmWindowCount: 2,
+              createdAt: 1765450000000,
+              updatedAt: 1765450000000,
+            },
+          ],
+          created: [{ id: 'k2', label: 'Added', maskedHint: 'AIza...9999', source: 'db', enabled: true, weight: 2, status: 'healthy' }],
+          skippedDuplicates: 1,
+          key: { id: 'k1', label: 'Updated', maskedHint: 'AIza...1234', source: 'db', enabled: true, weight: 4, status: 'healthy' },
+          keyId: 'k1',
+          ok: true,
+          status: 'healthy',
+          latencyMs: 185,
+          checkedAt: 1765450000000,
+          summaryText: 'ok',
+          deleted: true,
+          id: 'k1',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new AdminApiClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthCredential: () => 'adm_tok',
+      fetchImpl: fetchSpy,
+    });
+
+    const listed = await client.listGeminiKeys();
+    expect(listed.strategy).toBe('smart');
+    expect(listed.items[0]?.maskedHint).toBe('AIza...1234');
+
+    const addedSingle = await client.addGeminiKeys([{ apiKey: 'AIzaSingleKey1', label: 'Single', weight: 2 }]);
+    expect(addedSingle.skippedDuplicates).toBe(1);
+
+    await client.addGeminiKeys([
+      { apiKey: 'AIzaBulkKey1', weight: 3 },
+      { apiKey: 'AIzaBulkKey2', weight: 3 },
+    ]);
+    await client.updateGeminiKey('k1', { label: 'Updated', weight: 4, resetHealth: true });
+    const tested = await client.testGeminiKey('k1');
+    expect(tested.latencyMs).toBe(185);
+    await client.deleteGeminiKey('k1');
+    await client.updateGeminiKeyStrategy('least_loaded');
+
+    expect(calls[0]).toMatchObject({ method: 'GET', url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/keys' });
+    expect(calls[1]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/keys',
+      body: { apiKey: 'AIzaSingleKey1', label: 'Single', weight: 2 },
+    });
+    expect(calls[2]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/keys',
+      body: {
+        keys: [
+          { apiKey: 'AIzaBulkKey1', weight: 3 },
+          { apiKey: 'AIzaBulkKey2', weight: 3 },
+        ],
+      },
+    });
+    expect(calls[3]).toMatchObject({
+      method: 'PATCH',
+      url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/keys/k1',
+      body: { label: 'Updated', weight: 4, resetHealth: true },
+    });
+    expect(calls[4]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/keys/k1/test',
+    });
+    expect(calls[5]).toMatchObject({
+      method: 'DELETE',
+      url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/keys/k1',
+    });
+    expect(calls[6]).toMatchObject({
+      method: 'PATCH',
+      url: 'https://api.keyleaf.dev/v1/admin/providers/gemini/strategy',
+      body: { strategy: 'least_loaded' },
+    });
+
+    const normalized = normalizeGeminiKeyPoolResponse({
+      strategy: 'round_robin',
+      items: [{ id: 'env-1', source: 'env', status: 'cooldown', weight: 99 }],
+    });
+    expect(normalized.strategy).toBe('round_robin');
+    expect(normalized.items[0]?.weight).toBe(10);
+    expect(normalized.summary.cooldown).toBe(1);
   });
 });

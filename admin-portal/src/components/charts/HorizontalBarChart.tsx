@@ -56,10 +56,10 @@ export function HorizontalBarChart({
                 backgroundColor: isHovered ? 'var(--bg-subtle)' : 'transparent',
               }}
             >
-            <div className="flex items-baseline justify-between gap-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
               <div className="flex min-w-0 items-center gap-2">
                 <span
-                  className="truncate text-[13px] font-medium"
+                  className="text-[13px] font-medium"
                   style={{ color: 'var(--text-primary)' }}
                 >
                   {item.label}

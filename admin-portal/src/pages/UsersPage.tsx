@@ -19,7 +19,9 @@ import {
   CustomInput,
   CustomSelect,
   CustomSwitch,
+  CustomTooltip,
   Icon,
+  InfoTooltip,
   QuotaMeterBar,
   SegmentedControl,
   SlideOverDrawer,
@@ -385,28 +387,37 @@ export function UsersPage() {
       {/* Summary KPI Bar */}
       <section
         aria-label="User summary"
-        className="grid grid-cols-2 overflow-hidden rounded-[10px] sm:grid-cols-5"
+        className="grid grid-cols-2 gap-px overflow-hidden rounded-[10px] sm:grid-cols-5"
         style={{
-          backgroundColor: 'var(--bg-card)',
+          backgroundColor: 'var(--border-hairline)',
           border: '1px solid var(--border-hairline)',
         }}
       >
         {[
-          { label: 'Total Users', value: summary?.totalUsers ?? 0, tone: 'neutral' as const },
-          { label: 'Active', value: summary?.activeUsers ?? 0, tone: 'success' as const },
-          { label: 'Suspended', value: summary?.suspendedUsers ?? 0, tone: 'danger' as const },
-          { label: 'Admins', value: summary?.adminUsers ?? 0, tone: 'accent' as const },
-          { label: 'Near Quota (>=80%)', value: summary?.nearQuotaCount ?? 0, tone: 'warning' as const },
-        ].map((stat, idx) => (
+          { label: 'Total Users', value: summary?.totalUsers ?? 0 },
+          { label: 'Active', value: summary?.activeUsers ?? 0 },
+          { label: 'Suspended', value: summary?.suspendedUsers ?? 0 },
+          { label: 'Admins', value: summary?.adminUsers ?? 0 },
+          {
+            label: 'Near Quota (>=80%)',
+            value: summary?.nearQuotaCount ?? 0,
+            tooltip: 'Accounts at or above 80% of monthly request quota.',
+            spanFullMobile: true,
+          },
+        ].map((stat) => (
           <div
             key={stat.label}
-            className="flex flex-col gap-1 px-4 py-3.5"
-            style={{
-              borderRight: idx < 4 ? '1px solid var(--border-hairline)' : undefined,
-            }}
+            className={`flex flex-col gap-1 px-4 py-3.5 ${stat.spanFullMobile ? 'col-span-2 sm:col-span-1' : ''}`}
+            style={{ backgroundColor: 'var(--bg-card)' }}
           >
-            <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-              {stat.label}
+            <span
+              className="inline-flex items-center gap-1.5 text-[12px]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span>{stat.label}</span>
+              {stat.tooltip ? (
+                <InfoTooltip label={`About ${stat.label}`} content={stat.tooltip} />
+              ) : null}
             </span>
             <div className="flex items-center gap-2">
               <span className="font-mono text-[20px] font-semibold tabular-nums">
@@ -421,9 +432,9 @@ export function UsersPage() {
       </section>
 
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-          <div className="w-full min-w-[220px] max-w-[290px]">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+          <div className="w-full sm:max-w-[270px]">
             <CustomInput
               id="users-search"
               label="Search users"
@@ -438,260 +449,420 @@ export function UsersPage() {
             />
           </div>
 
-          <CustomSelect
-            id="users-role-filter"
-            ariaLabel="Filter by role"
-            value={roleFilter}
-            onChange={(v) => {
-              setRoleFilter(v);
-              setPage(1);
-            }}
-            options={[
-              { value: 'all', label: 'All roles' },
-              { value: 'admin', label: 'Admins' },
-              { value: 'user', label: 'Standard users' },
-            ]}
-          />
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+            <CustomSelect
+              id="users-role-filter"
+              ariaLabel="Filter by role"
+              value={roleFilter}
+              onChange={(v) => {
+                setRoleFilter(v);
+                setPage(1);
+              }}
+              options={[
+                { value: 'all', label: 'All roles' },
+                { value: 'admin', label: 'Admins' },
+                { value: 'user', label: 'Standard users' },
+              ]}
+            />
 
-          <CustomSelect
-            id="users-status-filter"
-            ariaLabel="Filter by status"
-            value={statusFilter}
-            onChange={(v) => {
-              setStatusFilter(v);
-              setPage(1);
-            }}
-            options={[
-              { value: 'all', label: 'All statuses' },
-              { value: 'active', label: 'Active' },
-              { value: 'suspended', label: 'Suspended' },
-            ]}
-          />
+            <CustomSelect
+              id="users-status-filter"
+              ariaLabel="Filter by status"
+              value={statusFilter}
+              onChange={(v) => {
+                setStatusFilter(v);
+                setPage(1);
+              }}
+              options={[
+                { value: 'all', label: 'All statuses' },
+                { value: 'active', label: 'Active' },
+                { value: 'suspended', label: 'Suspended' },
+              ]}
+            />
 
-          <CustomSelect
-            id="users-mode-filter"
-            ariaLabel="Filter by service mode"
-            value={modeFilter}
-            onChange={(v) => {
-              setModeFilter(v);
-              setPage(1);
-            }}
-            options={[
-              { value: 'all', label: 'All modes' },
-              { value: 'hosted', label: 'Keyleaf Hosted' },
-              { value: 'byok', label: 'Free Personal' },
-              { value: 'hybrid', label: 'Hybrid' },
-            ]}
-          />
+            <CustomSelect
+              id="users-mode-filter"
+              ariaLabel="Filter by service mode"
+              value={modeFilter}
+              onChange={(v) => {
+                setModeFilter(v);
+                setPage(1);
+              }}
+              options={[
+                { value: 'all', label: 'All modes' },
+                { value: 'hosted', label: 'Keyleaf Hosted' },
+                { value: 'byok', label: 'Free Personal' },
+                { value: 'hybrid', label: 'Hybrid' },
+              ]}
+            />
 
-          <CustomSelect
-            id="users-sort"
-            ariaLabel="Sort users"
-            value={sortBy}
-            onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'storage')}
-            options={[
-              { value: 'lastActiveAt', label: 'Sort: Last active' },
-              { value: 'requests', label: 'Sort: Highest usage' },
-              { value: 'storage', label: 'Sort: Audio storage' },
-            ]}
-          />
+            <CustomSelect
+              id="users-sort"
+              ariaLabel="Sort users"
+              value={sortBy}
+              onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'storage')}
+              options={[
+                { value: 'lastActiveAt', label: 'Sort: Last active' },
+                { value: 'requests', label: 'Sort: Highest usage' },
+                { value: 'storage', label: 'Sort: Audio storage' },
+              ]}
+            />
+          </div>
         </div>
 
-        <CustomButton variant="primary" visualSize="md" onClick={() => setAddOpen(true)}>
+        <CustomButton variant="primary" visualSize="md" className="w-full sm:w-auto" onClick={() => setAddOpen(true)}>
           <Icon name="plus" size={16} />
           <span>Add User</span>
         </CustomButton>
       </div>
 
-      {/* Users Table */}
+      {/* Users Table (Desktop) + Stacked Cards (Mobile) */}
       <div
-        className="overflow-x-auto rounded-[10px]"
+        className="overflow-hidden rounded-[10px]"
         style={{
           backgroundColor: 'var(--bg-card)',
           border: '1px solid var(--border-hairline)',
         }}
       >
-        <table className="w-full min-w-[960px] border-collapse text-left text-[13px]">
-          <thead>
-            <tr
-              style={{
-                backgroundColor: 'var(--bg-sidebar)',
-                borderBottom: '1px solid var(--border-hairline)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <th className="px-4 py-3 font-medium">Account</th>
-              <th className="px-3 py-3 font-medium">Role & Mode</th>
-              <th className="px-3 py-3 font-medium">Status</th>
-              <th className="w-[290px] px-3 py-3 font-medium">Monthly Quotas & Storage</th>
-              <th className="px-3 py-3 font-medium">Last Active</th>
-              <th className="px-4 py-3 text-right font-medium">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading && items.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                  Loading user directory...
-                </td>
+        <div className="kl-scroll-subtle hidden overflow-x-auto md:block">
+          <table className="w-full min-w-[980px] border-collapse text-left text-[13px]">
+            <thead>
+              <tr
+                style={{
+                  backgroundColor: 'var(--bg-sidebar)',
+                  borderBottom: '1px solid var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <th className="px-4 py-3 font-medium whitespace-nowrap">Account</th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Role & Mode</span>
+                    <InfoTooltip
+                      label="About service modes"
+                      content="Hosted uses Keyleaf servers; Free Personal uses a user-supplied access key; Hybrid uses both."
+                    />
+                  </span>
+                </th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">Status</th>
+                <th className="w-[240px] px-3 py-3 font-medium whitespace-nowrap">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Quotas & Storage</span>
+                    <InfoTooltip
+                      label="About monthly quotas"
+                      content="Tracks monthly requests, AI usage units, and audio storage against per-account limits."
+                    />
+                  </span>
+                </th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">Last Active</th>
+                <th className="px-4 py-3 text-right font-medium whitespace-nowrap">Actions</th>
               </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                  No accounts match your filters.
-                </td>
-              </tr>
-            ) : (
-              items.map((user) => {
+            </thead>
+            <tbody>
+              {loading && items.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
+                    Loading user directory...
+                  </td>
+                </tr>
+              ) : items.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
+                    No accounts match your filters.
+                  </td>
+                </tr>
+              ) : (
+                items.map((user) => {
+                  const isSelf =
+                    user.id.toLowerCase() === (adminUser?.userId ?? '').toLowerCase();
+                  return (
+                    <tr key={user.id} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
+                      <td className="px-4 py-3.5 align-top">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void openInspector(user.id);
+                          }}
+                          className="cursor-pointer border-0 bg-transparent p-0 text-left"
+                        >
+                          <div className="font-semibold hover:underline" style={{ color: 'var(--text-primary)' }}>
+                            {user.displayName}
+                            {isSelf ? (
+                              <span
+                                className="ml-1.5 text-[11px] font-medium"
+                                style={{ color: 'var(--accent-text)' }}
+                              >
+                                (You)
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                            {user.email}
+                          </div>
+                          <div
+                            className="mt-0.5 font-mono text-[11px] tabular-nums"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {shortId(user.id)} · {user.usage.courseCount} courses ·{' '}
+                            {user.usage.lectureCount} lectures
+                          </div>
+                        </button>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top">
+                        <div className="flex flex-col items-start gap-1.5">
+                          <Badge tone={user.role === 'admin' ? 'accent' : 'neutral'}>
+                            {user.role === 'admin' ? 'Admin' : 'User'}
+                          </Badge>
+                          <Badge tone="neutral">
+                            {user.accessMode === 'hosted'
+                              ? 'Hosted'
+                              : user.accessMode === 'byok'
+                                ? 'Free Personal'
+                                : 'Hybrid'}
+                          </Badge>
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top">
+                        <Badge tone={user.status === 'active' ? 'success' : 'danger'} dot>
+                          {user.status === 'active' ? 'Active' : 'Suspended'}
+                        </Badge>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top">
+                        <div className="flex flex-col gap-2">
+                          <QuotaMeterBar
+                            label="Requests"
+                            used={user.usage.monthlyRequestsUsed}
+                            limit={user.quotas.monthlyRequestLimit}
+                            usedLabel={formatCompactNumber(user.usage.monthlyRequestsUsed)}
+                            limitLabel={formatCompactNumber(user.quotas.monthlyRequestLimit)}
+                          />
+                          <QuotaMeterBar
+                            label="AI Units"
+                            used={user.usage.monthlyTokensUsed}
+                            limit={user.quotas.monthlyTokenLimit}
+                            usedLabel={formatCompactNumber(user.usage.monthlyTokensUsed)}
+                            limitLabel={formatCompactNumber(user.quotas.monthlyTokenLimit)}
+                          />
+                          <QuotaMeterBar
+                            label="Audio"
+                            used={user.usage.r2StorageUsedBytes}
+                            limit={user.quotas.r2StorageLimitBytes}
+                            usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
+                            limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
+                          />
+                        </div>
+                      </td>
+
+                      <td
+                        className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {formatTimestamp(user.lastActiveAt)}
+                      </td>
+
+                      <td className="px-4 py-3.5 align-top">
+                        <div className="flex flex-nowrap items-center justify-end gap-0.5">
+                          <CustomButton
+                            variant="outline"
+                            visualSize="xs"
+                            onClick={() => {
+                              void openInspector(user.id);
+                            }}
+                          >
+                            Inspect
+                          </CustomButton>
+                          <CustomButton
+                            variant="ghost"
+                            visualSize="xs"
+                            onClick={() => openEditModal(user)}
+                          >
+                            Edit
+                          </CustomButton>
+                          <CustomTooltip content="Reset monthly quota usage">
+                            <CustomButton
+                              variant="ghost"
+                              visualSize="xs"
+                              onClick={() => {
+                                setResetTarget(user);
+                                setResetScope('all');
+                              }}
+                            >
+                              Reset
+                            </CustomButton>
+                          </CustomTooltip>
+                          <CustomButton
+                            variant="ghost"
+                            visualSize="xs"
+                            disabled={isSelf}
+                            onClick={() => {
+                              setSuspendTarget(user);
+                              setSuspendReason(user.suspendedReason ?? '');
+                            }}
+                          >
+                            {user.status === 'active' ? 'Suspend' : 'Activate'}
+                          </CustomButton>
+                          <CustomTooltip
+                            content={isSelf ? 'Cannot delete your own account' : `Delete ${user.email}`}
+                            tapToggle={isSelf}
+                          >
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              disabled={isSelf}
+                              aria-label={`Delete ${user.email}`}
+                              onClick={() => {
+                                setDeleteTarget(user);
+                                setPurgeAudio(true);
+                              }}
+                            >
+                              <Icon name="trash" size={14} />
+                            </CustomButton>
+                          </CustomTooltip>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Mobile Stacked Cards (< 768px) */}
+        <div className="md:hidden">
+          {loading && items.length === 0 ? (
+            <div className="px-4 py-10 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+              Loading user directory...
+            </div>
+          ) : items.length === 0 ? (
+            <div className="px-4 py-10 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+              No accounts match your filters.
+            </div>
+          ) : (
+            <div className="flex flex-col divide-y divide-[var(--border-hairline)]">
+              {items.map((user) => {
                 const isSelf =
                   user.id.toLowerCase() === (adminUser?.userId ?? '').toLowerCase();
                 return (
-                  <tr key={user.id} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
-                    <td className="px-4 py-3.5 align-top">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void openInspector(user.id);
-                        }}
-                        className="cursor-pointer border-0 bg-transparent p-0 text-left"
-                      >
-                        <div className="font-semibold hover:underline" style={{ color: 'var(--text-primary)' }}>
+                  <div key={user.id} className="flex flex-col gap-3 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                           {user.displayName}
                           {isSelf ? (
-                            <span
-                              className="ml-1.5 text-[11px] font-medium"
-                              style={{ color: 'var(--accent-text)' }}
-                            >
+                            <span className="ml-1.5 text-[11px] font-medium" style={{ color: 'var(--accent-text)' }}>
                               (You)
                             </span>
                           ) : null}
                         </div>
-                        <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                        <div className="truncate text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
                           {user.email}
                         </div>
-                        <div
-                          className="mt-0.5 font-mono text-[11px] tabular-nums"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {shortId(user.id)} · {user.usage.courseCount} courses ·{' '}
-                          {user.usage.lectureCount} lectures
+                        <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                          {user.usage.courseCount} courses · {user.usage.lectureCount} lectures · {formatTimestamp(user.lastActiveAt)}
                         </div>
-                      </button>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top">
-                      <div className="flex flex-col items-start gap-1.5">
-                        <Badge tone={user.role === 'admin' ? 'accent' : 'neutral'}>
-                          {user.role === 'admin' ? 'Admin' : 'User'}
-                        </Badge>
-                        <Badge tone="neutral">
-                          {user.accessMode === 'hosted'
-                            ? 'Hosted'
-                            : user.accessMode === 'byok'
-                              ? 'Free Personal'
-                              : 'Hybrid'}
-                        </Badge>
                       </div>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top">
                       <Badge tone={user.status === 'active' ? 'success' : 'danger'} dot>
                         {user.status === 'active' ? 'Active' : 'Suspended'}
                       </Badge>
-                    </td>
+                    </div>
 
-                    <td className="px-3 py-3.5 align-top">
-                      <div className="flex flex-col gap-2">
-                        <QuotaMeterBar
-                          label="Requests"
-                          used={user.usage.monthlyRequestsUsed}
-                          limit={user.quotas.monthlyRequestLimit}
-                          usedLabel={formatCompactNumber(user.usage.monthlyRequestsUsed)}
-                          limitLabel={formatCompactNumber(user.quotas.monthlyRequestLimit)}
-                        />
-                        <QuotaMeterBar
-                          label="AI Units"
-                          used={user.usage.monthlyTokensUsed}
-                          limit={user.quotas.monthlyTokenLimit}
-                          usedLabel={formatCompactNumber(user.usage.monthlyTokensUsed)}
-                          limitLabel={formatCompactNumber(user.quotas.monthlyTokenLimit)}
-                        />
-                        <QuotaMeterBar
-                          label="Audio"
-                          used={user.usage.r2StorageUsedBytes}
-                          limit={user.quotas.r2StorageLimitBytes}
-                          usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
-                          limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
-                        />
-                      </div>
-                    </td>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={user.role === 'admin' ? 'accent' : 'neutral'}>
+                        {user.role === 'admin' ? 'Admin' : 'User'}
+                      </Badge>
+                      <Badge tone="neutral">
+                        {user.accessMode === 'hosted'
+                          ? 'Hosted'
+                          : user.accessMode === 'byok'
+                            ? 'Free Personal'
+                            : 'Hybrid'}
+                      </Badge>
+                    </div>
 
-                    <td
-                      className="px-3 py-3.5 align-top font-mono text-[12px] tabular-nums"
-                      style={{ color: 'var(--text-secondary)' }}
+                    <div
+                      className="flex flex-col gap-2 rounded-[8px] p-2.5"
+                      style={{ backgroundColor: 'var(--bg-sidebar)', border: '1px solid var(--border-hairline)' }}
                     >
-                      {formatTimestamp(user.lastActiveAt)}
-                    </td>
+                      <QuotaMeterBar
+                        label="Requests"
+                        used={user.usage.monthlyRequestsUsed}
+                        limit={user.quotas.monthlyRequestLimit}
+                        usedLabel={formatCompactNumber(user.usage.monthlyRequestsUsed)}
+                        limitLabel={formatCompactNumber(user.quotas.monthlyRequestLimit)}
+                      />
+                      <QuotaMeterBar
+                        label="AI Units"
+                        used={user.usage.monthlyTokensUsed}
+                        limit={user.quotas.monthlyTokenLimit}
+                        usedLabel={formatCompactNumber(user.usage.monthlyTokensUsed)}
+                        limitLabel={formatCompactNumber(user.quotas.monthlyTokenLimit)}
+                      />
+                      <QuotaMeterBar
+                        label="Audio"
+                        used={user.usage.r2StorageUsedBytes}
+                        limit={user.quotas.r2StorageLimitBytes}
+                        usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
+                        limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
+                      />
+                    </div>
 
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="flex flex-wrap items-center justify-end gap-1">
-                        <CustomButton
-                          variant="outline"
-                          visualSize="xs"
-                          onClick={() => {
-                            void openInspector(user.id);
-                          }}
-                        >
-                          Inspect
-                        </CustomButton>
-                        <CustomButton
-                          variant="ghost"
-                          visualSize="xs"
-                          onClick={() => openEditModal(user)}
-                        >
-                          Edit
-                        </CustomButton>
-                        <CustomButton
-                          variant="ghost"
-                          visualSize="xs"
-                          onClick={() => {
-                            setResetTarget(user);
-                            setResetScope('all');
-                          }}
-                        >
-                          Reset Quota
-                        </CustomButton>
-                        <CustomButton
-                          variant="ghost"
-                          visualSize="xs"
-                          disabled={isSelf}
-                          onClick={() => {
-                            setSuspendTarget(user);
-                            setSuspendReason(user.suspendedReason ?? '');
-                          }}
-                        >
-                          {user.status === 'active' ? 'Suspend' : 'Activate'}
-                        </CustomButton>
-                        <CustomButton
-                          variant="icon"
-                          visualSize="xs"
-                          disabled={isSelf}
-                          aria-label={`Delete ${user.email}`}
-                          onClick={() => {
-                            setDeleteTarget(user);
-                            setPurgeAudio(true);
-                          }}
-                        >
-                          <Icon name="trash" size={14} />
-                        </CustomButton>
-                      </div>
-                    </td>
-                  </tr>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <CustomButton
+                        variant="outline"
+                        visualSize="xs"
+                        onClick={() => {
+                          void openInspector(user.id);
+                        }}
+                      >
+                        Inspect
+                      </CustomButton>
+                      <CustomButton variant="ghost" visualSize="xs" onClick={() => openEditModal(user)}>
+                        Edit
+                      </CustomButton>
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
+                        onClick={() => {
+                          setResetTarget(user);
+                          setResetScope('all');
+                        }}
+                      >
+                        Reset Quota
+                      </CustomButton>
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
+                        disabled={isSelf}
+                        onClick={() => {
+                          setSuspendTarget(user);
+                          setSuspendReason(user.suspendedReason ?? '');
+                        }}
+                      >
+                        {user.status === 'active' ? 'Suspend' : 'Activate'}
+                      </CustomButton>
+                      <CustomButton
+                        variant="icon"
+                        visualSize="xs"
+                        disabled={isSelf}
+                        aria-label={`Delete ${user.email}`}
+                        onClick={() => {
+                          setDeleteTarget(user);
+                          setPurgeAudio(true);
+                        }}
+                      >
+                        <Icon name="trash" size={14} />
+                      </CustomButton>
+                    </div>
+                  </div>
                 );
-              })
-            )}
-          </tbody>
-        </table>
+              })}
+            </div>
+          )}
+        </div>
 
         <PaginationBar
           pagination={data?.pagination}
@@ -861,7 +1032,6 @@ export function UsersPage() {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         title="Add User Account"
-        description="Provision a new Keyleaf account with custom role and initial monthly quotas."
         footer={
           <>
             <CustomButton variant="outline" onClick={() => setAddOpen(false)} disabled={adding}>
@@ -899,10 +1069,15 @@ export function UsersPage() {
           <CustomInput
             id="add-user-password"
             label="Initial Password (Optional)"
+            labelSuffix={
+              <InfoTooltip
+                label="About optional initial password"
+                content="Leave blank for accounts signing in via external identity."
+              />
+            }
             autoComplete="new-password"
             revealToggle
-            placeholder="At least 8 characters for password sign-in"
-            helperText="Leave blank only for accounts that sign in through external identity."
+            placeholder="Min 8 characters"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
           />
@@ -960,7 +1135,6 @@ export function UsersPage() {
         open={Boolean(editTarget)}
         onClose={() => setEditTarget(null)}
         title={editTarget ? `Edit ${editTarget.email}` : 'Edit Account'}
-        description="Update display name, role, account access status, and monthly quota allocations."
         footer={
           <>
             <CustomButton variant="outline" onClick={() => setEditTarget(null)}>
@@ -1067,12 +1241,7 @@ export function UsersPage() {
       <CustomDialog
         open={Boolean(resetTarget)}
         onClose={() => setResetTarget(null)}
-        title="Reset Monthly Usage"
-        description={
-          resetTarget
-            ? `Zero out monthly usage counters for ${resetTarget.email}. This action is recorded in the audit log.`
-            : undefined
-        }
+        title={resetTarget ? `Reset Quota: ${resetTarget.email}` : 'Reset Monthly Usage'}
         maxWidthClass="max-w-[440px]"
         footer={
           <>
@@ -1092,6 +1261,13 @@ export function UsersPage() {
         }
       >
         <div className="flex flex-col gap-3.5">
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+            <span>Reset Scope</span>
+            <InfoTooltip
+              label="About quota reset scope"
+              content="Zeroes selected monthly counters immediately and records an audit entry."
+            />
+          </div>
           <SegmentedControl<'requests' | 'tokens' | 'all'>
             ariaLabel="Quota reset scope"
             fullWidth
@@ -1170,7 +1346,6 @@ export function UsersPage() {
           >
             <CustomSwitch
               label="Also purge audio storage files"
-              description="Remove all uploaded lecture recordings owned by this user."
               checked={purgeAudio}
               onCheckedChange={setPurgeAudio}
             />

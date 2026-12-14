@@ -10,6 +10,9 @@ export type UserAccessMode = 'hosted' | 'byok' | 'hybrid';
 export type LectureStatus = 'RECORDING' | 'PAUSED' | 'COMPLETED';
 export type AudioObjectState = 'linked' | 'orphan_r2' | 'missing_blob';
 export type ErrorSeverity = 'info' | 'warn' | 'error';
+export type KeyPoolStrategy = 'smart' | 'round_robin' | 'least_loaded';
+export type ProviderKeySource = 'db' | 'env';
+export type ProviderKeyStatus = 'healthy' | 'cooldown' | 'invalid' | 'disabled';
 
 export const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
@@ -356,6 +359,77 @@ export interface ProviderStatusSummary {
   secretHint: string | null;
   enabledModelCount: number;
   status: 'healthy' | 'degraded' | 'unconfigured';
+  keyCount?: number;
+  healthyKeyCount?: number;
+  strategy?: KeyPoolStrategy;
+}
+
+export interface AdminProviderKeyRecord {
+  id: string;
+  provider: 'gemini';
+  label: string;
+  maskedHint: string;
+  source: ProviderKeySource;
+  enabled: boolean;
+  weight: number;
+  status: ProviderKeyStatus;
+  cooldownUntil: number | string | null;
+  consecutiveErrors: number;
+  lastErrorCode: string | null;
+  lastUsedAt: number | string | null;
+  lastLatencyMs: number | null;
+  ewmaLatencyMs: number | null;
+  totalRequests: number;
+  totalErrors: number;
+  rpmWindowCount: number;
+  createdAt: number | string;
+  updatedAt: number | string;
+}
+
+export interface GeminiKeyPoolSummary {
+  total: number;
+  active: number;
+  healthy: number;
+  cooldown: number;
+  invalid: number;
+  disabled: number;
+  totalRequests: number;
+  totalErrors: number;
+  avgLatencyMs: number | null;
+}
+
+export interface GeminiKeyPoolResponse {
+  strategy: KeyPoolStrategy;
+  summary: GeminiKeyPoolSummary;
+  items: AdminProviderKeyRecord[];
+}
+
+export interface AddGeminiKeyEntry {
+  apiKey: string;
+  label?: string;
+  weight?: number;
+  enabled?: boolean;
+}
+
+export interface AddGeminiKeysResponse {
+  created: AdminProviderKeyRecord[];
+  skippedDuplicates: number;
+}
+
+export interface UpdateGeminiKeyPatch {
+  label?: string;
+  weight?: number;
+  enabled?: boolean;
+  resetHealth?: boolean;
+}
+
+export interface GeminiKeyTestResult {
+  keyId: string;
+  ok: boolean;
+  status: string;
+  latencyMs: number;
+  checkedAt: number | string;
+  summary: string;
 }
 
 export interface RateLimitsConfig {

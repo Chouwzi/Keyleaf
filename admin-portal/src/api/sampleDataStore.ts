@@ -1,5 +1,7 @@
 import { AdminApiError, type AdminDataSource } from './adminApiClient';
 import type {
+  AddGeminiKeyEntry,
+  AddGeminiKeysResponse,
   AdminAudioRow,
   AdminAuditLogRow,
   AdminCourseRow,
@@ -7,6 +9,7 @@ import type {
   AdminLectureRow,
   AdminMeResponse,
   AdminModelRecord,
+  AdminProviderKeyRecord,
   AdminRange,
   AdminSystemConfig,
   AdminUserRecord,
@@ -14,6 +17,9 @@ import type {
   CreateModelInput,
   CreateUserInput,
   ErrorSeverity,
+  GeminiKeyPoolResponse,
+  GeminiKeyTestResult,
+  KeyPoolStrategy,
   LectureStatus,
   LoginResponse,
   ModelsListResponse,
@@ -23,6 +29,7 @@ import type {
   PaginationMeta,
   ProviderHealthCheckResult,
   SystemConfigPatch,
+  UpdateGeminiKeyPatch,
   UpdateModelInput,
   UpdateUserInput,
   UserDetailResponse,
@@ -61,6 +68,9 @@ export class SampleAdminDataStore implements AdminDataSource {
   private lectures: AdminLectureRow[];
   private audioObjects: AdminAudioRow[];
   private config: AdminSystemConfig;
+  private geminiKeyStrategy: KeyPoolStrategy = 'smart';
+  private geminiKeys: AdminProviderKeyRecord[];
+  private geminiKeyFingerprints: Set<string>;
   private auditLogs: AdminAuditLogRow[];
   private errorLogs: AdminErrorLogRow[];
 
@@ -609,6 +619,9 @@ export class SampleAdminDataStore implements AdminDataSource {
           secretHint: '****7K9p',
           enabledModelCount: 3,
           status: 'healthy',
+          keyCount: 3,
+          healthyKeyCount: 2,
+          strategy: 'smart',
         },
         {
           id: 'openai',
@@ -622,6 +635,73 @@ export class SampleAdminDataStore implements AdminDataSource {
       ],
       updatedAt: Date.parse('2026-12-11T10:15:00Z'),
     };
+
+    this.geminiKeys = [
+      {
+        id: 'key_gem_primary',
+        provider: 'gemini',
+        label: 'Primary Studio Key',
+        maskedHint: 'AIza...7K9p',
+        source: 'db',
+        enabled: true,
+        weight: 5,
+        status: 'healthy',
+        cooldownUntil: null,
+        consecutiveErrors: 0,
+        lastErrorCode: null,
+        lastUsedAt: Date.parse('2026-12-11T12:41:00Z'),
+        lastLatencyMs: 248,
+        ewmaLatencyMs: 262,
+        totalRequests: 31_420,
+        totalErrors: 14,
+        rpmWindowCount: 18,
+        createdAt: Date.parse('2026-10-01T08:00:00Z'),
+        updatedAt: Date.parse('2026-12-11T12:41:00Z'),
+      },
+      {
+        id: 'key_gem_burst',
+        provider: 'gemini',
+        label: 'Exam Peak Pool #2',
+        maskedHint: 'AIza...4M2x',
+        source: 'db',
+        enabled: true,
+        weight: 3,
+        status: 'cooldown',
+        cooldownUntil: Date.now() + 120_000,
+        consecutiveErrors: 1,
+        lastErrorCode: 'RATE_LIMITED',
+        lastUsedAt: Date.parse('2026-12-11T12:38:00Z'),
+        lastLatencyMs: 412,
+        ewmaLatencyMs: 385,
+        totalRequests: 14_890,
+        totalErrors: 42,
+        rpmWindowCount: 9,
+        createdAt: Date.parse('2026-10-14T10:15:00Z'),
+        updatedAt: Date.parse('2026-12-11T12:38:00Z'),
+      },
+      {
+        id: 'env-a7b3c9d1',
+        provider: 'gemini',
+        label: 'Worker Env Secret #1',
+        maskedHint: 'AIza...9Q1w',
+        source: 'env',
+        enabled: true,
+        weight: 2,
+        status: 'healthy',
+        cooldownUntil: null,
+        consecutiveErrors: 0,
+        lastErrorCode: null,
+        lastUsedAt: Date.parse('2026-12-11T12:35:00Z'),
+        lastLatencyMs: 295,
+        ewmaLatencyMs: 304,
+        totalRequests: 8_110,
+        totalErrors: 3,
+        rpmWindowCount: 5,
+        createdAt: Date.parse('2026-09-12T06:00:00Z'),
+        updatedAt: Date.parse('2026-12-11T12:35:00Z'),
+      },
+    ];
+    this.geminiKeyFingerprints = new Set(['seed:primary', 'seed:burst', 'seed:env1']);
 
     this.auditLogs = [
       {
@@ -1698,6 +1778,225 @@ export class SampleAdminDataStore implements AdminDataSource {
         ? `${provider.displayName} responded normally in ${responseMs} ms.`
         : 'Provider secret is not configured in server environment.',
     };
+  }
+
+  private syncGeminiProviderSummary(): void {
+    const gemini = this.config.providers.find((p) => p.id === 'gemini');
+    if (!gemini) return;
+    const active = this.geminiKeys.filter((k) => k.enabled);
+    const healthy = this.geminiKeys.filter((k) => k.enabled && k.status === 'healthy');
+    gemini.keyCount = this.geminiKeys.length;
+    gemini.healthyKeyCount = healthy.length;
+    gemini.strategy = this.geminiKeyStrategy;
+    gemini.secretConfigured = active.length > 0;
+    gemini.status = healthy.length > 0 ? 'healthy' : active.length > 0 ? 'degraded' : 'unconfigured';
+  }
+
+  async listGeminiKeys(): Promise<GeminiKeyPoolResponse> {
+    const latencies = this.geminiKeys
+      .map((k) => k.ewmaLatencyMs ?? k.lastLatencyMs)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const avgLatencyMs =
+      latencies.length > 0
+        ? Math.round(latencies.reduce((acc, n) => acc + n, 0) / latencies.length)
+        : null;
+
+    return {
+      strategy: this.geminiKeyStrategy,
+      summary: {
+        total: this.geminiKeys.length,
+        active: this.geminiKeys.filter((k) => k.enabled).length,
+        healthy: this.geminiKeys.filter((k) => k.status === 'healthy').length,
+        cooldown: this.geminiKeys.filter((k) => k.status === 'cooldown').length,
+        invalid: this.geminiKeys.filter((k) => k.status === 'invalid').length,
+        disabled: this.geminiKeys.filter((k) => k.status === 'disabled').length,
+        totalRequests: this.geminiKeys.reduce((acc, k) => acc + k.totalRequests, 0),
+        totalErrors: this.geminiKeys.reduce((acc, k) => acc + k.totalErrors, 0),
+        avgLatencyMs,
+      },
+      items: this.geminiKeys.map((k) => ({ ...k })),
+    };
+  }
+
+  async addGeminiKeys(keys: AddGeminiKeyEntry[]): Promise<AddGeminiKeysResponse> {
+    const created: AdminProviderKeyRecord[] = [];
+    let skippedDuplicates = 0;
+    const now = Date.now();
+
+    for (const entry of keys.slice(0, 50)) {
+      const secret = entry.apiKey.trim();
+      if (!secret) continue;
+      const fp = `raw:${secret}`;
+      if (this.geminiKeyFingerprints.has(fp)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      this.geminiKeyFingerprints.add(fp);
+      const maskedHint =
+        secret.length > 8 ? `${secret.slice(0, 4)}...${secret.slice(-4)}` : `****${secret.slice(-4)}`;
+      const enabled = entry.enabled !== false;
+      const weight = Math.max(1, Math.min(10, Math.round(entry.weight ?? 1)));
+      const record: AdminProviderKeyRecord = {
+        id: `key_gem_${now}_${created.length + 1}`,
+        provider: 'gemini',
+        label: entry.label?.trim() || `Gemini Key #${this.geminiKeys.length + 1}`,
+        maskedHint,
+        source: 'db',
+        enabled,
+        weight,
+        status: enabled ? 'healthy' : 'disabled',
+        cooldownUntil: null,
+        consecutiveErrors: 0,
+        lastErrorCode: null,
+        lastUsedAt: null,
+        lastLatencyMs: null,
+        ewmaLatencyMs: null,
+        totalRequests: 0,
+        totalErrors: 0,
+        rpmWindowCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.geminiKeys.unshift(record);
+      created.push({ ...record });
+    }
+
+    this.syncGeminiProviderSummary();
+    if (created.length > 0) {
+      this.appendAudit(
+        'provider_key.create',
+        'provider',
+        'gemini',
+        `Added ${created.length} Gemini pool ${created.length === 1 ? 'key' : 'keys'}.`,
+        null,
+        { createdCount: created.length, skippedDuplicates },
+      );
+    }
+    return { created, skippedDuplicates };
+  }
+
+  async updateGeminiKey(
+    keyId: string,
+    patch: UpdateGeminiKeyPatch,
+  ): Promise<{ key: AdminProviderKeyRecord }> {
+    const target = this.geminiKeys.find((k) => k.id === keyId);
+    if (!target) {
+      throw new AdminApiError(404, 'KEY_NOT_FOUND', 'The selected key was not found.');
+    }
+    if (
+      target.source === 'env' &&
+      (patch.label !== undefined || patch.weight !== undefined || patch.enabled !== undefined)
+    ) {
+      throw new AdminApiError(
+        400,
+        'ENV_KEY_READONLY',
+        'Environment-managed keys cannot be edited here. Only health reset is supported.',
+      );
+    }
+
+    const before = {
+      label: target.label,
+      weight: target.weight,
+      enabled: target.enabled,
+      status: target.status,
+    };
+
+    if (patch.label !== undefined) target.label = patch.label.trim() || target.label;
+    if (patch.weight !== undefined) {
+      target.weight = Math.max(1, Math.min(10, Math.round(patch.weight)));
+    }
+    if (patch.enabled !== undefined) {
+      target.enabled = patch.enabled;
+      target.status = patch.enabled ? (target.status === 'disabled' ? 'healthy' : target.status) : 'disabled';
+    }
+    if (patch.resetHealth) {
+      target.consecutiveErrors = 0;
+      target.cooldownUntil = null;
+      target.lastErrorCode = null;
+      target.status = target.enabled ? 'healthy' : 'disabled';
+    }
+    target.updatedAt = Date.now();
+    this.syncGeminiProviderSummary();
+
+    this.appendAudit(
+      'provider_key.update',
+      'provider',
+      target.id,
+      `Updated Gemini key ${target.label}.`,
+      before,
+      { label: target.label, weight: target.weight, enabled: target.enabled, status: target.status },
+    );
+    return { key: { ...target } };
+  }
+
+  async testGeminiKey(keyId: string): Promise<GeminiKeyTestResult> {
+    const target = this.geminiKeys.find((k) => k.id === keyId);
+    if (!target) {
+      throw new AdminApiError(404, 'KEY_NOT_FOUND', 'The selected key was not found.');
+    }
+    const latencyMs = target.source === 'env' ? 286 : 242;
+    const checkedAt = Date.now();
+    target.lastLatencyMs = latencyMs;
+    target.ewmaLatencyMs = target.ewmaLatencyMs
+      ? Math.round(0.3 * latencyMs + 0.7 * target.ewmaLatencyMs)
+      : latencyMs;
+    target.lastUsedAt = checkedAt;
+    target.consecutiveErrors = 0;
+    target.cooldownUntil = null;
+    target.lastErrorCode = null;
+    target.status = target.enabled ? 'healthy' : 'disabled';
+    target.updatedAt = checkedAt;
+    this.syncGeminiProviderSummary();
+
+    return {
+      keyId: target.id,
+      ok: true,
+      status: 'healthy',
+      latencyMs,
+      checkedAt,
+      summary: `${target.label} responded normally in ${latencyMs} ms.`,
+    };
+  }
+
+  async deleteGeminiKey(keyId: string): Promise<{ deleted: true; id: string }> {
+    const idx = this.geminiKeys.findIndex((k) => k.id === keyId);
+    if (idx === -1) {
+      throw new AdminApiError(404, 'KEY_NOT_FOUND', 'The selected key was not found.');
+    }
+    const target = this.geminiKeys[idx]!;
+    if (target.source === 'env') {
+      throw new AdminApiError(
+        400,
+        'ENV_KEY_READONLY',
+        'Environment-managed keys must be removed from worker secrets.',
+      );
+    }
+    this.geminiKeys.splice(idx, 1);
+    this.syncGeminiProviderSummary();
+    this.appendAudit(
+      'provider_key.delete',
+      'provider',
+      keyId,
+      `Removed Gemini key ${target.label} (${target.maskedHint}).`,
+      { label: target.label, maskedHint: target.maskedHint },
+      null,
+    );
+    return { deleted: true, id: keyId };
+  }
+
+  async updateGeminiKeyStrategy(strategy: KeyPoolStrategy): Promise<{ strategy: KeyPoolStrategy }> {
+    const before = { strategy: this.geminiKeyStrategy };
+    this.geminiKeyStrategy = strategy;
+    this.syncGeminiProviderSummary();
+    this.appendAudit(
+      'provider_key.strategy',
+      'provider',
+      'gemini',
+      `Set Gemini key rotation mode to ${strategy}.`,
+      before,
+      { strategy },
+    );
+    return { strategy };
   }
 
   async listAuditLogs(filters?: {
