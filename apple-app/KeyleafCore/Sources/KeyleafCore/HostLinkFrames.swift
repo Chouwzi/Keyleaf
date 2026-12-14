@@ -2549,6 +2549,29 @@ public struct LectureIdPayload: Sendable, Equatable, Codable {
     }
 }
 
+public struct RenameLecturePayload: Sendable, Equatable, Codable {
+    public let lectureId: String
+    public let title: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case lectureId
+        case title
+        static var allKeyNames: Set<String> { Set(allCases.map(\.rawValue)) }
+    }
+
+    public init(lectureId: String, title: String) {
+        self.lectureId = lectureId
+        self.title = title
+    }
+
+    public init(from decoder: any Decoder) throws {
+        try rejectUnknownKeys(in: decoder, allowed: CodingKeys.allKeyNames, context: "RenameLecturePayload")
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.lectureId = try c.decode(String.self, forKey: .lectureId)
+        self.title = try c.decode(String.self, forKey: .title)
+    }
+}
+
 public struct EditBlockPayload: Sendable, Equatable, Codable {
     public let lectureId: String
     public let blockId: String
@@ -2989,6 +3012,7 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
     case notebookDeleteCourse(CourseIdPayload)
     case notebookSelectLecture(LectureIdPayload)
     case notebookDeleteLecture(LectureIdPayload)
+    case notebookRenameLecture(RenameLecturePayload)
     case notebookEditBlock(EditBlockPayload)
     case notebookCreateBlock(CreateBlockPayload)
     case notebookDeleteBlock(DeleteBlockPayload)
@@ -3039,6 +3063,7 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
         case .notebookDeleteCourse: return "notebook.deleteCourse"
         case .notebookSelectLecture: return "notebook.selectLecture"
         case .notebookDeleteLecture: return "notebook.deleteLecture"
+        case .notebookRenameLecture: return "notebook.renameLecture"
         case .notebookEditBlock: return "notebook.editBlock"
         case .notebookCreateBlock: return "notebook.createBlock"
         case .notebookDeleteBlock: return "notebook.deleteBlock"
@@ -3163,6 +3188,8 @@ public struct IntentRequest: Sendable, Equatable, Codable, CustomStringConvertib
             decodedOp = .notebookSelectLecture(try c.decode(LectureIdPayload.self, forKey: .payload))
         case (.notebook, "notebook.deleteLecture"):
             decodedOp = .notebookDeleteLecture(try c.decode(LectureIdPayload.self, forKey: .payload))
+        case (.notebook, "notebook.renameLecture"):
+            decodedOp = .notebookRenameLecture(try c.decode(RenameLecturePayload.self, forKey: .payload))
         case (.notebook, "notebook.editBlock"):
             decodedOp = .notebookEditBlock(try c.decode(EditBlockPayload.self, forKey: .payload))
         case (.notebook, "notebook.createBlock"):

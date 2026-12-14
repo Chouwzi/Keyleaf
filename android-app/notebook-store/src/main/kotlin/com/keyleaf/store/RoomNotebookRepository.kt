@@ -115,6 +115,16 @@ class RoomNotebookRepository(
         }
     }
 
+    override suspend fun renameLecture(lectureId: String, title: String): Boolean {
+        val existing = dao.getLectureById(lectureId) ?: return false
+        database.useWriterConnection { transactor ->
+            transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
+                dao.updateLectureTitle(lectureId = existing.id, title = title)
+            }
+        }
+        return true
+    }
+
     override suspend fun deleteLecture(lectureId: String) {
         database.useWriterConnection { transactor ->
             transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {

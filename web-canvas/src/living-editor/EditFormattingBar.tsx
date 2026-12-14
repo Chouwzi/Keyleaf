@@ -209,8 +209,8 @@ export function EditFormattingBar({
     >
       <div className="vn-edit-toolbar-group">
         {compact ? null : (
-        <span
-          role="button"
+        <button
+          type="button"
           aria-label={t('toolbar.drag')}
           title={t('toolbar.drag')}
           className="vn-edit-toolbar-grip"
@@ -220,7 +220,7 @@ export function EditFormattingBar({
           onPointerCancel={(event) => endDrag(event, false)}
         >
           <Icon name="grip-vertical" size={14} />
-        </span>
+        </button>
         )}
         <Tip name={t('toolbar.bold')} text={t('toolbar.bold.tip')}>
         <CustomButton

@@ -1001,11 +1001,20 @@ export type FormattedAnswerSegment =
 
 const INLINE_HIGHLIGHT_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
 
+const EDITOR_ONLY_TAGS_RE =
+  /<draw>[a-zML0-9:; ]*<\/draw>|<\/?(?:fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)|fc-(?:red|orange|green|blue|purple|gray))>/g;
+
+/**
+ * Size, colour and drawing marks are editor-only styling: their tags must never
+ * reach exported files, digests or copy-to-clipboard payloads.
+ */
+export function stripEditorOnlyTags(source: string): string {
+  return source.replace(EDITOR_ONLY_TAGS_RE, '');
+}
+
 export function parseFormattedInlines(source: string): FormattedInline[] {
   // Size, color and drawings are editor-only styling; hide their tags elsewhere.
-  const input = source
-    .replace(/<draw>[a-zML0-9:; ]+<\/draw>/g, '')
-    .replace(/<\/?(?:fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)|fc-(?:red|orange|green|blue|purple|gray))>/g, '');
+  const input = stripEditorOnlyTags(source);
   const out: FormattedInline[] = [];
   const pattern =
     /(\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)(?:\\.|[^$\\])+(?<!\$)\$(?!\$)|\\\((?:[^\\\n]|\\(?!\)))+\\\)|`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
@@ -1235,7 +1244,7 @@ const COLORED_HIGHLIGHT_EXPORT_RE =
   /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
 
 function normalizeHighlightsForExport(text: string): string {
-  return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
+  return stripEditorOnlyTags(text).replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
 }
 
 export function formatLectureMarkdown(

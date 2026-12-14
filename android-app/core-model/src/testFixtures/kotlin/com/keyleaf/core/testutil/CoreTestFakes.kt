@@ -172,6 +172,12 @@ class InMemoryNotebookRepository : NotebookRepository {
         )
     }
 
+    override suspend fun renameLecture(lectureId: String, title: String): Boolean {
+        val l = lectures[lectureId] ?: return false
+        lectures[lectureId] = l.copy(title = title)
+        return true
+    }
+
     override suspend fun deleteLecture(lectureId: String) {
         lectures.remove(lectureId)
         blocksByLecture.remove(lectureId)

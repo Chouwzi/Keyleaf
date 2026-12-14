@@ -104,8 +104,10 @@ function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
       <div className="flex items-center gap-1">
         {FONT_COLORS.map((c) => (
           <button key={c} type="button" aria-label={t('toolbar.colorPencil', { color: t(`toolbar.color.${c}`) })} aria-pressed={color === c}
-            className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }}
-            onClick={() => setColor(c)} />
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+            onClick={() => setColor(c)}>
+            <span className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }} />
+          </button>
         ))}
       </div>
       <div className="flex justify-end gap-2">
@@ -244,8 +246,10 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
         <div className="flex items-center gap-2">
           {FONT_COLORS.map((c) => (
             <button key={c} type="button" aria-label={t('toolbar.colorText', { color: t(`toolbar.color.${c}`) })} aria-pressed={color === c}
-              className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }}
-              onMouseDown={keepFocus} onClick={() => setStyle('textColor', c)} />
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+              onMouseDown={keepFocus} onClick={() => setStyle('textColor', c)}>
+              <span className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }} />
+            </button>
           ))}
           <CustomButton variant="ghost" size="sm" onMouseDown={keepFocus} onClick={() => setStyle('textColor', null)}>
             {t('toolbar.color.default')}

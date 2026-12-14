@@ -849,8 +849,8 @@
   .vn-tip:hover .vn-tip-bubble { visibility: visible; transition: visibility 0s 0.25s; }
 }
 .vn-tip:has(:focus-visible) .vn-tip-bubble { visibility: visible; }
-.vn-color-dot { width: 20px; height: 20px; border-radius: 50%; }
-.vn-color-dot[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--accent-text); }
+.vn-color-dot { display: block; width: 20px; height: 20px; border-radius: 50%; }
+button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent-text); }
 .vn-drawing, .vn-drawing-pad {
   fill: none;
   stroke-width: 2.5;
@@ -923,15 +923,17 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 28px;
+  /* UX-6: 44x44 minimum touch target; the glyph inside stays small. */
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text-secondary, currentColor);
   cursor: grab;
   touch-action: none;
 }
 .vn-edit-toolbar[data-dragging="true"] .vn-edit-toolbar-grip { cursor: grabbing; }
-.vn-edit-toolbar[data-dock="left"] .vn-edit-toolbar-grip,
-.vn-edit-toolbar[data-dock="right"] .vn-edit-toolbar-grip { width: 28px; height: 22px; }
 .vn-edit-toolbar[data-dock="left"] .vn-edit-toolbar-grip svg,
 .vn-edit-toolbar[data-dock="right"] .vn-edit-toolbar-grip svg { transform: rotate(90deg); }
 
@@ -1008,8 +1010,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  /* UX-6: 44x44 touch target (was 40x40). */
+  width: 44px;
+  height: 44px;
   border-radius: 9999px;
   color: var(--text-secondary);
   transition: background-color 150ms ease, color 150ms ease, transform 150ms ease;
@@ -1212,8 +1215,9 @@
   .vn-edit-toolbar .vn-edit-toolbar-sep { margin: 0 2px; height: 18px; }
   .vn-edit-toolbar .vn-edit-toolbar-btn,
   .vn-edit-toolbar .vn-edit-toolbar-group button {
-    min-width: 36px;
-    min-height: 36px;
+    /* UX-6: keep the 44x44 touch target on mobile too (was 36px). */
+    min-width: 44px;
+    min-height: 44px;
     padding-inline: 6px;
   }
   .vn-edit-toolbar .vn-tip-bubble { display: none; }

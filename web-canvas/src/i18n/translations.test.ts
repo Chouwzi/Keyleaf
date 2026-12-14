@@ -17,9 +17,9 @@ function memoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('i18n translations', () => {
-  it('defaults to Vietnamese', () => {
-    expect(DEFAULT_LANGUAGE).toBe('vi');
-    expect(readStoredLanguage(memoryStorage())).toBe('vi');
+  it('defaults to English so existing UI copy stays stable until the user picks a language', () => {
+    expect(DEFAULT_LANGUAGE).toBe('en');
+    expect(readStoredLanguage(memoryStorage())).toBe('en');
   });
 
   it('keeps the same keys in Vietnamese and English with no empty values', () => {
@@ -41,6 +41,6 @@ describe('i18n translations', () => {
     const storage = memoryStorage();
     writeStoredLanguage('en', storage);
     expect(readStoredLanguage(storage)).toBe('en');
-    expect(readStoredLanguage(memoryStorage({ [LANGUAGE_STORAGE_KEY]: 'fr' }))).toBe('vi');
+    expect(readStoredLanguage(memoryStorage({ [LANGUAGE_STORAGE_KEY]: 'fr' }))).toBe('en');
   });
 });

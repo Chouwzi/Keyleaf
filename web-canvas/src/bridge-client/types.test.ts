@@ -18,7 +18,7 @@ import {
 } from './types';
 
 describe('bridge-client types contract', () => {
-  it('exposes the exact 8 Kotlin-to-Web and 23 Web-to-Kotlin message types', () => {
+  it('exposes the exact 8 Kotlin-to-Web and 24 Web-to-Kotlin message types', () => {
     expect(KOTLIN_MESSAGE_TYPES).toEqual([
       'HydrateState',
       'ApplyPatchOps',
@@ -36,6 +36,7 @@ describe('bridge-client types contract', () => {
       'DeleteCourse',
       'SelectLecture',
       'DeleteLecture',
+      'RenameLecture',
       'StartLecture',
       'PauseLecture',
       'ResumeLecture',

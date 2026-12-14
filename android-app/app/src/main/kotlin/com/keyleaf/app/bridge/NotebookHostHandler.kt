@@ -62,6 +62,7 @@ internal class NotebookHostHandler(
             HostIntentOp.NOTEBOOK_DELETE_COURSE -> handleDeleteCourse(request)
             HostIntentOp.NOTEBOOK_SELECT_LECTURE -> handleSelectLecture(request)
             HostIntentOp.NOTEBOOK_DELETE_LECTURE -> handleDeleteLecture(request)
+            HostIntentOp.NOTEBOOK_RENAME_LECTURE -> handleRenameLecture(request)
             HostIntentOp.NOTEBOOK_EDIT_BLOCK -> handleEditBlock(request)
             HostIntentOp.NOTEBOOK_CREATE_BLOCK -> handleCreateBlock(request)
             HostIntentOp.NOTEBOOK_DELETE_BLOCK -> handleDeleteBlock(request)
@@ -315,6 +316,38 @@ internal class NotebookHostHandler(
         if (stoppedPlayback) {
             emitter.emitPlaybackReset()
         }
+        emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private suspend fun handleRenameLecture(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<NotebookRenameLecturePayload>(request.payload)
+        val title = payload.title.replace(Regex("\\s+"), " ").trim().take(120)
+        if (title.isEmpty()) {
+            emitter.emitNotebookReset()
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.VALIDATION_ERROR,
+                    "Enter a session name.",
+                ),
+            )
+            return
+        }
+        val renamed = withContext(ioDispatcher) {
+            runCatching { repository.renameLecture(payload.lectureId, title) }.getOrDefault(false)
+        }
+        if (!renamed) {
+            emitter.emitNotebookReset()
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.NOT_FOUND,
+                    "Session could not be found.",
+                ),
+            )
+            return
+        }
+        emitter.emitNotebookReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
     }
 

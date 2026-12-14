@@ -34,6 +34,9 @@ internal interface NotebookDao {
     @Query("UPDATE lectures SET status = :status, duration_ms = :durationMs, ended_at = :endedAt WHERE id = :lectureId")
     suspend fun updateLectureStatus(lectureId: String, status: String, durationMs: Long, endedAt: Long?)
 
+    @Query("UPDATE lectures SET title = :title WHERE id = :lectureId")
+    suspend fun updateLectureTitle(lectureId: String, title: String)
+
     @Query("UPDATE lectures SET latest_revision = :revision WHERE id = :lectureId")
     suspend fun updateLectureRevision(lectureId: String, revision: Long)
 

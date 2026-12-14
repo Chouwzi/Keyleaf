@@ -805,7 +805,7 @@ export function LectureAssistantPanel({
                 aria-busy={studyRecapBuilding ? 'true' : undefined}
                 disabled={studyRecapBuilding}
                 onClick={() => setActionsOpen((open) => !open)}
-                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Icon name="plus" size={16} />
               </button>

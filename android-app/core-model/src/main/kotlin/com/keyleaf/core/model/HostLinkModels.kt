@@ -740,6 +740,17 @@ data class LectureIdPayload(
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
+data class NotebookRenameLecturePayload(
+    val lectureId: String,
+    val title: String,
+) {
+    init {
+        require(lectureId.isNotEmpty()) { "lectureId must not be empty" }
+        require(title.isNotEmpty()) { "title must not be empty" }
+    }
+}
+
+@Serializable
 data class NotebookEditBlockPayload(
     val lectureId: String,
     val blockId: String,
@@ -1060,6 +1071,7 @@ object HostIntentOp {
     const val NOTEBOOK_DELETE_COURSE = "notebook.deleteCourse"
     const val NOTEBOOK_SELECT_LECTURE = "notebook.selectLecture"
     const val NOTEBOOK_DELETE_LECTURE = "notebook.deleteLecture"
+    const val NOTEBOOK_RENAME_LECTURE = "notebook.renameLecture"
     const val NOTEBOOK_EDIT_BLOCK = "notebook.editBlock"
     const val NOTEBOOK_CREATE_BLOCK = "notebook.createBlock"
     const val NOTEBOOK_DELETE_BLOCK = "notebook.deleteBlock"
@@ -1127,6 +1139,8 @@ object HostLinkCodec {
                 HostIntentOp.NOTEBOOK_SELECT_LECTURE,
                 HostIntentOp.NOTEBOOK_DELETE_LECTURE,
                 -> strictJson.decodeFromJsonElement<LectureIdPayload>(req.payload)
+                HostIntentOp.NOTEBOOK_RENAME_LECTURE ->
+                    strictJson.decodeFromJsonElement<NotebookRenameLecturePayload>(req.payload)
                 HostIntentOp.NOTEBOOK_EDIT_BLOCK -> strictJson.decodeFromJsonElement<NotebookEditBlockPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_CREATE_BLOCK -> strictJson.decodeFromJsonElement<NotebookCreateBlockPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_DELETE_BLOCK -> strictJson.decodeFromJsonElement<NotebookDeleteBlockPayload>(req.payload)

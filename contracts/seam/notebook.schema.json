@@ -472,6 +472,26 @@
             "frame": { "const": "intent_req" },
             "intentId": { "type": "string", "minLength": 1 },
             "domain": { "const": "notebook" },
+            "op": { "const": "notebook.renameLecture" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "title"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "title": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
             "op": { "const": "notebook.editBlock" },
             "payload": {
               "type": "object",

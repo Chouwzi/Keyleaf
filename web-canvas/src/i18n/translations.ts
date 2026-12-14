@@ -1,6 +1,6 @@
 export type Language = 'vi' | 'en';
 
-export const DEFAULT_LANGUAGE: Language = 'vi';
+export const DEFAULT_LANGUAGE: Language = 'en';
 export const LANGUAGE_STORAGE_KEY = 'keyleaf.language.v1';
 
 const en = {

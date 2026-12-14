@@ -459,7 +459,7 @@ export function SessionSidebar({
         data-testid="session-sidebar-open"
         tabIndex={open ? -1 : 0}
         onClick={onToggle}
-        className="absolute z-[var(--z-sticky)] inline-flex size-10 cursor-pointer items-center justify-center rounded-xl transition-[opacity,transform,background-color] duration-200 hover:scale-105 hover:bg-[var(--bg-hover)] motion-reduce:transition-none"
+        className="absolute z-[var(--z-sticky)] inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-xl transition-[opacity,transform,background-color] duration-200 hover:scale-105 hover:bg-[var(--bg-hover)] motion-reduce:transition-none"
         style={{
           top: 12,
           left: 12,
