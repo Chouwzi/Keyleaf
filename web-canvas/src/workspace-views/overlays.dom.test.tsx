@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ReactNode } from 'react';
+import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -399,20 +399,27 @@ describe('GlobalSearchModal', () => {
 });
 
 describe('LectureFiles', () => {
-  it('offers Generate notes next to Open file for an existing Word attachment', async () => {
+  it('generates and opens the summary for an existing Word attachment', async () => {
     const submit = vi.fn(async () => ({ ok: true, data: { summary: 'Budget approved.' } }));
     const onRefresh = vi.fn();
-    const el = mount(
-      <LectureFiles
-        runtime={{ submit } as unknown as HostRuntime}
-        lectureId="lecture-1"
-        files={[{ id: 'word-1', title: 'Report.docx', durationMs: null, summary: null, canGenerateNotes: true }]}
-        canSummarize
-        isRecording={false}
-        onSettings={vi.fn()}
-        onRefresh={onRefresh}
-      />,
-    );
+    function Attachment() {
+      const [summary, setSummary] = useState<string | null>(null);
+      return (
+        <LectureFiles
+          runtime={{ submit } as unknown as HostRuntime}
+          lectureId="lecture-1"
+          files={[{ id: 'word-1', title: 'Report.docx', durationMs: null, summary, canGenerateNotes: true }]}
+          canSummarize
+          isRecording={false}
+          onSettings={vi.fn()}
+          onRefresh={() => {
+            onRefresh();
+            setSummary('Budget approved.');
+          }}
+        />
+      );
+    }
+    const el = mount(<Attachment />);
     const buttons = [...el.querySelectorAll<HTMLButtonElement>('li button')];
     expect(buttons.map((button) => button.textContent?.trim())).toEqual(['Open file', 'Generate notes']);
     await act(async () => buttons[1]!.click());
@@ -422,6 +429,9 @@ describe('LectureFiles', () => {
       { timeoutMs: 60 * 60_000 },
     );
     expect(onRefresh).toHaveBeenCalledOnce();
+    const summary = el.querySelector<HTMLDetailsElement>('li details');
+    expect(summary?.open).toBe(true);
+    expect(summary?.textContent).toContain('Budget approved.');
   });
 });
 

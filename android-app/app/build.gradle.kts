@@ -64,8 +64,7 @@ android {
                 "proguard-rules.pro",
             )
             if (androidPreview) {
-                applicationIdSuffix = ".preview.word"
-                resValue("string", "app_name", "Keyleaf Notes")
+                applicationIdSuffix = ".preview"
                 signingConfig = signingConfigs.getByName("debug")
             } else if (releaseKeystorePath.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")

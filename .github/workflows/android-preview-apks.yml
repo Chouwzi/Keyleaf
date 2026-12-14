@@ -72,7 +72,8 @@ jobs:
             label="${target#*:}"
             ./gradlew :app:assembleRelease \
               -PkeyleafAndroidAbi="$abi" -PkeyleafAndroidPreview=true --console=plain
-            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/keyleaf-android-$label.apk"
+            mkdir -p "$RUNNER_TEMP/$label"
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/$label/Keyleaf.apk"
           done
 
       - name: Verify both APKs
@@ -85,7 +86,7 @@ jobs:
           for target in 'arm64-v8a:arm64' 'armeabi-v7a:arm32'; do
             abi="${target%:*}"
             label="${target#*:}"
-            apk="$RUNNER_TEMP/keyleaf-android-$label.apk"
+            apk="$RUNNER_TEMP/$label/Keyleaf.apk"
             report="$("$build_tools/apksigner" verify --print-certs "$apk")"
             signer="$(awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2}' <<< "$report")"
             test -n "$signer"
@@ -96,7 +97,8 @@ jobs:
             fi
             "$build_tools/zipalign" -c -P 16 4 "$apk"
             badging="$("$build_tools/aapt" dump badging "$apk")"
-            grep -F "package: name='com.keyleaf.app.preview.word'" <<< "$badging"
+            grep -F "package: name='com.keyleaf.app.preview'" <<< "$badging"
+            grep -Fx "application-label:'Keyleaf'" <<< "$badging"
             grep -E "^native-code: '$abi'[[:space:]]*$" <<< "$badging"
             if grep -Fx 'application-debuggable' <<< "$badging"; then
               exit 1
@@ -111,7 +113,7 @@ jobs:
 
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          unzip -q "$RUNNER_TEMP/keyleaf-android-arm64.apk" 'lib/arm64-v8a/*.so' -d "$tmp"
+          unzip -q "$RUNNER_TEMP/arm64/Keyleaf.apk" 'lib/arm64-v8a/*.so' -d "$tmp"
           for library in "$tmp"/lib/arm64-v8a/*.so; do
             loads=0
             while read -r align; do
@@ -123,20 +125,20 @@ jobs:
             done < <("$readelf" -lW "$library" | awk '$1 == "LOAD" {print $NF}')
             test "$loads" -gt 0
           done
-          sha256sum "$RUNNER_TEMP"/keyleaf-android-arm*.apk
+          sha256sum "$RUNNER_TEMP"/{arm64,arm32}/Keyleaf.apk
 
       - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: keyleaf-android-arm64
-          path: ${{ runner.temp }}/keyleaf-android-arm64.apk
+          name: Keyleaf ARM64
+          path: ${{ runner.temp }}/arm64/Keyleaf.apk
           retention-days: 14
           if-no-files-found: error
 
       - name: Upload ARM32 APK
         uses: actions/upload-artifact@v4
         with:
-          name: keyleaf-android-arm32
-          path: ${{ runner.temp }}/keyleaf-android-arm32.apk
+          name: Keyleaf ARM32
+          path: ${{ runner.temp }}/arm32/Keyleaf.apk
           retention-days: 14
           if-no-files-found: error

@@ -153,14 +153,29 @@ class OkHttpAiAdapter(
         settings: AppSettings,
         systemPrompt: String,
         draftsJson: String,
+    ): AiRawResponse = completeText(settings, systemPrompt, draftsJson, expectJson = true)
+
+    override suspend fun completeDocumentSummary(
+        settings: AppSettings,
+        systemPrompt: String,
+        documentText: String,
+    ): AiRawResponse = completeText(settings, systemPrompt, documentText, expectJson = false)
+
+    private suspend fun completeText(
+        settings: AppSettings,
+        systemPrompt: String,
+        text: String,
+        expectJson: Boolean,
     ): AiRawResponse {
         val model = settings.consolidatorModel.trim()
         if (model.isBlank()) {
             throw AiAdapterException("Enter a deep summary mode name.")
         }
-        val gemini = geminiEndpoint(settings.baseUrl, model)
+        val gemini = geminiEndpoint(settings.baseUrl, model, fromCompatibilityUrl = !expectJson)
         if (gemini != null) {
-            return executeGemini(gemini, settings, model, systemPrompt, draftsJson, consolidatorTimeoutMs)
+            return executeGemini(
+                gemini, settings, model, systemPrompt, text, consolidatorTimeoutMs, expectJson = expectJson,
+            )
         }
         val url = normalizeChatCompletionsUrl(settings.baseUrl)
             ?: throw AiAdapterException("Enter a valid server address.")
@@ -184,7 +199,7 @@ class OkHttpAiAdapter(
                         add(
                             buildJsonObject {
                                 put("role", JsonPrimitive("user"))
-                                put("content", JsonPrimitive(draftsJson))
+                                put("content", JsonPrimitive(text))
                             }
                         )
                     }
@@ -198,6 +213,7 @@ class OkHttpAiAdapter(
             model = model,
             timeoutMs = consolidatorTimeoutMs.coerceAtLeast(1L),
             payloadBuilder = payloadBuilder,
+            expectJson = expectJson,
         )
     }
 
@@ -306,6 +322,7 @@ class OkHttpAiAdapter(
         timeoutMs: Long,
         audioBase64: String? = null,
         mimeType: String = "audio/ogg",
+        expectJson: Boolean = true,
     ): AiRawResponse {
         if (settings.apiKey.isBlank()) throw AiAdapterException("Enter a valid access key in Settings.")
         val startNs = clock.nanoTime()
@@ -314,7 +331,9 @@ class OkHttpAiAdapter(
                 put("systemInstruction", buildJsonObject {
                     put("parts", buildJsonArray { add(buildJsonObject { put("text", systemPrompt) }) })
                 })
-                put("generationConfig", buildJsonObject { put("responseMimeType", "application/json") })
+                if (expectJson) {
+                    put("generationConfig", buildJsonObject { put("responseMimeType", "application/json") })
+                }
             }
             put("contents", buildJsonArray {
                 add(buildJsonObject {
@@ -368,6 +387,7 @@ class OkHttpAiAdapter(
         model: String,
         timeoutMs: Long,
         payloadBuilder: (Boolean) -> String,
+        expectJson: Boolean = true,
     ): AiRawResponse {
         if (url.host == "generativelanguage.googleapis.com" && settings.apiKey.isBlank()) {
             throw AiAdapterException("Enter a valid access key in Settings.")
@@ -378,9 +398,9 @@ class OkHttpAiAdapter(
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .build()
 
-        val firstAttempt = executeSingleRequest(client, url, settings, payloadBuilder(true))
+        val firstAttempt = executeSingleRequest(client, url, settings, payloadBuilder(expectJson))
         val finalResult = if (
-            firstAttempt.code == 400 &&
+            expectJson && firstAttempt.code == 400 &&
             firstAttempt.body.contains("response_format", ignoreCase = true)
         ) {
             executeSingleRequest(client, url, settings, payloadBuilder(false))

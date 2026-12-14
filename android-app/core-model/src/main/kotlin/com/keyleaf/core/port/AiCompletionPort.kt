@@ -29,5 +29,11 @@ interface AiCompletionPort {
         draftsJson: String,
     ): AiRawResponse
 
+    suspend fun completeDocumentSummary(
+        settings: AppSettings,
+        systemPrompt: String,
+        documentText: String,
+    ): AiRawResponse = consolidateDrafts(settings, systemPrompt, documentText)
+
     suspend fun testConnection(settings: AppSettings): EndpointHealth
 }

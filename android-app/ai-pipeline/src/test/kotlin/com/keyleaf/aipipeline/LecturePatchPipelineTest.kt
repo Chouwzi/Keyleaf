@@ -17,6 +17,15 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipEntry
@@ -92,13 +101,14 @@ class LecturePatchPipelineTest {
     fun summarizesWordDocumentTextWithoutChangingTheLecture() = runTest {
         val course = repo.createCourse("Project", "#2563EB", "")
         val lecture = repo.createLecture(course.id, "Meeting", "/saved-audio.ogg")
-        val file = File(tempDir, "proposal.docx")
+        val file = File(tempDir, "Đề xuất mua máy chủ.docx")
         ZipOutputStream(file.outputStream()).use { archive ->
             archive.putNextEntry(ZipEntry("word/document.xml"))
             archive.write(
                 """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-                    <w:body><w:p><w:r><w:t>Server proposal</w:t></w:r></w:p>
-                    <w:p><w:r><w:t>Budget: 48 million VND.</w:t></w:r></w:p></w:body>
+                    <w:body><w:p><w:r><w:t>Đề xuất mua máy chủ</w:t></w:r></w:p>
+                    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Ngân sách:</w:t></w:r>
+                    <w:r><w:tab/><w:t>48 triệu đồng.</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body>
                     </w:document>""".encodeToByteArray(),
             )
             archive.closeEntry()
@@ -106,23 +116,35 @@ class LecturePatchPipelineTest {
             archive.write("Unrelated embedded file".encodeToByteArray())
             archive.closeEntry()
         }
-        var textSent = ""
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("/v1beta/models/gemini-flash-lite-latest:generateContent", request.url.encodedPath)
+            assertEquals("fixture-key", request.header("x-goog-api-key"))
+            val bodyBytes = Buffer()
+            request.body!!.writeTo(bodyBytes)
+            val body = Json.parseToJsonElement(bodyBytes.readUtf8()).jsonObject
+            val text = body.getValue("contents").jsonArray.single().jsonObject
+                .getValue("parts").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
+            assertEquals("Đề xuất mua máy chủ\nNgân sách: 48 triệu đồng.", text)
+            assertFalse("generationConfig" in body)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"candidates":[{"content":{"parts":[
+                    {"text":"Đề xuất mua máy chủ với ngân sách 48 triệu đồng."}
+                ]}}]}""".toResponseBody())
+                .build()
+        }.build()
         val pipeline = LecturePatchPipeline(
             repository = repo,
-            settingsRepository = settingsRepo,
-            aiPort = FakeAiCompletionPort(onConsolidate = { _, text ->
-                textSent = text
-                AiRawResponse(
-                    rawContent = """{"ops":[{"op":"append_block","type":"paragraph","content_md":"The proposed budget is 48 million VND."}]}""",
-                    model = "test",
-                    latencyMs = 1,
-                )
-            }),
+            settingsRepository = FakeSettingsRepository(AppSettings(
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiKey = "fixture-key",
+                consolidatorModel = "gemini-flash-lite-latest",
+            )),
+            aiPort = OkHttpAiAdapter(client),
             oggCoalescer = { error("A Word document does not have audio tracks.") },
         )
 
-        assertEquals("The proposed budget is 48 million VND.", pipeline.summarizeWordDocument(file))
-        assertEquals("Server proposal\nBudget: 48 million VND.", textSent)
+        assertEquals("Đề xuất mua máy chủ với ngân sách 48 triệu đồng.", pipeline.summarizeWordDocument(file))
         val original = repo.getLectureSnapshot(lecture.id)
         assertEquals(lecture.audioPath, original.lecture.audioPath)
         assertTrue(original.blocks.isEmpty())

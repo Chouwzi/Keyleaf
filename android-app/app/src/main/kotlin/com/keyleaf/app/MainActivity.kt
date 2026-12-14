@@ -3,6 +3,7 @@ package com.keyleaf.app
 import androidx.core.content.FileProvider
 import com.keyleaf.app.ui.LectureMediaStore
 import com.keyleaf.app.ui.canSummarizeWord
+import com.keyleaf.aipipeline.AiAdapterException
 import kotlinx.coroutines.sync.Mutex
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -30,6 +31,7 @@ import com.keyleaf.app.ui.WebViewHost
 import com.keyleaf.core.model.AppTheme
 import com.keyleaf.core.model.PermissionStatus
 import java.io.File
+import java.io.IOException
 
 class MainActivity : AppCompatActivity() {
 
@@ -155,7 +157,7 @@ class MainActivity : AppCompatActivity() {
 
             override suspend fun summarizeLectureMedia(lectureId: String, mediaId: String): String? {
                 if (!mediaSummaryLock.tryLock()) {
-                    throw com.keyleaf.aipipeline.AiAdapterException("Notes are already being generated.")
+                    throw AiAdapterException("Notes are already being generated.")
                 }
                 try {
                     return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -171,7 +173,11 @@ class MainActivity : AppCompatActivity() {
                             media.canSummarizeWord -> appGraph.pipeline.summarizeWordDocument(file)
                             else -> return@withContext null
                         }
-                        mediaStore.saveSummary(lectureId, mediaId, summary)
+                        try {
+                            mediaStore.saveSummary(lectureId, mediaId, summary)
+                        } catch (error: IOException) {
+                            throw AiAdapterException("Could not save the summary. Check available storage and try again.", cause = error)
+                        }
                         summary
                     }
                 } finally {

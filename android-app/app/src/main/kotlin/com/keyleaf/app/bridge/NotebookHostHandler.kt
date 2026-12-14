@@ -249,7 +249,7 @@ internal class NotebookHostHandler(
         try {
             val summary = platformActions.summarizeLectureMedia(payload.lectureId, payload.mediaId)
             if (summary == null) {
-                replyMediaFailure(request, "No saved audio found for this lecture.")
+                replyMediaFailure(request, "This file is unavailable. Import it again to generate notes.")
                 return
             }
             emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {

@@ -42,6 +42,7 @@ export function LectureFiles({
 }: LectureFilesProps) {
   const { pushToast } = useToast();
   const [summarizing, setSummarizing] = useState<string | null>(null);
+  const [lastGeneratedFile, setLastGeneratedFile] = useState<string | null>(null);
   if (files.length === 0) return null;
 
   const open = async (file: LectureFile) => {
@@ -68,6 +69,7 @@ export function LectureFiles({
         { timeoutMs: 60 * 60_000 },
       );
       if (reply.ok) {
+        setLastGeneratedFile(fileId);
         onRefresh();
         pushToast({ kind: 'success', title: 'File notes ready' });
       } else {
@@ -119,7 +121,7 @@ export function LectureFiles({
               ) : null}
             </div>
             {file.summary ? (
-              <details className="pb-2">
+              <details className="pb-2" open={file.id === lastGeneratedFile}>
                 <summary className="flex min-h-11 cursor-pointer items-center text-sm font-medium">
                   Summary
                 </summary>
