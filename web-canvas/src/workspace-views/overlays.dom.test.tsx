@@ -414,7 +414,7 @@ describe('ExportShareModal', () => {
       />,
     );
     const buttons = Array.from(document.body.querySelectorAll('button'));
-    const upload = buttons.find((button) => button.textContent?.trim() === 'Up File and Video');
+    const upload = buttons.find((button) => button.textContent?.trim() === 'Import File & Video');
     if (status === 'COMPLETED') {
       const copy = buttons.find((button) => button.textContent?.trim() === 'Copy Notes');
       expect(upload?.firstElementChild?.classList.contains('h-[42px]')).toBe(true);
@@ -463,7 +463,7 @@ describe('ExportShareModal', () => {
     );
     expect(buttons.filter((b) => b.textContent?.trim() === 'Copy Notes')).toHaveLength(1);
     expect(buttons.filter((b) => b.textContent?.trim() === 'Save Note File')).toHaveLength(1);
-    expect(buttons.some((b) => b.textContent?.trim() === 'Up File and Video')).toBe(false);
+    expect(buttons.some((b) => b.textContent?.trim() === 'Import File & Video')).toBe(false);
 
     // Accessible format radios and export options.
     const formatRadios = Array.from(
@@ -537,8 +537,12 @@ describe('ExportShareModal', () => {
     expect(document.body.textContent).toContain('Printable notes ready');
 
     // Audio Track format invokes onDownloadAudio
+    const audioTrackRadio = formatRadios.find((radio) =>
+      radio.textContent?.includes('Audio Track'),
+    );
+    expect(audioTrackRadio).toBeDefined();
     act(() => {
-      formatRadios[3]!.click(); // Audio Track
+      audioTrackRadio!.click();
     });
     const downloadAudioBtn = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.trim() === 'Download Audio',

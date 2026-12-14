@@ -141,12 +141,15 @@ describe('AudioBookmarkNode', () => {
     expect(AudioBookmarkNode.name).toBe('audioBookmark');
     const cardButton = container!.querySelector('.vn-block-content button') as HTMLButtonElement;
     expect(cardButton.textContent).toContain('Saved audio clip · Retry failed');
-    expect(cardButton.textContent).toContain('00:40');
-    expect(container!.querySelector('.vn-ts-chip')?.textContent?.trim()).toBe('00:40');
+    const tsChip = container!.querySelector('.vn-ts-chip') as HTMLButtonElement;
+    expect(tsChip?.textContent?.trim()).toBe('00:40');
     expect(cardButton.hasAttribute('aria-label')).toBe(false);
 
     act(() => cardButton.click());
     expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 40_000);
+
+    act(() => tsChip.click());
+    expect(onSeekAudio).toHaveBeenLastCalledWith('lec_1', 38_000);
   });
 
   it('highlights the saved clip while playback is inside its audio interval', async () => {

@@ -1153,6 +1153,7 @@ test.describe('Tier 2 Boundaries: F12-F16 Audio Player, Search, Organization, Ex
     await settingsBtn.click();
     await assertModalFocusTrap(page, page.getByRole('dialog'), settingsBtn);
 
+    await page.getByRole('button', { name: /Keyleaf home/i }).first().click();
     const newCourseBtn = page.getByRole('button', { name: /New course/i }).first();
     await newCourseBtn.focus();
     await newCourseBtn.click();

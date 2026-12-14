@@ -20,6 +20,14 @@
   --focus-ring: #2563eb;
   --font-sans: "IBM Plex Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --kl-scrollbar-size: 8px;
+  --kl-scrollbar-inset: 2px;
+  --kl-scrollbar-inset-hover: 1px;
+  --kl-scrollbar-track: transparent;
+  --kl-scrollbar-thumb-rest: rgba(15, 23, 42, 0.14);
+  --kl-scrollbar-thumb-surface-hover: rgba(15, 23, 42, 0.26);
+  --kl-scrollbar-thumb-hover: rgba(15, 23, 42, 0.44);
+  --kl-scrollbar-thumb-active: rgba(15, 23, 42, 0.60);
 }
 
 [data-theme="dark"] {
@@ -41,6 +49,10 @@
   --on-accent: #ffffff;
   --live-dot: #34d399;
   --focus-ring: #60a5fa;
+  --kl-scrollbar-thumb-rest: rgba(241, 245, 249, 0.16);
+  --kl-scrollbar-thumb-surface-hover: rgba(241, 245, 249, 0.30);
+  --kl-scrollbar-thumb-hover: rgba(241, 245, 249, 0.48);
+  --kl-scrollbar-thumb-active: rgba(241, 245, 249, 0.66);
 }
 
 *,
@@ -71,6 +83,53 @@ body {
 *:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+*::-webkit-scrollbar {
+  width: var(--kl-scrollbar-size);
+  height: var(--kl-scrollbar-size);
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track-piece,
+*::-webkit-scrollbar-corner {
+  background: var(--kl-scrollbar-track);
+}
+
+*::-webkit-scrollbar-thumb {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 9999px;
+  border: var(--kl-scrollbar-inset) solid transparent;
+  background-color: var(--kl-scrollbar-thumb-rest);
+  background-clip: content-box;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background-color: var(--kl-scrollbar-thumb-surface-hover);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  border-width: var(--kl-scrollbar-inset-hover);
+  background-color: var(--kl-scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  border-width: var(--kl-scrollbar-inset-hover);
+  background-color: var(--kl-scrollbar-thumb-active);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--kl-scrollbar-thumb-rest) var(--kl-scrollbar-track);
+  }
 }
 
 .tabular-nums {

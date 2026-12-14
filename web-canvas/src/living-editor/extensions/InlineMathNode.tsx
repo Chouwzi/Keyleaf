@@ -43,7 +43,12 @@ function InlineMathView({ node, editor, getPos, updateAttributes }: NodeViewProp
   }
 
   return (
-    <NodeViewWrapper as="span" className="vn-inline-math">
+    <NodeViewWrapper as="span" className="vn-inline-math vn-inline-math--editable">
+      <span
+        className="vn-inline-math-sizer"
+        aria-hidden="true"
+        dangerouslySetInnerHTML={{ __html: rendered.html }}
+      />
       <button
         ref={spanRef}
         type="button"
@@ -52,9 +57,12 @@ function InlineMathView({ node, editor, getPos, updateAttributes }: NodeViewProp
           setDraft(latex);
           setPopoverOpen(true);
         }}
-        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded px-1.5 -my-2 hover:bg-[var(--bg-subtle)]"
+        className="vn-inline-math-hit min-h-[44px] min-w-[44px]"
       >
-        <span dangerouslySetInnerHTML={{ __html: rendered.html }} />
+        <span
+          className="vn-inline-math-visual"
+          dangerouslySetInnerHTML={{ __html: rendered.html }}
+        />
       </button>
 
       <Popover

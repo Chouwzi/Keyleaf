@@ -112,6 +112,8 @@ export function SettingsDialog({
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
   const [vaultResetPending, setVaultResetPending] = useState(false);
+  const initialThemeRef = useRef<AppTheme>(theme);
+  const wasOpenRef = useRef(false);
 
   const settingsFormRef = useRef<AppSettings>(settingsForm);
   settingsFormRef.current = settingsForm;
@@ -132,6 +134,10 @@ export function SettingsDialog({
   );
 
   useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      initialThemeRef.current = theme;
+    }
+    wasOpenRef.current = open;
     if (!open) return;
     const nextSettings: AppSettings = {
       ...settings,
@@ -173,6 +179,13 @@ export function SettingsDialog({
     hasCloudAuth,
     serviceModeStorage,
   ]);
+
+  const handleCancel = () => {
+    if (theme !== initialThemeRef.current) {
+      onSetTheme(initialThemeRef.current);
+    }
+    onClose();
+  };
 
   useEffect(() => {
     if (testConnectionResult !== null) {
@@ -366,13 +379,13 @@ export function SettingsDialog({
   return (
     <CustomDialog
       open={open}
-      onClose={onClose}
+      onClose={handleCancel}
       title="Settings"
       maxWidthClass="max-w-[440px]"
       maxHeightStyle="min(736px, calc(var(--vn-viewport-height, 100dvh) * 0.92))"
       footer={
         <>
-          <CustomButton variant="ghost" visualSize="sm" onClick={onClose}>
+          <CustomButton variant="ghost" visualSize="sm" onClick={handleCancel}>
             Cancel
           </CustomButton>
           <CustomButton variant="primary" visualSize="sm" onClick={handleSave}>

@@ -257,7 +257,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       lectureId: 'lec_1',
       afterBlockId: 'b1',
       type: 'paragraph',
-      contentMd: '- [ ] Task — Owner: [name] — Due: [date]',
+      contentMd: '- [ ] Task - Owner: [name] - Due: [date]',
     }, 'b1');
     expect(container.querySelector('[role="menu"]')).toBeNull();
 

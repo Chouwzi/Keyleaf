@@ -225,6 +225,30 @@ describe('Google Meet & Online Class Dual-Source Audio Capture (captureMode: mee
     expect(getUserMedia).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });
+
+  it('emits clear screen-selection cancellation guidance when getDisplayMedia is dismissed', async () => {
+    installFakeWebAudioWindow();
+    const getDisplayMedia = vi
+      .fn()
+      .mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    const getUserMedia = vi.fn();
+    vi.stubGlobal('navigator', { webdriver: true, mediaDevices: { getDisplayMedia, getUserMedia } });
+
+    const onMicError = vi.fn();
+    const session = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError,
+    });
+    await expect(session.start()).rejects.toThrow();
+    expect(onMicError).toHaveBeenCalledWith(
+      'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.',
+    );
+    expect(getUserMedia).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
 });
 
 describe('Noisy Classroom Multi-Feature VAD & Wiener Spectral Speech Enhancement', () => {

@@ -60,7 +60,9 @@ interface FormatOption {
   badge: string;
   name: string;
   description: string;
+  available: boolean;
   disabled?: boolean;
+  fullWidth?: boolean;
 }
 
 interface ShareModeOption {
@@ -300,18 +302,42 @@ export function ExportShareModal({
         badge: 'TXT',
         name: 'Formatted Notes',
         description: 'Clean readable study sheet',
+        available: true,
       },
       {
         id: 'note_file',
         badge: '.md',
         name: 'Plain Text (.md)',
         description: 'Portable .md for study tools',
+        available: true,
       },
       {
         id: 'pdf',
         badge: embedded ? 'HTML' : 'PDF',
         name: embedded ? 'Printable Notes' : 'Printable PDF',
         description: embedded ? 'Download and open in a browser to print' : 'Formatted + Equations',
+        available: true,
+      },
+      {
+        id: 'docx',
+        badge: 'DOCX',
+        name: 'Word (.docx)',
+        description: 'Headings, lists and tables',
+        available: true,
+      },
+      {
+        id: 'vtt',
+        badge: 'VTT',
+        name: 'Captions (.vtt)',
+        description: hasSubtitles ? 'Timed captions for web players' : 'Needs a saved transcript',
+        available: hasSubtitles,
+      },
+      {
+        id: 'srt',
+        badge: 'SRT',
+        name: 'Captions (.srt)',
+        description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
+        available: hasSubtitles,
       },
       {
         id: 'audio',
@@ -320,28 +346,26 @@ export function ExportShareModal({
         description: hasSavedAudio
           ? `${formatExportTimestampMs(lecture?.durationMs ?? 0)} · Full recording`
           : 'No audio recorded yet',
-      },
-      {
-        id: 'docx', badge: 'DOCX', name: 'Word (.docx)', description: 'Headings, lists and tables',
-      },
-      {
-        id: 'vtt', badge: 'VTT', name: 'Captions (.vtt)',
-        description: hasSubtitles ? 'Timed captions for web players' : 'Needs a saved transcript',
-      },
-      {
-        id: 'srt', badge: 'SRT', name: 'Captions (.srt)',
-        description: hasSubtitles ? 'Timed captions for media players' : 'Needs a saved transcript',
+        available: hasSavedAudio,
+        fullWidth: true,
       },
     ] satisfies FormatOption[])
       .filter(({ id }) => !copyOnly || id === 'formatted' || id === 'note_file')
       .map((format) => protectedExport && isMediaFormat(format.id)
-        ? { ...format, disabled: true, description: 'Blocked by Privacy Check' }
+        ? { ...format, available: false, disabled: true, description: 'Blocked by Privacy Check' }
         : format),
     [copyOnly, embedded, hasSavedAudio, lecture?.durationMs, hasSubtitles, protectedExport],
   );
 
-  const shareUrl = useMemo(() => protectedExport ? '' : buildLocalShareUrl(course, lecture), [course, lecture, protectedExport]);
+  const shareUrl = useMemo(
+    () => (protectedExport ? '' : buildLocalShareUrl(course, lecture)),
+    [course, lecture, protectedExport],
+  );
   const shareMode = preferredShareMode === 'view_only' && !shareUrl ? 'summary' : preferredShareMode;
+  const isLoopbackShareUrl = useMemo(
+    () => /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(shareUrl),
+    [shareUrl],
+  );
 
   const shareSummaryText = useMemo(() => {
     const shareOpts: LectureExportOptions = {
@@ -354,14 +378,17 @@ export function ExportShareModal({
         ? formatLectureExport(lecture ?? undefined, privacy.blocks, shareOpts)
         : formatLecturePlainText(lecture ?? undefined, privacy.blocks, shareOpts);
     if (shareMode === 'view_only' && shareUrl) {
-      const header = course ? `${course.title} — ${lecture?.title ?? 'Lecture'}` : lecture?.title ?? 'Lecture';
+      const header = course ? `${course.title} - ${lecture?.title ?? 'Lecture'}` : lecture?.title ?? 'Lecture';
       return `${header}\n${shareUrl}\n\n${body}`.trim();
     }
     return body.trim();
   }, [privacy.blocks, course, lecture, shareIncludeTimestamps, shareMode, shareUrl]);
 
   const sharePreviewLines = useMemo(() => {
-    const lines = shareSummaryText.split('\n').filter((line) => line.trim().length > 0);
+    const lines = shareSummaryText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !/^[=\-_*]{3,}$/.test(line));
     return lines.slice(0, 6).join('\n');
   }, [shareSummaryText]);
 
@@ -613,14 +640,14 @@ export function ExportShareModal({
 
   const fileSummaryAction = lecture?.status === 'COMPLETED' && onOpenFileSummary ? (
     <CustomButton
-      variant={isCompact ? 'secondary' : 'outline'}
+      variant={isCompact ? 'secondary' : 'ghost'}
       visualSize="md"
       className={isCompact ? 'w-full' : undefined}
       pillClassName={isCompact ? 'h-[42px] w-full rounded-[12px] text-[13.5px] font-medium' : undefined}
       onClick={() => onOpenFileSummary(lecture)}
     >
       <Icon name="file-text" size={15} />
-      <span>Up File and Video</span>
+      <span>Import File & Video</span>
     </CustomButton>
   ) : null;
 
@@ -714,7 +741,7 @@ export function ExportShareModal({
         className={
           isCompact
             ? 'flex w-full flex-col overflow-hidden rounded-t-[22px] outline-none'
-            : 'kl-modal-enter flex w-full max-w-[490px] flex-col overflow-hidden rounded-[16px] outline-none'
+            : 'kl-modal-enter flex w-full max-w-[560px] flex-col overflow-hidden rounded-[16px] outline-none'
         }
         style={{
           maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.88)',
@@ -857,8 +884,8 @@ export function ExportShareModal({
         <div
           className={
             isCompact
-              ? 'flex-1 overflow-y-auto px-5 py-4'
-              : 'flex-1 overflow-y-auto px-[22px] py-[18px]'
+              ? 'flex-1 overflow-y-auto overscroll-contain px-5 py-4'
+              : 'flex-1 overflow-y-auto overscroll-contain px-[22px] py-[18px]'
           }
         >
           <div className="mb-4">
@@ -898,6 +925,7 @@ export function ExportShareModal({
                 >
                   {formatOptions.map((fmt) => {
                     const selected = selectedFormat === fmt.id;
+                    const unavailable = !fmt.available;
                     return (
                       <button
                         key={fmt.id}
@@ -906,45 +934,75 @@ export function ExportShareModal({
                         aria-checked={selected}
                         disabled={fmt.disabled}
                         data-selected={selected ? 'true' : 'false'}
+                        data-available={fmt.available ? 'true' : 'false'}
                         onClick={() => setSelectedFormat(fmt.id)}
                         onKeyDown={handleRadioKeyDown}
                         className={
                           isCompact
-                            ? 'flex min-h-[44px] min-w-[44px] flex-col items-start gap-[3px] rounded-[12px] p-3 text-left transition-colors duration-150 disabled:cursor-not-allowed'
-                            : 'flex min-h-[44px] min-w-[44px] items-center gap-2.5 rounded-[10px] px-[13px] py-3 text-left transition-colors duration-150 disabled:cursor-not-allowed'
+                            ? `flex min-h-[44px] min-w-[44px] cursor-pointer flex-col items-start gap-[3px] rounded-[12px] p-3 text-left transition-colors duration-150 disabled:cursor-not-allowed ${fmt.fullWidth ? 'col-span-2' : ''}`
+                            : `flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-2.5 rounded-[10px] px-[13px] py-3 text-left transition-colors duration-150 disabled:cursor-not-allowed ${fmt.fullWidth ? 'col-span-2' : ''}`
                         }
                         style={{
                           backgroundColor: selected
                             ? 'var(--accent-soft)'
-                            : isCompact
+                            : unavailable
                               ? 'var(--bg-rail)'
-                              : 'var(--bg-canvas)',
+                              : isCompact
+                                ? 'var(--bg-rail)'
+                                : 'var(--bg-canvas)',
                           border: selected
                             ? '1.5px solid var(--accent)'
-                            : '1px solid var(--border-hairline)',
+                            : unavailable
+                              ? '1px dashed var(--border-hairline)'
+                              : '1px solid var(--border-hairline)',
+                          opacity: unavailable && !selected ? 0.62 : 1,
                         }}
                       >
                         {!isCompact ? (
                           <span
                             className="flex size-8 shrink-0 items-center justify-center rounded-[8px] font-mono text-[11px] font-semibold"
                             style={{
-                              backgroundColor: selected ? 'var(--accent)' : 'var(--bg-subtle)',
-                              color: selected ? 'var(--on-accent)' : 'var(--text-primary)',
+                              backgroundColor: selected
+                                ? 'var(--accent)'
+                                : 'var(--bg-subtle)',
+                              color: selected
+                                ? 'var(--on-accent)'
+                                : unavailable
+                                  ? 'var(--text-secondary)'
+                                  : 'var(--text-primary)',
                             }}
                           >
                             {fmt.badge}
                           </span>
                         ) : null}
                         <span className="min-w-0 flex-1">
-                          <span
-                            className={
-                              isCompact
-                                ? 'block text-[13.5px] font-semibold leading-[1.3]'
-                                : 'block truncate text-[13px] font-semibold leading-[1.3]'
-                            }
-                            style={{ color: fmt.disabled ? 'var(--text-secondary)' : 'var(--text-primary)' }}
-                          >
-                            {fmt.name}
+                          <span className="flex items-center justify-between gap-2">
+                            <span
+                              className={
+                                isCompact
+                                  ? 'block truncate text-[13.5px] font-semibold leading-[1.3]'
+                                  : 'block truncate text-[13px] font-semibold leading-[1.3]'
+                              }
+                              style={{
+                                color:
+                                  (unavailable && !selected) || fmt.disabled
+                                    ? 'var(--text-secondary)'
+                                    : 'var(--text-primary)',
+                              }}
+                            >
+                              {fmt.name}
+                            </span>
+                            {unavailable ? (
+                              <span
+                                className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                style={{
+                                  backgroundColor: 'var(--bg-subtle)',
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                Unavailable
+                              </span>
+                            ) : null}
                           </span>
                           <span
                             className={
@@ -1148,7 +1206,9 @@ export function ExportShareModal({
                   className="text-[11px] font-semibold uppercase tracking-[0.06em]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Local Study Link
+                  {isLoopbackShareUrl
+                    ? 'Device Shortcut Link (this device only)'
+                    : 'Local Study Link'}
                 </span>
                 <div
                   className="flex items-center gap-2 rounded-[10px] py-1 pl-3 pr-1"
@@ -1182,7 +1242,7 @@ export function ExportShareModal({
                   Summary Preview
                 </span>
                 <pre
-                  className="m-0 max-h-[112px] overflow-y-auto whitespace-pre-wrap rounded-[10px] p-3 font-sans text-[12.5px] leading-[1.45]"
+                  className="kl-scroll-subtle m-0 max-h-[112px] overflow-y-auto whitespace-pre-wrap rounded-[10px] p-3 font-sans text-[12.5px] leading-[1.45]"
                   style={{
                     backgroundColor: 'var(--bg-rail)',
                     border: '1px solid var(--border-hairline)',
@@ -1255,7 +1315,7 @@ export function ExportShareModal({
           className={
             isCompact
               ? 'flex shrink-0 flex-col gap-2 px-5 pt-3 pb-[max(18px,env(safe-area-inset-bottom))]'
-              : 'flex shrink-0 flex-wrap items-center justify-end gap-2 px-[22px] pb-[18px] pt-3.5'
+              : 'flex shrink-0 items-center justify-between gap-2 px-[22px] pb-[18px] pt-3.5'
           }
           style={{
             backgroundColor: isCompact ? 'var(--bg-canvas)' : 'var(--bg-rail)',
@@ -1293,35 +1353,40 @@ export function ExportShareModal({
             )
           ) : (
             <>
-              <CustomButton variant="secondary" visualSize="md" onClick={onClose}>
-                Cancel
-              </CustomButton>
+              <div className="flex items-center gap-2">
+                {activeTab === 'export' ? fileSummaryAction : null}
+              </div>
 
-              {activeTab === 'export' ? (
-                <>
+              <div className="flex items-center gap-2">
+                <CustomButton variant="secondary" visualSize="md" onClick={onClose}>
+                  Cancel
+                </CustomButton>
+
+                {activeTab === 'export' ? (
+                  <>
+                    <CustomButton
+                      variant="outline"
+                      visualSize="md"
+                      disabled={!lecture}
+                      onClick={handleCopyNotes}
+                    >
+                      <Icon name="copy" size={15} />
+                      <span>Copy Notes</span>
+                    </CustomButton>
+                    {exportPrimaryAction()}
+                  </>
+                ) : (
                   <CustomButton
-                    variant="outline"
+                    variant="primary"
                     visualSize="md"
                     disabled={!lecture}
-                    onClick={handleCopyNotes}
+                    onClick={handleCopyShareableSummary}
                   >
-                    <Icon name="copy" size={15} />
-                    <span>Copy Notes</span>
+                    <Icon name="share" size={15} />
+                    <span>Copy Shareable Summary</span>
                   </CustomButton>
-                  {exportPrimaryAction()}
-                  {fileSummaryAction}
-                </>
-              ) : (
-                <CustomButton
-                  variant="primary"
-                  visualSize="md"
-                  disabled={!lecture}
-                  onClick={handleCopyShareableSummary}
-                >
-                  <Icon name="share" size={15} />
-                  <span>Copy Shareable Summary</span>
-                </CustomButton>
-              )}
+                )}
+              </div>
             </>
           )}
         </footer>

@@ -834,6 +834,14 @@ export class BrowserLiveHostLink implements HostLink {
   private handleSelectSource(
     frame: Extract<IntentRequest, { op: 'capture.selectSource' }>,
   ): void {
+    if (this.sessionController.isCaptureTransitionInFlight()) {
+      this.replyError(
+        frame.intentId,
+        'CONFLICT',
+        'Finish selecting your audio source before switching sources.',
+      );
+      return;
+    }
     if (!this.captureSources.some((s) => s.id === frame.payload.sourceId)) {
       this.replyError(
         frame.intentId,
@@ -875,6 +883,15 @@ export class BrowserLiveHostLink implements HostLink {
     let replied = false;
     try {
       if (frame.payload.sourceId) {
+        if (this.sessionController.isCaptureTransitionInFlight()) {
+          replied = true;
+          this.replyError(
+            frame.intentId,
+            'CONFLICT',
+            'Finish selecting your audio source before starting another recording.',
+          );
+          return;
+        }
         if (!this.captureSources.some((s) => s.id === frame.payload.sourceId)) {
           replied = true;
           this.replyError(
@@ -884,7 +901,16 @@ export class BrowserLiveHostLink implements HostLink {
           );
           return;
         }
-        this.activeSourceId = frame.payload.sourceId;
+        if (this.activeSourceId !== frame.payload.sourceId) {
+          this.activeSourceId = frame.payload.sourceId;
+          this.emit({
+            frame: 'state_patch',
+            kind: 'delta',
+            generation: this.generations.capture,
+            domain: 'capture',
+            patch: { activeSourceId: this.activeSourceId },
+          });
+        }
       }
       const res = await this.sessionController.startCapture(
         frame.payload.courseId,
