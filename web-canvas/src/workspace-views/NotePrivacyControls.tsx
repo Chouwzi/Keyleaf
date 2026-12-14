@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { PrivateBlockIds } from '../living-editor/privateBlockIds';
+import { stripMarkdownForPreview } from '../shared/markdownText';
 import {
   parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, readPrivateSearchMarkers, setPrivateNote,
 } from '../shared/notePrivacy';
-import { getVisualBlockKind, stripHeadingMarkdown } from '../shared/noteFormatting';
+import { getVisualBlockKind } from '../shared/noteFormatting';
 import { CustomButton, Icon, useToast } from '../ui-primitives';
 import './notePrivacy.css';
 
@@ -75,7 +76,8 @@ function notePreview(block: NoteBlock, index: number): string {
   if (visual) return visual === 'svg' ? 'Diagram' : 'Chart';
   if (block.type === 'code') return 'Code block';
   if (block.type === 'math') return 'Math formula';
-  return stripHeadingMarkdown(block.contentMd).slice(0, 100) || `Note ${index + 1}`;
+  const cleaned = stripMarkdownForPreview(block.contentMd).replace(/\\([{}])/g, '$1');
+  return cleaned || `Note ${index + 1}`;
 }
 
 export function NotePrivacyControls({ lectureId, blocks, children }: {
@@ -84,11 +86,35 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   children: ReactNode;
 }) {
   const host = useRef<HTMLDivElement>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const panelId = useId();
   const { pushToast } = useToast();
   const { ids, unavailable } = usePrivateNotes(lectureId, blocks);
   const [expanded, setExpanded] = useState(false);
   const visibleBlocks = blocks.filter(({ status, type }) => status !== 'retracted' && type !== 'divider');
   const privateCount = ids.size ? visibleBlocks.filter(({ id }) => ids.has(id)).length : 0;
+
+  useEffect(() => {
+    if (!expanded) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && !controlsRef.current?.contains(target)) {
+        setExpanded(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setExpanded(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [expanded]);
 
   useEffect(() => {
     const root = host.current;
@@ -166,30 +192,64 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
       className="vn-private-notes flex min-h-0 flex-1 flex-col"
     >
       {lectureId && visibleBlocks.length ? (
-        <div data-private-note-controls className="mx-4 mt-2 rounded-lg border border-[var(--border-subtle)] px-3">
-          <button type="button" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}
-            className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 text-sm font-medium">
-            <span>Private Notes{privateCount ? ` (${privateCount})` : ''}</span>
-            <Icon name="chevron-down" aria-hidden="true" size={16}
-              className={`shrink-0 text-[var(--text-secondary)] motion-safe:transition-transform motion-safe:duration-150${expanded ? ' rotate-180' : ''}`} />
-          </button>
-          {expanded ? <div className="max-h-52 overflow-y-auto pb-2">
-            <p className="pb-2 text-xs text-[var(--text-secondary)]">
-              Private notes stay out of note copies, exports and shares on this device. AI can still use them when processing notes.
-            </p>
-            {unavailable ? <p role="status" className="text-sm">Private note settings are unavailable.</p> : visibleBlocks.map((block, index) => (
-              <div key={block.id} className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]">
-                <span className="min-w-0 truncate text-sm">{ids.has(block.id) ? `Private note ${index + 1}` : notePreview(block, index)}</span>
-                <CustomButton variant="secondary" size="sm" aria-label={`${ids.has(block.id) ? 'Make public' : 'Make private'}, note ${index + 1}`}
-                  onClick={async () => {
-                    try { await setPrivateNote(lectureId, block.id, !ids.has(block.id)); }
-                    catch { pushToast({ kind: 'error', title: 'Could not save privacy setting' }); }
-                  }}>
-                  {ids.has(block.id) ? 'Make public' : 'Make private'}
-                </CustomButton>
-              </div>
-            ))}
-          </div> : null}
+        <div className="w-full shrink-0 pt-2 pb-1.5">
+          <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
+            <div
+              ref={controlsRef}
+              data-private-note-controls
+              className="relative rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]"
+            >
+              <button
+                type="button"
+                aria-expanded={expanded}
+                aria-controls={expanded ? panelId : undefined}
+                onClick={() => setExpanded((open) => !open)}
+                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 text-sm font-medium"
+              >
+                <span>Private Notes{privateCount ? ` (${privateCount})` : ''}</span>
+                <Icon
+                  name="chevron-down"
+                  aria-hidden="true"
+                  size={16}
+                  className={`shrink-0 text-[var(--text-secondary)] motion-safe:transition-transform motion-safe:duration-150${expanded ? ' rotate-180' : ''}`}
+                />
+              </button>
+              {expanded ? (
+                <div
+                  id={panelId}
+                  data-placement="bottom"
+                  className="kl-popover-enter kl-scroll-subtle absolute left-0 right-0 top-full z-[var(--z-popover)] mt-1.5 max-h-[min(45dvh,260px)] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2.5 shadow-[var(--shadow-float)]"
+                >
+                  <p className="m-0 pb-2 text-xs leading-[1.45] text-[var(--text-secondary)]">
+                    Private notes stay out of note copies, exports and shares on this device. AI can still use them when processing notes.
+                  </p>
+                  {unavailable ? (
+                    <p role="status" className="text-sm">Private note settings are unavailable.</p>
+                  ) : visibleBlocks.map((block, index) => (
+                    <div
+                      key={block.id}
+                      className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]"
+                    >
+                      <span className="min-w-0 truncate text-sm">
+                        {ids.has(block.id) ? `Private note ${index + 1}` : notePreview(block, index)}
+                      </span>
+                      <CustomButton
+                        variant="secondary"
+                        size="sm"
+                        aria-label={`${ids.has(block.id) ? 'Make public' : 'Make private'}, note ${index + 1}`}
+                        onClick={async () => {
+                          try { await setPrivateNote(lectureId, block.id, !ids.has(block.id)); }
+                          catch { pushToast({ kind: 'error', title: 'Could not save privacy setting' }); }
+                        }}
+                      >
+                        {ids.has(block.id) ? 'Make public' : 'Make private'}
+                      </CustomButton>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
         </div>
       ) : null}
       <PrivateBlockIds.Provider value={ids}>{children}</PrivateBlockIds.Provider>
@@ -197,16 +257,23 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   );
 }
 
-export function RecordingNotice() {
+export function RecordingNotice({ className }: { className?: string } = {}) {
   const { pushToast } = useToast();
   return (
-    <CustomButton variant="secondary" size="sm" onClick={async () => {
-      try {
-        await navigator.clipboard.writeText('I’m recording this meeting to help prepare the notes. Please let me know if you’d prefer that I pause the recording.');
-        pushToast({ kind: 'success', title: 'Recording notice copied' });
-      } catch {
-        pushToast({ kind: 'error', title: 'Could not copy recording notice' });
-      }
-    }}>Copy recording notice</CustomButton>
+    <CustomButton
+      variant="secondary"
+      size="sm"
+      className={className}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText('I’m recording this meeting to help prepare the notes. Please let me know if you’d prefer that I pause the recording.');
+          pushToast({ kind: 'success', title: 'Recording notice copied' });
+        } catch {
+          pushToast({ kind: 'error', title: 'Could not copy recording notice' });
+        }
+      }}
+    >
+      Copy recording notice
+    </CustomButton>
   );
 }

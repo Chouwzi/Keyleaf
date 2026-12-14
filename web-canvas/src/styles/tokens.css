@@ -177,6 +177,35 @@ body,
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
+.kl-skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: var(--z-toast);
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1.5px solid var(--accent-text);
+  box-shadow: var(--shadow-popover);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-200%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.kl-skip-link:focus-visible {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
 button,
 [role="button"],
 [role="switch"],
@@ -448,6 +477,10 @@ button,
 .kl-swatch-trigger:hover .kl-swatch-dot,
 .kl-swatch-trigger:focus-visible .kl-swatch-dot {
   transform: scale(1.16);
+}
+
+.kl-swatch-trigger:focus-visible .kl-swatch-dot {
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent-text);
 }
 
 .group:active .kl-swatch-dot,

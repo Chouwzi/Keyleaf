@@ -365,11 +365,37 @@ export function ColorPicker({
           <div
             ref={discRef}
             data-testid="color-picker-sv-disc"
+            role="slider"
+            tabIndex={0}
             aria-label="Saturation and brightness"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(hsva.s)}
+            aria-valuetext={`Saturation ${Math.round(hsva.s)}%, brightness ${Math.round(hsva.v)}%`}
             onPointerDown={handleDiscPointerDown}
             onPointerMove={handleDiscPointerMove}
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
+            onKeyDown={(event) => {
+              const step = event.shiftKey ? 10 : 4;
+              if (event.key === 'ArrowRight') {
+                event.preventDefault();
+                event.stopPropagation();
+                commitHsva({ ...hsva, s: clampNumber(hsva.s + step, 0, 100) });
+              } else if (event.key === 'ArrowLeft') {
+                event.preventDefault();
+                event.stopPropagation();
+                commitHsva({ ...hsva, s: clampNumber(hsva.s - step, 0, 100) });
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                event.stopPropagation();
+                commitHsva({ ...hsva, v: clampNumber(hsva.v + step, 0, 100) });
+              } else if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                event.stopPropagation();
+                commitHsva({ ...hsva, v: clampNumber(hsva.v - step, 0, 100) });
+              }
+            }}
             className="relative cursor-crosshair overflow-hidden rounded-full touch-none"
             style={{
               width: `${DISC_SIZE}px`,
@@ -417,27 +443,31 @@ export function ColorPicker({
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
           onKeyDown={handleAlphaKeyDown}
-          className="kl-alpha-checker relative h-3.5 w-full cursor-pointer rounded-full touch-none"
-          style={{ border: '1px solid var(--border-hairline)' }}
+          className="-my-3.5 flex min-h-[44px] w-full cursor-pointer items-center touch-none"
         >
           <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 rounded-full"
-            style={{
-              background: `linear-gradient(to right, rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0), rgb(${rgb.r}, ${rgb.g}, ${rgb.b}))`,
-            }}
-          />
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 size-[18px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform duration-150 ease-out"
-            style={{
-              left: `${hsva.a * 100}%`,
-              backgroundColor: previewRgbaCss,
-              border: '2.5px solid #ffffff',
-              boxShadow: '0 1px 5px rgba(15, 23, 42, 0.35), 0 0 0 1px rgba(15, 23, 42, 0.08)',
-              transform: `translate(-50%, -50%) scale(${draggingPart === 'alpha' ? 1.14 : 1})`,
-            }}
-          />
+            className="kl-alpha-checker relative h-3.5 w-full rounded-full"
+            style={{ border: '1px solid var(--border-hairline)' }}
+          >
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 rounded-full"
+              style={{
+                background: `linear-gradient(to right, rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0), rgb(${rgb.r}, ${rgb.g}, ${rgb.b}))`,
+              }}
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 size-[18px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform duration-150 ease-out"
+              style={{
+                left: `${hsva.a * 100}%`,
+                backgroundColor: previewRgbaCss,
+                border: '2.5px solid #ffffff',
+                boxShadow: '0 1px 5px rgba(15, 23, 42, 0.35), 0 0 0 1px rgba(15, 23, 42, 0.08)',
+                transform: `translate(-50%, -50%) scale(${draggingPart === 'alpha' ? 1.14 : 1})`,
+              }}
+            />
+          </div>
         </div>
       ) : null}
 
@@ -451,7 +481,7 @@ export function ColorPicker({
             onChange={(event) => handleHexChange(event.target.value)}
             onBlur={() => setHexDraft(rgbaToHex({ ...rgb, a: 1 }, { includeAlpha: false }))}
             spellCheck={false}
-            className="h-[32px] w-full rounded-[7px] border border-transparent px-1.5 text-center font-mono text-[16px] font-medium tabular-nums outline-none transition-colors duration-150 focus:border-[var(--accent)] md:text-[12px]"
+            className="min-h-[44px] w-full rounded-[7px] border border-transparent px-1.5 text-center font-mono text-[16px] font-medium tabular-nums transition-colors duration-150 focus:border-[var(--accent)] md:min-h-[36px] md:text-[12px]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               color: 'var(--text-primary)',
@@ -479,7 +509,7 @@ export function ColorPicker({
               aria-label={ariaLabel}
               value={String(channelValue)}
               onChange={(event) => handleRgbChannelChange(channel, event.target.value)}
-              className="h-[32px] w-full rounded-[7px] border border-transparent px-1 text-center font-mono text-[16px] font-medium tabular-nums outline-none transition-colors duration-150 focus:border-[var(--accent)] md:text-[12px]"
+              className="min-h-[44px] w-full rounded-[7px] border border-transparent px-1 text-center font-mono text-[16px] font-medium tabular-nums transition-colors duration-150 focus:border-[var(--accent)] md:min-h-[36px] md:text-[12px]"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
                 color: 'var(--text-primary)',

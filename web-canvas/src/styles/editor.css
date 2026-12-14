@@ -886,8 +886,14 @@
   inset-inline: 0;
   bottom: 0;
   z-index: var(--z-chrome);
-  padding: 0 16px max(16px, env(safe-area-inset-bottom));
+  padding: 0 12px max(14px, env(safe-area-inset-bottom));
   background-color: transparent;
+}
+
+@media (min-width: 420px) {
+  .kl-floating-dock-shell {
+    padding: 0 16px max(16px, env(safe-area-inset-bottom));
+  }
 }
 
 .kl-floating-dock {

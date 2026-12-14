@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from 'react';
+import { useRef, type KeyboardEvent } from 'react';
 import { cn } from './cn';
 
 export interface SegmentedOption<T extends string> {
@@ -50,6 +50,10 @@ export function SegmentedControl<T extends string>({
   className,
 }: SegmentedControlProps<T>) {
   const isFullWidth = fullWidth || Boolean(className?.includes('w-full'));
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeIndex = options.findIndex((opt) => opt.value === value);
+  const focusableIndex = activeIndex >= 0 ? activeIndex : 0;
+
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
     if (disabled || options.length === 0) return;
     let nextIndex: number | null = null;
@@ -57,12 +61,17 @@ export function SegmentedControl<T extends string>({
       nextIndex = (currentIndex + 1) % options.length;
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
       nextIndex = (currentIndex - 1 + options.length) % options.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = options.length - 1;
     }
     if (nextIndex !== null) {
       event.preventDefault();
       const target = options[nextIndex];
       if (target) {
         onChange(target.value);
+        buttonRefs.current[nextIndex]?.focus();
       }
     }
   };
@@ -91,9 +100,13 @@ export function SegmentedControl<T extends string>({
         return (
           <button
             key={opt.value}
+            ref={(node) => {
+              buttonRefs.current[idx] = node;
+            }}
             type="button"
             role="radio"
             disabled={disabled}
+            tabIndex={disabled ? -1 : idx === focusableIndex ? 0 : -1}
             aria-checked={active}
             aria-label={opt.ariaLabel}
             onClick={() => {

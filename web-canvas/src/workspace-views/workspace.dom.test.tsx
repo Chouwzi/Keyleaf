@@ -115,6 +115,12 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     };
 
+    const tasksTab = el.querySelector<HTMLButtonElement>(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Tasks"]',
+    );
+    if (!tasksTab) throw new Error('Missing Tasks studio rail tab');
+    act(() => tasksTab.click());
+
     clickButton('All notes');
     clickButton('All notes');
     clickButton('All notes');
@@ -2508,5 +2514,66 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(h3.getApi().restoreAnchorBlockId).toBeNull();
     h3.unmount();
+  });
+
+  it('enforces roving focus on SegmentedControl, valid ARIA links, skip link, clean privacy previews, and clickable CustomSwitch rows', () => {
+    const { el } = mountShell(true);
+
+    // 1. Skip link targets #main-content
+    const skipLink = el.querySelector<HTMLAnchorElement>('a.kl-skip-link');
+    expect(skipLink?.getAttribute('href')).toBe('#main-content');
+    expect(el.querySelector('#main-content')).not.toBeNull();
+
+    // 2. SegmentedControl roving tabIndex + ArrowRight transfers DOM focus
+    const radios = Array.from(
+      el.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Studio view"] [role="radio"]'),
+    );
+    expect(radios.length).toBe(3);
+    expect(radios[0]?.tabIndex).toBe(0);
+    expect(radios[1]?.tabIndex).toBe(-1);
+    expect(radios[2]?.tabIndex).toBe(-1);
+    act(() => {
+      radios[0]!.focus();
+      radios[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(radios[1]);
+    expect(radios[1]?.getAttribute('aria-checked')).toBe('true');
+    expect(radios[1]?.tabIndex).toBe(0);
+    expect(radios[0]?.tabIndex).toBe(-1);
+
+    // 3. Zero dangling aria-labelledby or aria-controls references
+    for (const attr of ['aria-labelledby', 'aria-controls'] as const) {
+      for (const node of Array.from(el.querySelectorAll(`[${attr}]`))) {
+        const ids = (node.getAttribute(attr) ?? '').trim().split(/\s+/).filter(Boolean);
+        for (const id of ids) {
+          expect(document.getElementById(id), `Dangling ${attr}="${id}"`).not.toBeNull();
+        }
+      }
+    }
+
+    // 4. NotePrivacyControls conditional aria-controls & LaTeX-free previews
+    const privacyBtn = el.querySelector<HTMLButtonElement>('[data-private-note-controls] > button');
+    expect(privacyBtn).not.toBeNull();
+    expect(privacyBtn?.getAttribute('aria-controls')).toBeNull();
+    act(() => privacyBtn!.click());
+    const panelId = privacyBtn?.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const privacyPanel = document.getElementById(panelId!);
+    expect(privacyPanel).not.toBeNull();
+    expect(privacyPanel?.textContent ?? '').not.toContain('\\{');
+
+    // 5. Settings CustomSwitch description linked via aria-describedby & label toggles switch
+    const settingsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Settings"]');
+    expect(settingsBtn).not.toBeNull();
+    act(() => settingsBtn!.click());
+    const noiseSwitch = document.getElementById('settings-noise-suppression') as HTMLButtonElement | null;
+    expect(noiseSwitch).not.toBeNull();
+    const descId = noiseSwitch?.getAttribute('aria-describedby');
+    expect(descId).toBeTruthy();
+    const descEl = document.getElementById(descId!);
+    expect(descEl?.textContent).toContain('Filter classroom ambient noise');
+    const beforeChecked = noiseSwitch?.getAttribute('aria-checked');
+    act(() => descEl!.click());
+    expect(noiseSwitch?.getAttribute('aria-checked')).not.toBe(beforeChecked);
   });
 });

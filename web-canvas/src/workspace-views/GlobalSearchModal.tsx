@@ -650,7 +650,7 @@ export function GlobalSearchModal({
       }
     >
       <span
-        className="text-[11px] font-semibold uppercase tracking-[0.06em]"
+        className="text-[12.5px] font-semibold"
         style={{ color: 'var(--text-secondary)' }}
       >
         {title}
@@ -879,8 +879,8 @@ export function GlobalSearchModal({
     <div
       className={
         isCompact
-          ? 'kl-scroll-subtle flex flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3'
-          : 'kl-scroll-subtle flex flex-1 flex-col gap-2 overflow-y-auto px-2.5 pb-3.5 pt-3'
+          ? 'kl-scroll-subtle flex flex-1 flex-col gap-3.5 overflow-y-auto overscroll-contain px-3.5 py-3'
+          : 'kl-scroll-subtle flex flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2.5 pb-3.5 pt-3'
       }
     >
       {supportsLectureQa ? (

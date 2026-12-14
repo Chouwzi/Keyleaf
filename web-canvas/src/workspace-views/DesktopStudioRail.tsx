@@ -20,6 +20,7 @@ import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { stripMarkdownForPreview } from '../shared/markdownText';
+import { collectTaskLines } from '../shared/taskMarkdown';
 import {
   CustomButton,
   CustomSelect,
@@ -31,7 +32,7 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
-import { usePrivateNotes } from './NotePrivacyControls';
+import { RecordingNotice, usePrivateNotes } from './NotePrivacyControls';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -78,7 +79,7 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   return items;
 }
 
-export type StudioInspectorView = 'outline' | 'ask';
+export type StudioInspectorView = 'outline' | 'tasks' | 'ask';
 
 export type DesktopStudioRailProps = Readonly<{
   theme: AppTheme;
@@ -89,6 +90,9 @@ export type DesktopStudioRailProps = Readonly<{
   audioStatus: CaptureProjection | AudioStatusPayload;
   playback: PlaybackProjection | PlaybackProgress;
   liveTranscript?: string;
+  showInlineCaption?: boolean;
+  showRecordingNotice?: boolean;
+  taskOverviewSlot?: ReactNode;
   highlightedBlockId: string | null;
   emptyMode?: boolean;
   captureBusy?: boolean;
@@ -132,6 +136,7 @@ type StudioVoiceMonitorProps = Readonly<{
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   refinementStatus?: RefinementStatus;
   fallbackTranscript?: string;
+  showInlineCaption?: boolean;
   showSessionUtility: boolean;
   sessionBtnRef: RefObject<HTMLButtonElement | null>;
   onToggleSessionMenu: () => void;
@@ -244,6 +249,7 @@ function StudioVoiceMonitor({
   pendingCaptureSourceKind = null,
   refinementStatus,
   fallbackTranscript,
+  showInlineCaption = false,
   showSessionUtility,
   sessionBtnRef,
   onToggleSessionMenu,
@@ -408,7 +414,7 @@ function StudioVoiceMonitor({
         </div>
       </div>
 
-      {isCapturing && captionText.trim().length > 0 ? (
+      {showInlineCaption && isCapturing && captionText.trim().length > 0 ? (
         <p
           data-lecture-content="true"
           className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
@@ -1127,6 +1133,9 @@ export function DesktopStudioRail({
   audioStatus,
   playback,
   liveTranscript,
+  showInlineCaption = false,
+  showRecordingNotice = false,
+  taskOverviewSlot,
   highlightedBlockId,
   emptyMode = false,
   captureBusy = false,
@@ -1186,8 +1195,41 @@ export function DesktopStudioRail({
     isAwaitingCaptureStart && pendingCaptureSourceKind === 'meeting';
   const isRefiningActive = isRefiningLecture(refinementStatus, activeLecture);
   const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
+  const openTaskCount = blocks
+    .filter((block) => block.status !== 'retracted' && !privateIds.has(block.id))
+    .reduce(
+      (count, block) =>
+        count + collectTaskLines(block.contentMd, block.type).filter((task) => !task.done).length,
+      0,
+    );
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = activeLecture !== null && Boolean(onAskQuestion && onClearQa);
+  const hasTasksTab = Boolean(taskOverviewSlot);
+  const resolvedStudioTab: StudioInspectorView =
+    studioTab === 'tasks' && !hasTasksTab ? 'outline' : studioTab;
+  const inspectorOptions = [
+    {
+      value: 'outline' as const,
+      label: 'Outline',
+      ariaLabel: 'Outline',
+      badge: outlineItems.length,
+    },
+    ...(hasTasksTab
+      ? [
+          {
+            value: 'tasks' as const,
+            label: 'Tasks',
+            ariaLabel: 'Tasks',
+            badge: openTaskCount > 0 ? openTaskCount : undefined,
+          },
+        ]
+      : []),
+    {
+      value: 'ask' as const,
+      label: 'Ask AI',
+      ariaLabel: 'Ask',
+    },
+  ];
   const showEmptyInspector = emptyMode && activeLecture === null;
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
   const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
@@ -1201,8 +1243,8 @@ export function DesktopStudioRail({
   return (
     <aside
       aria-label="Lecture overview"
-      data-inspector-mode={studioTab}
-      className="kl-scroll-subtle flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]"
+      data-inspector-mode={resolvedStudioTab}
+      className="kl-scroll-subtle flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain p-4 xl:w-[356px]"
       style={{
         backgroundColor: 'var(--bg-rail)',
         borderLeft: '1px solid var(--border-hairline)',
@@ -1219,6 +1261,7 @@ export function DesktopStudioRail({
           pendingCaptureSourceKind={pendingCaptureSourceKind}
           refinementStatus={refinementStatus}
           fallbackTranscript={liveTranscript}
+          showInlineCaption={showInlineCaption}
           showSessionUtility={showSessionUtility}
           sessionBtnRef={sessionBtnRef}
           onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
@@ -1267,10 +1310,16 @@ export function DesktopStudioRail({
             onResumeLecture,
             onRequestStopLecture,
           })}
+
+          {showRecordingNotice ? (
+            <div className="pt-0.5">
+              <RecordingNotice className="w-full justify-center" />
+            </div>
+          ) : null}
         </div>
       </section>
 
-      {/* Card 2: Unified Growing 2-Tab Outline / Ask AI Card */}
+      {/* Card 2: Unified Growing Outline / Tasks / Ask AI Card */}
       <section
         aria-label="Outline and AI assistant"
         className="kl-inspector-card flex min-h-[260px] flex-1 flex-col p-3.5"
@@ -1279,38 +1328,35 @@ export function DesktopStudioRail({
           ariaLabel="Studio view"
           fullWidth
           size="sm"
-          value={studioTab}
+          value={resolvedStudioTab}
           onChange={setStudioTab}
           className="mb-3 shrink-0"
-          options={[
-            {
-              value: 'outline',
-              label: 'Outline',
-              ariaLabel: 'Outline',
-              badge: outlineItems.length,
-            },
-            {
-              value: 'ask',
-              label: 'Ask AI',
-              ariaLabel: 'Ask',
-            },
-          ]}
+          options={inspectorOptions}
         />
 
-        {studioTab === 'outline' ? (
+        {resolvedStudioTab === 'outline' ? (
           <div
             id="inspector-panel-outline"
-            role="tabpanel"
-            aria-labelledby="inspector-tab-outline"
-            className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto"
+            role="region"
+            aria-label="Section outline"
+            className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
           >
             {renderOutlineTabPanel(outlineItems, highlightedBlockId, onSelectHeading)}
+          </div>
+        ) : resolvedStudioTab === 'tasks' && taskOverviewSlot ? (
+          <div
+            id="inspector-panel-tasks"
+            role="region"
+            aria-label="Open tasks"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            {taskOverviewSlot}
           </div>
         ) : (
           <div
             id="inspector-panel-ask"
-            role="tabpanel"
-            aria-labelledby="inspector-tab-ask"
+            role="region"
+            aria-label="Ask AI"
             className="flex min-h-0 flex-1 flex-col"
           >
             {renderAskTabPanel({
